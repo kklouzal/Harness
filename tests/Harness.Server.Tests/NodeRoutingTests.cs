@@ -242,6 +242,9 @@ public sealed class NodeRoutingTests
         var first = HarnessToolCatalog.ForConversation(false, false, nodeTools: true);
         // The list depends on the dimension only: there is no device or online state to pass in.
         Assert.Same(first, HarnessToolCatalog.ForConversation(false, false, nodeTools: true));
+        // A thousand lists carry node forms; each definition's schema is made once for all of them.
+        Assert.Same(first.Single(tool => tool.Name == ExecTool.Name),
+            HarnessToolCatalog.ForConversation(true, true, nodeTools: true).Single(tool => tool.Name == ExecTool.Name));
         Assert.Equal(HarnessToolCatalog.ContinuationFingerprint(provider, "scope", "prompt", first),
             HarnessToolCatalog.ContinuationFingerprint(provider, "scope", "prompt", HarnessToolCatalog.ForConversation(false, false, nodeTools: true)));
         // Gaining the dimension is an owner event, and it does change the fingerprint, once.
@@ -363,6 +366,22 @@ public sealed class NodeRoutingTests
         var frame = NodeFrames.Content(true, null, false, NodeScopes.AnyDevice, [hostile], true, true)!;
         Assert.Single(System.Text.RegularExpressions.Regex.Matches(frame, System.Text.RegularExpressions.Regex.Escape("[/Harness nodes]")));
         Assert.DoesNotContain('\u2028', frame);
+    }
+
+    // The frame is stored in a column of 8,192 characters: a longer one would fail every run of the conversation.
+    [Theory]
+    [InlineData(3)]
+    [InlineData(200)]
+    public void TheNoticeFitsItsColumnWhateverTheNodesAre(int count)
+    {
+        var folders = Enumerable.Range(0, 20).Select(index => $"/data/{index}/{new string('x', 180)}").ToArray();
+        var shells = Enumerable.Range(0, 8).Select(index => new string('s', 30) + index).ToArray();
+        var nodes = Enumerable.Range(0, count).Select(index => new NodeFrames.NodeLine($"{new string('n', 60)}{index:000}", true, false, false, new string('p', 32), shells, true, null, folders)).ToArray();
+        var frame = NodeFrames.Content(true, nodes[0].Label, false, NodeScopes.AnyDevice, nodes, true, true)!;
+        Assert.InRange(frame.Length, 1, 8192);
+        Assert.EndsWith("[/Harness nodes]", frame.TrimEnd(), StringComparison.Ordinal);
+        Assert.Contains("; 20 approved folders", frame);
+        if (count > 3) Assert.Matches("- and [0-9]+ more\n", frame);
     }
 
     [Fact]

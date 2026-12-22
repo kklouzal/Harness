@@ -2,6 +2,7 @@ import { useId, useLayoutEffect, useRef, useState } from 'react'
 import { WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { formatDateTime } from './dateTime.ts'
+import { keepFocusInSection } from './focusRestore.ts'
 import { channelMembersPath, decodeChannelMembers, validChannelMemberQuery, channelMemberLabel, type ChannelDirectoryUser,
   type ChannelDiscoveryRequest, type ChannelMemberDirectory } from './channelDiscovery.ts'
 
@@ -107,7 +108,7 @@ export function ChannelMemberSearch({ accountId, accountRevision, scopeId, chann
         aria-describedby={`${id}-help`} onChange={event => changeQuery(event.target.value)}
         onKeyDown={event => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) { event.preventDefault(); if (canSearch) void search() } }} />
       <button type="button" disabled={!canSearch}
-        onClick={() => { void search() }}>Search members</button>
+        onClick={keepFocusInSection(search)}>Search members</button>
     </div>
     <small id={`${id}-help`}>{!scopeId.trim() ? 'Enter the server ID before searching.' : 'Press Enter or choose Search members to see up to 25 matches.'}</small>
     {loading && <p role="status">Searching members…</p>}
@@ -122,7 +123,7 @@ export function ChannelMemberSearch({ accountId, accountRevision, scopeId, chann
           {user.nickname && <small>Nickname: {user.nickname}</small>}
           {user.isBot && <small>Bot account</small>}</div>
         <button type="button" aria-describedby={`${id}-member-${index}`} aria-label={`${action?.label ?? 'Add'} member ${user.nativeUserId}`} disabled={disabled || adding || loading}
-          onClick={() => { void add(user) }}>{action?.label ?? 'Add'}</button>
+          onClick={keepFocusInSection(() => add(user))}>{action?.label ?? 'Add'}</button>
       </li>)}</ul>
     </>}
   </section>

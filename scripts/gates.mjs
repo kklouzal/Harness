@@ -109,6 +109,7 @@ const checks = [
   { name: 'companion-proxy', command: () => ['node', 'scripts/test-companion-proxy.mjs'], affected: () => touches(/^(deploy\/|web\/nginx|scripts\/test-companion-proxy)/) },
   { name: 'companion-protocol', command: () => ['node', 'scripts/generate-companion-protocol.mjs', '--check'], affected: () => touches(/^(src\/Harness\.Companion\/protocol\/|src\/Harness\.Server\/Companion|scripts\/generate-companion-protocol)/) },
   { name: 'deploy-render', command: () => ['bash', 'scripts/check-deploy-render'], affected: () => touches(/^(deploy\/kubernetes\/|deploy\/k3s\/site-overlay|scripts\/check-deploy-render)/) },
+  { name: 'harness-cli', command: () => ['bash', 'scripts/test-harness-cli'], affected: () => touches(/^(deploy\/k3s\/harness$|scripts\/test-harness-cli)/) },
   { name: 'compose-config', command: () => ['docker', 'compose', 'config', '--quiet'], env: { HARNESS_PROXY_KEY: 'gate'.repeat(16) }, affected: () => touches(/^(compose\.yaml|deploy\/compose\/)/) },
   { name: 'diff-check', command: () => ['git', 'diff', '--check'], affected: () => true }
 ]

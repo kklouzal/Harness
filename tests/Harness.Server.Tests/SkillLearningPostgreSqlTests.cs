@@ -177,6 +177,60 @@ public sealed class SkillLearningPostgreSqlTests
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
     }
 
+    // A scheduled job's result notice opens a turn with a message of its own (no wake row): Harness's words, not a request of
+    // the user's. A skill_save request made while a window is in progress keeps what it carries for the next one.
+    [PostgreSqlFact]
+    public async Task ACronResultNoticeIsNotAUserRequestAndARequestKeepsWhatItCarriesWhileAWindowIsSaved()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var config = PostgresTestSupport.Configuration(cs, $"skill-origin-{Guid.NewGuid():N}", "Skill origin tests");
+        var owner = await TestDatabase.InitializeAsync(config);
+        var ct = TestContext.Current.CancellationToken;
+        var agent = Guid.NewGuid(); var conversation = Guid.NewGuid(); var first = Guid.NewGuid(); var notice = Guid.NewGuid(); var run = Guid.NewGuid();
+        try
+        {
+            await using var connection = new NpgsqlConnection(cs);
+            await connection.OpenAsync(ct);
+            async Task<string?> RunAsync(string sql)
+            {
+                await using var command = new NpgsqlCommand(sql, connection);
+                command.Parameters.AddWithValue("agent", agent); command.Parameters.AddWithValue("owner", owner.Id); command.Parameters.AddWithValue("run", run);
+                command.Parameters.AddWithValue("conversation", conversation); command.Parameters.AddWithValue("first", first); command.Parameters.AddWithValue("notice", notice);
+                return await command.ExecuteScalarAsync(ct) as string;
+            }
+            await RunAsync("""
+                INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Skill learner','');
+                INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Notice');
+                INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(@first,@owner,@conversation,'user','List the archive members first.');
+                """);
+            var catalog = new SkillStore(cs);
+            var store = new SkillLearningStore(config, catalog);
+            await catalog.SetModeAsync(owner.Id, SkillMode.Shadow, ct);
+            Assert.Equal(1, await store.RequestHistoryAsync(owner.Id, agent, ct));
+            var job = Assert.IsType<SkillLearningJob>(await store.NextAsync(ct));
+            Assert.Equal("user_request", Assert.Single((await store.LoadEvidenceAsync(job, ct))!).Origin);
+            await store.SaveAsync(job, "done", job.State, ct);
+
+            await RunAsync("""
+                INSERT INTO runs(id,owner_user_id,conversation_id,status,request_id,started_at,completed_at)
+                    VALUES(@run,@owner,@conversation,'succeeded','wake:cron-result:' || @run,clock_timestamp(),clock_timestamp());
+                INSERT INTO messages(id,owner_user_id,conversation_id,run_id,role,content,run_sequence)
+                    VALUES(@notice,@owner,@conversation,@run,'user','The scheduled archive check finished.',0);
+                UPDATE skill_learning_scopes SET last_checked_at='-infinity' WHERE scope_id IN (SELECT id FROM execution_scopes WHERE conversation_id=@conversation);
+                """);
+            job = Assert.IsType<SkillLearningJob>(await store.NextAsync(ct));
+            Assert.Equal("internal_continuation", (await store.LoadEvidenceAsync(job, ct))!.Single(item => item.Ref == notice.ToString("D")).Origin);
+
+            Assert.True(await SkillLearningStore.RequestSkillAsync(cs, owner.Id, run, "Archive member check.", ct));
+            await store.SaveAsync(job, "done", job.State, ct);
+            Assert.Equal(first.ToString("D"), await RunAsync("""
+                SELECT string_agg(item->>'Id',',') FROM skill_learning_scopes c JOIN execution_scopes s ON s.id=c.scope_id,jsonb_array_elements(c.open_sources) item
+                WHERE s.conversation_id=@conversation
+                """));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
     [PostgreSqlFact]
     public async Task NoCandidateCoverageSurvivesRestartAndHistoricalOptInDoesNotReplayUnchangedWork()
     {

@@ -86,6 +86,7 @@ internal sealed class LanguagePackCompileDatabase : IDisposable
 
     internal static LanguagePackCompileDatabase Parse(byte[] bytes, string worktree)
     {
+        JsonEscapes.RepairSurrogates(bytes);
         JsonDocument document;
         try { document = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 64 }); }
         catch (JsonException exception) { throw new InvalidDataException($"{FileName} is not valid JSON: {exception.Message}", exception); }

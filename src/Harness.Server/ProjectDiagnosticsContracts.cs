@@ -40,7 +40,7 @@ internal static partial class ProjectDiagnostics
 
     internal static bool IsRootRelativePath(string value) => LanguagePackManifest.IsSafeRelativePath(value, MaximumPathLength);
 
-    [GeneratedRegex("^[a-z][a-z0-9_.-]{0,63}$", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("^[a-z][a-z0-9_.-]{0,63}\\z", RegexOptions.CultureInvariant)]
     private static partial Regex CheckIdPattern();
 }
 
@@ -62,11 +62,12 @@ internal static class ProjectDiagnosticCoverage
 
 /// <summary>
 /// One check's validated outcome for the cache. <c>Results</c> is null when the attempt produced no
-/// usable results (the previous results, if any, are kept and labelled with their older identity).
+/// usable results (the previous results, if any, are kept and labelled with their older identity);
+/// <c>NotApplicable</c> removes them, since the root is no longer one the check applies to.
 /// <c>ReplacePaths</c> null replaces every stored item of the check; otherwise exactly those files.
 /// </summary>
 internal sealed record CheckOutcome(string Pack, string Check, string Status, string? Message, long DurationMs,
-    CheckResults? Results, bool AdvanceIdentity = false);
+    CheckResults? Results, bool AdvanceIdentity = false, bool NotApplicable = false);
 
 internal sealed record CheckResults(string Coverage, IReadOnlyList<string>? ReplacePaths, int? AnalyzedFiles, bool Truncated,
     LanguageDiagnosticTotals Totals, IReadOnlyList<CachedDiagnostic> Items);
@@ -86,8 +87,12 @@ internal static class ProjectCheckReplies
             duration, null);
         if (!ProjectDiagnostics.Statuses.Contains(result.Status, StringComparer.Ordinal)) return Failed($"unknown status '{TextBounds.BoundDiagnostic(result.Status, 40)}'");
         if (result.Status == "skipped")
-            // A scoped run skips a check none of the changed files concern: its results stay valid.
-            return new(result.Pack, result.Check, "skipped", message, duration, null, AdvanceIdentity: scopedRun);
+        {
+            // A whole-root run skips a check only because the root has nothing for it. A scoped run also skips
+            // one that none of the changed files concern: its results stay valid.
+            var notApplicable = !scopedRun || result.AnalyzedFiles == 0;
+            return new(result.Pack, result.Check, "skipped", message, duration, null, AdvanceIdentity: !notApplicable, NotApplicable: notApplicable);
+        }
         if (result.Status != "ok") return new(result.Pack, result.Check, result.Status, message, duration, null);
         if (result.Items.Count > ProjectDiagnostics.MaximumItemsPerCheck) return Failed($"more than {ProjectDiagnostics.MaximumItemsPerCheck} items");
         var totals = result.Totals;

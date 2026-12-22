@@ -334,15 +334,15 @@ internal static class MemoryWikiEditorial
             }
             var missing = unresolved.Where(target => removed.Contains(target) || !existing.Contains(target)).ToArray();
             if (missing.Length == 0) continue;
-            var oldLinks = Array.Empty<string>();
+            var oldLinks = new HashSet<string>(StringComparer.Ordinal);
             await using (var old = new NpgsqlCommand("SELECT markdown FROM agent_memory_wiki_pages WHERE owner_user_id=@owner AND agent_id=@agent AND path=@path;", connection, transaction))
             {
                 old.Parameters.AddWithValue("owner", owner); old.Parameters.AddWithValue("agent", agent); old.Parameters.AddWithValue("path", op.Path);
-                if (await old.ExecuteScalarAsync(token) is string prior) oldLinks = Inspect(op.Path, prior).Links;
+                if (await old.ExecuteScalarAsync(token) is string prior) oldLinks = LinkTargets(prior);
             }
             foreach (var target in missing)
                 // Missing old links do not strand unrelated safe corrections.
-                if (removed.Contains(target) || !oldLinks.Contains(target, StringComparer.Ordinal))
+                if (removed.Contains(target) || !oldLinks.Contains(target))
                     issues.Add(new("wiki_link_missing", op.Path, $"Target {target} is absent from the proposed final Wiki. Create it in this batch, use an existing target, or remove the unsupported link.", true));
         }
         // Forgiveness of old lint never authorizes an ordinary merge to leave

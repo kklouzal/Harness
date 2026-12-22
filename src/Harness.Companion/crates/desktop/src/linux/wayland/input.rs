@@ -58,6 +58,19 @@ impl WaylandInput {
         Ok(())
     }
 
+    /// Holds the modifiers this session holds back during literal text, then restores them.
+    fn with_modifiers_released<T>(&self, work: impl FnOnce(&Self) -> Result<T, DesktopError>) -> Result<T, DesktopError> {
+        let modifiers: Vec<i32> = self.held_keys.iter().copied().filter(|keysym| matches!(keysym, 0xffe1..=0xffec)).collect();
+        for &keysym in &modifiers {
+            self.send(InputOp::Key { keysym, down: false })?;
+        }
+        let result = work(self);
+        for &keysym in &modifiers {
+            self.send(InputOp::Key { keysym, down: true })?;
+        }
+        result
+    }
+
     fn streams(&self) -> Result<Vec<PortalStream>, DesktopError> {
         self.shared.granted_streams()
     }
@@ -123,14 +136,16 @@ impl Input for WaylandInput {
             keysyms.push(keysym as i32);
         }
         self.streams()?;
-        let mut next = Instant::now();
-        for keysym in keysyms {
-            self.send(InputOp::Key { keysym, down: true })?;
-            self.send(InputOp::Key { keysym, down: false })?;
-            next += self.typing_interval;
-            std::thread::sleep(next.saturating_duration_since(Instant::now()));
-        }
-        Ok(())
+        self.with_modifiers_released(|input| {
+            let mut next = Instant::now();
+            for keysym in keysyms {
+                input.send(InputOp::Key { keysym, down: true })?;
+                input.send(InputOp::Key { keysym, down: false })?;
+                next += input.typing_interval;
+                std::thread::sleep(next.saturating_duration_since(Instant::now()));
+            }
+            Ok(())
+        })
     }
 
     fn paste_text(&mut self, text: &str) -> Result<Option<String>, DesktopError> {
@@ -150,12 +165,12 @@ impl Input for WaylandInput {
         // Focused clients learn of the new selection asynchronously, and the portal offers no signal
         // for that; a chord sent at once finds the old selection, or none.
         std::thread::sleep(SELECTION_SETTLE);
-        let chord = (|| {
-            self.send(InputOp::Key { keysym: CTRL_L, down: true })?;
-            self.send(InputOp::Key { keysym: LETTER_V, down: true })?;
-            self.send(InputOp::Key { keysym: LETTER_V, down: false })?;
-            self.send(InputOp::Key { keysym: CTRL_L, down: false })
-        })();
+        let chord = self.with_modifiers_released(|input| {
+            input.send(InputOp::Key { keysym: CTRL_L, down: true })?;
+            input.send(InputOp::Key { keysym: LETTER_V, down: true })?;
+            input.send(InputOp::Key { keysym: LETTER_V, down: false })?;
+            input.send(InputOp::Key { keysym: CTRL_L, down: false })
+        });
         // Wait for the target to take the text, then for it to stop asking.
         if chord.is_ok() && transfers.recv_timeout(REQUEST_WAIT).is_ok() {
             while transfers.recv_timeout(QUIET_AFTER_REQUEST).is_ok() {}
@@ -191,5 +206,61 @@ impl Drop for WaylandInput {
         for code in std::mem::take(&mut self.held_buttons) {
             let _ = self.send(InputOp::Button { code, down: false });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{SessionKind, State, pipewire_thread::FrameStore};
+    use super::*;
+    use crate::linux::lock::LockWatch;
+    use std::sync::Mutex;
+
+    #[test]
+    fn typed_text_is_literal_while_a_modifier_is_held() {
+        let (commands, receiver) = async_channel::unbounded();
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State { status: Status::Granted(Vec::new()), generation: 1, clipboard_enabled: false }),
+            commands,
+            frames: FrameStore::new(),
+            lock: LockWatch::default(),
+            token_path: std::path::PathBuf::new(),
+            kind: SessionKind::InputOnly,
+        });
+        let portal = std::thread::spawn(move || {
+            let mut sent = Vec::new();
+            while let Ok(Command::Input(InputOp::Key { keysym, down }, reply)) = receiver.recv_blocking() {
+                sent.push((keysym, down));
+                let _ = reply.send(Ok(()));
+            }
+            sent
+        });
+        let mut input = WaylandInput::new(shared.clone(), 10_000);
+        input.key("CTRL", true).unwrap();
+        input.type_text("w").unwrap();
+        drop(input);
+        drop(shared);
+        assert_eq!(portal.join().unwrap(), [(CTRL_L, true), (CTRL_L, false), (0x77, true), (0x77, false), (CTRL_L, true), (CTRL_L, false)]);
+    }
+
+    /// The portal may still be starting when the companion does, at sign-in.
+    #[test]
+    fn a_portal_that_could_not_be_used_is_asked_again_later() {
+        let (commands, receiver) = async_channel::unbounded();
+        let failed = |at| Status::Unavailable { at, reason: "gone".into() };
+        let shared = Shared {
+            state: Mutex::new(State { status: failed(Instant::now()), generation: 1, clipboard_enabled: false }),
+            commands,
+            frames: FrameStore::new(),
+            lock: LockWatch::default(),
+            token_path: std::path::PathBuf::new(),
+            kind: SessionKind::Full,
+        };
+        assert!(shared.granted_streams().is_err());
+        assert!(receiver.try_recv().is_err(), "not at every use");
+        let Some(earlier) = Instant::now().checked_sub(super::super::REQUEST_COOLDOWN) else { return };
+        shared.state.lock().unwrap().status = failed(earlier);
+        assert!(shared.granted_streams().is_err());
+        assert!(matches!(receiver.try_recv(), Ok(Command::StartSession)));
     }
 }

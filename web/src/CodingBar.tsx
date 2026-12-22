@@ -12,7 +12,8 @@ import { STORAGE_RECOVERY_POLL_MS, type Loadable } from './codingHooks.ts'
 import { Dialog, SegmentedControl } from './AppPrimitives.tsx'
 import { KeyboardScrollable, MessageBody } from './messageBody.ts'
 import { Icon } from './icons.tsx'
-import { formatDateTime } from './dateTime.ts'
+import { formatDateTime, formatTime } from './dateTime.ts'
+import { catchDroppedFocus, useFocusAfter } from './focusRestore.ts'
 
 export type ProjectSettingsTab = 'general' | 'github' | 'storage' | 'project'
 
@@ -78,8 +79,9 @@ export const CodingBar = memo(function CodingBar({
   const syncHint = syncShown && !offline && !runActive ? syncBlocked : null
   const pending = modeSwitch.status === 'pending'
   const modeLabel = mode.mode === 'plan' ? 'Plan' : 'Build'
+  const focusAfterSwitch = useFocusAfter(pending)
   return (
-    <section aria-label="Coding controls" className="coding-bar" data-mode={mode.mode}>
+    <section aria-label="Coding controls" className="coding-bar" data-mode={mode.mode} onClick={catchDroppedFocus}>
       <div className="coding-bar-main">
         <span className="branch-chip" title={`Branch ${snapshot.branch}, based on ${snapshot.base}`}>
           <Icon name="branch" />
@@ -91,7 +93,7 @@ export const CodingBar = memo(function CodingBar({
           className="mode-toggle"
           disabled={pending || runActive}
           label={`Mode: ${modeLabel}`}
-          onChange={target => setMode(target)}
+          onChange={target => { focusAfterSwitch(); setMode(target) }}
           options={[
             { value: 'plan', label: <><Icon name="book" />Plan</>, title: 'Read-only: the agent plans and may write only its plan file' },
             { value: 'build', label: <><Icon name="code" />Build</>, title: 'The agent can change files and run commands with write access' },
@@ -234,7 +236,7 @@ export function StorageOfflineNotice({ storage, check, compact = false }: { stor
       {!compact && <NoticeDetails label="Storage check details">
         <p className="storage-offline-detail">Runs, rewinds, file views, diffs and pull requests wait until the share answers again.
           Harness never falls back to local storage. It checks every {STORAGE_RECOVERY_POLL_MS / 1000} seconds{storage.checkedAt
-          ? <>, last at <time dateTime={storage.checkedAt}>{new Date(storage.checkedAt).toLocaleTimeString()}</time></> : null}.</p>
+          ? <>, last at <time dateTime={storage.checkedAt}>{formatTime(storage.checkedAt)}</time></> : null}.</p>
       </NoticeDetails>}
       {storage.error && <p className="storage-offline-detail">The last check failed: {storage.error}</p>}
     </div>

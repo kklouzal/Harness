@@ -59,10 +59,10 @@ internal sealed partial class CodingService
         bool running;
         Guid? source;
         await using (var ownerDb = await Store.ScopeAsync(ownerUserId, cancellationToken))
-        await using (var command = new NpgsqlCommand("""
+        await using (var command = new NpgsqlCommand($"""
             SELECT m.conversation_id,b.squashed_commit,b.status,b.source_conversation_id,
-                EXISTS(SELECT 1 FROM subagent_tasks t JOIN runs r ON r.id=t.id WHERE t.member_id=m.id
-                    AND (r.status IN ('queued','running') OR t.settled_at IS NULL))
+                EXISTS(SELECT 1 FROM subagent_tasks t WHERE t.member_id=m.id AND t.settled_at IS NULL)
+                    OR {CodingStore.SubagentWorkSql("m.conversation_id", commands: false)}
             FROM team_members m JOIN project_branches b ON b.conversation_id=m.conversation_id AND b.owner_user_id=m.owner_user_id
             WHERE m.owner_user_id=@owner AND m.parent_conversation_id=@parent AND m.handle=@handle;
             """, ownerDb.Connection))
@@ -274,12 +274,13 @@ internal sealed partial class CodingService
         if (await engine.CurrentBranchAsync(root, cancellationToken) != $"refs/heads/{branch.BranchName}")
             throw new CodingConflictException($"The worktree is not on {branch.BranchName}; run `git switch {branch.BranchName}` first.");
         var current = await engine.CaptureTreeAsync(root, worktree.ServerPath, cancellationToken);
-        if (current.TreeSha != await engine.TreeOfAsync(root, await engine.HeadAsync(root, cancellationToken), cancellationToken))
+        var head = await engine.HeadAsync(root, cancellationToken);
+        if (current.TreeSha != await engine.TreeOfAsync(root, head, cancellationToken))
             throw new CodingConflictException(
                 "There are uncommitted changes. Save them first with git_checkpoint action=save (and a message), then merge.");
         var member = await ResolveMemberAsync(branch.OwnerUserId, parentConversationId, worktree.ConversationId, handle, cancellationToken);
         if (member.Running)
-            throw new CodingConflictException($"{handle} is running; only a subagent that is not running can be merged. Wait for its report (subagent wait) or cancel it.");
+            throw new CodingConflictException($"{handle}, or a subagent below it, is running; only a subagent that is not running can be merged. Wait for its report (subagent wait) or cancel it.");
         if (member.Branch.SyncOperation is { } memberSync)
             throw new CodingConflictException(MidSyncRefusal(handle, memberSync));
         await ClaimSquashAsync(branch, member.Branch.ConversationId, handle, cancellationToken);
@@ -296,8 +297,10 @@ internal sealed partial class CodingService
             // member's tip (so later commit counts exclude what this merge brought).
             var squash = await engine.CommitTreeAsync(root, tree, [mergeBase, tip],
                 $"Squash of subagent {handle} ({member.Branch.BranchName})", engine.HarnessIdentity(), cancellationToken);
-            await SetSquashCommitAsync(branch, squash, cancellationToken);
             var outcome = await engine.ApplySquashAsync(root, squash, engine.AgentIdentity(agentName, branch.AgentId), cancellationToken);
+            // Recorded once it is in the files, never before: git_sync continue commits what it finds there and marks the
+            // member's work merged.
+            await SetSquashCommitAsync(branch, squash, CancellationToken.None);
             if (outcome.Status == "conflicts")
             {
                 Notify(branch.OwnerUserId, branch.ConversationId);
@@ -305,22 +308,39 @@ internal sealed partial class CodingService
             }
             return await CompleteSquashAsync(worktree, branch, runId, runSequence, agentName, cancellationToken);
         }
-        catch (Exception failure) when (failure is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        catch (Exception failure)
         {
-            await engine.AbortSquashAsync(root, CancellationToken.None);
-            await ClearSquashAsync(branch, CancellationToken.None);
+            // A stopped run too. A merge that was committed stays in progress: git_sync continue completes its records.
+            if (await UndoSquashAsync(root, head, failure)) await ClearSquashAsync(branch, CancellationToken.None);
             throw;
         }
     }
 
-    // Under the source conversation's row: the squash is claimed with its member while no other merge from that member is in
-    // progress and the member is not running (an activation queued, running or unsettled).
+    // After a failed or stopped merge into a branch at head: the index and files as they were, or false once it was committed.
+    private async Task<bool> UndoSquashAsync(ExecRootDescriptor root, string head, Exception failure)
+    {
+        try
+        {
+            if (await engine.HeadAsync(root, CancellationToken.None) != head) return false;
+            await engine.AbortSquashAsync(root, CancellationToken.None);
+            return true;
+        }
+        catch (Exception undo) when (failure is not OperationCanceledException)
+        {
+            throw new GitOperationException($"The merge failed ({TextBounds.BoundDiagnostic(failure.Message, 300)}) and what it had applied " +
+                $"to the files could not be undone ({TextBounds.BoundDiagnostic(undo.Message, 300)}).");
+        }
+    }
+
     // A member stopped in its own git_sync (conflicts, between its runs) holds a half-rebased or half-merged worktree: merging
     // that would commit its conflict markers. It finishes or aborts its sync first; the parent asks it with subagent send.
     private static string MidSyncRefusal(string handle, string operation) =>
         $"{handle} is in the middle of its own git_sync ({operation} with conflicts), so its work cannot be merged now. Ask it with " +
         $"subagent send to finish it (git_sync continue) or abort it (git_sync abort), wait for its report, then merge.";
 
+    // Under the source conversation's row: the squash is claimed with its member while no other merge from that member is in
+    // progress and neither the member nor a subagent below it, which may share its worktree, works (an activation queued,
+    // running or unsettled).
     private async Task ClaimSquashAsync(CodingBranch branch, Guid memberConversationId, string handle, CancellationToken cancellationToken)
     {
         // Under the member's team lock (taken before any row, SubagentStore.LockTeamAsync): the retirement sweep and the
@@ -333,12 +353,12 @@ internal sealed partial class CodingService
             if (await team.ExecuteScalarAsync(cancellationToken) is Guid teamId)
                 await SubagentStore.LockTeamAsync(ownerDb.Connection, ownerDb.Transaction, teamId, cancellationToken);
         }
-        await using var command = new NpgsqlCommand("""
+        await using var command = new NpgsqlCommand($"""
             UPDATE coding_conversations cc SET sync_operation='squash',sync_started_at=clock_timestamp(),sync_source_conversation_id=@member
             WHERE cc.conversation_id=@conversation AND cc.owner_user_id=@owner AND cc.sync_operation IS NULL
               AND NOT EXISTS(SELECT 1 FROM coding_conversations other WHERE other.sync_source_conversation_id=@member)
-              AND NOT EXISTS(SELECT 1 FROM subagent_tasks t JOIN runs r ON r.id=t.id WHERE t.child_conversation_id=@member
-                  AND (r.status IN ('queued','running') OR t.settled_at IS NULL))
+              AND NOT EXISTS(SELECT 1 FROM subagent_tasks t WHERE t.child_conversation_id=@member AND t.settled_at IS NULL)
+              AND NOT {CodingStore.SubagentWorkSql("@member", commands: false)}
             RETURNING (SELECT sync_operation FROM coding_conversations member_sync WHERE member_sync.conversation_id=@member);
             """, ownerDb.Connection, ownerDb.Transaction);
         command.Parameters.AddWithValue("conversation", branch.ConversationId);
@@ -399,6 +419,9 @@ internal sealed partial class CodingService
             await ClearSquashAsync(branch, cancellationToken);
             return new("aborted", [], "The merge was aborted; the branch and files are as they were before start.");
         }
+        if ((await SquashStateAsync(branch, cancellationToken)).Squash is null)
+            throw new CodingConflictException(
+                "This merge was interrupted before it was applied, so there is nothing to continue. Abort it (git_sync abort), then start it again.");
         if (await engine.StageResolvedAsync(worktree.Root, cancellationToken) is { } unresolved) return unresolved;
         return await CompleteSquashAsync(worktree, branch, runId, runSequence, agentName, cancellationToken);
     }
@@ -409,45 +432,58 @@ internal sealed partial class CodingService
         string agentName, CancellationToken cancellationToken)
     {
         var root = worktree.Root;
-        var (memberConversation, squash) = await SquashStateAsync(branch, cancellationToken);
+        var (memberConversation, recorded) = await SquashStateAsync(branch, cancellationToken);
+        var squash = recorded ?? throw new InvalidOperationException("A merge was completed before it was applied.");
         var member = await Store.GetBranchAsync(branch.OwnerUserId, memberConversation, cancellationToken)
                      ?? throw new KeyNotFoundException("The merged subagent's branch record is missing.");
         var handle = member.BranchName[(member.BranchName.LastIndexOf('/') + 1)..];
-        var tree = await engine.CaptureTreeAsync(root, worktree.ServerPath, cancellationToken);
-        var tip = await engine.HeadAsync(root, cancellationToken);
-        var tipTree = await engine.TreeOfAsync(root, tip, cancellationToken);
-        var stats = GitDiffStats.Empty;
-        if (tree.TreeSha != tipTree)
-        {
-            stats = await engine.DiffStatsAsync(root, tipTree, tree.TreeSha, cancellationToken);
-            var id = Guid.NewGuid();
-            var commit = await engine.CommitTreeAsync(root, tree.TreeSha, [tip],
-                $"Merge subagent {handle} ({member.BranchName})\n\n{stats.FilesChanged} file(s) changed, {stats.Insertions} insertion(s), " +
-                $"{stats.Deletions} deletion(s).\n\nHarness-Run: {runId:D}\nHarness-Conversation: {branch.ConversationId:D}\n" +
-                $"Harness-Checkpoint: {id:D}\nHarness-Subagent: {memberConversation:D}",
-                engine.AgentIdentity(agentName, branch.AgentId), cancellationToken);
-            await engine.MoveRefAsync(root, $"refs/heads/{branch.BranchName}", commit, tip, cancellationToken);
-            await engine.ResetIndexAsync(root, cancellationToken);
-            var reference = GitEngine.CheckpointRef(branch.ConversationId, id);
-            await engine.CreateRefAsync(root, reference, commit, cancellationToken);
-            await Store.InsertCheckpointAsync(branch.OwnerUserId, new(id, branch.ConversationId, CodingCheckpointKind.Sync, runId, runSequence,
-                reference, commit, tree.TreeSha, TextBounds.BoundDiagnostic($"Merged subagent {handle}", CodingSchema.MaximumCheckpointLabelLength),
-                stats.FilesChanged, stats.Insertions, stats.Deletions, []), cancellationToken);
-        }
-        else await engine.ResetIndexAsync(root, cancellationToken); // Clears the cherry-pick's leftovers; nothing to commit.
-        await RecordMergedAsync(root, member, squash, cancellationToken);
-        await ClearSquashAsync(branch, cancellationToken);
+        var (_, stats) = await CommitSquashAsync(worktree, branch, member, $"Merge subagent {handle} ({member.BranchName})", runId, runSequence,
+            engine.AgentIdentity(agentName, branch.AgentId), cancellationToken);
+        await RecordMergedAsync(root, member, squash, CancellationToken.None);
+        await ClearSquashAsync(branch, CancellationToken.None);
         return new("completed", [], stats.FilesChanged == 0
             ? $"{branch.BranchName} already contained {handle}'s work; nothing was committed."
             : $"Merged {handle} into {branch.BranchName}: {stats.FilesChanged} file(s), +{stats.Insertions} -{stats.Deletions}. " +
               $"A later merge of {handle} brings only its new changes.");
     }
 
+    // The applied squash as one commit on the conversation's branch, recorded as a sync checkpoint (without a run when the user
+    // merged); no commit when it changed nothing. From the moment the branch moves it runs to its end: an edit or a rewind
+    // restores files to a recorded checkpoint, so an unrecorded merge would be taken out again.
+    private async Task<(string? Commit, GitDiffStats Stats)> CommitSquashAsync(CodingWorktree worktree, CodingBranch branch, CodingBranch member,
+        string subject, Guid? runId, int? runSequence, IReadOnlyDictionary<string, string> identity, CancellationToken cancellationToken)
+    {
+        var root = worktree.Root;
+        var tree = await engine.CaptureTreeAsync(root, worktree.ServerPath, cancellationToken);
+        var tip = await engine.HeadAsync(root, cancellationToken);
+        var tipTree = await engine.TreeOfAsync(root, tip, cancellationToken);
+        if (tree.TreeSha == tipTree)
+        {
+            await engine.ResetIndexAsync(root, cancellationToken); // Clears the cherry-pick's leftovers; nothing to commit.
+            return (null, GitDiffStats.Empty);
+        }
+        var stats = await engine.DiffStatsAsync(root, tipTree, tree.TreeSha, cancellationToken);
+        var id = Guid.NewGuid();
+        var commit = await engine.CommitTreeAsync(root, tree.TreeSha, [tip],
+            $"{subject}\n\n{stats.FilesChanged} file(s) changed, {stats.Insertions} insertion(s), {stats.Deletions} deletion(s)" +
+            (runId is { } run ? $".\n\nHarness-Run: {run:D}" : "; merged by the user.\n") +
+            $"\nHarness-Conversation: {branch.ConversationId:D}\nHarness-Checkpoint: {id:D}\nHarness-Subagent: {member.ConversationId:D}",
+            identity, cancellationToken);
+        await engine.MoveRefAsync(root, $"refs/heads/{branch.BranchName}", commit, tip, CancellationToken.None);
+        await engine.ResetIndexAsync(root, CancellationToken.None);
+        var reference = GitEngine.CheckpointRef(branch.ConversationId, id);
+        await engine.CreateRefAsync(root, reference, commit, CancellationToken.None);
+        await Store.InsertCheckpointAsync(branch.OwnerUserId, new(id, branch.ConversationId, CodingCheckpointKind.Sync, runId, runSequence,
+            reference, commit, tree.TreeSha,
+            TextBounds.BoundDiagnostic($"Merged subagent {member.BranchName[(member.BranchName.LastIndexOf('/') + 1)..]}", CodingSchema.MaximumCheckpointLabelLength),
+            stats.FilesChanged, stats.Insertions, stats.Deletions, []), CancellationToken.None);
+        return (commit, stats);
+    }
+
     // The member's merged state becomes the squash (kept by its ref), and its unmerged work is recorded again: the member may
     // have changed since the merge read it. A parked branch with nothing left unmerged is retired (archived, then deleted).
-    private async Task RecordMergedAsync(ExecRootDescriptor root, CodingBranch member, string? squash, CancellationToken cancellationToken)
+    private async Task RecordMergedAsync(ExecRootDescriptor root, CodingBranch member, string squash, CancellationToken cancellationToken)
     {
-        if (squash is null) return;
         await engine.SetRefAsync(root, SubagentWorktrees.SquashRef(member.ConversationId), squash, cancellationToken);
         await using (var ownerDb = await Store.ScopeAsync(member.OwnerUserId, cancellationToken))
         await using (var command = new NpgsqlCommand("""
@@ -529,7 +565,9 @@ internal sealed partial class CodingService
     /// <summary>
     /// The user's merge of a parked branch into its conversation (Coding inspector): refused while the conversation works
     /// (checked and claimed under its row lock, as a rewind), in Plan mode, or with uncommitted changes; a conflicting merge is undone and
-    /// refused (the agent resolves conflicts with git_sync). A clean merge is one commit on the conversation's branch.
+    /// refused (the agent resolves conflicts with git_sync). A clean merge is one commit on the conversation's branch, recorded
+    /// as a sync checkpoint without a run and handed to the upstream push queue. Once claimed it runs to its end whatever the
+    /// request does.
     /// </summary>
     internal async Task<CodingParkedMerge> MergeParkedAsync(Guid ownerUserId, Guid conversationId, Guid memberConversationId,
         CancellationToken cancellationToken)
@@ -541,58 +579,46 @@ internal sealed partial class CodingService
         var claim = await ClaimIdleBuildConversationAsync(ownerUserId, conversationId, "merge a parked branch", cancellationToken);
         try
         {
-            using var lease = await gates.EnterAsync(conversationId, cancellationToken);
-            branch = await Store.GetBranchAsync(ownerUserId, conversationId, cancellationToken) ?? branch;
+            var token = CancellationToken.None;
+            using var lease = await gates.EnterAsync(conversationId, token);
+            branch = await Store.GetBranchAsync(ownerUserId, conversationId, token) ?? branch;
             var worktree = Worktree(branch);
             var root = worktree.Root;
             var handle = member.BranchName[(member.BranchName.LastIndexOf('/') + 1)..];
             if (branch.SyncOperation is not null)
                 throw new CodingConflictException($"A {branch.SyncOperation} by git_sync is in progress in this conversation; the agent must finish it first.");
-            if (await engine.CurrentBranchAsync(root, cancellationToken) != $"refs/heads/{branch.BranchName}")
+            if (await engine.CurrentBranchAsync(root, token) != $"refs/heads/{branch.BranchName}")
                 throw new CodingConflictException($"The worktree is not on {branch.BranchName}.");
-            var current = await engine.CaptureTreeAsync(root, worktree.ServerPath, cancellationToken);
-            var head = await engine.HeadAsync(root, cancellationToken);
-            if (current.TreeSha != await engine.TreeOfAsync(root, head, cancellationToken))
+            var current = await engine.CaptureTreeAsync(root, worktree.ServerPath, token);
+            var head = await engine.HeadAsync(root, token);
+            if (current.TreeSha != await engine.TreeOfAsync(root, head, token))
                 throw new CodingConflictException("The conversation has uncommitted changes (they are committed when its turn ends); merge after that.");
-            var squashed = await SquashedCommitAsync(ownerUserId, member.ConversationId, cancellationToken);
-            var (tree, tip, _) = await MemberStateAsync(member, root, cancellationToken);
+            var squashed = await SquashedCommitAsync(ownerUserId, member.ConversationId, token);
+            var (tree, tip, _) = await MemberStateAsync(member, root, token);
             var mergeBase = squashed ?? member.BaseCommit;
-            if (tree == await engine.TreeOfAsync(root, mergeBase, cancellationToken))
+            if (tree == await engine.TreeOfAsync(root, mergeBase, token))
             {
-                await RetireParkedAsync(member, cancellationToken);
+                await RetireParkedAsync(member, token);
                 return new("up_to_date", null, GitDiffStats.Empty);
             }
             var squash = await engine.CommitTreeAsync(root, tree, [mergeBase, tip],
-                $"Squash of subagent {handle} ({member.BranchName})", engine.HarnessIdentity(), cancellationToken);
-            var outcome = await engine.ApplySquashAsync(root, squash, engine.HarnessIdentity(), cancellationToken);
-            if (outcome.Status == "conflicts")
-            {
-                await engine.AbortSquashAsync(root, CancellationToken.None);
-                throw new CodingMergeConflictException(outcome.Conflicts, handle);
-            }
-            string? commit = null;
-            var stats = GitDiffStats.Empty;
+                $"Squash of subagent {handle} ({member.BranchName})", engine.HarnessIdentity(), token);
+            string? commit;
+            GitDiffStats stats;
             try
             {
-                var merged = await engine.CaptureTreeAsync(root, worktree.ServerPath, cancellationToken);
-                var headTree = await engine.TreeOfAsync(root, head, cancellationToken);
-                if (merged.TreeSha != headTree)
-                {
-                    stats = await engine.DiffStatsAsync(root, headTree, merged.TreeSha, cancellationToken);
-                    commit = await engine.CommitTreeAsync(root, merged.TreeSha, [head],
-                        $"Merge parked subagent branch {handle}\n\n{stats.FilesChanged} file(s) changed, {stats.Insertions} insertion(s), " +
-                        $"{stats.Deletions} deletion(s); merged by the user.\n\nHarness-Conversation: {conversationId:D}\nHarness-Subagent: {member.ConversationId:D}",
-                        engine.HarnessIdentity(), cancellationToken);
-                    await engine.MoveRefAsync(root, $"refs/heads/{branch.BranchName}", commit, head, cancellationToken);
-                }
-                await engine.ResetIndexAsync(root, cancellationToken);
+                var outcome = await engine.ApplySquashAsync(root, squash, engine.HarnessIdentity(), token);
+                if (outcome.Status == "conflicts") throw new CodingMergeConflictException(outcome.Conflicts, handle);
+                (commit, stats) = await CommitSquashAsync(worktree, branch, member, $"Merge parked subagent branch {handle}", null, null,
+                    engine.HarnessIdentity(), token);
             }
-            catch (Exception) when (commit is null)
+            catch (Exception failure)
             {
-                await engine.AbortSquashAsync(root, CancellationToken.None);
+                await UndoSquashAsync(root, head, failure);
                 throw;
             }
-            await RecordMergedAsync(root, member, squash, cancellationToken);
+            await RecordMergedAsync(root, member, squash, token);
+            if (commit is not null) await QueueMovedTipAsync(branch, token);
             Notify(ownerUserId, conversationId);
             return new(commit is null ? "up_to_date" : "merged", commit, stats);
         }
@@ -612,36 +638,47 @@ internal sealed partial class CodingService
     // ---- Branch maintenance (CodingMaintenance.ReconcileAsync) ----
 
     /// <summary>
-    /// Before a retired member's worktree is removed: an abandoned branch that was not discarded is checked once more and
-    /// parked instead when it still holds unmerged work (retirement read a record; this reads git). Returns the status to
-    /// apply (parked or abandoned). A parked branch's uncommitted worktree content is committed to it first, so removing the
-    /// directory loses nothing. The caller holds the member's git lane and its worktree claim.
+    /// Before a worktree is removed: a member's abandoned branch that was not discarded is checked once more and parked
+    /// instead when it still holds unmerged work (retirement read a record; this reads git). Returns the status to apply and
+    /// the commit to archive (null when the branch is gone and no worktree is left): the branch tip, or, when the worktree
+    /// holds something no commit of the branch has (files edited in a terminal, by a background command or in a turn whose
+    /// commit failed), a commit of it on top, which a member's branch also moves to. The caller holds the conversation's git
+    /// lane and its worktree claim, and archives before it removes anything.
     /// </summary>
-    internal async Task<string> SettleMemberWorktreeAsync(CodingBranch member, bool discarded, CancellationToken cancellationToken)
+    internal async Task<(string Status, string? Archive)> SettleWorktreeAsync(CodingBranch branch, bool discarded,
+        CancellationToken cancellationToken)
     {
-        if (member.WorktreeState is "removed" or "pending" || (member.Status == "abandoned" && discarded)) return member.Status;
-        var worktree = Worktree(member);
+        var project = branch.ProjectRoot.IfRunning();
+        var tip = await engine.ResolveAsync(project, $"refs/heads/{branch.BranchName}^{{commit}}", cancellationToken);
+        var worktree = Worktree(branch) with { Passive = true };
         var root = worktree.Root;
-        var captured = await engine.CaptureTreeAsync(root, worktree.ServerPath, cancellationToken);
-        var tip = await engine.HeadAsync(root, cancellationToken);
-        var status = member.Status;
-        if (status == "abandoned")
+        var exists = branch.WorktreeState != "pending" && Directory.Exists(worktree.ServerPath);
+        if (discarded || tip is null && !exists) return (branch.Status, tip);
+        var head = exists ? await engine.ResolveAsync(root, "HEAD^{commit}", cancellationToken) : tip;
+        var captured = exists ? await engine.CaptureTreeAsync(root, worktree.ServerPath, cancellationToken, readHead: head is not null) : null;
+        var tree = captured?.TreeSha ?? await engine.TreeOfAsync(project, tip!, cancellationToken);
+        var status = branch.Status;
+        if (branch.IsMember && status == "abandoned" && (head ?? tip) is { } work)
         {
-            var unmerged = await UnmergedAsync(root, member, await SquashedCommitAsync(member.OwnerUserId, member.ConversationId,
-                cancellationToken), captured.TreeSha, tip, cancellationToken);
-            if (unmerged is null) return status;
-            status = "parked";
-            await ParkAsync(member, unmerged, cancellationToken);
+            var unmerged = await UnmergedAsync(exists ? root : project, branch,
+                await SquashedCommitAsync(branch.OwnerUserId, branch.ConversationId, cancellationToken), tree, work, cancellationToken);
+            if (unmerged is not null)
+            {
+                status = "parked";
+                await ParkAsync(branch, unmerged, cancellationToken);
+            }
         }
-        if (captured.TreeSha != await engine.TreeOfAsync(root, tip, cancellationToken)
-            && await engine.CurrentBranchAsync(root, cancellationToken) == $"refs/heads/{member.BranchName}")
-        {
-            var commit = await engine.CommitTreeAsync(root, captured.TreeSha, [tip],
-                "Harness: uncommitted work at the subagent's retirement\n\nHarness-Conversation: " + member.ConversationId.ToString("D"),
-                engine.HarnessIdentity(), cancellationToken);
-            await engine.MoveRefAsync(root, $"refs/heads/{member.BranchName}", commit, tip, cancellationToken);
-        }
-        return status;
+        if (captured is null || head is not null && tip is not null && tree == await engine.TreeOfAsync(root, head, cancellationToken)
+            && (head == tip || await engine.IsAncestorAsync(root, head, tip, cancellationToken)))
+            return (status, tip);
+        var omitted = captured.OmittedFiles.Count == 0 ? "" : TextBounds.BoundDiagnostic(
+            $"\n\nToo large to keep: {string.Join(", ", captured.OmittedFiles)}", 4_000);
+        var commit = await engine.CommitTreeAsync(root, tree, [.. new[] { tip, head }.OfType<string>().Distinct()],
+            $"Harness: uncommitted work when the worktree was removed{omitted}\n\nHarness-Conversation: {branch.ConversationId:D}",
+            engine.HarnessIdentity(), cancellationToken);
+        if (branch.IsMember && head is not null && head == tip)
+            await engine.MoveRefAsync(root, $"refs/heads/{branch.BranchName}", commit, tip, cancellationToken);
+        return (status, commit);
     }
 
     // An abandoned (not discarded) member branch that still holds unmerged work is parked, and its parent told once.

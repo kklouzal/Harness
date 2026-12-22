@@ -2,9 +2,9 @@
 // for, folding the sparse series by the provider and kind filters, chart scales, and how tokens, money and rates read.
 // `null` in the contract means "unknown", never zero; the helpers here keep that distinction.
 
-export type UsageKind = 'user' | 'system'
+type UsageKind = 'user' | 'system'
 export type UsageBucket = 'hour' | 'day' | 'week'
-export type UsageOutcome = 'succeeded' | 'failed' | 'cancelled'
+type UsageOutcome = 'succeeded' | 'failed' | 'cancelled'
 
 export type UsageTotals = {
   calls: number
@@ -53,7 +53,7 @@ export type UsageCall = {
   costUsd: number | null
 }
 
-export type ProviderPrices = { inputPerMillion: number; cachedInputPerMillion: number; cacheWriteInputPerMillion: number; outputPerMillion: number }
+type ProviderPrices = { inputPerMillion: number; cachedInputPerMillion: number; cacheWriteInputPerMillion: number; outputPerMillion: number }
 
 export type ProviderPricingRow = {
   providerId: string
@@ -121,12 +121,12 @@ export const rangePresets = [
 
 export type RangePresetId = typeof rangePresets[number]['id']
 export type UsageRangeChoice = { kind: 'preset'; preset: RangePresetId } | { kind: 'custom'; fromDate: string; toDate: string }
-export type UsageRange = { from: Date; to: Date }
+type UsageRange = { from: Date; to: Date }
 
 const HOUR_MS = 3_600_000
 const DAY_MS = 86_400_000
 /** The contract's span limits: hour buckets up to 7 days, day buckets up to 400, and no range longer than 400 days. */
-export const MAX_SPAN_DAYS = 400
+const MAX_SPAN_DAYS = 400
 
 export const bucketMs: Readonly<Record<UsageBucket, number>> = { hour: HOUR_MS, day: DAY_MS, week: 7 * DAY_MS }
 
@@ -211,7 +211,7 @@ export const cachedShare = (totals: Pick<UsageTotals, 'inputTokens' | 'cachedInp
   totals.inputTokens > 0 ? totals.cachedInputTokens / totals.inputTokens : null
 
 /** Calls that neither failed nor were cancelled. */
-export const succeededCalls = (totals: UsageTotals): number => totals.calls - totals.failedCalls - totals.cancelledCalls
+const succeededCalls = (totals: UsageTotals): number => totals.calls - totals.failedCalls - totals.cancelledCalls
 
 /** Two aggregates of the same measure as one: extremes of both, the mean weighted by count. */
 export function mergeStats(left: UsageStat | null, right: UsageStat | null): UsageStat | null {
@@ -234,7 +234,7 @@ export type UsageFilter = { providerId: string | null; kind: KindFilter }
 const matches = (row: { providerId: string; kind: UsageKind }, filter: UsageFilter): boolean =>
   (filter.providerId === null || row.providerId === filter.providerId) && (filter.kind === 'all' || row.kind === filter.kind)
 
-export type UsagePoint = UsageTotals & Rates & { start: number }
+type UsagePoint = UsageTotals & Rates & { start: number }
 
 function foldRows(rows: readonly UsageSeriesRow[]): UsageTotals & Rates {
   const folded: UsageTotals & Rates = { ...emptyTotals(), prefillTps: null, decodeTps: null, ttftMs: null }
@@ -267,7 +267,7 @@ export function filteredTotals(series: readonly UsageSeriesRow[], filter: UsageF
   return foldRows(series.filter((row) => matches(row, filter)))
 }
 
-export type ProviderSummary = UsageTotals & Rates & { providerId: string; providerName: string; providerType: string; models: string[] }
+type ProviderSummary = UsageTotals & Rates & { providerId: string; providerName: string; providerType: string; models: string[] }
 
 /** One row per provider for what the kind filter keeps (from the series, which carries the kind), named from the
  * report's provider rows; busiest first. */
@@ -403,7 +403,7 @@ export function sortUsers(rows: readonly UsageUserRow[], key: UserSortKey, desce
 
 // ---- Pricing ----
 
-export const MAX_PRICE_PER_MILLION = 1_000_000
+const MAX_PRICE_PER_MILLION = 1_000_000
 
 export type PricingDraft = { inputPerMillion: string; cachedInputPerMillion: string; cacheWriteInputPerMillion: string; outputPerMillion: string }
 
@@ -468,10 +468,12 @@ export function formatRate(value: number, locale?: string): string {
 
 /** A duration: milliseconds under a second, seconds under a minute, then minutes and seconds. */
 export function formatDuration(ms: number, locale?: string): string {
-  if (ms < 1000) return `${Math.round(ms).toLocaleString(locale)} ms`
-  if (ms < 60_000) return `${(ms / 1000).toLocaleString(locale, { maximumFractionDigits: 1 })} s`
-  const minutes = Math.floor(ms / 60_000)
-  return `${minutes} min ${Math.round((ms % 60_000) / 1000)} s`
+  // Rounded before the unit is chosen, so a value just under a whole unit reads "1 s" or "2 min 0 s", never "1,000 ms" or "1 min 60 s".
+  const milliseconds = Math.round(ms)
+  if (milliseconds < 1000) return `${milliseconds.toLocaleString(locale)} ms`
+  if (milliseconds < 59_950) return `${(milliseconds / 1000).toLocaleString(locale, { maximumFractionDigits: 1 })} s`
+  const seconds = Math.round(milliseconds / 1000)
+  return `${Math.floor(seconds / 60)} min ${seconds % 60} s`
 }
 
 export const formatShare = (share: number | null, locale?: string): string =>

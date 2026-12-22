@@ -1117,7 +1117,7 @@ After restart, cancel an `accepted` operation that never reached `started` witho
 
 Define the digest over method, normalized JSON arguments, run/desktop ownership, and execution settings using a deterministic serializer. Session routing metadata is handled separately; this digest is for conflict detection, not a cryptographic authentication substitute.
 
-An artifact upload's `write_begin` and `write_end` are effectful, and the device journals them, but Harness keeps no row for them. A row exists to stop a retry becoming a second effect, and these cannot be retried into one: a transfer has one UUID, the device forgets it at `write_end`, and a repeat of the tool call starts a new transfer that a file already there refuses, or its expected digest does. An unanswered `write_end` is asked about by `call.inspect`, on the same connection or after a reconnect, and otherwise is `outcome_unknown` like any other call. The publish itself is atomic, so a file is either whole or absent.
+An artifact upload's `write_begin` and `write_end` are effectful, and the device journals them, but Harness keeps no row for them. A row exists to stop a retry becoming a second effect, and these cannot be retried into one: a transfer has one UUID, the device forgets it at `write_end`, and a repeat of the tool call starts a new transfer that a file already there refuses, or its expected digest does. An unanswered `write_end` is asked about by `call.inspect`, on the same connection or after a reconnect, and otherwise is `outcome_unknown` like any other call. An upload that ended before its `write_end` was sent wrote nothing, and its error says so. The publish itself is atomic, so a file is either whole or absent.
 
 There is a crash window between an external effect and recording its result. This design provides duplicate suppression with explicit uncertainty, not exactly-once side effects, which matches `docs/architecture.md`.
 
@@ -1323,7 +1323,9 @@ Binary offsets and acknowledgment `next_offset` values are absolute offsets with
 
 Abandon transfer instances on disconnect. Retained immutable artifacts can be read again by offset through a newly authenticated connection. A connection too slow to satisfy liveness fails through the ordinary reconnect policy.
 
-Do not base64-wrap a whole video in a control message. Do not allocate memory based on an unbounded declared length. Streaming must tolerate a slow consumer and disk exhaustion without hanging the control plane.
+Do not base64-wrap a whole video in a control message. Do not allocate memory based on an unbounded declared length. Streaming must tolerate a slow consumer and disk exhaustion without hanging the control plane. A chunk the device's disk refuses is acknowledged like any other, its temporary file goes at once, and `write_end` answers `file_io_error`: one full disk fails one upload, not the connection and every job on it.
+
+An upload cancelled part-way is aborted with `artifact.write_abort`, and none of its chunks still queued on Harness is sent after that.
 
 Clean up expired artifacts and enforce the total quota. Artifact read failures after expiry must not restart the operation that created the artifact.
 
@@ -1511,7 +1513,7 @@ These two routes use HTTPS rather than the WSS protocol, and their shape is **fr
 1. Check at connect and every 6 hours. `welcome` also carries the offer, so a Harness release is noticed on the reconnect it causes.
 2. If the offered version differs from the installed one and is not locally marked bad, download in the background to a staging directory, with bounded disk use, resumable by range and counted separately from the artifact quota. Reject a digest, size or platform mismatch.
 3. Write the payload into a new versioned slot under the install directory, and make it runnable.
-4. Wait for idle: no managed jobs, no desktop owner, no recording, for 60 seconds. If the device stays busy for 2 hours after download, enter **Update draining**: reject new work with a retryable `device_updating`, and let current work finish within its own limits (a managed job runs at most 1 hour).
+4. Wait for idle: no managed jobs, no desktop owner, no recording, no artifact on its way in or out, for 60 seconds. If the device stays busy for 2 hours after download, enter **Update draining**: reject new work with a retryable `device_updating`, and let current work finish within its own limits (a managed job runs at most 1 hour; an upload under way may still publish).
 5. Set the pending version, start the launcher, and exit normally under the section 12.4 steps.
 6. The launcher starts the pending version and waits up to 120 seconds for its authenticated `Connected` report. Success: the pending version becomes current, and the old one is kept as previous. Failure, crash, or timeout: the launcher restores the previous version, marks the new one bad, and the device reports `update_failed` with the reason once connected.
 
@@ -1522,6 +1524,7 @@ A Harness outage must not cause a false rollback. The new version reports health
 **Rules:**
 
 - A stopped companion does not update. Exit stays Exit, and a later launch applies any pending update once connected and idle.
+- A version that is ready but that Harness no longer offers is not installed, and a drain for it ends.
 - An update never interrupts running work except under draining's rule above.
 - Upgrade preserves device ID, local key, enrollment, trust generation, and the enrolling user's startup choice.
 - Each OS user on a machine has their own install and updates independently.

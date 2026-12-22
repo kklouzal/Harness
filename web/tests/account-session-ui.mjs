@@ -45,8 +45,9 @@ function createServer() {
     takenCloakUserIds: ['ffffffffffffffffffffffffffffffff'],
     mail: { configured: false, host: null, port: null, username: null, hasPassword: false, fromAddress: null },
     mailTests: [],
-    // Web Push: unconfigured unless a check turns it on; `tests` counts test pushes asked of the fixture.
-    push: { available: false, tests: 0 },
+    // Web Push: unconfigured unless a check turns it on; `tests` counts test pushes asked of the fixture and `saved`
+    // holds each saved subscription.
+    push: { available: false, tests: 0, saved: [] },
     log: [],
     bootstrapHttps: null,
     pendingAntiforgeryFailure: false,
@@ -195,7 +196,8 @@ async function handle(server, route, labels) {
   if (pathname === '/api/health/ready') return reply({ status: 'ready', database: 'ready' })
   if (pathname === '/api/push/configuration' && server.push.failRead) return reply({ error: 'Notification fixture offline.' }, 503)
   if (pathname === '/api/push/configuration') return reply({ available: server.push.available, publicKey: server.push.available ? pushPublicKey : null, reminderSeconds: 900, secureContextRequired: true })
-  if (pathname === '/api/push/subscriptions' && method === 'POST') return reply({ id: pushSubscriptionId })
+  if (pathname === '/api/push/subscriptions' && method === 'POST' && server.push.failSave) return reply({ error: 'Subscription fixture offline.' }, 503)
+  if (pathname === '/api/push/subscriptions' && method === 'POST') { server.push.saved.push(request.postDataJSON()); return reply({ id: pushSubscriptionId }) }
   // The first test push is accepted; by the next, the push service has forgotten the subscription and the server removed it.
   if (pathname === `/api/push/subscriptions/${pushSubscriptionId}/test`) return (server.push.tests += 1) === 1 ? empty()
     : reply({ error: 'This browser’s notification subscription has expired. Enable desktop notifications again.', code: 'subscription_expired' }, 410)
@@ -211,7 +213,7 @@ async function handle(server, route, labels) {
     return reply({ cloakUserId: value })
   }
   if (pathname === '/api/account/profile') {
-    server.account.displayName = request.postDataJSON().displayName
+    server.account.displayName = request.postDataJSON().displayName.trim()
     return empty()
   }
   if (pathname === '/api/account/password' && method === 'POST')
@@ -235,7 +237,14 @@ async function handle(server, route, labels) {
   if (pathname === '/api/devices/ssh') return reply({ available: true, unavailableReason: null, keys: [], hosts: [] })
   // Administrator routes below.
   if (pathname === '/api/admin/accounts' && method === 'GET' && server.listDelay) await new Promise((resolve) => setTimeout(resolve, server.listDelay))
-  if (pathname === '/api/admin/accounts' && method === 'GET') return reply([{ ...managedRow({ id: accounts.alice.id, username: 'alice', displayName: 'Alice Example', role: 'Administrator', state: 'active', activatedAt: stamp }) }, ...server.managed, ...(server.removed ?? [])])
+  if (pathname === '/api/admin/accounts' && method === 'GET') {
+    const rows = [{ ...managedRow({ id: accounts.alice.id, username: 'alice', displayName: 'Alice Example', role: 'Administrator', state: 'active', activatedAt: stamp }) }, ...server.managed, ...(server.removed ?? [])]
+    // Read before the hold: a late answer says what was true when it was asked.
+    const held = server.holdList
+    server.holdList = null
+    if (held) await held
+    return reply(rows)
+  }
   if (pathname === '/api/admin/accounts' && method === 'POST') {
     if (server.freshRequired && !server.fresh) return reply({ error: 'Confirm your password to continue.', code: 'fresh_authentication_required' }, 403)
     const { username } = request.postDataJSON()
@@ -309,12 +318,13 @@ const app = await webAppBuild('harness-account-session-'), { output } = app
  * request grants. Headless Chromium has no push service, so the real one cannot subscribe.
  */
 function pushStandIn() {
-  const stored = '__fixture-push-key'
+  const stored = '__fixture-push-key', issued = '__fixture-push-endpoints'
   const bytes = (text) => Uint8Array.from(atob(text), (character) => character.charCodeAt(0))
+  const endpoint = () => `https://push.fixture.invalid/endpoint-${localStorage.getItem(issued)}`
   const subscription = (key) => ({
-    endpoint: 'https://push.fixture.invalid/endpoint-1', expirationTime: null,
+    endpoint: endpoint(), expirationTime: null,
     options: { userVisibleOnly: true, applicationServerKey: bytes(key).buffer },
-    toJSON: () => ({ endpoint: 'https://push.fixture.invalid/endpoint-1', expirationTime: null, keys: { p256dh: 'fixture-p256dh', auth: 'fixture-auth' } }),
+    toJSON: () => ({ endpoint: endpoint(), expirationTime: null, keys: { p256dh: 'fixture-p256dh', auth: 'fixture-auth' } }),
     unsubscribe: async () => { localStorage.removeItem(stored); return true },
   })
   const registration = {
@@ -327,6 +337,7 @@ function pushStandIn() {
       subscribe: async ({ applicationServerKey }) => {
         const key = btoa(String.fromCharCode(...new Uint8Array(applicationServerKey.buffer ?? applicationServerKey)))
         localStorage.setItem(stored, key)
+        localStorage.setItem(issued, String(Number(localStorage.getItem(issued)) + 1))
         return subscription(key)
       },
     },
@@ -872,6 +883,23 @@ try {
     // Nothing is left settling, so the rereads stop.
     await first.waitForTimeout(6_000)
     assert.equal(listReads(), hiddenReads + 1, 'no list reads once nothing settles')
+    // A reread that was asked before an account was created answers after it: the new account stays listed.
+    let answer
+    const managed = server.managed
+    server.managed = []
+    server.holdList = new Promise((resolve) => { answer = resolve })
+    await visibility(true)
+    await Promise.all([first.waitForRequest((request) => new URL(request.url()).pathname === '/api/admin/accounts'), visibility(false)])
+    await first.getByRole('region', { name: 'Create an account' }).getByLabel('Username').fill('dora')
+    await first.getByRole('button', { name: 'Create account' }).click()
+    const created = first.locator('.accounts-row[data-username="dora"]')
+    await created.waitFor()
+    const late = first.waitForResponse((response) => new URL(response.url()).pathname === '/api/admin/accounts' && response.request().method() === 'GET')
+    answer()
+    await (await late).finished()
+    await first.waitForTimeout(300)
+    assert.equal(await created.count(), 1, 'a late list does not take the new account away')
+    server.managed = managed
     await first.evaluate(() => { delete document.hidden })
   })
 
@@ -906,7 +934,7 @@ try {
 
   await check('an antiforgery refusal refreshes the token, tells the person, and retries nothing', async () => {
     await nav(first, 'Account').click()
-    await first.getByLabel('Display name').fill('Alice Renamed')
+    await first.getByLabel('Display name').fill('Alice Renamed ')
     const puts = () => server.log.filter((entry) => entry.pathname === '/api/account/profile').length
     const before = puts()
     server.pendingAntiforgeryFailure = true
@@ -919,6 +947,8 @@ try {
     await first.getByText('Display name saved.').waitFor()
     // Save name has nothing left to save and is disabled: focus goes to the form's field, not to the top of the page.
     await focusOn(first, 'Display name')
+    assert.equal(await first.getByLabel('Display name').inputValue(), 'Alice Renamed', 'The field follows the saved name, which the server trims')
+    assert.equal(await first.getByRole('button', { name: 'Save name' }).isDisabled(), true)
     assert.equal(server.log.filter((entry) => entry.pathname === '/api/account/profile').at(-1).antiforgery, server.token)
     assert.equal(await first.locator('.status-list').getByText('Alice Renamed').count(), 1, 'The shell follows without a remount')
   })
@@ -1109,9 +1139,21 @@ try {
     // Disable takes both actions away again.
     await page.keyboard.press('Enter')
     await card.getByText('Enabled in this browser').waitFor()
+    // The push service forgot endpoints 1 and 2: enabling again asks the browser for another one each time.
+    assert.deepEqual([...new Set(server.push.saved.map((saved) => saved.endpoint))], [1, 2, 3].map((number) => `https://push.fixture.invalid/endpoint-${number}`))
     // Enable hands focus on a frame after its buttons appear. A press before that starts a request under the hand-off,
     // which then finds every button disabled and settles on the card: no person presses within that frame.
     await focusOn(page, 'Send test notification')
+    // A choice the server did not take is not shown as made.
+    const failed = card.getByLabel('A turn fails or is cancelled')
+    server.push.failSave = true
+    await press(failed, 'Space')
+    await card.getByText('Subscription fixture offline.').waitFor()
+    assert.equal(await failed.isChecked(), true)
+    server.push.failSave = false
+    await card.getByRole('button', { name: 'Check notification settings again' }).click()
+    await card.getByText('Enabled in this browser').waitFor()
+    assert.equal(await failed.isChecked(), true)
     await press(card.getByRole('button', { name: 'Disable desktop notifications' }))
     await card.getByText('Desktop notifications disabled for this browser.').waitFor()
     await focusOn(page, 'Enable desktop notifications')

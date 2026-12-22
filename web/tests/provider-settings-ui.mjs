@@ -468,6 +468,19 @@ try {
       assert.equal(await page.getByRole('form', { name: 'Edit provider' }).getByLabel('Name', { exact: true }).inputValue(), 'New speech')
       assert.equal(await railCard(page, 'New speech').getAttribute('class'), 'provider-rail-card selected')
     })
+    await check('a role button and the order arrows keep the keyboard focus across their request', async () => {
+      const focused = () => page.evaluate(() => document.activeElement?.getAttribute('aria-label') ?? document.activeElement?.textContent)
+      await page.getByRole('button', { name: 'Set STT default', exact: true }).focus()
+      await page.keyboard.press('Enter')
+      await page.getByRole('button', { name: 'Clear STT default', exact: true }).waitFor()
+      await page.waitForFunction(() => document.activeElement?.textContent === 'Clear STT default')
+      const up = page.getByRole('button', { name: 'Move New speech up', exact: true })
+      await up.focus()
+      await page.keyboard.press('Enter')
+      await page.getByRole('status').filter({ hasText: 'Provider order saved.' }).waitFor()
+      await page.waitForFunction(() => document.activeElement !== document.body)
+      assert.equal(await focused(), 'Move New speech up')
+    })
     assert.deepEqual(state.errors, [])
     await context.close()
   }
@@ -486,10 +499,12 @@ try {
       assert.equal(await discard.isDisabled(), true)
       await page.locator('#settings-foreground-exec-seconds').fill('30')
       assert.equal(await save.isDisabled(), false)
+      const field = await page.locator('#settings-foreground-exec-seconds').elementHandle()
       await discard.click()
-      await page.locator('#settings-foreground-exec-seconds').waitFor()
-      assert.equal(await page.locator('#settings-foreground-exec-seconds').inputValue(), '900')
+      await page.waitForFunction(() => document.querySelector('#settings-foreground-exec-seconds')?.value === '900')
+      assert.equal(await field.evaluate(element => element.isConnected), true, 'the form stays shown while the saved values are read')
       assert.equal(await save.isDisabled(), true)
+      await page.waitForFunction(() => document.activeElement?.id === 'runtime-actions')
       assert.equal(state.writes.length, 0)
     })
     await check('device capture retention is a runtime setting with its range', async () => {
@@ -503,6 +518,7 @@ try {
       await page.getByRole('status').filter({ hasText: 'Saved. New provider calls' }).waitFor()
       assert.equal(state.writes.at(-1).body.deviceCaptureRetentionDays, 30)
       assert.equal(state.settings.deviceCaptureRetentionDays, 30)
+      await page.waitForFunction(() => document.activeElement?.id === 'runtime-actions')
     })
     await check('a section switch asks before it drops a form’s edits, and only then', async () => {
       const section = (name) => page.getByRole('navigation', { name: 'Settings sections' }).getByRole('button', { name })
@@ -621,6 +637,14 @@ try {
       assert.equal(await page.evaluate(() => document.activeElement.id), 'personal-provider-default')
       assert.equal(state.personalDefault, null)
       assert.equal(state.writes.at(-1).body.model, 'gpt-codex')
+    })
+    await check('a configuration removed elsewhere while it is edited leaves the others editable', async () => {
+      await card.getByRole('button', { name: 'Edit Extra' }).click()
+      await card.getByRole('form', { name: 'Edit Extra' }).getByLabel('Name', { exact: true }).fill('Unsaved')
+      state.configurations = state.configurations.filter((item) => item.name !== 'Extra')
+      await card.getByRole('button', { name: 'Check now' }).click()
+      await card.getByRole('form', { name: 'Edit Extra' }).waitFor({ state: 'detached' })
+      assert.equal(await card.getByRole('button', { name: 'Edit Codex deep' }).isEnabled(), true)
     })
     await check('sign-out names retained feedback and provider drafts without showing their contents', async () => {
       const writes = state.writes.length

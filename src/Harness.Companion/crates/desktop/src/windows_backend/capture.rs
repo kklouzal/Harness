@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection, DEVMODEW, DIB_RGB_COLORS, DeleteDC, DeleteObject, ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsExW, GetDC, GetMonitorInfoW, HBITMAP, HDC,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection, DEVMODEW, DIB_RGB_COLORS, DeleteDC, DeleteObject, ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsExW, GdiFlush, GetDC, GetMonitorInfoW, HBITMAP, HDC,
     HMONITOR, MONITORINFOEXW, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -140,7 +140,11 @@ impl CaptureState {
                 self.outputs.remove(&display.id);
                 Err(secure_desktop_failure())
             }
-            Err(error) => Err(unavailable(error)),
+            Err(error) => {
+                // After a driver reset or update this duplication never works again; the next capture creates another.
+                self.outputs.remove(&display.id);
+                Err(unavailable(error))
+            }
         }
     }
 }
@@ -349,8 +353,11 @@ fn gdi_capture(x: i32, y: i32, width: i32, height: i32) -> Result<Vec<u8>, Deskt
     unsafe { BitBlt(canvas.dc, 0, 0, width, height, Some(canvas.screen), x, y, SRCCOPY | CAPTUREBLT) }
         .map_err(|error| DesktopError::Failed { code: errors::NO_INTERACTIVE_DESKTOP, message: format!("the screen cannot be read: {error}") })?;
     let stride = width as usize * 4;
-    // SAFETY: the DIB holds `height` rows of `stride` bytes, and GDI has finished writing.
-    let source = unsafe { std::slice::from_raw_parts(canvas.bits, stride * height as usize) };
+    // SAFETY: the DIB holds `height` rows of `stride` bytes, and the flush has GDI finish writing.
+    let source = unsafe {
+        let _ = GdiFlush();
+        std::slice::from_raw_parts(canvas.bits, stride * height as usize)
+    };
     let mut rgba = bgra_rows_to_rgba(source, stride, width as usize, height as usize);
     overlay_cursor(&mut rgba, x, y, width, height);
     Ok(rgba)
@@ -402,6 +409,11 @@ fn overlay_cursor(rgba: &mut [u8], x: i32, y: i32, width: i32, height: i32) {
     if unsafe { DrawIconEx(canvas.dc, 0, 0, HICON(info.hCursor.0), 0, 0, 0, None, DI_NORMAL) }.is_err() {
         return;
     }
+    // SAFETY: as above, taken again because GDI wrote through its own pointer, and has finished after the flush.
+    let bits = unsafe {
+        let _ = GdiFlush();
+        std::slice::from_raw_parts(canvas.bits, side * side * 4)
+    };
     for row in 0..CURSOR_AREA {
         for column in 0..CURSOR_AREA {
             if let Some(to) = visible(row, column) {

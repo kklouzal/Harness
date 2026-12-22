@@ -161,7 +161,14 @@ public sealed partial class RunWorkerPostgreSqlTests
             var runtimes = new TestOwnerRuntimes(native: worker.Client);
             var adapter = NativeAdapters.Codex(runtimes);
             await rig.SqlAsync("UPDATE conversations SET default_node_id=@device WHERE id=@conversation");
-            rig.Router.OnCall = (call, _) => FakeDeviceRouter.Ok(call, new { status = "completed", stdout = "from the device", stderr = "", exitCode = 0 });
+            rig.Router.OnCall = (call, _) => call.Method switch
+            {
+                CompanionProtocol.Methods.ProcessStart => FakeDeviceRouter.Ok(call, new CompanionStartResult("job-1", 7)),
+                CompanionProtocol.Methods.ProcessInspect => FakeDeviceRouter.Ok(call, new CompanionInspectResult("exited", 0, null, null,
+                    ((CompanionInspectParams)call.Params!).StdoutOffset is > 0 and var read ? Stream("", read) : Stream("from the device"), Stream(""),
+                    "2026-11-02T18:00:00Z", "2026-11-02T18:00:01Z")),
+                _ => FakeDeviceRouter.Ok(call, new { })
+            };
             worker.ScriptCodexToolCalls((ExecTool.Name, new { command = "uname" }));
             var harnessRuntime = new RecordingExecRuntime(rig.Workspaces);
             var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
@@ -172,7 +179,9 @@ public sealed partial class RunWorkerPostgreSqlTests
                 runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(100));
 
             Assert.Equal(0, harnessRuntime.CallCount);
-            Assert.Single(rig.Router.Calls);
+            Assert.Single(rig.Router.Calls, call => call.Method == CompanionProtocol.Methods.ProcessStart);
+            Assert.Contains("from the device", Assert.Single(await ReadToolExecutions(rig.Fixture.ConnectionString, rig.Fixture.RunId)).ProviderResultContent, StringComparison.Ordinal);
+            Assert.Contains("from the device", File.ReadAllText(worker.CodexRequestLog), StringComparison.Ordinal);
             Assert.All(runtimes.Acquired, item => Assert.Equal(OwnerRuntimePurpose.Native, item.Purpose));
             Assert.NotEmpty(runtimes.Acquired);
         }

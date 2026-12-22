@@ -25,6 +25,7 @@ import {
 import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
 import { formatDateTime } from './dateTime.ts'
+import { keepFocusInSection, keepingFocus } from './focusRestore.ts'
 
 const when = (timestamp: string) => formatDateTime(timestamp)
 
@@ -78,7 +79,7 @@ export function LanguagePackSettings({ agents, request = api }: { agents: readon
     }
   }
 
-  async function change(pack: LanguagePack, kind: 'install' | 'uninstall') {
+  const change = keepingFocus(async (pack: LanguagePack, kind: 'install' | 'uninstall') => {
     const signal = lifetime.current?.signal
     if (!signal || mutationBusy.current) return
     mutationBusy.current = true
@@ -102,7 +103,7 @@ export function LanguagePackSettings({ agents, request = api }: { agents: readon
     } finally {
       if (!signal.aborted) { mutationBusy.current = false; setPending(null) }
     }
-  }
+  })
 
   useEffect(() => {
     const controller = new AbortController()
@@ -130,7 +131,7 @@ export function LanguagePackSettings({ agents, request = api }: { agents: readon
     <section aria-labelledby="language-packs-title" className={workspaceClasses.surface} aria-busy={loading}>
       <WorkspaceSurfaceHeader description="Installed once for every agent; workspace language tools load them from the shared tools volume."
         meta="Tool service" title="Installed toolchains" titleId="language-packs-title"
-        actions={<button type="button" disabled={loading} onClick={() => { if (lifetime.current) void loadCatalog(lifetime.current.signal, true) }}>Reload</button>} />
+        actions={<button type="button" disabled={loading} onClick={keepFocusInSection(async () => { if (lifetime.current) await loadCatalog(lifetime.current.signal, true) })}>Reload</button>} />
       {catalog && !catalog.toolsVolume.available && <p className="storage-warning" role="alert">
         The shared tools volume is unavailable{catalog.toolsVolume.error ? `: ${catalog.toolsVolume.error}` : '.'} Packs cannot be installed until it is mounted.</p>}
       {loadError && <p className="error" role="alert">{catalog ? `Status could not be refreshed: ${loadError}` : loadError}</p>}
@@ -144,7 +145,7 @@ export function LanguagePackSettings({ agents, request = api }: { agents: readon
     <section aria-labelledby="language-pack-runtime-title" className={workspaceClasses.surface} aria-busy={runtimeLoading}>
       <WorkspaceSurfaceHeader description="Language servers started on demand for agent workspaces." meta="Runtime"
         title="Language server sessions" titleId="language-pack-runtime-title"
-        actions={<button type="button" disabled={runtimeLoading} onClick={() => { if (lifetime.current) void loadRuntime(lifetime.current.signal) }}>Refresh sessions</button>} />
+        actions={<button type="button" disabled={runtimeLoading} onClick={keepFocusInSection(async () => { if (lifetime.current) await loadRuntime(lifetime.current.signal) })}>Refresh sessions</button>} />
       {runtimeLoading && <p className="muted" role="status">Loading language server sessions…</p>}
       {runtimeError && <p className="error" role="alert">{runtimeError}</p>}
       {runtime && <LanguagePackRuntimeStatus agents={agents} runtime={runtime} />}

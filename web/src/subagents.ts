@@ -11,7 +11,7 @@ export type SubagentStatus = typeof subagentStatuses[number]
 export type MainStatus = SubagentStatus | 'idle'
 /** What a waiting member waits for: a message answering its question, or its own subagents' reports. */
 const waitingReasons = ['reply', 'children'] as const
-export type WaitingFor = typeof waitingReasons[number]
+type WaitingFor = typeof waitingReasons[number]
 /** The deepest nesting the server allows (SubagentSettings maxDepth's maximum): 1 means created by Main. */
 const MAX_SUBAGENT_DEPTH = 4
 
@@ -163,7 +163,7 @@ const statusLabels: Record<MainStatus, string> = {
 export const subagentStatusLabel = (status: MainStatus): string => statusLabels[status]
 
 /** A member's place in the team tree: its nesting level as shown (orphans at the top) and, for an orphan, its unlisted parent. */
-export type SubagentTreeEntry = { subagent: Subagent; level: number; orphanOf: string | null }
+type SubagentTreeEntry = { subagent: Subagent; level: number; orphanOf: string | null }
 
 /**
  * The listed team as a tree, flattened in display order: members Main created, and members whose parent is not listed

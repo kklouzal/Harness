@@ -349,8 +349,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                 {
                     requests.Add(request with { Messages = request.Messages.ToArray() });
                     if (requests.Count == 1)
-                        nestedResult = (await request.ToolCallback!(new HarnessToolCall("native-read", FileTools.ReadName,
-                            "{\"path\":\"pkg/file.txt\"}"), cancellationToken)).Content;
+                        nestedResult = (await request.OrderedToolCallback!(new(new HarnessToolCall("native-read", FileTools.ReadName,
+                            "{\"path\":\"pkg/file.txt\"}"), []), cancellationToken)).Content;
                     return new HarnessTurnResult(request.ContinuationId ?? "thread-native-1", $"turn-{requests.Count}",
                         $"Answer {requests.Count}", null, [], new(5, 2, null), HarnessFinishReason.Completed);
                 });

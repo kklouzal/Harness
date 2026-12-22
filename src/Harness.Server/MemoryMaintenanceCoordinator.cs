@@ -1284,16 +1284,19 @@ internal sealed class MemoryMaintenanceCoordinator(
     {
         try
         {
-            await RequireTransitionAsync(store.ApplyConsolidationReviewAsync(
-                run, supplied, deletes, reviewed, ambiguousCount,
-                providerCallRegistered, cancellationToken, updates), run.Id);
-        }
-        catch (WikiEditorialException) when (!providerCallRegistered && deletes.Count > 0)
-        {
-            // Exact body equivalence does not establish navigation equivalence.
-            // Retain and mark this unchanged neighborhood conservatively reviewed.
-            await RequireTransitionAsync(store.ApplyConsolidationReviewAsync(run, supplied, [], reviewed,
-                Math.Max(1, ambiguousCount), false, cancellationToken), run.Id);
+            try
+            {
+                await RequireTransitionAsync(store.ApplyConsolidationReviewAsync(
+                    run, supplied, deletes, reviewed, ambiguousCount,
+                    providerCallRegistered, cancellationToken, updates), run.Id);
+            }
+            catch (WikiEditorialException) when (!providerCallRegistered && deletes.Count > 0)
+            {
+                // Exact body equivalence does not establish navigation equivalence.
+                // Retain and mark this unchanged neighborhood conservatively reviewed.
+                await RequireTransitionAsync(store.ApplyConsolidationReviewAsync(run, supplied, [], reviewed,
+                    Math.Max(1, ambiguousCount), false, cancellationToken), run.Id);
+            }
         }
         catch (ConsolidationProjectionChangedException)
         {

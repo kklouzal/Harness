@@ -27,9 +27,6 @@ internal sealed class ChannelAdapterCatalog
         }
     }
 
-    internal IReadOnlyList<IChannelPlugin> All =>
-        _plugins.OrderBy(item => item.Key).Select(item => item.Value).ToArray();
-
     internal IReadOnlyList<ChannelPluginDescriptor> Descriptors =>
         Array.AsReadOnly(_descriptors.Values
             .OrderBy(descriptor => descriptor.Type).ToArray());
@@ -41,9 +38,6 @@ internal sealed class ChannelAdapterCatalog
         _descriptors.TryGetValue(channelType, out var descriptor)
             ? descriptor
             : throw new UnsupportedChannelTypeException(channelType);
-
-    internal bool TryResolvePlugin(string channelType, out IChannelPlugin? plugin) =>
-        _plugins.TryGetValue(channelType, out plugin);
 
     internal IChannelPlugin ResolvePlugin(string channelType)
     {

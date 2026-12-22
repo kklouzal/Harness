@@ -966,6 +966,13 @@ public sealed class FeatureEndpointTests
             // Punctuation and query syntax are separators, never operators.
             Assert.Empty((await SearchMessages("!!! & | :*")).EnumerateArray());
             Assert.Single((await SearchMessages("plan:* | 'it'")).EnumerateArray());
+            // A file, path, version or address is one lexeme of the index: it is found as written.
+            var named = await CreateTurn(client, trip.Id, "Update api.md, /srv/docs/index.html and web-server to 10.0.3 for ops@example.org", "search-names");
+            await SetRunStatus(connectionString, named.Run.Id, "succeeded");
+            foreach (var name in new[] { "api.md", "API.m", "/srv/docs", "10.0.3", "web-server", "ops@example.org", "update 10.0.3," })
+                Assert.Equal(named.Message.Id, Assert.Single((await SearchMessages(name)).EnumerateArray()).GetProperty("messageId").GetGuid());
+            foreach (var name in new[] { "api.txt", "10.0.4", "/srv/other" })
+                Assert.Empty((await SearchMessages(name)).EnumerateArray());
             using var noText = await client.GetAsync("/api/conversations/message-search?q=");
             Assert.Equal(HttpStatusCode.BadRequest, noText.StatusCode);
 

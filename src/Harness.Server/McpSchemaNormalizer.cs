@@ -16,6 +16,8 @@ internal static class McpSchemaNormalizer
 {
     internal const int MaxRawSchemaBytes = 256 * 1024;
     internal const int MaxNormalizedSchemaBytes = 64 * 1024;
+    // Inlining works on more than it keeps (a branch that only admits null is dropped later), never without bound.
+    internal const int MaxExpandedSchemaBytes = 256 * 1024;
     internal const int MaxDepth = 32;
     internal const int MaxReferenceDepth = 8;
     internal const int MaxProperties = 200;
@@ -37,8 +39,8 @@ internal static class McpSchemaNormalizer
         if (Encoding.UTF8.GetByteCount(raw) > MaxRawSchemaBytes)
             return Fail($"inputSchema exceeds {MaxRawSchemaBytes / 1024} KiB");
         JsonObject root;
-        try { root = JsonNode.Parse(raw, documentOptions: new JsonDocumentOptions { MaxDepth = 256 })!.AsObject(); }
-        catch (JsonException) { return Fail("inputSchema is nested too deeply"); }
+        try { root = JsonNode.Parse(raw, documentOptions: new JsonDocumentOptions { MaxDepth = 256, AllowDuplicateProperties = false })!.AsObject(); }
+        catch (JsonException) { return Fail("inputSchema is nested too deeply or repeats a property name"); }
         try
         {
             var definitions = new Dictionary<string, JsonNode?>(StringComparer.Ordinal);
@@ -46,7 +48,7 @@ internal static class McpSchemaNormalizer
                 if (root[table] is JsonObject map)
                     foreach (var entry in map)
                         definitions[$"#/{table}/{Escape(entry.Key)}"] = entry.Value;
-            var resolved = Resolve(root, definitions, [], 0)!.AsObject();
+            var resolved = Resolve(root, new Inlining(definitions), 0)!.AsObject();
             NormalizeTopLevel(resolved);
             // A reference under a keyword outside the walked schema positions (for example
             // the legacy 'dependencies') would dangle once the definition tables are gone.
@@ -61,12 +63,35 @@ internal static class McpSchemaNormalizer
 
     private static Result Fail(string error) => new(null, "Schema not advertisable: " + error + ".");
 
+    // One schema's inlining: its definition tables, the references being followed, and what the copy may still grow by.
+    // A definition used several times is copied each time, so a small schema whose definitions fan out over the
+    // reference depth would otherwise expand without bound before its size is checked.
+    private sealed class Inlining(IReadOnlyDictionary<string, JsonNode?> definitions)
+    {
+        private int remaining = MaxExpandedSchemaBytes;
+
+        internal IReadOnlyDictionary<string, JsonNode?> Definitions { get; } = definitions;
+        internal List<string> References { get; } = [];
+
+        internal void Spend(int characters)
+        {
+            if ((remaining -= characters) < 0)
+                throw new SchemaException($"the schema expands to more than {MaxExpandedSchemaBytes / 1024} KiB once its references are inlined");
+        }
+
+        internal JsonNode? Copy(JsonNode? value)
+        {
+            Spend(value?.ToJsonString().Length ?? 4);
+            return value?.DeepClone();
+        }
+    }
+
     // Inlines local references and removes identifiers, walking schema positions only.
-    private static JsonNode? Resolve(JsonNode? node, IReadOnlyDictionary<string, JsonNode?> definitions,
-        List<string> referenceStack, int depth)
+    private static JsonNode? Resolve(JsonNode? node, Inlining inlining, int depth)
     {
         if (depth > MaxDepth) throw new SchemaException($"nesting exceeds {MaxDepth} levels");
-        if (node is not JsonObject schema) return node?.DeepClone();
+        if (node is not JsonObject schema) return inlining.Copy(node);
+        inlining.Spend(2);
         foreach (var keyword in UnsupportedKeywords)
             if (schema.ContainsKey(keyword)) throw new SchemaException($"'{keyword}' is not supported");
         if (schema["$ref"] is { } referenceNode)
@@ -74,37 +99,42 @@ internal static class McpSchemaNormalizer
             if (referenceNode.GetValueKind() != JsonValueKind.String) throw new SchemaException("'$ref' must be a string");
             var reference = referenceNode.GetValue<string>();
             if (!reference.StartsWith('#')) throw new SchemaException($"remote reference '{Bound(reference)}' is never fetched");
-            if (!definitions.TryGetValue(reference, out var target))
+            if (!inlining.Definitions.TryGetValue(reference, out var target))
                 throw new SchemaException($"reference '{Bound(reference)}' does not name a local $defs or definitions entry");
-            if (referenceStack.Contains(reference, StringComparer.Ordinal))
+            if (inlining.References.Contains(reference, StringComparer.Ordinal))
                 throw new SchemaException($"recursive reference '{Bound(reference)}' cannot be inlined");
-            if (referenceStack.Count >= MaxReferenceDepth)
+            if (inlining.References.Count >= MaxReferenceDepth)
                 throw new SchemaException($"references nest deeper than {MaxReferenceDepth} levels");
-            referenceStack.Add(reference);
-            var inlined = Resolve(target, definitions, referenceStack, depth + 1);
-            referenceStack.RemoveAt(referenceStack.Count - 1);
+            inlining.References.Add(reference);
+            var inlined = Resolve(target, inlining, depth + 1);
+            inlining.References.RemoveAt(inlining.References.Count - 1);
             if (inlined is not JsonObject merged)
                 throw new SchemaException($"reference '{Bound(reference)}' is not an object schema");
             // Sibling keywords apply together with the referenced schema; the sibling wins
             // for annotations such as description.
-            foreach (var (keyword, value) in schema)
-                if (keyword != "$ref") merged[keyword] = Resolve(value, definitions, referenceStack, depth + 1);
-            return Strip(merged);
+            ResolveKeywords(schema, merged, inlining, depth);
+            return merged;
         }
         var copy = new JsonObject();
+        ResolveKeywords(schema, copy, inlining, depth);
+        return copy;
+    }
+
+    private static void ResolveKeywords(JsonObject schema, JsonObject copy, Inlining inlining, int depth)
+    {
         foreach (var (keyword, value) in schema)
         {
-            if (RemovedKeywords.Contains(keyword, StringComparer.Ordinal)) continue;
+            if (keyword == "$ref" || RemovedKeywords.Contains(keyword, StringComparer.Ordinal)) continue;
+            inlining.Spend(keyword.Length + 4);
             copy[keyword] = MapKeywords.Contains(keyword, StringComparer.Ordinal) && value is JsonObject map
-                ? ResolveMap(map, definitions, referenceStack, depth)
+                ? ResolveMap(map, inlining, depth)
                 : SchemaKeywords.Contains(keyword, StringComparer.Ordinal) && value is JsonObject child
-                    ? Resolve(child, definitions, referenceStack, depth + 1)
+                    ? Resolve(child, inlining, depth + 1)
                     // "items" as an array is a draft-07 tuple: each entry is a schema.
                     : (ArrayKeywords.Contains(keyword, StringComparer.Ordinal) || keyword == "items") && value is JsonArray children
-                        ? new JsonArray(children.Select(item => Resolve(item, definitions, referenceStack, depth + 1)).ToArray())
-                        : value?.DeepClone();
+                        ? new JsonArray(children.Select(item => Resolve(item, inlining, depth + 1)).ToArray())
+                        : inlining.Copy(value);
         }
-        return copy;
     }
 
     private static bool ContainsReference(JsonNode? node) => node switch
@@ -114,18 +144,15 @@ internal static class McpSchemaNormalizer
         _ => false
     };
 
-    private static JsonObject ResolveMap(JsonObject map, IReadOnlyDictionary<string, JsonNode?> definitions,
-        List<string> referenceStack, int depth)
+    private static JsonObject ResolveMap(JsonObject map, Inlining inlining, int depth)
     {
         var copy = new JsonObject();
-        foreach (var (name, value) in map) copy[name] = Resolve(value, definitions, referenceStack, depth + 1);
+        foreach (var (name, value) in map)
+        {
+            inlining.Spend(name.Length + 4);
+            copy[name] = Resolve(value, inlining, depth + 1);
+        }
         return copy;
-    }
-
-    private static JsonObject Strip(JsonObject schema)
-    {
-        foreach (var keyword in RemovedKeywords) schema.Remove(keyword);
-        return schema;
     }
 
     private static void NormalizeTopLevel(JsonObject schema)

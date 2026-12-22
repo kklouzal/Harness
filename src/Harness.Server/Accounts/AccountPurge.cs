@@ -149,6 +149,8 @@ internal sealed class AccountPurge(
     private async Task DeleteAccountRowAsync(Guid owner, CancellationToken cancellationToken)
     {
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, owner, cancellationToken);
+        // The account's feedback leaves its topics (harness_redact_deleted_feedback), so, as every topic change, before any row.
+        await FeedbackCurationStore.LockTopicsAsync(ownerDb, cancellationToken);
         await LockDeletingAccountAsync(ownerDb, owner, cancellationToken);
         await using (var command = new NpgsqlCommand("""
             DELETE FROM provider_defaults WHERE owner_user_id=@owner;

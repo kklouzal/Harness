@@ -57,20 +57,20 @@ public sealed partial class SkillEvidenceRegressionTests
                     if (!native)
                         return ToolResult([new("first", FileTools.ReadName, "{\"path\":\"archive-note.txt\"}"),
                             new("second", FileTools.ReadName, "{\"path\":\"archive-note.txt\"}")]);
-                    Assert.NotNull(request.ToolCallback);
-                    var result = await request.ToolCallback(new("file", FileTools.ReadName, "{\"path\":\"archive-note.txt\"}"), token);
+                    Assert.NotNull(request.OrderedToolCallback);
+                    var result = await request.OrderedToolCallback(new(new("file", FileTools.ReadName, "{\"path\":\"archive-note.txt\"}"), []), token);
                     Assert.True(result.Success);
                     if (scenario == "lookup")
                     {
-                        result = await request.ToolCallback(new("lookup", SkillLookupTool.Name, "{\"query\":\"zebra archive\"}"), token);
+                        result = await request.OrderedToolCallback(new(new("lookup", SkillLookupTool.Name, "{\"query\":\"zebra archive\"}"), []), token);
                         Assert.True(result.Success);
                         using var lookup = JsonDocument.Parse(result.Content);
                         Assert.Equal("full", Assert.Single(lookup.RootElement.GetProperty("skills").EnumerateArray()).GetProperty("delivery").GetString());
                     }
                     if (scenario == "question")
                     {
-                        result = await request.ToolCallback(new("question", AskUserTool.Name,
-                            "{\"prompt\":\"Proceed with verification?\",\"choices\":[{\"label\":\"Proceed\"},{\"label\":\"Wait\"}]}"), token);
+                        result = await request.OrderedToolCallback(new(new("question", AskUserTool.Name,
+                            "{\"prompt\":\"Proceed with verification?\",\"choices\":[{\"label\":\"Proceed\"},{\"label\":\"Wait\"}]}"), []), token);
                         Assert.True(result.Success);
                     }
                     if (scenario != "capacity")

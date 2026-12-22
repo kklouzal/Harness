@@ -393,6 +393,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         // A window learns again from discovery with its flag and note; a confirmation or usage review over changed evidence
         // ends, and the next maintenance pass asks again from current records (as after a mode change).
         var (stage, state) = Restarted(previous with { Sources = surviving.ToArray() });
+        await RequeueUsesAsync(connection, transaction, owner, previous.Usage, token);
         if (surviving.Count == 0) stage = "stale";
         await using (var update = new NpgsqlCommand("""
             UPDATE skill_learning_jobs SET stage=@stage,state=@state,evidence_epoch=@epoch,attempts=0,
@@ -419,6 +420,13 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         + $"AND COALESCE({t}.provider_tool_name,'exec') NOT IN ('skill_lookup','skill_save','goal_status','goal_update','timer_status','memory_search','memory_get','memory_list','memory_edit','context_status','context_compact','subagent','team','subagent_create','subagent_status','subagent_cancel','subagent_wait')";
     private static string JobSourceSql(string j) =>
         $"{j}.learning_evidence IS NOT NULL AND {j}.learning_evidence_at IS NOT NULL AND {TranscriptVisibility.ExecJobSql(j)}";
+
+    // Whether learning can still read something of run r (RunSourcesAsync would return a source).
+    internal static string RunReadableSql(string r) => $"""
+        (EXISTS(SELECT 1 FROM messages m WHERE m.run_id={r}.id AND m.execution_scope_id={r}.execution_scope_id AND {MessageSourceSql("m")})
+            OR EXISTS(SELECT 1 FROM tool_executions t WHERE t.run_id={r}.id AND {ToolSourceSql("t")})
+            OR EXISTS(SELECT 1 FROM exec_jobs j WHERE j.originating_run_id={r}.id AND {JobSourceSql("j")}))
+        """;
 
     // A scope with something left to read: its history pass is open, or it has a source after its cursor that the
     // descriptor query could return (that query's conditions, less the run-group and history bounds, which only
@@ -1177,6 +1185,8 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
                 WHEN m.role='user' AND EXISTS(SELECT 1 FROM conversation_wakes wake
                     WHERE wake.delivered_run_id=m.run_id AND wake.delivery_kind='turn') THEN 'internal_continuation'
                 WHEN m.role='user' AND EXISTS(SELECT 1 FROM cron_job_runs scheduled WHERE scheduled.run_id=m.run_id) THEN 'scheduled_request'
+                WHEN m.role='user' AND EXISTS(SELECT 1 FROM runs notice WHERE notice.id=m.run_id
+                    AND notice.request_id LIKE 'wake:%') THEN 'internal_continuation'
                 WHEN m.role='user' THEN 'user_request'
                 WHEN child.id IS NOT NULL THEN 'delegated_assistant_report'
                 ELSE 'assistant_report' END,
@@ -1317,7 +1327,11 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         var transaction = ownerDb.Transaction;
         if (!await FenceAsync(connection, transaction, job.Owner, job.Conversation, token)) return;
         var standing = await StandingAsync(connection, transaction, job, token);
-        if (standing.RestartMode is not null) (stage, state) = Restarted(state);
+        if (standing.RestartMode is not null)
+        {
+            await RequeueUsesAsync(connection, transaction, job.Owner, state.Usage, token);
+            (stage, state) = Restarted(state);
+        }
         else if (!standing.Current) stage = "stale";
         if (stage is "stale" or "failed") state = state with { Candidate = null, Routines = [], Unresolved = [], Reads = [] };
         var openRefs = state.Unresolved.SelectMany(r => r.EvidenceRefs).Distinct().ToHashSet();
@@ -1331,8 +1345,13 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
                 WHERE id=@id AND stage=@old AND (SELECT fits FROM admission)
                 RETURNING scope_id
             ), progress AS (
-                UPDATE skill_learning_scopes SET unresolved=@unresolved,open_sources=@open
-                WHERE scope_id=@scope AND scope_id IN (SELECT scope_id FROM updated)
+                -- A review or confirmation reads no window, so what the scope's last one left open stays. What a skill_save
+                -- request made meanwhile carries into the next window stays too.
+                UPDATE skill_learning_scopes cursor SET unresolved=@unresolved,open_sources=@open::jsonb || CASE WHEN cursor.requested_at IS NULL
+                    THEN '[]'::jsonb ELSE COALESCE((SELECT jsonb_agg(carried.item ORDER BY carried.position)
+                        FROM jsonb_array_elements(cursor.open_sources) WITH ORDINALITY AS carried(item,position)
+                        WHERE NOT EXISTS(SELECT 1 FROM jsonb_array_elements(@open::jsonb) kept WHERE kept->>'Id'=carried.item->>'Id')),'[]'::jsonb) END
+                WHERE @window AND scope_id=@scope AND scope_id IN (SELECT scope_id FROM updated)
                 RETURNING scope_id
             ) SELECT fits FROM admission;
             """, connection, transaction);
@@ -1341,6 +1360,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         command.Parameters.AddWithValue("mode", standing.RestartMode ?? job.Mode);
         command.Parameters.AddWithValue("scope", job.Scope); command.Parameters.AddWithValue("unresolved", NpgsqlDbType.Jsonb, JsonSerializer.Serialize(state.Unresolved));
         command.Parameters.AddWithValue("open", NpgsqlDbType.Jsonb, JsonSerializer.Serialize(retainedSources));
+        command.Parameters.AddWithValue("window", job.State.Usage is null && job.State.Confirm is null);
         if (await command.ExecuteScalarAsync(token) is not true)
             throw new SkillLearningCapacityException("durable_state_bytes", "Combined skill learning state exceeds its durable capacity; original work was preserved.");
         await transaction.CommitAsync(token);
@@ -1422,7 +1442,11 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
                 job.State.ExistingSkillId, job.State.ExpectedRevision, incubate: job.State.ExistingSkillId is null && !SkillLearningWorker.UserAsked(job.State.Flag));
         }
         var next = NextRoutine(job.State);
-        if (restartMode is not null) next = Restarted(job.State);
+        if (restartMode is not null)
+        {
+            await RequeueUsesAsync(connection, transaction, job.Owner, job.State.Usage, token);
+            next = Restarted(job.State);
+        }
         else if (!current) next = ("stale", next.State with { Candidate = null, Routines = [], Unresolved = [], Reads = [], CandidateEvidence = [] });
         await using var update = new NpgsqlCommand("UPDATE skill_learning_jobs SET stage=@stage,state=@state,mode=@mode,attempts=0,published_count=published_count+@published,publication_disposition=COALESCE(@disposition,publication_disposition),available_at=clock_timestamp(),updated_at=clock_timestamp() WHERE id=@id AND stage='publish'", connection, transaction);
         update.Parameters.AddWithValue("published", published is null ? 0 : 1);
@@ -1464,6 +1488,22 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
     private static (string Stage, SkillLearningState State) Restarted(SkillLearningState state) => state.Usage is null && state.Confirm is null
         ? ("discovery", new(state.Sources, [], 0, null, [], [], Flag: KeepsFlag(state.Flag) ? state.Flag : null, Note: state.Note))
         : ("done", state with { Routines = [], Candidate = null, CandidateEvidence = [], Unresolved = [], Reads = [], Usage = null, Confirm = null });
+    // The uses of a review that ends without its answer wait again, so that pass finds them (an unassisted occurrence is found
+    // by its job no longer holding the batch).
+    private static async Task RequeueUsesAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid owner, SkillUsageBatch? usage,
+        CancellationToken token)
+    {
+        if (usage?.Runs is not { Length: > 0 } runs) return;
+        await using var command = new NpgsqlCommand("""
+            UPDATE skill_usage_reviews review SET status='queued',reviewed_at=NULL FROM skill_uses used
+            WHERE used.id=review.use_id AND review.owner_user_id=@owner AND review.skill_id=@skill AND used.run_id=ANY(@runs)
+              AND review.status='reviewed';
+            """, connection, transaction);
+        command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("skill", usage.SkillId);
+        command.Parameters.AddWithValue("runs", runs);
+        await command.ExecuteNonQueryAsync(token);
+    }
+
     private static async Task<bool> FenceAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid owner, Guid conversation, CancellationToken token)
     {
         await using var command = new NpgsqlCommand("SELECT 1 FROM conversations WHERE id=@conversation AND owner_user_id=@owner FOR UPDATE", connection, transaction);

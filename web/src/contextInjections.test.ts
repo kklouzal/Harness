@@ -62,13 +62,15 @@ test('a read follows the pages and takes the input spans from the last one, keep
   assert.deepEqual(whole.injections.map((item) => item.id), ['ci-1', 'ci-2', 'ci-3'])
   assert.deepEqual(whole.inputSpans, [span])
   assert.equal(whole.cursor, 3)
-  // Ten full pages and more to come: the read stops at its bound with the spans it held.
+  assert.equal(whole.more, false)
+  // Ten full pages and more to come: the read stops at its bound with the spans it held, and says so.
   let next = 100
   const endless = async () => ({ injections: [row(++next)], inputSpans: [], nextSequence: next })
   const capped = await readContextInjections(endless, { injections: [], inputSpans: [span], cursor: 100 })
   assert.equal(capped.injections.length, 10)
   assert.deepEqual(capped.inputSpans, [span])
   assert.equal(capped.cursor, 110)
+  assert.equal(capped.more, true)
 })
 
 test('Show Injections says when it is still reading and when nothing is recorded', async () => {

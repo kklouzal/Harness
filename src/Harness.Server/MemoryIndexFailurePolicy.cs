@@ -1,5 +1,4 @@
 using System.Net;
-using Npgsql;
 
 internal sealed record MemoryIndexFailure(string Kind, string Code, bool Retryable, string Error);
 internal static class MemoryIndexFailurePolicy
@@ -24,7 +23,7 @@ internal static class MemoryIndexFailurePolicy
             "Embedding operation timed out."),
         ProviderUnavailableException or HttpRequestException or IOException => new("transient", "transport", true,
             "Embedding transport is unavailable."),
-        NpgsqlException { IsTransient: true } => new("transient", "storage", true,
+        _ when DatabaseFailure.IsTransient(exception) => new("transient", "storage", true,
             "Memory index storage is temporarily unavailable."),
         ArgumentException => new("permanent", "invalid_input", false,
             "Embedding input exceeds or violates the supported input contract."),

@@ -5,7 +5,7 @@ import { GeneratedToolImage } from './generatedToolImage.ts'
 import { sessionResourceUrl } from './sessionTransport.ts'
 
 type PreviewTool = Pick<ToolExecution, 'id' | 'providerToolName' | 'status'>
-export type ViewedMedia = { kind: 'image' | 'video' | 'audio'; mediaType: string; byteLength: number }
+type ViewedMedia = { kind: 'image' | 'video' | 'audio'; mediaType: string; byteLength: number }
 
 export function parseViewedMedia(value: unknown): ViewedMedia {
   if (!value || typeof value !== 'object') throw new Error('Invalid media preview metadata.')

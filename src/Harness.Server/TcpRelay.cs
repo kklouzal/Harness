@@ -39,7 +39,7 @@ internal static partial class TcpRelay
         port is >= 1 and <= 65_535 && host is { Length: > 0 and <= 253 }
         && (IPAddress.TryParse(host, out _) ? !host.Contains('%') : HostName().IsMatch(host));
 
-    [GeneratedRegex(@"^(?=.{1,253}$)([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?$")]
+    [GeneratedRegex(@"^(?=.{1,253}\z)([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?\z")]
     private static partial Regex HostName();
 
     // ---- Execution-runtime side ----

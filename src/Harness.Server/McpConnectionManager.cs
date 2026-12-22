@@ -260,6 +260,8 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
             {
                 var message = Describe(server, failure, Redactions(entry));
                 await CloseAsync(entry);
+                // The pause starts now, not when the attempt did: a connect timeout can outlast the whole backoff.
+                now = clock.GetUtcNow();
                 entry.Failures.RemoveAll(time => now - time > FailureWindow);
                 entry.Failures.Add(now);
                 entry.Error = message;
@@ -397,9 +399,9 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
     internal const int MaxCountedResources = 1_000;
     internal const int MaxCountedTemplates = 200;
 
-    // Prompts and resource counts are listed with the tools (connect, Refresh, list-change
-    // notifications). A server that fails to list them keeps its last recorded listing: its tools
-    // stay usable, and the next listing tries again.
+    // Prompts and resource counts are listed with the tools an Administrator's Test, Refresh or sign-in publishes.
+    // A server that fails to list them keeps its last recorded listing: its tools stay usable, and the next
+    // listing tries again.
     private async Task DiscoverAsync(McpServerConfig server, IMcpSession session, CancellationToken token)
     {
         var features = session.Features;
@@ -751,16 +753,28 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
     private async Task<T> RequestAsync<T>(McpServerConfig server, Guid consumer,
         Func<IMcpSession, CancellationTokenSource, CancellationToken, Task<T>> operation, TimeSpan idle, CancellationToken token)
     {
-        var (session, entry) = await AcquireAsync(server, consumer, token);
-        if (!await entry.Calls.WaitAsync(idle, token))
-            throw new McpException("server_busy",
-                $"MCP server '{server.Name}' already has {MaxConcurrentCalls} calls in flight; nothing was sent. Retry after they finish.");
+        IMcpSession session;
+        Entry entry;
+        CancellationToken lifetime;
+        while (true)
+        {
+            (session, entry) = await AcquireAsync(server, consumer, token);
+            if (!await entry.Calls.WaitAsync(idle, token))
+                throw new McpException("server_busy",
+                    $"MCP server '{server.Name}' already has {MaxConcurrentCalls} calls in flight; nothing was sent. Retry after they finish.");
+            // The session may have closed while this call waited for its turn. Nothing was sent, so the call takes the
+            // current one instead of reporting an uncertain outcome. A close clears the session before it cancels the
+            // lifetime, so the lifetime read while the session is still there is the one its close cancels.
+            lifetime = Volatile.Read(ref entry.Lifetime).Token;
+            if (ReferenceEquals(Volatile.Read(ref entry.Session), session)) break;
+            entry.Calls.Release();
+        }
         try
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
             deadline.CancelAfter(TimeSpan.FromSeconds(HarnessProviderLimits.MaxRequestTimeoutSeconds));
             using var inactivity = new CancellationTokenSource(idle, clock);
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, inactivity.Token, Volatile.Read(ref entry.Lifetime).Token);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, inactivity.Token, lifetime);
             try
             {
                 return await operation(session, inactivity, linked.Token);

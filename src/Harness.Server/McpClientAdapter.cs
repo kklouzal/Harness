@@ -40,7 +40,7 @@ internal sealed record McpCompletionReference(string Type, string Value);
 
 internal sealed record McpCompletion(IReadOnlyList<string> Values, int? Total, bool HasMore);
 
-/// <param name="ListsChanged">Called when the server reports that its tool or prompt list changed. Null for a session that acts
+/// <param name="ListsChanged">Called when the server reports that its tool list changed. Null for a session that acts
 /// on no list change (an owner's consuming session: only the discovery session re-lists), which then registers no handlers and
 /// opens no 2026-07-28 <c>subscriptions/listen</c> stream, so it holds no second connection to the server.</param>
 /// <param name="OAuth">The OAuth hooks of an <c>oauth</c> server's connection, else null.</param>
@@ -241,11 +241,8 @@ internal sealed class McpSdkClientFactory(McpHttp.AddressPolicy policy) : IMcpCl
         Handlers = new McpClientHandlers
         {
             NotificationHandlers = request.ListsChanged is { } changed
-                ?
-                [
-                    new(NotificationMethods.ToolListChangedNotification, async (_, _) => await changed()),
-                    new(NotificationMethods.PromptListChangedNotification, async (_, _) => await changed())
-                ]
+                // Prompts wait for an Administrator's next listing (docs/mcp.md#pinning-and-review), so their changes are not asked for.
+                ? [new(NotificationMethods.ToolListChangedNotification, async (_, _) => await changed())]
                 : [],
             ElicitationHandler = session.ElicitAsync
         }
@@ -331,15 +328,13 @@ internal sealed class McpSdkClientFactory(McpHttp.AddressPolicy policy) : IMcpCl
             Client.ServerCapabilities.Resources is not null, Client.ServerCapabilities.Completions is not null);
 
         // On 2026-07-28 list changes arrive only on a subscriptions/listen stream; legacy sessions
-        // deliver them on their own stream to the notification handlers above.
+        // deliver them on their own stream to the notification handler above.
         internal void StartListening()
         {
-            var tools = Client.ServerCapabilities.Tools?.ListChanged == true;
-            var prompts = Client.ServerCapabilities.Prompts?.ListChanged == true;
-            if (Client.NegotiatedProtocolVersion != "2026-07-28" || !tools && !prompts) return;
+            if (Client.NegotiatedProtocolVersion != "2026-07-28" || Client.ServerCapabilities.Tools?.ListChanged != true) return;
             var parameters = JsonSerializer.SerializeToNode(new SubscriptionsListenRequestParams
             {
-                Notifications = new() { ToolsListChanged = tools ? true : null, PromptsListChanged = prompts ? true : null }
+                Notifications = new() { ToolsListChanged = true }
             }, McpJsonUtilities.DefaultOptions);
             listener = Task.Run(async () =>
             {
@@ -386,7 +381,10 @@ internal sealed class McpSdkClientFactory(McpHttp.AddressPolicy policy) : IMcpCl
             string? cursor = null;
             for (var page = 0; page < maximum && tools.Count < maximum; page++)
             {
-                var result = await Client.ListToolsAsync(new ListToolsRequestParams { Cursor = cursor }, token);
+                ListToolsResult result;
+                try { result = await Client.ListToolsAsync(new ListToolsRequestParams { Cursor = cursor }, token); }
+                // A server that only offers prompts or resources declares no tools and may not know the method.
+                catch (McpProtocolException) when (cursor is null && Client.ServerCapabilities.Tools is null) { break; }
                 foreach (var tool in result.Tools.Take(maximum - tools.Count))
                 {
                     try { Client.AddKnownTools([tool]); }
@@ -483,16 +481,22 @@ internal sealed class McpSdkClientFactory(McpHttp.AddressPolicy policy) : IMcpCl
                 new McpPromptMessage(message.Role == Role.Assistant ? "assistant" : "user", Map(message.Content))).ToArray());
         }
 
+        // The resources capability covers both listings, but a server may implement only one of them: the method it
+        // does not know lists nothing.
         public async Task<McpPage<McpResource>> ListResourcesAsync(string? cursor, CancellationToken token)
         {
-            var result = await RequestAsync<ListResourcesResult>(RequestMethods.ResourcesList, Page(cursor), token);
+            ListResourcesResult result;
+            try { result = await RequestAsync<ListResourcesResult>(RequestMethods.ResourcesList, Page(cursor), token); }
+            catch (McpProtocolException failure) when (failure.ErrorCode == McpErrorCode.MethodNotFound) { return new([], null); }
             return new(result.Resources.Select(resource => new McpResource(resource.Uri, resource.Name, resource.Title,
                 resource.Description, resource.MimeType, resource.Size)).ToArray(), result.NextCursor);
         }
 
         public async Task<McpPage<McpResourceTemplate>> ListResourceTemplatesAsync(string? cursor, CancellationToken token)
         {
-            var result = await RequestAsync<ListResourceTemplatesResult>(RequestMethods.ResourcesTemplatesList, Page(cursor), token);
+            ListResourceTemplatesResult result;
+            try { result = await RequestAsync<ListResourceTemplatesResult>(RequestMethods.ResourcesTemplatesList, Page(cursor), token); }
+            catch (McpProtocolException failure) when (failure.ErrorCode == McpErrorCode.MethodNotFound) { return new([], null); }
             return new(result.ResourceTemplates.Select(template => new McpResourceTemplate(template.UriTemplate, template.Name,
                 template.Title, template.Description, template.MimeType)).ToArray(), result.NextCursor);
         }

@@ -4,6 +4,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, failureText } from './appApi.ts'
 import { formatDateTime } from './dateTime.ts'
+import { catchDroppedFocus, keepingFocus } from './focusRestore.ts'
 import {
   MAIN_SENDER, MAX_KEPT_TEAM_MESSAGES, decodeTeamMessagePage, teamMessageTime, teamMessagesPath, withNewestPage, withOlderPage,
   type TeamMessage, type TeamMessagePage,
@@ -82,7 +83,7 @@ export function TeamMessages({ conversationId, refreshKey }: {
     void readNewest()
   }, [conversationId, attempt, refreshKey])
 
-  const loadOlder = async () => {
+  const loadOlder = keepingFocus(async () => {
     const state = read.current
     const first = held?.items[0]
     if (!state || !first || older.loading) return
@@ -95,12 +96,12 @@ export function TeamMessages({ conversationId, refreshKey }: {
     } catch (reason) {
       if (!state.controller.signal.aborted) setOlder({ loading: false, problem: failureText(reason, 'Older team messages could not be loaded.') })
     }
-  }
+  }, { preventScroll: true })
 
   const posts = held?.items.filter(item => item.kind === 'post') ?? []
   const messages = held?.items.filter(item => item.kind !== 'post') ?? []
   const atBound = (held?.items.length ?? 0) >= MAX_KEPT_TEAM_MESSAGES
-  return <div className="team-messages">
+  return <div className="team-messages" onClick={catchDroppedFocus}>
     <p className="team-messages-note" role="note">The board and messages are read-only. The main agent talks with its team; ask it to relay.</p>
     {problem && <div className="subagent-view-problem" role="alert"><p>{problem}</p>
       <button className="secondary-button" onClick={() => setAttempt(value => value + 1)} type="button">Retry</button></div>}

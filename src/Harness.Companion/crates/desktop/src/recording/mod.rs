@@ -331,7 +331,6 @@ impl EncodeState<'_> {
             return Ok(true);
         }
         self.picture.read_rgba(&pixels, width, height);
-        self.previous = pixels;
         let (w, h) = (width as usize, height as usize);
         let source = YUVSlices::new((&self.picture.y, &self.picture.u, &self.picture.v), (w, h), (w, w / 2, w / 2));
         let timestamp = openh264::Timestamp::from_millis(at.as_millis() as u64);
@@ -366,6 +365,7 @@ impl EncodeState<'_> {
         }
         writer.push(&unit, pts).map_err(|error| io_failure(&error))?;
         self.last_encoded_at = Some(at);
+        self.previous = pixels;
         Ok(true)
     }
 
@@ -405,7 +405,7 @@ impl EncodeState<'_> {
         if samples == 0 {
             return failed(match (&ending, &finish) {
                 (Ending::Failed(reason, code), _) => format!("{code}: {reason}"),
-                (_, Err(error)) => io_failure(error).0,
+                (_, Err(error)) => described(error),
                 (Ending::Capped, _) => format!("the byte cap of {} bytes cannot hold even one frame", job.byte_cap),
                 _ => "no frame was encoded".into(),
             });
@@ -414,7 +414,7 @@ impl EncodeState<'_> {
         let note = |text: String| if dropped > 0 { format!("{text}; {dropped} frames were dropped while the encoder was busy") } else { text };
         let (state, reason) = match (ending, finish, capture_failure) {
             (Ending::Failed(reason, code), _, _) => ("partial", Some(note(format!("{code}: {reason}; the file holds what was written before that")))),
-            (_, Err(error), _) => ("partial", Some(note(format!("{}; the file holds what was written before that", io_failure(&error).0)))),
+            (_, Err(error), _) => ("partial", Some(note(format!("{}; the file holds what was written before that", described(&error))))),
             (Ending::Capped, ..) => ("capped", Some(note(format!("stopped at the byte cap of {} bytes", job.byte_cap)))),
             (Ending::Finished, _, Some(failure)) => ("partial", Some(note(format!("acquisition stopped: {failure}")))),
             (Ending::Finished, ..) => ("complete", (dropped > 0).then(|| note("recorded".into()))),
@@ -428,7 +428,12 @@ fn ticks(at: Duration) -> u64 {
 }
 
 fn io_failure(error: &std::io::Error) -> (String, &'static str) {
-    (format!("{}: writing the recording failed: {error}", errors::STORAGE_LIMIT), errors::STORAGE_LIMIT)
+    (format!("writing the recording failed: {error}"), errors::STORAGE_LIMIT)
+}
+
+fn described(error: &std::io::Error) -> String {
+    let (message, code) = io_failure(error);
+    format!("{code}: {message}")
 }
 
 struct Session {

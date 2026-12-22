@@ -215,7 +215,7 @@ public sealed class ProviderCredentialTests
         using var client = services.GetRequiredService<IHttpClientFactory>().CreateClient(OpenAiCompatibleContextService.HttpClientName);
         using var request = ProviderHttp.Request(id, HttpMethod.Get, new Uri(Base, "v1/models"));
 
-        var refused = await Assert.ThrowsAsync<HttpRequestException>(() => client.SendAsync(request));
+        var refused = await Assert.ThrowsAsync<ProviderRedirectRefusedException>(() => client.SendAsync(request));
 
         Assert.Contains("http://elsewhere.test", refused.Message);
         Assert.DoesNotContain(Password, refused.Message);

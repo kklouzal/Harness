@@ -74,7 +74,7 @@ import {
   type ChatModeSelections,
 } from './chatSelection.ts'
 import { decodeAgents, decodeConversations } from './workspaceContracts.ts'
-import { conversationDirectoryStep, createDirectoryRefresher, decodeConversationDirectoryChange, mergeConversationDirectory, stampConversationActivity } from './conversationDirectory.ts'
+import { conversationDirectoryStep, createDirectoryRefresher, decodeConversationDirectoryChange, mergeConversationDirectory, stampConversationActivity, type DirectoryRefresher } from './conversationDirectory.ts'
 import type {
   Agent,
   Conversation,
@@ -291,6 +291,7 @@ export function App({ session }: { session: AccountSession }) {
   const [attentionRevision, setAttentionRevision] = useState(0)
   const [pendingAttachmentWork, setPendingAttachmentWork] = useState<PendingAttachmentWork | null>(null)
   const [toasts, setToasts] = useState<HarnessNotification[]>([])
+  const [arrivedToastId, setArrivedToastId] = useState<number | null>(null)
   // The scheduled job whose run history Cron should show (showCronRunHistory).
   const [cronHistory, setCronHistory] = useState<{ jobId: string; token: number } | null>(null)
   const clearCronHistory = useCallback(() => setCronHistory(null), [])
@@ -341,6 +342,9 @@ export function App({ session }: { session: AccountSession }) {
   const unsentNavigationGenerationRef = useRef(0)
   const [conversationListRevision, setConversationListRevision] = useState(0)
   const conversationListGenerationRef = useRef(0)
+  /** Rereads the shown list in the background, and whether a change was announced since its last full load began. */
+  const directoryRefreshRef = useRef<DirectoryRefresher | null>(null)
+  const directoryChangedRef = useRef(false)
   const [agentMutations, setAgentMutations] = useState<RequestGuard>(() => new Set())
   const agentMutationsRef = useRef<RequestGuard>(new Set())
   const [composerDrafts, setComposerDrafts] = useState<Record<string, string>>(
@@ -422,8 +426,9 @@ export function App({ session }: { session: AccountSession }) {
   const cronAgent = agents.find((agent) => agent.id === cronAgentId) ?? selectedAgent
   const [cronCreateRequested, setCronCreateRequested] = useState(false)
   const clearCronCreateRequest = useCallback(() => setCronCreateRequested(false), [])
-  const latestToast = toasts.at(-1)
-  const latestToastCopy = latestToast ? notificationText(latestToast) : null
+  // Announced once, on arrival: dismissing it must not announce an older one that is still shown.
+  const arrivedToast = toasts.find((toast) => toast.id === arrivedToastId)
+  const arrivedToastCopy = arrivedToast ? notificationText(arrivedToast) : null
   const unsentWork = summarizeUnsentWork(
     composerSession,
     selectedConversationId,
@@ -443,6 +448,7 @@ export function App({ session }: { session: AccountSession }) {
     current,
     channel,
     error === null ? null : { message: error, ...(scope ? { scope } : {}) },
+    scope,
   )), [])
 
   useLayoutEffect(() => {
@@ -732,6 +738,7 @@ export function App({ session }: { session: AccountSession }) {
         setToasts((current) => current.some((item) => item.id === parsed.id)
           ? current
           : [...current.slice(-3), parsed])
+        setArrivedToastId(parsed.id)
       } catch { /* Ignore an invalid transient event. */ }
     }
     // A conversation created, changed or deleted elsewhere (another tab or device, a command, a channel): the list
@@ -751,10 +758,12 @@ export function App({ session }: { session: AccountSession }) {
       if (removed.length > 0) chatRef.current?.conversationsDeletedElsewhere(agentId, removed)
       if (changedProjects.length > 0) chatRef.current?.projectConversationsChangedElsewhere(changedProjects)
     })
+    directoryRefreshRef.current = directory
     const consumeConversations = (event: Event) => {
       const change = decodeConversationDirectoryChange((event as MessageEvent).data)
       if (!change || controller.signal.aborted) return
       const step = conversationDirectoryStep(change, selectedAgentIdRef.current)
+      if (step.kind === 'reread' || step.kind === 'remove') directoryChangedRef.current = true
       if (step.kind === 'reread') directory.request(step.authoritative)
       // A turn started elsewhere: the row moves up in the rail (ordered by newest turn) without a read.
       else if (step.kind === 'activity') setConversations((current) => stampConversationActivity(current, step.conversationId, step.at))
@@ -769,7 +778,7 @@ export function App({ session }: { session: AccountSession }) {
       const change = decodeChannelChatterEvent((event as MessageEvent).data)
       if (change) chatRef.current?.channelChatterChanged(change)
     }
-    let opened = false
+    let missed = false
     const stop = openReconnectingEventSource(
       sessionEventSource('/api/notifications/events/v2'),
       (events) => {
@@ -779,14 +788,15 @@ export function App({ session }: { session: AccountSession }) {
         events.addEventListener('channel-chatter', consumeChatter)
       },
       () => {
-        // Changes made while the stream was down were not announced: reread once it is back.
-        if (opened) { directory.request(true); chatRef.current?.channelChatterChanged(null) }
-        opened = true
+        // Changes made while the stream was down, or before it first opened late, were not announced: reread once it is back.
+        if (missed) { directory.request(true); chatRef.current?.channelChatterChanged(null) }
+        missed = false
       },
-      () => undefined,
+      () => { missed = true },
     )
     return () => {
       controller.abort()
+      directoryRefreshRef.current = null
       directory.stop()
       stop()
     }
@@ -855,6 +865,7 @@ export function App({ session }: { session: AccountSession }) {
     const controller = new AbortController()
     setLoadingConversations(true)
     setChannelError('conversation', null)
+    directoryChangedRef.current = false
     const agentId = selectedAgentId
     api<unknown>(`/api/agents/${encodeURIComponent(agentId)}/conversations`, {
       signal: controller.signal,
@@ -866,6 +877,8 @@ export function App({ session }: { session: AccountSession }) {
         // state while navigating or after a failed read proves no deletion.
         chatRef.current?.confirmConversationDirectory(agentId, items)
         setConversations(items)
+        // Announced while this read was out: it may have been answered before the change.
+        if (directoryChangedRef.current) directoryRefreshRef.current?.request(true)
         setReconciledConversationAgentId(selectedAgentId)
         const pendingRequest = pendingUnsentNavigationRef.current
         const route = resolveUnsentNavigation(
@@ -1348,7 +1361,7 @@ export function App({ session }: { session: AccountSession }) {
         <CommandPalette destinations={paletteDestinations} onClose={closePalette} searchConversations={searchPaletteConversations} shortcut={paletteShortcutLabel(applePlatform)} />
       </LazyView>}
       <div aria-atomic="true" aria-live="polite" className="visually-hidden">
-        {latestToastCopy ? `${latestToastCopy.title}. ${latestToastCopy.body}` : ''}
+        {arrivedToastCopy ? `${arrivedToastCopy.title}. ${arrivedToastCopy.body}` : ''}
       </div>
 
       <main id="workspace" tabIndex={-1}>

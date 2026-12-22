@@ -67,6 +67,8 @@ internal enum GlobElementKind
 /// <summary>Shared glob compilation and matching against <see cref="WordElement"/> subjects.</summary>
 internal static class GlobMatcher
 {
+    private const int MaxStates = 200_000;
+
     /// <summary>
     /// Parses <c>*</c>, <c>?</c>, <c>[...]</c> (with <c>!</c>/<c>^</c> negation and ranges) and
     /// backslash escapes. Returns null with an error for an unterminated class or trailing escape.
@@ -132,7 +134,18 @@ internal static class GlobMatcher
     /// produce any matching file name. Either makes the result "some value could match".
     /// </summary>
     internal static bool Match(IReadOnlyList<GlobElement> pattern, IReadOnlyList<WordElement> subject,
-        bool holesMayBeAnyText = false, bool globsMayExpand = false)
+        bool holesMayBeAnyText = false, bool globsMayExpand = false) =>
+        Search(pattern, subject, holesMayBeAnyText, globsMayExpand) != PatternMatch.None;
+
+    /// <summary>
+    /// A match that holds whatever the holes contain. <see cref="PatternMatch.Possible"/> means the search was given
+    /// up: a deny rule then denies the unexamined text and an allow rule does not lift a deny for it.
+    /// </summary>
+    internal static PatternMatch MatchAsWritten(IReadOnlyList<GlobElement> pattern, IReadOnlyList<WordElement> subject) =>
+        Search(pattern, subject, holesMayBeAnyText: false, globsMayExpand: false);
+
+    private static PatternMatch Search(IReadOnlyList<GlobElement> pattern, IReadOnlyList<WordElement> subject,
+        bool holesMayBeAnyText, bool globsMayExpand)
     {
         // States are (pattern index, subject index, glob-in-progress emitted a character).
         var visited = new HashSet<(int, int, bool)>();
@@ -142,10 +155,9 @@ internal static class GlobMatcher
         {
             var (i, j, emitted) = stack.Pop();
             if (!visited.Add((i, j, emitted))) continue;
-            // Bounded: patterns and subjects are short. An exhausted search is a
-            // possible match so the caller denies rather than allowing unexamined text.
-            if (visited.Count > 200_000) return true;
-            if (i == pattern.Count && j == subject.Count) return true;
+            // Bounded: patterns and subjects are normally short.
+            if (visited.Count > MaxStates) return PatternMatch.Possible;
+            if (i == pattern.Count && j == subject.Count) return PatternMatch.Definite;
             var p = i < pattern.Count ? pattern[i] : default;
             var hasP = i < pattern.Count;
             var w = j < subject.Count ? subject[j] : default;
@@ -180,7 +192,7 @@ internal static class GlobMatcher
                     break;
             }
         }
-        return false;
+        return PatternMatch.None;
     }
 }
 
@@ -410,9 +422,11 @@ internal sealed class ShellCommandPattern
             var slash = Array.FindLastIndex(word, element => element is { Kind: WordElementKind.Char, Char: '/' });
             if (slash >= 0) candidates.Add(word[(slash + 1)..]);
         }
+        var written = PatternMatch.None;
         foreach (var candidate in candidates)
             foreach (var variant in token.Variants)
-                if (GlobMatcher.Match(variant, candidate)) return PatternMatch.Definite;
+                written = Max(written, GlobMatcher.MatchAsWritten(variant, candidate));
+        if (written != PatternMatch.None) return written;
         // A run-time value in the command name or the command-prefix part (for example
         // '"$dir/git"' or 'git $subcommand') could select a denied command family.
         if ((tokenIndex == 0 || tokenIndex < _prefixLength) && word.Any(element => element.Kind == WordElementKind.Hole))
@@ -546,8 +560,8 @@ internal sealed class PathRulePattern
     }
 
     /// <summary>Matches a normalized root-relative path (no leading slash, '.' for the root).</summary>
-    internal bool Matches(string relativePath) =>
-        Match(relativePath.Select(character => new WordElement(WordElementKind.Char, character)).ToArray()) == PatternMatch.Definite;
+    internal PatternMatch Match(string relativePath) =>
+        Match(relativePath.Select(character => new WordElement(WordElementKind.Char, character)).ToArray());
 
     /// <summary>
     /// Matches path elements from a shell word: run-time values are unknown text that only
@@ -559,9 +573,11 @@ internal sealed class PathRulePattern
         var holed = path.Any(element => element.Kind == WordElementKind.Hole);
         // A definite match needs no help from holes or globs (holes are only absorbed by the
         // pattern's own wildcards here); the literal parts alone decide it.
+        var written = PatternMatch.None;
         if (!globbed)
             foreach (var variant in _variants)
-                if (GlobMatcher.Match(variant, path)) return PatternMatch.Definite;
+                if (GlobMatcher.MatchAsWritten(variant, path) is var result && result > written) written = result;
+        if (written != PatternMatch.None) return written;
         // Otherwise a run-time value ('cat "$f"') or an unexpanded glob could name a denied path, so
         // an unknown operand is a possible match of a path deny rule, like an unknown command name.
         if (globbed || holed)

@@ -7,6 +7,8 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
 {
     internal const int MaxSubscribersPerConversation = 8;
     internal const int SubscriberCapacity = 32;
+    // The most one delta event carries. A longer text (the partial a resumed run shows again, a provider that sends its
+    // whole reply at once) reaches each subscriber as the stream's snapshot instead, like a stream it fell behind on.
     internal const int MaxDeltaBytes = 65_536;
 
     private readonly ConcurrentDictionary<ConversationKey, Hub> _hubs = new();
@@ -93,8 +95,6 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
     private void Publish(Guid ownerUserId, Guid conversationId, Guid runId, string text, bool reasoning)
     {
         if (string.IsNullOrEmpty(text)) return;
-        if (System.Text.Encoding.UTF8.GetByteCount(text) > MaxDeltaBytes)
-            throw new InvalidOperationException($"Assistant delta exceeded the {MaxDeltaBytes}-byte fan-out limit.");
         if (!_hubs.TryGetValue(new(ownerUserId, conversationId), out var hub)) return;
         hub.Publish(runId, text, reasoning);
         if (!reasoning) SpeechTap?.Text(runId, text);
@@ -343,6 +343,8 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
         private int _textBytes;
         private int _reasoningTextBytes;
         private bool _reasoningStarted;
+        // Reasoning started in any provider turn of this run, not only the current one.
+        private bool _reasoningInRun;
         private bool _disposed;
 
         internal bool IsIdle
@@ -369,6 +371,7 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                 _textBytes = 0;
                 _reasoningTextBytes = 0;
                 _reasoningStarted = false;
+                _reasoningInRun = false;
                 _boundary++;
                 Broadcast(new DeltaEvent(
                     key.ConversationId, runId, 0, null, true, false,
@@ -571,6 +574,7 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                 if (reasoning && !_reasoningStarted)
                 {
                     _reasoningStarted = true;
+                    _reasoningInRun = true;
                     Broadcast(new DeltaEvent(
                         key.ConversationId, runId, 0, null, true, false, true, _boundary));
                 }
@@ -583,9 +587,9 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                     _boundary);
                 foreach (var subscriber in _subscribers.Values)
                 {
-                    if (subscriber.Dropped)
+                    if (subscriber.Dropped || textBytes > MaxDeltaBytes)
                     {
-                        ResetDroppedSubscriber(subscriber, runId);
+                        SendSnapshot(subscriber, runId);
                         continue;
                     }
                     if (!subscriber.Channel.Writer.TryWrite(item)) subscriber.Dropped = true;
@@ -636,13 +640,15 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                 if (!subscriber.Channel.Writer.TryWrite(item)) subscriber.Dropped = true;
         }
 
-        private void ResetDroppedSubscriber(Subscriber subscriber, Guid runId)
+        private void SendSnapshot(Subscriber subscriber, Guid runId)
         {
             while (subscriber.Channel.Reader.TryRead(out _)) { }
             WriteReset(subscriber, new DeltaEvent(
                 key.ConversationId, runId, _sequence, Snapshot(_text), true, false,
                 Boundary: _boundary));
-            if (_reasoningStarted)
+            // The emptied queue can have held the reset that clears the previous turn's reasoning, so a turn that has none
+            // yet still sends its (empty) reasoning.
+            if (_reasoningInRun)
                 WriteReset(subscriber, new DeltaEvent(
                     key.ConversationId, runId, _reasoningSequence,
                     Snapshot(_reasoningText), true, false, true, _boundary));

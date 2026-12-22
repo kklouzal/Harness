@@ -154,8 +154,7 @@ internal sealed class GitHubClient : IDisposable
             etag, cancellationToken);
         if (response.StatusCode == HttpStatusCode.NotModified) return new(null, etag);
         using var document = await ReadAsync(response, cancellationToken);
-        var newTag = response.Headers.ETag?.ToString();
-        return new(ParsePullRequest(document.RootElement), newTag is { Length: <= 200 } ? newTag : null);
+        return new(ParsePullRequest(document.RootElement), Tag(response));
     }
 
     /// <summary>Pull requests whose head is <c>owner:branch</c> in this repository (newest first, at most 10).</summary>

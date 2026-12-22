@@ -49,7 +49,15 @@ internal sealed class ExecJobWorker(
                 }
                 while (active.Count < _scheduling.TotalConcurrency)
                 {
-                    var claim = await ClaimAsync(stoppingToken);
+                    JobClaim? claim;
+                    try { claim = await ClaimAsync(stoppingToken); }
+                    catch (Exception exception) when (!stoppingToken.IsCancellationRequested && exception is NpgsqlException or TimeoutException)
+                    {
+                        // Nothing was claimed (ClaimCommit), so queued jobs stay queued. Ending the worker would stop the server,
+                        // every active job and every active run.
+                        if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Queued background jobs could not be claimed; trying again");
+                        break;
+                    }
                     if (claim is null) break;
                     active.Add(RunObservedAsync(claim, jobsLifetime.Token));
                 }
@@ -96,9 +104,10 @@ internal sealed class ExecJobWorker(
         {
             if (owners.TryRunning(owner) is not { } runtime) continue;
             try { await ObserveOwnerAsync(owner, runtime, token); }
-            catch (Exception exception) when (!token.IsCancellationRequested && exception is Npgsql.PostgresException or ObjectDisposedException)
+            catch (Exception exception) when (!token.IsCancellationRequested && exception is NpgsqlException or TimeoutException or ObjectDisposedException)
             {
-                // A report one Pod can make invalid, or a generation retired mid-poll, is that owner's problem only.
+                // A report one Pod can make invalid, or a generation retired mid-poll, is that owner's problem only. Without the
+                // database, events stay unacknowledged at the runtime, and storing one twice is harmless.
                 if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Runtime lifecycle report of owner {Owner} could not be stored; it will be retried.", owner);
             }
         }
@@ -212,7 +221,13 @@ internal sealed class ExecJobWorker(
     {
         foreach (var ownerUserId in _claimRotation.Order(await AccountDirectory.OwnersWithQueuedExecJobsAsync(_connectionString, token)))
         {
-            var claim = await ClaimForOwnerAsync(ownerUserId, token);
+            JobClaim? claim;
+            try { claim = await ClaimForOwnerAsync(ownerUserId, token); }
+            catch
+            {
+                _claimRotation.Served(ownerUserId); // The next pass starts after an owner whose claim fails, not with it.
+                throw;
+            }
             if (claim is null) continue;
             _claimRotation.Served(ownerUserId);
             return claim;
@@ -240,9 +255,10 @@ internal sealed class ExecJobWorker(
                 reader.IsDBNull(7) ? null : reader.GetGuid(7))
             : null;
         await reader.DisposeAsync();
-        await transaction.CommitAsync(token);
         if (claim is not null)
         {
+            await ClaimCommit.CommitAsync(_connectionString, ownerDb,
+                "SELECT started_at IS NOT NULL FROM exec_jobs WHERE id=@id FOR NO KEY UPDATE NOWAIT", claim.Id, token);
             wakeSignal.SignalStarted(claim.Id);
             deltaBroadcaster.NotifyDurableStateChanged(claim.OwnerId, claim.ConversationId);
         }
@@ -325,8 +341,10 @@ internal sealed class ExecJobWorker(
         {
             status = "cancelled"; error = "Background command was cancelled.";
         }
-        catch (HttpRequestException)
+        catch (Exception exception) when (dispatched && exception is HttpRequestException or IOException
+            or OperationCanceledException or ObjectDisposedException)
         {
+            // The connection broke, or this server dropped it because the environment is ending.
             status = "interrupted";
             error = $"Execution runtime connection lost at {DateTimeOffset.UtcNow:O}; command completion is unknown. " +
                 "No automatic replay. Inspect the process and logs before explicitly restarting it.";

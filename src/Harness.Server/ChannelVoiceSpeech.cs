@@ -82,11 +82,18 @@ internal sealed class VoiceSpeechSegmenter
         var speakable = false;
         var first = -1;
         int clause = -1, space = -1;
+        var spaceFence = fence;
         for (var index = 0; index < text.Length; index++)
         {
             var character = text[index];
             if (first >= 0 && index - first >= MaximumPieceCharacters)
-                return Forced(text, first, clause, space);
+            {
+                var cut = Forced(text, first, clause, space);
+                // The state at the cut: a fence mark after it is read again with the next piece. A clause mark is never in a fence.
+                if (cut == clause) fence = false;
+                else if (cut == space) fence = spaceFence;
+                return cut;
+            }
             if (char.IsWhiteSpace(character))
             {
                 if (first < 0) continue;
@@ -98,6 +105,7 @@ internal sealed class VoiceSpeechSegmenter
                         return SkipWhiteSpace(text, index);
                 }
                 space = index + 1;
+                spaceFence = fence;
                 continue;
             }
             if (first < 0) first = index;
@@ -339,6 +347,8 @@ internal sealed class ChannelVoiceLiveReply(Guid ownerUserId, Guid conversationI
     private bool _begun;
     private bool _streamEnded;
     private long _streamEndedAt;
+    // How much of _turn the attempt that was running when the stream ended had written.
+    private int _written;
     private bool _attached;
     private bool _changed;
     private bool _closed;
@@ -416,6 +426,7 @@ internal sealed class ChannelVoiceLiveReply(Guid ownerUserId, Guid conversationI
                 Repeatable();
                 return false;
             }
+            if (_replay is not null) KeepWritten(_replayed);
             FinishTurn();
             if (_calls.Count > 0)
             {
@@ -433,8 +444,11 @@ internal sealed class ChannelVoiceLiveReply(Guid ownerUserId, Guid conversationI
         lock (_gate)
         {
             if (_closed) return false;
+            // The stream can be ended twice (a run's end and its recovery): only the first knows what was written.
+            if (_streamEnded) return _begun || _beginRequested;
             _streamEnded = true;
             _streamEndedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            _written = _replay is null ? _turn.Length : _replayed;
             // The attempt may be repeated after a provider outage; a finished run flushes it (Finish).
             Repeatable();
             Signal();
@@ -536,18 +550,7 @@ internal sealed class ChannelVoiceLiveReply(Guid ownerUserId, Guid conversationI
         lock (_gate)
         {
             if (_closed) return;
-            // An attempt that was being repeated ended: only what the last attempt wrote is the reply.
-            if (_replay is not null && _replayed > 0 && _replayed < _turn.Length)
-            {
-                var start = _segmenter.Start;
-                _turn.Length = _replayed;
-                if (!_held)
-                {
-                    _segmenter.Reset(start);
-                    if (_replayed > start) Feed(_turn.ToString(start, _replayed - start));
-                }
-            }
-            _replay = null;
+            if (_replay is not null) KeepWritten(_streamEnded ? _written : _replayed);
             FinishTurn();
             _settled = true;
         }
@@ -586,6 +589,19 @@ internal sealed class ChannelVoiceLiveReply(Guid ownerUserId, Guid conversationI
     {
         _replay = _turn.Length > 0 ? _turn.ToString() : null;
         _replayed = 0;
+    }
+
+    // Only what the last attempt wrote is the reply: the rest of an earlier, discarded attempt at this provider turn that
+    // was not spoken yet stays unsaid. A tool call written as text, corrected by a real call that writes nothing, would
+    // otherwise be read aloud when that call's turn is kept.
+    private void KeepWritten(int written)
+    {
+        if (written >= _turn.Length) return;
+        _turn.Length = written;
+        if (_held) return;
+        var start = _segmenter.Start;
+        _segmenter.Reset(start);
+        if (written > start) Feed(_turn.ToString(start, written - start));
     }
 
     private void FinishTurn()

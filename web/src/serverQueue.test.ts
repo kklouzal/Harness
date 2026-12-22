@@ -37,6 +37,9 @@ test('an accepted or changed entry is merged in sending order until the next liv
   assert.deepEqual(withServerEntry([first, third], entry('entry-2', 'request-2', 2)).map((item) => item.id), ['entry-1', 'entry-2', 'entry-3'])
   const edited = { ...first, content: 'edited' }
   assert.deepEqual(withServerEntry([first, third], edited), [edited, third])
+  // Server times drop trailing zeros, so "…00.5Z" is before "…00.51Z" although its text sorts after it.
+  const half = { ...first, createdAt: '2026-10-24T00:00:00.5Z' }, later = { ...third, createdAt: '2026-10-24T00:00:00.51Z' }
+  assert.deepEqual(withServerEntry([later], half), [half, later])
   // An unchanged queue is recognised (the live state is re-sent for unrelated changes); any visible difference is not.
   assert.equal(sameServerQueue([first, third], [{ ...first }, { ...third, createdAt: third.createdAt }]), true)
   assert.equal(sameServerQueue([first, third], [first]), false)

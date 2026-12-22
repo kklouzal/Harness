@@ -515,12 +515,16 @@ internal static class ManagedAttachmentRetirements
         { throw new AttachmentRetirementCleanupException(expected, "cleanup_unavailable", failure); }
     }
 
+    // Five seconds for the journal and the renames, and time to read the copy at 8 MiB/s, which a share on a 100 Mbit/s
+    // link still reaches: a fixed bound would never let a large copy there be proved and deleted.
+    internal static TimeSpan CleanupDeadline(long byteLength) => TimeSpan.FromSeconds(5 + byteLength / (8 * 1024 * 1024));
+
     private static async Task<bool> CleanupCoreAsync(string connectionString, ExecutionRootResolver roots,
         ManagedAttachmentRetirement expected, bool explicitReconciliation, CancellationToken token,
         bool attemptCharged = false, Guid? captureOwner = null, bool confirmMissingCopies = false)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        deadline.CancelAfter(CleanupDeadline(expected.ByteLength));
         var bounded = deadline.Token;
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, expected.OwnerUserId, bounded);
         var connection = ownerDb.Connection;

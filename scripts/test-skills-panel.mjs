@@ -71,7 +71,8 @@ try {
       return route.fulfill({ json: { id: skillMine, revision: own[0].revision, status: own[0].status, body: 'OWN_BODY', validation: 'user_authored',
         originAgentId: null, originAgentName: null, document: ownDocument, origin: 'user' } })
     if (path === `/api/skills/${skillMine}` && method === 'PUT') {
-      assert.equal(request.postDataJSON().expectedRevision, own[0].revision)
+      if (request.postDataJSON().expectedRevision !== own[0].revision) return route.fulfill({ status: 409,
+        json: { error: 'This skill changed since you opened it.', code: 'skill_revision_conflict', revision: own[0].revision } })
       ownDocument = request.postDataJSON().document; own = [{ ...own[0], title: ownDocument.title, revision: own[0].revision + 1 }]
       return route.fulfill({ json: { id: skillMine, revision: own[0].revision, changed: true } })
     }
@@ -435,12 +436,24 @@ try {
   assert.equal(JSON.parse(requests.findLast(request => request.method === 'PUT').body).expectedRevision, 1)
   await page.getByRole('button', { name: 'Read Rotate and compress the build logs', exact: true }).click()
   await page.getByText('Revision 2. Written by you.', { exact: true }).waitFor()
+  // A skill changed elsewhere refuses the first save, keeps the text, and is replaced only by saving again.
+  await page.getByRole('button', { name: 'Edit Rotate and compress the build logs', exact: true }).click()
+  await form.waitFor()
+  own = [{ ...own[0], revision: 3 }]
+  await page.getByLabel('Title', { exact: true }).fill('Rotate, compress and prune the build logs')
+  await page.getByRole('button', { name: 'Save skill', exact: true }).click()
+  await page.getByRole('alert').filter({ hasText: 'changed elsewhere after you opened it. Your text is kept here: save again to replace revision 3' }).waitFor()
+  assert.equal(await page.getByLabel('Title', { exact: true }).inputValue(), 'Rotate, compress and prune the build logs')
+  assert.equal(own[0].revision, 3)
+  await page.getByRole('button', { name: 'Save skill', exact: true }).click()
+  await page.getByText('Skill “Rotate, compress and prune the build logs” saved as a new revision.', { exact: true }).waitFor()
+  assert.equal(JSON.parse(requests.findLast(request => request.method === 'PUT').body).expectedRevision, 3)
   // Retire and Restore.
-  await page.getByRole('button', { name: 'Retire Rotate and compress the build logs', exact: true }).click()
+  await page.getByRole('button', { name: 'Retire Rotate, compress and prune the build logs', exact: true }).click()
   await page.getByRole('status').filter({ hasText: 'Restore brings it back' }).waitFor()
   await page.getByRole('button', { name: 'Confirm retire', exact: true }).click()
-  await page.getByRole('button', { name: 'Restore Rotate and compress the build logs', exact: true }).click()
-  await page.getByText('“Rotate and compress the build logs” is active again.', { exact: true }).waitFor()
+  await page.getByRole('button', { name: 'Restore Rotate, compress and prune the build logs', exact: true }).click()
+  await page.getByText('“Rotate, compress and prune the build logs” is active again.', { exact: true }).waitFor()
   assert.deepEqual(errors, [])
   console.log('Chromium Skill Library smoke passed: lazy top-level entry, shared routes and origin display, row summaries and removal dates, status filter and search, modes and their feedback, the missing-provider warning, all-agent mining/retry, the procedure shown by its parts, reviewed revision activation, Keep, paging both ways, errors, navigation cancellation, retirement and confirmed deletion; Mine and Learned tabs by pointer and keys; the skill form with its parts, help, size and errors; saving, editing, retiring and restoring an own skill.')
 } catch (error) { failures.push(error) }

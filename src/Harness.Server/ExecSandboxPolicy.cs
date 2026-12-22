@@ -150,7 +150,6 @@ internal static class ExecSandboxRoots
         [".harness", "plans"], [".harness", "exec-output"], [".harness", "exec-jobs"], [".home"], [".tmp"]
     ];
 
-
     private static readonly string[][] RuntimeDirectories = [[".tools", "bin"]];
 
     internal static PreparedSandboxRoot Prepare(OwnerWorkspace workspaces, ExecRootDescriptor root)

@@ -1063,13 +1063,23 @@ static int relay_interactive(pid_t child, int master)
     int cleanup_started = 0;
 
     while (!master_closed || !child_exited) {
-        if (!child_exited) {
+        // Reap adopted children while the terminal runs: their zombies would otherwise
+        // hold process slots for its whole life. The command itself stays unreaped
+        // until its session is cleaned up.
+        for (int reaped = 0; !child_exited && reaped < 256; reaped++) {
             siginfo_t observed = { 0 };
-            int inspected = waitid(P_PID, (id_t)child, &observed, WEXITED | WNOHANG | WNOWAIT | __WALL);
-            if (inspected == 0 && observed.si_pid == child)
-                child_exited = 1;
-            else if (inspected < 0 && errno != EINTR)
+            if (waitid(P_ALL, 0, &observed, WEXITED | WNOHANG | WNOWAIT | __WALL) != 0) {
+                if (errno == EINTR)
+                    continue;
                 fail("could not inspect interactive command");
+            }
+            if (observed.si_pid == 0)
+                break;
+            int adopted;
+            if (observed.si_pid == child)
+                child_exited = 1;
+            else if (waitpid(observed.si_pid, &adopted, WNOHANG | __WALL) < 0 && errno != EINTR)
+                fail("could not reap adopted interactive child");
         }
 
         if ((stop_requested || child_exited) && !cleanup_started) {
@@ -1341,6 +1351,7 @@ static int is_identity_token(const char *text)
 //   [--identity ID] [--no-network] [--policy COUNT {CLASS PATH}xCOUNT] --interactive WORKSPACE ROWS COLUMNS COMMAND
 //   PREFIX --policy COUNT {CLASS PATH}xCOUNT --git WORKSPACE GITARG...
 //   PREFIX [--policy COUNT {CLASS PATH}xCOUNT] --exec WORKSPACE /ABSOLUTE/PROGRAM ARG...
+//   PREFIX --media-scratch --exec WORKSPACE /ABSOLUTE/PROGRAM ARG...
 //   <browser owner mode> PROOF WORKSPACE -s=...  (agent root, no policy)
 int main(int argc, char **argv)
 {

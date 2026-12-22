@@ -77,6 +77,7 @@ import { pollWhileVisible, statusPollDelay } from './visiblePolling.ts'
 import { useReportUnsavedChanges } from './settingsDirty.ts'
 import { useDiscardConfirmation, useSessionDraft } from './DiscardChangesDialog.tsx'
 import { formatDateTime } from './dateTime.ts'
+import { focusIfDropped, keepingFocus } from './focusRestore.ts'
 
 type AgentOption = { id: string; name: string }
 type Request = <T>(path: string, init?: RequestInit) => Promise<T>
@@ -322,6 +323,8 @@ export function ChannelSettings({
   const [loading, setLoading] = useState(false)
   const [mutation, setMutation] = useState(false)
   const mutationPendingRef = useRef(false)
+  /** Where focus goes when the running write, whose success closed its form, ends: until then the target is disabled. */
+  const focusAfterWriteRef = useRef<(() => HTMLElement | null | undefined) | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [runtime, setRuntime] = useState<ChannelRuntime | null>(null)
@@ -407,7 +410,7 @@ export function ChannelSettings({
     })
   }
 
-  async function load(signal?: AbortSignal) {
+  async function load(signal?: AbortSignal): Promise<ChannelBinding[] | undefined> {
     const isCurrent = latestRequestGuard(loadGenerationRef, signal)
     setLoading(true)
     setError(null)
@@ -424,7 +427,7 @@ export function ChannelSettings({
         request<unknown>('/api/channel-bindings', init),
         projectLoad,
       ])
-      if (!isCurrent()) return
+      if (!isCurrent()) return undefined
       const nextPlugins = decodeChannelPlugins(pluginValue)
       const nextAccounts = decodeChannelAccounts(accountValue)
       const nextBindings = decodeChannelBindings(bindingValue)
@@ -452,9 +455,11 @@ export function ChannelSettings({
           values: accountValues(nextPlugins[0]),
         })
       }
+      return nextBindings
     } catch (reason) {
       if (isCurrent())
         setError(reason instanceof Error ? reason.message : 'Channels could not be loaded.')
+      return undefined
     } finally {
       if (isCurrent()) setLoading(false)
     }
@@ -467,6 +472,17 @@ export function ChannelSettings({
     return () => controller.abort()
   }, [active, bindingsActive])
 
+  /** Refresh bindings, also for the open editor: its next save is then made against the binding as it is now, so a save
+   * refused because the binding had changed (a /model or /new in the channel) can be repeated without losing the edits. */
+  async function refreshBindings() {
+    setNotice(null)
+    const generation = bindingEditorGenerationRef.current
+    const current = (await load())?.find((binding) => binding.id === bindingEditRevision?.id)
+    if (!current || !bindingEditRevision || current.revision <= bindingEditRevision.revision
+        || generation !== bindingEditorGenerationRef.current) return
+    setBindingEditRevision(captureEditRevision(current))
+    setNotice('This binding changed after you opened it. The form keeps what it shows; saving replaces the current settings, shown below it.')
+  }
 
   useEffect(() => {
     if (!active || !bindingsActive || toolCatalog) return
@@ -603,7 +619,6 @@ export function ChannelSettings({
     setPendingNewBinding(false)
     openNewBinding()
   }, [pendingNewBinding, selectedAccountId, selectedPlugin?.type])
-
 
   useEffect(() => {
     if (!active || !bindingsActive || !showBindingForm || !bindingDraft.providerId) {
@@ -746,7 +761,7 @@ export function ChannelSettings({
     return () => controller.abort()
   }, [accountsActive, request, selectedAccountId, supportsAuthentication])
 
-  async function mutate(action: () => Promise<void>, success: string) {
+  const mutate = keepingFocus(async (action: () => Promise<void>, success: string) => {
     if (mutationPendingRef.current) return false
     mutationPendingRef.current = true
     loadGenerationRef.current += 1
@@ -768,7 +783,15 @@ export function ChannelSettings({
     } finally {
       mutationPendingRef.current = false
       setMutation(false)
+      if (focusAfterWriteRef.current) focusIfDropped(focusAfterWriteRef.current)
+      focusAfterWriteRef.current = null
     }
+  })
+
+  /** Focus for a form that opens or closes; a write that closes one gives focus on when it has ended. */
+  function moveFocus(target: () => HTMLElement | null | undefined) {
+    if (mutationPendingRef.current) focusAfterWriteRef.current = target
+    else focusNextFrame(target)
   }
 
   function selectDraftPlugin(type: string) {
@@ -827,7 +850,7 @@ export function ChannelSettings({
         if (!accountsActiveRef.current || accountDetailGeneration.current !== detailGeneration) return
         setSelectedAccountId(created.id)
         const focusGeneration = accountDraftGenerationRef.current
-        focusNextFrame(() => accountsActiveRef.current && accountDraftGenerationRef.current === focusGeneration
+        moveFocus(() => accountsActiveRef.current && accountDraftGenerationRef.current === focusGeneration
           ? document.getElementById('channel-account-toggle') : null)
       } else retainedNewerDraft = true
     }, draftPlugin.capabilityNames.includes('authentication')
@@ -999,7 +1022,7 @@ export function ChannelSettings({
     setShowBindingForm(false)
     setBindingEditRevision(null)
     setSelectedBindingId((current) => current ?? bindings[0]?.id ?? null)
-    focusNextFrame(() => returnFocus?.isConnected ? returnFocus : null)
+    moveFocus(() => returnFocus?.isConnected ? returnFocus : null)
   }
 
   function setBindingConversationKind(conversationKind: 'direct' | 'group') {
@@ -1247,6 +1270,9 @@ export function ChannelSettings({
       ))
       if (rotation.bindingId !== binding.id || rotation.agentId !== binding.agentId)
         throw new Error('Fresh channel conversation returned an unexpected binding.')
+      // The rotation is a revision of the binding, not of its settings: an editor open on it stays current.
+      setBindingEditRevision((current) => current?.id === binding.id && current.revision === binding.revision
+        ? { id: binding.id, revision: rotation.bindingRevision } : current)
     }, 'Fresh Harness conversation started. The previous transcript remains available in Chat.')
   }
 
@@ -1303,6 +1329,8 @@ export function ChannelSettings({
   function selectBinding(binding: ChannelBinding) {
     if (mutation || binding.id === selectedBindingId) return
     confirmBindingSwitch(() => {
+      // Focus belongs on the chosen row, not on the button that opened the form this closes.
+      bindingReturnFocusRef.current = null
       closeBindingForm()
       setSelectedBindingId(binding.id)
       setSelectedAccountId(binding.accountId)
@@ -1370,7 +1398,7 @@ export function ChannelSettings({
   const actions = bindingsActive ? <button type="button" disabled={loading || mutation} onClick={() => {
     void runtimePoll.current?.refreshNow()
     void voicePoll.current?.refreshNow()
-    void load()
+    void keepingFocus(refreshBindings)()
   }}>Refresh bindings</button> : selectedAccount ? <>
     <button aria-label={`${selectedAccount.enabled ? 'Disable' : 'Enable'} ${selectedAccount.name}`} disabled={mutation || !selectedAccount.enabled && !accountAuthenticationReady(selectedAccount)} onClick={() => setAccountEnabled(!selectedAccount.enabled)} type="button">{selectedAccount.enabled ? 'Disable' : 'Enable'}</button>
     <ConfirmButton key={selectedAccount.id} className="danger" confirmLabel="Confirm delete" disabled={mutation} label={`Delete ${selectedAccount.name}`}

@@ -1,11 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { ApiError, mergeOrdered } from './appApi.ts'
-import { decodeRunProviderMetrics, decodeRunsProviderMetrics, retainToolCallStartsForRun, RunProviderMetricsDecodeError } from './appState.ts'
-import { retainPartialAssistantForRun } from './assistantDelta.ts'
-import { createTurnRequest } from './composerSession.ts'
-import { dispatchableHead, removeDispatchedHead, shouldWaitForTerminalAfterConflict, transitionQueuedTurn, updateQueuedTurn } from './composerQueue.ts'
-
+import { ApiError } from './appApi.ts'
 import { dispatchQueuedHead } from './queuedTurnDispatch.ts'
 
 // Execute the chat owner's actual dispatch step without React or a DOM. Its
@@ -23,22 +18,19 @@ for (const refreshFails of [false, true, 'invalid-metrics']) test(`dispatch guar
   let requestCount = 0
   const guardDuringRecovery: boolean[] = []
   const bindings = {
-    useEffect: (run: () => void) => run(), selectedConversationId: 'conversation', loadingMessages: false,
-    dispatchingConversationIdsRef: { current: guards }, activeRun: false, latestRun: null, runs: [], queuedTurns: queue,
-    dispatchableHead, updateQueuedTurn, transitionQueuedTurn, shouldWaitForTerminalAfterConflict, createTurnRequest,
-    decodeRunProviderMetrics, decodeRunsProviderMetrics, RunProviderMetricsDecodeError,
-    selectedConversationIdRef: { current: 'conversation' }, ApiError,
+    selectedConversationId: 'conversation', loadingMessages: false,
+    dispatchingConversationIdsRef: { current: guards }, activeRun: null, latestRun: null, runs: [], queuedTurns: queue,
+    selectedConversationIdRef: { current: 'conversation' },
     api: async () => {
       requestCount += 1
       if (requestCount === 1) throw new ApiError('busy', 409, 'conversation_busy')
       return recovery
     },
-    jsonRequest: () => ({}),
     setQueuedTurnsByConversation: (update: (current: typeof state) => typeof state) => {
       if (requestCount > 1) guardDuringRecovery.push(guards.has('conversation'))
       state = update(state)
     },
-    setRuns: () => {}, setChannelError: () => {}, reconcileRuns: (_current: unknown, incoming: unknown) => incoming,
+    setRuns: () => {}, setChannelError: () => {},
   }
   dispatchQueuedHead(bindings as never)
   await flush()
@@ -65,17 +57,14 @@ test(`accepted turn with invalid run telemetry retains its receipt without repla
   const acceptedMessage = { id: 'message-accepted', conversationId: 'conversation', runId: null, runSequence: null,
     role: 'user', createdAt: '2026-10-06T00:00:00Z', content: 'request' }
   const bindings = {
-    useEffect: (run: () => void) => run(), selectedConversationId: 'conversation', loadingMessages: false,
-    dispatchingConversationIdsRef: { current: guards }, activeRun: false, latestRun: null, runs: [], queuedTurns: queue,
-    dispatchableHead, updateQueuedTurn, transitionQueuedTurn, shouldWaitForTerminalAfterConflict, createTurnRequest,
-    decodeRunProviderMetrics, decodeRunsProviderMetrics, RunProviderMetricsDecodeError, removeDispatchedHead,
-    retainPartialAssistantForRun, retainToolCallStartsForRun, mergeOrdered,
-    selectedConversationIdRef: { current: 'conversation' }, ApiError,
+    selectedConversationId: 'conversation', loadingMessages: false,
+    dispatchingConversationIdsRef: { current: guards }, activeRun: null, latestRun: null, runs: [], queuedTurns: queue,
+    selectedConversationIdRef: { current: 'conversation' },
     api: async () => {
       requestCount++
       return { message: acceptedMessage, run: malformedRun }
     },
-    jsonRequest: () => ({}), forceMessagesScrollToBottom: () => {},
+    forceMessagesScrollToBottom: () => {},
     setQueuedTurnsByConversation: (update: (current: typeof state) => typeof state) => { state = update(state) },
     setPartialAssistant: (update: (current: null) => unknown) => update(null),
     setPartialReasoning: (update: (current: null) => unknown) => update(null),
@@ -84,7 +73,6 @@ test(`accepted turn with invalid run telemetry retains its receipt without repla
     setMessages: (update: (current: typeof messages) => typeof messages) => { messages = update(messages) },
     setRuns: () => { runUpdates++ },
     setChannelError: (_channel: string, message: string | null) => notices.push(message),
-    reconcileRuns: (_current: unknown, incoming: unknown) => incoming,
   }
   const execute = () => dispatchQueuedHead(bindings as never)
   execute()

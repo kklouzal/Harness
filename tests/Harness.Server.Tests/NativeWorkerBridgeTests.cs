@@ -587,6 +587,25 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         Assert.Equal(HarnessFinishReason.Completed, result.FinishReason);
     }
 
+    // The worker still waits for the reply that did not arrive, so its heartbeats are all that will ever follow.
+    [Fact]
+    public async Task AReplyThatCannotBeDeliveredEndsTheTurnWhileTheWorkerOnlyBeats()
+    {
+        var provider = Provider(ProviderTypes.Codex, Guid.NewGuid());
+        await using var worker = await ScriptedWorker.StartAsync(async turn =>
+        {
+            turn.LosesReplies = true;
+            await turn.ToolAsync("call-1", "exec");
+            while (true)
+            {
+                await Task.Delay(20, turn.Aborted);
+                await turn.WriteAsync(new NativeFrame(turn.NextSeq(), NativeFrameTypes.Heartbeat));
+            }
+        });
+        await Assert.ThrowsAsync<NativeBridgeLostException>(() => worker.Client.ExecuteTurnAsync(TurnCall(provider), provider,
+            ToolRequest(provider, (_, _) => Task.FromResult(new HarnessToolResult("done", true)), "exec"), Token).WaitAsync(TimeSpan.FromSeconds(10), Token));
+    }
+
     [Fact]
     public async Task AStreamThatGoesSilentCountsAsLost()
     {
@@ -1644,6 +1663,24 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         Assert.Equal(ProviderAuthenticationCompletionState.Failed, (await adapter.CancelAuthenticationAsync(actor, challenge.LoginId, Token)).State);
     }
 
+    // The poll that reads the outcome ends the sign-in's Pod, and with it a cancel that was on its way there.
+    [Fact]
+    public async Task ACancelThatLosesItsWorkerToASettledPollReportsTheSettledOutcome()
+    {
+        var owner = Guid.NewGuid();
+        var signIn = new SettledSignIn();
+        var runtimes = new TwoOwners((owner, signIn)) { SignInPod = _ => Task.FromResult<INativeWorkerClient>(signIn) };
+        var adapter = NativeAdapters.Claude(runtimes, new InMemoryNativeMetadata());
+        var actor = new ProviderAuthenticationActor(owner, Guid.NewGuid());
+        var challenge = await adapter.StartAuthenticationAsync(actor, Token);
+        signIn.BeforeCancelFails = async () => Assert.Equal(ProviderAuthenticationCompletionState.Succeeded,
+            (await adapter.PollAuthenticationAsync(actor, challenge.LoginId, TimeSpan.Zero, Token)).State);
+
+        Assert.Equal(ProviderAuthenticationCompletionState.Succeeded, (await adapter.CancelAuthenticationAsync(actor, challenge.LoginId, Token)).State);
+        Assert.False(runtimes.IsSignInActive(owner));
+        Assert.Equal(ProviderAuthenticationCompletionState.Succeeded, (await adapter.PollAuthenticationAsync(actor, challenge.LoginId, TimeSpan.Zero, Token)).State);
+    }
+
     // The server is what refuses an erase across Pods: an owner's worker cannot tell a pending sign-in elsewhere from an unresolved account, which erase must still clear.
     [Fact]
     public async Task APendingSignInInItsOwnPodRefusesTurnsChecksAndErasesAndThenLetsThemThrough()
@@ -1855,6 +1892,25 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
             Counted(inner.ListModelsAsync(call, provider, cancellationToken));
     }
 
+    /// <summary>A sign-in that has succeeded, on a worker that is gone by the time a cancel reaches it.</summary>
+    private sealed class SettledSignIn : UnusedNativeWorker
+    {
+        private static readonly DateTimeOffset Expires = DateTimeOffset.UtcNow.AddMinutes(5);
+        internal Func<Task> BeforeCancelFails { get; set; } = () => Task.CompletedTask;
+        public override Task<NativeAuthScope> FenceExternalSignInAsync(NativeCall call, CancellationToken cancellationToken) => Task.FromResult(new NativeAuthScope(0, false));
+        public override Task<NativeLoginStart> StartLoginAsync(NativeCall call, CancellationToken cancellationToken) =>
+            Task.FromResult(new NativeLoginStart("settled-login", "https://sign-in.test/", null, Expires, ProviderAuthenticationFlowKind.BrowserAuthorizationCode));
+        public override Task<NativeLoginCompletion> PollLoginAsync(NativeCall call, string loginId, TimeSpan wait, CancellationToken cancellationToken) =>
+            Task.FromResult(new NativeLoginCompletion(ProviderAuthenticationCompletionState.Succeeded, Expires));
+        public override Task<NativeAuthStatusReply> ReadAuthenticationAsync(NativeCall call, CancellationToken cancellationToken) =>
+            Task.FromResult(new NativeAuthStatusReply(true, "claude", null, null, null, false));
+        public override async Task<NativeLoginCompletion> CancelLoginAsync(NativeCall call, string loginId, CancellationToken cancellationToken)
+        {
+            await BeforeCancelFails();
+            throw new IOException("The sign-in's Pod has gone.");
+        }
+    }
+
     /// <summary>A hostile or broken worker: real HTTP over a real socket, with whatever frames its script writes.</summary>
     private sealed class ScriptedWorker : IAsyncDisposable
     {
@@ -1911,6 +1967,11 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
             app.MapPost("/v1/turns/{operation:guid}/reply", async (HttpContext context, Guid operation) =>
             {
                 var reply = await JsonSerializer.DeserializeAsync<NativeTurnReply>(context.Request.Body, NativeBridgeJson.Options, context.RequestAborted);
+                if (current?.LosesReplies == true)
+                {
+                    context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                    return;
+                }
                 if (current?.RefusedReplies is { } refused)
                 {
                     context.Response.StatusCode = StatusCodes.Status409Conflict;
@@ -1948,6 +2009,8 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         private long _sequence;
         internal TaskCompletionSource? RefusedReplies { get; private set; }
         internal void RefuseReplies(TaskCompletionSource refused) => RefusedReplies = refused;
+        internal bool LosesReplies { get; set; }
+        internal CancellationToken Aborted => context.RequestAborted;
         internal Task CancelRequested => cancelRequested;
         internal long NextSeq() => ++_sequence;
 

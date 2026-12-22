@@ -117,6 +117,9 @@ public sealed class StorageHelperTests : IDisposable
         CredentialFiles.Remove(path);
         Assert.False(File.Exists(path));
 
+        // A helper killed during a mount leaves its file; the next one starts without it.
+        reopened.Write(new SmbCredential("harness", "p,a=ss w0rd"));
+        _ = new CredentialFiles(_credentials.Directory, requireRootOwnedTmpfs: false);
         Assert.Empty(Directory.EnumerateFileSystemEntries(_credentials.Directory));
 
         var link = Path.Combine(_root, "credential-link");

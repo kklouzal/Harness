@@ -138,7 +138,7 @@ function TableView({ caption, children }: { caption: string; children: ReactNode
   </details>
 }
 
-export type StackedPoint = { start: number; segments: StackSegment[] }
+type StackedPoint = { start: number; segments: StackSegment[] }
 
 /** Stacked columns over time, one column per bucket with calls; segments bottom to top in series order. */
 export function StackedColumnChart({ label, series, points, domain, format, formatAxis = format, totalLabel = 'Total' }: {
@@ -208,7 +208,7 @@ export function StackedColumnChart({ label, series, points, domain, format, form
   </div>
 }
 
-export type RangePoint = { start: number; stat: UsageStat }
+type RangePoint = { start: number; stat: UsageStat }
 
 /** Per-bucket lowest-to-highest band with the mean as a line; a bucket with no neighbour is a short range bar and a dot. */
 export function RangeBandChart({ label, color, points, domain, format, unit }: {

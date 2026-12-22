@@ -68,7 +68,7 @@ internal static class DenyRuleDefaults
 internal sealed class DenyRuleStore(IConfiguration configuration)
 {
     // Per registry: the instance's global rules, and each owner's private ones. The registries are counted apart
-    // (CreateAsync counts the rows of the new rule's own registry), so no account's rules use up the instance's
+    // (RegistryFullAsync counts the rows of the registry a rule is added or moved to), so no account's rules use up the instance's
     // global allowance or another account's, and global rules use up nobody's own.
     internal const int MaxRulesPerOwner = 1000;
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
@@ -219,6 +219,15 @@ internal sealed class DenyRuleStore(IConfiguration configuration)
         return await command.ExecuteScalarAsync(cancellationToken) is true;
     }
 
+    private static async Task<bool> RegistryFullAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid ownerUserId, DenyRuleInput input, CancellationToken cancellationToken)
+    {
+        await using var count = new NpgsqlCommand(
+            "SELECT count(*) FROM deny_rules WHERE owner_user_id IS NOT DISTINCT FROM @owner", connection, transaction);
+        count.Parameters.Add(TargetOwner(ownerUserId, input));
+        return (long)(await count.ExecuteScalarAsync(cancellationToken))! >= MaxRulesPerOwner;
+    }
+
     internal async Task<DenyRuleMutation> CreateAsync(Guid ownerUserId, bool administrator, DenyRuleInput input,
         CancellationToken cancellationToken)
     {
@@ -236,12 +245,8 @@ internal sealed class DenyRuleStore(IConfiguration configuration)
             return new(DenyRuleMutationStatus.ProjectNotFound);
         // A global rule is shared configuration, which only the instance context writes.
         if (input.Scope == DenyRuleScope.Global) await ownerDb.UseInstanceContextAsync(cancellationToken);
-        await using (var count = new NpgsqlCommand("SELECT count(*) FROM deny_rules WHERE owner_user_id IS NOT DISTINCT FROM @owner", connection, transaction))
-        {
-            count.Parameters.Add(TargetOwner(ownerUserId, input));
-            if ((long)(await count.ExecuteScalarAsync(cancellationToken))! >= MaxRulesPerOwner)
-                return new(DenyRuleMutationStatus.LimitReached);
-        }
+        if (await RegistryFullAsync(connection, transaction, ownerUserId, input, cancellationToken))
+            return new(DenyRuleMutationStatus.LimitReached);
         var id = Guid.NewGuid();
         await using (var insert = new NpgsqlCommand("""
             INSERT INTO deny_rules (id, owner_user_id, created_by_user_id, scope, project_id, agent_id, kind, effect, access,
@@ -321,6 +326,9 @@ internal sealed class DenyRuleStore(IConfiguration configuration)
             }
             if (isShared) await ownerDb.UseInstanceContextAsync(cancellationToken);
             else await ownerDb.UseOwnerContextAsync(cancellationToken);
+            // Nothing is committed: the rule stays in the registry it was in.
+            if (await RegistryFullAsync(connection, transaction, ownerUserId, input, cancellationToken))
+                return new(DenyRuleMutationStatus.LimitReached);
             await using var insert = new NpgsqlCommand("""
                 INSERT INTO deny_rules (id, owner_user_id, created_by_user_id, scope, project_id, agent_id, kind, effect, access,
                     pattern, note, enabled, position, default_key, revision, created_at)

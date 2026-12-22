@@ -224,10 +224,9 @@ internal static class ManualCompactionStart
             WHERE c.id=@conversation AND c.owner_user_id=@owner;
             """;
         ProviderConfig provider;
-        await using (var connection = new Npgsql.NpgsqlConnection(connectionString))
+        await using (var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken))
         {
-            await connection.OpenAsync(cancellationToken);
-            await using var command = new Npgsql.NpgsqlCommand(sql, connection);
+            await using var command = new Npgsql.NpgsqlCommand(sql, ownerDb.Connection, ownerDb.Transaction);
             command.Parameters.AddWithValue("conversation", conversationId);
             command.Parameters.AddWithValue("owner", ownerUserId);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);

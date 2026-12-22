@@ -102,6 +102,33 @@ public sealed partial class ChannelManagementPostgreSqlTests
             });
         }
 
+        // Native fact writers and routing lock the account, then its bindings. A deletion waiting for the account must not
+        // already hold its binding, or the two deadlock.
+        [PostgreSqlFact]
+        public async Task DeletingABindingWaitsForItsAccountBeforeLockingTheBinding()
+        {
+            await WithVoiceNameFixtureAsync(async fixture =>
+            {
+                var token = TestContext.Current.CancellationToken;
+                using var created = await fixture.Client.PostAsJsonAsync("/api/channel-bindings", fixture.Binding("delete-order"), token);
+                Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+                var id = (await Json(created)).GetProperty("id").GetGuid();
+                var cs = PostgreSqlFactAttribute.ConnectionString!;
+                await using var writer = new NpgsqlConnection(cs);
+                await writer.OpenAsync(token);
+                await using var hold = await writer.BeginTransactionAsync(token);
+                await LockOrderAssertions.ScalarAsync(writer,
+                    $"SELECT id FROM channel_accounts WHERE id=(SELECT account_id FROM channel_bindings WHERE id='{id}') FOR UPDATE");
+                HttpResponseMessage? deleted = null;
+                var deletion = await LockOrderAssertions.StartBlockedAsync(cs, writer.ProcessID,
+                    async () => deleted = await fixture.Client.DeleteAsync($"/api/channel-bindings/{id}", token));
+                await LockOrderAssertions.ScalarAsync(writer, $"SELECT id FROM channel_bindings WHERE id='{id}' FOR UPDATE NOWAIT");
+                await hold.CommitAsync(token);
+                await deletion.WaitAsync(TimeSpan.FromSeconds(30), token);
+                using (deleted) Assert.Equal(HttpStatusCode.NoContent, deleted!.StatusCode);
+            });
+        }
+
         [PostgreSqlFact]
         public async Task AllowedUserOnlyUpdateValidatesCanonicalBoundsAndRequiredRevisionWithoutWrites()
         {

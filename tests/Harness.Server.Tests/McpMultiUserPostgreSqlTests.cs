@@ -411,6 +411,7 @@ public sealed class McpMultiUserPostgreSqlTests
     private sealed class SwitchableFactory(IMcpClientFactory inner) : IMcpClientFactory
     {
         internal volatile bool Failing;
+        internal Action? Connecting { get; set; }
         /// <summary>The protocol version each connection pinned (null: it probed).</summary>
         internal System.Collections.Concurrent.ConcurrentQueue<string?> Pins { get; } = new();
         /// <summary>Whether each connection was handed a list-change handler.</summary>
@@ -420,6 +421,7 @@ public sealed class McpMultiUserPostgreSqlTests
         {
             Pins.Enqueue(request.PinnedProtocolVersion);
             Handlers.Enqueue(request.ListsChanged is not null);
+            Connecting?.Invoke();
             return Failing
                 ? throw new InvalidOperationException($"could not reach {request.Server.Url.AbsoluteUri} for this owner")
                 : inner.ConnectAsync(request, token);
@@ -456,18 +458,24 @@ public sealed class McpMultiUserPostgreSqlTests
         int Listings() => reference.Methods.Count(method => method == "tools/list");
 
         // Alice's connects fail up to the limit: her session pauses. Bob's established session is not touched.
+        // Each attempt takes longer than the pause after it, which starts when the attempt failed.
         connector!.Failing = true;
+        connector.Connecting = () => clock.Advance(TimeSpan.FromSeconds(30));
         McpException? last = null;
         foreach (var wait in new[] { 0, 1, 2, 4, 8 })
         {
             clock.Advance(TimeSpan.FromSeconds(wait));
             last = await Assert.ThrowsAsync<McpException>(() => connections.CallAsync(config, alice.Id, "echo", Echo, null, null, Token));
             Assert.Equal("connect_failed", last.Code);
+            if (wait == 8) break;
+            var paused = await Assert.ThrowsAsync<McpException>(() => connections.CallAsync(config, alice.Id, "echo", Echo, null, null, Token));
+            Assert.Contains($"next connection attempt is in {Math.Max(1, wait * 2)} s", paused.Message, StringComparison.Ordinal);
         }
         Assert.DoesNotContain(reference.Url.Authority, last!.Message, StringComparison.Ordinal);
         clock.Advance(TimeSpan.FromHours(1));
         Assert.Equal("server_failed", (await Assert.ThrowsAsync<McpException>(() => connections.CallAsync(config, alice.Id, "echo", Echo, null, null, Token))).Code);
         connector.Failing = false;
+        connector.Connecting = null;
         Assert.False((await connections.CallAsync(config, bob.Id, "echo", Echo, null, null, Token)).IsError);
 
         // Each owner sees its own state; the instance's status and row carry none of hers.
@@ -480,7 +488,7 @@ public sealed class McpMultiUserPostgreSqlTests
 
         // Her reconnect recovers her session past the limit with one new connection: no listing, no other owner's reconnect.
         var (initializations, listings) = (Initializations(), Listings());
-        var reconnected = await JsonAsync(await CommandAsync(aliceClient, conversation.Id, "mcp", "reconnect shared"), HttpStatusCode.OK);
+        var reconnected = await JsonAsync(await CommandAsync(aliceClient, conversation.Id, "mcp", "reconnect Shared"), HttpStatusCode.OK);
         Assert.Contains("is connected", reconnected.GetRawText(), StringComparison.Ordinal);
         Assert.Equal((initializations + 1, listings), (Initializations(), Listings()));
         Assert.Equal(McpStatus.Connected, connections.ConsumerStatus(row, alice.Id).Status);
@@ -494,6 +502,66 @@ public sealed class McpMultiUserPostgreSqlTests
         await JsonAsync(await adminClient.PutAsJsonAsync($"/api/mcp/servers/{id}", new { expectedRevision = 1, enabled = false, credential = new { action = "keep" } }), HttpStatusCode.OK);
         var off = await JsonAsync(await CommandAsync(aliceClient, conversation.Id, "mcp", "reconnect shared"), HttpStatusCode.OK);
         Assert.Equal("mcp_server_disabled", off.GetProperty("disposition").GetString());
+    }
+
+    // A call that waits for a free slot has sent nothing: when the session closes meanwhile, it runs on the next one.
+    [PostgreSqlFact]
+    public async Task ACallWaitingForItsTurnUsesTheSessionThatIsOpenThen()
+    {
+        var (admin, alice) = (await AccountAsync("mcp-admin", AccountRoles.Administrator), await AccountAsync("mcp-alice", AccountRoles.User));
+        await using var reference = await McpReferenceServer.StartAsync(McpEra.November2025);
+        reference.Tools = [McpReferenceServer.Tool("echo"), McpReferenceServer.Tool("hold")];
+        reference.Call = async (request, _, token) =>
+        {
+            if (request.Name == "hold") await Task.Delay(Timeout.Infinite, token);
+            return new CallToolResult { Content = [new TextContentBlock { Text = "answered" }] };
+        };
+        await using var factory = Host([admin, alice]);
+        using var adminClient = ClientOf(factory, admin);
+        var id = await ServerAsync(adminClient, reference.Url);
+        await TestAsync(adminClient, id);
+        var connections = factory.Services.GetRequiredService<McpConnectionManager>();
+        var config = (await factory.Services.GetRequiredService<McpStore>().GetConfigAsync(id, Token))!;
+        Assert.False((await connections.CallAsync(config, alice.Id, "echo", Echo, null, null, Token)).IsError);
+        var held = Enumerable.Range(0, McpConnectionManager.MaxConcurrentCalls)
+            .Select(_ => connections.CallAsync(config, alice.Id, "hold", Echo, null, null, Token)).ToArray();
+        await TestWait.UntilAsync(() => reference.CalledTools.Count(name => name == "hold") == held.Length);
+        // The session is open, so this call reaches its wait for a slot before it returns.
+        var waiting = connections.CallAsync(config, alice.Id, "echo", Echo, null, null, Token);
+        await connections.ReconnectAsync(config, alice.Id, Token);
+        foreach (var call in held) await Assert.ThrowsAsync<McpCallInterruptedException>(() => call);
+        Assert.Equal("answered", Assert.Single((await waiting).Content).Text);
+    }
+
+    // The server has acted by then: the receipt must not read as a call that never ran.
+    [PostgreSqlFact]
+    public async Task AResultThatCannotBeSavedSaysThatTheToolRan()
+    {
+        var (admin, alice) = (await AccountAsync("mcp-admin", AccountRoles.Administrator), await AccountAsync("mcp-alice", AccountRoles.User));
+        await using var reference = await McpReferenceServer.StartAsync(McpEra.November2025);
+        reference.Tools = [McpReferenceServer.Tool("render")];
+        reference.Call = (_, _, _) => ValueTask.FromResult(new CallToolResult { Content = [AudioContentBlock.FromBytes(new byte[] { 1, 2, 3 }, "audio/wav")] });
+        await using var factory = Host([admin, alice]);
+        using var adminClient = ClientOf(factory, admin);
+        var id = await ServerAsync(adminClient, reference.Url);
+        await TestAsync(adminClient, id);
+        var store = factory.Services.GetRequiredService<McpStore>();
+        var executor = Executor(store, factory.Services.GetRequiredService<McpConnectionManager>());
+        var binding = new McpToolBinding(id, "shared", "render", new string('a', 64));
+        var workspace = Directory.CreateTempSubdirectory("harness-mcp-unsaved-");
+        try
+        {
+            // The output directory's place is taken by a file.
+            await File.WriteAllTextAsync(Path.Combine(workspace.FullName, ".harness"), "", Token);
+            var result = await executor.ExecuteAsync(new(alice.Id, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), workspace.FullName, binding,
+                Echo.GetRawText(), false, false), await executor.TargetAsync(alice.Id, binding, Token), Token);
+            Assert.False(result.Success);
+            using var receipt = JsonDocument.Parse(result.Content);
+            Assert.Equal(("failed", "result_not_saved"), (receipt.RootElement.GetProperty("status").GetString(), receipt.RootElement.GetProperty("code").GetString()));
+            Assert.Contains("The tool ran", receipt.RootElement.GetProperty("error").GetString(), StringComparison.Ordinal);
+            Assert.Equal("render", Assert.Single(reference.CalledTools));
+        }
+        finally { workspace.Delete(recursive: true); }
     }
 
     // docs/mcp.md: a server on an older revision is reconnected with its negotiated version pinned, and only a Test, a

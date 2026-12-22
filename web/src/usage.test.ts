@@ -199,6 +199,8 @@ test('tokens, money, rates, durations and shares read compactly', () => {
   assert.equal(formatDuration(850, 'en-US'), '850 ms')
   assert.equal(formatDuration(1250, 'en-US'), '1.3 s')
   assert.equal(formatDuration(125_000, 'en-US'), '2 min 5 s')
+  for (const [ms, text] of [[999.6, '1 s'], [59_949, '59.9 s'], [59_950, '1 min 0 s'], [119_600, '2 min 0 s']] as const)
+    assert.equal(formatDuration(ms, 'en-US'), text)
   assert.equal(formatShare(0.6, 'en-US'), '60%')
   assert.equal(formatShare(0.054, 'en-US'), '5.4%')
   assert.equal(formatShare(null, 'en-US'), '—')

@@ -8,6 +8,12 @@ import { SessionEndedError, sessionTransport, type SessionBinding, type SessionT
 /** One event's retained text; a larger one ends the connection rather than growing without bound. */
 const MAX_BUFFERED_CHARACTERS = 64 * 1024 * 1024
 
+/** Every private stream sends at least a comment each 15 seconds (docs/api.md). A connection that several checks in a row
+ * found silent is gone although nothing closed it, as after a network change or a sleep. Checks are counted rather than
+ * time: a page the browser had frozen reads what arrived meanwhile before the silence can add up. */
+type SilenceLimit = { checkMilliseconds: number; checks: number }
+const SILENCE_LIMIT: SilenceLimit = { checkMilliseconds: 15_000, checks: 4 }
+
 type ParsedEvent = { type: string; data: string; lastEventId: string }
 
 /** The event-stream line and field rules of the HTML standard's "interpret an event stream". */
@@ -87,20 +93,21 @@ class FetchEventSource extends EventTarget implements EventSourceConnection {
   onopen: ((event: Event) => void) | null = null
   private readonly abort = new AbortController()
 
-  constructor(path: string, binding: SessionBinding | null, transport: SessionTransport) {
+  constructor(path: string, binding: SessionBinding | null, transport: SessionTransport, silence: SilenceLimit) {
     super()
-    void this.run(path, binding, transport)
+    void this.run(path, binding, transport, silence)
   }
 
   close(): void {
     this.abort.abort()
   }
 
-  private async run(path: string, binding: SessionBinding | null, transport: SessionTransport): Promise<void> {
-    // A suspension closes this connection. The owner's reconnect then waits in the transport for the outcome.
+  private async run(path: string, binding: SessionBinding | null, transport: SessionTransport, silence: SilenceLimit): Promise<void> {
     let refused: number | null = null
     let interrupted = false
-    const stopWatching = transport.onSuspend(() => { interrupted = true; this.abort.abort() })
+    const interrupt = () => { interrupted = true; this.abort.abort() }
+    // A suspension closes this connection. The owner's reconnect then waits in the transport for the outcome.
+    const stopWatching = transport.onSuspend(interrupt)
     try {
       if (!binding) throw new SessionEndedError()
       await transport.whenResumed(binding)
@@ -118,7 +125,7 @@ class FetchEventSource extends EventTarget implements EventSourceConnection {
           return
         }
         this.onopen?.(new Event('open'))
-        await this.read(response.body)
+        await this.read(response.body, silence, interrupt)
       }, binding)
       if (!this.abort.signal.aborted || interrupted) this.fail(refused)
     } catch (failure) {
@@ -130,19 +137,25 @@ class FetchEventSource extends EventTarget implements EventSourceConnection {
     }
   }
 
-  private async read(body: ReadableStream<Uint8Array>): Promise<void> {
+  private async read(body: ReadableStream<Uint8Array>, silence: SilenceLimit, interrupt: () => void): Promise<void> {
     const decoder = new TextDecoder()
     const reader = body.getReader()
     const feed = createEventStreamParser(({ type, data, lastEventId }) => {
       if (!this.abort.signal.aborted) this.dispatchEvent(new MessageEvent(type, { data, lastEventId }))
     })
+    let silentChecks = 0
+    const watch = setInterval(() => { if (++silentChecks >= silence.checks) interrupt() }, silence.checkMilliseconds)
+    // A closed connection is not watched, also when its body never settles.
+    this.abort.signal.addEventListener('abort', () => clearInterval(watch), { once: true })
     try {
       for (;;) {
         const { done, value } = await reader.read()
         if (done || this.abort.signal.aborted) return
+        silentChecks = 0
         feed(decoder.decode(value, { stream: true }))
       }
     } finally {
+      clearInterval(watch)
       void reader.cancel().catch(() => undefined)
     }
   }
@@ -158,9 +171,10 @@ class FetchEventSource extends EventTarget implements EventSourceConnection {
  * A connection factory for {@link openReconnectingEventSource}, pinned to the session bound now. Every
  * reconnection sends that session's context and carries on only while it is still bound.
  */
-export function sessionEventSource(path: string | (() => string), transport: SessionTransport = sessionTransport): () => EventSourceConnection {
+export function sessionEventSource(path: string | (() => string), transport: SessionTransport = sessionTransport,
+  silence: SilenceLimit = SILENCE_LIMIT): () => EventSourceConnection {
   const binding = transport.current()
-  return () => new FetchEventSource(typeof path === 'string' ? path : path(), binding, transport)
+  return () => new FetchEventSource(typeof path === 'string' ? path : path(), binding, transport, silence)
 }
 
 const STREAM_REFUSAL = Symbol('streamRefusal')

@@ -29,7 +29,7 @@ import { MAX_TOOL_OUTPUT_BYTES, withKnownToolOutput } from './toolOutput.ts'
 // run's next tool step, or the next turn if the run ends first). next_turn: it
 // already became the conversation's next turn. restart: the run was cancelled
 // and the client sends the message as the next turn itself.
-export type SteerRunResponse = { disposition: 'steered' | 'pending' | 'next_turn' | 'restart'; queueRetained?: boolean }
+type SteerRunResponse = { disposition: 'steered' | 'pending' | 'next_turn' | 'restart'; queueRetained?: boolean }
 
 const steerDispositions = new Set(['steered', 'pending', 'next_turn', 'restart'])
 
@@ -91,6 +91,9 @@ export const emptyErrors = (): ErrorChannels => ({
   mutation: null,
 })
 
+/** A server status (`timed_out`) as words. */
+export const statusWords = (status: string): string => status.replaceAll('_', ' ')
+
 export const toolBubblePresentation = (tool: {
   status: string
   exitCode: number | null
@@ -108,9 +111,9 @@ export const toolBubblePresentation = (tool: {
     ? 'queued'
     : tool.status === 'running'
       ? 'executing'
-      : tool.status
+      : statusWords(tool.status)
   return {
-    ariaLabel: `${displayName} tool ${tool.status}`,
+    ariaLabel: `${displayName} tool ${statusWords(tool.status)}`,
     open: tool.status !== 'succeeded',
     phaseNote: tool.status === 'pending'
       ? 'Arguments received; waiting for Harness to start this tool.'
@@ -188,12 +191,17 @@ export const isRecentToolCompletion = (
   return Number.isFinite(completedMilliseconds) && age >= 0 && age <= recentMilliseconds
 }
 
+/** Sets or clears a channel. A clear that names its conversation keeps an error another conversation reported meanwhile. */
 export function setErrorChannel(
   current: ErrorChannels,
   channel: ErrorChannel,
   error: ScopedError | null,
+  clearedScope?: ErrorScope,
 ): ErrorChannels {
-  if (current[channel] === error) return current
+  const shown = current[channel]
+  if (shown === error) return current
+  if (error === null && clearedScope?.conversationId !== undefined && shown?.scope?.conversationId !== undefined
+      && shown.scope.conversationId !== clearedScope.conversationId) return current
   return { ...current, [channel]: error }
 }
 

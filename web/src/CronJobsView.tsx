@@ -1,9 +1,9 @@
 import { FormEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Icon } from './icons.tsx'
-import { keepFocusInSection } from './focusRestore.ts'
+import { catchDroppedFocus, keepFocusInSection, keepingFocus } from './focusRestore.ts'
 import { NodeSelectField } from './NodeControls.tsx'
 import { nodeOptionLabel, nodeWriteField } from './nodes.ts'
-import { AcknowledgedResponseError, jsonRequest, type ApiResponseAcknowledgement } from './appApi.ts'
+import { AcknowledgedResponseError, ApiError, jsonRequest, type ApiResponseAcknowledgement } from './appApi.ts'
 import {
   CRON_MAXIMUM_DURATION_SECONDS,
   CRON_MAXIMUM_INTERVAL_SECONDS,
@@ -564,6 +564,17 @@ export function CronJobsView({
     document.getElementById('cron-run-history')?.focus()
   }, [historyJobId])
 
+  // The open job was saved elsewhere (another tab, the agent's schedule tool). An untouched form follows it; edits are
+  // kept, and replace that change only once the person says so (the notice above the form).
+  const changedElsewhere = formMode === 'edit' && !saving && !unconfirmedWrite && selectedJob !== null
+    && editRevision?.id === selectedJob.id && selectedJob.revision > editRevision.revision
+  const followSaved = changedElsewhere && !dirty && historyJobId === null
+  useEffect(() => {
+    if (followSaved && selectedJob) openEdit(selectedJob)
+    // The change is what opens it again, not a new openEdit.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [followSaved])
+
   // A saved-away edit still needs protection while we check its job revision.
   // A confirmed New job takes its place even if that read returns much later.
   function chooseCreate() {
@@ -864,6 +875,8 @@ export function CronJobsView({
       if (editorGeneration === editorGenerationRef.current && cronAgentRequestIsCurrent(
         agentId, agentGeneration, currentAgentIdRef.current, currentAgentGenerationRef.current)) {
         setError(reason instanceof Error ? reason.message : 'Scheduled job could not be saved.')
+        // The job may have changed elsewhere: reading it now shows that above the form, not at the next poll.
+        if (reason instanceof ApiError && reason.status === 409) await refreshJobs(agentId, agentGeneration).catch(() => {})
       }
     } finally {
       if (cronAgentRequestIsCurrent(
@@ -1004,6 +1017,8 @@ export function CronJobsView({
     }
   }
 
+  // A form this long keeps its place: with the control gone, focus stays in its section instead of the first field.
+  const inPlace = { formField: false } as const
   return (
     <>{discardDialog}<WorkspaceFrame
       labelledBy="cron-title"
@@ -1064,7 +1079,7 @@ export function CronJobsView({
     >
       <WorkspaceContent label="Cron job editor">
         {historyJob?.conversationId ? (
-          <div className="cron-history">
+          <div className="cron-history" onClick={catchDroppedFocus}>
             <SubagentTranscript active assistantName={agent?.name ?? null} back={closeHistory} coding={false}
               conversationId={historyJob.conversationId} details={{ title: cronPromptPreview(historyJob.prompt, 60), status: null, error: null, waiting: 'unknown' }}
               expandReasoningBlocks={false} expandTools={false} key={historyJob.conversationId} showInjections={false} subject={RUN_HISTORY}
@@ -1083,10 +1098,10 @@ export function CronJobsView({
             title={agent ? 'No cron job selected' : agentsLoadFailed ? 'Agents could not be loaded' : 'No agent selected'}
           />
         ) : (
-          <form className="cron-editor" noValidate onChangeCapture={() => { draftGenerationRef.current += 1; setNotice(null); setDirty(true) }} onSubmit={save}>
+          <form className="cron-editor" noValidate onChangeCapture={() => { draftGenerationRef.current += 1; setNotice(null); setDirty(true) }} onSubmit={(event) => void keepingFocus(save, inPlace)(event)}>
             <WorkspaceHeader
               actions={<>
-                {selectedJob && cronJobIsActive(selectedJob) && <button disabled={busy || Boolean(selectedJob.lastRun?.cancellationRequestedAt)} onClick={() => void cancel(selectedJob)} type="button">{selectedAction === 'cancel' || selectedJob.lastRun?.cancellationRequestedAt ? 'Cancelling…' : 'Cancel run'}</button>}
+                {selectedJob && cronJobIsActive(selectedJob) && <button disabled={busy || Boolean(selectedJob.lastRun?.cancellationRequestedAt)} onClick={() => void keepingFocus(cancel, inPlace)(selectedJob)} type="button">{selectedAction === 'cancel' || selectedJob.lastRun?.cancellationRequestedAt ? 'Cancelling…' : 'Cancel run'}</button>}
                 <button aria-describedby={selectedJob && cronJobIsActive(selectedJob) ? 'cron-active-note' : undefined} disabled={busy || unconfirmedWrite || Boolean(selectedJob && cronJobIsActive(selectedJob))} type="submit">{saving ? 'Saving…' : 'Save job'}</button>
               </>}
               eyebrow={formMode === 'create' ? 'New schedule' : selectedJob ? cronJobStatus(selectedJob) : 'Schedule unavailable'}
@@ -1094,13 +1109,20 @@ export function CronJobsView({
               title={formMode === 'create' ? 'Add cron job' : 'Edit cron job'}
             />
             <WorkspaceBody className="cron-editor-body">
+              {changedElsewhere && dirty && <section aria-label="Changed elsewhere" className="warning-notice" onClick={catchDroppedFocus}>
+                <p role="alert">This job was changed elsewhere after you opened it, so saving your edits is refused. They are kept here.</p>
+                <div className="settings-actions">
+                  <button onClick={() => { setEditRevision(captureEditRevision(selectedJob)); setError(null); document.getElementById('cron-prompt')?.focus() }} type="button">Keep my edits and replace that change</button>
+                  <button className="secondary-button" onClick={() => { openEdit(selectedJob); document.getElementById('cron-prompt')?.focus() }} type="button">Discard my edits and show it</button>
+                </div>
+              </section>}
               {selectedJob && cronJobIsActive(selectedJob) && <p className="muted" id="cron-active-note">A run of this job is queued or in progress. Changes can be saved, and the job deleted, after it finishes or is cancelled.</p>}
               {selectedJob && <section aria-labelledby="cron-last-run-title" className={`${workspaceClasses.surface} cron-last-run`}>
                 <WorkspaceSurfaceHeader
                   actions={<>
                     {selectedJob.lastRun && <span className={`job-status ${selectedJob.lastRun.status}`}>{selectedJob.lastRun.status === 'running' && selectedJob.lastRun.timedOutAt ? 'timing out' : selectedJob.lastRun.status === 'running' && selectedJob.lastRun.cancellationRequestedAt ? 'cancelling' : selectedJob.lastRun.timedOutAt ? 'timed out' : selectedJob.lastRun.status}</span>}
-                    <button aria-describedby={selectedJob.held === 'provider' ? 'cron-held-note' : selectedJob.pausedAt ? 'cron-paused-note' : dirty ? 'cron-saved-note' : undefined} className="secondary-button" disabled={busy || cronJobIsActive(selectedJob) || selectedJob.pending || Boolean(selectedJob.oneShotAdmitted) || selectedJob.held === 'provider' || Boolean(selectedJob.pausedAt)} onClick={() => void runNow(selectedJob)} title={selectedJob.pausedAt ? 'Resume the job to run it' : selectedJob.oneShot ? 'Run the saved job now instead of at its scheduled time' : 'Run the saved job once without changing the schedule'} type="button">{selectedAction === 'run' ? 'Requesting run…' : 'Run now'}</button>
-                    {!selectedJob.oneShotAdmitted && <button aria-pressed={Boolean(selectedJob.pausedAt)} className="secondary-button" disabled={busy} id="cron-pause" onClick={() => void setPaused(selectedJob, !selectedJob.pausedAt)} title={selectedJob.pausedAt ? 'Runs start again from the next scheduled time' : 'Stops new runs until the job is resumed; nothing is deleted'} type="button">{selectedAction === 'pause' ? 'Pausing…' : selectedAction === 'resume' ? 'Resuming…' : selectedJob.pausedAt ? 'Resume' : 'Pause'}</button>}
+                    <button aria-describedby={selectedJob.held === 'provider' ? 'cron-held-note' : selectedJob.pausedAt ? 'cron-paused-note' : dirty ? 'cron-saved-note' : undefined} className="secondary-button" disabled={busy || cronJobIsActive(selectedJob) || selectedJob.pending || Boolean(selectedJob.oneShotAdmitted) || selectedJob.held === 'provider' || Boolean(selectedJob.pausedAt)} onClick={() => void keepingFocus(runNow, inPlace)(selectedJob)} title={selectedJob.pausedAt ? 'Resume the job to run it' : selectedJob.oneShot ? 'Run the saved job now instead of at its scheduled time' : 'Run the saved job once without changing the schedule'} type="button">{selectedAction === 'run' ? 'Requesting run…' : 'Run now'}</button>
+                    {!selectedJob.oneShotAdmitted && <button aria-pressed={Boolean(selectedJob.pausedAt)} className="secondary-button" disabled={busy} id="cron-pause" onClick={() => void keepingFocus(setPaused, inPlace)(selectedJob, !selectedJob.pausedAt)} title={selectedJob.pausedAt ? 'Runs start again from the next scheduled time' : 'Stops new runs until the job is resumed; nothing is deleted'} type="button">{selectedAction === 'pause' ? 'Pausing…' : selectedAction === 'resume' ? 'Resuming…' : selectedJob.pausedAt ? 'Resume' : 'Pause'}</button>}
                     {selectedJob.conversationId && selectedJob.lastRun && <button className="secondary-button" id="cron-run-history" onClick={() => setHistoryJobId(selectedJob.id)} type="button">Run history</button>}
                   </>}
                   description={selectedJob.lastRun ? <>Scheduled {formatCronTime(selectedJob.lastRun.scheduledFor)}</> : 'This job has not run yet.'}
@@ -1135,7 +1157,7 @@ export function CronJobsView({
                 <WorkspaceSurfaceHeader description="Where this job’s commands and file tools execute." title="Node" titleId="cron-node-title" />
                 <NodeSelectField assignment={{ nodeId: selectedJob?.nodeId ?? null, node: selectedJob?.node ?? null }} disabled={saving} id="cron-node" onChange={(value) => { setNodeId(value); draftGenerationRef.current += 1; setNotice(null); setError(null); setDirty(true) }} request={request} value={nodeId} />
               </section>
-              <section aria-labelledby="cron-timing-title" className={`${workspaceClasses.surface} cron-timing-controls`}>
+              <section aria-labelledby="cron-timing-title" className={`${workspaceClasses.surface} cron-timing-controls`} onClick={catchDroppedFocus}>
                 <WorkspaceSurfaceHeader description={calendar
                   ? 'Runs at a time of day on the chosen days, by the instance’s clock; the time stays the same across daylight-saving changes.'
                   : 'Runs repeat at the cadence, counted from the next run. Without a next run time, the first run is due one cadence after creation or a cadence change.'} title="Timing" titleId="cron-timing-title" />
@@ -1236,7 +1258,7 @@ export function CronJobsView({
               </section>
               {selectedJob && <section className="danger-zone"><div><strong>Delete cron job</strong><p>Removes the schedule and its private execution history. Active jobs must be cancelled or allowed to finish first.</p></div><ConfirmButton key={selectedJob.id} className="danger-button" confirmLabel="Confirm delete" disabled={cronJobIsActive(selectedJob) || busy}
                 message="Delete this scheduled job and its execution history? This cannot be undone."
-                onConfirm={() => void remove(selectedJob)}>{selectedAction === 'delete' ? 'Deleting…' : 'Delete cron job'}</ConfirmButton></section>}
+                onConfirm={() => void keepingFocus(remove, inPlace)(selectedJob)}>{selectedAction === 'delete' ? 'Deleting…' : 'Delete cron job'}</ConfirmButton></section>}
             </WorkspaceBody>
           </form>
         )}

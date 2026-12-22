@@ -2485,7 +2485,7 @@ public sealed partial class CodexAppServerClientTests
             TimeSpan.FromSeconds(5));
 
         await toolObserved.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.Contains(result.Events, value => value.CallId == "call-1");
+        Assert.Equal("completed", result.Status);
     }
 
     [Fact]
@@ -2576,8 +2576,7 @@ public sealed partial class CodexAppServerClientTests
 
         Assert.Equal(["call-1", "call-2"], handled);
         Assert.Equal(1, maximumActive);
-        Assert.Equal(["call-1", "call-2"],
-            result.Events.Where(value => value.Kind == "toolCall").Select(value => value.CallId));
+        Assert.Equal("completed", result.Status);
     }
 
     [Theory]
@@ -3065,6 +3064,33 @@ public sealed partial class CodexAppServerClientTests
         Assert.Equal(acknowledgeOutput ? 0 : 2, result.OrderedOutput!.Count);
         Assert.Equal(acknowledgeOutput ? new[] { "first", "second" } : [],
             acknowledged.Select(item => item.Text));
+    }
+
+    // An agent message without text is not saved as a message, as at a turn's end: the database refuses an empty one,
+    // which would fail the run.
+    [Fact]
+    public async Task RuntimeAcknowledgesNoBlankAgentMessage()
+    {
+        var acknowledged = new List<CodexAppServerOutputItem>();
+        var factory = RuntimeFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new { thread = new { id = "thread-blank" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new { turn = new { id = "turn-blank", status = "inProgress", items = Array.Empty<object>() } });
+            foreach (var text in new[] { "", "answer" })
+                await process.WriteServerMessageAsync(new { method = "item/completed", @params = new { threadId = "thread-blank", turnId = "turn-blank", item = new { id = "message-" + text, type = "agentMessage", text } } });
+            await process.WriteServerMessageAsync(new { method = "turn/completed", @params = new { threadId = "thread-blank", turn = new { id = "turn-blank", status = "completed", items = Array.Empty<object>() } } });
+            await process.ServerLifetime;
+        });
+        await using var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+
+        var result = await runtime.ExecuteAsync(CodexAppServerLaunchOptions.Default, ClientInfo,
+            new CodexAppServerExecution("hello", OutputCompletedCallback: (output, _) => { acknowledged.AddRange(output); return Task.CompletedTask; }),
+            timeout: TimeSpan.FromSeconds(5));
+
+        Assert.Equal("answer", Assert.Single(acknowledged).Text);
+        Assert.Empty(result.OrderedOutput!);
     }
 
     [Fact]
@@ -3741,17 +3767,40 @@ public sealed partial class CodexAppServerClientTests
     }
 
     [Fact]
-    public void RuntimeRetainedEventLimitFailsClosedWithoutHugeFixture()
+    public void ABoundedRemoteErrorKeepsWholeCharacters()
     {
-        var events = new List<CodexAppServerEvent>();
-        CodexAppServerRuntime.RetainEvent(events, new("one", "thread", "turn"), maxEventCount: 1);
+        for (var padding = 940; padding < 945; padding++)
+            Assert.True(TextBounds.IsPersistable(new CodexAppServerRemoteException(-32000,
+                new string('x', padding) + string.Concat(Enumerable.Repeat("😀", 40))).Message));
+    }
 
-        var error = Assert.Throws<CodexAppServerProtocolException>(() =>
-            CodexAppServerRuntime.RetainEvent(events, new("two", "thread", "turn"), maxEventCount: 1));
+    // The content's byte limits bound a turn. How many deltas carry it does not: a long answer is tens of thousands.
+    [Fact]
+    public async Task RuntimeCompletesATurnOfManySmallDeltas()
+    {
+        const int deltas = 12_000;
+        // A model writes slower than the runtime reads. The test server must too, or it fills the bounded notification queue.
+        using var unread = new SemaphoreSlim(32);
+        var factory = RuntimeFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new { thread = new { id = "thread-long" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new { turn = new { id = "turn-long", status = "inProgress", items = Array.Empty<object>() } });
+            for (var index = 0; index < deltas; index++)
+            {
+                await unread.WaitAsync();
+                await process.WriteServerMessageAsync(new { method = "item/agentMessage/delta", @params = new { threadId = "thread-long", turnId = "turn-long", itemId = "answer", delta = "word" } });
+            }
+            await process.WriteServerMessageAsync(new { method = "turn/completed", @params = new { threadId = "thread-long", turn = new { id = "turn-long", status = "completed", items = Array.Empty<object>() } } });
+            await process.ServerLifetime;
+        });
+        await using var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
 
-        Assert.Contains("1-event limit", error.Message, StringComparison.Ordinal);
-        Assert.Single(events);
-        Assert.Equal(10_000, CodexAppServerRuntime.MaxRetainedEventCount);
+        var result = await runtime.ExecuteAsync(CodexAppServerLaunchOptions.Default, ClientInfo, new CodexAppServerExecution("hello"),
+            timeout: TimeSpan.FromSeconds(30), onContentDelta: _ => { unread.Release(); return ValueTask.CompletedTask; });
+
+        Assert.Equal(deltas * "word".Length, result.AssistantText.Length);
     }
 
     [Fact]

@@ -7,7 +7,7 @@ import { isRecord } from './jsonValues.ts'
 // conversation (in another tab, on a channel, from the queue or a timer): the list orders by that time, so the row
 // moves up at once, with no read.
 
-export type ConversationDirectoryChange =
+type ConversationDirectoryChange =
   | { change: 'created' | 'changed' | 'deleted'; agentId: string; conversationId: string }
   /** A run of the conversation started at `at`. */
   | { change: 'activity'; conversationId: string; at: string }

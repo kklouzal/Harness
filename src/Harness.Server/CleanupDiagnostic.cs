@@ -1,5 +1,3 @@
-using Npgsql;
-
 internal static class CleanupDiagnostic
 {
     internal static async Task<bool> TryPersistAsync(Func<CancellationToken, Task> persist,
@@ -10,8 +8,8 @@ internal static class CleanupDiagnostic
             await persist(cancellationToken);
             return true;
         }
-        catch (Exception exception) when (exception is NpgsqlException { IsTransient: true }
-            or TimeoutException || exception is OperationCanceledException && cancellationToken.IsCancellationRequested)
+        catch (Exception exception) when (DatabaseFailure.IsTransient(exception)
+            || exception is OperationCanceledException && cancellationToken.IsCancellationRequested)
         {
             // Quarantine remains authoritative even when the optional diagnostic
             // cannot be stored. Configuration/programming faults are not suppressed.

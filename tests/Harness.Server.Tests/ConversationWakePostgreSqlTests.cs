@@ -503,6 +503,76 @@ public sealed class ConversationWakePostgreSqlTests
             () => worker.ExecuteTask!));
     }
 
+    // A deadlock or a lost connection ended the worker, and with it the server and every active run. So did a restarting
+    // PostgreSQL server, whose own code for the connections it ends Npgsql does not call transient.
+    [PostgreSqlTheory]
+    [InlineData(PostgresErrorCodes.DeadlockDetected)]
+    [InlineData(PostgresErrorCodes.AdminShutdown)]
+    [InlineData(PostgresErrorCodes.CrashShutdown)]
+    public async Task WakeWorkerSurvivesATransientDatabaseFailure(string sqlState)
+    {
+        var token = TestContext.Current.CancellationToken;
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var config = PostgresTestSupport.Configuration(cs, $"transient-wakes-{Guid.NewGuid():N}", "Transient owner");
+        var owner = await TestDatabase.InitializeAsync(config);
+        var suffix = Guid.NewGuid().ToString("N");
+        Guid agent = Guid.NewGuid(), conversation = Guid.NewGuid(), origin = Guid.NewGuid(), tool = Guid.NewGuid(), wake = Guid.NewGuid();
+        using var signal = new ConversationWakeSignal();
+        using var runSignal = new RunWorkerWakeSignal();
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        var database = new DatabaseInitializationReadiness();
+        database.MarkReady();
+        await using var connection = new NpgsqlConnection(cs);
+        await connection.OpenAsync(token);
+        try
+        {
+            await InsertRunningToolAsync(cs, owner.Id, agent, conversation, origin, tool);
+            // The first delivery of this conversation's wake fails; a sequence survives the rollback.
+            await using (var setup = new NpgsqlCommand($"""
+                UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id='{origin}';
+                INSERT INTO conversation_wakes(id,owner_user_id,conversation_id,kind,source_id,content,wake_at)
+                    VALUES ('{wake}','{owner.Id}','{conversation}','timer','{tool}','Survived',clock_timestamp()-interval '1 minute');
+                CREATE SEQUENCE wake_failure_{suffix};
+                GRANT USAGE ON SEQUENCE wake_failure_{suffix} TO PUBLIC;
+                CREATE FUNCTION wake_failure_{suffix}() RETURNS trigger LANGUAGE plpgsql AS $body$ BEGIN
+                    IF nextval('wake_failure_{suffix}')=1 THEN RAISE EXCEPTION 'Synthetic failure' USING ERRCODE='{sqlState}'; END IF;
+                    RETURN NEW; END $body$;
+                CREATE TRIGGER wake_failure_{suffix} BEFORE UPDATE ON conversation_wakes FOR EACH ROW
+                    WHEN (NEW.id='{wake}') EXECUTE FUNCTION wake_failure_{suffix}();
+                """, connection))
+                await setup.ExecuteNonQueryAsync(token);
+            using var worker = new ConversationWakeWorker(
+                new ConversationWakeStore(config, signal), signal, runSignal, new RunSteeringCoordinator(),
+                new ProviderPluginDescriptorCatalog([new TestChatPlugin()]), broadcaster, database, RecoveredRuntime(),
+                TimeProvider.System, NullLogger<ConversationWakeWorker>.Instance);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+            timeout.CancelAfter(TimeSpan.FromSeconds(30));
+            await worker.StartAsync(timeout.Token);
+            await using (var delivered = new NpgsqlCommand("SELECT delivered_at IS NOT NULL FROM conversation_wakes WHERE id=@wake", connection))
+            {
+                delivered.Parameters.AddWithValue("wake", wake);
+                while (await delivered.ExecuteScalarAsync(timeout.Token) is not true)
+                {
+                    if (worker.ExecuteTask!.IsCompleted) await worker.ExecuteTask;
+                    await Task.Delay(50, timeout.Token);
+                }
+            }
+            await worker.StopAsync(timeout.Token);
+            await using var attempts = new NpgsqlCommand($"SELECT last_value FROM wake_failure_{suffix}", connection);
+            Assert.True((long)(await attempts.ExecuteScalarAsync(token))! >= 2);
+        }
+        finally
+        {
+            await using (var drop = new NpgsqlCommand($"""
+                DROP TRIGGER IF EXISTS wake_failure_{suffix} ON conversation_wakes;
+                DROP FUNCTION IF EXISTS wake_failure_{suffix}();
+                DROP SEQUENCE IF EXISTS wake_failure_{suffix};
+                """, connection))
+                await drop.ExecuteNonQueryAsync(CancellationToken.None);
+            await PostgresTestSupport.DeleteUsers(cs, owner.Id);
+        }
+    }
+
     [PostgreSqlFact]
     public async Task WakeCannotSteerOrJoinAnotherExecutionScope()
     {

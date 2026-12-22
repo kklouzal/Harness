@@ -4,7 +4,7 @@ use crate::artifacts::{ArtifactKind, ArtifactStore, Reservation};
 use crate::cancel::CancelToken;
 use crate::failure::{CallError, codes, invalid};
 use crate::registration::{format_time, now_rfc3339};
-use harness_companion_desktop::{Button, CaptureRegion, DesktopBackend, Input, Readiness, RecordingOutcome, RecordingRequest, RecordingSession, ScrollUnit};
+use harness_companion_desktop::{Button, CaptureRegion, DesktopBackend, DesktopError, Input, Readiness, RecordingOutcome, RecordingRequest, RecordingSession, ScrollUnit};
 use harness_companion_protocol::{
     Action, CANCEL_GRACE_SECONDS, CLICK_COUNT_MAX, CaptureParams, CaptureResult, DESKTOP_BATCH_ACTIONS, DESKTOP_LEASE_SECONDS, DESKTOP_TEXT_BYTES, SCROLL_PIXELS_MAX, SCROLL_TICKS_MAX, DRAG_DURATION_MS_MAX, DRAG_POINTS_MAX, DescribeResult,
     DesktopLostFrame, DesktopReadiness, Display, ErrorBody, HOLD_MS_MAX, Origin, PerformParams, PerformResult, RECORDING_BYTES_MAX, RECORDING_FPS_MAX, RECORDING_HEIGHT_MAX, RECORDING_SECONDS_MAX,
@@ -12,11 +12,13 @@ use harness_companion_protocol::{
 };
 use harness_companion_ui::ActivityEvent;
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_FRAMES: usize = 64;
 const MAX_RECORDINGS: usize = 16;
+/// How long a stop waits for an end already under way: the encoder's grace, then a digest of the largest file.
+const CONCLUDE_WAIT: Duration = Duration::from_secs(30);
 /// Smallest longest side the capture path will shrink to chasing a byte limit.
 const CAPTURE_MIN_SIDE: u32 = 256;
 /// Allowance per action when prevalidating a batch's duration.
@@ -371,12 +373,18 @@ struct ActiveRecording {
     reservation: Option<Reservation>,
 }
 
+/// A recording between its last frame and its result, which are finished off the lock.
+struct Concluding {
+    id: String,
+    /// It may still be capturing, so a next owner waits it out.
+    stopping: bool,
+}
+
 #[derive(Default)]
 struct Inner {
     owner: Option<Owner>,
     recording: Option<ActiveRecording>,
-    /// True while a stop finalizes off this lock. A next owner waits it out.
-    recording_stopping: bool,
+    concluding: Vec<Concluding>,
     finished: VecDeque<RecordingResult>,
     last_ready: Option<bool>,
 }
@@ -388,6 +396,8 @@ pub struct DesktopManager {
     backend_error: String,
     artifacts: Arc<ArtifactStore>,
     inner: Mutex<Inner>,
+    /// A recording left `concluding`.
+    concluded: Condvar,
     /// Serializes desktop work within an ownership (spec 14.1).
     work: Mutex<()>,
     lost: LostSink,
@@ -408,7 +418,7 @@ impl DesktopManager {
             Ok(backend) => (Some(backend), String::new()),
             Err(error) => (None, error),
         };
-        Self { backend, backend_error, artifacts, inner: Mutex::new(Inner::default()), work: Mutex::new(()), lost, known: Mutex::new(None) }
+        Self { backend, backend_error, artifacts, inner: Mutex::new(Inner::default()), concluded: Condvar::new(), work: Mutex::new(()), lost, known: Mutex::new(None) }
     }
 
     fn backend(&self) -> Result<&Arc<dyn DesktopBackend>, CallError> {
@@ -511,7 +521,7 @@ impl DesktopManager {
             let holder = owner.conversation.clone().unwrap_or_else(|| "another conversation".into());
             return Err(CallError::temporary(codes::DESKTOP_BUSY, format!("The desktop is held by {holder}.")));
         }
-        if inner.recording_stopping {
+        if inner.concluding.iter().any(|recording| recording.stopping) {
             return Err(CallError::temporary(codes::DESKTOP_BUSY, "The previous owner's recording is still stopping."));
         }
         let input = backend.input()?;
@@ -556,7 +566,7 @@ impl DesktopManager {
             }
             Self::check_owner(&mut inner, desktop_session_id, binding)?;
         }
-        self.end_ownership("Released.", false);
+        self.end_ownership_if("Released.", false, |owner| owner.id == desktop_session_id);
         Ok(())
     }
 
@@ -707,8 +717,19 @@ impl DesktopManager {
         let map = |x: i32, y: i32| -> Result<(i32, i32), CallError> { frame.ok_or_else(|| CallError::new(codes::FRAME_UNKNOWN, "No frame."))?.to_os(x, y) };
         let lock = || input.lock().expect("input lock");
         let sleep = |duration: Duration| -> bool { wait_either(call, owner, duration) };
+        // Whether anything of this step has reached the desktop, for the error of one that then fails.
+        let sent = std::cell::Cell::new(false);
+        let done = |result: Result<(), DesktopError>| -> Result<(), CallError> {
+            sent.set(sent.get() || result.is_ok());
+            result.map_err(input_failed)
+        };
+        // Several events in one operation, which can fail after some of them. One the backend cannot do sends none.
+        let partly = |error: DesktopError| -> CallError {
+            let error = input_failed(error);
+            if error.code == codes::CAPABILITY_MISSING { error } else { error.executed() }
+        };
         let key = |name: &str, down: bool| -> Result<(), CallError> {
-            lock().key(name, down).map_err(input_failed)?;
+            done(lock().key(name, down))?;
             self.mark_held(session, HeldInput::Key(name.to_string()), down);
             Ok(())
         };
@@ -718,7 +739,7 @@ impl DesktopManager {
             Button::Middle => "middle",
         }));
         let press = |button: Button, down: bool| -> Result<(), CallError> {
-            lock().button(button, down).map_err(input_failed)?;
+            done(lock().button(button, down))?;
             self.mark_held(session, button_held(button), down);
             Ok(())
         };
@@ -746,15 +767,15 @@ impl DesktopManager {
             }
             result
         };
-        match step {
+        let result = match step {
             Step::Move { x, y } => {
                 let (x, y) = map(*x, *y)?;
-                lock().move_pointer(x, y).map_err(input_failed)
+                done(lock().move_pointer(x, y))
             }
             Step::Click { x, y, button, count, modifiers } => {
                 let (x, y) = map(*x, *y)?;
                 with_modifiers(modifiers, &mut || {
-                    lock().move_pointer(x, y).map_err(input_failed)?;
+                    done(lock().move_pointer(x, y))?;
                     for _ in 0..*count {
                         press(*button, true)?;
                         press(*button, false)?;
@@ -765,20 +786,20 @@ impl DesktopManager {
             Step::PointerDown { at, button } => {
                 if let Some((x, y)) = at {
                     let (x, y) = map(*x, *y)?;
-                    lock().move_pointer(x, y).map_err(input_failed)?;
+                    done(lock().move_pointer(x, y))?;
                 }
                 press(*button, true)
             }
             Step::PointerUp { at, button } => {
                 if let Some((x, y)) = at {
                     let (x, y) = map(*x, *y)?;
-                    lock().move_pointer(x, y).map_err(input_failed)?;
+                    done(lock().move_pointer(x, y))?;
                 }
                 press(*button, false)
             }
             Step::Drag { path, button, duration, modifiers } => with_modifiers(modifiers, &mut || {
                 let (x, y) = map(path[0].0, path[0].1)?;
-                lock().move_pointer(x, y).map_err(input_failed)?;
+                done(lock().move_pointer(x, y))?;
                 press(*button, true)?;
                 let pause = *duration / (path.len() as u32 - 1).max(1);
                 let mut result = Ok(());
@@ -787,7 +808,7 @@ impl DesktopManager {
                         result = Err(CallError::new(codes::CANCELLED, "The drag was cancelled.").executed());
                         break;
                     }
-                    let moved = map(point.0, point.1).and_then(|(x, y)| lock().move_pointer(x, y).map_err(input_failed));
+                    let moved = map(point.0, point.1).and_then(|(x, y)| done(lock().move_pointer(x, y)));
                     if let Err(error) = moved {
                         result = Err(error);
                         break;
@@ -799,24 +820,25 @@ impl DesktopManager {
             Step::Scroll { at, dx, dy, unit } => {
                 if let Some((x, y)) = at {
                     let (x, y) = map(*x, *y)?;
-                    lock().move_pointer(x, y).map_err(input_failed)?;
+                    done(lock().move_pointer(x, y))?;
                 }
-                lock().scroll(*dx, *dy, *unit).map_err(input_failed)
+                lock().scroll(*dx, *dy, *unit).map_err(partly)
             }
             Step::TypeText(text) => {
                 // Small pieces, so cancellation and ownership loss take effect between them.
                 let chars: Vec<char> = text.chars().collect();
                 for piece in chars.chunks(TEXT_CHUNK_CHARS) {
                     if call.is_cancelled() || owner.is_cancelled() {
-                        return Err(CallError::new(codes::CANCELLED, "Typing was cancelled.").executed());
+                        return Err(CallError::new(codes::CANCELLED, "Typing was cancelled."));
                     }
                     let piece: String = piece.iter().collect();
-                    lock().type_text(&piece).map_err(input_failed)?;
+                    lock().type_text(&piece).map_err(partly)?;
+                    sent.set(true);
                 }
                 Ok(())
             }
             Step::PasteText(text) => {
-                if let Some(note) = lock().paste_text(text).map_err(input_failed)? {
+                if let Some(note) = lock().paste_text(text).map_err(partly)? {
                     notes.push(note);
                 }
                 Ok(())
@@ -850,21 +872,28 @@ impl DesktopManager {
                 }
                 Ok(())
             }
-        }
+        };
+        result.map_err(|error| if sent.get() { error.executed() } else { error })
     }
 
     /// Ends the current ownership: cancels its input, releases what it holds, invalidates its frames
     /// and stops frame acquisition before anyone else can own the desktop (spec 14.1).
     pub fn end_ownership(&self, reason: &str, notify: bool) {
+        self.end_ownership_if(reason, notify, |_| true);
+    }
+
+    /// Asked under the lock the owner is taken under: since the caller looked, it may have renewed its lease or
+    /// given way to another conversation.
+    fn end_ownership_if(&self, reason: &str, notify: bool, ends: impl Fn(&Owner) -> bool) {
         let (owner, recording) = {
             let mut inner = self.inner.lock().expect("desktop lock");
-            let owner = inner.owner.take();
+            let owner = inner.owner.take_if(|owner| ends(owner));
             let recording = match (&owner, inner.recording.as_ref()) {
                 (Some(o), Some(r)) if r.owner_id == o.id => inner.recording.take(),
                 _ => None,
             };
-            if recording.is_some() {
-                inner.recording_stopping = true;
+            if let Some(recording) = &recording {
+                inner.concluding.push(Concluding { id: recording.id.clone(), stopping: true });
             }
             (owner, recording)
         };
@@ -922,7 +951,7 @@ impl DesktopManager {
             release_held(input, expired_hold.iter());
         }
         if lease_expired {
-            self.end_ownership("The desktop lease expired.", true);
+            self.end_ownership_if("The desktop lease expired.", true, |owner| Instant::now() >= owner.lease_until);
         }
         self.poll_recording();
         if !check_readiness {
@@ -988,9 +1017,13 @@ impl DesktopManager {
         let finished = {
             let mut inner = self.inner.lock().expect("desktop lock");
             let outcome = inner.recording.as_mut().and_then(|r| r.session.as_mut().and_then(|s| s.poll()));
-            outcome.map(|outcome| (inner.recording.take(), outcome))
+            outcome.and_then(|outcome| {
+                let recording = inner.recording.take()?;
+                inner.concluding.push(Concluding { id: recording.id.clone(), stopping: false });
+                Some((recording, outcome))
+            })
         };
-        if let Some((Some(recording), outcome)) = finished {
+        if let Some((recording, outcome)) = finished {
             self.conclude_recording(recording, outcome);
         }
     }
@@ -1034,34 +1067,40 @@ impl DesktopManager {
             reason,
         };
         let mut inner = self.inner.lock().expect("desktop lock");
-        inner.recording_stopping = false;
+        inner.concluding.retain(|recording| recording.id != result.recording_id);
         inner.finished.push_back(result);
         if inner.finished.len() > MAX_RECORDINGS {
             inner.finished.pop_front();
         }
+        self.concluded.notify_all();
     }
 
     pub fn inspect_recording(&self, recording_id: &str) -> Result<RecordingResult, CallError> {
         let inner = self.inner.lock().expect("desktop lock");
-        if inner.recording.as_ref().is_some_and(|r| r.id == recording_id) {
+        if inner.recording.as_ref().is_some_and(|r| r.id == recording_id) || inner.concluding.iter().any(|r| r.id == recording_id) {
             return Ok(RecordingResult { recording_id: recording_id.to_string(), state: "recording".into(), artifact_id: None, size: 0, seconds: 0.0, width: 0, height: 0, mime_type: None, sha256: None, reason: None });
         }
         inner.finished.iter().find(|r| r.recording_id == recording_id).cloned().ok_or_else(|| CallError::new(codes::ARTIFACT_UNKNOWN, "No such recording."))
     }
 
-    /// Stops and finalizes. Blocks up to the graceful deadline; callers are off the network loop.
+    /// Stops and finalizes, or waits for the end already under way: a recording often reaches its own end just as it
+    /// is stopped. Blocks up to the graceful deadline and the file's storing; callers are off the network loop.
     pub fn stop_recording(&self, recording_id: &str) -> Result<RecordingResult, CallError> {
         let recording = {
             let mut inner = self.inner.lock().expect("desktop lock");
             if inner.recording.as_ref().is_some_and(|r| r.id == recording_id) {
-                inner.recording_stopping = true;
+                inner.concluding.push(Concluding { id: recording_id.to_string(), stopping: true });
                 inner.recording.take()
             } else {
                 None
             }
         };
-        if let Some(recording) = recording {
-            self.finish_recording(recording, Duration::from_secs(CANCEL_GRACE_SECONDS as u64));
+        match recording {
+            Some(recording) => self.finish_recording(recording, Duration::from_secs(CANCEL_GRACE_SECONDS as u64)),
+            None => {
+                let inner = self.inner.lock().expect("desktop lock");
+                let _ = self.concluded.wait_timeout_while(inner, CONCLUDE_WAIT, |inner| inner.concluding.iter().any(|r| r.id == recording_id)).expect("desktop lock");
+            }
         }
         self.inspect_recording(recording_id)
     }
@@ -1080,8 +1119,8 @@ fn check_generation(backend: &Arc<dyn DesktopBackend>, frame: &FrameMap, complet
     Ok(())
 }
 
-fn input_failed(error: harness_companion_desktop::DesktopError) -> CallError {
-    let harness_companion_desktop::DesktopError::Failed { code, message } = error;
+fn input_failed(error: DesktopError) -> CallError {
+    let DesktopError::Failed { code, message } = error;
     CallError::new(if code == codes::PERMISSION_REQUIRED || code == codes::NO_INTERACTIVE_DESKTOP || code == codes::CAPABILITY_MISSING { code } else { codes::INPUT_FAILED }, message)
 }
 
@@ -1181,6 +1220,26 @@ mod tests {
         let refused = manager.acquire(Binding { session_id: "s", run_id: Some("r") }, None, &CancelToken::default()).expect_err("no desktop until permission");
         assert_eq!(refused.code, codes::PERMISSION_REQUIRED);
         assert_eq!(backend.0.load(std::sync::atomic::Ordering::SeqCst), 1, "reading the layout is what raises the dialog");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_recording_stopped_as_it_ends_answers_with_how_it_ended() {
+        let dir = std::env::temp_dir().join(format!("harness-desktop-{}", uuid::Uuid::new_v4()));
+        let backend = Arc::new(AwaitingPermission(std::sync::atomic::AtomicUsize::new(0)));
+        let manager = DesktopManager::new(Ok(backend), ArtifactStore::open(&dir).unwrap(), Arc::new(|_| {}));
+        // As `poll_recording` leaves it while the finished file is stored off the lock.
+        manager.inner.lock().unwrap().concluding.push(Concluding { id: "r".into(), stopping: false });
+        assert_eq!(manager.inspect_recording("r").unwrap().state, "recording");
+        std::thread::scope(|scope| {
+            let stopped = scope.spawn(|| manager.stop_recording("r"));
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!stopped.is_finished());
+            let recording = ActiveRecording { id: "r".into(), owner_id: "o".into(), started_at: now_rfc3339(), session: None, output: dir.join("none"), reservation: None };
+            manager.conclude_recording(recording, RecordingOutcome { state: "failed", bytes: 0, seconds: 0.0, width: 0, height: 0, mime_type: "", reason: Some("gone".into()) });
+            assert_eq!(stopped.join().unwrap().unwrap().reason.as_deref(), Some("gone"));
+        });
+        assert_eq!(manager.stop_recording("other").unwrap_err().code, codes::ARTIFACT_UNKNOWN);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

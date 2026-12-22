@@ -22,7 +22,7 @@ export type ContextInjection = {
 /** Harness-written text inside a user row, shown in the bubble as if the user typed it. */
 export type ContextInputSpan = { messageId: string; origin: string; content: string }
 
-export type ContextInjectionPage = { injections: ContextInjection[]; inputSpans: ContextInputSpan[]; nextSequence: number | null; lastSequence: number }
+type ContextInjectionPage = { injections: ContextInjection[]; inputSpans: ContextInputSpan[]; nextSequence: number | null; lastSequence: number }
 
 const text = (value: unknown): value is string => typeof value === 'string'
 const nullableText = (value: unknown): value is string | null => value === null || text(value)
@@ -78,7 +78,7 @@ export function inputSpanLabel(origin: string): string {
       : 'Added to this message by Harness'
 }
 
-export type InjectionPlacement = {
+type InjectionPlacement = {
   before: Map<string, ContextInjection[]>
   after: Map<string, ContextInjection[]>
   spans: Map<string, ContextInputSpan[]>
@@ -131,19 +131,20 @@ const MAX_PAGES_PER_READ = 10
 
 type InjectionRecord = { injections: ContextInjection[]; inputSpans: ContextInputSpan[]; cursor: number }
 
-/** Reads the injections after `held.cursor`, up to `MAX_PAGES_PER_READ` pages. The server sends the input spans with
- * the last page only, so a read that stops before it keeps the spans it held. */
-export async function readContextInjections(read: (after: number) => Promise<unknown>, held: InjectionRecord): Promise<InjectionRecord> {
+/** Reads the injections after `held.cursor`, up to `MAX_PAGES_PER_READ` pages; `more` says that it stopped before the
+ * last page. The server sends the input spans with the last page only, so such a read keeps the spans it held. */
+export async function readContextInjections(read: (after: number) => Promise<unknown>, held: InjectionRecord): Promise<InjectionRecord & { more: boolean }> {
   let cursor = held.cursor
   const injections = [...held.injections]
   let inputSpans = held.inputSpans
+  let more = true
   for (let pages = 0; pages < MAX_PAGES_PER_READ; pages++) {
     const page = decodeContextInjectionPage(await read(cursor))
     injections.push(...page.injections)
     cursor = Math.max(cursor, page.lastSequence)
-    if (page.nextSequence === null) { inputSpans = page.inputSpans; break }
+    if (page.nextSequence === null) { inputSpans = page.inputSpans; more = false; break }
   }
-  return { injections, inputSpans, cursor }
+  return { injections, inputSpans, cursor, more }
 }
 
 /** The conversation's recorded injections while `enabled`; nothing is requested while it is off.
@@ -168,8 +169,10 @@ export function useContextInjections(conversationId: string | null, enabled: boo
     const held = state.owner === owner ? state : { injections: [], inputSpans: [], cursor: 0 }
     readContextInjections((after) => api<unknown>(
       `/api/conversations/${encodeURIComponent(owner)}/context-injections?after=${after}`, { signal: controller.signal }), held)
-      .then(({ injections, inputSpans, cursor }) => {
+      .then(({ injections, inputSpans, cursor, more }) => {
         if (controller.signal.aborted) return
+        // Pages run from the oldest, so a long history's newest rows are in the reads that follow.
+        if (more && cursor > held.cursor) setTick((value) => value + 1)
         // An unchanged read keeps the state's identity, or every poll would rebuild the transcript's rows.
         setState((current) => current.owner === owner && !current.error && current.cursor === cursor
           && JSON.stringify(current.inputSpans) === JSON.stringify(inputSpans)

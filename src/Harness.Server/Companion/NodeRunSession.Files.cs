@@ -144,7 +144,7 @@ internal sealed partial class NodeRunSession
         }
         using var stream = new MemoryStream(content, writable: false);
         var digest = Convert.ToHexString(SHA256.HashData(content)).ToLowerInvariant();
-        var uploaded = await Router.UploadArtifactAsync(target.DeviceId!.Value, devicePath, stream, content.Length, digest, expectedSha256, cancellationToken);
+        var uploaded = await UploadAsync(target, devicePath, stream, content.Length, digest, expectedSha256, cancellationToken);
         return uploaded.IsOk ? null : ToReceipt(target, uploaded, book, "file_write");
     }
 
@@ -189,7 +189,8 @@ internal sealed partial class NodeRunSession
         var truncated = result.Truncated;
         foreach (var match in result.Matches)
         {
-            var relative = match.Path.Length > prefix ? match.Path[prefix..] : match.Path;
+            // A file searched on its own is explicit, wherever it lies.
+            var relative = match.Path.Length > prefix ? match.Path[prefix..] : "";
             if (!arguments.IncludeHidden && relative.Split(separators).Any(segment => segment.StartsWith('.'))) continue;
             if (matches.Count == arguments.Limit) { truncated = true; break; }
             matches.Add(new(match.Path, checked((int)match.Line), match.Text));

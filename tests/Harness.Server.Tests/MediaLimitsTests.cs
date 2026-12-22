@@ -206,6 +206,10 @@ public sealed class MediaLimitsTests
         var second = MediaCompressionPlan.Next(job, stereo, "wav", 25 * MiB, 1, null, 120)!;
         Assert.Equal(16_000, second.SampleRate);
         Assert.Null(MediaCompressionPlan.Next(job, stereo, "wav", 25 * MiB, 2, null, 120));
+        // No attempt repeats the job before it.
+        Assert.Equal(16_000, MediaCompressionPlan.Next(job, Wav(1, 48_000), "wav", 25 * MiB, 0, null, 120)!.SampleRate);
+        Assert.Null(MediaCompressionPlan.Next(job, Wav(1, 48_000), "wav", 25 * MiB, 1, null, 120));
+        Assert.Null(MediaCompressionPlan.Next(job, Wav(2, 16_000), "wav", 25 * MiB, 1, null, 120));
         // Already at the floor: there is nothing it may do.
         Assert.Null(MediaCompressionPlan.Next(job, Wav(1, 16_000), "wav", 25 * MiB, 0, null, 120));
     }

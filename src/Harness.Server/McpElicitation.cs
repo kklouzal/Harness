@@ -100,6 +100,7 @@ internal static partial class McpElicitationForm
                     var maxLength = Integer(value, "maxLength");
                     if (minLength is < 0 || maxLength is < 0 || minLength > maxLength) { error = "its length bounds are invalid"; return null; }
                     var defaultValue = StringDefault(value);
+                    if (defaultValue is not null && !TextBounds.IsPersistable(defaultValue)) { error = "its default is not valid text"; return null; }
                     return new(name, "string", title, description, required, format, minLength, maxLength, null, null, null, null, null,
                         defaultValue is null ? null : JsonValue.Create(defaultValue));
                 }
@@ -453,7 +454,7 @@ internal sealed class McpElicitationService(IConfiguration configuration, McpSto
         Uri? url = null;
         if (request.Mode == "url")
         {
-            if (request.Url is not { Length: <= 2048 } address || !Uri.TryCreate(address, UriKind.Absolute, out url)
+            if (request.Url is not { Length: <= 2048 } address || !TextBounds.IsPersistable(address) || !Uri.TryCreate(address, UriKind.Absolute, out url)
                 || !McpOAuthSettings.IsBrowserUrl(url) || url.UserInfo.Length > 0)
                 return (McpElicitationResponse.Decline, Result("declined", "The URL is not an https:// (or loopback http://) address without credentials."));
         }

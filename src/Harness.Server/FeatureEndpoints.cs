@@ -2596,7 +2596,7 @@ internal static class FeatureEndpoints
                       AND sc.conversation_id=@conversation_id))
             FOR UPDATE OF b;
             """;
-        const string activeSql = """
+        var activeSql = $"""
             SELECT EXISTS (
                 SELECT 1 FROM runs
                 WHERE conversation_id = @conversation_id AND status IN ('queued', 'running') AND NOT @stopping
@@ -2604,12 +2604,8 @@ internal static class FeatureEndpoints
                 SELECT 1 FROM exec_jobs
                 WHERE conversation_id = @conversation_id AND (status IN ('queued', 'running')
                     OR (started_at IS NOT NULL AND process_settled_at IS NULL))),
-                EXISTS (SELECT 1 FROM subagent_tasks t JOIN runs child ON child.id=t.id
-                WHERE t.child_conversation_id=@conversation_id OR (t.parent_conversation_id=@conversation_id
-                    AND (child.status IN ('queued','running') OR t.settled_at IS NULL OR t.reported_at IS NULL
-                        OR EXISTS(SELECT 1 FROM exec_jobs job WHERE job.conversation_id=t.child_conversation_id
-                            AND (job.status IN ('queued','running')
-                                OR (job.started_at IS NOT NULL AND job.process_settled_at IS NULL)))))),
+                EXISTS (SELECT 1 FROM subagent_tasks t WHERE t.child_conversation_id=@conversation_id)
+                    OR {SubagentStore.UnfinishedBelowSql("@conversation_id", reports: true)},
                 EXISTS (SELECT 1 FROM run_steering_requests
                 WHERE conversation_id=@conversation_id AND disposition='queued' AND delivery_status='pending');
             """;
@@ -2700,9 +2696,10 @@ internal static class FeatureEndpoints
         error = "Cannot delete until the project terminals are confirmed closed. Data was retained; their cleanup is retried."
     }, statusCode: StatusCodes.Status503ServiceUnavailable);
 
-    private static IResult BrowserDeletionUnavailable() => Results.Problem(
-        "Cannot delete until browser cleanup is confirmed. Data was retained; recover the execution runtime before retrying.",
-        statusCode: StatusCodes.Status503ServiceUnavailable);
+    private static IResult BrowserDeletionUnavailable() => Results.Json(new
+    {
+        error = "Cannot delete until browser cleanup is confirmed. Data was retained; recover the execution runtime before retrying."
+    }, statusCode: StatusCodes.Status503ServiceUnavailable);
 
     private static async Task<IResult> CreateMessageAsync(
         Guid conversationId,
@@ -2987,12 +2984,10 @@ internal static class FeatureEndpoints
                 "Admitted turn could not be read after its durable commit.");
         var message = new MessageResponse(
             reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetInt32(3),
-            reader.GetString(4), reader.GetString(5), reader.GetDateTime(6),
-            await ReadMessageAttachmentsAsync(
-                configuration, ownerUserId, outcome.MessageId.Value,
-                cancellationToken));
+            reader.GetString(4), reader.GetString(5), reader.GetDateTime(6), []);
         var run = RunResponse.Read(reader, 7);
         await reader.DisposeAsync();
+        message = message with { Attachments = await ReadMessageAttachmentsAsync(connection, ownerUserId, message.Id, cancellationToken) };
         await using (var chips = new NpgsqlCommand(MessageSkillChips.MessagesSql("a.message_id=@message_id"), connection))
         {
             chips.Parameters.AddWithValue("owner_user_id", ownerUserId);
@@ -3513,8 +3508,7 @@ internal static class FeatureEndpoints
     }
 
     private static async Task<IReadOnlyList<AttachmentMetadata>> ReadMessageAttachmentsAsync(
-        IConfiguration configuration, Guid ownerUserId, Guid messageId,
-        CancellationToken cancellationToken)
+        NpgsqlConnection connection, Guid ownerUserId, Guid messageId, CancellationToken cancellationToken)
     {
         const string sql = """
             SELECT id, original_file_name, kind, media_type, byte_length,
@@ -3523,8 +3517,6 @@ internal static class FeatureEndpoints
             WHERE owner_user_id=@owner AND message_id=@message
             ORDER BY ordinal;
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, ownerUserId, cancellationToken);
-        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("message", messageId);

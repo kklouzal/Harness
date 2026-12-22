@@ -48,7 +48,7 @@ internal readonly partial record struct AttentionCursor(bool Before, DateTime Cr
 {
     internal const int MaxLength = 64;
 
-    [GeneratedRegex("^([ab])(0|-?[1-9][0-9]{0,18})\\.([0-9a-f]{32})$", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("^([ab])(0|-?[1-9][0-9]{0,18})\\.([0-9a-f]{32})\\z", RegexOptions.CultureInvariant)]
     private static partial Regex Shape();
 
     internal string Format() => string.Create(CultureInfo.InvariantCulture,

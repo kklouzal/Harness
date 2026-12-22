@@ -14,7 +14,8 @@ internal sealed class EbayService(EbaySettingsStore store, EbayClient client, Ti
     // The last observed outcome of an admitted request for one saved revision; reset by a save or a restart.
     private (Guid Revision, EbayAvailability Status)? observed;
     // eBay's reported window, kept on monotonic time (a wall-clock step neither extends nor shortens it); RetryAt is for display.
-    private (long Until, DateTimeOffset RetryAt)? blocked;
+    // It belongs to the keyset that met it: a request still under way when the keyset is replaced says nothing about the new one.
+    private (string ClientId, long Until, DateTimeOffset RetryAt)? blocked;
 
     internal async Task<EbaySettingsResponse> SettingsAsync(CancellationToken cancellationToken) =>
         Public((await store.ReadAsync(decrypt: false, cancellationToken)));
@@ -64,7 +65,7 @@ internal sealed class EbayService(EbaySettingsStore store, EbayClient client, Ti
             if (!configuration.Enabled && testRevision is null)
                 throw new EbayException("disabled", "ebay_search is disabled. An Administrator can enable it in Settings → eBay; do not repeat this call while it is disabled.");
             lock (sync)
-                if (blocked is { } window && clock.GetTimestamp() < window.Until)
+                if (blocked is { } window && window.ClientId == configuration.Credentials.ClientId && clock.GetTimestamp() < window.Until)
                     throw new EbayException("rate_limited", "eBay's call limit for this keyset is used up for now. Wait until retry_at; do not repeat the call.", window.RetryAt);
             admitted = true;
             var result = await operation(configuration.Credentials, deadline.Token);
@@ -87,7 +88,7 @@ internal sealed class EbayService(EbaySettingsStore store, EbayClient client, Ti
             if (failure.Code == "rate_limited" && admitted && failure.RetryAt is { } retryAt)
             {
                 var wait = retryAt - clock.GetUtcNow();
-                lock (sync) blocked = (clock.GetTimestamp() + (long)(Math.Max(0, wait.TotalSeconds) * clock.TimestampFrequency), retryAt);
+                lock (sync) blocked = (configuration!.Credentials!.ClientId, clock.GetTimestamp() + (long)(Math.Max(0, wait.TotalSeconds) * clock.TimestampFrequency), retryAt);
             }
             throw Record(configuration, admitted, failure);
         }

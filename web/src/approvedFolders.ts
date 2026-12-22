@@ -3,8 +3,8 @@
 import { isOneOf, isRecord } from './jsonValues.ts'
 
 const approvedFolderOrigins = ['default', 'user', 'confirmation'] as const
-export type ApprovedFolderOrigin = (typeof approvedFolderOrigins)[number]
-export type ApprovedFolder = { path: string; createdBy: ApprovedFolderOrigin; createdAt: string }
+type ApprovedFolderOrigin = (typeof approvedFolderOrigins)[number]
+type ApprovedFolder = { path: string; createdBy: ApprovedFolderOrigin; createdAt: string }
 export type DevicePathOs = 'windows' | 'linux' | 'macos'
 
 /** A device's folders with what decides them: its reported OS and home (null until it reports them) and their defaults. */
@@ -81,7 +81,7 @@ export const approvedFolderOriginLabels: Record<ApprovedFolderOrigin, string> = 
 export const folderExample = (os: DevicePathOs): string =>
   os === 'windows' ? 'D:\\Projects' : os === 'macos' ? '/Users/you/Projects' : '/home/you/projects'
 
-export type FolderCheck = { ok: true; path: string } | { ok: false; error: string }
+type FolderCheck = { ok: true; path: string } | { ok: false; error: string }
 
 const bad = (error: string): FolderCheck => ({ ok: false, error })
 

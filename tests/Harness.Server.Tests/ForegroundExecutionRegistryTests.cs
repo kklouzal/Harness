@@ -85,8 +85,8 @@ public sealed class ForegroundExecutionRegistryTests
             tasks.Add(Hold(null));
             for (var i = 0; i < TrackedFileExecutionRegistry.ForegroundCapacity; i++) tasks.Add(Hold(scope));
             Assert.Equal(1 + TrackedFileExecutionRegistry.ForegroundCapacity, registry.State().Occupied);
-            await Assert.ThrowsAsync<InvalidOperationException>(() => Hold(scope));
-            await Assert.ThrowsAsync<InvalidOperationException>(() => Hold(null));
+            Assert.Equal(ForegroundExecutionScope.BusyCommandError, (await Assert.ThrowsAsync<InvalidOperationException>(() => Hold(scope))).Message);
+            Assert.Equal(ForegroundExecutionScope.ExhaustedCommandError, (await Assert.ThrowsAsync<InvalidOperationException>(() => Hold(null))).Message);
             Assert.Equal(tasks.Count, registry.State().Retained);
         }
         finally { release.TrySetResult(); await Task.WhenAll(tasks).WaitAsync(Deadline); }

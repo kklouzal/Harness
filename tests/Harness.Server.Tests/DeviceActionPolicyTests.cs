@@ -79,6 +79,7 @@ public sealed class DeviceActionPolicyTests
     [InlineData("find /tmp -name x -exec rm {} \\;")]
     [InlineData("D=/tmp/out; rm -rf \"$D\"")]
     [InlineData("rm -rf ~/Harness")]
+    [InlineData("true | A=1 2>/dev/null ls")]
     public void LinuxBashCommandsThatRunFreely(string command) => Expect("", Exec("linux", "bash", command), command);
 
     [Theory]
@@ -117,6 +118,8 @@ public sealed class DeviceActionPolicyTests
     [InlineData("rm /etc/nginx/sites-enabled/default")]
     [InlineData("for f in a b; do rm \"$f\"; done")]
     [InlineData("f() { rm \"$1\"; }; f ~/x")]
+    [InlineData("time A=1 rm ~/x")]
+    [InlineData("true | A=1 2>/dev/null rm ~/x")]
     public void LinuxBashDeletesOutsideApprovedFoldersAsk(string command) => Expect("delete", Exec("linux", "bash", command), command);
 
     [Theory]
@@ -1233,6 +1236,42 @@ public sealed class DeviceActionPolicyTests
             DeviceActionPolicy.DefaultApprovedFolders("linux", LinuxHome));
         var finding = Assert.Single(DeviceActionPolicy.Classify(request, BashParserTests.Native).Findings);
         Assert.Equal(["build"], finding.Targets);
+    }
+
+    // A relative or missing folder belongs to the directory the program is started in, not to the approved one the command runs in.
+    [Theory]
+    [InlineData("linux", "bash", "find -L ~/Documents -name '*.o' -delete", "delete")]
+    [InlineData("linux", "bash", "find -O3 -D tree ~/Documents -delete", "delete")]
+    [InlineData("linux", "bash", "find -H -- ~/Documents -exec rm {} +", "delete")]
+    [InlineData("linux", "bash", "find -files0-from list -delete", "delete")]
+    [InlineData("linux", "bash", "find -P . -name '*.o' -delete", "")]
+    [InlineData("linux", "bash", "find -L -name '*.o' -delete", "")]
+    [InlineData("macos", "zsh", "find -xf ~/Documents -name '*.o' -delete", "delete")]
+    [InlineData("linux", "bash", "env -C ~/Documents rm -rf old", "delete")]
+    [InlineData("linux", "bash", "env -u A -i --chdir=../Documents rm old", "delete")]
+    [InlineData("linux", "bash", "env -u C FOO=1 rm -rf build", "")]
+    [InlineData("linux", "bash", "env -C build rm -rf x", "")]
+    [InlineData("windows", "cmd", @"start /d C:\Users\ann\Documents cmd /c rd /s /q old", "delete")]
+    [InlineData("windows", "cmd", @"start """" /wait /dC:\Users\ann\Documents cmd /c del old.txt", "delete")]
+    [InlineData("windows", "cmd", @"start /d build /affinity 1 cmd /c del x.obj", "")]
+    [InlineData("windows", "pwsh", @"Start-Process cmd -ArgumentList '/c rd /s /q old' -WorkingDirectory ~\Documents", "delete")]
+    [InlineData("windows", "pwsh", @"Start-Process cmd '/c rd /s /q old' -WorkingDirectory $d", "delete")]
+    [InlineData("windows", "pwsh", @"Start-Process cmd '/c rd /s /q old' -WorkingDirectory build", "")]
+    [InlineData("windows", "cmd", @"pwsh -wd C:\Users\ann\Documents -c ""Remove-Item old -Recurse""", "delete")]
+    [InlineData("windows", "cmd", @"pwsh -WorkingDirectory build -Command ""Remove-Item x.obj""", "")]
+    [InlineData("windows", "pwsh", "cd; Remove-Item Documents -Recurse", "delete")]
+    public void AProgramStartedElsewhereDeletesThere(string os, string shell, string command, string expected) =>
+        Expect(expected, Exec(os, shell, command, HomeOf(os) + (os == "windows" ? @"\Harness" : "/Harness")), command);
+
+    [Fact]
+    public void AWordATerminalCompletesIsNotTheOneThatRuns()
+    {
+        var line = new DeviceActionRequest("exec_interactive", "linux", "bash", "rm -rf /tmp/bui\t", null, [], LinuxHome,
+            DeviceActionPolicy.DefaultApprovedFolders("linux", LinuxHome))
+        { Aliases = [] };
+        Expect("delete", DeviceActionPolicy.Classify(line, BashParserTests.Native), line.Command!);
+        Expect("", DeviceActionPolicy.Classify(line with { Command = "ls /tmp/bui\t" }, BashParserTests.Native), "ls");
+        Expect("", Exec("linux", "bash", "rm -rf\t/tmp/build"), "a command's own tab is a blank");
     }
 
     [Fact]

@@ -236,4 +236,87 @@ public sealed class SkillOutcomePostgreSqlTests
         Assert.Equal(0, await outcomes.AddAliasesAsync(scene.Owner, skill, ["another"]));
         Assert.Equal(SkillOutcomeStore.MaximumAliases, (int)await scene.CountAsync("SELECT count(*) FROM skill_aliases WHERE skill_id=@skill", ("skill", skill)));
     }
+
+    // A lookup returns the whole procedure, so its stored result is longer than the projection the matcher reads of a call.
+    // Only the user's own next message corrects a use: a turn Harness opened in between says nothing about the method.
+    [PostgreSqlFact]
+    public async Task ALookupOfALongSkillIsAUseAndOnlyTheUsersOwnMessageCorrectsIt()
+    {
+        await using var scene = await SceneAsync("skill-lookup-use");
+        var now = DateTimeOffset.UtcNow;
+        var source = await scene.RunAsync(await scene.ConversationAsync(), "Measure the spectrum bars.", now.AddDays(-3), Procedure());
+        var skill = await LearnedAsync(scene, "active", source.Tools, now.AddDays(-3));
+        var stored = new StoredSkill(skill, 1, new string('0', 64), Measure, SkillContract.Render(Measure) + new string('x', 4000), "evidence_reviewed");
+        async Task<Guid> LookedUpAsync(Guid conversation, DateTimeOffset at)
+        {
+            var run = await scene.RunAsync(conversation, "Measure the bars.", at,
+                [(SkillLookupTool.Name, """{"query":"element bounds"}""", "succeeded"), .. Procedure()]);
+            await ExecuteAsync(scene.Cs, "UPDATE tool_executions SET provider_result_content=@result WHERE id=@id",
+                ("result", SkillLookupTool.Result("matched", [stored])), ("id", run.Tools[0]));
+            return run.Run;
+        }
+        var continued = await scene.ConversationAsync();
+        var clean = await LookedUpAsync(continued, now.AddHours(-5));
+        var wake = await scene.RunAsync(continued, "Do not start another job; always read its output instead.", now.AddHours(-4));
+        await ExecuteAsync(scene.Cs, "UPDATE runs SET request_id='wake:cron-result:' || id WHERE id=@run", ("run", wake.Run));
+        await scene.RunAsync(continued, "Thanks, that is all.", now.AddHours(-3));
+        var answered = await scene.ConversationAsync();
+        var corrected = await LookedUpAsync(answered, now.AddHours(-2));
+        await scene.RunAsync(answered, "No, never use offsetWidth for that.", now.AddHours(-1));
+
+        await Pass(scene).RunOwnerAsync(scene.Owner, CancellationToken.None);
+
+        foreach (var (run, triage) in new[] { (clean, "clean"), (corrected, "learnable") })
+            Assert.Equal("lookup:" + triage, await ScalarAsync<string>(scene.Cs,
+                "SELECT trigger || ':' || triage FROM skill_uses WHERE skill_id=@skill AND run_id=@run", ("skill", skill), ("run", run)));
+        Assert.Equal(0L, await scene.CountAsync("SELECT count(*) FROM skill_observations WHERE skill_id=@skill AND kind='missed'", ("skill", skill)));
+    }
+
+    [PostgreSqlFact]
+    public async Task ADemotedSkillsNewCandidatesAreAskedAgainButNotThoseOfASkillTheOwnerFoundNotHelpful()
+    {
+        await using var scene = await SceneAsync("skill-demoted");
+        var now = DateTimeOffset.UtcNow;
+        var source = await scene.RunAsync(await scene.ConversationAsync(), "Measure the spectrum bars.", now.AddDays(-9), Procedure());
+        var skill = await LearnedAsync(scene, "shadow", source.Tools, now.AddDays(-9));
+        var outcomes = new SkillOutcomeStore(scene.Cs);
+        async Task RecurAsync(string key, DateTimeOffset at, bool pending) => Assert.True(await outcomes.RecordRecurrenceAsync(scene.Owner, skill,
+            new(key, await scene.ConversationAsync(), null, at), "hindsight", 0.4, pending: pending));
+        // It recurred, was promoted, and was demoted since: what counted then, asked or not, does not count now.
+        await RecurAsync("run:first", now.AddDays(-8), pending: false);
+        await RecurAsync("run:unasked", now.AddDays(-7), pending: true);
+        await ExecuteAsync(scene.Cs, """
+            INSERT INTO skill_curator_events(id,owner_user_id,skill_id,action,reason,at) VALUES(gen_random_uuid(),@owner,@skill,'demoted','ignored',@at)
+            """, ("owner", scene.Owner), ("skill", skill), ("at", now.AddDays(-5)));
+        Assert.Empty(await outcomes.PendingRecurrencesAsync(scene.Owner));
+
+        await RecurAsync("run:since", now.AddDays(-1), pending: true);
+        Assert.Equal("run:since", Assert.Single(await outcomes.PendingRecurrencesAsync(scene.Owner)).Window.Key);
+
+        await ExecuteAsync(scene.Cs, "UPDATE skills SET owner_verdict='not_helpful',owner_verdict_at=clock_timestamp() WHERE id=@skill", ("skill", skill));
+        Assert.Empty(await outcomes.PendingRecurrencesAsync(scene.Owner));
+    }
+
+    // The retention sweep retires a Learning skill that did not recur within 30 days of its start there, so a verdict that
+    // sends a long active one back starts those 30 days.
+    [PostgreSqlFact]
+    public async Task NotHelpfulStartsTheLearningPeriodOfALongActiveSkill()
+    {
+        await using var scene = await SceneAsync("skill-verdict-period");
+        var longAgo = DateTimeOffset.UtcNow.AddDays(-60);
+        var source = await scene.RunAsync(await scene.ConversationAsync(), "Measure.", longAgo, Procedure());
+        var skill = await LearnedAsync(scene, "active", source.Tools, longAgo);
+        await ExecuteAsync(scene.Cs, """
+            UPDATE user_skill_settings SET updated_at=@at WHERE owner_user_id=@owner;
+            UPDATE skills SET last_used_at=clock_timestamp()-interval '1 day' WHERE id=@skill;
+            """, ("at", longAgo), ("owner", scene.Owner), ("skill", skill));
+        using (var response = await scene.Client.PutAsJsonAsync($"/api/skills/{skill}/verdict", new { verdict = "not_helpful" }))
+            Assert.Equal("shadow", (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("status").GetString());
+        await new SkillStore(scene.Cs).RetireInactiveAsync(CancellationToken.None);
+        Assert.Equal("shadow", await ScalarAsync<string>(scene.Cs, "SELECT status FROM skills WHERE id=@skill", ("skill", skill)));
+
+        await ExecuteAsync(scene.Cs, "UPDATE skills SET activated_at=@at WHERE id=@skill", ("at", longAgo), ("skill", skill));
+        await new SkillStore(scene.Cs).RetireInactiveAsync(CancellationToken.None);
+        Assert.Equal("retired", await ScalarAsync<string>(scene.Cs, "SELECT status FROM skills WHERE id=@skill", ("skill", skill)));
+    }
 }

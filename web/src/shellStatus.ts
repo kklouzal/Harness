@@ -1,4 +1,5 @@
 import type { ProviderRuntime } from './appTypes.ts'
+import { formatDateTime } from './dateTime.ts'
 
 type ShellHealth = 'checking' | 'ready' | 'unavailable'
 
@@ -38,11 +39,11 @@ const runtimeAbsence: Record<Exclude<ProviderRuntime['status'], 'available'>, st
 /** System-status rows for TensorFold's live server view (advisory; not the agent's status). */
 export function providerRuntimeRows(
   runtime: ProviderRuntime,
-  formatTime: (iso: string) => string = (iso) => new Date(iso).toLocaleTimeString(),
+  formatMoment: (iso: string) => string = formatDateTime,
 ): RuntimeRow[] {
   if (runtime.status !== 'available') return [{ label: 'Provider server', value: runtimeAbsence[runtime.status] }]
   const server = [runtime.serverVersion ?? 'version unknown', runtime.backend]
-  if (runtime.startedAt) server.push(`started ${formatTime(runtime.startedAt)}`)
+  if (runtime.startedAt) server.push(`started ${formatMoment(runtime.startedAt)}`)
   const rows: RuntimeRow[] = [{ label: 'Provider server', value: server.filter(Boolean).join(' · ') }]
   const load: string[] = []
   if (runtime.requestsRunning !== null)
@@ -50,7 +51,7 @@ export function providerRuntimeRows(
       : `${runtime.requestsRunning}/${runtime.lanes} lanes busy`)
   if (runtime.requestsWaiting !== null) load.push(`${runtime.requestsWaiting} waiting`)
   if (runtime.heldForMemory) load.push('held for memory')
-  load.push(`as of ${formatTime(runtime.observedAt)}`)
+  load.push(`as of ${formatMoment(runtime.observedAt)}`)
   rows.push({ label: 'Provider load', value: load.join(' · ') })
   const memory: string[] = []
   if (runtime.kvUsageRatio !== null) memory.push(`${Math.round(runtime.kvUsageRatio * 100)}% used`)

@@ -1120,6 +1120,52 @@ public sealed class ExecToolTests : IDisposable
         Assert.False(File.Exists(marker));
     }
 
+    // A stop takes effect when the process next runs, and until then it can finish a fork that no list taken meanwhile
+    // shows. Eight busy children on the root's only CPU make it wait for that.
+    [Fact]
+    public async Task TerminateExecutionLeavesNoChildForkedWhileTheLauncherIsBeingStopped()
+    {
+        var cpu = File.ReadLines("/proc/self/status").First(line => line.StartsWith("Cpus_allowed_list:", StringComparison.Ordinal))
+            .Split('\t')[1].Split('-', ',')[0];
+        for (var round = 0; round < 20; round++)
+        {
+            var name = "token" + Guid.NewGuid().ToString("N");
+            using var process = new System.Diagnostics.Process
+            {
+                StartInfo = new("taskset")
+                {
+                    UseShellExecute = false,
+                    RedirectStandardInput = true,
+                    ArgumentList =
+                    {
+                        "-c", cpu, "/bin/bash", "--noprofile", "--norc", "-c",
+                        $"exec 3<&0; for i in 1 2 3 4 5 6 7 8; do while :; do :; done & done; while :; do (read -rt 5 -u 3 {name}) & done"
+                    }
+                }
+            };
+            Assert.True(process.Start());
+            // The root and the busy children carry the name too.
+            for (var attempt = 0; attempt < 1000 && Children(name) < 11; attempt++)
+                await Task.Delay(TimeSpan.FromMilliseconds(1));
+
+            await ExecTool.TerminateExecutionAsync(process, process.Id);
+
+            // The killed children need a moment to go; a missed one keeps waiting for its input.
+            var left = Children(name);
+            for (var attempt = 0; attempt < 100 && left > 0; attempt++)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(10));
+                left = Children(name);
+            }
+            Assert.True(left == 0, $"Round {round}: {left} children were left running.");
+        }
+
+        static int Children(string name) => Directory.EnumerateDirectories("/proc")
+            .Where(path => int.TryParse(Path.GetFileName(path), out _))
+            .Count(path => StartedProcessSignals.ReadProcFile(Path.Combine(path, "cmdline"), 4096) is { } line
+                && System.Text.Encoding.UTF8.GetString(line).Contains(name, StringComparison.Ordinal));
+    }
+
     [Fact]
     public async Task SupervisedTerminationAllowsCleanupBeforeForceKill()
     {

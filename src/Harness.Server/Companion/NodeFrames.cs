@@ -34,8 +34,10 @@ internal static class NodeFrames
 
     private const int MaximumFolders = 8;
     private const int MaximumFolderLength = 200;
-    // Folders are listed only while the block stays well within its 8,192-character column.
+    // The block stays within its 8,192-character column whatever the devices report: past the first bound a node's
+    // folders are only counted, and past the second so are the nodes left, which leaves room for the closing text.
     private const int FolderBudget = 6_000;
+    private const int NodeBudget = 7_000;
 
     /// <summary>The frame text, or null when this conversation has no node tools to describe.</summary>
     internal static string? Content(bool hasNodeTools, string? defaultLabel, bool defaultRemoved, string scope,
@@ -52,25 +54,29 @@ internal static class NodeFrames
             ? "This conversation is fixed to that node, set in the web UI: tools cannot be sent anywhere else, and node_copy moves files only between it and harness.\n"
             : "Pass node to run a call somewhere else. Nothing falls back between nodes: if you choose another node because the default is unavailable, tell the user.\n");
         if (nodes.Count > 0) builder.Append("Nodes when this run started:\n");
+        var listed = 0;
         foreach (var node in nodes.Take(MaximumNodes))
         {
-            builder.Append("- ").Append(node.Label);
-            builder.Append(node.AgentStopped ? ": stopped by its user; do not try another route to it"
+            var line = new StringBuilder("- ").Append(node.Label);
+            line.Append(node.AgentStopped ? ": stopped by its user; do not try another route to it"
                 : node.Updating ? ": installing an update"
                 : node.Online ? ": online" : ": offline");
             // Reported by the device, and this block is Harness's own voice.
-            if (CompanionDeviceManagement.SafeWord(node.Platform, 32) is { } platform) builder.Append(", ").Append(platform);
+            if (CompanionDeviceManagement.SafeWord(node.Platform, 32) is { } platform) line.Append(", ").Append(platform);
             var shells = node.Shells.Select(shell => CompanionDeviceManagement.SafeWord(shell, 32)).OfType<string>().Take(8).ToArray();
-            if (shells.Length > 0) builder.Append(", shells ").Append(string.Join("/", shells));
-            if (node.Online) builder.Append(node.DesktopReady ? ", desktop ready" : ", no desktop");
-            if (node.ApprovedFolders is { } folders && builder.Length < FolderBudget)
+            if (shells.Length > 0) line.Append(", shells ").Append(string.Join("/", shells));
+            if (node.Online) line.Append(node.DesktopReady ? ", desktop ready" : ", no desktop");
+            if (node.ApprovedFolders is { } folders)
             {
                 var shown = folders.Where(SafePath).Take(MaximumFolders).ToArray();
-                builder.Append("; approved folders: ").Append(shown.Length == 0 ? "none" : string.Join(", ", shown));
-                if (folders.Count > shown.Length) builder.Append($" (+{folders.Count - shown.Length} more)");
+                var text = $"; approved folders: {(shown.Length == 0 ? "none" : string.Join(", ", shown))}{(folders.Count > shown.Length ? $" (+{folders.Count - shown.Length} more)" : "")}";
+                line.Append(builder.Length + line.Length + text.Length <= FolderBudget ? text : $"; {folders.Count} approved folders");
             }
-            builder.Append('\n');
+            if (builder.Length + line.Length > NodeBudget) break;
+            builder.Append(line).Append('\n');
+            listed++;
         }
+        if (nodes.Count > listed) builder.Append($"- and {nodes.Count - listed} more\n");
         builder.Append("A device runs commands with its user's full authority: no sandbox, and no shell or path deny rules. ")
             .Append("Before a device call deletes outside that device's approved folders, writes to a protected or system path, or runs a ")
             .Append("catastrophic command (disks, boot, elevation, power, critical paths), Harness asks the user and runs nothing until they ")

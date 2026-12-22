@@ -54,6 +54,7 @@ public sealed class McpElicitationTests
     [InlineData("""{"type":"object","properties":{"nested":{"type":"object","properties":{}}}}""", "primitive")]
     [InlineData("""{"type":"object","properties":{"list":{"type":"array","items":{"type":"object"}}}}""", "choices")]
     [InlineData("""{"type":"object","properties":{"when":{"type":"string","format":"time"}}}""", "format")]
+    [InlineData("""{"type":"object","properties":{"name":{"type":"string","default":"a\u0000b"}}}""", "its default is not valid text")]
     [InlineData("""{"type":"object","properties":{"c":{"type":"string","enum":["a"],"default":"z"}}}""", "default")]
     [InlineData("""{"type":"object","properties":{"n":{"type":"integer","minimum":5,"maximum":1}}}""", "minimum")]
     [InlineData("""{"type":"object","properties":{}}""", "no fields")]

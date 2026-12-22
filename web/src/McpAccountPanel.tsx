@@ -6,7 +6,8 @@ import { latestRequestGuard } from './appState.ts'
 import { ApiError, api, failureText, jsonRequest } from './appApi.ts'
 import { ConfirmButton, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { CredentialHeaderRows } from './CredentialFields.tsx'
-import { formatDateTime } from './dateTime.ts'
+import { formatDateTime, formatTime } from './dateTime.ts'
+import { catchDroppedFocus, keepFocusInSection, keepingFocus } from './focusRestore.ts'
 import { emptyCredentialHeaders, MAX_CREDENTIAL_TOKEN, type CredentialHeaderDraft } from './httpCredential.ts'
 import { mcpPaths, openMcpBrowserPage } from './mcp.ts'
 import {
@@ -82,7 +83,7 @@ export function McpAccountPanel({ request = api }: { request?: typeof api }) {
     <WorkspaceSurfaceHeader title="Your MCP sign-ins" titleId="account-mcp-title"
       description="Your agents use only your credentials for these servers. Harness stores them encrypted and never displays them again." />
     {error && <div className="error" role="alert"><span>{error}</span>
-      <button onClick={() => lifetime.current && void load(lifetime.current.signal)} type="button">Retry</button></div>}
+      <button onClick={keepFocusInSection(async () => { if (lifetime.current) await load(lifetime.current.signal) })} type="button">Retry</button></div>}
     {servers === null && !error && <p className="muted" role="status">Loading your MCP servers…</p>}
     {servers?.length === 0 && <p className="muted">No MCP server needs your own credentials. To choose tools from shared servers, open MCP in a conversation.</p>}
     {servers && servers.length > 0 && <ul className="mcp-account-servers" aria-label="MCP servers with per-account credentials">
@@ -129,6 +130,8 @@ function McpAccountServerRow({ server, request, onChanged, onReload }: {
   }
   // A sign-in that was waiting and no longer is has finished, one way or the other.
   const previousFlow = useRef<string | null>(null)
+  // When the credential in use as that sign-in started was stored: a denied or expired attempt leaves it in place.
+  const storedBefore = useRef<string | null>(null)
   // Set when this account cancelled the waiting sign-in itself: that is said as such, not as a failure.
   const cancelled = useRef(false)
   useEffect(() => {
@@ -136,15 +139,18 @@ function McpAccountServerRow({ server, request, onChanged, onReload }: {
       setPasting(false); setPasted(''); setFieldError(null); setAuthorization(null)
       if (pending) setNotice({ text: 'A new sign-in has started. Use the address from that sign-in.', failed: false })
       else if (cancelled.current) cancelled.current = false
-      else setNotice(configured ? { text: `Signed in to ${server.name}.`, failed: false }
+      else setNotice(configured && server.credential.updatedAt !== storedBefore.current ? { text: `Signed in to ${server.name}.`, failed: false }
+        : configured ? { text: `The new sign-in to ${server.name} did not finish. Your earlier sign-in is kept.`, failed: true }
         : { text: `The sign-in to ${server.name} did not finish${server.lastError ? `: ${server.lastError}` : '.'}`, failed: true })
     }
     previousFlow.current = pending?.flowId ?? null
+    storedBefore.current = server.credential.updatedAt
     // Only the pending state drives this.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pending?.flowId])
 
-  async function run(action: () => Promise<void>, fallback: string, fieldSubmission = false) {
+  // The controls are disabled while a request runs, and its result can replace the one that started it.
+  const run = keepingFocus(async (action: () => Promise<void>, fallback: string, fieldSubmission = false) => {
     setBusy(true); setNotice(null); setFieldError(null)
     try { await action() } catch (failure) {
       const text = failureText(failure, fallback)
@@ -153,7 +159,7 @@ function McpAccountServerRow({ server, request, onChanged, onReload }: {
       // The server changed under this row (its revision is stale): read it again, so the next save is made against what is there now.
       if (failure instanceof ApiError && failure.status === 409) onReload()
     } finally { setBusy(false) }
-  }
+  })
 
   const save = () => {
     if (server.authKind === 'oauth') return
@@ -206,7 +212,7 @@ function McpAccountServerRow({ server, request, onChanged, onReload }: {
   }
 
   const showForm = server.authKind !== 'oauth' && (editing || !configured)
-  return <li className="mcp-account-server" aria-labelledby={`${id}-name`} data-configured={configured ? 'true' : 'false'}>
+  return <li className="mcp-account-server" aria-labelledby={`${id}-name`} data-configured={configured ? 'true' : 'false'} onClick={catchDroppedFocus}>
     <div className="mcp-account-heading">
       <strong id={`${id}-name`}>{server.name}</strong>
       <span className={`status-chip ${state.tone}`}>{state.label}</span>
@@ -225,7 +231,7 @@ function McpAccountServerRow({ server, request, onChanged, onReload }: {
     {server.oauth?.stepUpScope && <p className="mcp-panel-warning">The service asked for more permission (<code>{server.oauth.stepUpScope}</code>). Sign in again to grant it.</p>}
     {server.oauth?.unavailableReason && <p className="mcp-panel-warning">Sign-in is unavailable: {server.oauth.unavailableReason}</p>}
     {pending && <div className="mcp-signin-waiting">
-      <p role="status"><strong>Waiting for sign-in in the other tab.</strong> It expires at <time dateTime={pending.expiresAt}>{new Date(pending.expiresAt).toLocaleTimeString()}</time>;
+      <p role="status"><strong>Waiting for sign-in in the other tab.</strong> It expires at <time dateTime={pending.expiresAt}>{formatTime(pending.expiresAt)}</time>;
         this page updates when it finishes.</p>
       <div className="settings-actions">
         {authorizationUrl && <button className="secondary-button" disabled={busy} type="button" onClick={() => openMcpBrowserPage(authorizationUrl)}>Open the sign-in page again</button>}

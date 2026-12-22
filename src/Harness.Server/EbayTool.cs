@@ -76,8 +76,8 @@ internal static class EbayTool
     private static readonly string[] Fields = ["query", "item_id", "min_price", "max_price", "condition", "buying", "sort", "limit", "page"];
     private static readonly string[] SearchOnlyFields = ["min_price", "max_price", "condition", "buying", "sort", "limit", "page"];
     // A RESTful item ID (v1|<legacy id>|<variation id or 0>) or a legacy item number (the digits in an eBay item link).
-    private static readonly Regex RestfulItemId = new(@"^v1\|[0-9]{1,19}\|[0-9]{1,19}$", RegexOptions.CultureInvariant);
-    private static readonly Regex LegacyItemId = new(@"^[0-9]{1,19}$", RegexOptions.CultureInvariant);
+    private static readonly Regex RestfulItemId = new(@"^v1\|[0-9]{1,19}\|[0-9]{1,19}\z", RegexOptions.CultureInvariant);
+    private static readonly Regex LegacyItemId = new(@"^[0-9]{1,19}\z", RegexOptions.CultureInvariant);
 
     internal static bool IsLegacyItemId(string itemId) => LegacyItemId.IsMatch(itemId);
 

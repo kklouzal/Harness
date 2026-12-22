@@ -177,6 +177,67 @@ public sealed partial class ChannelTransportPostgreSqlTests
             }
         }
 
+        // A reply waiting behind an earlier one of its address is due but cannot be prepared. The worker's pass must not ask
+        // for another pass because of it, or it would run without pause for as long as the earlier reply waits.
+        [PostgreSqlFact]
+        public async Task AReplyWaitingBehindAnEarlierOneDoesNotWakeTheOutboxAgain()
+        {
+            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+                connectionString, $"channel-idle-{Guid.NewGuid():N}", "Idle outbox"));
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+                using var client = factory.CreateClient();
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                var accountId = Guid.NewGuid();
+                await InsertRoutingAsync(connectionString, owner.Id, accountId, Guid.NewGuid(), conversation.AgentId, conversation.Id);
+                var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+                var outbox = factory.Services.GetRequiredService<ChannelOutboxStore>();
+                var wake = factory.Services.GetRequiredService<ChannelTransportWakeSignal>();
+                var account = new ChannelAccountContext(accountId, owner.Id, CloakChannelAdapter.Type,
+                    JsonSerializer.SerializeToElement(new { }));
+                foreach (var message in new[] { "idle-first", "idle-second" })
+                {
+                    await inbox.ReceiveAsync(account, Envelope(message, "allowed", message), CancellationToken.None);
+                    var receipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+                    Assert.True(await inbox.FinishWithResponseAsync(receipt, "ignored", "test_reply", message, CancellationToken.None));
+                }
+
+                async Task<ChannelOutboxItem?> PassAsync()
+                {
+                    await outbox.ProjectResponsesAsync(CancellationToken.None);
+                    return await outbox.ClaimAsync(CancellationToken.None);
+                }
+
+                // The first reply is being sent, then waits for its account: the second is still to be prepared behind it.
+                var first = Require(await PassAsync());
+                Assert.Equal("idle-first", first.Delivery.Content);
+                await wake.WaitAsync(TimeSpan.Zero, CancellationToken.None);
+                Assert.Null(await PassAsync());
+                Assert.False(await wake.WaitAsync(TimeSpan.Zero, CancellationToken.None));
+                await outbox.CompleteAsync(first, new(ChannelSendOutcome.AccountUnavailable), CancellationToken.None);
+                await wake.WaitAsync(TimeSpan.Zero, CancellationToken.None);
+                Assert.Null(await PassAsync());
+                Assert.False(await wake.WaitAsync(TimeSpan.Zero, CancellationToken.None));
+                Assert.True(await ScalarAsync<bool>(connectionString, """
+                    SELECT presentation_pending AND available_at <= clock_timestamp()
+                    FROM channel_outbox WHERE owner_user_id=@id AND content='idle-second'
+                    """, owner.Id));
+
+                // Once the first is sent, the next pass prepares and claims the second.
+                await ExecuteAsync(connectionString,
+                    "UPDATE channel_outbox SET available_at=clock_timestamp() WHERE id=@id", first.Id);
+                await outbox.CompleteAsync(Require(await PassAsync()), new(ChannelSendOutcome.Sent, ExternalMessageId: "native-idle"),
+                    CancellationToken.None);
+                Assert.Equal("idle-second", Require(await PassAsync()).Delivery.Content);
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+            }
+        }
+
         // Runs go on while an account is disconnected, so an outage could queue replies without limit and deliver them days
         // old. A reply still queued an hour after it was written fails unsent instead, without an attempt, and no longer
         // holds the later replies of its address; one just inside the hour is sent. Reconnecting does not bring it back.

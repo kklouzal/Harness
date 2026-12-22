@@ -564,6 +564,29 @@ public sealed class CodingTerminalsPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task OfTwoTerminalsOpenedAtOnceTheOneOverTheLimitIsRefused()
+    {
+        await using var harness = await StartAsync("terminal-concurrent");
+        var (_, _, conversation) = await ConversationAsync(harness);
+        for (var count = 1; count < CodingTerminalService.PerConversationLimit; count++) await OpenAsync(harness, conversation);
+        await using var holder = new NpgsqlConnection(harness.ConnectionString);
+        await holder.OpenAsync(Token);
+        await using var hold = await holder.BeginTransactionAsync(Token);
+        await using (var fence = new NpgsqlCommand("SELECT 1 FROM coding_conversations WHERE conversation_id = @id FOR UPDATE;", holder, hold))
+        {
+            fence.Parameters.AddWithValue("id", conversation);
+            await fence.ExecuteScalarAsync(Token);
+        }
+        var opening = Enumerable.Range(0, 2).Select(_ => harness.Client.PostAsJsonAsync(Terminals(conversation), new { columns = 80, rows = 24 }, Token)).ToArray();
+        await PostgresTestSupport.WaitForLockWaitersAsync(harness.ConnectionString, holder.ProcessID, opening.Length, Token);
+        await hold.CommitAsync(Token);
+        var responses = await Task.WhenAll(opening);
+        Assert.Equal([HttpStatusCode.Created, HttpStatusCode.Conflict], responses.Select(response => response.StatusCode).Order());
+        foreach (var response in responses) response.Dispose();
+        Assert.Equal(CodingTerminalService.PerConversationLimit, await RowsAsync(harness, conversation));
+    }
+
+    [PostgreSqlFact]
     public async Task SweepSettlesEndedLostAndIdleTerminalsAndStartupRemovesStaleRows()
     {
         await using var harness = await StartAsync("terminal-sweep", recover: false);

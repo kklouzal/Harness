@@ -144,7 +144,7 @@ internal static partial class SubagentTools
         [Wait] = ["to", "for", "timeout"],
     };
 
-    [GeneratedRegex("^[a-z][a-z0-9-]{0,22}[0-9]$")]
+    [GeneratedRegex("^[a-z][a-z0-9-]{0,22}[0-9]\\z")]
     private static partial Regex HandlePattern();
 
     internal static bool IsHandle(string value) => HandlePattern().IsMatch(value);

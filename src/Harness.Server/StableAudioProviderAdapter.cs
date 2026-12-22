@@ -606,11 +606,14 @@ internal static class GeneratedAudioEncoder
         Process? process = null;
         Task<byte[]>? output = null;
         Task<string>? errors = null;
+        var receiving = false;
         try
         {
             while (true)
             {
+                receiving = true;
                 var read = await wave.ReadAsync(buffer, token);
+                receiving = false;
                 if (read > 0) validation.Consume(buffer.AsSpan(0, read));
                 // Bounded by the requested length as it streams, not only at the end: a WAV with no declared length (or
                 // trailing data chunks) would otherwise be encoded up to the byte cap before its length is judged.
@@ -645,7 +648,8 @@ internal static class GeneratedAudioEncoder
                 throw new InvalidOperationException("Harness could not encode the generated audio: ffmpeg wrote no Ogg stream.");
             return (content, duration);
         }
-        catch (IOException exception) when (process is not null && output is not null)
+        // A download that broke off (receiving) is the provider's failure, and passes through as it is.
+        catch (IOException exception) when (!receiving && process is not null && output is not null)
         {
             // A broken input pipe is the symptom; when the bounded output failed (and closed its pipe, ending the
             // encoder), that failure is the cause. The encoder no longer reads, so its output ends promptly; the

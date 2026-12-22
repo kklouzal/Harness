@@ -212,7 +212,7 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
                 credential_generation=credential_generation + CASE WHEN @credential_changes THEN 1 ELSE 0 END,
                 updated_at=clock_timestamp(),
                 last_status=CASE WHEN url<>@url OR auth_kind<>@auth OR transport<>@transport OR credential_mode<>@mode THEN 'unknown' ELSE last_status END,
-                last_error=CASE WHEN credential_mode<>@mode THEN NULL ELSE last_error END,
+                last_error=CASE WHEN url<>@url OR auth_kind<>@auth OR transport<>@transport OR credential_mode<>@mode THEN NULL ELSE last_error END,
                 protocol_era=CASE WHEN url<>@url OR transport<>@transport THEN NULL ELSE protocol_era END
             WHERE id=@id
             """, connection, transaction))

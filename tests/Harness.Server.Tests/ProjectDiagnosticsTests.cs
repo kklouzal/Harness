@@ -148,6 +148,11 @@ public sealed class ProjectDiagnosticsTests
 
         Assert.True(ProjectCheckReplies.Validate(Result("skipped"), scopedRun: true).AdvanceIdentity);
         Assert.False(ProjectCheckReplies.Validate(Result("skipped"), scopedRun: false).AdvanceIdentity);
+        // Skipped because the root has nothing for the check: earlier results go instead of moving to the new tree.
+        Assert.False(ProjectCheckReplies.Validate(Result("skipped"), scopedRun: true).NotApplicable);
+        Assert.True(ProjectCheckReplies.Validate(Result("skipped"), scopedRun: false).NotApplicable);
+        var unmarked = ProjectCheckReplies.Validate(Result("skipped") with { AnalyzedFiles = 0 }, scopedRun: true);
+        Assert.Equal((false, true), (unmarked.AdvanceIdentity, unmarked.NotApplicable));
         var timeout = ProjectCheckReplies.Validate(Result("timeout"), false);
         Assert.Equal(("timeout", "note"), (timeout.Status, timeout.Message));
         Assert.Null(timeout.Results);

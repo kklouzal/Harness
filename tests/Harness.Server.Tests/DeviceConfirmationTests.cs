@@ -301,6 +301,12 @@ public sealed class DeviceConfirmationTests
         Assert.All(labels, label => Assert.True(label.Length <= ChannelMcpElicitations.MaxChoiceLabelCharacters));
         Assert.Contains(labels, label => label.EndsWith("/alpha", StringComparison.Ordinal));
         Assert.Single(labels, label => label.EndsWith("/beta", StringComparison.Ordinal));
+        // Whichever half of a character outside the basic plane the cut reaches, the label stays valid text.
+        foreach (var odd in new[] { "", "x" })
+        {
+            var emoji = Outside with { FolderChoices = ["/srv/" + string.Concat(Enumerable.Repeat("\U0001F4C1", 80)) + odd] };
+            Assert.All(ChannelDeviceConfirmations.Choices([emoji], false), choice => Assert.True(TextBounds.IsPersistable(choice.Label)));
+        }
     }
 
     [Fact]

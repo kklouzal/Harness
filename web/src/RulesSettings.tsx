@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, failureText, jsonRequest } from './appApi.ts'
 import { ConfirmButton, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
-import { focusableByScript } from './focusRestore.ts'
+import { focusableByScript, keepFocusInSection, rememberFocus } from './focusRestore.ts'
 import { useReportUnsavedChanges } from './settingsDirty.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 import {
@@ -45,6 +45,8 @@ export function RulesSettings({ agents: givenAgents, request = api, projectFilte
   // What the busy state is doing, for its status line: a reload is not a save.
   const [busyLabel, setBusyLabel] = useState('Loading rules…')
   const active = useRef<AbortController | null>(null)
+  /** The Edit or Add rule button behind the open editor, which goes away with the focus in it. */
+  const opener = useRef<HTMLElement | null>(null)
 
   function resetResult() {
     testRequest.current?.abort()
@@ -73,22 +75,31 @@ export function RulesSettings({ agents: givenAgents, request = api, projectFilte
     }
   }
 
-  async function load() {
+  async function load(): Promise<DenyRuleList | undefined> {
     setError(null)
     try {
-      await run(async signal => {
+      return await run(async signal => {
         // The agents name the rule groups and fill the editor, so the list waits for them where the page reads them.
         const [next, listed] = await Promise.all([
           request<unknown>('/api/rules', { signal }).then(readDenyRuleList),
           givenAgents ? null : request<unknown>('/api/agents', { signal }).then(readRuleAgents),
         ])
-        if (signal.aborted) return
+        if (signal.aborted) return undefined
         if (listed) setOwnAgents(listed)
         setData(next)
+        return next
       }, 'Loading rules…')
     } catch (failure) {
       if (!(failure instanceof DOMException && failure.name === 'AbortError')) setError(failureText(failure, 'Rules could not be loaded.'))
+      return undefined
     }
+  }
+
+  /** Reload rules, also for the open editor: its next save is then made against the rule as it is now, so a save
+   * refused because the rule had changed can be repeated without losing what was typed. */
+  async function reload() {
+    const next = await load()
+    setEditing(current => current === null || current === 'new' ? current : next?.rules.find(rule => rule.id === current.id) ?? current)
   }
 
   useEffect(() => {
@@ -103,6 +114,7 @@ export function RulesSettings({ agents: givenAgents, request = api, projectFilte
   }, [request])
 
   function openEditor(rule: DenyRule | 'new') {
+    opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
     setFormError(null); setNotice(null)
     setEditing(rule)
     const opened = rule === 'new'
@@ -122,6 +134,7 @@ export function RulesSettings({ agents: givenAgents, request = api, projectFilte
       setFormError(failureText(failure, 'Check the rule.'))
       return
     }
+    const restoreFocus = rememberFocus(() => opener.current)
     try {
       await run(async signal => {
         const saved = readDenyRule(await request<unknown>(editing === 'new' ? '/api/rules' : `/api/rules/${editing.id}`,
@@ -132,7 +145,15 @@ export function RulesSettings({ agents: givenAgents, request = api, projectFilte
       await load()
     } catch (failure) {
       setFormError(failureText(failure, 'The rule was not saved.'))
+    } finally {
+      restoreFocus()
     }
+  }
+
+  function closeEditor() {
+    const restoreFocus = rememberFocus(() => opener.current)
+    setEditing(null)
+    restoreFocus()
   }
 
   async function toggle(rule: DenyRule) {
@@ -211,15 +232,15 @@ export function RulesSettings({ agents: givenAgents, request = api, projectFilte
     {error && <p className="error" role="alert">{error}</p>}
     {notice && <p className="workspace-success" role="status">{notice}</p>}
     {busy && <p role="status">{busyLabel}</p>}
-    {!data && !busy && <button type="button" onClick={() => void load()}>Reload rules</button>}
+    {!data && !busy && <button type="button" onClick={keepFocusInSection(load)}>Reload rules</button>}
     {data && <>
       <div className="settings-actions">
         <button className="primary-button" type="button" disabled={busy || editing !== null} onClick={() => openEditor('new')}>Add rule</button>
         <button type="button" onClick={() => focusableByScript(document.getElementById('rule-test-heading'))?.focus()}>Jump to rule test</button>
-        <button type="button" disabled={busy} onClick={() => void load()}>Reload rules</button>
+        <button type="button" disabled={busy} onClick={keepFocusInSection(reload)}>Reload rules</button>
       </div>
       {editing !== null && <RuleEditor key={editing === 'new' ? 'new' : editing.id} agents={agents} scopes={ruleScopeChoices(data.canEditGlobal)} projects={projectFilter && !projects.some(project => project.id === projectFilter.id) ? [...projects, projectFilter] : projects} busy={busy} draft={draft} error={formError} isNew={editing === 'new'}
-        knownTools={data.knownTools} onCancel={() => setEditing(null)} onChange={setDraft} onSave={() => void save()} />}
+        knownTools={data.knownTools} onCancel={closeEditor} onChange={setDraft} onSave={() => void save()} />}
       {!data.canEditGlobal && !groups.some(group => group.scope !== 'global') &&
         <p className="muted">You have no rules of your own yet. Add rule makes one for one of your agents or projects.</p>}
       {groups.map(group => <div className="deny-rule-group" key={group.key}>
@@ -239,15 +260,15 @@ export function RulesSettings({ agents: givenAgents, request = api, projectFilte
             {rule.validationError && <p className="error">This rule no longer applies: {rule.validationError}</p>}
             {canEditRule(rule, data.canEditGlobal) && <div className="settings-actions">
               <button type="button" disabled={busy || editing !== null} onClick={() => openEditor(rule)}>Edit</button>
-              <button type="button" disabled={busy || editingId === rule.id} onClick={() => void toggle(rule)}>{rule.enabled ? 'Disable' : 'Enable'}</button>
+              <button type="button" disabled={busy || editingId === rule.id} onClick={keepFocusInSection(() => toggle(rule))}>{rule.enabled ? 'Disable' : 'Enable'}</button>
               <ConfirmButton className="danger" confirmLabel="Confirm deletion" disabled={busy || editingId === rule.id}
                 message={`Delete the ${rule.effect} rule '${rule.pattern}'?${rule.defaultKey ? ' Deleted defaults are not recreated.' : ''}`}
-                onConfirm={() => void remove(rule)}>Delete</ConfirmButton>
+                onConfirm={keepFocusInSection(() => remove(rule))}>Delete</ConfirmButton>
             </div>}
           </li>)}
         </ol>}
       </div>)}
-      <form className="settings-form rule-test" onSubmit={event => { event.preventDefault(); void evaluate() }}>
+      <form className="settings-form rule-test" onSubmit={event => { event.preventDefault(); keepFocusInSection(evaluate)() }}>
         <fieldset className="settings-timeouts" disabled={testing || busy} onChangeCapture={resetResult}>
           <legend id="rule-test-heading">Test a command, tool or path</legend>
           {editing && <small>Tests use saved rules. Save your changes first to include them.</small>}

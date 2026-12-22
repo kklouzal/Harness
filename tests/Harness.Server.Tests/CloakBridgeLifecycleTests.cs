@@ -243,6 +243,92 @@ public sealed partial class CloakBridgeLifecycleTests(CloakSupervisorFixture nat
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ABridgeThatStopsEndsTheWaitForItsVerdictAtOnce(bool answers)
+    {
+        var root = Directory.CreateTempSubdirectory("harness-cloak-verdict-").FullName;
+        var verdict = new TaskCompletionSource<CloakBridgeIdentity>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bridge = StartFakeBridge(root, answers ? "process.stdout.write('{\"type\":\"ready\"}\\n')" : "process.exit(1)", _ =>
+        {
+            verdict.TrySetResult(new("bot", "Bot"));
+            return Task.CompletedTask;
+        });
+        try
+        {
+            // Far longer than the bridge lives: only its end, or its answer, can finish the wait in time.
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var waiting = CloakBridgeLauncher.WaitForVerdictAsync(verdict.Task, bridge.OutputEnded, deadline.Token);
+            if (answers) Assert.Equal(new CloakBridgeIdentity("bot", "Bot"), await waiting);
+            else Assert.Contains("stopped before", (await Assert.ThrowsAsync<ChannelAuthenticationUnavailableException>(() => waiting)).Message);
+        }
+        finally
+        {
+            await bridge.DisposeAsync();
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ACallerCancelledDuringItsLineNeverLeavesHalfOfItBeforeTheNextCommand()
+    {
+        var root = Directory.CreateTempSubdirectory("harness-cloak-line-").FullName;
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var writing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var received = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lines = new List<string>();
+        // The bridge is busy until "resume" exists, so the 2 MiB line cannot fit into the pipe before it is cancelled.
+        const string script = """
+            const fs = require('node:fs');
+            const emit = value => process.stdout.write(JSON.stringify(value)+'\n');
+            emit({type:'test_ready'});
+            const waiting = setInterval(() => {
+              if (!fs.existsSync('resume')) return;
+              clearInterval(waiting);
+              require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+                let command;
+                try { command = JSON.parse(line); }
+                catch { emit({type:'test_line',kind:'malformed'}); return; }
+                if (command.type === 'stop') process.exit(0);
+                emit({type:'test_line',kind:command.type});
+              });
+            }, 10);
+            """;
+        var bridge = StartFakeBridge(root, script, value =>
+        {
+            if (value.GetProperty("type").GetString() == "test_ready") ready.TrySetResult();
+            else
+            {
+                lines.Add(value.GetProperty("kind").GetString()!);
+                if (lines.Count == 2) received.TrySetResult();
+            }
+            return Task.CompletedTask;
+        });
+        try
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            using var caller = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+            await ready.Task.WaitAsync(deadline.Token);
+            var cancelled = bridge.WriteAsync(new { type = "test_large", content = new string('x', 2 * 1024 * 1024) },
+                caller.Token, () => writing.TrySetResult());
+            await writing.Task.WaitAsync(deadline.Token);
+            await Task.Delay(200, deadline.Token);
+            caller.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled.WaitAsync(deadline.Token));
+            var next = bridge.WriteAsync(new { type = "test_next" }, deadline.Token);
+            await File.WriteAllTextAsync(Path.Combine(root, "resume"), "", deadline.Token);
+            await next;
+            await received.Task.WaitAsync(deadline.Token);
+            Assert.Equal(["test_large", "test_next"], lines);
+        }
+        finally
+        {
+            await bridge.DisposeAsync();
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     [Fact]
     public async Task PlaybackReadinessUsesSnapshotWireWhilePublicStatusRequestsFreshRoster()
     {

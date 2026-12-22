@@ -136,10 +136,24 @@ internal sealed class RunWorker(
     {
         while (!stoppingToken.IsCancellationRequested)
         {
-            using var execution = await _settlement.ClaimAsync(_connectionString, wakeSignal.Signal, stoppingToken,
-                capacityBlocked: () => logger.LogWarning(
-                    "Run admission is waiting because all {GuardCapacity} foreground cleanup guards are occupied; verified outstanding cleanup or controlled server/runtime recovery is required, and no guard was evicted",
-                    RunExecutionSettlement.MaximumConversationGuards));
+            RunExecutionSettlement.Execution? claimed;
+            try
+            {
+                claimed = await _settlement.ClaimAsync(_connectionString, wakeSignal.Signal, stoppingToken,
+                    capacityBlocked: () => logger.LogWarning(
+                        "Run admission is waiting because all {GuardCapacity} foreground cleanup guards are occupied; verified outstanding cleanup or controlled server/runtime recovery is required, and no guard was evicted",
+                        RunExecutionSettlement.MaximumConversationGuards));
+            }
+            catch (Exception exception) when (!stoppingToken.IsCancellationRequested && exception is NpgsqlException or TimeoutException)
+            {
+                // Nothing was claimed (ClaimCommit), so queued runs stay queued. Only this step outlives a database error: ending
+                // the worker would stop the server and every active run. A failure to record a claimed run's end below still
+                // does that, because the run would stay running without an executor until the next start recovers it.
+                if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Queued runs could not be claimed; trying again");
+                await Task.Delay(IdlePollInterval, stoppingToken);
+                continue;
+            }
+            using var execution = claimed;
             if (execution is null)
             {
                 await wakeSignal.WaitAsync(IdlePollInterval, stoppingToken);
@@ -231,7 +245,7 @@ internal sealed class RunWorker(
                 await MarkFailedAsync(
                     _connectionString, claim.OwnerUserId, claim.Id, FailureText(exception),
                     stoppingToken, deltaBroadcaster, voiceOutboxWakeSignal: voiceWakeSignal);
-                await RefreshTerminalGoalLedgerAsync(_connectionString, goalLedgerObserver, claim, deltaBroadcaster, stoppingToken);
+                await RefreshTerminalGoalLedgerAsync(_connectionString, goalLedgerObserver, claim, deltaBroadcaster, logger, stoppingToken);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -251,7 +265,7 @@ internal sealed class RunWorker(
                     resume: exception is ForegroundSettlementException ? RunResume.AfterEnvironmentLoss : RunResume.None,
                     voiceOutboxWakeSignal: voiceWakeSignal);
                 if (exception is not GoalLedgerUnavailableException)
-                    await RefreshTerminalGoalLedgerAsync(_connectionString, goalLedgerObserver, claim, deltaBroadcaster, stoppingToken);
+                    await RefreshTerminalGoalLedgerAsync(_connectionString, goalLedgerObserver, claim, deltaBroadcaster, logger, stoppingToken);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
             }
             finally
@@ -363,12 +377,13 @@ internal sealed class RunWorker(
     private async Task SettleDetachedRunAsync(RunProviderPauseStore.PausedRun run, CancellationToken stoppingToken)
     {
         var claim = new RunClaim(run.Id, run.OwnerUserId, run.ConversationId, run.ProviderId, run.ProviderName, run.ProviderType,
-            null, run.ProviderModel, null, TimeSpan.FromSeconds(1), ParentConversationId: run.ParentConversationId);
+            null, run.ProviderModel, null, TimeSpan.FromSeconds(1), ParentConversationId: run.ParentConversationId,
+            TeamConversationId: run.TeamConversationId);
         if (coding is not null) await coding.CommitTurnAsync(claim, stoppingToken);
         if (claim.IsSubagent && subagents is not null)
             await CleanupDiagnostic.TryPersistAsync(token => subagents.SettleAsync(claim.OwnerUserId, claim.Id, token), claim.Id,
                 logger, stoppingToken);
-        await RefreshTerminalGoalLedgerAsync(_connectionString, goalLedgerObserver, claim, deltaBroadcaster, stoppingToken);
+        await RefreshTerminalGoalLedgerAsync(_connectionString, goalLedgerObserver, claim, deltaBroadcaster, logger, stoppingToken);
         NotifySubagentParent(deltaBroadcaster, claim);
         deltaBroadcaster.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
         deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -461,20 +476,21 @@ internal sealed class RunWorker(
         }
     }
 
-    // A child's status, timing and latest provider rate are part of its parent conversation's
-    // snapshot (SubagentStore.ReadListAsync), so their changes notify the parent's stream too.
+    // A child's status, timing and latest provider rate are part of the snapshots of its parent conversation and of its
+    // team's root (SubagentStore.ReadListAsync), so their changes notify both streams too.
     internal static void NotifySubagentParent(AssistantDeltaBroadcaster? broadcaster, RunClaim claim)
     {
-        if (claim.ParentConversationId is { } parent)
-            broadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, parent);
+        if (claim.ParentConversationId is not { } parent) return;
+        broadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, parent);
+        if (claim.TeamConversationId is { } team && team != parent) broadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, team);
     }
 
-    // stopped: nothing of the run can still be running (it used no execution environment, or that was proved stopped).
-    // serverStopping: not proved, but the server is stopping, so the hold ends with it and the next start proves it.
     internal const string ForegroundCleanupHistory = "Harness could not confirm foreground session cleanup at the time.";
     internal const string ForegroundCleanupWaiting = "Harness could not confirm foreground session cleanup." +
         " This conversation waits until its execution environment is proved stopped; queued work remains queued.";
 
+    // stopped: nothing of the run can still be running (it used no execution environment, or that was proved stopped).
+    // serverStopping: not proved, but the server is stopping, so the hold ends with it and the next start proves it.
     internal static Task<bool> TryRecordCleanupFailureAsync(
         string connectionString, Guid ownerUserId, Guid runId, ILogger logger, CancellationToken cancellationToken = default,
         bool stopped = false, bool serverStopping = false) =>
@@ -642,8 +658,17 @@ internal sealed class RunWorker(
         rotation ??= new();
         foreach (var ownerUserId in rotation.Order(await AccountDirectory.OwnersWithQueuedRunsAsync(connectionString, cancellationToken)))
         {
-            var claim = await ClaimForOwnerAsync(connectionString, ownerUserId, cancellationToken,
-                unsettledConversations, deletingAgents, deletingConversationRoots);
+            RunClaim? claim;
+            try
+            {
+                claim = await ClaimForOwnerAsync(connectionString, ownerUserId, cancellationToken,
+                    unsettledConversations, deletingAgents, deletingConversationRoots);
+            }
+            catch
+            {
+                rotation.Served(ownerUserId); // The next pass starts after an owner whose claim fails, not with it.
+                throw;
+            }
             if (claim is null) continue;
             rotation.Served(ownerUserId);
             return claim;
@@ -774,12 +799,12 @@ internal sealed class RunWorker(
                       (SELECT job.max_run_duration_seconds FROM cron_job_runs cr
                           JOIN cron_jobs job ON job.id=cr.cron_job_id AND job.owner_user_id=cr.owner_user_id
                           WHERE cr.run_id=r.id AND cr.owner_user_id=r.owner_user_id),
-                      r.started_at;
+                      r.started_at,
+                      (SELECT team_conversation_id FROM team_members WHERE conversation_id=r.conversation_id);
             """;
 
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand(sql, connection);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, ownerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, ownerDb.Connection, ownerDb.Transaction);
         command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("unsettled_conversations",
             NpgsqlDbType.Array | NpgsqlDbType.Uuid, unsettledConversations ?? []);
@@ -790,7 +815,7 @@ internal sealed class RunWorker(
         // Prepared: PostgreSQL then keeps its generic plan instead of planning the claim (2 ms) at every attempt.
         await command.PrepareAsync(cancellationToken);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        return await reader.ReadAsync(cancellationToken)
+        var claim = await reader.ReadAsync(cancellationToken)
             ? new RunClaim(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
                 reader.GetGuid(3), reader.GetString(4), reader.GetString(5),
                 reader.IsDBNull(6) ? null : new Uri(reader.GetString(6)),
@@ -802,8 +827,14 @@ internal sealed class RunWorker(
                 reader.IsDBNull(18) ? null : ChannelToolSwitches.Set(reader.GetFieldValue<string[]>(18)),
                 reader.GetBoolean(19), reader.IsDBNull(20) ? null : reader.GetString(20), reader.GetBoolean(21),
                 reader.IsDBNull(22) ? null : reader.GetDateTime(23).AddSeconds(reader.GetInt32(22)),
-                reader.IsDBNull(22) ? null : reader.GetInt32(22))
+                reader.IsDBNull(22) ? null : reader.GetInt32(22), reader.IsDBNull(24) ? null : reader.GetGuid(24))
             : null;
+        await reader.DisposeAsync();
+        if (claim is not null)
+            await ClaimCommit.CommitAsync(connectionString, ownerDb,
+                "SELECT started_at IS NOT NULL AND provider_wait_since IS NULL FROM runs WHERE id=@id FOR NO KEY UPDATE NOWAIT",
+                claim.Id, cancellationToken);
+        return claim;
     }
 
     // Shared by provider admission, runtime status frame recording and the
@@ -1180,27 +1211,29 @@ internal sealed class RunWorker(
         messages = await PrepareGoalInputAsync(goalSession, messages, goalSystemRole, false,
             goalLedgerObserver,
             logger, claim, cancellationToken);
-        PreparedPrompt preparedPrompt;
-        try
+        // Exact counting and completion admission of a request, at the start of the run and at every later boundary: a
+        // provider that is down pauses the run here as its generation call does.
+        async Task<T> OrPauseAsync<T>(Task<T> admission)
         {
-            preparedPrompt = await PreparePromptAsync(
-                provider,
-                messages,
-                HarnessToolChoice.Auto,
-                promptMetrics,
-                runtimeSettingsAccessor,
-                runtimeContextStatusService,
-                providerRuntimeSystemMessage,
-                cancellationToken,
-                claim.ProviderReasoningEffort,
-                null,
-                contextTools.RecordMeasurement, omitGoalProjection: OmitGoalProjectionAsync, replayPolicy: replayPolicy, prepareReasoning: PrepareReasoningAsync,
-                statusSink: context.StatusSink(connectionString, claim));
+            try { return await admission; }
+            catch (Exception exception) when (PreTurnOutage(pauses, provider, exception, cancellationToken) is { } outage)
+            {
+                throw await PauseRunAsync(pauses!, connectionString, claim, provider, outage, ResumeState(pendingPartial), logger, cancellationToken);
+            }
         }
-        catch (Exception exception) when (PreTurnOutage(pauses, provider, exception, cancellationToken) is { } outage)
-        {
-            throw await PauseRunAsync(pauses!, connectionString, claim, provider, outage, ResumeState(pendingPartial), logger, cancellationToken);
-        }
+        var preparedPrompt = await OrPauseAsync(PreparePromptAsync(
+            provider,
+            messages,
+            HarnessToolChoice.Auto,
+            promptMetrics,
+            runtimeSettingsAccessor,
+            runtimeContextStatusService,
+            providerRuntimeSystemMessage,
+            cancellationToken,
+            claim.ProviderReasoningEffort,
+            null,
+            contextTools.RecordMeasurement, omitGoalProjection: OmitGoalProjectionAsync, replayPolicy: replayPolicy, prepareReasoning: PrepareReasoningAsync,
+            statusSink: context.StatusSink(connectionString, claim)));
         messages = preparedPrompt.Messages;
         int? preparedMaxCompletionTokens = preparedPrompt.MaxCompletionTokens;
         var appliedProjectionGeneration = initialProjectionGeneration;
@@ -1285,17 +1318,10 @@ internal sealed class RunWorker(
             }
             else
             {
-                try
-                {
-                    maxCompletionTokens = await CalculateCompletionAdmissionAsync(
-                        provider, messages, toolChoice, promptMetrics,
-                        runtimeSettingsAccessor, cancellationToken, claim.ProviderReasoningEffort,
-                        contextTools.RecordMeasurement, MaintainRequestAsync, replayPolicy: replayPolicy, prepareReasoning: PrepareReasoningAsync);
-                }
-                catch (Exception exception) when (PreTurnOutage(pauses, provider, exception, cancellationToken) is { } outage)
-                {
-                    throw await PauseRunAsync(pauses!, connectionString, claim, provider, outage, ResumeState(pendingPartial), logger, cancellationToken);
-                }
+                maxCompletionTokens = await OrPauseAsync(CalculateCompletionAdmissionAsync(
+                    provider, messages, toolChoice, promptMetrics,
+                    runtimeSettingsAccessor, cancellationToken, claim.ProviderReasoningEffort,
+                    contextTools.RecordMeasurement, MaintainRequestAsync, replayPolicy: replayPolicy, prepareReasoning: PrepareReasoningAsync));
             }
             // A resumed run whose provider can continue the interrupted reply sends it back as the start of this
             // assistant turn (vLLM continue_final_message); any other interruption repeats the identical request and
@@ -1310,18 +1336,11 @@ internal sealed class RunWorker(
                 : null;
             if (continuationMessage is not null)
             {
-                try
-                {
-                    // The continuation's prompt holds the partial reply: admit its own remaining allowance.
-                    maxCompletionTokens = await CalculateCompletionAdmissionAsync(
-                        provider, [.. messages, continuationMessage], toolChoice, promptMetrics,
-                        runtimeSettingsAccessor, cancellationToken, claim.ProviderReasoningEffort,
-                        contextTools.RecordMeasurement, replayPolicy: replayPolicy, prepareReasoning: PrepareReasoningAsync);
-                }
-                catch (Exception exception) when (PreTurnOutage(pauses, provider, exception, cancellationToken) is { } outage)
-                {
-                    throw await PauseRunAsync(pauses!, connectionString, claim, provider, outage, ResumeState(pendingPartial), logger, cancellationToken);
-                }
+                // The continuation's prompt holds the partial reply: admit its own remaining allowance.
+                maxCompletionTokens = await OrPauseAsync(CalculateCompletionAdmissionAsync(
+                    provider, [.. messages, continuationMessage], toolChoice, promptMetrics,
+                    runtimeSettingsAccessor, cancellationToken, claim.ProviderReasoningEffort,
+                    contextTools.RecordMeasurement, replayPolicy: replayPolicy, prepareReasoning: PrepareReasoningAsync));
             }
             var resumedStream = resumePartial is null ? null
                 : new ResumedTurnStream(resumePartial, continuing, deltaBroadcaster, claim);
@@ -1759,7 +1778,7 @@ internal sealed class RunWorker(
                     connectionString, claim, runSequence, turn.AssistantContent,
                     null, cancellationToken, voiceOutboxWakeSignal,
                     final?.StopReason);
-                await RefreshTerminalGoalLedgerAsync(connectionString, goalLedgerObserver, claim, deltaBroadcaster, cancellationToken);
+                await RefreshTerminalGoalLedgerAsync(connectionString, goalLedgerObserver, claim, deltaBroadcaster, logger, cancellationToken);
                 return;
             }
 
@@ -1906,7 +1925,7 @@ internal sealed class RunWorker(
                         result.TerminalContent,
                         result.Question is null ? null : parsedCall.ExecutionId,
                         cancellationToken, voiceOutboxWakeSignal);
-                    await RefreshTerminalGoalLedgerAsync(connectionString, goalLedgerObserver, claim, deltaBroadcaster, cancellationToken);
+                    await RefreshTerminalGoalLedgerAsync(connectionString, goalLedgerObserver, claim, deltaBroadcaster, logger, cancellationToken);
                     return;
                 }
                 messages.Add(HarnessMessage.ToolResult(
@@ -1998,11 +2017,11 @@ internal sealed class RunWorker(
                     goalLedgerObserver,
                     logger, claim, cancellationToken)
                 };
-                var refreshed = await PreparePromptAsync(provider, context.Messages,
+                var refreshed = await OrPauseAsync(PreparePromptAsync(provider, context.Messages,
                     HarnessToolChoice.Auto, promptMetrics, runtimeSettingsAccessor,
                     runtimeContextStatusService, providerRuntimeSystemMessage, cancellationToken,
                     claim.ProviderReasoningEffort, null, contextTools.RecordMeasurement, MaintainRequestAsync, OmitGoalProjectionAsync, replayPolicy, PrepareReasoningAsync,
-                    context.StatusSink(connectionString, claim));
+                    context.StatusSink(connectionString, claim)));
                 messages = refreshed.Messages;
                 preparedMaxCompletionTokens = refreshed.MaxCompletionTokens;
             }
@@ -2019,10 +2038,10 @@ internal sealed class RunWorker(
                 // here would rewrite an earlier user/system envelope and defeat
                 // stable-prefix reuse on every ledger update. Exact whole-input
                 // admission still counts that retained snapshot and new guidance.
-                var refreshed = await PreparePromptAsync(provider, messages, HarnessToolChoice.Auto,
+                var refreshed = await OrPauseAsync(PreparePromptAsync(provider, messages, HarnessToolChoice.Auto,
                     promptMetrics, runtimeSettingsAccessor, null,
                     null, cancellationToken, claim.ProviderReasoningEffort,
-                    null, contextTools.RecordMeasurement, MaintainRequestAsync, OmitGoalProjectionAsync, replayPolicy, PrepareReasoningAsync);
+                    null, contextTools.RecordMeasurement, MaintainRequestAsync, OmitGoalProjectionAsync, replayPolicy, PrepareReasoningAsync));
                 messages = refreshed.Messages;
                 preparedMaxCompletionTokens = refreshed.MaxCompletionTokens;
             }
@@ -2130,6 +2149,26 @@ internal sealed class RunWorker(
             goalLedgerObserver,
             logger, claim, cancellationToken);
         DropOptionalSkillsForTransport(messages, HarnessProviderLimits.ConversationContextContentBytes(supportsNativeContinuation), context.ReplayPolicy);
+        // The whole projected history as the input of a new native thread (or a rebuilt context window), with the
+        // skills and goal guidance of that window.
+        async Task PrepareFreshInputAsync()
+        {
+            messages = context.Messages.ToList();
+            if (skillStore is not null)
+            {
+                skillSession = await SkillContextSession.CreateAsync(connectionString, skillStore, claim, provider,
+                    context.AgentId, context.Compaction?.Id,
+                    context.CurrentRunMessages.LastOrDefault(message => message.Kind == HarnessMessageKind.User)?.Content ?? "",
+                    cancellationToken, supportsNativeContinuation, null, continuationScope, context.Messages, timeProvider);
+                messages = await PrepareSkillsAsync(skillSession, messages, goalLedgerProjection, logger, claim.Id, cancellationToken);
+            }
+            goalSession = goalLedgerObserver is null || claim.IsSubagent ? null : await CreateGoalSessionAsync(
+                connectionString, claim, provider, providerPromptMetrics, context, supportsNativeContinuation,
+                null, continuationScope, supportsNativeContinuation, logger, timeProvider, cancellationToken);
+            messages = await PrepareGoalInputAsync(goalSession, messages, goalSystemRole, false, goalLedgerObserver,
+                logger, claim, cancellationToken);
+            DropOptionalSkillsForTransport(messages, HarnessProviderLimits.ConversationContextContentBytes(supportsNativeContinuation), context.ReplayPolicy);
+        }
         int? preparedMaxCompletionTokens = null;
         if (!supportsNativeContinuation)
         {
@@ -2305,22 +2344,7 @@ internal sealed class RunWorker(
                 await ClearProviderContinuationAsync(connectionString, claim, continuationId!, cancellationToken);
                 continuationId = null;
                 restoreMissingCodexThread = false;
-                messages = context.Messages.ToList();
-                if (skillStore is not null)
-                {
-                    skillSession = await SkillContextSession.CreateAsync(connectionString, skillStore, claim, provider,
-                        context.AgentId, context.Compaction?.Id,
-                        context.CurrentRunMessages.LastOrDefault(message => message.Kind == HarnessMessageKind.User)?.Content ?? "",
-                        cancellationToken, true, null, continuationScope, context.Messages, timeProvider);
-                    messages = await PrepareSkillsAsync(skillSession, messages, goalLedgerProjection, logger,
-                        claim.Id, cancellationToken);
-                }
-                goalSession = goalLedgerObserver is null || claim.IsSubagent ? null : await CreateGoalSessionAsync(
-                    connectionString, claim, provider, providerPromptMetrics, context, true, null, continuationScope, true,
-                    logger, timeProvider, cancellationToken);
-                messages = await PrepareGoalInputAsync(goalSession, messages, false, false, goalLedgerObserver,
-                    logger, claim, cancellationToken);
-                DropOptionalSkillsForTransport(messages, HarnessProviderLimits.MaxNativeContextContentBytes, context.ReplayPolicy);
+                await PrepareFreshInputAsync();
             }
             if (await toolCatalog.RefreshAsync(cancellationToken))
             {
@@ -2338,21 +2362,7 @@ internal sealed class RunWorker(
                             maximumContentBytes: HarnessProviderLimits.MaxNativeContextContentBytes,
                             omitCompactedPayloads: context.OmitCompactedPayloads);
                         contextTools.Context = context;
-                        messages = context.Messages.ToList();
-                        if (skillStore is not null)
-                        {
-                            skillSession = await SkillContextSession.CreateAsync(connectionString, skillStore, claim, provider,
-                                context.AgentId, context.Compaction?.Id,
-                                context.CurrentRunMessages.LastOrDefault(message => message.Kind == HarnessMessageKind.User)?.Content ?? "",
-                                cancellationToken, true, null, continuationScope, context.Messages, timeProvider);
-                            messages = await PrepareSkillsAsync(skillSession, messages, goalLedgerProjection, logger,
-                                claim.Id, cancellationToken, nativeInputOnly: true);
-                        }
-                        goalSession = goalLedgerObserver is null || claim.IsSubagent ? null : await CreateGoalSessionAsync(
-                            connectionString, claim, provider, providerPromptMetrics, context, true,
-                            null, continuationScope, true, logger, timeProvider, cancellationToken);
-                        messages = await PrepareGoalInputAsync(goalSession, messages, false, false,
-                            goalLedgerObserver, logger, claim, cancellationToken);
+                        await PrepareFreshInputAsync();
                     }
                 }
             }
@@ -2614,8 +2624,6 @@ internal sealed class RunWorker(
                         continuationId,
                         Tools: toolCatalog.Tools,
                         ReasoningEffort: claim.ProviderReasoningEffort,
-                        ToolCallback: (call, callbackCancellationToken) =>
-                            AdmitToolAsync(new HarnessToolInvocation(call, []), callbackCancellationToken),
                         OrderedToolCallback: AdmitToolAsync,
                         ContentDeltaCallback: delta =>
                         {
@@ -2805,21 +2813,7 @@ internal sealed class RunWorker(
                         context.ProviderContinuationId, cancellationToken);
                 continuationId = null;
                 resumeContextCheckpoint = supportsNativeContinuation;
-                messages = context.Messages.ToList();
-                if (skillStore is not null)
-                {
-                    skillSession = await SkillContextSession.CreateAsync(connectionString, skillStore, claim, provider,
-                        context.AgentId, context.Compaction?.Id, context.CurrentRunMessages.LastOrDefault(message => message.Kind == HarnessMessageKind.User)?.Content ?? "", cancellationToken,
-                        supportsNativeContinuation, continuationId, continuationScope, context.Messages, timeProvider);
-                    messages = await PrepareSkillsAsync(skillSession, messages, goalLedgerProjection, logger, claim.Id, cancellationToken);
-                }
-                goalSession = goalLedgerObserver is null || claim.IsSubagent ? null : await CreateGoalSessionAsync(
-                    connectionString, claim, provider, providerPromptMetrics, context, supportsNativeContinuation,
-                    null, continuationScope, supportsNativeContinuation, logger, timeProvider, cancellationToken);
-                messages = await PrepareGoalInputAsync(goalSession, messages, goalSystemRole, false,
-                    goalLedgerObserver,
-                    logger, claim, cancellationToken);
-                DropOptionalSkillsForTransport(messages, HarnessProviderLimits.ConversationContextContentBytes(supportsNativeContinuation), context.ReplayPolicy);
+                await PrepareFreshInputAsync();
                 if (!supportsNativeContinuation)
                 {
                     var refreshed = await PreparePromptAsync(provider, messages, HarnessToolChoice.Auto,
@@ -2901,7 +2895,7 @@ internal sealed class RunWorker(
                 continuationFingerprint, agentSystemPrompt,
                 pendingQuestionExecutionId,
                 cancellationToken, voiceOutboxWakeSignal);
-            await RefreshTerminalGoalLedgerAsync(connectionString, goalLedgerObserver, claim, deltaBroadcaster, cancellationToken);
+            await RefreshTerminalGoalLedgerAsync(connectionString, goalLedgerObserver, claim, deltaBroadcaster, logger, cancellationToken);
             return;
         }
     }
@@ -2938,7 +2932,7 @@ internal sealed class RunWorker(
 
     private static async Task RefreshTerminalGoalLedgerAsync(
         string connectionString, GoalLedgerObserver? observer, RunClaim claim,
-        AssistantDeltaBroadcaster? broadcaster, CancellationToken cancellationToken)
+        AssistantDeltaBroadcaster? broadcaster, ILogger? logger, CancellationToken cancellationToken)
     {
         if (claim.IsSubagent || observer is null || cancellationToken.IsCancellationRequested) return;
         try
@@ -2948,6 +2942,11 @@ internal sealed class RunWorker(
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             // Main work is already terminal; the observer leaves its evidence pending.
+        }
+        catch (Exception exception) when (exception is NpgsqlException or TimeoutException)
+        {
+            // Pending likewise. Escaping would end the run worker, and with it the server, after the run's end was recorded.
+            if (logger?.IsEnabled(LogLevel.Warning) == true) logger.LogWarning(exception, "The goal ledger of run {RunId} could not be refreshed at its end", claim.Id);
         }
     }
 
@@ -3411,7 +3410,6 @@ internal sealed class RunWorker(
     private static bool IsEmptyPartial(HarnessPartialTurn partial) =>
         string.IsNullOrEmpty(partial.Content) && string.IsNullOrEmpty(partial.ReasoningContent);
 
-    // Provider failure type and status only; the request and any body stay out of logs.
     // A pre-turn provider call (model metadata, thinking discovery, exact counting, context measurement) found the run's
     // provider down. Only the run's own shared HTTP provider pauses a run, and only when the hosted worker supplied the
     // pause coordinator; direct callers keep failing as before.
@@ -3464,6 +3462,7 @@ internal sealed class RunWorker(
         return ids;
     }
 
+    // Provider failure type and status only; the request and any body stay out of logs.
     private static void LogTransientProviderRetry(ILogger<RunWorker>? logger, RunClaim claim, int runSequence,
         ProviderTransientRetry.Decision decision, Exception exception)
     {
@@ -5144,7 +5143,6 @@ internal sealed class RunWorker(
         string content) =>
         HarnessMessage.ToolResult(providerCallId, content);
 
-    // Model-facing JSON: keep quotes and Unicode in corrective text readable.
     /// <summary>
     /// What the model does after its owner's execution environment refused work (OwnerRuntimeCoordinator): whether a
     /// retry can help, and who acts when it cannot. The refusal text itself is the one the web shows the user.
@@ -5168,6 +5166,7 @@ internal sealed class RunWorker(
             "(Runtime inspector under System status, and the execution Pod's events)."
     };
 
+    // Model-facing JSON: keep quotes and Unicode in corrective text readable.
     private static string MalformedToolResultContent(string error) =>
         ModelInputJson.Serialize(new
         {
@@ -5377,6 +5376,8 @@ internal sealed class RunWorker(
             throw new InvalidOperationException("Assistant usage boundary could not be saved for the active run.");
     }
 
+    // One reasoning or assistant message of a running run; an assistant message takes the files the run's earlier tools
+    // prepared for it.
     internal static async Task<Guid> InsertNativeOutputAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
@@ -5409,7 +5410,7 @@ internal sealed class RunWorker(
         command.Parameters.AddWithValue("content", content);
         AddActiveRunParameters(command, claim);
         if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
-            throw new InvalidOperationException("Provider run was no longer active while saving output.");
+            throw new InvalidOperationException("Run was no longer active while saving provider output.");
         if (!reasoning)
             await AttachPendingAssistantFilesAsync(
                 connection, transaction, claim, outputId, runSequence,
@@ -5424,7 +5425,6 @@ internal sealed class RunWorker(
             + (long)maxCompletionTokens * ProviderStreamBytesPerCompletionToken;
         return (int)Math.Min(calculated, MaxProviderStreamBytes);
     }
-
 
     private static async Task<bool> GoalSystemRoleAsync(ProviderConfig provider, RuntimeContextStatusService? status,
         IProviderRuntimeSystemMessageCapability? capability, CancellationToken token)
@@ -6103,11 +6103,11 @@ internal sealed class RunWorker(
         }
     }
 
-    // maximumContentBytes is the selected provider transport's conversation text
-    // bound; native continuation keeps its 1 MiB history-injection bound.
     // The claimed run's execution scope, for the compacted-history payload floor.
     private const string ActiveRunScopeSql = "(SELECT execution_scope_id FROM runs WHERE id=@run_id)";
 
+    // maximumContentBytes is the selected provider transport's conversation text
+    // bound; native continuation keeps its 1 MiB history-injection bound.
     // omitCompactedPayloads: CompactedHistoryPayload.OmitSql chose the omitting form (read by the
     // claim or an earlier load's header) or a compaction was just adopted; then compacted-prefix
     // payloads are omitted.
@@ -6572,43 +6572,13 @@ internal sealed class RunWorker(
         }
 
         if (reasoningSequence is int reasoningAt)
-        {
-            await using var insert = new NpgsqlCommand("""
-                INSERT INTO reasoning_messages (
-                    id, owner_user_id, conversation_id, run_id, run_sequence, content)
-                SELECT @id, owner_user_id, conversation_id, id, @run_sequence, @content
-                FROM runs
-                WHERE id = @run_id AND owner_user_id = @owner_user_id
-                  AND conversation_id = @conversation_id AND status = 'running';
-                """, connection, transaction);
-            insert.Parameters.AddWithValue("id", reasoningId ?? Guid.NewGuid());
-            insert.Parameters.AddWithValue("run_sequence", reasoningAt);
-            insert.Parameters.AddWithValue("content", reasoningContent!);
-            AddActiveRunParameters(insert, claim);
-            if (await insert.ExecuteNonQueryAsync(cancellationToken) != 1)
-                throw new InvalidOperationException("Run was no longer active while saving its accepted provider turn.");
-        }
+            await InsertNativeOutputAsync(connection, transaction, claim, reasoningAt, reasoningContent!,
+                reasoning: true, cancellationToken, reasoningId);
 
         if (assistantSequence is int assistantAt)
         {
-            assistantMessageId = Guid.NewGuid();
-            await using var insert = new NpgsqlCommand("""
-                INSERT INTO messages (
-                    id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
-                SELECT @id, owner_user_id, conversation_id, id, @run_sequence, 'assistant', @content
-                FROM runs
-                WHERE id = @run_id AND owner_user_id = @owner_user_id
-                  AND conversation_id = @conversation_id AND status = 'running';
-                """, connection, transaction);
-            insert.Parameters.AddWithValue("id", assistantMessageId.Value);
-            insert.Parameters.AddWithValue("run_sequence", assistantAt);
-            insert.Parameters.AddWithValue("content", assistantContent!);
-            AddActiveRunParameters(insert, claim);
-            if (await insert.ExecuteNonQueryAsync(cancellationToken) != 1)
-                throw new InvalidOperationException("Run was no longer active while saving its accepted provider turn.");
-            await AttachPendingAssistantFilesAsync(
-                connection, transaction, claim, assistantMessageId.Value,
-                assistantAt, cancellationToken);
+            assistantMessageId = await InsertNativeOutputAsync(connection, transaction, claim, assistantAt, assistantContent!,
+                reasoning: false, cancellationToken);
             await CaptureAssistantUsageAsync(connection, transaction, claim, assistantAt, cancellationToken);
         }
 
@@ -6863,25 +6833,9 @@ internal sealed class RunWorker(
         string content,
         CancellationToken cancellationToken)
     {
-        const string sql = """
-            INSERT INTO reasoning_messages (
-                id, owner_user_id, conversation_id, run_id, run_sequence, content)
-            SELECT @id, owner_user_id, conversation_id, id, @run_sequence, @content
-            FROM runs
-            WHERE id = @run_id AND owner_user_id = @owner_user_id
-              AND conversation_id = @conversation_id AND status = 'running';
-            """;
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("id", Guid.NewGuid());
-        command.Parameters.AddWithValue("run_sequence", runSequence);
-        command.Parameters.AddWithValue("content", content);
-        command.Parameters.AddWithValue("run_id", claim.Id);
-        command.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
-        command.Parameters.AddWithValue("conversation_id", claim.ConversationId);
-        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
-            throw new InvalidOperationException("Run was no longer active while saving reasoning content.");
+        await InsertNativeOutputAsync(ownerDb.Connection, ownerDb.Transaction, claim, runSequence, content,
+            reasoning: true, cancellationToken);
     }
 
     internal static async Task<int> PersistUnacceptedInlineOutputAsync(
@@ -7094,59 +7048,20 @@ internal sealed class RunWorker(
         CancellationToken cancellationToken)
     {
         ProviderResultContract.ValidatePartialTurn(partialTurn);
-        const string reasoningSql = """
-            INSERT INTO reasoning_messages (
-                id, owner_user_id, conversation_id, run_id, run_sequence, content)
-            SELECT @id, owner_user_id, conversation_id, id, @run_sequence, @content
-            FROM runs
-            WHERE id = @run_id AND owner_user_id = @owner_user_id
-              AND conversation_id = @conversation_id AND status = 'running';
-            """;
-        const string assistantSql = """
-            INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
-            SELECT @id, owner_user_id, conversation_id, id, @run_sequence, 'assistant', @content
-            FROM runs
-            WHERE id = @run_id AND owner_user_id = @owner_user_id
-              AND conversation_id = @conversation_id AND status = 'running';
-            """;
-
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, claim.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         var nextSequence = runSequence;
 
         if (partialTurn.ReasoningContent is { Length: > 0 } reasoning)
-        {
-            await InsertPartialAsync(reasoningSql, reasoning, nextSequence++);
-        }
+            await InsertNativeOutputAsync(connection, transaction, claim, nextSequence++, reasoning,
+                reasoning: true, cancellationToken);
         if (!string.IsNullOrWhiteSpace(partialTurn.Content))
-        {
-            var content = partialTurn.Content;
-            var assistantSequence = nextSequence++;
-            var assistantMessageId = await InsertPartialAsync(
-                assistantSql, content, assistantSequence);
-            await AttachPendingAssistantFilesAsync(
-                connection, transaction, claim, assistantMessageId,
-                assistantSequence, cancellationToken);
-        }
+            await InsertNativeOutputAsync(connection, transaction, claim, nextSequence++, partialTurn.Content,
+                reasoning: false, cancellationToken);
 
         await transaction.CommitAsync(cancellationToken);
         return nextSequence;
-
-        async Task<Guid> InsertPartialAsync(string sql, string content, int sequence)
-        {
-            var outputId = Guid.NewGuid();
-            await using var command = new NpgsqlCommand(sql, connection, transaction);
-            command.Parameters.AddWithValue("id", outputId);
-            command.Parameters.AddWithValue("run_sequence", sequence);
-            command.Parameters.AddWithValue("content", content);
-            command.Parameters.AddWithValue("run_id", claim.Id);
-            command.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
-            command.Parameters.AddWithValue("conversation_id", claim.ConversationId);
-            if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
-                throw new InvalidOperationException("Run was no longer active while saving partial provider output.");
-            return outputId;
-        }
     }
 
     private static async Task PersistSuccessAsync(
@@ -7159,16 +7074,6 @@ internal sealed class RunWorker(
         ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal,
         string? stopReason = null)
     {
-        const string insertSql = """
-            INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
-            SELECT @message_id, owner_user_id, conversation_id, id, @run_sequence, 'assistant', @content
-            FROM runs
-            WHERE id = @run_id
-              AND owner_user_id = @owner_user_id
-              AND conversation_id = @conversation_id
-              AND status = 'running'
-            RETURNING id, conversation_id, role, content, created_at;
-            """;
         const string completeSql = """
             UPDATE runs
             SET status = 'succeeded', completed_at = GREATEST(clock_timestamp(), started_at), error = NULL,
@@ -7180,26 +7085,7 @@ internal sealed class RunWorker(
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, claim.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
-        var messageId = Guid.NewGuid();
-        await using (var insert = new NpgsqlCommand(insertSql, connection, transaction))
-        {
-            insert.Parameters.AddWithValue("message_id", messageId);
-            insert.Parameters.AddWithValue("content", content);
-            insert.Parameters.AddWithValue("run_sequence", runSequence);
-            insert.Parameters.AddWithValue("run_id", claim.Id);
-            insert.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
-            insert.Parameters.AddWithValue("conversation_id", claim.ConversationId);
-            await using var reader = await insert.ExecuteReaderAsync(cancellationToken);
-            if (!await reader.ReadAsync(cancellationToken))
-            {
-                throw new InvalidOperationException("Run was no longer active while saving its assistant message.");
-            }
-            _ = reader.GetGuid(0);
-        }
-
-        await AttachPendingAssistantFilesAsync(
-            connection, transaction, claim, messageId, runSequence,
-            cancellationToken);
+        await InsertNativeOutputAsync(connection, transaction, claim, runSequence, content, reasoning: false, cancellationToken);
         await CaptureAssistantUsageAsync(connection, transaction, claim, runSequence, cancellationToken);
 
         await PersistPendingQuestionAsync(
@@ -7703,7 +7589,9 @@ internal sealed class RunWorker(
         bool MemberDelegates = false,
         // A cron job's run: when the scheduler cancels it (started_at + max_run_duration_seconds) and that duration
         // (ScheduledRunTimeLimit).
-        DateTime? CronDeadline = null, int? CronMaxRunSeconds = null)
+        DateTime? CronDeadline = null, int? CronMaxRunSeconds = null,
+        // A subagent child's team: the conversation at its root (team_members.team_conversation_id).
+        Guid? TeamConversationId = null)
     {
         internal DateTime? CronWrapUpAt => ScheduledRunTimeLimit.WrapUpAt(CronDeadline, CronMaxRunSeconds);
         // The run's provider calls in usage statistics: a subagent member's, a cron job's or ordinary chat.

@@ -214,6 +214,30 @@ public sealed class McpOAuthIntegrationTests
         Assert.False(McpOAuthTokenCache.Expired(store.Tokens!, DateTimeOffset.UtcNow));
     }
 
+    // The calls of one session share its token cache: a rotated refresh token must not be sent twice.
+    [Fact]
+    public async Task ConcurrentCallsOfOneSessionRefreshRotatingTokensOnce()
+    {
+        var (server, authorization) = await ProtectedAsync(McpEra.July2026);
+        await using var _ = server;
+        await using var __ = authorization;
+        var config = Config(server.Url);
+        var store = new MemoryCredentialStore();
+        authorization.AccessTokenLifetimeSeconds = 1;
+        using var cache = new McpOAuthTokenCache(store, new McpOAuthRefreshGates(), config.Id, store.Generation, SignIn(config));
+        await using var session = await ConnectAsync(config, Options(cache, Browser()));
+        authorization.AccessTokenLifetimeSeconds = 3600;
+        authorization.RefreshDelay = TimeSpan.FromMilliseconds(300);
+        await TestWait.UntilAsync(() => McpOAuthTokenCache.Expired(store.Tokens!, DateTimeOffset.UtcNow));
+        var before = authorization.RefreshRequests;
+
+        var results = await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => session.CallToolAsync(server.Tools[0].Name,
+            JsonSerializer.SerializeToElement(new { text = "x" }), null, null, TestContext.Current.CancellationToken)));
+        Assert.All(results, result => Assert.False(result.IsError));
+        Assert.Equal(before + 1, authorization.RefreshRequests);
+        Assert.Equal(0, authorization.RefreshReuses);
+    }
+
     [Fact]
     public async Task FailedRefreshesInvalidateOnlyTheTokensTheyRefreshed()
     {

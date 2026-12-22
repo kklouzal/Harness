@@ -114,7 +114,15 @@ public sealed partial class SubagentStoreTests
             using (var again = JsonDocument.Parse(await Board(f, betaClaim)))
                 Assert.Equal("No new posts; these are the latest.", again.RootElement.GetProperty("note").GetString());
             using (var thread = JsonDocument.Parse(await Board(f, f.Parent, replyTo: 1)))
+            {
                 Assert.Equal([1, 2], thread.RootElement.GetProperty("posts").EnumerateArray().Select(post => post.GetProperty("n").GetInt32()));
+                Assert.False(thread.RootElement.TryGetProperty("more_in_thread", out _));
+            }
+            // A thread one read cannot hold says how much of it is missing.
+            for (var reply = 0; reply < SubagentStore.MaximumBoardCharacters / SubagentSchema.MaximumMessageCharacters; reply++)
+                await Board(f, f.Parent, new string('x', SubagentSchema.MaximumMessageCharacters), replyTo: 1);
+            using (var thread = JsonDocument.Parse(await Board(f, f.Parent, replyTo: 1)))
+                Assert.Equal((5, 1), (thread.RootElement.GetProperty("posts").GetArrayLength(), thread.RootElement.GetProperty("more_in_thread").GetInt32()));
         });
     }
 
@@ -225,6 +233,16 @@ public sealed partial class SubagentStoreTests
                 await f.Tool(leadClaim), "Leaf part", "Check one file.", f.Token);
             var leaf = new Child(started.RunId, started.ConversationId, started.Handle);
             Assert.Equal((2, false, f.Parent.ConversationId), await ReadMember(f, leaf.Conversation));
+            var claimed = await RunWorker.ClaimAsync(f.ConnectionString, f.Token);
+            Assert.Equal((leaf.Id, lead.Conversation, f.Parent.ConversationId),
+                (claimed?.Id, claimed?.ParentConversationId, claimed?.TeamConversationId));
+            // A run that pauses for its provider and ends without a worker is announced to both as well.
+            Assert.True(await RunProviderPauseStore.PauseAsync(f.ConnectionString, claimed!, DateTime.UtcNow, new RunResumeState(), f.Token));
+            var paused = Assert.Single(await RunProviderPauseStore.ListAsync(f.ConnectionString, f.Parent.OwnerUserId, null, f.Token));
+            Assert.Equal((leaf.Id, lead.Conversation, f.Parent.ConversationId),
+                (paused.Id, paused.ParentConversationId, paused.TeamConversationId));
+            await RunProviderPauseStore.ResumeNowAsync(f.ConnectionString, f.Parent.OwnerUserId, [leaf.Id], f.Token);
+            Assert.Equal(leaf.Id, (await RunWorker.ClaimAsync(f.ConnectionString, f.Token))?.Id);
             // At the limit: no further level, and the leaf is no sibling or child of the lead's sibling.
             var leafClaim = Below(leadClaim, leaf);
             await f.Running(leaf);
@@ -336,6 +354,25 @@ public sealed partial class SubagentStoreTests
         });
     }
 
+    // The root's page lists the whole tree, so a change of a nested member that no run worker reports reaches its stream too.
+    [PostgreSqlFact]
+    public async Task ANestedMembersChangesNotifyTheTeamRootsStream()
+    {
+        await WithSettings("max_depth=2", async f =>
+        {
+            var (_, leaf) = await TwoLevels(f);
+            using var root = f.Broadcaster.Subscribe(f.Parent.OwnerUserId, f.Parent.ConversationId)!;
+            await f.Execute("UPDATE subagent_tasks SET created_at=clock_timestamp()-interval '1 day' WHERE id=@leaf", ("leaf", leaf.Id));
+            await f.Store.ReconcileAsync(f.Token);
+            Assert.Equal("cancelled", (await RunAndReason(f, leaf.Id)).Status);
+            Assert.True(root.DurableStateChanges.TryRead(out _));
+            await f.Store.RecordCleanupFailureAsync(f.Parent.OwnerUserId, leaf.Id, f.Token);
+            Assert.True(root.DurableStateChanges.TryRead(out _));
+            await f.Store.SettleAsync(f.Parent.OwnerUserId, leaf.Id, f.Token);
+            Assert.True(root.DurableStateChanges.TryRead(out _));
+        });
+    }
+
     [PostgreSqlFact]
     public async Task StoppingTheRootEndsTheWholeTeamThroughAnIdleMiddle()
     {
@@ -403,6 +440,13 @@ public sealed partial class SubagentStoreTests
                 "SELECT content FROM conversation_wakes WHERE kind='subagent' AND source_id=@r", ("r", child.Id)))!, StringComparison.Ordinal);
             var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => f.Create("More work"));
             Assert.Contains("token budget for this turn is used up (51k of 50k tokens)", refused.Message, StringComparison.Ordinal);
+            // Harness opening a turn (here a scheduled job's result notice) continues the turn; only a new one resets the budget.
+            foreach (var (request, used) in new[] { ($"wake:cron-result:{Guid.NewGuid():N}", 51_000L), ("web-turn", 0L) })
+            {
+                await f.Execute("INSERT INTO runs(id,owner_user_id,conversation_id,status,request_id,completed_at) SELECT gen_random_uuid(),owner_user_id,id,'succeeded',@request,clock_timestamp() FROM conversations WHERE id=@conversation",
+                    ("request", request));
+                Assert.Equal(used, await f.Scalar("SELECT harness_team_turn_tokens(@conversation)"));
+            }
         });
     }
 

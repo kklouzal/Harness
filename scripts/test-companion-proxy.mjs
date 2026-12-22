@@ -450,9 +450,10 @@ try {
   check('$scheme is truthful: https on the TLS listener, http on port 80, whatever the client claims');
   check('the client address the server limits by is the connection peer, whatever the client claims');
   for (const target of ['/', '/index.html', '/assets/app.js', '/settings?tab=accounts']) {
-    const plain = await fetch(`http://127.0.0.1:${webPlain}${target}`, { redirect: 'manual' });
-    assert.equal(plain.status, 308, target);
-    assert.equal(plain.headers.get('location'), `https://127.0.0.1${target}`, target);
+    const plain = await new Promise((resolve, reject) => http.get({ host: '127.0.0.1', port: webPlain, path: target, headers: { Host: hostname } },
+      response => { response.resume(); resolve(response); }).on('error', reject));
+    assert.equal(plain.statusCode, 308, target);
+    assert.equal(plain.headers.location, `https://${hostname}${target}`, target);
   }
   check('every page on port 80 redirects to HTTPS, keeping its path and query');
   for (const target of ['/api/Companion/connect', '/api/companion/connect', '/api/%43ompanion/connect'])

@@ -166,7 +166,7 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
             throw new UnsupportedProviderCapabilityException(provider.Type, nameof(ProviderCapabilities.PromptCaching));
         if (request.Steering is not null)
             throw new UnsupportedProviderCapabilityException(provider.Type, nameof(ProviderCapabilities.RunSteering));
-        if (request.Tools is { Count: > 0 } && request.ToolCallback is null && request.OrderedToolCallback is null)
+        if (request.Tools is { Count: > 0 } && request.OrderedToolCallback is null)
             throw new ArgumentException("Claude tools require an execution callback.", nameof(request));
         if (request.Tools is { Count: > 1000 }) throw new ArgumentException("Claude tool catalog exceeded its boundary.");
         var names = new HashSet<string>(StringComparer.Ordinal);
@@ -584,6 +584,8 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
                 {
                     if (!ConfigurationJson.TryReadString(block.GetProperty(kind == "text" ? "text" : "thinking"), out var text))
                         throw ClaudeCodeProtocol.Failure("invalid native assistant text");
+                    // Thinking whose text the API omits arrives as a block that only carries its signature.
+                    if (text.Length == 0) continue;
                     ClaudeCodeProtocol.Append(kind == "text" ? _content : _reasoning, text,
                         ref (kind == "text" ? ref _contentBytes : ref _reasoningBytes),
                         kind == "text" ? HarnessProviderLimits.MaxAssistantContentBytes : HarnessProviderLimits.MaxReasoningContentBytes);
@@ -603,7 +605,11 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
                     var item = new HarnessOutputItem(kind == "thinking", text);
                     _ordered.Add(item);
                     if (request.OutputCompletedCallback is { } completed)
-                    { await completed([item], token); _ordered.RemoveAt(_ordered.Count - 1); }
+                    {
+                        // Blank output is not a message: as at a turn's end and before a tool call, it is not saved.
+                        if (!string.IsNullOrWhiteSpace(text)) await completed([item], token);
+                        _ordered.RemoveAt(_ordered.Count - 1);
+                    }
                 }
                 else if (kind == "tool_use")
                 {
@@ -673,9 +679,7 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
                 _deadline.Pause();
                 try
                 {
-                    output = run.OrderedToolCallback is { } ordered
-                        ? await ordered(new(call, _ordered.ToArray()), toolToken)
-                        : await run.ToolCallback!(call, toolToken);
+                    output = await run.OrderedToolCallback!(new(call, _ordered.ToArray()), toolToken);
                     _ordered.Clear();
                 }
                 finally

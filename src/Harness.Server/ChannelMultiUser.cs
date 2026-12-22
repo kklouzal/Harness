@@ -85,7 +85,7 @@ internal static partial class ChannelSenderLabel
             builder.Append(utf16[..rune.EncodeToUtf16(utf16)]);
         }
         var text = Trim(builder.ToString());
-        if (text.Length > MaximumLength) text = Trim(Truncate(text, MaximumLength));
+        if (text.Length > MaximumLength) text = Trim(TextBounds.Truncate(text, MaximumLength));
         return text.Length == 0 ? null : text;
     }
 
@@ -181,10 +181,6 @@ internal static partial class ChannelSenderLabel
         .ToFrozenDictionary();
 
     private static string Trim(string text) => text.TrimEnd(' ', ':').TrimStart(' ');
-
-    // Never split a surrogate pair.
-    private static string Truncate(string text, int length) =>
-        text[..(char.IsHighSurrogate(text[length - 1]) ? length - 1 : length)];
 }
 
 /// <summary>

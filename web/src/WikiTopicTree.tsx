@@ -49,7 +49,7 @@ export function WikiTopicTree({ pages, selected, select, searching }: {
 
   function group(items: readonly MemoryWikiPageSummary[], children: readonly WikiTopic[]): ReactNode {
     return <ul className="wiki-topics">
-      {items.map(page => <li className="wiki-topic-page" key={page.id}><button aria-current={selected === page.id ? 'page' : undefined}
+      {items.map(page => <li className="wiki-topic-page" key={page.id}><button aria-current={selected === page.id ? 'true' : undefined}
         className={selected === page.id ? 'selected' : undefined} onClick={() => select(page.id)} title={page.path} type="button">
         <strong>{page.title}</strong>{searching ? <small>{page.path}</small> : page.title === pageLabel(page) ? null : <small>{pageLabel(page)}</small>}
       </button></li>)}

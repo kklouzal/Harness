@@ -116,7 +116,8 @@ internal sealed record CronMutationResult(CronMutationStatus Status, CronJobReco
 
 internal sealed record CronToolPage(IReadOnlyList<CronJobRecord> Jobs, bool HasMore);
 internal sealed record CronRetirementCursor(Guid Owner, DateTime CreatedAt, Guid Id);
-internal sealed record CronRetirementAttempt(CronRetirementCursor Cursor, CronMutationStatus Outcome);
+// Failure: the transient database failure that ended the attempt, whether or not its deletion had committed.
+internal sealed record CronRetirementAttempt(CronRetirementCursor Cursor, CronMutationStatus Outcome, Exception? Failure = null);
 
 internal sealed record CronSchedulerAction(
     bool Progressed,
@@ -306,6 +307,8 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
             : new(CronMutationStatus.Succeeded, created);
     }
 
+    internal const string CalendarNextRunError = "A calendar schedule sets its own next run; leave Next run out.";
+
     internal async Task<CronMutationResult> UpdateAsync(
         Guid ownerUserId,
         Guid jobId,
@@ -318,6 +321,9 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
+        // Before the job row: a scheduler pass admitting this job's occurrence holds it until the run is committed, so the
+        // active-run check below reads a snapshot that has that run.
+        await LockScheduleAsync(connection, transaction, ownerDb.OwnerUserId, cancellationToken);
         await using var lockJob = new NpgsqlCommand("""
             SELECT agent_id, conversation_id, interval_seconds, isolated,
                    next_run_at, revision, local_time, weekdays, delivery_binding_id,
@@ -361,6 +367,9 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
             return new(CronMutationStatus.NotFound);
         if (active) return new(CronMutationStatus.Active);
         if (revision != expectedRevision) return new(CronMutationStatus.Conflict);
+        // Also when the edit named no schedule and the job keeps its calendar.
+        if (input.LocalTime is not null && input.NextRunAt is not null)
+            return new(CronMutationStatus.Invalid, Error: CalendarNextRunError);
         if (!await LockProviderSnapshotAsync(
                 connection, transaction, ownerUserId, input.Provider, cancellationToken))
             return new(CronMutationStatus.Conflict);
@@ -488,10 +497,17 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
                 job = reader.GetGuid(0); conversation = reader.GetGuid(1);
                 revision = reader.GetInt64(2); cursor = new(owner, reader.GetDateTime(3), job);
             }
-            var result = await deletion.ExecuteConversationAsync(owner, conversation,
-                (lease, commit, token) => DeletePhaseAsync(lease, owner, job, conversation, revision, commit, true, token),
-                cancellationToken, new(RunExecutionSettlement.DeletionAliasNamespace.CronJob, job));
-            return new(cursor, MutationStatus(result));
+            try
+            {
+                var result = await deletion.ExecuteConversationAsync(owner, conversation,
+                    (lease, commit, token) => DeletePhaseAsync(lease, owner, job, conversation, revision, commit, true, token),
+                    cancellationToken, new(RunExecutionSettlement.DeletionAliasNamespace.CronJob, job));
+                return new(cursor, MutationStatus(result));
+            }
+            catch (Exception exception) when (DatabaseFailure.IsTransient(exception))
+            {
+                return new(cursor, CronMutationStatus.Unavailable, exception);
+            }
         }
         return null;
     }
@@ -537,18 +553,12 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         var admission = await deletion.LockRootAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
         if (admission.Status != ConversationDeletionStatus.Confirmed) return admission.Status;
         if (admission.AgentId != expectedAgentId) return ConversationDeletionStatus.Conflict;
-        await using (var active = new NpgsqlCommand("""
+        await using (var active = new NpgsqlCommand($"""
             SELECT EXISTS (SELECT 1 FROM runs WHERE conversation_id=@conversation AND owner_user_id=@owner
                     AND status IN ('queued','running'))
                 OR EXISTS (SELECT 1 FROM exec_jobs WHERE conversation_id=@conversation AND owner_user_id=@owner
                     AND (status IN ('queued','running') OR (started_at IS NOT NULL AND process_settled_at IS NULL)))
-                OR EXISTS (SELECT 1 FROM subagent_tasks task JOIN runs child ON child.id=task.id
-                    WHERE task.parent_conversation_id=@conversation AND task.owner_user_id=@owner
-                        AND (child.status IN ('queued','running') OR task.settled_at IS NULL
-                            OR EXISTS (SELECT 1 FROM exec_jobs execution
-                                WHERE execution.conversation_id=task.child_conversation_id AND execution.owner_user_id=@owner
-                                    AND (execution.status IN ('queued','running')
-                                        OR (execution.started_at IS NOT NULL AND execution.process_settled_at IS NULL)))));
+                OR {SubagentStore.UnfinishedBelowSql("@conversation", reports: false)};
             """, connection, transaction))
         {
             active.Parameters.AddWithValue("conversation", conversationId); active.Parameters.AddWithValue("owner", ownerUserId);
@@ -565,6 +575,10 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         }
         if (commitDeletion)
         {
+            // The delete cascades to these rows in the order they were written. Locking them first, each table in its lock order,
+            // keeps it from holding one row while it waits for another that an outbox expiry or a run's settlement holds.
+            await ChannelOutboxStore.LockConversationDeliveryAsync(connection, transaction, ownerUserId, [conversationId], cancellationToken);
+            await ConversationWakeStore.LockConversationRunsAndWakesAsync(connection, transaction, ownerUserId, [conversationId], cancellationToken);
             await using var command = new NpgsqlCommand("DELETE FROM conversations WHERE id=@id AND owner_user_id=@owner", connection, transaction);
             command.Parameters.AddWithValue("id", conversationId); command.Parameters.AddWithValue("owner", ownerUserId);
             if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
@@ -783,9 +797,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
             localTime = reader.IsDBNull(4) ? null : TimeOnly.FromTimeSpan(reader.GetTimeSpan(4));
             weekdays = reader.IsDBNull(5) ? null : (int)reader.GetInt16(5);
         }
-        if (!paused && nextRunAt <= utcNow)
-            nextRunAt = localTime is { } time && weekdays is { } days
-                ? CronSchedule.NextCalendarOccurrence(utcNow, time, days, _zone) : utcNow.AddSeconds(interval);
+        if (!paused) nextRunAt = CronSchedule.Next(nextRunAt, utcNow, interval, localTime, weekdays, _zone);
         await using (var command = new NpgsqlCommand("""
             UPDATE cron_jobs SET paused_at=CASE WHEN @paused THEN clock_timestamp() END, pending_due_at=NULL,
                 next_run_at=@next_run_at, updated_at=clock_timestamp()
@@ -866,16 +878,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
                          AND execution.owner_user_id=j.owner_user_id
                          AND (execution.status IN ('queued','running')
                              OR (execution.started_at IS NOT NULL AND execution.process_settled_at IS NULL)))
-                   AND NOT EXISTS (
-                       SELECT 1 FROM subagent_tasks task JOIN runs child ON child.id=task.id
-                       WHERE task.parent_conversation_id=j.conversation_id
-                         AND task.owner_user_id=j.owner_user_id
-                         AND (child.status IN ('queued','running') OR task.settled_at IS NULL
-                              OR task.reported_at IS NULL
-                              OR EXISTS (SELECT 1 FROM exec_jobs execution
-                                  WHERE execution.conversation_id=task.child_conversation_id
-                                    AND (execution.status IN ('queued','running')
-                                        OR (execution.started_at IS NOT NULL AND execution.process_settled_at IS NULL)))))
+                   AND NOT {{SubagentStore.UnfinishedBelowSql("j.conversation_id", reports: true)}}
                    AND NOT EXISTS (
                        SELECT 1 FROM conversation_wakes wake
                        WHERE wake.conversation_id=j.conversation_id
@@ -1155,6 +1158,22 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         await transaction.CommitAsync(cancellationToken);
         return new(true, QueuedRunId: runId, OwnerUserId: ownerUserId,
             ConversationId: conversationId);
+    }
+
+    // The runs still going past a recorded deadline: a stopped one until it has settled, and one that was never told, because
+    // the commit that recorded it was not confirmed.
+    internal async Task<IReadOnlyList<(Guid Run, Guid Conversation)>> TimedOutActiveRunsAsync(Guid ownerUserId, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT r.id, r.conversation_id FROM runs r JOIN cron_job_runs cr ON cr.run_id=r.id
+            WHERE r.owner_user_id=@owner AND r.status='running' AND cr.timed_out_at IS NOT NULL;
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        var runs = new List<(Guid Run, Guid Conversation)>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken)) runs.Add((reader.GetGuid(0), reader.GetGuid(1)));
+        return runs;
     }
 
     // Each active owner's next due time, the one statement an idle pass costs per owner. ProcessOneAsync

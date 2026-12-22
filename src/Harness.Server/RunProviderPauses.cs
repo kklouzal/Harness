@@ -26,6 +26,9 @@ internal sealed class RunProviderPauses : IProviderOutageListener
     private readonly ILogger<RunProviderPauses> _logger;
     // Runs this process knows to be paused: the ones it paused and the ones a previous process left (RecoverAsync).
     private readonly ConcurrentDictionary<Guid, RunProviderPauseStore.PausedRun> _paused = new();
+    // The runs among them whose pause is still being committed. Their rows show no pause yet, which the reconciler would
+    // otherwise read as a pause that ended.
+    private readonly ConcurrentDictionary<Guid, byte> _committing = new();
     private readonly ReconcileSignal _reconcile = new();
     private readonly List<IProviderOutageListener> _notices = [];
 
@@ -60,14 +63,20 @@ internal sealed class RunProviderPauses : IProviderOutageListener
         // recovery resumes nothing.
         var outage = await Tracker.ReportAsync(provider, claim.OwnerUserId, failure, cancellationToken);
         // Known before the commit, so a pause that ends at once (claimed after a quick recovery) is never settled twice.
+        _committing[claim.Id] = 0;
         _paused[claim.Id] = new(claim.Id, claim.OwnerUserId, claim.ConversationId, claim.ProviderId, claim.ProviderName,
-            claim.ProviderType, claim.ProviderModel, outage.Since, claim.ParentConversationId, null);
-        if (!await RunProviderPauseStore.PauseAsync(connectionString, claim, outage.Since, state, cancellationToken))
+            claim.ProviderType, claim.ProviderModel, outage.Since, claim.ParentConversationId, claim.TeamConversationId, null);
+        var paused = false;
+        try { paused = await RunProviderPauseStore.PauseAsync(connectionString, claim, outage.Since, state, cancellationToken); }
+        finally
         {
-            _paused.TryRemove(claim.Id, out _);
+            // Not paused: the caller's worker still owns the run's end.
+            if (!paused) _paused.TryRemove(claim.Id, out _);
+            _committing.TryRemove(claim.Id, out _);
+        }
+        if (!paused)
             throw new OperationCanceledException(
                 "Run was cancelled or its execution authority expired before it could pause.", cancellationToken);
-        }
         // The outage may have ended while this pause committed, after its recovery passed this owner: the run resumes
         // itself rather than wait for an outage that no longer exists.
         if (!Tracker.IsDown(provider.Id))
@@ -151,7 +160,7 @@ internal sealed class RunProviderPauses : IProviderOutageListener
 
     internal async Task ReconcileAsync(CancellationToken cancellationToken)
     {
-        foreach (var group in _paused.Values.GroupBy(run => run.OwnerUserId).ToArray())
+        foreach (var group in _paused.Values.Where(run => !_committing.ContainsKey(run.Id)).GroupBy(run => run.OwnerUserId).ToArray())
         {
             var ids = group.Select(run => run.Id).ToArray();
             var states = new Dictionary<Guid, (string Status, bool Paused)>();
@@ -178,12 +187,19 @@ internal sealed class RunProviderPauses : IProviderOutageListener
                     if (_paused.TryRemove(run.Id, out _)) PauseEnded();
                     continue;
                 }
-                if (state.Paused) continue;
-                if (!_paused.TryRemove(run.Id, out _)) continue;
+                // Settling the runs before it takes time, in which a run can be claimed and pause again: that pause is a new one.
+                if (state.Paused || !_paused.TryGetValue(run.Id, out var current) || !ReferenceEquals(current, run)
+                    || !_paused.TryRemove(run.Id, out _)) continue;
                 PauseEnded();
                 // Still running without a pause means a worker claimed it; it owns its end.
                 if (state.Status == "running") continue;
-                if (DetachedSettlement is { } settle) await settle(run, cancellationToken);
+                if (DetachedSettlement is not { } settle) continue;
+                try { await settle(run, cancellationToken); }
+                catch
+                {
+                    _paused.TryAdd(run.Id, run); // Kept, so the next pass settles it again.
+                    throw;
+                }
             }
         }
     }
@@ -221,8 +237,6 @@ internal sealed class ResumedTurnStream(RunResumePartial partial, bool continuin
     private readonly string _shownReasoning = partial.Reasoning ?? "";
     private readonly StringBuilder _content = new();
     private readonly StringBuilder _reasoning = new();
-    private int _publishedContent;
-    private int _publishedReasoning;
     private bool _diverged;
 
     internal int ContinuedContentBytes => continuing ? Encoding.UTF8.GetByteCount(_shownContent) : 0;
@@ -230,10 +244,8 @@ internal sealed class ResumedTurnStream(RunResumePartial partial, bool continuin
 
     internal void ShowPartial()
     {
-        if (_shownReasoning.Length > 0) broadcaster?.PublishReasoning(claim.OwnerUserId, claim.ConversationId, claim.Id, _shownReasoning);
-        if (_shownContent.Length > 0) broadcaster?.Publish(claim.OwnerUserId, claim.ConversationId, claim.Id, _shownContent);
-        _publishedContent = _shownContent.Length;
-        _publishedReasoning = _shownReasoning.Length;
+        Publish(_shownReasoning, reasoning: true);
+        Publish(_shownContent, reasoning: false);
         _content.Clear();
         _reasoning.Clear();
         _diverged = false;
@@ -241,65 +253,48 @@ internal sealed class ResumedTurnStream(RunResumePartial partial, bool continuin
 
     internal void Content(string delta)
     {
-        if (continuing)
-        {
-            broadcaster?.Publish(claim.OwnerUserId, claim.ConversationId, claim.Id, delta);
-            return;
-        }
-        _content.Append(delta);
-        Reconcile();
+        if (continuing) Publish(delta, reasoning: false);
+        else Reconcile(delta, reasoning: false);
     }
 
     internal void Reasoning(string delta)
     {
-        if (continuing)
-        {
-            broadcaster?.PublishReasoning(claim.OwnerUserId, claim.ConversationId, claim.Id, delta);
-            return;
-        }
-        _reasoning.Append(delta);
-        Reconcile();
+        if (continuing) Publish(delta, reasoning: true);
+        else Reconcile(delta, reasoning: true);
     }
 
-    private void Reconcile()
+    // Consistent while the regenerated reasoning and reply could still be what is shown: reasoning a prefix of the shown
+    // reasoning (or extending it while no reply was shown); once a reply starts, the same reasoning and a reply compatible
+    // with the shown one. Every earlier delta matched what is shown as far as both reach, so only this one is compared.
+    private void Reconcile(string delta, bool reasoning)
     {
-        var content = _content.ToString();
-        var reasoning = _reasoning.ToString();
         if (_diverged)
         {
-            Publish(content, reasoning);
+            Publish(delta, reasoning);
             return;
         }
-        // Consistent while the regenerated reasoning and reply could still be what is shown: reasoning a prefix of the
-        // shown reasoning (or extending it while no reply was shown); once a reply starts, the same reasoning and a
-        // reply compatible with the shown one.
-        var consistent = content.Length == 0
-            ? _shownReasoning.StartsWith(reasoning, StringComparison.Ordinal)
-              || _shownContent.Length == 0 && reasoning.StartsWith(_shownReasoning, StringComparison.Ordinal)
-            : reasoning == _shownReasoning && (_shownContent.StartsWith(content, StringComparison.Ordinal)
-                || content.StartsWith(_shownContent, StringComparison.Ordinal));
-        if (!consistent)
+        var (regenerated, shown) = reasoning ? (_reasoning, _shownReasoning) : (_content, _shownContent);
+        var overlap = Math.Clamp(shown.Length - regenerated.Length, 0, delta.Length);
+        var matches = overlap == 0 || delta.AsSpan(0, overlap).SequenceEqual(shown.AsSpan(regenerated.Length, overlap));
+        regenerated.Append(delta);
+        if (matches && (_content.Length == 0
+                ? _reasoning.Length <= _shownReasoning.Length || _shownContent.Length == 0
+                : _reasoning.Length == _shownReasoning.Length))
         {
-            _diverged = true;
-            broadcaster?.ResetProviderTurn(claim.OwnerUserId, claim.ConversationId, claim.Id);
-            _publishedContent = 0;
-            _publishedReasoning = 0;
+            Publish(delta[overlap..], reasoning);
+            return;
         }
-        Publish(content, reasoning);
+        _diverged = true;
+        broadcaster?.ResetProviderTurn(claim.OwnerUserId, claim.ConversationId, claim.Id);
+        Publish(_reasoning.ToString(), reasoning: true);
+        Publish(_content.ToString(), reasoning: false);
     }
 
-    private void Publish(string content, string reasoning)
+    private void Publish(string text, bool reasoning)
     {
-        if (reasoning.Length > _publishedReasoning)
-        {
-            broadcaster?.PublishReasoning(claim.OwnerUserId, claim.ConversationId, claim.Id, reasoning[_publishedReasoning..]);
-            _publishedReasoning = reasoning.Length;
-        }
-        if (content.Length > _publishedContent)
-        {
-            broadcaster?.Publish(claim.OwnerUserId, claim.ConversationId, claim.Id, content[_publishedContent..]);
-            _publishedContent = content.Length;
-        }
+        if (text.Length == 0) return;
+        if (reasoning) broadcaster?.PublishReasoning(claim.OwnerUserId, claim.ConversationId, claim.Id, text);
+        else broadcaster?.Publish(claim.OwnerUserId, claim.ConversationId, claim.Id, text);
     }
 
     /// <summary>The partial to keep when this call is interrupted again.</summary>

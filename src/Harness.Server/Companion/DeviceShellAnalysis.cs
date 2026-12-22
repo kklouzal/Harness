@@ -136,6 +136,8 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
             Unreadable(command, name);
             return;
         }
+        // In a terminal a Tab completes the word before it, so that word is not the one that runs.
+        if (aliases is not null && command.Contains('\t')) Unreadable(command, name);
         Run(family, name, command, paths.WorkingDirectory is { } directory ? [directory] : null, 0);
         ExpandLaterAliases();
     }
@@ -230,6 +232,9 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
 
     // ---- Targets ----
 
+    /// <summary>The directory of a program started in <paramref name="folder"/>; unknown when that can't be resolved.</summary>
+    private static DeviceCwd StartedIn(DeviceTarget? folder) => new(folder is { Glob: false } ? folder.Paths : null, exact: true);
+
     /// <summary>Resolves an argument against the directories a command may run in.</summary>
     private DeviceTarget Target(DeviceArg argument, IReadOnlyList<string>? directories, bool msys = false)
     {
@@ -310,7 +315,7 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
 
     private static readonly HashSet<string> BashParseFailures = new(StringComparer.Ordinal)
     {
-        "unparsed shell text", "syntax error", "analysis size limit", "parser unavailable"
+        "unparsed shell text", "syntax error", "command after a redirect", "analysis size limit", "parser unavailable"
     };
 
     /// <summary>
@@ -337,7 +342,8 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
             Unreadable(code, shell);
             return;
         }
-        var analysis = new BashCommandAnalyzer(parser, null, null, null).Analyze(code);
+        // BashArgument expands brace lists itself: the values of one word are the alternatives of one target.
+        var analysis = new BashCommandAnalyzer(parser, null, null, null, expandBraces: false).Analyze(code);
         var unparsed = false;
         foreach (var opaque in analysis.Opaque)
         {
@@ -362,6 +368,12 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
             if (BashName(invocation.Argv[0], reportUnknown: true, invocation.Display) is not { } name) continue;
             var arguments = invocation.Argv.Skip(1).Select(BashArgument).ToArray();
             if (name is "cd" or "pushd" or "popd") BashDirectoryChange(name, arguments, cwd, msys);
+            else if (name == "env" && EnvDirectory(arguments) is { } folder)
+            {
+                // Its command, which comes next, runs there; the ones after that stay here.
+                cwd.Widen();
+                BashDirectoryChange("cd", [DeviceArg.Literal("--"), folder], cwd, msys);
+            }
             else Native(DeviceShellFamily.Bash, name, arguments, invocation.Display, invocation.Source, cwd, depth, findStarts);
         }
         foreach (var access in analysis.Paths)
@@ -682,6 +694,32 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
         }
     }
 
+    /// <summary>The directory <c>env -C DIR</c> (<c>--chdir</c>) runs its command in, or null without one.</summary>
+    private static DeviceArg? EnvDirectory(DeviceArg[] arguments)
+    {
+        for (var index = 0; index < arguments.Length && arguments[index].Text is { } text && text != "--"; index++)
+        {
+            var next = index + 1 < arguments.Length ? arguments[index + 1] : (DeviceArg?)null;
+            if (text.StartsWith("--", StringComparison.Ordinal))
+            {
+                // A long option may be shortened, and takes its value attached or as the next word.
+                var equals = text.IndexOf('=');
+                var option = equals < 0 ? text : text[..equals];
+                if ("--chdir".StartsWith(option, StringComparison.Ordinal)) return equals < 0 ? next : DeviceArg.Literal(text[(equals + 1)..]);
+                if (equals < 0 && ("--unset".StartsWith(option, StringComparison.Ordinal) || "--argv0".StartsWith(option, StringComparison.Ordinal))) index++;
+            }
+            else if (text.StartsWith('-'))
+            {
+                var valued = text.AsSpan(1).IndexOfAny('C', 'u', 'a') + 1;
+                if (valued == 0) continue;
+                if (text[valued] == 'C') return valued + 1 < text.Length ? DeviceArg.Literal(text[(valued + 1)..]) : next;
+                if (valued + 1 == text.Length) index++;
+            }
+            else if (!text.Contains('=')) return null;
+        }
+        return null;
+    }
+
     private void BashDirectoryChange(string name, IReadOnlyList<DeviceArg> arguments, DeviceCwd cwd, bool msys)
     {
         if (name == "popd")
@@ -914,15 +952,30 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
     private void Find(IReadOnlyList<DeviceArg> arguments, string source, DeviceCwd cwd, bool msys,
         Dictionary<string, IReadOnlyList<DeviceArg>>? findStarts)
     {
-        var starts = arguments.TakeWhile(argument => argument.Text is not { } text
-            || !(text.Length > 1 && text[0] == '-' || text is "(" or "!" or ",")).ToList();
-        var expression = arguments.Skip(starts.Count).ToArray();
+        var starts = new List<DeviceArg>();
+        var index = 0;
+        for (; index < arguments.Count && arguments[index].Text is { } option && FindOption().Match(option) is { Success: true } match; index++)
+        {
+            if (!match.Groups["value"].Success) continue;
+            if (++index < arguments.Count && option[^1] == 'f') starts.Add(arguments[index]);
+        }
+        var named = arguments.Skip(index).TakeWhile(argument => argument.Text is not { } text
+            || !(text.Length > 1 && text[0] == '-' || text is "(" or "!" or ",")).ToArray();
+        starts.AddRange(named);
+        var expression = arguments.Skip(index + named.Length).ToArray();
+        // GNU find can read its start folders from a file.
+        if (expression.FirstOrDefault(argument => argument.Text == "-files0-from") is { Text: not null } file) starts.Add(file with { Text = null });
         if (starts.Count == 0) starts.Add(DeviceArg.Literal("."));
         if (expression.Any(argument => argument.Text == "-delete"))
             foreach (var start in starts) Delete(Target(start, cwd.Current, msys), folderItself: true);
         if (findStarts is not null && expression.Any(argument => argument.Text is "-exec" or "-execdir" or "-ok" or "-okdir"))
             findStarts[source] = starts;
     }
+
+    // Options come before the start folders: GNU's -H, -L, -P, -Olevel and -D WORD, and BSD's -E, -X, -d, -s and -x, whose -f
+    // names a start folder.
+    [GeneratedRegex("^(?:--|-[HLPEXdsx]+|-O[0-9]*|(?<value>-D|-[HLPEXdsx]*f))$", RegexOptions.CultureInvariant)]
+    private static partial Regex FindOption();
 
     private void PosixPermissions(string name, IReadOnlyList<DeviceArg> arguments, DeviceCwd cwd, bool msys)
     {

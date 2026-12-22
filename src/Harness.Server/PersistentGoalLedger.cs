@@ -102,7 +102,6 @@ internal static class PersistentGoalLedgerContract
         + string.Join("; ", Fields.Select(entry => entry.Key + "(" + string.Join(",", entry.Value) + ")"))
         + ". newRef must be unique across all added goals AND details in this batch and match new:[a-z][a-z0-9_-]{0,39}, e.g. new:release and new:check. References can point forward within the same batch. Existing goalRef uses g1, g2, etc.; detailRef uses d1, d2, etc. Never substitute UUIDs for goal/detail aliases. parentRef is null for a root; set_focus.goalRef may be null. Only dependency details may have a nonnull relatedGoalRef; revising a detail preserves its relationship when omitted and clears it with null. New objects must contain their final fields; do not revise them in the same batch or change one field twice. Keep the hierarchy acyclic: active children require active ancestors, and satisfied parents cannot retain unfinished descendants. Dependencies point to prerequisites; completion requires those goals to be supported and satisfied, without cycles. Focus must remain active with supported evidence and resolved prerequisites. Harness automatically clears existing focus when its goal changes to paused, satisfied or cancelled, unless this batch explicitly sets focus. Set focus only to an eligible active goal; clear or reassign it in the same batch when other changes invalidate it. Constraints already apply to their owning goal and descendants; bind_constraint adds an existing constraint to another goal, release_constraint removes that binding, and retract_detail withdraws the constraint itself. Copy evidenceRefs exactly from supplied events/contextEvidence evidenceRef fields; never use gN, dN, new:name, or IDs merely mentioned inside content. Ledger rows are not source events. Before consolidating historical rows, use need_context with requests.detailRefs to retrieve their backing events if those events are not supplied. Use distinct available references. origin is user_explicit or inferred_subgoal; kind is constraint, acceptance, progress, blocker, question or dependency. For decision=need_context, supply requests with existing gN goalRefs, existing dN detailRefs, event UUID evidenceRefs and/or one query; never request new:name references. For decision=capacity_exceeded, supply reason. Example (replace the evidence placeholder with a supplied event reference): {\"decision\":\"apply\",\"operations\":[{\"op\":\"add_goal\",\"newRef\":\"new:release\",\"parentRef\":null,\"outcome\":\"Prepare the requested release checklist\",\"state\":\"active\",\"origin\":\"user_explicit\",\"reason\":\"User explicitly designated this as active; execution is not required now\",\"evidenceRefs\":[\"<supplied evidenceRef>\"]}]}";
 
-
     internal static PersistentGoalState Apply(string json, PersistentGoalState state,
         IReadOnlySet<string> suppliedEvidenceRefs)
     {
@@ -413,13 +412,8 @@ internal static class PersistentGoalLedgerContract
                         else { bindings.Remove(detailId); released.Add((goalId, detailId)); }
                         goal = goal with { ConstraintRefs = bindings.Order().ToArray() }; break;
                 }
-                var reassertsOutcome = name is "revise_goal" or "set_state";
-                if (!SameGoal(goal, goals[goalId]) || goal.SupportPending && reassertsOutcome)
-                    goal = goal with
-                    {
-                        EvidenceRefs = name == "set_state" ? evidence : goal.EvidenceRefs,
-                        SupportPending = goal.SupportPending
-                    };
+                if (name == "set_state" && (goal.State != goals[goalId].State || goal.SupportPending))
+                    goal = goal with { EvidenceRefs = evidence };
                 goals[goalId] = goal;
             }
             operationPath = null;

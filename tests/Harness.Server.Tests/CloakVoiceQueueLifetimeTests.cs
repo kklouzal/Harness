@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging.Abstractions;
 using System.Text.Json;
 using Xunit;
 
@@ -30,6 +31,51 @@ public sealed class CloakVoiceQueueLifetimeTests
             queue.CloseAndDiscardPending();
         }
         finally { Directory.Delete(directory); Directory.Delete(root); }
+    }
+
+    // Stopping an account cancels its queued utterances just before it takes them out of the queue. The worker can reach
+    // one in between: it is given up, and the worker (whose failure would stop the server) goes on with the other accounts.
+    [Fact]
+    public async Task AnUtteranceTakenWhileItsAccountStopsIsGivenUpWithoutEndingTheWorker()
+    {
+        var root = Directory.CreateTempSubdirectory("harness-voice-stop-").FullName;
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        { ["Channels:Cloak:MediaRootPath"] = root }).Build();
+        var settings = new CloakAdapterSettings(configuration);
+        var spools = new CloakSpoolOwnership(settings);
+        var queue = new ChannelVoiceIngressQueue(settings, spools);
+        using var contexts = new ChannelVoiceContextStore(configuration);
+        var readiness = new DatabaseInitializationReadiness();
+        readiness.MarkReady();
+        using var worker = new ChannelVoiceIngressWorker(queue, null!, null!, null!, contexts, null!, readiness,
+            NullLogger<ChannelVoiceIngressWorker>.Instance);
+        string Enqueue(out Guid id)
+        {
+            var account = new ChannelAccountContext(Guid.NewGuid(), Guid.NewGuid(), "cloak", JsonSerializer.SerializeToElement(new { }));
+            var path = Spool(Directory.CreateDirectory(Path.Combine(root, account.Id.ToString("N"))).FullName);
+            Assert.True(queue.TryEnqueue(account, Utterance(path)));
+            id = account.Id;
+            return path;
+        }
+        async Task ConsumedAsync(string path)
+        {
+            for (var attempt = 0; attempt < 200 && File.Exists(path) && !worker.ExecuteTask!.IsCompleted; attempt++) await Task.Delay(25);
+            Assert.False(File.Exists(path));
+        }
+        try
+        {
+            var stopped = Enqueue(out var stopping);
+            spools.CloseAccount(stopping);
+            await worker.StartAsync(default);
+            await ConsumedAsync(stopped);
+            await ConsumedAsync(Enqueue(out _));
+            Assert.False(worker.ExecuteTask!.IsCompleted);
+        }
+        finally
+        {
+            await worker.StopAsync(default);
+            Directory.Delete(root, recursive: true);
+        }
     }
 
     [Fact]

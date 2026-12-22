@@ -116,7 +116,9 @@ function historyRoute(data, tail, url) {
   if ([from, before].some((value) => value !== null && value.at[0] === undefined)) return { status: 404, json: { error: 'Not found.' } }
   const compare = (a, b) => a[0] - b[0] || a[1] - b[1]
   const inWindow = (position) => (from === null || compare(position, from.at) >= 0) && (before === null || compare(position, before.at) < 0)
-  const ofWindow = (row) => inWindow([index.get(row.runId), row.runSequence])
+  // A message without a run sits at its time.
+  const inTime = (createdAt) => (from === null || createdAt >= data.runs[from.at[0]].createdAt) && (before === null || createdAt < data.runs[before.at[0]].createdAt)
+  const ofWindow = (row) => row.runId === null ? inTime(row.createdAt) : inWindow([index.get(row.runId), row.runSequence])
   if (tail === 'history-window') {
     const limit = Number(url.searchParams.get('limit'))
     assert.ok(limit >= 1 && limit <= 500)
@@ -249,7 +251,7 @@ try {
   browser = await chromium.launch({ headless: true, executablePath: process.env.HARNESS_TEST_CHROMIUM_EXECUTABLE || undefined })
 
   // The production App on one conversation; `failWindowStarts` window-start reads fail before the server answers again.
-  async function openApp(data, title, { failWindowStarts = 0, messageHits = null, chatter = null } = {}) {
+  async function openApp(data, title, { failWindowStarts = 0, failOlderLists = 0, messageHits = null, chatter = null } = {}) {
     const conversationId = data.conversationId
     const conversation = { id: conversationId, ownerUserId: owner, agentId, title, providerId: 'provider-a',
       providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, projectId: null, parentConversationId: null,
@@ -263,6 +265,10 @@ try {
         if (['history-window', ...lists, 'channel-chatter'].includes(tail)) app.state.reads.push({ conversationId, tail, search: url.searchParams })
         if (tail === 'history-window' && failWindowStarts > 0) {
           failWindowStarts--
+          return { status: 503, json: { error: 'Fixture history outage.' } }
+        }
+        if (lists.includes(tail) && url.searchParams.has('beforeRunId') && failOlderLists > 0) {
+          failOlderLists--
           return { status: 503, json: { error: 'Fixture history outage.' } }
         }
         const window = historyRoute(data, tail, url)
@@ -799,6 +805,44 @@ try {
       assert.deepEqual(view.state.errors, [])
     })
     await view.page.close()
+
+    // A message without a run (POST …/messages) names no position: the older windows are read until one holds it.
+    const note = { id: 'eeeeeee2-0000-4000-8000-888888888888', conversationId: foundId, runId: null, runSequence: null, role: 'user',
+      content: 'Posted note', createdAt: at(30, 45) }
+    found.messages.splice(found.messages.findIndex((message) => message.content === 'Question 31'), 0, note)
+    const again = await openApp(found, 'Searched conversation', { failOlderLists: 1, messageHits: (query) => ({ note: [hit('Posted note')], old: hits.old })[query] ?? [] })
+    const shownAgain = (content) => again.page.locator('.messages').getByText(content, { exact: true })
+    const openAgain = async (query) => {
+      await again.page.getByRole('searchbox', { name: /Search titles and messages/ }).fill(query)
+      await again.page.locator('.conversation-search-message').first().click()
+    }
+    await again.page.goto(again.origin)
+    await shownAgain('Reply 120').waitFor()
+    await again.idle()
+
+    await check('a hit whose history could not be read says why, not that the message is gone, and can be opened again', async () => {
+      await openAgain('old')
+      await again.page.locator('.found-message-notice').waitFor()
+      assert.match(await again.page.locator('.found-message-notice').innerText(), /^The message found could not be loaded\. Fixture history outage\./)
+      await openAgain('old')
+      await shownAgain('Question 7').waitFor()
+      assert.equal(await again.page.locator('.found-message-notice').count(), 0)
+      await again.idle()
+    })
+
+    await check('a hit without a run is found by reading the older windows', async () => {
+      await again.page.reload()
+      await shownAgain('Reply 120').waitFor()
+      await again.idle()
+      const start = again.state.reads.length
+      await openAgain('note')
+      await shownAgain('Posted note').waitFor()
+      await again.idle()
+      assert.equal(historyReads(again.state, foundId, start).filter((read) => read.tail === 'history-window').length, 2, 'two older windows were read')
+      assert.equal(await again.page.locator('.found-message-notice').count(), 0)
+      assert.deepEqual(again.state.errors, [])
+    })
+    await again.page.close()
   }
   // Channel chatter (web/src/channelChatter.ts) in a multi-user conversation bound to a Cloak channel: the server's
   // GET channel-chatter semantics (the newest `limit` items strictly between `after` and `before`, here sent newest

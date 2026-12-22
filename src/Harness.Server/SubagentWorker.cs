@@ -1,5 +1,3 @@
-using Npgsql;
-
 // Advisory and coalesced: the team_members, subagent_tasks and runs rows remain authoritative. Producers signal after their commit.
 internal sealed class SubagentWakeSignal : CoalescingWakeSignal;
 
@@ -28,7 +26,7 @@ internal sealed class SubagentWorker(SubagentStore store, DatabaseInitialization
                 // A failed pass proves nothing idle, so it keeps the active interval.
                 TimeSpan? next = SubagentStore.ActiveInterval;
                 try { next = await store.ReconcileAsync(stoppingToken); }
-                catch (Exception exception) when (exception is NpgsqlException { IsTransient: true } or TimeoutException)
+                catch (Exception exception) when (DatabaseFailure.IsTransient(exception))
                 {
                     if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Subagent reconciliation storage is unavailable; durable results remain pending");
                 }

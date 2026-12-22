@@ -111,9 +111,8 @@ public sealed class ChannelCapabilityTests
     {
         var catalog = new ChannelAdapterCatalog([]);
 
-        Assert.Empty(catalog.All);
         Assert.Empty(catalog.Descriptors);
-        Assert.False(catalog.TryResolvePlugin("web", out _));
+        Assert.False(catalog.TryGetDescriptor("web", out _));
         Assert.Throws<UnsupportedChannelTypeException>(() =>
             catalog.ResolvePlugin("web"));
     }

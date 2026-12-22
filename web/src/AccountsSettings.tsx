@@ -26,6 +26,8 @@ import { decodeRemoteRoots, parseRemoteRootLines, remoteRootLine, remoteRootPath
 import { ConfirmButton, CountBadge, FormStatus, WorkspaceSurfaceHeader, type FormStatusValue } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
+import { latestRequestGuard } from './appState.ts'
+import { copyText } from './copyText.ts'
 import { keepFocusInSection, rememberFocus } from './focusRestore.ts'
 import { formatDateTime } from './dateTime.ts'
 import { Icon } from './icons.tsx'
@@ -42,12 +44,15 @@ export function AccountsSettings({ request = api }: { request?: typeof api }) {
   const [accounts, setAccounts] = useState<AccountListEntry[] | null>(null)
   const [listError, setListError] = useState<string | null>(null)
   const [invitation, setInvitation] = useState<(IssuedInvitation & { username: string }) | null>(null)
+  const generation = useRef(0)
   const load = useCallback(async (signal?: AbortSignal) => {
+    // A poll that started before a change must not show the list from before it.
+    const isCurrent = latestRequestGuard(generation, signal)
     try {
       const value = decodeManagedAccounts(await request<unknown>('/api/admin/accounts', signal ? { signal } : {}))
-      if (!signal?.aborted) { setAccounts(value); setListError(null) }
+      if (isCurrent()) { setAccounts(value); setListError(null) }
     } catch (failure) {
-      if (!signal?.aborted) setListError(failureText(failure, 'The account list could not be read.'))
+      if (isCurrent()) setListError(failureText(failure, 'The account list could not be read.'))
     }
   }, [request])
   useEffect(() => {
@@ -103,12 +108,7 @@ function InvitationLink({ invitation, close }: { invitation: IssuedInvitation & 
   const link = useRef<HTMLInputElement>(null)
   useEffect(() => { link.current?.focus() }, [invitation.activationUrl])
   async function copy() {
-    try {
-      await navigator.clipboard.writeText(invitation.activationUrl)
-      setCopied('Copied.')
-    } catch {
-      setCopied('This browser would not copy it. Select the link and copy it by hand.')
-    }
+    setCopied(await copyText(invitation.activationUrl) ? 'Copied.' : 'This browser would not copy it. Select the link and copy it by hand.')
   }
   return <section aria-labelledby="accounts-invitation-title" className={`${workspaceClasses.surface} devices-created`}>
     <WorkspaceSurfaceHeader description={`Expires ${formatDateTime(invitation.expiresAt)}. This link is shown only now: anyone holding it can set this account's password, so send it privately.`}
@@ -453,8 +453,9 @@ function MailSettingsForm({ request }: { request: typeof api }) {
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState<FormStatusValue | null>(null)
   // Dirty against what was loaded; a typed password always counts (it is never loaded).
-  useReportUnsavedChanges('mail-settings', settings !== null && (host !== (settings.host ?? '') || port !== String(settings.port ?? 587)
-    || username !== (settings.username ?? '') || fromAddress !== (settings.fromAddress ?? '') || password !== ''))
+  const unsaved = settings !== null && (host !== (settings.host ?? '') || port !== String(settings.port ?? 587)
+    || username !== (settings.username ?? '') || fromAddress !== (settings.fromAddress ?? '') || password !== '')
+  useReportUnsavedChanges('mail-settings', unsaved)
   const load = useCallback(async (signal?: AbortSignal, acknowledged = false) => {
     try {
       const value = decodeMailSettings(await request<unknown>('/api/admin/mail-settings', signal ? { signal } : {}))
@@ -524,8 +525,6 @@ function MailSettingsForm({ request }: { request: typeof api }) {
       restoreFocus()
     }
   }
-  const unsaved = settings !== null && settings.configured
-    && (host !== (settings.host ?? '') || port !== String(settings.port ?? 587) || username !== (settings.username ?? '') || fromAddress !== (settings.fromAddress ?? '') || password !== '')
   return <section aria-labelledby="accounts-mail-title" className={workspaceClasses.surface}>
     <WorkspaceSurfaceHeader description="Optional. With a server here, people can confirm a recovery address and reset a forgotten password by email." title="Email recovery (SMTP)" titleId="accounts-mail-title"
       meta={settings ? (settings.configured ? 'Configured' : 'Not configured') : undefined} />

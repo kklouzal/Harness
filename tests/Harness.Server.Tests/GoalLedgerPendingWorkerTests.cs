@@ -39,6 +39,7 @@ public sealed class GoalLedgerPendingWorkerTests
         Assert.False(GoalLedgerObserver.ShouldHoldFailure(new OperationCanceledException()));
         Assert.False(GoalLedgerObserver.ShouldHoldFailure(new TimeoutException()));
         Assert.False(GoalLedgerObserver.ShouldHoldFailure(new NpgsqlException("disconnected", new IOException())));
+        Assert.False(GoalLedgerObserver.ShouldHoldFailure(new PostgresException("terminating connection", "FATAL", "FATAL", "57P01")));
         Assert.True(GoalLedgerObserver.ShouldHoldFailure(new GoalLedgerUnavailableException("invalid proposal")));
         Assert.True(GoalLedgerObserver.ShouldHoldFailure(new ProviderUnavailableException("provider outage")));
         Assert.True(GoalLedgerObserver.ShouldHoldFailure(new ProviderFunctionSubmissionException("provider", "missing_call", null)));

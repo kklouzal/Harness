@@ -18,12 +18,13 @@ public sealed class FeedbackCurationPostgreSqlTests
     internal const string CuratorType = "test-feedback-curator";
 
     /// <summary>A chat provider with deferred tool execution whose every turn is scripted by the test.</summary>
-    internal sealed class ScriptedCurator : IProviderPlugin, IProviderChatCapability, IProviderDeferredToolExecutionCapability, IProviderTurnExecutor
+    internal sealed class ScriptedCurator(string type = CuratorType)
+        : IProviderPlugin, IProviderChatCapability, IProviderDeferredToolExecutionCapability, IProviderTurnExecutor
     {
-        public ProviderPluginDescriptor Descriptor { get; } = new(CuratorType, "Test curator",
+        public ProviderPluginDescriptor Descriptor { get; } = new(type, "Test curator",
             ProviderCapabilities.Chat | ProviderCapabilities.Tools | ProviderCapabilities.DeferredToolExecution, []);
         public IProviderTurnExecutor TurnExecutor => this;
-        public string ProviderType => CuratorType;
+        public string ProviderType => type;
         internal bool Images { get; set; }
         public bool SupportsImageToolResults => Images;
         internal List<HarnessTurnRequest> Requests { get; } = [];
@@ -115,7 +116,7 @@ public sealed class FeedbackCurationPostgreSqlTests
         internal CurrentUser Alice { get; private set; } = null!;
         internal CurrentUser Bob { get; private set; } = null!;
         internal Guid ProviderId { get; } = Guid.NewGuid();
-        internal ScriptedCurator Model { get; } = new();
+        internal ScriptedCurator Model { get; private set; } = new();
         internal ActiveMemoryTestSupport.Embedding Embedding { get; } = new();
         internal FeedbackStore Feedback { get; private set; } = null!;
         internal FeedbackCurationStore Store { get; private set; } = null!;
@@ -126,9 +127,11 @@ public sealed class FeedbackCurationPostgreSqlTests
         internal ManualTimeProvider Time { get; } = new(DateTimeOffset.UtcNow);
         internal ProviderOutageTracker Tracker { get; private set; } = null!;
 
-        internal static async Task<Scene> CreateAsync(bool configure = true, WebFetchService? webFetch = null)
+        /// <param name="tensorFoldLoad">Makes the curation provider a TensorFold server that reports this load whenever it is asked.</param>
+        internal static async Task<Scene> CreateAsync(bool configure = true, WebFetchService? webFetch = null, Func<string>? tensorFoldLoad = null)
         {
             var scene = new Scene();
+            if (tensorFoldLoad is not null) scene.Model = new(ProviderTypes.TensorFold);
             await scene._schema.InitializeAsync();
             var cs = scene.Cs;
             scene.Admin = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, $"curation-admin-{Guid.NewGuid():N}", "Ada Admin"));
@@ -138,7 +141,7 @@ public sealed class FeedbackCurationPostgreSqlTests
             var embedding = Guid.NewGuid();
             await ExecuteAsync(cs, $"""
                 INSERT INTO providers (id, owner_user_id, name, type, base_url, model, request_timeout_seconds, enabled, display_order, embedding_dimensions)
-                VALUES (@curator, NULL, 'Curator', '{CuratorType}', 'http://192.168.1.50:8080/', 'curator-model', 60, TRUE, 80, NULL),
+                VALUES (@curator, NULL, 'Curator', '{scene.Model.ProviderType}', 'http://192.168.1.50:8080/', 'curator-model', 60, TRUE, 80, NULL),
                        (@embedding, NULL, 'Test embedding', '{ActiveMemoryTestSupport.EmbeddingType}', 'http://embedding.test', 'test-embedding', 30, TRUE, 81,
                         {ActiveMemoryTestSupport.Dimensions});
                 UPDATE provider_defaults SET default_embedding_provider_id=@embedding WHERE owner_user_id IS NULL;
@@ -155,13 +158,14 @@ public sealed class FeedbackCurationPostgreSqlTests
             scene.Adapters = new ProviderAdapterCatalog([scene.Model, scene.Embedding]);
             scene.Tracker = new ProviderOutageTracker(scene.Probe, new ProviderOutageTests.RecordingOutageStore(),
                 NullLogger<ProviderOutageTracker>.Instance, scene.Time);
-            // Not TensorFold: the gate reads no statistics and admits unless the provider is down.
+            // For any other type the gate reads no statistics and admits unless the provider is down.
             var gate = new BackgroundProviderLoadGate(new TensorFoldServerStatsReader(
-                new TensorFoldServerStatsTests.Handler(_ => throw new InvalidOperationException("No statistics are read.")),
-                NullLogger<TensorFoldServerStatsReader>.Instance, new TensorFoldServerStatsTests.ManualClock()),
-                NullLogger<BackgroundProviderLoadGate>.Instance, outages: scene.Tracker);
+                new TensorFoldServerStatsTests.Handler(_ => tensorFoldLoad is null
+                    ? throw new InvalidOperationException("No statistics are read.") : TensorFoldServerStatsTests.Json(tensorFoldLoad())),
+                NullLogger<TensorFoldServerStatsReader>.Instance, scene.Time),
+                NullLogger<BackgroundProviderLoadGate>.Instance, scene.Time, scene.Tracker);
             var curator = new FeedbackCurator(scene.Store, new FeedbackSourceSnapshot(scene._source), scene.Adapters, scene.Registry, gate,
-                NullLogger<FeedbackCurator>.Instance, webFetch: webFetch, outages: scene.Tracker);
+                NullLogger<FeedbackCurator>.Instance, webFetch: webFetch, timeProvider: scene.Time, outages: scene.Tracker);
             scene.Worker = new FeedbackCurationWorker(scene.Store, curator, scene.Registry, scene.Adapters, new DatabaseInitializationReadiness(),
                 new FeedbackCurationWakeSignal(), NullLogger<FeedbackCurationWorker>.Instance, outages: scene.Tracker);
             return scene;
@@ -342,6 +346,124 @@ public sealed class FeedbackCurationPostgreSqlTests
         await scene.DueAsync();
         Assert.Equal(1, await scene.PassAsync());
         Assert.Equal("triage", await ScalarAsync<string>(scene.Cs, "SELECT kind FROM feedback_review_messages WHERE feedback_id=@id", ("id", id)));
+    }
+
+    // A TensorFold busy with conversations holds the curator's requests back, one per ten minutes getting through. A wait that
+    // outlasts the job's twenty minutes is the server's load, not a failed attempt.
+    [PostgreSqlFact]
+    public async Task WaitingOutABusyServerDefersTheJobWithoutCountingAnAttempt()
+    {
+        var running = 1;
+        await using var scene = await Scene.CreateAsync(tensorFoldLoad: () =>
+            $$$"""{"schema_version":1,"limits":{"lanes":1},"load":{"requests_running":{{{running}}},"requests_waiting":0}}""");
+        var id = await scene.SubmitAsync(scene.Alice, "The send button is hidden on phones.");
+        scene.Model.Fallback = _ => Calls((FeedbackSourceSnapshot.SearchTool, new { query = "send" }));
+        var pass = scene.PassAsync();
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+        while (!pass.IsCompleted && DateTime.UtcNow < deadline)
+        {
+            // Only the armed recheck is let through, so the clock never outruns the curator.
+            if (scene.Time.HasTimerDueAt(scene.Time.GetUtcNow() + BackgroundProviderLoadGate.RecheckDelay))
+                scene.Time.Advance(BackgroundProviderLoadGate.RecheckDelay);
+            else await Task.Delay(5, TestContext.Current.CancellationToken);
+        }
+        Assert.Equal(1, await pass);
+        Assert.Equal(FeedbackCuratorBudget.Triage.WallTime, scene.Time.Elapsed);
+        Assert.Single(scene.Model.Requests);
+        Assert.True(await ScalarAsync<bool>(scene.Cs,
+            "SELECT state='pending' AND attempts=0 AND last_error IS NULL AND available_at > clock_timestamp() FROM feedback_curation_jobs WHERE feedback_id=@id", ("id", id)));
+
+        running = 0;
+        scene.Time.Advance(TensorFoldServerStatsReader.AvailableLifetime);
+        scene.Model.Fallback = Researcher;
+        await scene.DueAsync();
+        Assert.Equal(1, await scene.PassAsync());
+        Assert.Equal(1L, await ScalarAsync<long>(scene.Cs, "SELECT count(*) FROM feedback_review_messages WHERE feedback_id=@id AND kind='triage'", ("id", id)));
+    }
+
+    // Jobs take minutes, and clearing the provider says that no curation runs: the pass asks again before each job.
+    [PostgreSqlFact]
+    public async Task ClearingTheProviderDuringAPassSendsItNoFurtherFeedback()
+    {
+        await using var scene = await Scene.CreateAsync();
+        await scene.SubmitAsync(scene.Alice, "The send button is hidden on phones.");
+        await scene.SubmitAsync(scene.Bob, "Send button missing on mobile.");
+        scene.Model.Fallback = request =>
+        {
+            using var connection = new NpgsqlConnection(scene.Cs);
+            connection.Open();
+            using var clear = new NpgsqlCommand("UPDATE provider_defaults SET default_feedback_curation_provider_id=NULL WHERE owner_user_id IS NULL", connection);
+            clear.ExecuteNonQuery();
+            return Researcher(request);
+        };
+        Assert.Equal(1, await scene.PassAsync());
+        Assert.Single(scene.Model.Requests.Select(Subject).Distinct());
+        Assert.Equal(1L, await ScalarAsync<long>(scene.Cs, "SELECT count(*) FROM feedback_review_messages WHERE kind='triage'"));
+        Assert.True(await ScalarAsync<bool>(scene.Cs, "SELECT count(*)=1 AND bool_and(state='pending' AND attempts=0) FROM feedback_curation_jobs"));
+    }
+
+    // A topic change holds the topics lock while it updates member submissions and queues rewrites. Whoever needs that lock too
+    // must wait for it holding nothing, or the two deadlock and one of them fails.
+    [PostgreSqlFact]
+    public async Task ActionsThatTouchTopicsWaitForATopicChangeHoldingNothing()
+    {
+        await using var scene = await Scene.CreateAsync();
+        var token = TestContext.Current.CancellationToken;
+        var id = await scene.SubmitAsync(scene.Alice, "The send button is hidden on phones.");
+        scene.Model.Fallback = Researcher;
+        Assert.Equal(1, await scene.PassAsync());
+
+        Assert.IsType<FeedbackReviewAction.Done>(await DuringATopicChangeAsync(async () =>
+            await scene.ActAsync(revision => scene.Store.MarkReadyAsync(scene.Admin.Id, id, "Fix it.", revision, token), id)));
+        var placement = (await scene.Store.ClaimAsync(scene.Admin.Id, token))!;
+        Assert.Equal("overview", placement.Kind);
+        Assert.True(await DuringATopicChangeAsync(() => scene.Store.CompleteOverviewAsync(scene.Admin.Id, placement,
+            new(false, null, "The report.", Topic("Send button", id)), token)));
+        var topic = await ScalarAsync<Guid>(scene.Cs, "SELECT topic_id FROM feedback_topic_members WHERE feedback_id=@id", ("id", id));
+        await ExecuteAsync(scene.Cs, "INSERT INTO feedback_curation_jobs (id, kind, topic_id) VALUES (gen_random_uuid(), 'refresh', @topic)", ("topic", topic));
+        var rewrite = (await scene.Store.ClaimAsync(scene.Admin.Id, token))!;
+        Assert.Equal("refresh", rewrite.Kind);
+        Assert.True(await DuringATopicChangeAsync(() => scene.Store.CompleteRefreshAsync(scene.Admin.Id, rewrite, topic, Topic("Send button", id), [id], token)));
+        Assert.IsType<FeedbackReviewAction.Done>(await DuringATopicChangeAsync(async () =>
+            await scene.ActAsync(revision => scene.Store.DeclineAsync(scene.Admin.Id, id, null, revision, token), id)));
+
+        async Task<T> DuringATopicChangeAsync<T>(Func<Task<T>> act)
+        {
+            await using var connection = new NpgsqlConnection(scene.Cs);
+            await connection.OpenAsync(token);
+            await using var change = await connection.BeginTransactionAsync(token);
+            await using (var hold = new NpgsqlCommand("SELECT pg_advisory_xact_lock(@key)", connection, change))
+            {
+                hold.Parameters.AddWithValue("key", FeedbackCurationStore.TopicLockKey);
+                await hold.ExecuteNonQueryAsync(token);
+            }
+            var acting = act();
+            await ProviderOutageTests.Eventually(() => Waits());
+            await using (var update = new NpgsqlCommand("""
+                SET LOCAL lock_timeout = '5s';
+                UPDATE feedback SET updated_at = updated_at WHERE id = @id;
+                UPDATE feedback_curation_jobs SET available_at = available_at;
+                """, connection, change))
+            {
+                update.Parameters.AddWithValue("id", id);
+                await update.ExecuteNonQueryAsync(token);
+            }
+            await change.CommitAsync(token);
+            return await acting;
+
+            bool Waits()
+            {
+                using var observer = new NpgsqlConnection(scene.Cs);
+                observer.Open();
+                using var waiting = new NpgsqlCommand("""
+                    SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+                        AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                        AND ((classid::bigint << 32) | objid::bigint) = @key)
+                    """, observer);
+                waiting.Parameters.AddWithValue("key", FeedbackCurationStore.TopicLockKey);
+                return (bool)waiting.ExecuteScalar()!;
+            }
+        }
     }
 
     [PostgreSqlFact]
@@ -541,6 +663,10 @@ public sealed class FeedbackCurationPostgreSqlTests
             INSERT INTO feedback_topic_members (feedback_id, topic_id) VALUES (@a, @first), (@b, @second);
             """, ("a", a), ("b", b), ("first", first), ("second", second),
             ("c1", Topic("First topic", a).ToJsonString()), ("c2", Topic("Second topic", b).ToJsonString()));
+        // The second topic's rewrite failed for good; no page shows it once the topic is merged away.
+        await ExecuteAsync(scene.Cs, """
+            INSERT INTO feedback_curation_jobs (id, kind, topic_id, state, attempts, last_error) VALUES (gen_random_uuid(), 'refresh', @second, 'failed', 4, 'Failed.')
+            """, ("second", second));
 
         Assert.Equal("invalid_merge", Assert.IsType<FeedbackCurationStore.TopicAction.Refused>(await scene.Store.MergeTopicsAsync(scene.Admin.Id, first, [first], token)).Code);
         Assert.IsType<FeedbackCurationStore.TopicAction.Done>(await scene.Store.MergeTopicsAsync(scene.Admin.Id, first, [second], token));
@@ -557,6 +683,7 @@ public sealed class FeedbackCurationPostgreSqlTests
         Assert.Equal(1, await scene.PassAsync());
         var merged = (await scene.Store.OpenTopicAsync(scene.Admin.Id, first, token))!;
         Assert.Equal(("Merged topic", 2, false), (merged.Content["title"]!.GetValue<string>(), merged.Version, merged.Stale));
+        Assert.Equal(0, (await scene.Store.CountsAsync(scene.Admin.Id, token)).FailedJobs);
 
         Assert.Equal("invalid_split", Assert.IsType<FeedbackCurationStore.TopicAction.Refused>(
             (await scene.Store.SplitTopicAsync(scene.Admin.Id, first, [a, b], token)).Result).Code);
@@ -573,6 +700,33 @@ public sealed class FeedbackCurationPostgreSqlTests
         Assert.Equal([a], (await scene.Store.OpenTopicAsync(scene.Admin.Id, first, token))!.Members.Select(member => member.FeedbackId));
         Assert.Equal([b], (await scene.Store.OpenTopicAsync(scene.Admin.Id, created!.Value, token))!.Members.Select(member => member.FeedbackId));
         Assert.Equal(1L, await ScalarAsync<long>(scene.Cs, "SELECT count(*) FROM account_audit_events WHERE action='feedback.topic_split'"));
+    }
+
+    // A rewrite drops what comes from no current submission, so those it cannot show in full are still named as current.
+    [PostgreSqlFact]
+    public async Task ARewriteNamesTheCurrentSubmissionsPastTheOnesItShows()
+    {
+        await using var scene = await Scene.CreateAsync();
+        var ids = Enumerable.Range(0, FeedbackCurator.MaximumRefreshMembers + 2).Select(_ => Guid.NewGuid()).ToArray();
+        var topic = Guid.NewGuid();
+        await ExecuteAsync(scene.Cs, """
+            INSERT INTO feedback (id, owner_user_id, category, body, review_state, admin_direction, created_at)
+            SELECT id, @owner, 'bug', 'Report ' || position, 'ready', 'Go', clock_timestamp() + position * interval '1 second'
+            FROM unnest(@ids) WITH ORDINALITY AS wanted(id, position);
+            INSERT INTO feedback_topics (id) VALUES (@topic);
+            INSERT INTO feedback_topic_versions (topic_id, version, content, member_ids, origin) VALUES (@topic, 1, @content::jsonb, @ids, 'created');
+            INSERT INTO feedback_topic_members (feedback_id, topic_id) SELECT unnest(@ids), @topic;
+            INSERT INTO feedback_curation_jobs (id, kind, topic_id) VALUES (gen_random_uuid(), 'refresh', @topic);
+            """, ("owner", scene.Alice.Id), ("ids", ids), ("topic", topic), ("content", Topic("Many reports", ids[^1]).ToJsonString()));
+        scene.Model.Script.Enqueue(request =>
+        {
+            Assert.Contains($"feedback {ids[^3]}", Prompt(request), StringComparison.Ordinal);
+            Assert.DoesNotContain($"feedback {ids[^2]}", Prompt(request), StringComparison.Ordinal);
+            Assert.Contains($"{ids[^2]}, {ids[^1]}.", Prompt(request), StringComparison.Ordinal);
+            return Calls((FeedbackCurationOutput.TopicTool, new JsonObject { ["topic"] = Topic("Many reports", ids[0], ids[^1]) }));
+        });
+        Assert.Equal(1, await scene.PassAsync());
+        Assert.Equal(2, (await scene.Store.OpenTopicAsync(scene.Admin.Id, topic, TestContext.Current.CancellationToken))!.Version);
     }
 
     [PostgreSqlFact]

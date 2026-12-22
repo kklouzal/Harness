@@ -266,6 +266,20 @@ internal static class AccountRequestGate
             }
             await next(context);
         }
+        catch (OperationCanceledException) when (handle.Cancellation.IsCancellationRequested && !originalAbort.IsCancellationRequested
+            && !context.Response.HasStarted)
+        {
+            // Its session's authority stopped it, not the browser. A recheck that could not reach the database stops requests
+            // too, so only a session that durably ended is answered as ended, which signs the page out.
+            context.RequestAborted = originalAbort;
+            var ended = false;
+            try { ended = await EndedSinceAuthenticationAsync(context, authority); }
+            catch (Exception failure) when (failure is NpgsqlException or TimeoutException) { /* Still unreachable: still unconfirmed. */ }
+            context.Response.Clear();
+            if (ended) await AccountAuthentication.WriteRefusalAsync(context, SessionRefusal.SessionEnded);
+            else await ApiErrors.WriteAsync(context.Response, StatusCodes.Status503ServiceUnavailable,
+                "Harness could not confirm your session and stopped this request. Check what was saved before trying again.");
+        }
         finally
         {
             context.RequestAborted = originalAbort;

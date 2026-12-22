@@ -403,16 +403,16 @@ public sealed class CodexProviderAdapterTests
                 "gpt-codex",
                 "thread-existing",
                 [new HarnessToolDefinition("lookup", "Find a value", schemaDocument.RootElement.Clone())],
-                (call, token) =>
+                OrderedToolCallback: (invocation, token) =>
                 {
                     Assert.Equal(cancellation.Token, token);
                     toolLifecycle.Add("executed");
-                    observedCall = call;
+                    observedCall = invocation.Call;
                     return Task.FromResult(new HarnessToolResult("tool-ok", true));
                 },
-                delta => { contentDeltas.Add(delta); return ValueTask.CompletedTask; },
-                delta => { reasoningDeltas.Add(delta); return ValueTask.CompletedTask; },
-                "/workspace",
+                ContentDeltaCallback: delta => { contentDeltas.Add(delta); return ValueTask.CompletedTask; },
+                ReasoningDeltaCallback: delta => { reasoningDeltas.Add(delta); return ValueTask.CompletedTask; },
+                WorkingDirectory: "/workspace",
                 ReasoningEffort: "high",
                 ToolCallStartedCallback: call =>
                 {
@@ -494,7 +494,7 @@ public sealed class CodexProviderAdapterTests
                 "thread-existing",
                 [new HarnessToolDefinition(
                     "lookup", "Find a value", schema.RootElement.Clone())],
-                (_, _) => Task.FromResult(
+                OrderedToolCallback: (_, _) => Task.FromResult(
                     new HarnessToolResult("{\"error\":\"not found\"}", false))),
             CancellationToken.None);
 
@@ -603,10 +603,8 @@ public sealed class CodexProviderAdapterTests
             adapter.GetContinuationScopeAsync(provider, CancellationToken.None));
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task AdapterPropagatesContextCheckpointForBothToolCallbackContracts(bool ordered)
+    [Fact]
+    public async Task AdapterPropagatesAToolsContextCheckpoint()
     {
         var runtime = new RecordingRuntime();
         var adapter = new CodexProviderAdapter(
@@ -618,10 +616,8 @@ public sealed class CodexProviderAdapterTests
         var request = new HarnessTurnRequest(
             [HarnessMessage.User("compact")], "gpt-codex",
             Tools: [new HarnessToolDefinition("lookup", "lookup", schema.RootElement.Clone())],
-            ToolCallback: ordered ? null : (_, _) => Task.FromResult(
+            OrderedToolCallback: (_, _) => Task.FromResult(
                 new HarnessToolResult("pending", true, ContextCheckpointRequested: true)),
-            OrderedToolCallback: ordered ? (_, _) => Task.FromResult(
-                new HarnessToolResult("pending", true, ContextCheckpointRequested: true)) : null,
             ContextCheckpointResume: true);
 
         var result = await adapter.ExecuteTurnAsync(provider, request, CancellationToken.None);
@@ -633,10 +629,8 @@ public sealed class CodexProviderAdapterTests
         Assert.Equal(HarnessFinishReason.Completed, result.FinishReason);
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task AdapterDeliversVisualResultsForBothCallbackContracts(bool ordered)
+    [Fact]
+    public async Task AdapterDeliversAToolsVisualResult()
     {
         var runtime = new RecordingRuntime();
         var adapter = new CodexProviderAdapter(runtime,
@@ -647,8 +641,7 @@ public sealed class CodexProviderAdapterTests
         var toolResult = new HarnessToolResult("visual receipt", true, Image: image);
         await adapter.ExecuteTurnAsync(provider, new HarnessTurnRequest(
             [HarnessMessage.User("inspect")], "gpt-codex", Tools: [MediaViewTool.ToolDefinition],
-            ToolCallback: ordered ? null : (_, _) => Task.FromResult(toolResult),
-            OrderedToolCallback: ordered ? (_, _) => Task.FromResult(toolResult) : null), CancellationToken.None);
+            OrderedToolCallback: (_, _) => Task.FromResult(toolResult)), CancellationToken.None);
         Assert.True(adapter.SupportsImageToolResults);
         Assert.Collection(runtime.ToolResponse!.ContentItems,
             item => Assert.Equal("visual receipt", item.Text),

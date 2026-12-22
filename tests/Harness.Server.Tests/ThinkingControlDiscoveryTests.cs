@@ -319,6 +319,26 @@ public sealed class ThinkingControlDiscoveryTests
         Assert.Equal(1, requests);
     }
 
+    // An override keeps its choices while the server gives no answer; the levels and media support the answer would add
+    // are read again after the short lifetime, as for a provider without an override.
+    [Fact]
+    public async Task AnOverrideReadWithoutAnAnswerIsRefreshedAfterTheShortLifetime()
+    {
+        var time = new Clock();
+        var answers = false;
+        var discovery = new ThinkingControlDiscovery(new AsyncFactory((_, _) => answers
+            ? Task.FromResult(Response("""{"chat_template_caps":{"reasoning_effort_levels":["low","high"]}}"""))
+            : throw new TaskCanceledException("no answer in time")), timeProvider: time);
+        var provider = Provider(ProviderTypes.LlamaCpp) with { ConfigurationJson = ThinkingTestConfiguration.Boolean };
+        Assert.Equal(["off", "on"], await discovery.ResolveReasoningEffortsAsync(provider, CancellationToken.None));
+        answers = true;
+        // A run's own snapshot keeps its profile; the next one reads again.
+        time.Elapsed += TimeSpan.FromSeconds(59);
+        Assert.Equal(["off", "on"], await discovery.ResolveReasoningEffortsAsync(provider with { }, CancellationToken.None));
+        time.Elapsed += TimeSpan.FromSeconds(2);
+        Assert.Equal(["off", "on", "low", "high"], await discovery.ResolveReasoningEffortsAsync(provider with { }, CancellationToken.None));
+    }
+
     [Theory]
     [InlineData("{}", "Unqualified")]
     [InlineData("""{"vllmRenderer":""}""", "Unqualified")]

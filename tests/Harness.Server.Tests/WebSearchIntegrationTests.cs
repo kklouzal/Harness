@@ -33,8 +33,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                     initialUsers = request.Messages.Count(message => message.Kind == HarnessMessageKind.User);
                     if (!inline) return new(null, null, null, null,
                         [new("search-call", WebSearchTool.Name, "{\"query\":\"q\",\"spellcheck\":false}")], new(null, null, null), HarnessFinishReason.ToolCalls);
-                    Assert.NotNull(request.ToolCallback);
-                    var result = await request.ToolCallback(new("search-call", WebSearchTool.Name, "{\"query\":\"q\",\"spellcheck\":false}"), token);
+                    Assert.NotNull(request.OrderedToolCallback);
+                    var result = await request.OrderedToolCallback(new(new("search-call", WebSearchTool.Name, "{\"query\":\"q\",\"spellcheck\":false}"), []), token);
                     Assert.Equal(!fail, result.Success);
                     AssertWebPayload(result.Content, fail, failureCode);
                 }

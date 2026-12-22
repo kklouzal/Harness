@@ -22,7 +22,6 @@ readonly CERT_MANAGER_SHA256=1ce11cae912adecc69e6bb623435fafc9ed21505f9efff98bd7
 readonly POD_CIDR=10.42.0.0/16
 readonly SERVICE_CIDR=10.43.0.0/16
 
-readonly REGISTRY=${HARNESS_REGISTRY:-ghcr.io/kklouzal}
 readonly ETC=${HARNESS_ETC:-/etc/harness}
 readonly LIB=${HARNESS_LIB:-/var/lib/harness}
 readonly DATA=/srv/harness # the manifests' host paths
@@ -100,6 +99,10 @@ site_set() {
   mv -f "$temporary" "$SITE"
 }
 
+# Where the images come from: a fork names its registry once, at install, and every later command keeps to it.
+REGISTRY=${HARNESS_REGISTRY:-$(site_get REGISTRY || echo ghcr.io/kklouzal)}
+readonly REGISTRY
+
 # Empty, and success, when nothing is installed: callers assign it under errexit and then say so themselves.
 current_release() { local link; link=$(readlink "$RELEASES/current") || return 0; basename "$link"; }
 
@@ -112,6 +115,12 @@ list_backups() {
 }
 
 # --- checks before installing ---------------------------------------------------------------------------------------
+
+apt_install() { # package...
+  # A failed update is often another repository's; the lists already here may still name these packages.
+  apt-get update -qq || warn "apt-get update failed; using the package lists this machine already has"
+  DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get install -y -qq "$@" >/dev/null || die "could not install $*"
+}
 
 preflight() {
   step "Checking this machine"
@@ -131,6 +140,12 @@ preflight() {
   local disk; disk=$(df -BG --output=avail "$DATA" | tail -n 1 | tr -dc 0-9)
   (( disk >= MIN_DISK_GIB )) || die "at least $MIN_DISK_GIB GiB free is required under $DATA; $disk GiB is free"
   ok "free disk under $DATA: $disk GiB"
+  local tool missing=()
+  for tool in curl openssl python3 flock ss sha256sum tar; do command -v "$tool" >/dev/null || missing+=("$tool"); done
+  if (( ${#missing[@]} )); then
+    step "Installing ${missing[*]}"
+    apt_install curl openssl python3 util-linux iproute2 tar
+  fi
   if [[ -z $(current_release) ]]; then
     if command -v kubelet >/dev/null || [[ -e /etc/kubernetes/admin.conf ]]; then
       die "another Kubernetes is installed on this machine; Harness installs its own (k3s)"
@@ -143,12 +158,6 @@ preflight() {
       fi
     done
     ok "ports 80, 443, 6443 and 8443 are free"
-  fi
-  local tool missing=()
-  for tool in curl openssl python3 flock ss sha256sum tar; do command -v "$tool" >/dev/null || missing+=("$tool"); done
-  if (( ${#missing[@]} )); then
-    step "Installing ${missing[*]}"
-    apt-get update -qq && DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get install -y -qq curl openssl python3 util-linux iproute2 tar >/dev/null
   fi
 }
 
@@ -222,13 +231,33 @@ install_cert_manager() {
   ok "cert-manager installed"
 }
 
+# The announced names, one harness-mdns@ unit each: avahi announces the machine's own name itself, so the browser name
+# (if it differs) and the companion's. None for a name outside .local.
+mdns_units() {
+  local hostname name; hostname=$(site_get HOSTNAME)
+  [[ $hostname == *.local ]] || return 0
+  for name in "companion.$hostname" "$hostname"; do
+    [[ $name == "$(machine_name).local" ]] || printf 'harness-mdns@%s.service\n' "$(systemd-escape "$name")"
+  done
+}
+
+all_active() { local unit; for unit in "$@"; do systemctl is-active -q "$unit" || return 1; done; }
+
+# Stops announcing every name but these. `systemctl disable` takes no pattern, so each unit is named.
+retire_mdns() { # unit to keep...
+  local units unit
+  mapfile -t units < <(systemctl list-units --all --plain --no-legend 'harness-mdns@*.service' | awk '{ print $1 }')
+  for unit in "${units[@]}"; do [[ " $* " == *" $unit "* ]] || systemctl disable -q --now "$unit"; done
+}
+
 # The machine's .local name answers through mDNS on the LAN (Windows 10+, macOS, iOS, most Linux, recent Android).
 install_avahi() {
-  local hostname; hostname=$(site_get HOSTNAME)
-  [[ $hostname == *.local ]] || return 0
+  local hostname units; hostname=$(site_get HOSTNAME); mapfile -t units < <(mdns_units)
+  retire_mdns "${units[@]}" # a name from before a reinstall under another one
+  (( ${#units[@]} )) || return 0
   if ! systemctl is-active -q avahi-daemon || ! command -v avahi-publish >/dev/null; then
     step "Installing avahi (so other devices find $hostname)"
-    apt-get update -qq && DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get install -y -qq avahi-daemon avahi-utils libnss-mdns >/dev/null
+    apt_install avahi-daemon avahi-utils libnss-mdns
     systemctl enable --now avahi-daemon >/dev/null
   fi
   # Only on the LAN interface: avahi would otherwise also announce the name at Cilium's pod-network addresses.
@@ -243,9 +272,7 @@ install_avahi() {
     sed -i -e "/^#\?${line%%=*}=/d" -e "/^\[$section\]/a $line" "$conf"; changed=1
   done
   if (( changed )); then systemctl restart avahi-daemon; fi
-  # avahi announces the machine's own name; the browser name (if it differs) and the companion's are announced here.
-  local names=("companion.$hostname") unit=/etc/systemd/system/harness-mdns@.service name
-  [[ $hostname == "$(machine_name).local" ]] || names+=("$hostname")
+  local unit=/etc/systemd/system/harness-mdns@.service name
   cat >"$unit.tmp" <<'UNIT'
 [Unit]
 Description=Announce %I for Harness on the local network (mDNS)
@@ -262,10 +289,7 @@ RestartSec=5
 WantedBy=multi-user.target
 UNIT
   if ! cmp -s "$unit.tmp" "$unit"; then mv -f "$unit.tmp" "$unit"; systemctl daemon-reload; else rm -f "$unit.tmp"; fi
-  for name in "${names[@]}"; do
-    name=$(systemd-escape "$name")
-    systemctl enable -q "harness-mdns@$name.service"; systemctl restart "harness-mdns@$name.service"
-  done
+  for name in "${units[@]}"; do systemctl enable -q "$name"; systemctl restart "$name"; done
   ok "announcing $hostname and companion.$hostname on the local network"
 }
 
@@ -445,7 +469,8 @@ print(base64.urlsafe_b64encode(der[-65:]).rstrip(b"=").decode())')
 
 apply_release() { # release
   # Kustomize puts the Namespaces first; the CRDs it uses come with Cilium and cert-manager.
-  kc apply --server-side --force-conflicts -f "$RELEASES/$1/rendered.yaml" >/dev/null
+  # Said explicitly for doctor's repair, whose condition turns errexit off.
+  kc apply --server-side --force-conflicts -f "$RELEASES/$1/rendered.yaml" >/dev/null || return 1
   ln -sfn "$RELEASES/$1" "$RELEASES/.current" && mv -Tf "$RELEASES/.current" "$RELEASES/current"
 }
 
@@ -502,21 +527,29 @@ configure_https() {
 
 # A backup is one directory: the database dump, the harness Secrets (credential key, CA keys, database logins) and the
 # release it was taken from. Without the Secrets a restored database cannot be signed in to.
-backup() { # [reason]
+# Every step says so when it fails: uninstall runs this in a condition, where errexit is off.
+backup() { # [reason] [older backup to keep whatever its age]
   local stamp; stamp=$(date -u +%Y%m%dT%H%M%SZ)
-  local target=$BACKUPS/$stamp${1:+-$1}
+  local target=$BACKUPS/$stamp${1:+-$1} old
   LAST_BACKUP=$target
-  install -d -m 0700 "$BACKUPS" "$target.partial"
+  rm -rf "$BACKUPS"/2*.partial # left by a backup that failed; the command lock admits no other now
+  install -d -m 0700 "$BACKUPS" "$target.partial" || die "cannot write to $BACKUPS"
   step "Backing up to $target"
   kc -n harness exec statefulset/harness-postgres -- sh -c 'pg_dump -U postgres -Fc harness' >"$target.partial/harness.dump" \
     || die "the database backup failed"
-  kc -n harness get secrets -o json >"$target.partial/secrets.json"
-  current_release >"$target.partial/RELEASE"
-  cp "$SITE" "$target.partial/site.env"
-  chmod 0600 "$target.partial"/*
-  mv "$target.partial" "$target"
-  list_backups | head -n "-$KEEP_BACKUPS" | xargs -r rm -rf
+  kc -n harness get secrets -o json >"$target.partial/secrets.json" || die "the backup of the keys failed"
+  { current_release >"$target.partial/RELEASE" && cp "$SITE" "$target.partial/site.env" \
+    && chmod 0600 "$target.partial"/* && mv "$target.partial" "$target"; } || die "the backup could not be written to $target"
+  list_backups | head -n "-$KEEP_BACKUPS" | while IFS= read -r old; do [[ $old -ef ${2:-} ]] || rm -rf "$old"; done
   ok "backup complete ($(du -sh "$target" | cut -f1))"
+}
+
+# Before a command changes anything: a server that would not stop, or a backup that failed, leaves Harness running.
+stop_and_back_up() { # reason [backup to keep]
+  trap 'kc -n harness scale deploy/harness-server --replicas=1 >/dev/null && warn "nothing was changed; the server is starting again"' EXIT
+  stop_server
+  backup "$@"
+  trap - EXIT
 }
 
 # --- commands -------------------------------------------------------------------------------------------------------
@@ -557,7 +590,7 @@ default_address() { ip -4 route get 1.1.1.1 2>/dev/null | awk '{ for (i = 1; i <
 cmd_install() {
   require_root install; lock
   # Run again on an installed machine (a new address or name), it keeps the running release: moving is `upgrade`'s job.
-  local version; version=$(current_release); version=${version:-stable}
+  local installed version; installed=$(current_release); version=${installed:-stable}
   local hostname='' address='' token=${HARNESS_REGISTRY_TOKEN:-} user=${HARNESS_REGISTRY_USER:-harness} admin=''
   while (( $# )); do
     case $1 in
@@ -569,6 +602,8 @@ cmd_install() {
       *) die "unknown option $1 (see: harness help)" ;;
     esac
   done
+  [[ -z $installed || $version == "$installed" ]] \
+    || die "release $installed is installed; to move to another, with a backup: sudo harness upgrade --to $version"
   preflight
   step "A few questions (Enter keeps the suggestion)"
   [[ -n $address ]] || address=$(ask "This machine's LAN address" "$(site_get ADDRESS || default_address)")
@@ -593,6 +628,7 @@ cmd_install() {
     model=$(ask "Its model name" "$(site_get MODEL || true)")
   fi
   local lan; lan=$(lan_of "$address") || die "$address is not an address of this machine"
+  site_set REGISTRY "$REGISTRY"
   site_set ADDRESS "$address"; site_set HOSTNAME "$hostname"; site_set NODE "$(node_name)"; site_set LAN "$lan"
   site_set MODEL_URL "$model_url"; site_set MODEL "${model:-}"
   site_set ADMIN "$admin"
@@ -619,7 +655,6 @@ install_release() { # release
   apply_release "$release"
   wait_ready
   configure_https
-  site_set RELEASE "$release"
   # Exit status 2: the instance already has accounts (AccountOperatorCommand), as on a re-run. Anything else is a failure.
   local link='' status=0
   link=$(server_exec --bootstrap-admin --username "$admin" 2>/dev/null) || status=$?
@@ -689,7 +724,7 @@ cmd_doctor() {
   elif (( diff_status > 1 )); then bad "could not compare the running configuration with release $release"; failures=$((failures+1))
     info "see: sudo k3s kubectl diff --server-side -f $RELEASES/$release/rendered.yaml"
   else bad "running configuration differs from release $release ($(grep -c '^[-+] ' <<<"$difference") changed lines)"; failures=$((failures+1))
-    if (( fix )); then apply_release "$release" && info "reapplied release $release"; else info "fix: sudo harness doctor --fix"; fi; fi
+    if (( fix )); then if apply_release "$release"; then info "reapplied release $release"; else info "release $release could not be reapplied (see above)"; fi; else info "fix: sudo harness doctor --fix"; fi; fi
 
   step "Machine"
   # Not repaired here: a missing marker can mean the disk under /srv/harness is not mounted.
@@ -706,8 +741,8 @@ cmd_doctor() {
   local latest; latest=$(list_backups | tail -n 1)
   if [[ -n $latest ]] && (( $(date +%s) - $(stat -c %Y "$latest") < 8 * 86400 )); then ok "latest backup: $(basename "$latest")"
   else warn "no backup in the last week: sudo harness backup"; fi
-  if [[ $(site_get HOSTNAME) == *.local ]] && ! { systemctl is-active -q avahi-daemon \
-      && systemctl is-active -q "harness-mdns@$(systemd-escape "companion.$(site_get HOSTNAME)").service"; }; then
+  local units; mapfile -t units < <(mdns_units)
+  if (( ${#units[@]} )) && ! check all_active avahi-daemon "${units[@]}"; then
     bad "mDNS announcements are not running, so $(site_get HOSTNAME) may not resolve on the LAN"; failures=$((failures+1))
     if (( fix )); then install_avahi; else info "fix: sudo harness doctor --fix"; fi
   fi
@@ -737,7 +772,8 @@ print("open" if connection.connect_ex(address) == 0 else "enforced")' 2>/dev/nul
 cmd_upgrade() {
   require_root upgrade; lock
   local target=stable
-  if [[ ${1:-} == --to ]]; then target=${2:?usage: harness upgrade [--to <release>]}; fi
+  if [[ ${1:-} == --to ]]; then target=${2:?usage: harness upgrade [--to <release>]}
+  elif (( $# )); then die "unknown option $1 (usage: harness upgrade [--to <release>])"; fi
   local from; from=$(current_release)
   [[ -n $from ]] || die "Harness is not installed (sudo harness install)"
   step "Checking for $target"
@@ -749,11 +785,10 @@ cmd_upgrade() {
   pull_images "$release"
   prepare_host_paths
   render "$release"
-  stop_server
-  backup "before-$release"
+  stop_and_back_up "before-$release"
   apply_release "$release"
   wait_ready
-  site_set RELEASE "$release"
+  site_set REGISTRY "$REGISTRY"
   install -m 0755 "$RELEASES/$release/k3s/harness" /usr/local/bin/harness
   # Oldest first by when they were fetched; never the live one.
   find "$RELEASES" -mindepth 1 -maxdepth 1 -type d -regextype posix-extended -regex '.*/[0-9a-f]{12}' -printf '%T@ %p\n' \
@@ -773,8 +808,7 @@ cmd_restore() {
   step "Restoring $(basename "$source") (release $release)"
   [[ -d $RELEASES/$release ]] || release=$(fetch_release "$release")
   pull_images "$release"
-  stop_server
-  backup "before-restore"
+  stop_and_back_up before-restore "$source"
   # The backup's Secrets without what this cluster's API server assigns (identity, versions, owners), which would make
   # the apply conflict with the objects it holds; service-account tokens belong to this cluster's accounts.
   python3 -I -c '
@@ -790,7 +824,8 @@ for item in backup["items"]:
     metadata.get("annotations", {}).pop("kubectl.kubernetes.io/last-applied-configuration", None)
     items.append(item)
 json.dump({"apiVersion": "v1", "kind": "List", "items": items}, sys.stdout)' <"$source/secrets.json" \
-    | kc -n harness apply --server-side --force-conflicts -f - >/dev/null
+    | kc -n harness apply --server-side --force-conflicts -f - >/dev/null \
+    || die "the backup's keys could not be put back; the previous state is in $LAST_BACKUP"
   local owner runtime
   owner=$(database_login migration username); runtime=$(database_login runtime username)
   postgres_sql <<SQL || die "the database could not be recreated; the previous state is in $LAST_BACKUP"
@@ -809,7 +844,8 @@ SQL
   # The proxies read their keys from the restored Secrets only when they start.
   kc -n harness rollout restart deploy/harness-web deploy/harness-companion-proxy >/dev/null
   wait_ready
-  site_set RELEASE "$release"
+  # The restored database names the host it was taken on; this machine may have another name.
+  grep -qxF "HOSTNAME=$(site_get HOSTNAME)" "$source/site.env" 2>/dev/null || configure_https
   ok "restored"
 }
 
@@ -849,10 +885,16 @@ cmd_uninstall() {
   local purge=0; [[ ${1:-} == --purge ]] && purge=1
   local answer; read -r -p "Remove Harness and k3s from this machine? Type yes: " answer </dev/tty
   [[ $answer == yes ]] || die "nothing removed"
-  [[ -n $(current_release) ]] && systemctl is-active -q k3s && backup "before-uninstall" || true
-  [[ -x /usr/local/bin/k3s-uninstall.sh ]] && /usr/local/bin/k3s-uninstall.sh >/dev/null 2>&1 || true
+  # k3s holds the only copy of the keys. --purge deletes the backups too, so it takes none.
+  if (( ! purge )) && [[ -n $(current_release) ]] && ! (backup before-uninstall); then
+    warn "without a backup, the saved credentials in $DATA can never be read again"
+    read -r -p "Remove it without a backup? Type yes: " answer </dev/tty
+    [[ $answer == yes ]] || die "nothing removed"
+  fi
+  if [[ -x /usr/local/bin/k3s-uninstall.sh ]]; then /usr/local/bin/k3s-uninstall.sh >/dev/null 2>&1 || true; fi
+  [[ ! -e /usr/local/bin/k3s ]] || die "k3s could not be removed; run: sudo /usr/local/bin/k3s-uninstall.sh"
   rm -rf "$RELEASES" /usr/local/bin/cilium
-  systemctl disable -q --now 'harness-mdns@*.service' 2>/dev/null || true
+  retire_mdns
   rm -f /etc/systemd/system/harness-mdns@.service; systemctl daemon-reload
   if (( purge )); then rm -rf "$DATA" "$LIB" "$ETC"; ok "removed Harness, k3s and all data"
   else ok "removed Harness and k3s; data kept in $DATA, backups in $BACKUPS"; fi

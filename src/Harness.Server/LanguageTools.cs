@@ -177,6 +177,7 @@ internal static class LanguageTools
                         if (!fields.Contains(property.Name, StringComparer.Ordinal))
                         { error = $"does not accept '{TextBounds.BoundDiagnostic(property.Name, 40)}'; accepted fields: {string.Join(", ", fields)}"; break; }
                         if (!seen.Add(property.Name)) { error = $"arguments repeat '{property.Name}'"; break; }
+                        if (property.Value.ValueKind == JsonValueKind.String) _ = property.Value.GetString();
                     }
                 }
             }
@@ -184,6 +185,11 @@ internal static class LanguageTools
         catch (JsonException exception)
         {
             error = "arguments are not valid JSON: " + exception.Message;
+        }
+        catch (InvalidOperationException)
+        {
+            // JsonDocument decodes names and strings only when they are read, and refuses an unpaired surrogate there.
+            error = "arguments must contain valid Unicode";
         }
         if (error is null) return true;
         document?.Dispose();
@@ -473,7 +479,7 @@ internal sealed class LanguageToolService(ILanguagePackSource packs, IOwnerRunti
                 _ => (false, new FormatSetting($"{FormatConfigurationPath} {expected}"))
             };
         }
-        catch (JsonException)
+        catch (Exception exception) when (exception is JsonException or InvalidOperationException) // an unpaired surrogate escape
         {
             return (false, new FormatSetting($"{FormatConfigurationPath} is not valid JSON; it {expected}"));
         }

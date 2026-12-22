@@ -37,6 +37,7 @@ import {
 import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
 import { formatDateTime } from './dateTime.ts'
+import { copyText } from './copyText.ts'
 import { keepFocusInSection, rememberFocus } from './focusRestore.ts'
 
 export type SshPane = { kind: 'ssh-keys' } | { kind: 'ssh-add' } | { kind: 'ssh-host'; id: string }
@@ -144,12 +145,7 @@ export function SshContent({ pane, state, request, select, setDirty }: {
 function CopyField({ label, value }: { label: string; value: string }) {
   const [copied, setCopied] = useState<string | null>(null)
   async function copy() {
-    try {
-      await navigator.clipboard.writeText(value)
-      setCopied('Copied.')
-    } catch {
-      setCopied('This browser would not copy it. Select the text and copy it by hand.')
-    }
+    setCopied(await copyText(value) ? 'Copied.' : 'This browser would not copy it. Select the text and copy it by hand.')
   }
   return <div className="ssh-copy">
     <label>{label}<textarea onFocus={(event) => event.target.select()} readOnly rows={2} spellCheck={false} value={value} /></label>
@@ -718,7 +714,8 @@ function SshHostDetails({ host, keys, available, request, state, select, setDirt
         {host.tags.length > 0 && <div><dt>Tags</dt><dd>{host.tags.join(', ')}</dd></div>}
       </dl>
     </section>
-    <SshTest available={available} host={host} key={host.id} request={request} select={select} sshKey={key} state={state} />
+    {/* What a test found holds for the address and key it used. */}
+    <SshTest available={available} host={host} key={`${host.id} ${sshHostTarget(host)} ${host.keyId}`} request={request} select={select} sshKey={key} state={state} />
     {error && <div className="error" role="alert"><span>{error.message}</span>{error.conflict && <ConfirmButton disabled={reloading || deleting || updating}
       message="Reload the host settings and discard your unsaved changes?" confirmLabel="Confirm host reload" onConfirm={() => void reloadForm()}>Reload</ConfirmButton>}</div>}
     {saved && <p className="workspace-success" role="status">{saved}</p>}

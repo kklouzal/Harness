@@ -24,6 +24,7 @@ public sealed class OwnerRuntimeBoundaryTests : IDisposable
     private sealed class PerOwner(params (Guid Owner, IExecRuntime Runtime)[] runtimes) : IOwnerRuntimes
     {
         internal List<(Guid, OwnerRuntimePurpose)> Acquired { get; } = [];
+        internal void Replace(Guid owner, IExecRuntime runtime) => runtimes[Array.FindIndex(runtimes, item => item.Owner == owner)].Runtime = runtime;
         internal Func<Guid, OwnerRuntimeStatus>? StatusFor { get; init; }
         public IReadOnlyCollection<Guid> RunningOwners => runtimes.Select(item => item.Owner).ToArray();
         public Task<OwnerRuntimeLease> AcquireAsync(Guid owner, OwnerRuntimePurpose purpose, CancellationToken cancellationToken)
@@ -636,6 +637,9 @@ public sealed class OwnerRuntimeBoundaryTests : IDisposable
         Assert.DoesNotContain("1 vCPU", other, StringComparison.Ordinal);
         var none = await service.CreateAsync(stopped, 100, 1000, Token);
         Assert.DoesNotContain("vCPU /", none, StringComparison.Ordinal);
+        // The owner's next Pod is asked at once: the last one's limits and start time are not its own.
+        owners.Replace(first, new Budget("2 vCPU"));
+        Assert.Contains("2 vCPU", await service.CreateAsync(first, 100, 1000, Token), StringComparison.Ordinal);
         Assert.Empty(owners.Acquired);
     }
 

@@ -40,7 +40,6 @@ internal static class DenyRuleEndpoints
         return result.Status switch
         {
             DenyRuleMutationStatus.Succeeded => Results.Created($"/api/rules/{result.Rule!.Id}", ToResponse(result.Rule)),
-            DenyRuleMutationStatus.LimitReached => Results.Conflict(new { error = $"At most {DenyRuleStore.MaxRulesPerOwner} rules can be saved. Delete unused rules first." }),
             _ => Refused(result.Status) ?? Results.NotFound(new { error = AccountGone })
         };
     }
@@ -79,8 +78,9 @@ internal static class DenyRuleEndpoints
     // The caller's account row went away between the request's sign-in check and the write.
     private const string AccountGone = "Your account no longer exists, so the rule was not saved. Sign in again.";
 
-    // A write the caller can understand and act on: a Global rule without the Administrator role, or a rule saved for an
-    // agent or project that does not exist (a mistyped project ID, an agent deleted meanwhile).
+    // A write the caller can understand and act on: a Global rule without the Administrator role, a rule added or moved
+    // to a full registry, or one saved for an agent or project that does not exist (a mistyped project ID, an agent
+    // deleted meanwhile).
     private static IResult? Refused(DenyRuleMutationStatus status) => status switch
     {
         DenyRuleMutationStatus.GlobalNeedsAdministrator => Results.Json(new
@@ -88,6 +88,7 @@ internal static class DenyRuleEndpoints
             error = "Global rules apply to every account, so only an Administrator can add, change or delete them. You can add rules for your own agents and projects.",
             code = "administrator_required",
         }, statusCode: StatusCodes.Status403Forbidden),
+        DenyRuleMutationStatus.LimitReached => Results.Conflict(new { error = $"At most {DenyRuleStore.MaxRulesPerOwner} rules can be saved. Delete unused rules first." }),
         DenyRuleMutationStatus.AgentNotFound => Results.NotFound(new { error = "The agent this rule names no longer exists. Choose another agent." }),
         DenyRuleMutationStatus.ProjectNotFound => Results.NotFound(new { error = "No project of yours has this ID. Check the ID, or open the rules from the project's own settings so it is filled in." }),
         _ => null

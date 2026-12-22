@@ -14,8 +14,8 @@ internal sealed class RuntimeContextStatusService(
     private readonly LinkedList<ProviderIdentity> supportOrder = [];
     private readonly TimeProvider timeProvider = timeProvider ?? TimeProvider.System;
     private readonly object budgetGate = new();
-    // By owner: each figure is one Pod's cgroup, and must not reach another owner's status.
-    private readonly Dictionary<Guid, (Task<ExecutionResourceBudget> Snapshot, DateTimeOffset ExpiresAt)> budgets = [];
+    // By owner: each figure is one Pod's cgroup and start time, and must not reach another owner's or a later Pod's status.
+    private readonly Dictionary<Guid, (IExecRuntime Runtime, Task<ExecutionResourceBudget> Snapshot, DateTimeOffset ExpiresAt)> budgets = [];
     private const int MaximumCachedBudgets = 256;
 
     internal async Task<string> CreateAsync(
@@ -30,13 +30,13 @@ internal sealed class RuntimeContextStatusService(
         lock (budgetGate)
         {
             var now = timeProvider.GetUtcNow();
-            if (!budgets.TryGetValue(ownerUserId, out var cached) || now >= cached.ExpiresAt)
+            if (!budgets.TryGetValue(ownerUserId, out var cached) || now >= cached.ExpiresAt || !ReferenceEquals(runtime, cached.Runtime))
             {
                 if (budgets.Count >= MaximumCachedBudgets)
                     foreach (var expired in budgets.Where(entry => now >= entry.Value.ExpiresAt).Select(entry => entry.Key).ToArray())
                         budgets.Remove(expired);
                 if (budgets.Count >= MaximumCachedBudgets) budgets.Clear();
-                budgets[ownerUserId] = cached = (ReadBudgetAsync(runtime), now.AddSeconds(30));
+                budgets[ownerUserId] = cached = (runtime, ReadBudgetAsync(runtime), now.AddSeconds(30));
             }
             snapshot = cached.Snapshot;
         }
@@ -53,9 +53,9 @@ internal sealed class RuntimeContextStatusService(
             return await execRuntime.GetResourceBudgetAsync(deadline.Token);
         }
         catch (Exception exception) when (exception is HttpRequestException or IOException
-            or UnauthorizedAccessException or JsonException or InvalidOperationException
-            || exception is OperationCanceledException && deadline.IsCancellationRequested)
+            or UnauthorizedAccessException or JsonException or InvalidOperationException or OperationCanceledException)
         {
+            // Cancelled is this read's deadline, or its connection closing with an environment that is stopping: never a run's.
             // Optional diagnostic failure is explicitly unknown, never a fabricated budget.
             // Cache failures too so an unavailable execution runtime does not delay every conversation.
             return ExecutionResourceBudget.Unknown;

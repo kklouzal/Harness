@@ -161,9 +161,10 @@ internal sealed class ConversationTurnQueueService(
     /// With no run active: the ended run a message joins instead of becoming a turn, locked. That is the run whose
     /// queue is held (the newest waiting entry's), or, with nothing waiting yet, the run whose question is open: a
     /// message sent to the queue was written before that question was seen, so it waits for the answer like the rest.
-    /// The question's row lock comes first, as in the transactions that remove it and then send the queue on, so the
-    /// message is in the queue before that happens or finds the question gone. Null: nothing holds a queue here, and
-    /// the message is admitted as a turn.
+    /// The transaction that sends a waiting queue on locks the run it waits on, so the message is in the queue before
+    /// that happens or finds it moved (stale). With nothing waiting that transaction locks no run, only the question it
+    /// removes, so the question's row lock comes first here. Null: nothing holds a queue here, and the message is
+    /// admitted as a turn.
     /// </summary>
     private static async Task<(Guid RunId, bool Stale)?> LockHolderAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
@@ -189,18 +190,22 @@ internal sealed class ConversationTurnQueueService(
             if (await find.ExecuteScalarAsync(cancellationToken) is not Guid run) return null;
             holder = run;
         }
+        // Two statements: the check must see what the transaction that held the lock committed, and a statement that
+        // waited for the lock would still read as of its own start.
         await using var hold = new NpgsqlCommand("""
+            SELECT 1 FROM runs WHERE id=@run AND owner_user_id=@owner AND conversation_id=@conversation FOR UPDATE;
             SELECT NOT EXISTS (SELECT 1 FROM runs active WHERE active.conversation_id=@conversation AND active.status IN ('queued','running'))
                AND (EXISTS (SELECT 1 FROM run_steering_requests s
-                        WHERE s.run_id=r.id AND s.disposition='queued' AND s.delivery_status='pending')
+                        WHERE s.run_id=@run AND s.disposition='queued' AND s.delivery_status='pending')
                     OR EXISTS (SELECT 1 FROM pending_user_questions q WHERE q.conversation_id=@conversation))
-            FROM runs r WHERE r.id=@run AND r.owner_user_id=@owner AND r.conversation_id=@conversation
-            FOR UPDATE OF r;
+            WHERE EXISTS (SELECT 1 FROM runs r WHERE r.id=@run AND r.owner_user_id=@owner AND r.conversation_id=@conversation);
             """, connection, transaction);
         hold.Parameters.AddWithValue("run", holder);
         hold.Parameters.AddWithValue("owner", ownerUserId);
         hold.Parameters.AddWithValue("conversation", conversationId);
-        return (holder, await hold.ExecuteScalarAsync(cancellationToken) is not true);
+        await using var state = await hold.ExecuteReaderAsync(cancellationToken);
+        await state.NextResultAsync(cancellationToken);
+        return (holder, !(await state.ReadAsync(cancellationToken) && state.GetBoolean(0)));
     }
 
     /// <summary>

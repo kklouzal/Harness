@@ -226,10 +226,6 @@ internal sealed class MountManager(
         finally { gate.Release(); }
     }
 
-    // The address to mount by: the literal itself, or the hostname resolved once with a deadline.
-    // Every resolved address must pass the policy (one refused answer refuses the hostname), so a
-    // name cannot mix a LAN address with a node or cluster one. NFS prefers IPv4; SMB needs IPv4
-    // (as for literals). Mounting by the literal keeps DNS from changing it after the check.
     // This node's own addresses (host networking) plus any configured peer-node addresses, refused
     // so a share cannot reach a node. Without this node's addresses the share cannot be checked
     // against them, so the mount is refused (nothing is mounted; a later attempt reads them again).
@@ -249,6 +245,10 @@ internal sealed class MountManager(
         return combined;
     }
 
+    // The address to mount by: the literal itself, or the hostname resolved once with a deadline.
+    // Every resolved address must pass the policy (one refused answer refuses the hostname), so a
+    // name cannot mix a LAN address with a node or cluster one. NFS prefers IPv4; SMB needs IPv4
+    // (as for literals). Mounting by the literal keeps DNS from changing it after the check.
     private async Task<IPAddress> ResolveServerAsync(ValidatedRemoteStorage storage, IReadOnlySet<IPAddress> nodeAddresses, CancellationToken cancellationToken)
     {
         if (storage.ServerAddress is { } literal) return literal;

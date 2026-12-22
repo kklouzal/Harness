@@ -1068,6 +1068,38 @@ public sealed partial class MemoryStorePostgreSqlTests
             Assert.True(await fixture.JobExistsAsync(visible));
         }
 
+        // "Searchable" on the Memory status page: what recall finds now, not what the index stores.
+        [PostgreSqlFact]
+        public async Task TheIndexStatusCountsOnlyMessagesRecallCanFindNow()
+        {
+            await using var fixture = await Fixture.CreateAsync();
+            var store = fixture.Store(new EmbeddingHandler(_ => [1, 0, 0]));
+            async Task<long> IndexedAsync() => (await store.GetIndexStatusAsync(fixture.OwnerA, fixture.AgentA))!.Indexed;
+            var first = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "first indexed");
+            var second = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "second indexed");
+            foreach (var source in new[] { first, second })
+            {
+                await fixture.PrioritizeJobsAsync(source);
+                Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+            }
+            Assert.Equal(2, await IndexedAsync());
+
+            await fixture.HideMessageAsync(first);
+            Assert.Equal(1, await IndexedAsync());
+
+            await fixture.UpdateMessageAsync(second, "second changed");
+            Assert.True(await fixture.JobExistsAsync(second));
+            Assert.Equal(0, await IndexedAsync());
+            await fixture.PrioritizeJobsAsync(second);
+            Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+            Assert.Equal(1, await IndexedAsync());
+
+            // Another embedding model: every stored vector waits for the rebuild, before a sweep has queued one.
+            await fixture.UpdateDefaultEmbeddingProviderAsync("another model", 3);
+            Assert.True(await fixture.MemoryExistsAsync(second));
+            Assert.Equal(0, await IndexedAsync());
+        }
+
         [PostgreSqlFact]
         public async Task TransientFailuresStopAtEightAndSourceChangesResetQuarantine()
         {
@@ -1175,6 +1207,8 @@ public sealed partial class MemoryStorePostgreSqlTests
                 await fixture.UpdateDefaultEmbeddingProviderAsync("changed while embedding", 3);
                 release.TrySetResult(); Assert.True(await work);
                 Assert.False(await fixture.MemoryExistsAsync(source));
+                // The job stays: a change taken back before the next pass starts no sweep that would queue it again.
+                Assert.True(await fixture.JobExistsAsync(source));
                 await store.EnqueueBackfillAsync(timeout.Token); Assert.True(await fixture.JobExistsAsync(source));
                 await fixture.PrioritizeJobsAsync(source);
                 Assert.True(await fixture.Store(new EmbeddingHandler(_ => [0, 1, 0])).ProcessNextIndexJobAsync(timeout.Token));

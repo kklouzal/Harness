@@ -95,7 +95,7 @@ internal static class GemmaControlTokens
     }
 
     // B1 for tool-call arguments. Template-applying servers decode the JSON before
-    // rendering it, so a token spelled with JSON escapes ("<|turn>") would
+    // rendering it, so a token spelled with JSON escapes ("\u003c|turn>") would
     // decode to live control-token text. The literal pass covers every unescaped
     // string (a '<' in valid JSON is always inside one); a string literal with an
     // escape whose decoded value still holds a token is re-encoded, neutralized.

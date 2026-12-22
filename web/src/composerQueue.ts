@@ -29,6 +29,9 @@ type DispatchObservation = {
   activeRun: boolean
   latestRun: ObservedRun | null
   runs: readonly ObservedRun[]
+  /** `runs` starts at the loaded history window, so runs older than it are missing. A queued or running run never is,
+   * however old (docs/api.md, "History windows"). */
+  olderRunsOmitted?: boolean
 }
 
 export function hasActiveRun(runs: ObservedRun[]): boolean {
@@ -119,7 +122,9 @@ export function dispatchableHead(
       || latest.status === 'cancelled' ? head : null
   }
   const awaitedRun = observation.runs.find((run) => run.id === head.retryAfterRunId)
-  if (!awaitedRun) return null
+  // Not listed although older runs are left out: the awaited run is one of those, so it ended (a later turn of another
+  // tab or channel moved the window past it while this conversation was not shown).
+  if (!awaitedRun) return observation.olderRunsOmitted && head.retryAfterRunId ? head : null
   return awaitedRun.status === 'succeeded' || awaitedRun.status === 'failed' || awaitedRun.status === 'cancelled'
     ? head
     : null

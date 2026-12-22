@@ -163,6 +163,47 @@ public sealed class ProviderCallLedgerPostgreSqlTests
         var byProvider = Assert.Single(own.GetProperty("byProvider").EnumerateArray());
         Assert.Equal(20d, byProvider.GetProperty("decodeTps").GetProperty("min").GetDouble());
         Assert.Equal(4, own.GetProperty("recentCalls").GetArrayLength());
+
+        // A call recorded while a report is read is in all of it or none: here its totals are read before the call, its recent calls after.
+        await using (var recorder = new NpgsqlConnection(cs))
+        {
+            await recorder.OpenAsync(token);
+            await using var recording = await recorder.BeginTransactionAsync(token);
+            async Task<object?> RecorderAsync(string sql)
+            {
+                await using var command = new NpgsqlCommand(sql, recorder, recording);
+                command.Parameters.AddWithValue("alice", alice.Id);
+                command.Parameters.AddWithValue("provider", providerId);
+                command.Parameters.AddWithValue("at", hour.UtcDateTime);
+                return await command.ExecuteScalarAsync(token);
+            }
+            await RecorderAsync("LOCK TABLE provider_calls IN ACCESS EXCLUSIVE MODE");
+            var reading = aliceClient.GetFromJsonAsync<JsonElement>($"/api/usage?{range}", token);
+            // On its own connection: a transaction sees pg_stat_activity as it was at its first look.
+            await using (var monitor = new NpgsqlConnection(cs))
+            {
+                await monitor.OpenAsync(token);
+                await using var blocked = new NpgsqlCommand(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE @recorder=ANY(pg_blocking_pids(pid)) AND query LIKE '%ORDER BY completed_at DESC%')", monitor);
+                blocked.Parameters.AddWithValue("recorder", recorder.ProcessID);
+                var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+                while (await blocked.ExecuteScalarAsync(token) is not true)
+                {
+                    Assert.True(DateTime.UtcNow < deadline, "The report never waited for the calls.");
+                    await Task.Delay(10, token);
+                }
+            }
+            var late = (long)(await RecorderAsync("""
+                INSERT INTO provider_calls (owner_user_id, started_at, completed_at, purpose, provider_id, provider_name, provider_type,
+                    provider_model, outcome) VALUES (@alice, @at, @at, 'chat', @provider, 'x', 'vllm', 'm', 'succeeded') RETURNING id
+                """))!;
+            await recording.CommitAsync(token);
+            var during = await reading;
+            Assert.Equal(4L, during.GetProperty("totals").GetProperty("calls").GetInt64());
+            Assert.Equal(4, during.GetProperty("recentCalls").GetArrayLength());
+            await using var remove = new NpgsqlCommand($"DELETE FROM provider_calls WHERE id={late}", recorder);
+            Assert.Equal(1, await remove.ExecuteNonQueryAsync(token));
+        }
         var priced = Assert.Single(own.GetProperty("pricing").EnumerateArray(), row => row.GetProperty("providerId").GetGuid() == providerId);
         Assert.False(priced.GetProperty("canEdit").GetBoolean());
         Assert.Equal(4d, priced.GetProperty("pricing").GetProperty("outputPerMillion").GetDouble());

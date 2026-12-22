@@ -41,6 +41,13 @@ pub struct SessionLink {
     pub end_connection: Arc<Notify>,
 }
 
+impl SessionLink {
+    /// Whether an artifact is on its way in or out, also between its calls. The connection's end would lose it.
+    pub fn is_transferring(&self) -> bool {
+        self.inbound.any_open() || self.flow.is_reading()
+    }
+}
+
 pub struct Services {
     pub journal: Arc<Journal>,
     pub artifacts: Arc<ArtifactStore>,
@@ -58,14 +65,14 @@ pub struct Dispatcher {
 
 /// Reconciliation and cleanup stay available while new work is refused: none of it starts anything.
 fn allowed_while_stopped(method: &str) -> bool {
-    matches!(method, methods::CALL_INSPECT | methods::PROCESS_INSPECT | methods::PROCESS_CANCEL | methods::RECORDING_INSPECT | methods::RECORDING_STOP | methods::DESKTOP_RELEASE | methods::ARTIFACT_READ | methods::ARTIFACT_DELETE)
+    matches!(method, methods::CALL_INSPECT | methods::PROCESS_INSPECT | methods::PROCESS_CANCEL | methods::RECORDING_INSPECT | methods::RECORDING_STOP | methods::DESKTOP_RELEASE | methods::ARTIFACT_READ | methods::ARTIFACT_DELETE | methods::ARTIFACT_WRITE_ABORT)
 }
 
 fn allowed_while_draining(method: &str) -> bool {
     allowed_while_stopped(method)
         || matches!(
             method,
-            methods::DESKTOP_KEEPALIVE | methods::DESKTOP_CAPTURE | methods::DESKTOP_PERFORM | methods::DESKTOP_DESCRIBE | methods::PROCESS_STDIN | methods::PROCESS_RESIZE
+            methods::DESKTOP_KEEPALIVE | methods::DESKTOP_CAPTURE | methods::DESKTOP_PERFORM | methods::DESKTOP_DESCRIBE | methods::PROCESS_STDIN | methods::PROCESS_RESIZE | methods::ARTIFACT_WRITE_END
         )
 }
 
@@ -268,6 +275,13 @@ impl Dispatcher {
             return Outcome::from_error(CallError::temporary(codes::CANCELLED, "The companion is exiting."));
         }
         if gate.stopped.load(Ordering::SeqCst) && !allowed_while_stopped(&call.method) {
+            // Nothing it sent is published, and its slot and temporary file do not wait for the connection's end.
+            if call.method == methods::ARTIFACT_WRITE_END
+                && let Ok(p) = params::<wire::ArtifactWriteEndParams>(call.params)
+            {
+                let inbound = link.inbound.clone();
+                let _ = blocking(move || inbound.abort(&p.transfer_id)).await;
+            }
             return Outcome::from_error(CallError::new(codes::DEVICE_STOPPED_BY_USER, "A person stopped the agent on this computer. Tell them; only they can resume it, on this computer."));
         }
         if gate.draining.load(Ordering::SeqCst) && !allowed_while_draining(&call.method) {

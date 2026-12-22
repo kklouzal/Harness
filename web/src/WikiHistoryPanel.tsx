@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { ConfirmButton } from './AppPrimitives.tsx'
 import { ApiError } from './appApi.ts'
 import { formatDateTime } from './dateTime.ts'
+import { catchDroppedFocus, focusableByScript, rememberFocus, useFocusAfter } from './focusRestore.ts'
 import { relativeWhen } from './memoryStatus.ts'
 import {
   authorityLabels, decodeWikiDreamChanges, decodeWikiHistoryDetail, decodeWikiHistoryList, describeRestore, diffHunks, diffLines, diffRuns, restoredWikiPage, restoreFailureText,
@@ -51,6 +52,7 @@ export function RecentWikiChanges({ agentId, pageId, request, revision, openPage
   const [notes, setNotes] = useState<Map<string, WikiDreamChange> | null>(null)
   const [notesError, setNotesError] = useState<string | null>(null)
   const append = useRef<AbortController | null>(null)
+  const list = useRef<HTMLUListElement>(null)
 
   useEffect(() => {
     const controller = new AbortController()
@@ -88,27 +90,31 @@ export function RecentWikiChanges({ agentId, pageId, request, revision, openPage
     }
   }, [agentId, pageId, request, revision, reloads])
 
+  const focusAfterRead = useFocusAfter(loading)
   async function more() {
     if (!cursor || loading || append.current) return
+    // The button goes with the last page: focus then goes to the first change it added.
+    const shown = entries?.length ?? 0
+    const restoreFocus = rememberFocus(() => focusableByScript((list.current?.children[shown] ?? null) as HTMLElement | null), { preventScroll: true })
     const controller = new AbortController()
     append.current = controller
     setLoadingMore(true)
     setError(null)
     try {
       const path = wikiHistoryPath(agentId, { limit: PAGE_SIZE, cursor, ...(pageId && { pageId }) })
-      const list = decodeWikiHistoryList(await request<unknown>(path, { signal: controller.signal }), pageId)
+      const page = decodeWikiHistoryList(await request<unknown>(path, { signal: controller.signal }), pageId)
       if (controller.signal.aborted) return
-      if (list.nextCursor === cursor) throw new Error('The Wiki history did not advance. Refresh the history to try again.')
-      setEntries(current => [...(current ?? []), ...list.entries]); setCursor(list.nextCursor)
+      if (page.nextCursor === cursor) throw new Error('The Wiki history did not advance. Refresh the history to try again.')
+      setEntries(current => [...(current ?? []), ...page.entries]); setCursor(page.nextCursor)
     } catch (reason) {
       if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : 'More changes could not be read.')
     } finally {
-      if (append.current === controller) { append.current = null; setLoadingMore(false) }
+      if (append.current === controller) { append.current = null; setLoadingMore(false); restoreFocus() }
     }
   }
 
   const restored = useCallback(() => { setOpen(null); onRestored() }, [onRestored])
-  const refresh = <button disabled={loading} type="button" onClick={() => setReloads(value => value + 1)}>Refresh history</button>
+  const refresh = <button disabled={loading} type="button" onClick={() => { focusAfterRead(); setReloads(value => value + 1) }}>Refresh history</button>
 
   if (error && !entries) return <p className="error" role="alert">Recent Wiki changes could not be read: {error} {refresh}</p>
   if (!entries) return <p className="muted" role="status">Loading recent Wiki changes…</p>
@@ -117,8 +123,8 @@ export function RecentWikiChanges({ agentId, pageId, request, revision, openPage
       asked to be forgotten is kept {retention.withdrawn} days after the forget, then removed.</p>}
     {entries.length === 0
       ? <p className="muted">No Wiki changes are recorded yet.</p>
-      : <ul aria-label="Recent Wiki changes" className="memory-request-list wiki-history-list">
-        {entries.map((entry) => <li key={entry.id}>
+      : <ul aria-label="Recent Wiki changes" className="memory-request-list wiki-history-list" ref={list}>
+        {entries.map((entry) => <li key={entry.id} onClick={catchDroppedFocus}>
           <div>
             <span className={`status-chip ${entry.change === 'deleted' ? 'unavailable' : entry.change === 'created' ? 'reachable' : 'checking'}`}>{wikiChangeLabels[entry.change]}</span>
             {openPage ? <button className="memory-conversation-link" onClick={() => openPage(entry.path)} title="Open this page" type="button">{entry.path}</button>
@@ -203,7 +209,7 @@ function WikiChangeDetail({ agentId, entry, request, onRestored }: {
       : detail.after === 'page' ? 'The version before this change against the page now.' : 'The version before this change against the version it wrote.'}
       {detail.afterTitle !== null && entry.change !== 'created' && detail.afterTitle !== entry.title ? ` Title: “${entry.title}” → “${detail.afterTitle}”.` : ''}</p>
     {unknownAfter
-      ? <pre tabIndex={0} className="wiki-diff">{before}</pre>
+      ? <pre tabIndex={0} aria-label="Version before this change" className="wiki-diff">{before}</pre>
       : <pre tabIndex={0} aria-label="Line changes" className="wiki-diff">{hunks.map((hunk, index) => hunk.kind === 'skipped'
         ? <span className="wiki-diff-skipped" key={index}>{`… ${hunk.count.toLocaleString()} unchanged line${hunk.count === 1 ? '' : 's'}`}</span>
         : diffRuns(hunk.lines).map((run, runIndex) => <span className={`wiki-diff-${run.kind}`} key={`${index}-${runIndex}`}>{run.text}</span>))}</pre>}

@@ -426,6 +426,17 @@ public sealed class RootRotatorTests : IDisposable
         return bundle;
     }
 
+    // cert-manager never retries a request it failed: left there, every later run would wait for it in vain.
+    [Fact]
+    public async Task ARetirementRequestThatFailedIsMadeAgain()
+    {
+        var start = DateTimeOffset.UtcNow;
+        var bundle = await CutOverAsync(start);
+        _api.Objects[CompanionFakeKubernetes.CertificateRequest("harness-retire-g1")] = new System.Text.Json.Nodes.JsonObject { ["kind"] = "CertificateRequest" };
+        Assert.Equal(RootRotatorResult.CleanedUp, await Rotator(new Clock(bundle.CleanupAt!.Value.AddMinutes(1))).RunOnceAsync(Token));
+        Assert.NotNull(_api.ReadBundle()!.Generation(1)!.RetirementPem);
+    }
+
     [Fact]
     public async Task CleanupWaitsForItsDateThenIssuesASignedRetirementAndKeepsPublishingUntilExpiry()
     {

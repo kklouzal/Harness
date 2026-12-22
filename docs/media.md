@@ -86,11 +86,11 @@ or remove a recreated original. The private directory is not an agent tool path;
 operator inspection uses its exact server-side path. Do not modify a private copy
 while its cleanup is running. Retirement ownership survives account/agent/user
 deletion; parent deletion is not proof that filesystem cleanup finished.
-Deleting users directly with privileged SQL is outside the supported HTTP lifecycle
-(there is no public user-deletion/admin-auth API). A retained blocked receipt for
-an already-deleted owner cannot use that former owner's authenticated DELETE.
-The administrator must inspect/preserve its exact private artifact and reconcile
-the journal as part of the existing privileged teardown procedure. Valid private
+[Deleting an account](accounts.md#deletion) captures and retires its copies before
+their rows go; a receipt whose copy could not be proved exact stays open, and
+nobody can use that former owner's authenticated DELETE. An operator with access
+to the server's storage and database must inspect/preserve its exact private
+artifact and reconcile the journal there. Valid private
 cleanup still proceeds automatically; blocked ownership is not silently erased or
 automatically confirmed merely because the owner was deleted.
 

@@ -179,6 +179,9 @@ export function ConversationCompactionBubble({ compaction }: { compaction: Conve
   )
 }
 
+/** How long nothing must stay selected before a phone is shown the rail: longer than a selection's hand-over between renders. */
+const SELECTION_EMPTY_SETTLE_MS = 150
+
 /**
  * A view's rail beside its content. On phones (styles.css) only one pane is shown at a
  * time: the content, with a back control naming the rail, until that control reveals the
@@ -187,9 +190,6 @@ export function ConversationCompactionBubble({ compaction }: { compaction: Conve
  * (Skill Library controls, an empty directory). Wider layouts show both panes and ignore
  * the pane state, which then never changes.
  */
-/** How long nothing must stay selected before a phone is shown the rail: longer than a selection's hand-over between renders. */
-const SELECTION_EMPTY_SETTLE_MS = 150
-
 export function WorkspaceFrame({
   view,
   labelledBy,
@@ -641,10 +641,6 @@ export function SegmentedControl<T extends string>({ label, options, value, onCh
   )
 }
 
-/**
- * Visible numeric badge whose spoken form is the complete label. A name on a
- * generic span is not read in document content, so the label is real text.
- */
 /** A form's outcome after a submission: a failure is an alert, a success a status. */
 export type FormStatusValue = { text: string; failed: boolean }
 
@@ -653,6 +649,10 @@ export function FormStatus({ status }: { status: FormStatusValue | null }) {
   return status.failed ? <p className="error" role="alert">{status.text}</p> : <p className="workspace-success" role="status">{status.text}</p>
 }
 
+/**
+ * Visible numeric badge whose spoken form is the complete label. A name on a
+ * generic span is not read in document content, so the label is real text.
+ */
 export function CountBadge({ count, label }: { count: number; label: string }) {
   return (
     <span className="count-badge">

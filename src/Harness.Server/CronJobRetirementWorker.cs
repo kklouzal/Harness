@@ -32,12 +32,30 @@ internal sealed class CronJobRetirementWorker(
                     {
                         // Old native ownership must settle even if new input or
                         // a missing job removed canonical retirement eligibility.
-                        var outcome = await store.RecoverRetirementAsync(recoveries[recoveryIndex], stoppingToken);
-                        recoveryIndex++;
-                        deferredInPass |= outcome != CronMutationStatus.Succeeded;
+                        var recovery = recoveries[recoveryIndex++];
+                        try
+                        {
+                            deferredInPass |= await store.RecoverRetirementAsync(recovery, stoppingToken) != CronMutationStatus.Succeeded;
+                        }
+                        catch (Exception exception) when (DatabaseFailure.IsTransient(exception))
+                        {
+                            deferredInPass = true;
+                            LogRetry(exception);
+                        }
                         continue;
                     }
-                    var attempt = await store.RetireNextOneShotAsync(cursor, passStartedUtc, stoppingToken);
+                    CronRetirementAttempt? attempt;
+                    try
+                    {
+                        attempt = await store.RetireNextOneShotAsync(cursor, passStartedUtc, stoppingToken);
+                    }
+                    catch (Exception exception) when (DatabaseFailure.IsTransient(exception))
+                    {
+                        // No job was selected, so this pass ends here as a failed one; the next starts over.
+                        attempt = null;
+                        deferredInPass = true;
+                        LogRetry(exception);
+                    }
                     if (attempt is null)
                     {
                         exhausted = false;
@@ -47,6 +65,7 @@ internal sealed class CronJobRetirementWorker(
                     // later eligible job from getting its independent attempt.
                     cursor = attempt.Cursor;
                     deferredInPass |= attempt.Outcome != CronMutationStatus.Succeeded;
+                    if (attempt.Failure is { } failure) LogRetry(failure);
                 }
                 if (exhausted)
                 {
@@ -80,5 +99,13 @@ internal sealed class CronJobRetirementWorker(
                 logger.LogCritical(failure, "Automatic one-shot retirement stopped unexpectedly; retained jobs require inspection");
             throw;
         }
+    }
+
+    // Ending the worker would stop the server, and every active run with it, for a deadlock or a lost connection. Jobs are
+    // durable: one whose deletion rolled back is selected again by the next pass, and one whose deletion committed is gone.
+    private void LogRetry(Exception exception)
+    {
+        if (logger.IsEnabled(LogLevel.Warning))
+            logger.LogWarning(exception, "One-shot retirement storage is unavailable; finished jobs remain and are retried");
     }
 }

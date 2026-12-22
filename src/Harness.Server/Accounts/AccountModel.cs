@@ -96,7 +96,7 @@ internal static partial class AccountNames
 {
     internal const int MaximumDisplayNameLength = 128;
 
-    [GeneratedRegex("^[A-Za-z0-9._-]{3,64}$", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"\A[A-Za-z0-9._-]{3,64}\z", RegexOptions.CultureInvariant)]
     private static partial Regex UsernamePattern();
 
     internal static bool IsValidUsername(string? username) =>

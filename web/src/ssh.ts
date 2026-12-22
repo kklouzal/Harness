@@ -2,7 +2,6 @@
 import { ApiError } from './appApi.ts'
 import { isOneOf, isRecord, isUuid } from './jsonValues.ts'
 
-
 const sshKeyAlgorithms = ['ssh-ed25519', 'ssh-rsa', 'ecdsa-sha2-nistp256', 'ecdsa-sha2-nistp384', 'ecdsa-sha2-nistp521'] as const
 export const sshPlatforms = ['linux', 'routeros', 'windows', 'other'] as const
 const hostStates = ['ready', 'not_pinned', 'disabled'] as const

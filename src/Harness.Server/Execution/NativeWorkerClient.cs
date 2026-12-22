@@ -305,7 +305,7 @@ internal sealed class NativeTurnPump
             _request.ReasoningEffort, _request.ThinkingTokenBudget, _request.MaxCompletionTokens, _request.ToolChoice,
             _request.PromptCaching, _request.ContextCheckpointResume, _request.RequestLane,
             new NativeTurnCallbacks(
-                Tool: _request.OrderedToolCallback is not null || _request.ToolCallback is not null,
+                Tool: _request.OrderedToolCallback is not null,
                 ToolStarted: _request.ToolCallStartedCallback is not null,
                 Content: _request.ContentDeltaCallback is not null,
                 Reasoning: _request.ReasoningDeltaCallback is not null,
@@ -374,6 +374,8 @@ internal sealed class NativeTurnPump
                 {
                     // Uncounted, so it must carry nothing: a padded heartbeat would be stream the bound never sees.
                     if (read.Frame != new NativeFrame(read.Frame.Seq, NativeFrameTypes.Heartbeat)) throw Violation("A native worker heartbeat carried a payload.");
+                    // A worker waiting for a reply it never got sends nothing else.
+                    if (Volatile.Read(ref _bridgeFailure) is { } unanswered) throw await LostAsync(unanswered);
                     continue;
                 }
                 if (read.Frame.Type != NativeFrameTypes.Tool)
@@ -542,7 +544,7 @@ internal sealed class NativeTurnPump
                     return new NativeTurnReply(frame.Seq);
                 }, onAccepted: ClearPartial);
                 break;
-            case NativeFrameTypes.Tool when _request.OrderedToolCallback is not null || _request.ToolCallback is not null:
+            case NativeFrameTypes.Tool when _request.OrderedToolCallback is not null:
                 DispatchTool(frame);
                 break;
             case NativeFrameTypes.Cancel:
@@ -643,9 +645,7 @@ internal sealed class NativeTurnPump
         }
         Dispatch(seq, async token =>
         {
-            var result = _request.OrderedToolCallback is { } ordered
-                ? await ordered(new(call, preceding), token)
-                : await _request.ToolCallback!(call, token);
+            var result = await _request.OrderedToolCallback!(new(call, preceding), token);
             if (result is null) throw new InvalidOperationException("Provider tool callback returned no result.");
             // Neither native adapter accepts these. Failing here is what they would do on their side.
             if (result.Audio is not null) throw new ProviderProtocolException($"{_provider.Type} tool output does not support raw audio input.");

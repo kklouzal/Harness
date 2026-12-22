@@ -142,7 +142,7 @@ function CurationState({ summary }: { summary: FeedbackAdminSummary }) {
     {curation.paused ? <><strong>Curation paused.</strong> {curation.reason}</>
       : <>Curated by <strong>{curation.provider?.name}</strong> ({curation.provider?.model}).</>}
     {curation.provider?.leavesNetwork && <> This provider is outside your network: feedback text and screenshots are sent to it.</>}
-    {summary.failedJobs > 0 && <> {summary.failedJobs} curation job{summary.failedJobs === 1 ? '' : 's'} failed; open them to retry.</>}
+    {summary.failedJobs > 0 && <> {summary.failedJobs} curation job{summary.failedJobs === 1 ? '' : 's'} failed. Open a submission to retry its job; Refresh overview retries a topic’s rewrite.</>}
   </p>
 }
 
@@ -222,7 +222,7 @@ export function FeedbackAdmin() {
       </div>
       <div aria-labelledby={`${baseId}-${tab}`} id={`${baseId}-panel`} role="tabpanel">
         {tab === 'overview'
-          ? <FeedbackOverview configured={summary?.curation.configured ?? false} key={generation} onChanged={counted} onOpen={open} />
+          ? <FeedbackOverview configured={summary?.curation.configured ?? false} onChanged={counted} onOpen={open} revision={generation} />
           : <ReviewList category={category} categoryId={categoryId} key={`${tab}:${generation}`} onCategory={setCategory} onOpen={open}
             selected={selected} state={tab} />}
       </div>

@@ -86,20 +86,25 @@ impl FlowLedger {
     }
 }
 
+/// How long after one range Harness is taken to be reading the next: it writes the bytes, then asks again.
+const BETWEEN_RANGES: Duration = Duration::from_secs(2);
+
 /// The ledger with waiting, as the network side and call tasks use it.
 pub struct FlowControl {
     ledger: Mutex<FlowLedger>,
     changed: Notify,
+    last_range: Mutex<Option<Instant>>,
 }
 
 impl Default for FlowControl {
     fn default() -> Self {
-        Self { ledger: Mutex::new(FlowLedger::new(ARTIFACT_OUTSTANDING_BYTES as u64)), changed: Notify::new() }
+        Self { ledger: Mutex::new(FlowLedger::new(ARTIFACT_OUTSTANDING_BYTES as u64)), changed: Notify::new(), last_range: Mutex::new(None) }
     }
 }
 
 impl FlowControl {
     pub fn begin(&self, transfer: [u8; 16], start: u64) {
+        *self.last_range.lock().expect("range lock") = Some(Instant::now());
         self.ledger.lock().expect("flow lock").begin(transfer, start);
     }
 
@@ -109,7 +114,13 @@ impl FlowControl {
         result
     }
 
+    /// Whether an artifact is being read. Each range is a call of its own, with nothing in flight between two.
+    pub fn is_reading(&self) -> bool {
+        self.last_range.lock().expect("range lock").is_some_and(|at| at.elapsed() < BETWEEN_RANGES)
+    }
+
     pub fn finish(&self, transfer: &[u8; 16]) -> u64 {
+        *self.last_range.lock().expect("range lock") = Some(Instant::now());
         let unacked = self.ledger.lock().expect("flow lock").finish(transfer);
         self.changed.notify_waiters();
         unacked

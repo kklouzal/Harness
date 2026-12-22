@@ -843,8 +843,12 @@ internal static class McpEndpoints
         if (context.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } limit) limit.MaxRequestBodySize = MaximumBodyBytes;
         await using var bounded = new BoundedReadStream(context.Request.Body, MaximumBodyBytes,
             () => Invalid(null, "The request body exceeds 64 KiB."), leaveOpen: true);
-        try { return await JsonDocument.ParseAsync(bounded, new JsonDocumentOptions { MaxDepth = 8 }, token); }
+        JsonDocument body;
+        try { body = await JsonDocument.ParseAsync(bounded, new JsonDocumentOptions { MaxDepth = 8 }, token); }
         catch (JsonException) { throw Invalid(null, "The request body must be one JSON object."); }
+        if (!JsonEscapes.HasUnpairedSurrogate(body.RootElement.GetRawText())) return body;
+        body.Dispose();
+        throw Invalid(null, "The request body must contain valid Unicode.");
     }
 
     private static HashSet<string> Fields(JsonElement value, string[] allowed, string? path = null)

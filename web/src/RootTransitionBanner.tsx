@@ -7,6 +7,7 @@ import { CLIENT_BOOTSTRAP_PATH, decodeClientBootstrap, type ClientBootstrap } fr
 import { rootCertificatePath, transitionRootGeneration } from './httpsAutomation.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
 import { rememberFocus } from './focusRestore.ts'
+import { formatDate } from './dateTime.ts'
 
 // A transition's phases last months. This is a notice, not a monitor; Settings has the live status.
 const POLL_MS = 60 * 60 * 1000
@@ -75,8 +76,8 @@ export function RootTransitionBanner({ request = api }: { request?: typeof api }
       <summary>Details and fingerprint</summary>
       <p>
         Computers with a companion follow on their own. Others keep working until the old root expires, and must trust the new one before then
-        {beforeCutover && trust.rootNotAfter ? `: the current root expires on ${new Date(trust.rootNotAfter).toLocaleDateString()}.` : '.'}
-        {beforeCutover && trust.transitionCutoverAt ? ` Cutover is scheduled for ${new Date(trust.transitionCutoverAt).toLocaleDateString()}.` : ''}
+        {beforeCutover && trust.rootNotAfter ? `: the current root expires on ${formatDate(trust.rootNotAfter)}.` : '.'}
+        {beforeCutover && trust.transitionCutoverAt ? ` Cutover is scheduled for ${formatDate(trust.transitionCutoverAt)}.` : ''}
       </p>
       {registered > 0 && <p>{onTransitionRoot} of your {registered} registered {registered === 1 ? 'computer has' : 'computers have'} the new root.</p>}
       {canDownload && <p>New root SHA-256 <code>{fingerprint}</code></p>}

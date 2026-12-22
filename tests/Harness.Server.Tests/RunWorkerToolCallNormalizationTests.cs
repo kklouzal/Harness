@@ -310,10 +310,10 @@ public sealed partial class RunWorkerPostgreSqlTests
                 var results = new List<HarnessToolResult>();
                 var executor = new DelegateTurnExecutor(async (_, request, cancellationToken) =>
                 {
-                    results.Add(await request.ToolCallback!(new HarnessToolCall("native_corrected", "Playwright_Page",
-                        "{\"action\":\"STATUS\"}"), cancellationToken));
-                    results.Add(await request.ToolCallback!(new HarnessToolCall("native_unknown", "file_write",
-                        "{\"path\":\"a.txt\",\"content\":\"x\"}"), cancellationToken));
+                    results.Add(await request.OrderedToolCallback!(new(new HarnessToolCall("native_corrected", "Playwright_Page",
+                        "{\"action\":\"STATUS\"}"), []), cancellationToken));
+                    results.Add(await request.OrderedToolCallback!(new(new HarnessToolCall("native_unknown", "file_write",
+                        "{\"path\":\"a.txt\",\"content\":\"x\"}"), []), cancellationToken));
                     return new HarnessTurnResult("thread-normalized", "turn-normalized", "Done.", null, [],
                         new HarnessTurnUsage(null, null, null), HarnessFinishReason.Completed);
                 });

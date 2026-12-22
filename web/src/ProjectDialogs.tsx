@@ -26,14 +26,16 @@ import { compactByteCount } from './byteCount.ts'
 import { CLIENT_BOOTSTRAP_PATH, decodeClientBootstrap, type ClientBootstrap } from './clientBootstrap.ts'
 import { decodeRemoteRoots, remoteRootLine, remoteRootPaths, type RemoteRoot } from './remoteRoots.ts'
 import { Icon } from './icons.tsx'
-import { formatDateTime } from './dateTime.ts'
+import { formatDate, formatDateTime } from './dateTime.ts'
 import { openAccountPanel } from './accountPanelLink.ts'
+import { catchDroppedFocus, focusIfDropped, keepFocusInSection, keepingFocus, rememberFocus, useFocusAfter } from './focusRestore.ts'
 
 function PausedCreation({ execution, message }: { execution: CodingExecution; message: string }) {
+  const focusAfterCheck = useFocusAfter(execution.retrying)
   return <p className="coding-notice warning compact" role="alert" ref={reveal}>
     {message} Your draft stays here while this dialog is open.{' '}
     {execution.failed && !execution.retrying && 'The last check failed. '}
-    <button className="link-button" disabled={execution.retrying} type="button" onClick={() => execution.refresh?.()}>
+    <button className="link-button" disabled={execution.retrying} type="button" onClick={() => { focusAfterCheck(); execution.refresh?.() }}>
       {execution.retrying ? 'Checking…' : 'Retry execution check'}
     </button>
   </p>
@@ -172,7 +174,7 @@ export function ProjectCreateDialog({ execution, agents, defaultAgentId, created
       <button className="primary-button" disabled={busy || execution.checking || execution.unsupported} form={formId} type="submit">
         {busy ? remote ? 'Setting up the share…' : draft.source === 'clone' ? 'Cloning from GitHub…' : 'Creating…' : 'Create project'}</button>
     </>}>
-    <form className="dialog-form" id={formId} onSubmit={submit} ref={form}>
+    <form className="dialog-form" id={formId} onSubmit={event => void keepingFocus(submit, { preventScroll: true })(event)} ref={form}>
       {execution.unsupported && <PausedCreation execution={execution} message="Project creation is paused. This installation cannot run Git." />}
       <fieldset className="dialog-form plain" disabled={busy || execution.checking || execution.unsupported}>
         <label>Name
@@ -524,7 +526,7 @@ export function CodingConversationDialog({ execution, project, agents, defaultAg
       <button className="secondary-button" disabled={busy} onClick={() => paused ? leave(close) : close()} type="button">Cancel</button>
       <button className="primary-button" disabled={busy || paused || !hasAgent} form={formId} type="submit">{busy ? 'Creating…' : 'Create conversation'}</button>
     </>}>
-    <form className="dialog-form" id={formId} onSubmit={submit}>
+    <form className="dialog-form" id={formId} onSubmit={event => void keepingFocus(submit, { preventScroll: true })(event)}>
       {execution.unsupported && (fork
         ? <p className="coding-notice warning compact" role="alert">You can save a fork, but its worktree and commands need an installation that can run Git.</p>
         : <PausedCreation execution={execution} message="This installation cannot start a new branch." />)}
@@ -665,7 +667,7 @@ export function ProjectSettingsDialog({ project, agents, providers, upstream, co
       {notice && (notice.tone === 'error' || !dirty) && <span className={notice.tone === 'success' ? 'dialog-footer-success' : 'dialog-footer-error'} role={notice.tone === 'error' ? 'alert' : 'status'}>
         {notice.text}</span>}
       <button className="secondary-button" disabled={busy} onClick={() => leave(close)} type="button">Close</button>
-      <button className="primary-button" disabled={busy || !dirty || base.revision !== project.revision} onClick={() => void save()} type="button">{saving ? 'Saving…' : 'Save changes'}</button>
+      <button className="primary-button" disabled={busy || !dirty || base.revision !== project.revision} onClick={keepFocusInSection(save)} type="button">{saving ? 'Saving…' : 'Save changes'}</button>
     </> : undefined}>
     <div aria-label="Settings sections" className="dialog-tabs" role="tablist" onKeyDown={event => {
       const index = settingsTabs.findIndex(item => item.id === tab)
@@ -679,7 +681,7 @@ export function ProjectSettingsDialog({ project, agents, providers, upstream, co
       {settingsTabs.map(item => <button aria-controls={`${baseId}-panel`} aria-selected={tab === item.id} disabled={busy && tab !== item.id}
         id={`${baseId}-${item.id}`} key={item.id} onClick={() => selectTab(item.id)} role="tab" tabIndex={tab === item.id ? 0 : -1} type="button">{item.label}</button>)}
     </div>
-    <div aria-labelledby={`${baseId}-${tab}`} className="dialog-tab-panel" id={`${baseId}-panel`} role="tabpanel">
+    <div aria-labelledby={`${baseId}-${tab}`} className="dialog-tab-panel" id={`${baseId}-panel`} onClick={catchDroppedFocus} role="tabpanel">
       {tab === 'general' && <GeneralSettings agents={agents} draft={draft} openRules={() => leave(() => {
         if (openRules) openRules(project)
         else { close(); openAccountPanel('rules') }
@@ -777,6 +779,7 @@ function DefaultBranch({ project, upstream, saved }: {
   const [name, setName] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const opener = useRef<HTMLButtonElement>(null)
   useProjectEditor(name !== null && name !== project.defaultBranch, busy)
   const mirrored = upstream?.status === 'loaded' && upstream.value.configured
   const known = upstream?.status === 'loaded'
@@ -784,6 +787,7 @@ function DefaultBranch({ project, upstream, saved }: {
     setError(null)
     let body: ReturnType<typeof defaultBranchBody>
     try { body = defaultBranchBody(name ?? '', project.revision) } catch (failure) { setError(failureText(failure, 'Check the name.')); return }
+    const restoreFocus = rememberFocus(() => opener.current, { formField: false })
     setBusy(true)
     try {
       saved(decodeProject(await api<unknown>(codingPaths.defaultBranch(project.id), jsonRequest(body, 'PUT'))))
@@ -792,13 +796,14 @@ function DefaultBranch({ project, upstream, saved }: {
       setError(failureText(failure, 'The default branch was not renamed.'))
     } finally {
       setBusy(false)
+      restoreFocus()
     }
   }
   if (name === null) return <p><Icon name="branch" /><span>Default branch <code>{project.defaultBranch}</code>{mirrored
     ? ': a read-only mirror of the GitHub repository’s default branch; rename it on GitHub.'
     : ': conversations branch from it; Harness never commits to it.'}
     {known && !mirrored && <> <button className="ghost-button inline-rename" disabled={project.state !== 'ready'} onClick={() => setName(project.defaultBranch)}
-      type="button">Rename</button></>}</span></p>
+      ref={opener} type="button">Rename</button></>}</span></p>
   return <div className="default-branch-rename">
     <label>New default branch name
       <input autoFocus disabled={busy} maxLength={63} onChange={event => setName(event.target.value)}
@@ -806,7 +811,7 @@ function DefaultBranch({ project, upstream, saved }: {
     <small>Renames <code>{project.defaultBranch}</code> in the repository. Every conversation compares against the new name from its next
       turn; it is refused while a conversation is working.</small>
     <div className="dialog-actions">
-      <button className="secondary-button" disabled={busy} onClick={() => { setName(null); setError(null) }} type="button">Cancel</button>
+      <button className="secondary-button" disabled={busy} onClick={() => { setName(null); setError(null); focusIfDropped(() => opener.current) }} type="button">Cancel</button>
       <button className="primary-button" disabled={busy || name.trim() === project.defaultBranch} onClick={() => void rename()}
         type="button">{busy ? 'Renaming…' : 'Rename branch'}</button>
     </div>
@@ -879,10 +884,10 @@ function UpstreamForm({ project, view, changed }: { project: CodingProject; view
   useProjectEditor(dirty, busy !== null)
   const set = (change: Partial<UpstreamDraft>) => setDraft(current => ({ ...current, ...change }))
   const formId = useId()
-  async function run(kind: 'save' | 'remove' | 'sync', work: () => Promise<void>) {
+  const run = keepingFocus(async (kind: 'save' | 'remove' | 'sync', work: () => Promise<void>) => {
     setError(null); setBusy(kind)
     try { await work() } catch (failure) { setError(failureText(failure, 'GitHub did not accept the change.')) } finally { setBusy(null) }
-  }
+  }, { preventScroll: true, formField: false })
   const save = (event: FormEvent) => {
     event.preventDefault()
     void run('save', async () => {
@@ -907,9 +912,9 @@ function UpstreamForm({ project, view, changed }: { project: CodingProject; view
     : !view.credentialConfigured ? <span className="tone-badge tone-neutral">No token</span>
       : !view.credentialUsable ? <span className="tone-badge tone-danger">Saved token unusable: enter it again</span>
         : tokenExpired(view.credentialExpiresAt, Date.now())
-          ? <span className="tone-badge tone-danger">Token expired {new Date(view.credentialExpiresAt!).toLocaleDateString()}: replace it</span>
+          ? <span className="tone-badge tone-danger">Token expired {formatDate(view.credentialExpiresAt!)}: replace it</span>
           : <span className="tone-badge tone-positive">Token saved{view.credentialExpiresAt
-            ? ` · expires ${new Date(view.credentialExpiresAt).toLocaleDateString()}` : ''}</span>
+            ? ` · expires ${formatDate(view.credentialExpiresAt)}` : ''}</span>
   return <form className="dialog-form plain" id={formId} onSubmit={save}>
     <p className="muted">{view.configured
       ? <>Pull requests from this project go to <a href={view.url ?? undefined} rel="noopener noreferrer" target="_blank">
@@ -1012,7 +1017,11 @@ function StorageSettings({ project, draft, setDraft, saving, saved, observed }: 
   }, [project.id, refresh])
   const usage = value ? storageUsage(value) : null
   const measurement = value?.measurement ?? null
-  const reread = (kind: 'check' | 'measure' | null) => setRefresh(current => ({ attempt: current.attempt + 1, kind }))
+  const focusAfterProbe = useFocusAfter(probing)
+  const reread = (kind: 'check' | 'measure' | null) => {
+    if (kind !== null) focusAfterProbe()
+    setRefresh(current => ({ attempt: current.attempt + 1, kind }))
+  }
   // Both the quota and the SMB credential update the project at the same revision.
   return <fieldset className="dialog-form plain storage-settings" disabled={saving}>
     {project.storageKind === 'local'
@@ -1163,7 +1172,7 @@ function ShareCredential({ project, credential, offline, reread, saved }: {
       : <p className="muted">No credential is stored, so the share cannot be mounted. Enter one to mount it.</p>}
     {draft === null
       ? <div className="dialog-actions"><button className="secondary-button" onClick={begin} type="button">Replace credential</button></div>
-      : <form onSubmit={replace}>
+      : <form onSubmit={event => void keepingFocus(replace)(event)}>
         <fieldset className="dialog-form plain" disabled={busy}>
           <div className="dialog-grid">
             {input('credential.username', 'Username', draft.username, value => ({ ...draft, username: value }), { autoComplete: 'off', autoFocus: true, spellCheck: false })}
@@ -1277,7 +1286,7 @@ function DeleteProject({ project, conversations, reloadConversations, conversati
     <ConfirmButton className="danger-button" confirmLabel="Confirm delete" disabled={busy || conversations === undefined || conversations.status === 'loading'}
       message={count > 0
         ? `Delete “${project.name}” and its ${count === 1 ? 'conversation, with its transcript, branch,' : `${count} conversations, with their transcripts, branches,`} unmerged work and checkpoints, and everything else Harness stores for the project? This cannot be undone.`
-        : `Delete “${project.name}” and everything Harness stores for it? This cannot be undone.`} onConfirm={() => void remove()}>
+        : `Delete “${project.name}” and everything Harness stores for it? This cannot be undone.`} onConfirm={keepFocusInSection(remove)}>
       {busy ? 'Deleting…' : count > 1 ? `Delete project and its ${count} conversations` : count === 1 ? 'Delete project and its conversation' : 'Delete project'}</ConfirmButton>
   </div>
 }

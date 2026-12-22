@@ -153,6 +153,70 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             await f.AssertCache(targetCorrupted ? f.Candidate.Id : f.Target.Id, present: true);
         }
 
+        // An exact duplicate that another page links to is kept: the review is applied again without the deletion. An edit
+        // between the two is a benign race like any other, but the second one's was charged to the window as a failure.
+        [PostgreSqlFact]
+        public async Task AnEditBeforeALinkedDuplicateIsKeptIsNotChargedAsAFailure()
+        {
+            var token = TestContext.Current.CancellationToken;
+            var cs = InstanceScope.ConnectionString!;
+            var config = PostgresTestSupport.Configuration(cs, "wiki-duplicate-race-" + Guid.NewGuid().ToString("N"), "Duplicate race");
+            var owner = await TestDatabase.InitializeAsync(config, token);
+            var agent = Guid.NewGuid();
+            try
+            {
+                await InsertAgent(cs, owner.Id, agent);
+                var wiki = new MemoryWikiStore(cs);
+                await wiki.UpsertAsync(owner.Id, agent, "a/original", "Same subject", "The same facts.", token);
+                await wiki.UpsertAsync(owner.Id, agent, "b/duplicate", "Same subject", "The same facts.", token);
+                await wiki.UpsertAsync(owner.Id, agent, "c/reader", "Reader", "Built on [the facts](wiki:b/duplicate).", token);
+                var registry = new ProviderRegistryStore(config);
+                var provider = Assert.IsType<ProviderConfig>(await registry.GetDefaultEmbeddingAsync(owner.Id, token));
+                var store = new MemoryMaintenanceStore(cs, MaintenanceTestClock.Shared);
+                await store.EnsureDueRunsAsync(token);
+                var coordinator = new MemoryMaintenanceCoordinator(store, registry, new([new RepairEmbeddingPlugin(provider.Type)]),
+                    NullLogger<MemoryMaintenanceCoordinator>.Instance);
+                await using var connection = new NpgsqlConnection(cs);
+                await connection.OpenAsync(token);
+                for (var quantum = 0; (long)(await LockOrderAssertions.ScalarAsync(connection, $"""
+                    SELECT count(*) FROM memory_consolidation_page_state WHERE agent_id='{agent}' AND embedding IS NOT NULL
+                    """))! < 3; quantum++)
+                {
+                    Assert.True(quantum < 10);
+                    Assert.True((await coordinator.ProcessOneAsync(token)).Claimed);
+                }
+
+                // The page lock's queue: this holder, the review that would delete, the edit, then the review that keeps.
+                Task review, edit;
+                await using (var holder = await connection.BeginTransactionAsync(token))
+                {
+                    await MemoryWikiEditorial.AcquireAsync(connection, holder, owner.Id, agent, token);
+                    review = await LockOrderAssertions.StartBlockedAsync(cs, connection.ProcessID, () => coordinator.ProcessOneAsync(token));
+                    edit = wiki.UpsertAsync(owner.Id, agent, "b/duplicate", "Same subject", "The same facts, and one more.", token);
+                    await using var monitor = new NpgsqlConnection(cs);
+                    await monitor.OpenAsync(token);
+                    while ((long)(await LockOrderAssertions.ScalarAsync(monitor, $"""
+                        SELECT count(*) FROM pg_stat_activity WHERE {connection.ProcessID} = ANY(pg_blocking_pids(pid))
+                        """))! < 2)
+                    {
+                        Assert.False(edit.IsCompleted);
+                        await Task.Delay(20, token);
+                    }
+                    await holder.CommitAsync(token);
+                }
+                await edit.WaitAsync(TimeSpan.FromSeconds(30), token);
+                await review.WaitAsync(TimeSpan.FromSeconds(30), token);
+                Assert.Equal("pending|0|", await LockOrderAssertions.ScalarAsync(connection, $"""
+                    SELECT status || '|' || attempts || '|' || COALESCE(last_error, '') FROM memory_maintenance_runs WHERE agent_id='{agent}'
+                    """));
+                Assert.NotNull(await wiki.GetAsync(owner.Id, agent, "b/duplicate", token));
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(cs, owner.Id);
+            }
+        }
+
         [PostgreSqlTheory]
         [InlineData("source")]
         [InlineData("provider")]

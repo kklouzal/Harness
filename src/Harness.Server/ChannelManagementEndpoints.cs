@@ -1473,13 +1473,21 @@ internal static partial class ChannelManagementEndpoints
         await using var ownerDb = await BeginOwnerAsync(configuration, identity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
+        // Owner, then account, then binding, as in ApplyBindingUpdateAsync: native fact writers and routing lock the account
+        // before its bindings, so taking the binding first could deadlock with them.
+        if (!await LockBindingOwnerAsync(connection, transaction, identity.User.Id, cancellationToken))
+            return ApiErrors.NotFound("channel binding");
+        await using (var account = new NpgsqlCommand(
+            "SELECT id FROM channel_accounts WHERE id=@account FOR UPDATE", connection, transaction))
+        {
+            account.Parameters.AddWithValue("account", binding.Account.Id);
+            if (await account.ExecuteScalarAsync(cancellationToken) is null) return ApiErrors.NotFound("channel binding");
+        }
         await using (var read = new NpgsqlCommand("""
-            SELECT b.channel_mode, b.native_scope_id, b.native_conversation_id
-            FROM channel_bindings b
-            INNER JOIN channel_accounts a
-              ON a.id=b.account_id
-            WHERE b.id=@binding_id AND b.owner_user_id=@owner_user_id
-            FOR UPDATE OF b, a;
+            SELECT channel_mode, native_scope_id, native_conversation_id
+            FROM channel_bindings
+            WHERE id=@binding_id AND owner_user_id=@owner_user_id
+            FOR UPDATE;
             """, connection, transaction))
         {
             read.Parameters.AddWithValue("binding_id", bindingId);

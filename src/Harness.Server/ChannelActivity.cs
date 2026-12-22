@@ -317,7 +317,20 @@ internal sealed class ChannelActivityWorker(
     private async Task<IReadOnlyList<ChannelActivityProjection>> ReadProjectionsAsync(
         CancellationToken cancellationToken)
     {
+        // Settled events are never deleted, so this pass, which runs at least once a second, starts from the few that can
+        // still show or need something: an active run, a reply not yet sent, or a reaction to clear. A finished run whose
+        // reply is not there yet needs no reaction of its own; one it already shows stays until the reply is sent.
         const string sql = """
+            WITH candidate AS (
+                SELECT r.channel_origin_event_id AS id FROM runs r
+                WHERE r.owner_user_id=@owner AND r.status IN ('queued','running') AND r.channel_origin_event_id IS NOT NULL
+                UNION
+                SELECT o.source_event_id FROM channel_outbox o
+                WHERE o.owner_user_id=@owner AND o.status IN ('queued','sending') AND o.source_run_id IS NOT NULL
+                UNION
+                SELECT pending.id FROM channel_inbound_events pending
+                WHERE pending.owner_user_id=@owner AND pending.activity_reaction_cleanup_required
+            )
             SELECT e.id, projection.id,
                    a.id, a.state_namespace, a.type, a.configuration::text,
                    e.conversation_kind, e.native_scope_id,
@@ -327,7 +340,9 @@ internal sealed class ChannelActivityWorker(
                    COALESCE(projection.has_active_tools, FALSE),
                    COALESCE(projection.is_compacting, FALSE),
                    projection.delivery_status
-            FROM channel_inbound_events e
+            FROM candidate
+            INNER JOIN channel_inbound_events e
+              ON e.id=candidate.id
             INNER JOIN channel_accounts a
               ON a.id=e.account_id
             LEFT JOIN LATERAL (
@@ -370,9 +385,7 @@ internal sealed class ChannelActivityWorker(
               AND ((e.status='admitted' AND projection.id IS NOT NULL
                     AND (projection.status IN ('queued','running')
                          OR e.activity_reaction_cleanup_required
-                         OR projection.delivery_status IN ('queued','sending')
-                         OR (projection.status IN ('succeeded','failed')
-                             AND projection.delivery_status IS NULL)))
+                         OR projection.delivery_status IN ('queued','sending')))
                    OR (e.status IN ('ignored','failed')
                        AND e.activity_reaction_cleanup_required))
               AND a.enabled

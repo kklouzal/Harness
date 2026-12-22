@@ -56,6 +56,23 @@ public sealed class PlaywrightPageUsabilityTests : IDisposable
         Assert.Null(succeeded.Error);
     }
 
+    [Fact]
+    public void TextCutInsideAnEmojiStillReachesTheModel()
+    {
+        // innerText.slice(0, n): the CLI prints the evaluated value as JSON inside its own JSON.
+        var evaluated = JsonSerializer.Serialize(new { result = """{"cut":"Sale \ud83d","whole":"\ud83d\ude00","path":"C:\\ud83d"}""" });
+        var page = JsonSerializer.SerializeToElement(PlaywrightPageTool.ToProviderPayload(
+            PlaywrightPageRunner.Interpret("evaluate", "default", "conversation-0123", 0, evaluated, ""))).GetProperty("result");
+        Assert.Equal("Sale \uFFFD", page.GetProperty("cut").GetString());
+        Assert.Equal("\U0001F600", page.GetProperty("whole").GetString());
+        Assert.Equal("""C:\ud83d""", page.GetProperty("path").GetString());
+
+        var failed = PlaywrightPageRunner.Interpret("click", "default", "conversation-0123", 1, """{"isError":true,"error":"No \ude00\ud83d button"}""", "");
+        Assert.Equal("No \uFFFD\uFFFD button", failed.Error);
+        const string intact = """{"a":"\\\\","b":"\u00e9 \ud83d\ude00"}""";
+        Assert.Equal(intact, JsonEscapes.RepairSurrogates(intact));
+    }
+
     [Theory]
     [InlineData("{\"action\":\"goto\",\"url\":\"http://127.0.0.1:8944/game.html\"}", "goto")]
     [InlineData("{\"action\":\"tab_new\",\"url\":\"https://example.com/\"}", "tab_new")]

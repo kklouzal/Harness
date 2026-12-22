@@ -131,13 +131,15 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 {
                     var ids = new[] { Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid() }.Order().ToArray();
                     for (var index = ids.Length - 1; index >= 0; index--)
+                        // The middle one is a scheduled job's message, which names its run in another column and has no event.
                         await LockOrderExecuteAsync(cs, $"""
                             {LockOrderEventSql}
                             INSERT INTO runs (id, owner_user_id, conversation_id, status, completed_at)
                                 VALUES (@run, @owner, @conversation, 'succeeded', clock_timestamp());
-                            INSERT INTO channel_outbox (id, owner_user_id, account_id, source_event_id, source_run_id, conversation_kind,
+                            INSERT INTO channel_outbox (id, owner_user_id, account_id, {(index == 1
+                                ? "binding_id, source_cron_run_id" : "source_event_id, source_run_id")}, conversation_kind,
                                     native_scope_id, native_conversation_id, content, presentation_pending, status, last_error)
-                                VALUES (@id, @owner, @account, @event, @run, 'group', 'server', 'lock-order', 'Reply', FALSE,
+                                VALUES (@id, @owner, @account, {(index == 1 ? "@binding" : "@event")}, @run, 'group', 'server', 'lock-order', 'Reply', FALSE,
                                     'failed', 'Not sent.');
                             """, ("event", Guid.NewGuid()), ("owner", owner), ("account", account), ("binding", binding),
                             ("generation", 0L), ("run", Guid.NewGuid()), ("conversation", conversation), ("id", ids[index]));

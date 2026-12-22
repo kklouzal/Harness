@@ -2356,13 +2356,13 @@ public sealed partial class RunWorkerPostgreSqlTests
                             "cron_list", "cron_edit", "yield_until", "ask_user", "subagent"
                         },
                         request.Tools!.Select(tool => tool.Name));
-                    Assert.NotNull(request.ToolCallback);
+                    Assert.NotNull(request.OrderedToolCallback);
 
                     async Task Invoke(string id, string name, object arguments)
                     {
-                        var result = await request.ToolCallback!(
+                        var result = await request.OrderedToolCallback!(new(
                             new HarnessToolCall(
-                                id, name, JsonSerializer.Serialize(arguments)),
+                                id, name, JsonSerializer.Serialize(arguments)), []),
                             cancellationToken);
                         callbackResults.Add((id, result));
                     }
@@ -2540,11 +2540,11 @@ public sealed partial class RunWorkerPostgreSqlTests
                 var executor = new DelegateTurnExecutor(async (_, request, _) =>
                 {
                     using var cancellation = new CancellationTokenSource();
-                    var callback = request.ToolCallback!(
+                    var callback = request.OrderedToolCallback!(new(
                         new HarnessToolCall(
                             "native-cancelled",
                             ExecTool.Name,
-                            JsonSerializer.Serialize(new { command = "sleep 30" })),
+                            JsonSerializer.Serialize(new { command = "sleep 30" })), []),
                         cancellation.Token);
                     await TestWait.UntilAsync(async () =>
                     {
@@ -2605,11 +2605,11 @@ public sealed partial class RunWorkerPostgreSqlTests
                 {
                     // Cancelled once the tool has started, so what is tested is a started tool's cancellation.
                     using var cancellation = new CancellationTokenSource();
-                    var callback = request.ToolCallback!(
+                    var callback = request.OrderedToolCallback!(new(
                         new HarnessToolCall(
                             "native-cancelled",
                             ExecTool.Name,
-                            JsonSerializer.Serialize(new { command = "sleep 30" })),
+                            JsonSerializer.Serialize(new { command = "sleep 30" })), []),
                         cancellation.Token);
                     await TestWait.UntilAsync(async () =>
                     {

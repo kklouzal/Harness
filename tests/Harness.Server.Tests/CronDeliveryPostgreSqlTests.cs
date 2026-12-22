@@ -111,6 +111,20 @@ public sealed class CronDeliveryPostgreSqlTests
             Assert.Equal(CronDelivery.Outcome.Deferred, await f.DeliverAsync());
             Assert.Null((await f.DecisionAsync(run)).Delivery);
             await ExecuteAsync(f.Cs, "UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@run", ("run", busy));
+            // Rewound and not yet continued: a notice run now would end the redo, and the next message would hide the notice.
+            await ExecuteAsync(f.Cs, """
+                INSERT INTO projects(id,owner_user_id,name,default_branch,state,main_commit) VALUES(@project,@owner,'Rewound','main','ready',@sha);
+                INSERT INTO project_branches(conversation_id,project_id,owner_user_id,agent_id,branch_name,base_commit,worktree_state)
+                    VALUES(@conversation,@project,@owner,@agent,'harness/rewound',@sha,'present');
+                INSERT INTO coding_conversations(conversation_id,owner_user_id,project_id) VALUES(@conversation,@owner,@project);
+                INSERT INTO coding_checkpoints(id,conversation_id,sequence,kind,run_id,commit_sha,tree_sha) VALUES(@checkpoint,@conversation,1,'turn',@creating,@sha,@sha);
+                INSERT INTO coding_rewinds(id,conversation_id,checkpoint_id,scope,origin,target_run_id,safety_ref,safety_commit,previous_tip,restored_paths,state)
+                    VALUES(gen_random_uuid(),@conversation,@checkpoint,'files_and_conversation','user',@creating,'refs/harness/safety/a/b',@sha,@sha,1,'pending');
+                """, ("project", Guid.NewGuid()), ("owner", f.Owner), ("agent", f.Agent), ("conversation", conversation), ("creating", creating),
+                ("checkpoint", Guid.NewGuid()), ("sha", new string('a', 40)));
+            Assert.Equal(CronDelivery.Outcome.Deferred, await f.DeliverAsync());
+            await ExecuteAsync(f.Cs, "UPDATE coding_rewinds SET state='redone', settled_at=clock_timestamp() WHERE conversation_id=@conversation",
+                ("conversation", conversation));
 
             Assert.Equal(CronDelivery.Outcome.Decided, await f.DeliverAsync());
             Assert.Equal(("delivered", "Shown in the conversation that created this job."), await f.DecisionAsync(run));
@@ -624,10 +638,18 @@ public sealed class CronDeliveryPostgreSqlTests
             var weekend = (await f.Store.UpdateAsync(f.Owner, job.Id, kept.Revision,
                 f.Input(kept.Prompt) with { LocalTime = new TimeOnly(18, 30), Weekdays = 96, CalendarSet = true }, monday, token)).Job!;
             Assert.Equal(new DateTime(2026, 11, 14, 23, 30, 0, DateTimeKind.Utc), weekend.NextRunAt);
+            // A calendar sets its own next run, also when the edit names no schedule and so keeps it.
+            var chosen = await f.Store.UpdateAsync(f.Owner, job.Id, weekend.Revision, f.Input(kept.Prompt) with { NextRunAt = monday.AddDays(1) }, monday, token);
+            Assert.Equal((CronMutationStatus.Invalid, CronJobStore.CalendarNextRunError), (chosen.Status, chosen.Error));
             var interval = (await f.Store.UpdateAsync(f.Owner, job.Id, weekend.Revision, f.Input(kept.Prompt) with { CalendarSet = true }, monday, token)).Job!;
             Assert.Null(interval.LocalTime);
             Assert.Null(interval.Weekdays);
             Assert.Equal(monday.AddSeconds(3_600), interval.NextRunAt);
+
+            // An interval job keeps its anchor across a pause: resumed off its cadence, it runs at the next time on it.
+            Assert.Equal(CronMutationStatus.Succeeded, await f.Store.SetPausedAsync(f.Owner, job.Id, true, monday, token));
+            Assert.Equal(CronMutationStatus.Succeeded, await f.Store.SetPausedAsync(f.Owner, job.Id, false, monday.AddSeconds(3_600 * 5 + 900), token));
+            Assert.Equal(monday.AddSeconds(3_600 * 6), (await f.Store.GetAsync(f.Owner, job.Id, token))!.NextRunAt);
         }
         finally
         {

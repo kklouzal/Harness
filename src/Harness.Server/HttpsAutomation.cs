@@ -99,7 +99,7 @@ internal sealed record HttpsAutomationSettings(
 
     private static bool IsDnsLabel(string value) =>
         value.Length is >= 1 and <= 63
-        && Regex.IsMatch(value, "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$", RegexOptions.CultureInvariant);
+        && Regex.IsMatch(value, "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\\z", RegexOptions.CultureInvariant);
 }
 
 internal sealed record HttpsAutomationStatus(
@@ -228,7 +228,7 @@ internal sealed class KubernetesHttpsAutomation(
             var instance = await state.GetInstanceAsync(cancellationToken);
             // Against the name it will have, so saving only the browser hostname cannot collide either.
             if ((normalizedCompanion.Specified ? normalizedCompanion.Hostname : instance.CompanionHostname) == normalizedHostname)
-                throw new ArgumentException("The companion hostname must differ from the browser hostname: only the proxy behind its address has a client-certificate listener.", nameof(companion));
+                throw new ArgumentException("The companion hostname must differ from the browser hostname: only the proxy behind its address has a client-certificate listener.");
             var generation = instance.TrustGeneration;
             // Generation 1 is the only one the server may create. After a cutover a PUT must not
             // recreate a superseded root, and the admission policy would refuse any later one.
@@ -483,12 +483,12 @@ internal sealed class KubernetesHttpsAutomation(
             document?.Generations.Select(item => item.Generation).ToArray() ?? []);
     }
 
-    internal static string NormalizeHostname(string hostname)
+    /// <summary>The ASCII name; its refusals are shown to the person as they are, so they carry no parameter name.</summary>
+    internal static string NormalizeHostname(string? hostname)
     {
-        ArgumentNullException.ThrowIfNull(hostname);
-        var value = hostname.Trim().TrimEnd('.');
+        var value = (hostname ?? "").Trim().TrimEnd('.');
         if (value.Length is < 1 or > 253 || value.Contains('*', StringComparison.Ordinal))
-            throw new ArgumentException("Enter a DNS hostname without a scheme, port, path, or wildcard.", nameof(hostname));
+            throw new ArgumentException("Enter a DNS hostname without a scheme, port, path, or wildcard.");
 
         string ascii;
         try
@@ -497,7 +497,7 @@ internal sealed class KubernetesHttpsAutomation(
         }
         catch (ArgumentException exception)
         {
-            throw new ArgumentException("Enter a valid DNS hostname.", nameof(hostname), exception);
+            throw new ArgumentException("Enter a valid DNS hostname.", exception);
         }
 
         if (Uri.CheckHostName(ascii) != UriHostNameType.Dns
@@ -508,7 +508,7 @@ internal sealed class KubernetesHttpsAutomation(
                     "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$",
                     RegexOptions.CultureInvariant)))
         {
-            throw new ArgumentException("Enter a valid DNS hostname without a scheme, port, path, or wildcard.", nameof(hostname));
+            throw new ArgumentException("Enter a valid DNS hostname without a scheme, port, path, or wildcard.");
         }
         return ascii;
     }

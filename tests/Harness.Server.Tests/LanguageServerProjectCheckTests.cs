@@ -140,7 +140,7 @@ public sealed class LanguageServerProjectCheckTests : IAsyncDisposable
         Assert.Equal("ok", reply.Packs.Single(result => result.Check == "build").Status);
 
         reply = await runner.RunAsync(Root(), ["fake"], ["readme.md"], TimeSpan.FromSeconds(60), Token);
-        Assert.All(reply.Packs, result => Assert.Equal("skipped", result.Status));
+        Assert.All(reply.Packs, result => Assert.Equal(("skipped", null), (result.Status, result.AnalyzedFiles)));
 
         // Only deleted files: nothing to run, and the view clears exactly those paths.
         reply = await runner.RunAsync(Root(), ["fake"], ["gone.fake"], TimeSpan.FromSeconds(60), Token);
@@ -153,6 +153,11 @@ public sealed class LanguageServerProjectCheckTests : IAsyncDisposable
         lint = reply.Packs.Single(result => result.Check == "lint");
         Assert.Null(lint.ScopedPaths);
         Assert.Equal(2, lint.Items.Count);
+
+        // The marker is gone: the checks do not apply any more, which is not "no changed file concerns them".
+        File.Delete(Path.Combine(_layout.Worktree, "fake.toml"));
+        reply = await runner.RunAsync(Root(), ["fake"], ["fake.toml"], TimeSpan.FromSeconds(60), Token);
+        Assert.All(reply.Packs, result => Assert.Equal(("skipped", 0), (result.Status, result.AnalyzedFiles)));
     }
 
     [Fact]
@@ -221,6 +226,13 @@ public sealed class LanguageServerProjectCheckTests : IAsyncDisposable
         Assert.Equal("failed", reply.Packs[1].Status);
         Assert.Contains("exited with 3", reply.Packs[1].Message);
         Assert.Contains("fake check could not run", reply.Packs[1].Message);
+
+        // tsc prints what stopped it on standard output.
+        manifest["project_checks"] = new JsonArray(Check("misconfigured", "project", ["fail-on-stdout"]));
+        runtime.Publish(manifest);
+        var misconfigured = Assert.Single((await new LanguageProjectCheckRunner(runtime.Manager).RunAsync(Root(), ["fake"], null,
+            TimeSpan.FromSeconds(60), Token)).Packs);
+        Assert.Equal(("failed", "fake misconfigured exited with 2: error: no input files"), (misconfigured.Status, misconfigured.Message));
 
         manifest["project_checks"] = new JsonArray(Check("hungry", "project", ["allocate", "400"]));
         runtime.Publish(manifest);

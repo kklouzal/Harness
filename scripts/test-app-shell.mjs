@@ -470,8 +470,13 @@ try {
         agents = agents.filter((agent) => agent.id !== agentMatch[1])
         return route.fulfill({ status: 204 })
       }
-      if (p === `/api/agents/${agentA}/conversations`) return json((state.agentAConversations ?? [conversation(alpha, agentA, 'Alpha conversation'), conversation(empty, agentA, 'Empty conversation')])
-        .map(value => channels?.chatModels[value.id] ? { ...value, selectedModel: channels.chatModels[value.id] } : value))
+      if (p === `/api/agents/${agentA}/conversations`) {
+        const listed = (state.agentAConversations ?? [conversation(alpha, agentA, 'Alpha conversation'), conversation(empty, agentA, 'Empty conversation')])
+          .map(value => channels?.chatModels[value.id] ? { ...value, selectedModel: channels.chatModels[value.id] } : value)
+        // A read answered late still carries what the list was when it was asked.
+        await state.listGate
+        return json(listed)
+      }
       if (p === `/api/agents/${agentB}/conversations`) return json([conversation(beta, agentB, 'Beta conversation')])
       if (p === `/api/agents/${agentC}/conversations`) return json([])
       if (/\/memory-wiki\/maintenance$/.test(p)) return state.maintenanceFails ? json({ error: 'Controlled status failure' }, 503) : json(maintenance)
@@ -587,6 +592,8 @@ try {
         if (match && ['POST', 'PUT'].includes(request.method())) {
           const body = request.postDataJSON(), previous = channels.bindings.find((binding) => binding.id === match[1]) ?? channels.bindings[0]
           const owner = channels.accounts.find(item => item.id === body.accountId)
+          if (match[1] && body.expectedRevision !== previous.revision)
+            return json({ error: 'Channel binding changed since it was loaded. Refresh and try again.' }, 409)
           channels.writes.push({ method: request.method(), body })
           const saved = { ...previous, ...body, id: match[1] ?? uuid(805), accountName: owner.name,
             agentName: agents.find(agent => agent.id === body.agentId)?.name, selectedModel: body.model,
@@ -911,7 +918,7 @@ try {
       await status.getByRole('heading', { name: 'Memory status' }).waitFor()
       await status.getByText('The latest run failed: provider could not measure or admit the context.', { exact: false }).waitFor()
       assert.equal(await status.getByText('context_unavailable', { exact: false }).count(), 0)
-      assert.equal(await statusRow.getAttribute('aria-current'), 'page')
+      assert.equal(await statusRow.getAttribute('aria-current'), 'true')
     })
 
     await check('a curation requeue acknowledgement survives a failing status refresh', async () => {
@@ -2272,6 +2279,14 @@ try {
       assert.equal(await authCard.getByText('ABCD-1234', { exact: true }).count(), 0)
       assert.deepEqual(state.errors, [])
     })
+    await check(`returning to the providers after a ${outcome.status} sign-in reads them without waking the native client`, async () => {
+      const refreshes = requested(/^\/api\/account\/providers\/codex\/refresh$/).length, reads = requested(/^\/api\/account\/providers$/).length
+      await page.getByRole('button', { name: /^Profile and security/ }).click()
+      await page.getByRole('button', { name: /^Providers/ }).click()
+      while (requested(/^\/api\/account\/providers$/).length === reads) await page.waitForTimeout(20)
+      await page.waitForTimeout(200)
+      assert.equal(requested(/^\/api\/account\/providers\/codex\/refresh$/).length, refreshes)
+    })
     await context.close()
   })
 
@@ -2627,6 +2642,44 @@ try {
         assert.equal(channels.writes[0].body.allowedUsers.find(user => user.nativeUserId === 'outside-disabled').enabled, false)
         assert.equal(await page.locator('#channel-binding-panel').isVisible(), false)
       } finally { release() }
+    })
+    await check('a binding changed elsewhere keeps the typed edits, saves after Refresh bindings and returns focus', async () => {
+      const writes = channels.writes.length, name = page.getByLabel('Display name', { exact: true })
+      const focused = (label) => page.waitForFunction((label) => (document.activeElement?.getAttribute('aria-label')
+        ?? document.activeElement?.textContent) === label, label)
+      await page.getByRole('button', { name: 'Edit Edited room', exact: true }).focus()
+      await page.keyboard.press('Enter')
+      await name.fill('Renamed room')
+      // A /new in the channel: the server counts it as a revision of the binding.
+      channels.bindings = channels.bindings.map(binding => binding.id === uuid(801) ? { ...binding, revision: binding.revision + 1 } : binding)
+      await page.getByRole('button', { name: 'Save binding', exact: true }).focus()
+      await page.keyboard.press('Enter')
+      await page.getByRole('alert').filter({ hasText: 'Channel binding changed since it was loaded.' }).waitFor()
+      await focused('Save binding')
+      await page.getByRole('button', { name: 'Refresh bindings', exact: true }).focus()
+      await page.keyboard.press('Enter')
+      await page.getByRole('status').filter({ hasText: 'This binding changed after you opened it.' }).waitFor()
+      await focused('Refresh bindings')
+      assert.equal(await name.inputValue(), 'Renamed room')
+      await page.getByRole('button', { name: 'Save binding', exact: true }).focus()
+      await page.keyboard.press('Enter')
+      await page.getByRole('status').filter({ hasText: 'Channel binding updated.' }).waitFor()
+      assert.equal(channels.writes.length, writes + 1)
+      assert.equal(channels.writes.at(-1).body.displayName, 'Renamed room')
+      // The save disabled the button it was made from and closed the form: focus is on the button that opened it.
+      await focused('Edit Renamed room')
+      // An access switch is disabled while its write runs and has the focus again afterwards.
+      const access = page.getByRole('checkbox', { name: 'Allow Speaker', exact: true })
+      await access.focus()
+      await page.keyboard.press('Space')
+      await page.getByRole('status').filter({ hasText: 'Binding access updated.' }).waitFor()
+      await focused('Allow Speaker')
+      await page.keyboard.press('Space')
+      await page.waitForFunction(() => document.querySelector('[aria-label="Allow Speaker"]').checked)
+      await page.getByRole('button', { name: 'Edit Renamed room', exact: true }).click()
+      await name.fill('Edited room')
+      await page.getByRole('button', { name: 'Save binding', exact: true }).click()
+      await page.getByRole('button', { name: 'Edit Edited room', exact: true }).waitFor()
     })
     await check('new binding drafts retain their selected account across refresh and page changes', async () => {
       const creates = state.requests.filter(request => request.method === 'POST' && request.path === '/api/channel-bindings').length
@@ -3210,11 +3263,22 @@ try {
       assert.equal(requested(new RegExp(`/api/agents/${agentC}/memory-wiki/directory`)).length, gammaReads)
       assert.equal(requested(new RegExp(`/api/agents/${agentB}/memory-wiki/directory`)).length, betaReads + 1, 'returning refreshes the listing')
     })
+    await check('on a phone the back control goes to the open Wiki page in the list', async () => {
+      await page.setViewportSize({ width: 360, height: 800 })
+      const frame = page.locator('.workspace-frame[data-view="memory-wiki"]')
+      const switcher = frame.locator(':scope > .workspace-pane-switch > button')
+      if (await frame.getAttribute('data-pane') === 'rail') await switcher.click()
+      await switcher.click()
+      await page.waitForFunction(() => document.activeElement?.textContent?.startsWith('Beta second'))
+      await page.keyboard.press('Enter')
+      await article('Beta second').waitFor()
+      await page.setViewportSize({ width: 1400, height: 1000 })
+    })
     await check('the open Wiki page survives Refresh, and each agent returns to its own page, also after a reload', async () => {
       await page.getByRole('button', { name: 'Refresh pages', exact: true }).click()
       await page.waitForFunction(() => !document.querySelector('.wiki-topic-navigator[aria-busy="true"]'))
       await article('Beta second').waitFor()
-      assert.match(await page.locator('.wiki-topic-page button[aria-current="page"]').textContent(), /^Beta second/)
+      assert.match(await page.locator('.wiki-topic-page button[aria-current="true"]').textContent(), /^Beta second/)
       await page.locator('#wiki-agent').selectOption(agentA)
       await article('Alpha second').waitFor()
       await page.reload()
@@ -4816,6 +4880,10 @@ try {
       assert.equal(listReads(), reads + 1)
       assert.equal(await page.locator('[data-transcript-key]').count(), rows)
       assert.equal(await page.locator('#message').inputValue(), 'An unsent draft')
+      // The title editor follows the rename: nothing here is an unsaved edit.
+      const titleEditor = page.locator('.conversation-controls', { hasText: 'Manage selected' })
+      assert.equal(await titleEditor.locator('input').inputValue(), 'Renamed elsewhere')
+      assert.equal(await titleEditor.getByText('Reset title').count(), 0)
       // The conversation made elsewhere is dated, so it leads; the ones without a time follow.
       assert.equal((await railTitles())[0], 'Made on the phone', JSON.stringify(await railTitles()))
 
@@ -4842,12 +4910,80 @@ try {
       await page.getByRole('button', { name: 'Empty conversation' }).waitFor()
       await page.waitForFunction(() => ![...document.querySelectorAll('button')].some((button) => button.textContent.trim() === 'Made on the phone'))
       assert.equal(await page.locator('[data-transcript-key]').count(), rows)
+      // ... an edit of the title is kept when the title changes elsewhere ...
+      await titleEditor.locator('summary').click()
+      await titleEditor.locator('input').fill('Being renamed here')
+      state.agentAConversations = [conversation(alpha, agentA, 'Renamed again elsewhere'), conversation(empty, agentA, 'Empty conversation')]
+      await changed([alpha, 'changed'])
+      await page.getByRole('button', { name: 'Renamed again elsewhere' }).first().waitFor()
+      assert.equal(await titleEditor.locator('input').inputValue(), 'Being renamed here')
+      await titleEditor.getByRole('button', { name: 'Reset title' }).click()
+      assert.equal(await titleEditor.locator('input').inputValue(), 'Renamed again elsewhere')
       // ... and the shown one moves the chat to its neighbour, as its own Delete does.
       await changed([alpha, 'deleted'])
       await page.getByText('No messages yet').first().waitFor()
-      assert.equal(await page.getByRole('button', { name: 'Renamed elsewhere' }).count(), 0)
+      assert.equal(await page.getByRole('button', { name: 'Renamed again elsewhere' }).count(), 0)
       assert.deepEqual(state.errors, [])
     })
+    await context.close()
+  })
+
+  // A change announced while the list is read, or made before the change stream first opens, is not lost.
+  sections.add(async () => {
+    const { context, page, state } = await open()
+    const notifications = '/api/notifications/events/v2'
+    const row = (name) => page.getByRole('button', { name, exact: true })
+    await check('a conversation deleted while the list is being read does not stay in it', async () => {
+      const gate = Promise.withResolvers()
+      state.listGate = gate.promise
+      const listed = page.waitForRequest((request) => new URL(request.url()).pathname === `/api/agents/${agentA}/conversations`)
+      await page.goto(origin)
+      await listed
+      await page.waitForFunction((match) => { try { window.__emit(match, 'fixture-probe', {}); return true } catch { return false } }, notifications)
+      state.agentAConversations = [conversation(alpha, agentA, 'Alpha conversation')]
+      await page.evaluate(([match, data]) => window.__emit(match, 'conversations-changed', data),
+        [notifications, { agentId: agentA, conversationId: empty, change: 'deleted' }])
+      gate.resolve()
+      state.listGate = null
+      await row('Alpha conversation').first().waitFor()
+      await row('Empty conversation').waitFor({ state: 'detached' })
+      assert.equal(await row('Empty conversation').count(), 0)
+    })
+    await check('a change made before the change stream first opened is read once it opens', async () => {
+      await page.addInitScript((match) => {
+        const fetch = window.fetch
+        let refused = false
+        const opens = new Promise((resolve) => { window.__openChangeStream = resolve })
+        window.fetch = (input, init) => {
+          if (!String(input).includes(match)) return fetch(input, init)
+          if (refused) return opens.then(() => fetch(input, init))
+          refused = true
+          return Promise.reject(new TypeError('Fixture stream refused'))
+        }
+      }, notifications)
+      await page.reload()
+      await row('Alpha conversation').first().waitFor()
+      state.agentAConversations = [conversation(alpha, agentA, 'Alpha conversation'), conversation(uuid(14), agentA, 'Made on the phone')]
+      await page.evaluate(() => window.__openChangeStream())
+      await row('Made on the phone').waitFor()
+    })
+    await check('a notification is announced when it arrives, and dismissing it does not announce an older one again', async () => {
+      const spoken = () => page.evaluate(() => document.querySelector('[aria-live="polite"][aria-atomic="true"].visually-hidden').textContent)
+      const notify = (id, conversationTitle) => page.evaluate(([match, data]) => window.__emit(match, 'notification', data), [notifications, { id,
+        kind: 'needs_input', conversationId: beta, agentId: agentB, runId: null, questionExecutionId: uuid(15), conversationTitle, agentName: 'Beta agent', createdAt: stamp(3) }])
+      const toasts = page.getByRole('complementary', { name: 'Notifications' })
+      await notify(50, 'The older one')
+      await toasts.getByText('The older one').waitFor()
+      assert.match(await spoken(), /The older one/)
+      await notify(51, 'The newer one')
+      await toasts.getByText('The newer one').waitFor()
+      assert.match(await spoken(), /The newer one/)
+      await toasts.getByRole('button', { name: 'Dismiss notification for The newer one' }).click()
+      await toasts.getByText('The newer one').waitFor({ state: 'detached' })
+      assert.equal(await toasts.getByText('The older one').count(), 1)
+      assert.equal(await spoken(), '')
+    })
+    await check('no unexpected requests or page errors (list changes)', () => assert.deepEqual(state.errors, []))
     await context.close()
   })
 

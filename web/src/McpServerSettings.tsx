@@ -57,11 +57,12 @@ import {
 } from './mcpRegistry.ts'
 import { KeyboardScrollable } from './messageBody.ts'
 import { openAccountMcpServers } from './accountPanelLink.ts'
-import { McpOAuthCallbackDialog, McpSignInWaiting, mcpSignInFailureText, startMcpOAuthSignIn, type McpSignInFlow } from './McpOAuthSignIn.tsx'
+import { McpOAuthCallbackDialog, McpSignInWaiting, mcpSignInFailureText, mcpSignInStored, startMcpOAuthSignIn, type McpSignInFlow } from './McpOAuthSignIn.tsx'
 import { FileDiffView } from './ToolCallDetails.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
-import { formatDateTime } from './dateTime.ts'
+import { formatDate, formatDateTime } from './dateTime.ts'
+import { catchDroppedFocus, keepFocusInSection, keepingFocus } from './focusRestore.ts'
 
 export type McpRegistryView = { count: number; rail: ReactNode; detail: ReactNode; title: string; description: string }
 type Selection = { kind: 'none' } | { kind: 'add' } | { kind: 'server'; id: string }
@@ -198,13 +199,15 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
     if (!flowSettled) return
     setFlow(null)
     setPasting(null)
-    if (flowServer === null) return
-    if (flowServer.status === 'connected') {
+    if (flow === null || flowServer === null) return
+    const stored = mcpSignInStored(flow, flowServer)
+    if (stored && flowServer.status === 'connected') {
       setNotice(`${flowServer.name}: signed in and connected.`); setError(null)
       // The sign-in published the server's whole listing.
       void loadTools(flowServer.id)
       void loadPrompts(flowServer.id)
     } else if (!flowServer.oauth?.signedIn) setError(`${flowServer.name}: sign-in did not finish${flowServer.lastError ? `: ${flowServer.lastError}` : '.'}`)
+    else if (!stored) setError(`${flowServer.name}: the new sign-in did not finish. The earlier sign-in is kept.`)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [flowSettled])
 
@@ -220,9 +223,12 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
       ? { ...current, loading: false, error: null, tools: current.tools.map(item => item.name === tool.name ? tool : item) } : current)
   }
 
-  /** One registry mutation at a time; the result is shown as the page's notice or error. */
-  async function mutate<T>(key: string, action: (signal: AbortSignal) => Promise<T>, success: (value: T) => string | null,
-    failed: (failure: unknown) => string | null): Promise<T | null> {
+  /**
+   * One registry mutation at a time; the result is shown as the page's notice or error. The controls are disabled
+   * while it runs, so the keyboard focus returns to the one that started it, or stays in its section.
+   */
+  const mutate = <T,>(key: string, action: (signal: AbortSignal) => Promise<T>, success: (value: T) => string | null,
+    failed: (failure: unknown) => string | null): Promise<T | null> => keepingFocus(async () => {
     const signal = lifetime.current?.signal
     if (!signal) return null
     // The controls are disabled while a change runs, but a second action can arrive before that renders; say why
@@ -244,7 +250,7 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
     } finally {
       if (!signal.aborted) { busyRef.current = false; setBusy(null) }
     }
-  }
+  }, { preventScroll: true, formField: false })()
 
   /** Resolves with the saved server; rejects with the failure, which the form shows at the field the server named. */
   async function saveServer(draft: McpServerDraft, saved: McpServer | null): Promise<McpServer> {
@@ -418,7 +424,7 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
     {loadError && servers !== null && <p className="error" role="alert">Servers could not be refreshed: {loadError}</p>}
     {messages}
     {selection.kind === 'none' && <McpIntroduction servers={servers} loading={loading} onAdd={() => choose({ kind: 'add' })}
-      onReload={() => void loadServers(undefined, true)} />}
+      onReload={keepFocusInSection(() => loadServers(undefined, true))} />}
     {selection.kind === 'add' && <McpServerForm busy={busyAny} key="new" onCancel={() => choose({ kind: 'none' })}
       onSave={saveServer} saved={null} />}
     {/* The editor, filter and tool list share one lifetime per server. */}
@@ -431,9 +437,9 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
       {pasting === selected.id && <McpOAuthCallbackDialog onClose={() => setPasting(null)} request={request} server={selected}
         onCompleted={server => { adoptServer(server); setPasting(null) }} />}
       <McpToolList busy={busy} onApprove={tool => void approveTool(selected, tool)} onChange={(tool, change) => void changeTool(selected, tool, change)}
-        onReload={() => void loadTools(selected.id)} server={selected}
+        onReload={keepFocusInSection(() => loadTools(selected.id))} server={selected}
         state={tools?.serverId === selected.id ? tools : null} />
-      <McpPromptList onReload={() => void loadPrompts(selected.id)} server={selected}
+      <McpPromptList onReload={keepFocusInSection(() => loadPrompts(selected.id))} server={selected}
         state={prompts?.serverId === selected.id ? prompts : null} />
       <McpServerForm busy={busyAny} onSave={saveServer} saved={selected}
         onReload={() => void loadServers()} />
@@ -681,7 +687,7 @@ function McpPromptRow({ prompt }: { prompt: McpPrompt }) {
       <span className="mcp-tool-name" id={`${id}-name`}><code>{prompt.commandName ? `/${prompt.commandName}` : prompt.name}</code>
         {prompt.title && <span>{prompt.title}</span>}</span>
       <span className="mcp-tool-badges">
-        {removed && <span className="tone-badge">Removed {new Date(prompt.removedAt!).toLocaleDateString()}</span>}
+        {removed && <span className="tone-badge">Removed {formatDate(prompt.removedAt!)}</span>}
         {!removed && prompt.commandError && <span className="tone-badge tone-danger">Not offered</span>}
       </span>
     </div>
@@ -864,7 +870,7 @@ function McpServerForm({ saved, busy, onSave, onCancel, onReload }: {
   }
 
   const titleId = `${id}-title`
-  return <section aria-labelledby={titleId} className={workspaceClasses.surface}>
+  return <section aria-labelledby={titleId} className={workspaceClasses.surface} onClick={catchDroppedFocus}>
     <WorkspaceSurfaceHeader title={saved ? 'Server settings' : 'New MCP server'} titleId={titleId}
       description={saved ? `Revision ${saved.revision} · updated ${when(saved.updatedAt)}` : 'Remote servers only: Harness connects to an existing MCP server; it runs none itself.'} />
     {stale && <p className="storage-warning" role="status">This server changed after you started editing (revision {saved!.revision}), so saving will be refused.

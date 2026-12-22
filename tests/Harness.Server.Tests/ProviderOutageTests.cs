@@ -60,6 +60,13 @@ public sealed class ProviderOutageTests
             Assert.Null(Classify(new ProviderHttpStatusException("x", status, null)));
         Assert.Null(Classify(new ProviderUnavailableException("x", new HttpRequestException(HttpRequestError.SecureConnectionError, "tls"))));
         Assert.Null(Classify(new ProviderUnavailableException("x", new HttpRequestException(HttpRequestError.HttpProtocolError, "h2"))));
+        // Nor a credential that cannot be used or a redirect to another origin: only an Administrator's edit cures them.
+        foreach (var fault in new HttpRequestException[] { new ProviderCredentialUnavailableException("no key"), new ProviderRedirectRefusedException("elsewhere") })
+        {
+            Assert.Null(Classify(new ProviderUnavailableException("x", fault)));
+            Assert.Null(Classify(new ProviderContextDiagnosticException("count", fault)));
+            Assert.Null(BackgroundProviderLoadGate.BackgroundOutage(new ProviderUnavailableException("x", fault)));
+        }
         Assert.Null(Classify(new OpenAiChatStreamParser.ProviderStreamErrorException("provider error", new("partial", null))));
         Assert.Null(Classify(new ProviderProtocolException("bad frame")));
         Assert.Null(Classify(new ProviderContextUnavailableException("too long")));
@@ -271,6 +278,11 @@ public sealed class ProviderOutageTests
             new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)))!, false)!.StatusCode);
         Assert.Null(await ResolveAsync(() => new HttpResponseMessage(HttpStatusCode.Unauthorized)));
         Assert.Null(await ResolveAsync(() => new HttpResponseMessage(HttpStatusCode.Forbidden)));
+        // A configuration fault is reported with its fix, and is not an outage.
+        var redirected = (await ResolveAsync(() => throw new ProviderRedirectRefusedException("http://elsewhere.test")))!;
+        Assert.Contains("enter that address as the base URL", redirected.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("elsewhere.test", redirected.Message, StringComparison.Ordinal);
+        Assert.Null(ProviderTransientRetry.Classify(redirected, false));
     }
 
     private sealed class StubFactory(Func<HttpResponseMessage> respond) : IHttpClientFactory
@@ -392,6 +404,52 @@ public sealed class ProviderOutageTests
         var turn = continued.Continued(new HarnessTurnResult(null, null, "ld!", null, [], new(1, 1, null), HarnessFinishReason.Completed));
         Assert.Equal(("Hello world!", (string?)null), (turn.AssistantContent, turn.ReasoningContent));
         Assert.Equal("Hello world", continued.PartialForPause(new("ld", null), toolCallStarted: false)!.Content);
+    }
+
+    // However the regenerated turn is split and interleaved, what is on screen is the regenerated text, or still the partial
+    // while the regenerated text has not said anything else.
+    [Theory]
+    [InlineData("Think.", "Hello wor", "Think.", "Hello world!", false)]
+    [InlineData("Think.", "Hello wor", "Think.", "Hel", false)]
+    [InlineData("Think.", "Hello wor", "Thi", "", false)]
+    [InlineData("Think.", "Hello wor", "Think. More.", "", true)]
+    [InlineData("Think.", "Hello wor", "Thi", "Hello wor", true)]
+    [InlineData("Think.", "Hello wor", "Think.", "Hello, world", true)]
+    [InlineData("Think.", "", "Think. More.", "Hi", true)]
+    [InlineData("Think.", "", "Think. More.", "", false)]
+    [InlineData("", "Hello wor", "Thought", "Hello world!", true)]
+    public void ARegeneratedTurnShowsTheSameTextHoweverItIsSplit(string shownReasoning, string shownContent,
+        string reasoning, string content, bool diverges)
+    {
+        foreach (var size in new[] { 1, 2, 5, 100 })
+        {
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            var claim = new RunWorker.RunClaim(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "Local", ProviderTypes.LlamaCpp,
+                null, "model", null, TimeSpan.FromSeconds(30));
+            Assert.True(broadcaster.Start(claim.OwnerUserId, claim.ConversationId, claim.Id));
+            using var subscription = broadcaster.Subscribe(claim.OwnerUserId, claim.ConversationId)!;
+            var stream = new ResumedTurnStream(new RunResumePartial { Content = shownContent, Reasoning = shownReasoning },
+                continuing: false, broadcaster, claim);
+            var (screen, resets) = (new Dictionary<bool, string> { [false] = "", [true] = "" }, 0);
+            void Read()
+            {
+                while (subscription.Reader.TryRead(out var item))
+                {
+                    if (item.Reset && item.Boundary != 0) resets++;
+                    screen[item.Reasoning] = (item.Reset ? "" : screen[item.Reasoning]) + item.Text;
+                }
+            }
+            stream.ShowPartial();
+            Read();
+            resets = 0;
+            foreach (var delta in reasoning.Chunk(size)) { stream.Reasoning(new(delta)); Read(); }
+            foreach (var delta in content.Chunk(size)) { stream.Content(new(delta)); Read(); }
+
+            string Longer(string shown, string regenerated) => regenerated.Length > shown.Length ? regenerated : shown;
+            Assert.Equal(diverges, resets > 0);
+            Assert.Equal(diverges ? (reasoning, content) : (Longer(shownReasoning, reasoning), Longer(shownContent, content)),
+                (screen[true], screen[false]));
+        }
     }
 
     [Fact]

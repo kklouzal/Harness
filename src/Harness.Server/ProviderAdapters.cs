@@ -25,7 +25,8 @@ internal static class OpenAiCompatibleFailureBoundary
                 || exception is OperationCanceledException
                     && !callerToken.IsCancellationRequested))
         {
-            throw new ProviderUnavailableException(unavailableMessage, exception);
+            throw new ProviderUnavailableException(ProviderHttp.ConfigurationFault(exception) is { } fault
+                ? $"{unavailableMessage} {fault}" : unavailableMessage, exception);
         }
     }
 }
@@ -607,9 +608,6 @@ internal sealed class ProviderAdapterCatalog
         _descriptors.TryGetValue(providerType, out var descriptor)
             ? descriptor
             : throw new UnsupportedProviderTypeException(providerType);
-
-    internal bool TryResolvePlugin(string providerType, out IProviderPlugin? plugin) =>
-        _plugins.TryGetValue(providerType, out plugin);
 
     internal IProviderPlugin ResolvePlugin(string providerType)
     {

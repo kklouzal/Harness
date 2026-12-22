@@ -393,9 +393,15 @@ internal sealed partial class DeviceShellAnalysis
                     // start ["title"] [/d path] [/b /wait /min …] command [arguments]
                     var index = 0;
                     if (index < arguments.Length && arguments[index].Source.StartsWith('"')) index++;
-                    while (index < arguments.Length && arguments[index].Text is { Length: > 1 } option && option[0] == '/')
-                        index += option.ToLowerInvariant() is "/d" or "/node" or "/affinity" ? 2 : 1;
-                    CmdCommand(arguments.Skip(index).ToArray(), display, cwd, depth);
+                    var directory = cwd;
+                    for (; index < arguments.Length && arguments[index].Text is { Length: > 1 } option && option[0] == '/'; index++)
+                        if (option.StartsWith("/d", StringComparison.OrdinalIgnoreCase))
+                        {
+                            DeviceArg? folder = option.Length > 2 ? DeviceArg.Literal(option[2..]) : ++index < arguments.Length ? arguments[index] : null;
+                            directory = StartedIn(folder is { } start ? Target(start with { Glob = -1 }, cwd.Current) : null);
+                        }
+                        else if (option.ToLowerInvariant() is "/node" or "/affinity") index++;
+                    CmdCommand(arguments.Skip(index).ToArray(), display, directory, depth);
                     return;
                 }
         }

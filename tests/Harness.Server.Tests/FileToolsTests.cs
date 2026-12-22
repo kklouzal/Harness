@@ -315,6 +315,23 @@ public sealed class FileToolsTests : IDisposable
         Assert.Equal(2, provider.RootElement.GetProperty("skipped_files").GetInt32());
     }
 
+    // A progress bar redraws its line with a CR alone; a line number must name the same line in file_read.
+    [Theory]
+    [InlineData(false, "needle")]
+    [InlineData(true, "^needle$")]
+    public async Task SearchNumbersLinesAsFileReadDoes(bool regex, string query)
+    {
+        await File.WriteAllTextAsync(Path("build.log"), "10%\r50%\r100%\r\nplain\r\n\nneedle\r\nlast");
+
+        var found = await FileTools.SearchAsync(
+            new FileTools.SearchFileArguments(query, "build.log", null, regex, true, false, 10), _workspace);
+
+        var match = Assert.Single(found.Matches);
+        Assert.Equal((4, "needle"), (match.Line, match.Text));
+        var read = await FileTools.ReadAsync(new FileTools.ReadFileArguments("build.log", match.Line, match.Line), _workspace);
+        Assert.Equal("needle\r\n", read.Content);
+    }
+
     [Fact]
     public async Task SearchHiddenPathsAreExplicitAndBroadTraversalDoesNotStarveShallowSiblings()
     {
@@ -1226,7 +1243,7 @@ public sealed class FileToolsTests : IDisposable
         for (var index = 0; index < 100; index++)
             Assert.Equal("success", (await Create($"lock-{index}.txt", "content")).Outcome);
 
-        Assert.Equal(0, FileTools.PathLockCount);
+        Assert.Equal(0, FileTools.PathLockCount(_workspace));
     }
 
     [Fact]
@@ -1255,11 +1272,11 @@ public sealed class FileToolsTests : IDisposable
             cancellation.Token);
         cancellation.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => editTask);
-        Assert.Equal(1, FileTools.PathLockCount);
+        Assert.Equal(1, FileTools.PathLockCount(_workspace));
 
         releaseWrite.SetResult();
         Assert.Equal("success", (await writeTask).Outcome);
-        Assert.Equal(0, FileTools.PathLockCount);
+        Assert.Equal(0, FileTools.PathLockCount(_workspace));
     }
 
     [Fact]

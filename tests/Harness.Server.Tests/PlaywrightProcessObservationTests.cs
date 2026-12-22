@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Text;
+using Harness.Storage;
 using Microsoft.Win32.SafeHandles;
 using Xunit;
 
@@ -106,7 +108,9 @@ public sealed class PlaywrightProcessObservationTests : IClassFixture<Playwright
         fixture.Write(41, "name", 12, 10);
         var maximum = file == "cmdline" ? PlaywrightProcessObservationReader.MaximumCommandLineBytes
             : PlaywrightProcessObservationReader.MaximumStatBytes;
-        File.WriteAllBytes(Path.Combine(fixture.PathFor(41), file), new byte[maximum + 1]);
+        var content = new byte[maximum + 1];
+        if (file == "cmdline") Encoding.UTF8.GetBytes($"{Node}\0{Script}\0").CopyTo(content, 0);
+        File.WriteAllBytes(Path.Combine(fixture.PathFor(41), file), content);
         using var pinned = fixture.Pin(41);
         Assert.Equal(PlaywrightProcessObservationKind.Unknown,
             PlaywrightProcessObservationReader.ObservePinned(pinned, 41, fixture.Workspaces).Kind);
@@ -121,10 +125,38 @@ public sealed class PlaywrightProcessObservationTests : IClassFixture<Playwright
         File.Delete(Path.Combine(fixture.PathFor(41), "cwd"));
         Assert.Equal(PlaywrightProcessObservationKind.Unknown,
             PlaywrightProcessObservationReader.ObservePinned(pinned, 41, fixture.Workspaces).Kind);
-        File.WriteAllBytes(Path.Combine(fixture.PathFor(41), "cmdline"), [0xff, 0]);
+        File.WriteAllBytes(Path.Combine(fixture.PathFor(41), "cmdline"), [.. Encoding.UTF8.GetBytes($"{Node}\0{Script}\0"), 0xff, 0]);
         var invalid = PlaywrightProcessObservationReader.ObservePinned(pinned, 41, fixture.Workspaces);
         Assert.Equal(PlaywrightProcessObservationKind.Unknown, invalid.Kind);
         Assert.Equal("invalid_metadata_utf8", invalid.Error);
+    }
+
+    // An agent's own commands share the Pod: `find | xargs grep` passes 128 KiB of arguments, a file
+    // name can be Latin-1, and a program can overwrite its title. None of them may stop the browser.
+    [Theory]
+    [InlineData("oversized")]
+    [InlineData("not_utf8")]
+    [InlineData("no_final_nul")]
+    [InlineData("empty")]
+    public void AnotherProgramsCommandLineLeavesTheScanComplete(string kind)
+    {
+        using var fixture = new ProcFixture();
+        Directory.CreateDirectory(fixture.PathFor(41));
+        File.WriteAllBytes(Path.Combine(fixture.PathFor(41), "cmdline"), kind switch
+        {
+            "oversized" => [.. "/usr/bin/grep\0"u8, .. Enumerable.Repeat((byte)'a', PlaywrightProcessObservationReader.MaximumCommandLineBytes), 0],
+            "not_utf8" => [.. "cat\0caf"u8, 0xe9, 0],
+            "no_final_nul" => [.. "worker: idle"u8],
+            _ => []
+        });
+        fixture.Write(42, "daemon", 12, 10);
+        using var root = fixture.PinRoot();
+
+        var scan = PlaywrightProcessObservationReader.ScanPinnedRoot(root, [41, 42], fixture.Workspaces);
+
+        Assert.True(scan.Complete, scan.Error);
+        Assert.Equal([PlaywrightProcessObservationKind.Unmatched, PlaywrightProcessObservationKind.Daemon],
+            scan.Observations.Select(item => item.Kind));
     }
 
     [Theory]
@@ -202,7 +234,7 @@ public sealed class PlaywrightProcessObservationTests : IClassFixture<Playwright
             $"{id} ({name}) S {parent} " + string.Join(' ', Enumerable.Repeat("0", 17)) + $" {start}\n";
         internal static SafeFileHandle PinDirectory(string path)
         {
-            var descriptor = Open(path, 0x10000 | 0x80000);
+            var descriptor = Open(path, LinuxOpenFlags.Directory | LinuxOpenFlags.CloseOnExec);
             Assert.True(descriptor >= 0, $"Fixture directory open failed with errno {Marshal.GetLastPInvokeError()}.");
             return new((IntPtr)descriptor, ownsHandle: true);
         }

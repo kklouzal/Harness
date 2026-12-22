@@ -4,6 +4,7 @@ import { accountAuthenticationReady, bindingVoiceJoined } from './channelManagem
 import { WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
+import { formatDateTime } from './dateTime.ts'
 import { ChannelMemberSearch } from './ChannelMemberSearch.tsx'
 import { decodeBindingVoiceParticipants, setBindingUserAccess, type BindingAllowedUser, type BindingVoiceParticipants } from './channelBindingAccess.ts'
 import { channelMemberLabel, type ChannelDiscoveryRequest, type ChannelDirectoryUser } from './channelDiscovery.ts'
@@ -96,7 +97,7 @@ export function BindingAccessPanel({ binding, account, active, editing, mutation
       {enabled && !rosterError && roster?.key !== key && <p className="muted" role="status">Loading participants…</p>}
       {enabled && roster?.key === key && current === null && <p className="muted">No live voice context is available for this room. Join this voice channel to start live updates.</p>}
       {current && <>
-        <p className="muted">{current.participants.length} connected · {current.observedAt ? `observed ${new Date(current.observedAt).toLocaleTimeString()}` : 'live session roster'}</p>
+        <p className="muted">{current.participants.length} connected · {current.observedAt ? `observed ${formatDateTime(current.observedAt)}` : 'live session roster'}</p>
         {current.participants.length === 0 && <p className="muted">No participants are currently connected.</p>}
         <ul className="binding-user-list" aria-label="Current voice participants">{current.participants.map((user) => {
           const allowed = binding.allowedUsers.find((entry) => entry.nativeUserId === user.nativeUserId)

@@ -52,19 +52,32 @@ internal sealed partial class MemoryStore
             if (await exists.ExecuteScalarAsync(token) is null) return null;
         }
         long pending, running, retrying, quarantined, indexed;
-        await using (var counts = new NpgsqlCommand("""
+        // Indexed applies recall's own conditions (SearchSql): a vector of a former profile, of a changed message whose job
+        // waits, or of a rewound or forgotten message is stored but not found.
+        await using (var counts = new NpgsqlCommand($"""
             SELECT count(*) FILTER(WHERE job.quarantined_at IS NULL AND job.locked_at IS NULL AND job.failure_attempts=0),
                    count(*) FILTER(WHERE job.quarantined_at IS NULL AND job.locked_at IS NOT NULL),
                    count(*) FILTER(WHERE job.quarantined_at IS NULL AND job.locked_at IS NULL AND job.failure_attempts>0),
                    count(*) FILTER(WHERE job.quarantined_at IS NOT NULL),
-                   (SELECT count(*) FROM agent_memories memory
-                    WHERE memory.owner_user_id=@owner AND memory.agent_id=@agent)
+                   (SELECT count(*) FROM agent_memories memory JOIN messages source ON source.id=memory.source_message_id
+                    WHERE memory.owner_user_id=@owner AND memory.agent_id=@agent AND memory.index_version=@version
+                      AND memory.embedding_provider_fingerprint=(
+                          SELECT harness_embedding_profile_fingerprint(provider) FROM provider_defaults defaults
+                          JOIN providers provider ON provider.id=defaults.default_embedding_provider_id
+                              AND provider.owner_user_id IS NULL AND provider.enabled
+                          WHERE defaults.owner_user_id IS NULL)
+                      AND {TranscriptVisibility.MessageSql("source")}
+                      AND NOT EXISTS(SELECT 1 FROM memory_index_jobs waiting WHERE waiting.source_message_id=source.id)
+                      AND NOT EXISTS(SELECT 1 FROM agent_memory_recall_suppressions suppression
+                          WHERE suppression.owner_user_id=@owner AND suppression.agent_id=@agent
+                            AND suppression.memory_id IN(memory.memory_id,source.id)))
             FROM memory_index_jobs job JOIN messages message ON message.id=job.source_message_id
             JOIN conversations conversation ON conversation.id=message.conversation_id
             WHERE conversation.owner_user_id=@owner AND conversation.agent_id=@agent;
             """, connection, transaction))
         {
             counts.Parameters.AddWithValue("owner", owner); counts.Parameters.AddWithValue("agent", agent);
+            counts.Parameters.AddWithValue("version", AttachmentIndexProjection.Version);
             await using var reader = await counts.ExecuteReaderAsync(token); await reader.ReadAsync(token);
             pending = reader.GetInt64(0); running = reader.GetInt64(1); retrying = reader.GetInt64(2); quarantined = reader.GetInt64(3); indexed = reader.GetInt64(4);
         }

@@ -365,7 +365,7 @@ internal static partial class CodingSchema
         return $"harness/{stem}-{conversationId.ToString("N")[..8]}";
     }
 
-    [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9._-]{0,62}\\z", RegexOptions.CultureInvariant)]
     private static partial Regex DefaultBranchPattern();
 }
 
@@ -585,6 +585,20 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
             SELECT m.parent_conversation_id, parent_chain.depth + 1
             FROM team_members m JOIN parent_chain ON m.conversation_id = parent_chain.conversation_id
             WHERE parent_chain.depth < {ExecutionRootResolver.MaximumSubagentDepth})
+        """;
+
+    /// <summary>
+    /// A recursive CTE <c>subtree(conversation_id, shared, depth)</c> (after <c>WITH RECURSIVE</c>): every subagent below the
+    /// conversation, bounded like <see cref="ParentChainSql"/>; <c>shared</c> while no isolated member lies in between, so it
+    /// works in the conversation's own worktree.
+    /// </summary>
+    internal static string SubtreeSql(string conversation) => $"""
+        subtree(conversation_id, shared, depth) AS (
+            SELECT m.conversation_id, m.isolation = 'shared', 1 FROM team_members m WHERE m.parent_conversation_id = {conversation}
+            UNION ALL
+            SELECT m.conversation_id, subtree.shared AND m.isolation = 'shared', subtree.depth + 1
+            FROM team_members m JOIN subtree ON m.parent_conversation_id = subtree.conversation_id
+            WHERE subtree.depth < {ExecutionRootResolver.MaximumSubagentDepth})
         """;
 
     /// <summary>
@@ -945,18 +959,33 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         return true;
     }
 
-    /// <summary>True while the conversation (or a subagent child) has a queued/running run, or background work is unsettled.</summary>
+    /// <summary>True while the conversation (or a subagent below it) has a queued/running run, or background work is unsettled.</summary>
     internal static string ActiveWorkSql(string conversation) => $"""
         EXISTS(SELECT 1 FROM runs active_run WHERE active_run.conversation_id = {conversation}
             AND active_run.status IN ('queued', 'running'))
-        OR EXISTS(SELECT 1 FROM exec_jobs active_job WHERE active_job.conversation_id = {conversation}
-            AND (active_job.status IN ('queued', 'running')
-                 OR (active_job.started_at IS NOT NULL AND active_job.process_settled_at IS NULL)))
-        OR EXISTS(SELECT 1 FROM subagent_tasks active_child WHERE active_child.parent_conversation_id = {conversation}
-            AND active_child.settled_at IS NULL)
+        OR {UnsettledJobsSql(conversation)}
+        OR {SubagentWorkSql(conversation)}
         OR EXISTS(SELECT 1 FROM coding_terminals open_terminal WHERE open_terminal.conversation_id = {conversation})
         OR EXISTS(SELECT 1 FROM coding_conversations git_claim WHERE git_claim.conversation_id = {conversation}
             AND git_claim.git_operation_id IS NOT NULL)
+        """;
+
+    private static string UnsettledJobsSql(string conversation) => $"""
+        EXISTS(SELECT 1 FROM exec_jobs active_job WHERE active_job.conversation_id = {conversation}
+            AND (active_job.status IN ('queued', 'running')
+                 OR (active_job.started_at IS NOT NULL AND active_job.process_settled_at IS NULL)))
+        """;
+
+    /// <summary>
+    /// True while a subagent below the conversation, at any depth, has an unsettled activation, or (with
+    /// <paramref name="commands"/>) one that works in the conversation's worktree has an unsettled background command. Its
+    /// own children alone do not tell: the activation of a subagent that waits for its subagents is settled while they work.
+    /// </summary>
+    internal static string SubagentWorkSql(string conversation, bool commands = true) => $"""
+        EXISTS(WITH RECURSIVE {SubtreeSql(conversation)}
+            SELECT 1 FROM subtree WHERE EXISTS(SELECT 1 FROM subagent_tasks active_member
+                    WHERE active_member.child_conversation_id = subtree.conversation_id AND active_member.settled_at IS NULL)
+                {(commands ? $"OR (subtree.shared AND {UnsettledJobsSql("subtree.conversation_id")})" : "")})
         """;
 
     // Branches and coding conversations -----------------------------------------------------------
@@ -1197,9 +1226,9 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
             if (confirmation is not null) throw new CodingConflictException("Plan mode is already active. No jobs or terminals were stopped.");
             return (mode, revision, [], []);
         }
-        await using (var active = new NpgsqlCommand("""
+        await using (var active = new NpgsqlCommand($"""
             SELECT EXISTS(SELECT 1 FROM runs WHERE conversation_id = @id AND status IN ('queued', 'running')),
-                EXISTS(SELECT 1 FROM subagent_tasks WHERE parent_conversation_id = @id AND settled_at IS NULL);
+                {SubagentWorkSql("@id")};
             SELECT id, status FROM exec_jobs WHERE conversation_id = @id
                 AND (status IN ('queued', 'running') OR (started_at IS NOT NULL AND process_settled_at IS NULL))
             ORDER BY created_at, id;
@@ -1213,10 +1242,10 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
                 throw new CodingConflictException(
                     "The conversation has an active or queued turn. Its mode is fixed for that turn; wait for it to finish or stop it, then switch.");
             // A member's run keeps the mode (and the write access) it started with, like a turn: Plan would not hold
-            // while it works. Rewinds refuse on the same condition.
+            // while it, or a background command it left running in this worktree, works. Rewinds refuse on the same condition.
             if (mode == CodingMode.Plan && reader.GetBoolean(1))
                 throw new CodingConflictException(
-                    "A subagent of this conversation is still working with the Build-mode access it started with. Wait for it to finish or stop it, then switch to Plan.");
+                    "A subagent of this conversation, or a background command it started, is still working with the Build-mode access it started with. Wait for it to finish or stop it, then switch to Plan.");
             await reader.NextResultAsync(cancellationToken);
             var jobs = new List<Guid>();
             while (await reader.ReadAsync(cancellationToken))
@@ -1770,12 +1799,17 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     }
 
     /// <summary>
-    /// True while the conversation has a pending files-and-conversation rewind: autonomous turns
-    /// (wakes, cron occurrences) are held until the next user turn applies it or a redo cancels it.
+    /// True while the conversation, or for a subagent's the root conversation of its team, has a pending
+    /// files-and-conversation rewind or a git operation: autonomous turns (wakes, cron occurrences) are held until the next
+    /// user turn applies the rewind or a redo cancels it. A subagent woken meanwhile would write into the rewound worktree
+    /// (redo then refuses), for a parent whose turn may be among the rewound ones.
     /// </summary>
-    internal static string PendingRewindSql(string conversation) =>
-        $"(EXISTS(SELECT 1 FROM coding_rewinds pending_rewind WHERE pending_rewind.conversation_id = {conversation} AND pending_rewind.state = 'pending')"
-        + $" OR EXISTS(SELECT 1 FROM coding_conversations git_claim WHERE git_claim.conversation_id = {conversation} AND git_claim.git_operation_id IS NOT NULL))";
+    internal static string PendingRewindSql(string conversation)
+    {
+        var held = $"ANY(ARRAY[{conversation}, (SELECT team.team_conversation_id FROM team_members team WHERE team.conversation_id = {conversation})])";
+        return $"(EXISTS(SELECT 1 FROM coding_rewinds pending_rewind WHERE pending_rewind.conversation_id = {held} AND pending_rewind.state = 'pending')"
+            + $" OR EXISTS(SELECT 1 FROM coding_conversations git_claim WHERE git_claim.conversation_id = {held} AND git_claim.git_operation_id IS NOT NULL))";
+    }
 
     // IPendingConversationRewindSource: a rewind or redo is moving this conversation's files.
     public async Task<bool> HoldsGitOperationAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,

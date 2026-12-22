@@ -27,6 +27,7 @@ import { KeyboardScrollable } from './messageBody.ts'
 import { Icon, type IconName } from './icons.tsx'
 import { ExecutionQuarantineNotice, TerminalPane } from './CodingTerminals.tsx'
 import { formatDateTime, formatTime } from './dateTime.ts'
+import { catchDroppedFocus, keepingFocus, useFocusAfter } from './focusRestore.ts'
 
 export type CodingInspectorTab = 'changes' | 'checkpoints' | 'files' | 'problems' | 'terminal' | 'runtime'
 
@@ -212,7 +213,7 @@ export const CodingInspector = memo(function CodingInspector(props: CodingInspec
         >{open ? '›' : <span>Inspector <b>{checkpointCount}</b></span>}</button>
       </header>
       {open && <div aria-labelledby={`${baseId}-tab-${tab}`} className="jobs-inspector-body coding-pane" id={`${baseId}-${tab}`}
-        key={`${conversationId}:${tab}`} role="tabpanel" tabIndex={0}>
+        key={`${conversationId}:${tab}`} onClick={catchDroppedFocus} role="tabpanel" tabIndex={0}>
         <StorageReport.Provider value={props.reportStorageFailure}><OpenFile.Provider value={openFile}>
           {offline && tab !== 'runtime' && <div className="coding-pane-content storage-offline-pane">
             <StorageOfflineNotice check={props.checkStorage} compact storage={offline} />
@@ -382,7 +383,7 @@ function ChangesPane({ conversationId, base, refreshKey }: CodingInspectorProps)
         <Icon name="refresh" /></button>
     </div>
     {data.status === 'loading' && <p className="muted pane-status" role="status">Reading the working tree…</p>}
-    {data.status === 'failed' && <PaneError message={data.error} retry={() => setAttempt(value => value + 1)} />}
+    {data.status === 'failed' && <PaneError message={data.error} retry={() => { setData({ status: 'loading' }); setAttempt(value => value + 1) }} />}
     {loaded && <>
       <p className="diff-summary" role="status">
         {loaded.diff.filesChanged === 0 ? (against === 'base' ? `No changes against ${base}.` : 'Nothing changed since the latest turn commit.')
@@ -459,6 +460,7 @@ function PatchFileRow({ file, openable = false }: { file: PatchFile; /** The pat
 function LazyPatchFile({ conversationId, against, path }: { conversationId: string; against: 'base' | 'head'; path: string }) {
   const [state, setState] = useState<Loadable<PatchFile | null> | null>(null)
   const readFailure = useReadFailure()
+  const focusAfterRead = useFocusAfter(state?.status === 'loading')
   useEffect(() => {
     if (state?.status !== 'loading') return
     const controller = new AbortController()
@@ -471,8 +473,11 @@ function LazyPatchFile({ conversationId, against, path }: { conversationId: stri
   if (state?.status === 'loaded' && state.value) return <PatchFileRow file={state.value} openable />
   return <div className="diff-file-static">
     <code>{path}</code>
-    {(state === null || state.status === 'failed') && <button className="secondary-button" onClick={() => setState({ status: 'loading' })}
-      type="button">{state === null ? 'Load diff' : 'Retry diff'}</button>}
+    {(state === null || state.status === 'failed') && <button className="secondary-button" onClick={event => {
+      const item = event.currentTarget.closest('li')
+      focusAfterRead(() => item?.querySelector<HTMLElement>('summary, button'))
+      setState({ status: 'loading' })
+    }} type="button">{state === null ? 'Load diff' : 'Retry diff'}</button>}
     {state?.status === 'loading' && <small role="status">Loading…</small>}
     {state?.status === 'failed' && <small className="field-error" role="alert">{state.error}</small>}
     {state?.status === 'loaded' && <small>No changes.</small>}
@@ -543,7 +548,8 @@ function CheckpointsPane({ conversationId, refreshKey, activeRunId, violations, 
   const history = historyDiagnostics(diagnostics)
   const terminalHint = terminals.length > 0 ? 'Close open terminals in Inspector → Terminal to rewind, redo or save a milestone.' : null
   const rewindBlocked = runActive || blocked || terminalHint !== null
-  const loadOlder = () => setOlderRead(items?.at(-1)?.sequence ?? null)
+  const focusAfterOlder = useFocusAfter(olderRead !== null)
+  const loadOlder = () => { focusAfterOlder(); setOlderRead(items?.at(-1)?.sequence ?? null) }
   return <div className="coding-pane-content">
     {pendingRewind && <div className="coding-notice info" role="status">
       <p>{rewindSummary(pendingRewind)}</p>
@@ -558,7 +564,7 @@ function CheckpointsPane({ conversationId, refreshKey, activeRunId, violations, 
     {archived && terminalHint && <p className="muted pane-status">{terminalHint}</p>}
     {runActive && <p className="muted pane-status">Rewinds are available once the current turn finishes.</p>}
     {offline && <p className="muted pane-status">Rewinds, forks and checkpoint diffs are available again when the share answers.</p>}
-    {status.error && <PaneError message={status.error} retry={() => setAttempt(value => value + 1)} />}
+    {status.error && <PaneError message={status.error} retry={() => { setStatus({ loading: true, error: null }); setAttempt(value => value + 1) }} />}
     {items === null && status.loading && <p className="muted pane-status" role="status">Loading checkpoints…</p>}
     {items?.length === 0 && <p className="muted pane-status">No checkpoints yet. Harness records one after every tool step that changes files,
       and commits each finished turn.</p>}
@@ -594,7 +600,7 @@ function MilestoneForm({ reason, action, label, setLabel, save }: {
   return <form className="milestone-form" onSubmit={event => {
     event.preventDefault()
     if (name === '' || busy || reason !== null) return
-    void save(name).then(saved => { if (saved) setLabel('') })
+    void keepingFocus(save)(name).then(saved => { if (saved) setLabel('') })
   }}>
     <label htmlFor={inputId}>Milestone name</label>
     <div className="milestone-form-row">
@@ -944,6 +950,8 @@ function ProblemsPane({ conversationId, problemsRevision }: CodingInspectorProps
   const active = loaded?.activity === 'queued' || loaded?.activity === 'running'
   const shownRevision = loaded?.analysis?.revision ?? null
   const restart = () => { setData({ status: 'loading' }); setAttempt(value => value + 1) }
+  const focusAfterMore = useFocusAfter(more !== null && more.error === null)
+  const readMore = (cursor: string) => { focusAfterMore(); setRestarted(false); setMore({ cursor, error: null }) }
 
   const readFirstPage = (signal: AbortSignal) =>
     api<unknown>(codingPaths.projectDiagnostics(conversationId, { severity, limit: PROBLEMS_PAGE }), { signal })
@@ -1043,9 +1051,9 @@ function ProblemsPane({ conversationId, problemsRevision }: CodingInspectorProps
         ? <p className="muted pane-status">{problemTotal(analysis.totals) === 0 ? 'No problems found.' : 'No problems at this severity.'}</p>
         : <ProblemFiles files={loaded.files} />}
       {loaded.nextCursor !== null && <>
-        {more?.error && <PaneError message={more.error} retry={() => setMore({ cursor: more.cursor, error: null })} />}
+        {more?.error && <PaneError message={more.error} retry={() => readMore(more.cursor)} />}
         {!more?.error && <button className="secondary-button load-earlier" disabled={more !== null}
-          onClick={() => setMore({ cursor: loaded.nextCursor!, error: null })} type="button">{more ? 'Loading…' : 'Load more problems'}</button>}
+          onClick={() => readMore(loaded.nextCursor!)} type="button">{more ? 'Loading…' : 'Load more problems'}</button>}
       </>}
     </>}
   </div>

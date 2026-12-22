@@ -77,7 +77,7 @@ try {
       if(pathname.endsWith('/directory'))return route.fulfill({json:{pages:[wikiPages[url.searchParams.has('after')?1:0]],hasMore:!url.searchParams.has('after')||repeatCursor,nextCursor:!url.searchParams.has('after')||repeatCursor?'next':null}})
       if(pathname.endsWith('/links'))return route.fulfill({json:{backlinks:[],missingTargets:[],lint:[],incomplete:false,updatedAt:stamp}})
       const selected=pathname.endsWith('/'+pageA)?wikiPages[0]:wikiPages[1]
-      return route.fulfill({json:{...selected,markdown:'[Related page](wiki:systems/operations) and [External docs](https://example.invalid/docs)'}})
+      return route.fulfill({json:{...selected,markdown:'[Related page](wiki:systems/operations) and [External docs](https://example.invalid/docs), with a note[^é].\n\n[^é]: The note itself.'}})
     }
     if(pathname==='/api/web-search/settings'||pathname==='/api/web-search/test'){
       if(request.method()==='PUT'){
@@ -116,8 +116,10 @@ try {
   await page.getByRole('button', {name:'Search',exact:true}).click()
   await page.getByRole('navigation', { name: 'Wiki topics' }).getByRole('button', { name: /Database.*systems\/database/ }).waitFor()
   checks.push('Search shows the full path of a matching page without requiring folder navigation')
+  const focused=(selector)=>page.waitForFunction(value=>document.activeElement?.matches(value),selector)
   await page.getByRole('button', {name:'Next topics',exact:true}).click()
   await page.locator('#wiki-page-title').filter({hasText:'Operations'}).waitFor()
+  await focused('.wiki-topic-navigator') // The last page has no further topics: its button stays disabled.
   assert.equal(await page.getByRole('button',{name:'Previous topics',exact:true}).isEnabled(),true)
   await page.getByRole('navigation',{name:'Wiki topic path'}).getByRole('button',{name:'systems',exact:true}).click()
   await page.locator('#wiki-page-title').filter({hasText:'Database'}).waitFor()
@@ -127,8 +129,17 @@ try {
   await page.getByRole('button',{name:'Related page',exact:true}).click()
   await page.locator('#wiki-page-title').filter({hasText:'Operations'}).waitFor()
   assert.ok(wikiRequests.some(url=>url.pathname.endsWith('/page')&&url.searchParams.get('path')==='systems/operations'))
+  await focused('.memory-wiki-content') // The link went with the page that held it.
   assert.equal(await page.getByRole('link',{name:'External docs',exact:true}).getAttribute('target'),'_blank')
   checks.push('Internal Wiki Markdown references use owned path requests while external links remain separate')
+  const route=await page.evaluate(()=>location.hash),tabs=page.context().pages().length
+  await page.getByRole('link',{name:'1',exact:true}).click()
+  assert.match(await page.evaluate(()=>document.activeElement.textContent),/^\s*The note itself\./)
+  await page.keyboard.press('Tab')
+  await page.keyboard.press('Enter')
+  assert.equal(await page.evaluate(()=>document.activeElement.id),'user-content-fnref-%C3%A9')
+  assert.deepEqual([await page.evaluate(()=>location.hash),page.context().pages().length],[route,tabs])
+  checks.push('A footnote link moves focus to its note and back without leaving the page or its route')
   repeatCursor=true
   await page.getByRole('button',{name:'Next topics',exact:true}).click()
   await page.getByRole('alert').filter({hasText:'pagination did not advance'}).waitFor()
@@ -179,6 +190,7 @@ try {
   await recent.first().waitFor()
   assert.match((await recent.allInnerTexts())[0],/^Waiting for the curator\s*Forget\s*now\s*the old VPN hint$/)
   assert.equal(await requests.getByRole('textbox',{name:'Forget'}).inputValue(),'')
+  await focused('.memory-request-form textarea')
   checks.push('A memory request from Memory status is queued once, trimmed, and listed with its state')
 
   // Recent Wiki changes: a change opens as a line diff, and Restore asks first, then sends the revision it showed.
@@ -195,6 +207,7 @@ try {
   await change.getByRole('button',{name:'Confirm restoring systems/database',exact:true}).click()
   await changes.getByRole('list',{name:'Recent Wiki changes'}).getByRole('listitem').filter({hasText:'by a restore'}).waitFor()
   assert.deepEqual(historyWrites,[{expectedRevision:9,confirmWithdrawn:false}])
+  await focused('.wiki-history-list > li') // The opened change closed with its Restore button.
   checks.push('Recent Wiki changes shows a change as a line diff and restores the earlier version only after confirmation, with the shown revision')
 
   // A request about one page names the page; choosing a page leaves the status page.
@@ -238,6 +251,8 @@ try {
   checks.push('Actual Web Search form saves exact owner configuration and clears submitted secret without echo')
   await page.getByRole('button',{name:'Test saved connection',exact:true}).click()
   await page.getByRole('status').filter({hasText:'completed one test request successfully'}).waitFor()
+  await page.waitForFunction(()=>document.activeElement?.textContent==='Test saved connection')
+  checks.push('A request that disables the Web Search form gives focus back to the button that sent it')
   failSearchTest=true
   await page.getByRole('button',{name:'Test saved connection',exact:true}).click()
   await page.getByRole('alert').filter({hasText:'Controlled credential rejection'}).waitFor()
@@ -246,7 +261,7 @@ try {
   checks.push('Failed explicit search test removes previous success presentation')
   await page.getByLabel('Default result country').selectOption('GB')
   await page.getByRole('button',{name:'Remove key',exact:true}).click()
-  await page.getByRole('status').filter({hasText:'disable Web Search for all your agents'}).waitFor()
+  await page.getByRole('status').filter({hasText:'disable Web Search for all agents'}).waitFor()
   await page.getByRole('button',{name:'Confirm removal',exact:true}).click()
   await page.getByRole('status').filter({hasText:'API key removed; Web Search disabled.'}).waitFor()
   assert.equal(searchWrites.at(-1).country,'US')

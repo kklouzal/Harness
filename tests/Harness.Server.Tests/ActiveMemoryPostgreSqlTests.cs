@@ -119,6 +119,45 @@ public sealed class ActiveMemoryPostgreSqlTests
         Assert.Equal(0L, await Scalar<long>(scene.Cs, "SELECT count(*) FROM memory_wiki_passages"));
     }
 
+    // Everything that writes or deletes a page holds the page, then takes its passage job (the trigger re-arms it, the
+    // cascade deletes it). The indexer locks in that order too: holding the job while it waited for the page, it and the
+    // page's writer waited for each other, and the write that lost failed.
+    [PostgreSqlFact]
+    public async Task TheIndexerLocksAPageBeforeItsJobSoAPageWriteNeverDeadlocks()
+    {
+        await using var scene = await Scene.CreateAsync();
+        var token = TestContext.Current.CancellationToken;
+        await using var writer = new NpgsqlConnection(scene.Cs);
+        await writer.OpenAsync(token);
+        Task indexing;
+
+        // The passages of a page being edited.
+        var page = await scene.Wiki.UpsertAsync(scene.Owner, scene.Agent, "pets", "Pets", "Neo is a beagle.");
+        await using (var edit = await writer.BeginTransactionAsync(token))
+        {
+            await LockOrderAssertions.ScalarAsync(writer, $"SELECT id FROM agent_memory_wiki_pages WHERE id='{page.Id}' FOR UPDATE");
+            indexing = await LockOrderAssertions.StartBlockedAsync(scene.Cs, writer.ProcessID, () => IndexPassagesAsync(scene.Services.Store));
+            await LockOrderAssertions.ScalarAsync(writer, $"UPDATE agent_memory_wiki_pages SET markdown='Neo is a corgi.' WHERE id='{page.Id}'");
+            await edit.CommitAsync(token);
+        }
+        await indexing.WaitAsync(TimeSpan.FromSeconds(30), token);
+        await IndexPassagesAsync(scene.Services.Store);
+        Assert.Equal(["Neo is a corgi."], await Rows(scene.Cs, "SELECT content FROM memory_wiki_passages WHERE embedding IS NOT NULL"));
+
+        // The vectors of a page being deleted.
+        await scene.Wiki.UpsertAsync(scene.Owner, scene.Agent, "pets", "Pets", "Neo is a poodle.");
+        await using (var deletion = await writer.BeginTransactionAsync(token))
+        {
+            scene.Services.Embedding.Before = () =>
+                LockOrderAssertions.ScalarAsync(writer, $"SELECT id FROM agent_memory_wiki_pages WHERE id='{page.Id}' FOR UPDATE");
+            indexing = await LockOrderAssertions.StartBlockedAsync(scene.Cs, writer.ProcessID, () => IndexPassagesAsync(scene.Services.Store));
+            await LockOrderAssertions.ScalarAsync(writer, $"DELETE FROM agent_memory_wiki_pages WHERE id='{page.Id}'");
+            await deletion.CommitAsync(token);
+        }
+        await indexing.WaitAsync(TimeSpan.FromSeconds(30), token);
+        Assert.Equal(0L, await Scalar<long>(scene.Cs, "SELECT count(*) FROM memory_wiki_passage_jobs"));
+    }
+
     [PostgreSqlFact]
     public async Task AChangedTaskFormatRebuildsEveryVectorWithoutMixingProfiles()
     {
@@ -387,6 +426,43 @@ public sealed class ActiveMemoryPostgreSqlTests
         Assert.NotNull(await scene.DeliverAsync("Tell me about Neo the beagle's birth", scene.Conversation));
         Assert.Null(await scene.DeliverAsync("And when was the beagle Neo born again?", scene.Conversation));
         Assert.Equal(ActiveMemoryOutcomes.Repeated, await scene.OutcomeAsync());
+
+        // An edited and resent message hides the first one with its note, and a cleared context drops it: the memory is new to the model.
+        var edited = await scene.ConversationAsync("Edited");
+        Assert.NotNull(await scene.DeliverAsync("When was Neo the beagle born?", edited));
+        await Execute(scene.Cs, "UPDATE runs SET transcript_hidden_by=gen_random_uuid() WHERE conversation_id=@id", ("id", edited));
+        Assert.NotNull(await scene.DeliverAsync("When was Neo the beagle born, in which year?", edited));
+        await Execute(scene.Cs, "UPDATE execution_scopes SET context_reset_at=clock_timestamp() WHERE conversation_id=@id", ("id", edited));
+        Assert.NotNull(await scene.DeliverAsync("Which year was Neo the beagle born?", edited));
+    }
+
+    // The report promises the worker's own schedule (ActiveMemoryCalibrationWorker.DueAgentsAsync).
+    [PostgreSqlFact]
+    public async Task TheNextCalibrationIsWhenTheWorkerRunsIt()
+    {
+        await using var scene = await Scene.CreateAsync();
+        var configuration = PostgresTestSupport.Configuration(scene.Cs, "unused", "unused");
+        async Task<DateTime?> NextAsync() => (await ActiveMemoryEndpoints.ReadAsync(configuration, scene.Services.Registry, scene.Owner, scene.Agent,
+            TestContext.Current.CancellationToken))!.NextCalibrationAt;
+
+        // A failed run ("Calibrate now" without a provider) after a completed one does not bring the weekly run forward.
+        await Execute(scene.Cs, """
+            INSERT INTO active_memory_calibrations (id, owner_user_id, agent_id, profile_key, status, started_at) VALUES
+                (gen_random_uuid(), @owner, @agent, 'p', 'unchanged', now() - interval '2 days'),
+                (gen_random_uuid(), @owner, @agent, 'none', 'failed', now() - interval '1 hour')
+            """, ("owner", scene.Owner), ("agent", scene.Agent));
+        Assert.InRange((await NextAsync())!.Value, DateTime.UtcNow.AddDays(4.9), DateTime.UtcNow.AddDays(5.1));
+
+        // Only a voice device has it on: calibration keeps running for it.
+        await Execute(scene.Cs, "UPDATE agents SET active_memory=FALSE WHERE id=@agent", ("agent", scene.Agent));
+        Assert.Null(await NextAsync());
+        await Execute(scene.Cs, """
+            INSERT INTO esphome_voice_devices (id, owner_user_id, name, host, port, agent_id, conversation_id,
+                enabled, disabled_tools, active_memory, active_memory_summarize, stop_phrases, encryption_key, revision)
+            VALUES (gen_random_uuid(), @owner, 'Kitchen', '192.0.2.10', 6053, @agent, @conversation,
+                TRUE, '{}', TRUE, 'agent', '{stop}', decode('00','hex'), gen_random_uuid());
+            """, ("owner", scene.Owner), ("agent", scene.Agent), ("conversation", scene.Conversation));
+        Assert.NotNull(await NextAsync());
     }
 
     [PostgreSqlFact]

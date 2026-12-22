@@ -180,15 +180,25 @@ impl ArtifactStore {
         self.adopt_file(&temp, mime_type, kind, true, now, reservation)
     }
 
-    /// Takes ownership of a finished temp file. The reservation ends once its bytes are counted.
+    /// Takes ownership of a finished temp file, which is gone afterwards either way. The reservation ends once
+    /// its bytes are counted.
     pub fn adopt_file(self: &Arc<Self>, temp: &Path, mime_type: &str, kind: ArtifactKind, complete: bool, now: i64, reservation: Reservation) -> Result<Meta, CallError> {
-        let failed = |e: std::io::Error| CallError::new(codes::STORAGE_LIMIT, format!("The artifact could not be stored: {e}"));
-        let (size, sha256) = digest_file(temp).map_err(failed)?;
         let id = uuid::Uuid::new_v4().to_string();
-        let meta = Meta { id: id.clone(), kind, mime_type: mime_type.to_string(), size, sha256, created_at: now, expires_at: now + ARTIFACT_RETENTION_SECONDS, complete, expired: false };
-        std::fs::rename(temp, self.data_path(&id)).map_err(failed)?;
-        let bytes = serde_json::to_vec(&meta).map_err(|e| CallError::new(codes::STORAGE_LIMIT, e.to_string()))?;
-        write_private(&self.meta_path(&id), &bytes).map_err(|e| CallError::new(codes::STORAGE_LIMIT, e.message))?;
+        // The record first. A crash before the bytes move leaves a tombstone, where bytes without a record would
+        // stay for good, counted nowhere.
+        let stored = (|| {
+            let (size, sha256) = digest_file(temp).map_err(|e| e.to_string())?;
+            let meta = Meta { id: id.clone(), kind, mime_type: mime_type.to_string(), size, sha256, created_at: now, expires_at: now + ARTIFACT_RETENTION_SECONDS, complete, expired: false };
+            let bytes = serde_json::to_vec(&meta).map_err(|e| e.to_string())?;
+            write_private(&self.meta_path(&id), &bytes).map_err(|e| e.message)?;
+            std::fs::rename(temp, self.data_path(&id)).map_err(|e| e.to_string())?;
+            Ok(meta)
+        })();
+        let meta = stored.map_err(|error: String| {
+            let _ = std::fs::remove_file(self.meta_path(&id));
+            let _ = std::fs::remove_file(temp);
+            CallError::new(codes::STORAGE_LIMIT, format!("The artifact could not be stored: {error}"))
+        })?;
         let mut inner = self.inner.lock().expect("artifact lock");
         inner.metas.insert(id, meta.clone());
         drop(inner);
@@ -311,6 +321,19 @@ mod tests {
     fn store(quota: u64) -> (Arc<ArtifactStore>, PathBuf) {
         let dir = std::env::temp_dir().join(format!("harness-artifacts-{}", uuid::Uuid::new_v4()));
         (ArtifactStore::open_with_quota(&dir, quota).unwrap(), dir)
+    }
+
+    #[test]
+    fn a_file_the_store_cannot_take_is_not_left_behind() {
+        let (store, dir) = store(1024);
+        let temp = dir.with_extension("finished");
+        std::fs::write(&temp, b"recording").unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let reservation = store.reserve(9).unwrap();
+        let error = store.adopt_file(&temp, "video/mp4", ArtifactKind::Recording, true, 100, reservation).unwrap_err();
+        assert_eq!(error.code, codes::STORAGE_LIMIT);
+        assert!(!temp.exists() && !dir.exists());
+        assert_eq!(store.used_bytes(), 0);
     }
 
     #[test]

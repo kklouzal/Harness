@@ -126,6 +126,19 @@ public sealed class LanguagePackCheckOutputsTests
         var chained = LanguagePackCheckOutputs.Parse(LanguagePackCheckOutputs.Tsc,
             "a.ts(1,1): error TS2322: Type 'A' is not assignable to type 'B'.\n  Property 'x' is missing.\n"u8.ToArray(), true, "/r", "tsc");
         Assert.Equal("Type 'A' is not assignable to type 'B'. Property 'x' is missing.", Assert.Single(chained.Items).Message);
+        // Parentheses belong to the path up to the position.
+        var grouped = LanguagePackCheckOutputs.Parse(LanguagePackCheckOutputs.Tsc,
+            "app/(shop)/page (2).tsx(3,7): error TS2304: Cannot find name 'f(1,2)'.\n"u8.ToArray(), true, "/r", "tsc");
+        Assert.Equal(("app/(shop)/page (2).tsx", 3, 7, "error", "2304", "tsc"), Shape(Assert.Single(grouped.Items)));
+    }
+
+    [Fact]
+    public void AMessageCutInsideASurrogatePairKeepsTheFindings()
+    {
+        var parsed = LanguagePackCheckOutputs.Parse(LanguagePackCheckOutputs.EslintJson,
+            """[{"filePath":"/r/a.js","messages":[{"ruleId":"r","severity":2,"message":"cut \ud83d","line":1,"column":2}]}]"""u8.ToArray(), true, "/r", "eslint");
+        Assert.False(parsed.Malformed);
+        Assert.Equal("cut \uFFFD", Assert.Single(parsed.Items).Message);
     }
 
     [Theory]

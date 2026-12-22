@@ -45,7 +45,7 @@ internal sealed class SkillMatchPass(string connectionString, SkillOutcomeStore 
         string[] Aliases, string? Verdict, DateTimeOffset Created, Guid[] SourceRuns);
 
     private sealed record RunRecord(Guid Id, Guid Conversation, DateTimeOffset Completed, string Task, string? NextUser,
-        List<SkillToolStep> Steps, List<SkillWindowSignal> Signals, HashSet<Guid> LookedUp);
+        List<SkillToolStep> Steps, HashSet<Guid> LookedUp);
 
     internal async Task<int> RunOwnerAsync(Guid owner, CancellationToken cancellationToken)
     {
@@ -291,19 +291,26 @@ internal sealed class SkillMatchPass(string connectionString, SkillOutcomeStore 
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
+    // What the user wrote next in the conversation of run r: a wake or scheduled turn's text and a member's instructions are
+    // Harness's and other agents' words, not the user correcting the method.
+    internal static string NextUserMessageSql(string column) => $"""
+        (SELECT {column} FROM messages message JOIN runs nr ON nr.id=message.run_id
+            WHERE message.conversation_id=r.conversation_id AND message.role='user' AND nr.created_at>r.created_at
+              AND ({MemoryMaintenanceStore.DreamOriginSql})='user_request'
+            ORDER BY nr.created_at,message.run_sequence LIMIT 1)
+        """;
+
     // Finished runs after the cursor (completion time, then id), oldest first, outside excluded channel conversations.
     private async Task<List<RunRecord>> RunsAsync(Guid owner, DateTimeOffset? cursorAt, Guid? cursorRun, CancellationToken cancellationToken)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken);
         var connection = ownerDb.Connection;
         var runs = new List<RunRecord>();
-        await using (var command = new NpgsqlCommand("""
+        await using (var command = new NpgsqlCommand($"""
             SELECT r.id,r.conversation_id,r.completed_at,
                 COALESCE((SELECT string_agg(left(m.content,2000),E'\n' ORDER BY m.run_sequence,m.id) FROM messages m
                     WHERE m.run_id=r.id AND m.role='user'),''),
-                (SELECT left(m.content,2000) FROM messages m JOIN runs nr ON nr.id=m.run_id
-                    WHERE m.conversation_id=r.conversation_id AND m.role='user' AND nr.created_at>r.created_at
-                    ORDER BY nr.created_at,m.run_sequence LIMIT 1)
+                {NextUserMessageSql("left(message.content,2000)")}
             FROM runs r
             WHERE r.owner_user_id=@owner AND r.status NOT IN ('queued','running') AND r.completed_at IS NOT NULL
               AND (r.completed_at,r.id) > (COALESCE(@at,'-infinity'::timestamptz),COALESCE(@run,'00000000-0000-0000-0000-000000000000'::uuid))
@@ -319,12 +326,12 @@ internal sealed class SkillMatchPass(string connectionString, SkillOutcomeStore 
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
                 runs.Add(new(reader.GetGuid(0), reader.GetGuid(1), reader.GetFieldValue<DateTimeOffset>(2), reader.GetString(3),
-                    reader.IsDBNull(4) ? null : reader.GetString(4), [], [], []));
+                    reader.IsDBNull(4) ? null : reader.GetString(4), [], []));
         }
         if (runs.Count == 0) return runs;
         var byId = runs.ToDictionary(run => run.Id);
         await using (var command = new NpgsqlCommand($"""
-            SELECT t.run_id,{StepColumnsSql} FROM tool_executions t
+            SELECT t.run_id,{StepColumnsSql},CASE WHEN t.provider_tool_name='{SkillLookupTool.Name}' THEN t.provider_result_content END FROM tool_executions t
             WHERE t.run_id=ANY(@runs) AND t.owner_user_id=@owner AND t.completed_at IS NOT NULL
             ORDER BY t.run_id,t.run_sequence,t.sequence;
             """, connection))
@@ -334,8 +341,8 @@ internal sealed class SkillMatchPass(string connectionString, SkillOutcomeStore 
             while (await reader.ReadAsync(cancellationToken))
             {
                 var run = byId[reader.GetGuid(0)];
-                var name = reader.IsDBNull(1) ? "unknown" : reader.GetString(1);
-                if (name == SkillLookupTool.Name && !reader.IsDBNull(7)) run.LookedUp.UnionWith(LookedUp(reader.GetString(7)));
+                // Whole: the bounded projection cuts a procedure's JSON.
+                if (!reader.IsDBNull(8)) run.LookedUp.UnionWith(LookedUp(reader.GetString(8)));
                 var step = ReadStep(reader, 1);
                 if (!SkillProcedure.IsBookkeeping(step.Tool)) run.Steps.Add(step);
             }
@@ -350,7 +357,7 @@ internal sealed class SkillMatchPass(string connectionString, SkillOutcomeStore 
         try
         {
             using var document = JsonDocument.Parse(result, new JsonDocumentOptions { MaxDepth = 16 });
-            if (document.RootElement.TryGetProperty("skills", out var skills) && skills.ValueKind == JsonValueKind.Array)
+            if (document.RootElement.ValueKind == JsonValueKind.Object && document.RootElement.TryGetProperty("skills", out var skills) && skills.ValueKind == JsonValueKind.Array)
                 foreach (var item in skills.EnumerateArray())
                     if (item.ValueKind == JsonValueKind.Object && item.TryGetProperty("id", out var id) && id.TryGetGuid(out var skill)
                         && item.TryGetProperty("delivery", out var delivery) && delivery.ValueKind == JsonValueKind.String

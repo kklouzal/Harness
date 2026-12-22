@@ -36,8 +36,10 @@ internal static class ChannelDeviceConfirmations
         foreach (var folder in folders)
         {
             if (choices.Count == ChannelPresentationContract.MaxQuestionChoices - 1) break;
-            var label = folder.Length + FolderPrefix.Length <= MaxLabelCharacters ? FolderPrefix + folder
-                : FolderPrefix + "…" + folder[^(MaxLabelCharacters - FolderPrefix.Length - 1)..];
+            var end = folder.Length + FolderPrefix.Length <= MaxLabelCharacters ? null
+                : folder[^(MaxLabelCharacters - FolderPrefix.Length - 1)..];
+            // Never the second half of a surrogate pair: such a label could not be stored or sent.
+            var label = FolderPrefix + (end is null ? folder : "…" + (char.IsLowSurrogate(end[0]) ? end[1..] : end));
             if (labels.Add(label))
                 choices.Add(new($"folder-{choices.Count(choice => choice.Folder is not null) + 1}", label,
                     "Run it, and add this folder to the device's approved folders", "folder", folder));

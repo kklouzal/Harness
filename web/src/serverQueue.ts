@@ -1,5 +1,6 @@
 import type { Attachment, Message, Run, SkillChip } from './appTypes.ts'
 import type { QueuedTurn } from './composerQueue.ts'
+import { compareTimestamps } from './timestampOrder.ts'
 
 // The conversation's message queue lives on the server (POST /api/conversations/{id}/queue): a message sent while a
 // run is active waits there and becomes a turn of its own when that run ends, whether or not any tab is open. The
@@ -9,7 +10,6 @@ import type { QueuedTurn } from './composerQueue.ts'
 // that was then refused) goes on after the next message. What a tab still holds itself is only what the server has not accepted yet (an
 // upload in flight, a failed request, an answer bound to a question, a context choice): composerQueue.ts.
 
-/** A message waiting on the server, as the live state and the queue routes give it. */
 export const isQueueVersion = (value: unknown): value is string =>
   typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
 
@@ -19,6 +19,7 @@ export function serverQueuePath(conversationId: string, turn: QueuedTurn): strin
   return `/api/conversations/${encodeURIComponent(conversationId)}/queue/${encodeURIComponent(turn.serverEntryId)}?expectedQueueVersion=${turn.queueVersion}`
 }
 
+/** A message waiting on the server, as the live state and the queue routes give it. */
 export type ServerQueuedTurn = {
   queueVersion: string
   id: string
@@ -94,7 +95,7 @@ export function applyQueueEdit(queue: ServerQueuedTurn[], original: QueuedTurn, 
 export function withServerEntry(queue: readonly ServerQueuedTurn[], entry: ServerQueuedTurn): ServerQueuedTurn[] {
   return queue.some((item) => item.id === entry.id)
     ? queue.map((item) => item.id === entry.id ? entry : item)
-    : [...queue, entry].sort((left, right) => left.createdAt < right.createdAt ? -1 : left.createdAt > right.createdAt ? 1 : 0)
+    : [...queue, entry].sort((left, right) => compareTimestamps(left.createdAt, right.createdAt))
 }
 
 /** Whether a newly read queue shows what the held one does, so an unchanged live state re-renders nothing. */

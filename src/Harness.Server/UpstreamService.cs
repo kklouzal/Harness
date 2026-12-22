@@ -386,13 +386,8 @@ internal sealed class UpstreamService(
     {
         if (conversationUrl is not null && !ValidLink(conversationUrl))
             throw new UpstreamException("invalid_request", "conversationUrl must be an absolute http(s) URL without credentials, up to 500 characters.");
-        UpstreamBranchRecord? found;
-        // The tip is read from the repository: an offline share is reported as the upstream routes report it.
-        try { found = await directory.FindConversationBranchAsync(ownerUserId, conversationId, cancellationToken); }
-        catch (ProjectStorageOfflineException offline) { throw new UpstreamException("storage_offline", offline.Message, cause: offline); }
-        var branch = found
-            ?? throw new UpstreamException("not_coding_conversation", "This conversation is not a coding conversation, so it has no branch to propose.");
-        ValidateBranch(branch);
+        // This read may start the owner's Pod: not while the project's network lane is held.
+        var branch = await ReadBranchAsync();
         var project = await RequireProjectAsync(ownerUserId, branch.ProjectId, cancellationToken);
         using var entered = await EnterAsync(branch.ProjectId, cancellationToken);
         var upstream = await RequireUpstreamAsync(ownerUserId, branch.ProjectId, cancellationToken);
@@ -416,7 +411,13 @@ internal sealed class UpstreamService(
             }
             if (read.PullRequest is { State: "open" } current && current.HeadRef == record.RemoteBranch) pull = current;
         }
+        // Read again under the lane: a turn may have moved the branch while this waited for it. Whatever was queued when
+        // the record was read is older than this tip, so it is dropped once the tip is pushed (the worker would otherwise
+        // push a queued rewrite back over it).
+        branch = await ReadBranchAsync();
         var push = await PushAsync(project, upstream, token, record, branch.TipCommit, rewritten: false, cancellationToken);
+        if (record.PendingCommit is { } superseded)
+            await store.ClearPendingPushAsync(ownerUserId, conversationId, superseded, CancellationToken.None);
         var link = conversationUrl ?? record.LinkUrl;
         var created = false;
         if (pull is null)
@@ -445,6 +446,18 @@ internal sealed class UpstreamService(
         var saved = await store.GetPullRequestAsync(ownerUserId, conversationId, cancellationToken)
             ?? throw new InvalidOperationException("The pull request record disappeared while it was being written.");
         return new(View(saved), created, push.Outcome);
+
+        async Task<UpstreamBranchRecord> ReadBranchAsync()
+        {
+            UpstreamBranchRecord? found;
+            // The tip is read from the repository: an offline share is reported as the upstream routes report it.
+            try { found = await directory.FindConversationBranchAsync(ownerUserId, conversationId, cancellationToken); }
+            catch (ProjectStorageOfflineException offline) { throw new UpstreamException("storage_offline", offline.Message, cause: offline); }
+            if (found is null)
+                throw new UpstreamException("not_coding_conversation", "This conversation is not a coding conversation, so it has no branch to propose.");
+            ValidateBranch(found);
+            return found;
+        }
     }
 
     /// <summary>
@@ -553,12 +566,12 @@ internal sealed class UpstreamService(
             try
             {
                 var project = await directory.FindProjectAsync(lease.OwnerUserId, lease.ProjectId, cancellationToken);
+                using var entered = await EnterAsync(lease.ProjectId, cancellationToken);
+                // Under the gate, as everywhere: a save that held it may have changed the repository, and a fetch from the
+                // previous one would move local main to a history the new one does not have.
                 if (project is not null
                     && await store.GetAsync(lease.OwnerUserId, lease.ProjectId, cancellationToken) is { } upstream)
-                {
-                    using var entered = await EnterAsync(lease.ProjectId, cancellationToken);
                     await SyncCoreAsync(project, upstream, lease.LeaseId, cancellationToken);
-                }
                 else await store.ReleaseFetchAsync(lease, clock.GetUtcNow().Add(FailureBackoff), CancellationToken.None);
             }
             catch (UpstreamException failure)
@@ -622,8 +635,9 @@ internal sealed class UpstreamService(
                 }
                 // An interactive push may already have landed a descendant of the queued commit (or
                 // the commit itself): pushing it now would move the remote branch back (a rejected
-                // fast-forward is retried with a lease on what Harness last pushed).
-                if (record.PushedCommit is { } landed && landed != pending
+                // fast-forward is retried with a lease on what Harness last pushed). A rewrite moves it back on
+                // purpose: a rewind's tip is an ancestor of what was pushed.
+                if (record is { PushedCommit: { } landed, PendingRewritten: false } && landed != pending
                     && await git.IsAncestorAsync(await git.OpenRepositoryAsync(project.OwnerUserId, project.ProjectId, cancellationToken), pending, landed,
                         cancellationToken))
                     await store.ClearPendingPushAsync(record.OwnerUserId, record.ConversationId, pending, cancellationToken);
@@ -772,7 +786,7 @@ internal sealed class UpstreamService(
 
     private Task RecordPushFailureAsync(UpstreamPullRequestRecord record, UpstreamException failure, DateTimeOffset now,
         CancellationToken cancellationToken) =>
-        store.RecordPushFailureAsync(record.OwnerUserId, record.ConversationId, failure.Code, failure.Message,
+        store.RecordPushFailureAsync(record.OwnerUserId, record.ConversationId, record.PendingCommit, failure.Code, failure.Message,
             PermanentPushFailures.Contains(failure.Code) ? null : failure.RetryAt ?? now.Add(FailureBackoff), cancellationToken);
 
     private Task RecordWorkFailureAsync(UpstreamPullRequestRecord record, UpstreamException failure, DateTimeOffset now,

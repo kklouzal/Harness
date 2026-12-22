@@ -338,12 +338,17 @@ internal sealed class OwnerRuntimeCoordinator(
             }
             finally { entry.Gate.Release(); }
         }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { throw NotInTime(); }
         finally
         {
             Interlocked.Decrement(ref entry.Waiters);
             Interlocked.Decrement(ref _waiters);
         }
     }
+
+    // This wait's own deadline, or a Kubernetes request's. Its caller cancelled nothing, and a run would end on a bare cancellation.
+    private static OwnerRuntimeUnavailableException NotInTime() =>
+        new(OwnerRuntimeUnavailableException.StartFailed, "The execution environment did not become available in time.");
 
     public async Task<OwnerRuntimeStatus> StopForAccountAsync(Guid owner, CancellationToken cancellationToken)
     {
@@ -445,7 +450,10 @@ internal sealed class OwnerRuntimeCoordinator(
         var entry = EntryFor(owner);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(settings.StartupDeadline + settings.TerminationGrace);
-        var (signIn, running) = await ReserveSignInAsync(entry, deadline.Token);
+        SignInPod signIn;
+        INativeWorkerClient? running;
+        try { (signIn, running) = await ReserveSignInAsync(entry, deadline.Token); }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { throw NotInTime(); }
         using var starting = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, signIn.Starting.Token);
         var token = starting.Token;
         NativeAuthScope? fenced = null;
@@ -485,8 +493,9 @@ internal sealed class OwnerRuntimeCoordinator(
                 }
             signIn.StartDone = true;
             RequestSignInStop(entry, signIn);
-            if (exception is OwnerRuntimeUnavailableException or OperationCanceledException or ProviderAuthenticationCapacityException or ProviderUnavailableException
-                or ProviderProtocolException or UnsupportedProviderCapabilityException) throw;
+            if (exception is OwnerRuntimeUnavailableException or ProviderAuthenticationCapacityException or ProviderUnavailableException
+                or ProviderProtocolException or UnsupportedProviderCapabilityException
+                || exception is OperationCanceledException && cancellationToken.IsCancellationRequested) throw;
             if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Sign-in Pod start failed for {SignIn}", signIn.Id);
             throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.StartFailed, "The sign-in environment did not start.");
         }
@@ -720,13 +729,28 @@ internal sealed class OwnerRuntimeCoordinator(
         }
     }
 
+    // Under the owner's gate, so the drain's end is settled as soon as it is proved instead of at the next pass, up to 30 s later. A pass
+    // still repeats the delete and quarantines an overdue one.
     private async Task WaitForSettledAsync(Entry entry, OwnerRuntimeRow row, CancellationToken cancellationToken)
     {
-        while (true)
+        for (var attempt = 0; ; attempt++)
         {
             var current = await store.GetAsync(entry.Owner, cancellationToken);
-            if (current is null || current.State != OwnerRuntimeStates.Draining || current.Generation != row.Generation) return;
-            await Task.Delay(PollInterval, timeProvider, cancellationToken);
+            if (current is not { State: OwnerRuntimeStates.Draining, Generation: { } generation, PodName: { } podName } || generation != row.Generation) return;
+            try
+            {
+                if ((await pods.GetPodAsync(podName, cancellationToken))?.Uid != current.PodUid
+                    && await connector.BothComponentsGoneAsync(entry.Owner, generation, cancellationToken))
+                {
+                    await SettleStoppedAsync(entry.Owner, generation);
+                    return;
+                }
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Could not check draining generation {Generation}; trying again.", generation);
+            }
+            await Task.Delay(PollDelay(attempt), timeProvider, cancellationToken);
         }
     }
 
@@ -741,7 +765,7 @@ internal sealed class OwnerRuntimeCoordinator(
             // the sockets give direct evidence for one that did.
             if (await connector.BothComponentsGoneAsync(row.OwnerUserId, generation, cancellationToken))
             {
-                await SettleStoppedAsync(row.OwnerUserId, generation, cancellationToken);
+                await SettleStoppedAsync(row.OwnerUserId, generation);
                 return await store.GetAsync(row.OwnerUserId, cancellationToken);
             }
             await store.TransitionAsync(row.OwnerUserId, generation, row.State, OwnerRuntimeStates.Quarantined, null, "termination_unproved", null, cancellationToken);
@@ -752,9 +776,11 @@ internal sealed class OwnerRuntimeCoordinator(
         return await store.GetAsync(row.OwnerUserId, cancellationToken);
     }
 
-    private async Task SettleStoppedAsync(Guid owner, Guid generation, CancellationToken cancellationToken)
+    // On the server's lifetime, not its caller's: a cancelled run that waited for this end would leave the generation's jobs unsettled once
+    // no live row names it, and then only the owner's next generation settles them.
+    private async Task SettleStoppedAsync(Guid owner, Guid generation)
     {
-        if (!await store.MarkStoppedAsync(owner, generation, cancellationToken)) return;
+        if (!await store.MarkStoppedAsync(owner, generation, _closing.Token)) return;
         ReleaseStartupHold(owner, generation);
         // Stopped is proved and recorded; a leaf left behind is the next pass's sweep (RemoveStaleControlLeavesAsync).
         try { files.RetireGeneration(owner, generation); }
@@ -765,8 +791,8 @@ internal sealed class OwnerRuntimeCoordinator(
         foreach (var recovery in recoveries)
         {
             // The owner is already stopped. A failure here leaves rows for the next generation's recovery, never a stuck owner.
-            try { await recovery.OnGenerationStoppedAsync(owner, generation, cancellationToken); }
-            catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            try { await recovery.OnGenerationStoppedAsync(owner, generation, _closing.Token); }
+            catch (Exception exception) when (exception is not OperationCanceledException || !_closing.IsCancellationRequested)
             {
                 if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Settling stopped generation {Generation} failed; the next generation retries it", generation);
             }
@@ -1088,7 +1114,7 @@ internal sealed class OwnerRuntimeCoordinator(
             // Our delete was graceful, but someone else's force-delete also empties the API, with processes still running (spec 13.5).
             if (await connector.BothComponentsGoneAsync(row.OwnerUserId, generation, cancellationToken))
             {
-                await SettleStoppedAsync(row.OwnerUserId, generation, cancellationToken);
+                await SettleStoppedAsync(row.OwnerUserId, generation);
                 return;
             }
         }
@@ -1108,7 +1134,7 @@ internal sealed class OwnerRuntimeCoordinator(
             return;
         }
         if (await connector.BothComponentsGoneAsync(row.OwnerUserId, generation, cancellationToken))
-            await SettleStoppedAsync(row.OwnerUserId, generation, cancellationToken);
+            await SettleStoppedAsync(row.OwnerUserId, generation);
     }
 
     private async Task DropConnectionAsync(Entry entry, Guid generation)

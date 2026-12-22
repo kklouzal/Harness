@@ -228,9 +228,14 @@ internal sealed class OpenAiCompatibleContextService
 
     internal async Task<ProviderMetadata> GetMetadataAsync(
         ProviderConfig provider,
-        CancellationToken cancellationToken) =>
-        (await GetLlamaMetadataAsync(OpenAiCompatibleEndpoint.For(provider),
-            cancellationToken)).Metadata;
+        CancellationToken cancellationToken)
+    {
+        var metadata = (await GetLlamaMetadataAsync(OpenAiCompatibleEndpoint.For(provider), cancellationToken)).Metadata;
+        // As for vLLM: a provider for embeddings or reranking needs no chat template, so the one it has is not judged.
+        return ProviderUsage.ServesConversations(provider.UseFor)
+            ? metadata
+            : metadata with { Compatibility = new(ProviderCompatibilityState.Unavailable, NotUsedForConversations) };
+    }
 
     internal async Task<ProviderMetadata> GetLlamaOrchestrationMetadataAsync(
         ProviderConfig provider,
@@ -1040,6 +1045,7 @@ internal sealed class OpenAiCompatibleContextService
         exception switch
         {
             OperationCanceledException or TimeoutException => $"{provider} {stage} timed out.",
+            _ when ProviderHttp.ConfigurationFault(exception) is { } fault => $"{provider} {stage} failed: {fault}",
             HttpRequestException or IOException => $"{provider} {stage} failed during HTTP transport.",
             ProviderContextUnavailableException => $"{provider} {stage} failed: {exception.Message}",
             _ => $"{provider} {stage} returned invalid data."
@@ -1076,19 +1082,21 @@ internal sealed class OpenAiCompatibleContextService
             while (read < buffer.Length && await stream.ReadAsync(buffer.AsMemory(read), cancellationToken) is var count and > 0)
                 read += count;
             using var document = JsonDocument.Parse(buffer.AsMemory(0, read));
-            if (!document.RootElement.TryGetProperty("error", out var error)) return "";
+            if (document.RootElement.ValueKind != JsonValueKind.Object
+                || !document.RootElement.TryGetProperty("error", out var error)) return "";
             var message = error.ValueKind == JsonValueKind.String ? error.GetString()
                 : error.ValueKind == JsonValueKind.Object && error.TryGetProperty("message", out var text) && text.ValueKind == JsonValueKind.String
                     ? text.GetString() : null;
             if (string.IsNullOrWhiteSpace(message)) return "";
-            var collapsed = string.Join(' ', message.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+            var collapsed = TextBounds.Repair(string.Join(' ', message.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)));
             var runes = collapsed.EnumerateRunes().ToArray();
             return " Provider: " + (runes.Length <= RejectionDetailCharacters ? collapsed
                 : string.Concat(runes.Take(RejectionDetailCharacters - 1).Select(rune => rune.ToString())) + "…");
         }
-        catch (Exception exception) when (exception is JsonException or IOException or HttpRequestException)
+        catch (Exception exception) when (exception is JsonException or IOException or HttpRequestException or InvalidOperationException)
         {
-            // A truncated, non-JSON or unreadable body leaves the status alone; it is a diagnostic, never the failure.
+            // A truncated, non-JSON or unreadable body (an unpaired surrogate is an InvalidOperationException) leaves the
+            // status alone; it is a diagnostic, never the failure.
             return "";
         }
     }
@@ -1098,8 +1106,8 @@ internal sealed class OpenAiCompatibleContextService
 
 internal sealed record HttpProviderModel(string Id, int? ContextMaximum);
 
-// Only project-owned context diagnostic text belongs in this exception. HTTP bodies,
-// model output and transport exception messages must never become its message.
+// Its message is project-owned diagnostic text, with at most the provider's own bounded refusal reason
+// (RejectionDetailAsync). Other HTTP body text, model output and transport exception messages never become part of it.
 internal sealed class ProviderContextDiagnosticException(string message, Exception? inner = null)
     : ProviderContextUnavailableException(message, inner)
 {

@@ -66,20 +66,25 @@ internal sealed class FeedbackCurationWorker(
     internal async Task<int> RunPassAsync(CancellationToken cancellationToken)
     {
         if (await store.ActingAdministratorAsync(cancellationToken) is not { } administrator) return 0;
-        var state = await ReadinessAsync(registry, adapters, outages, administrator, cancellationToken);
-        if (!state.Configured || state.Paused) return 0;
+        if (await ReadyProviderAsync(administrator, cancellationToken) is not { } provider) return 0;
         await store.EnqueueDueAsync(administrator, cancellationToken);
         var ran = 0;
         while (ran < MaximumJobsPerPass && await store.ClaimAsync(administrator, cancellationToken) is { } job)
         {
             ran++;
-            if (!await RunJobAsync(administrator, state.Provider!, job, cancellationToken)) break;
+            if (!await RunJobAsync(administrator, provider, job, cancellationToken)) return ran;
+            // A job can take minutes: one cleared, changed or gone down meanwhile gets no further feedback.
+            if (await ReadyProviderAsync(administrator, cancellationToken) is not { } current) return ran;
+            provider = current;
         }
         if (ran == 0 && !await store.HasPendingAsync(administrator, cancellationToken)
             && await store.EnqueueStaleRefreshesAsync(administrator, cancellationToken) > 0)
             wake.Signal();
         return ran;
     }
+
+    private async Task<ProviderConfig?> ReadyProviderAsync(Guid administrator, CancellationToken cancellationToken) =>
+        await ReadinessAsync(registry, adapters, outages, administrator, cancellationToken) is { Configured: true, Paused: false } ready ? ready.Provider : null;
 
     /// <summary>Runs one claimed job; false when the pass should stop (the provider is down or busy).</summary>
     internal async Task<bool> RunJobAsync(Guid administrator, ProviderConfig provider, FeedbackCurationJob job, CancellationToken cancellationToken)

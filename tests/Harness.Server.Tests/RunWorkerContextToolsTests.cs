@@ -172,6 +172,7 @@ public sealed partial class RunWorkerContextToolsTests
           IProviderRuntimeSystemMessageCapability
     {
         internal int CountCalls { get; private set; }
+        internal bool Down { get; set; }
         internal IReadOnlyList<HarnessMessage>? LastCountedMessages { get; private set; }
         internal int CompletionCalls { get; private set; }
         internal const string Summary = "Prior requirement preserved by the controlled summary.";
@@ -185,6 +186,9 @@ public sealed partial class RunWorkerContextToolsTests
         public Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
             HarnessToolChoice toolChoice, CancellationToken cancellationToken)
         {
+            if (Down)
+                throw new ProviderContextUnavailableException("Exact counting could not reach the provider.",
+                    new HttpRequestException(HttpRequestError.ConnectionError, "Connection refused"));
             LastCountedMessages = messages;
             HarnessTranscript.Validate(messages);
             if (rejectOverAggregate)
@@ -341,8 +345,9 @@ public sealed partial class RunWorkerContextToolsTests
 
         internal Task ExecuteAsync(Executor executor, Metrics? metrics,
             ConversationCompactionMaintenance? maintenance = null, bool native = false,
-            bool withRuntimeStatus = false, SkillStore? skillStore = null, SshService? ssh = null) =>
-            RunWorker.ExecuteClaimedRunAsync(ConnectionString, Workspaces, Claim, executor, metrics,
+            bool withRuntimeStatus = false, SkillStore? skillStore = null, SshService? ssh = null,
+            RunProviderPauses? pauses = null, RunWorker.RunClaim? claim = null) =>
+            RunWorker.ExecuteClaimedRunAsync(ConnectionString, Workspaces, claim ?? Claim, executor, metrics,
                 native ? ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution
                     : ProviderCapabilities.DeferredToolExecution,
                 cancellationToken: TestContext.Current.CancellationToken,
@@ -351,7 +356,7 @@ public sealed partial class RunWorkerContextToolsTests
                 conversationCompactionMaintenance: maintenance,
                 runtimeContextStatusService: withRuntimeStatus ? new RuntimeContextStatusService() : null,
                 providerRuntimeSystemMessage: withRuntimeStatus ? metrics : null,
-                contextStatusService: new(new()), skillStore: skillStore, ssh: ssh,
+                contextStatusService: new(new()), skillStore: skillStore, ssh: ssh, pauses: pauses,
                 execRuntime: new InProcessExecRuntime(_ => Workspaces.EnsureAgentWorkspace(User.Id, AgentId)));
 
         internal async Task<(string Status, string? Outcome)> ToolStateAsync(string callId)
@@ -768,6 +773,51 @@ public sealed partial class RunWorkerContextToolsTests
             Assert.Equal("no_eligible_history", json.RootElement.GetProperty("status").GetString());
             Assert.Equal("Ignored the empty hint; omit hint when there are no preservation priorities.",
                 json.RootElement.GetProperty("note").GetString());
+            Assert.Equal("succeeded", await fixture.RunStatusAsync());
+        }
+
+        // The rebuilt request is counted before its call: a provider that went down while the tool group ran pauses the
+        // run there, with the group settled, and the resumed run neither repeats the tool nor its provider step.
+        [PostgreSqlFact]
+        public async Task AProviderDownAtAContextCheckpointPausesTheRunInsteadOfFailingIt()
+        {
+            var token = TestContext.Current.CancellationToken;
+            await using var fixture = await Fixture.CreateAsync();
+            await using var harness = new RunWorkerPostgreSqlTests.PauseHarness(fixture.ConnectionString);
+            var metrics = new Metrics(fixture.Claim.ProviderType);
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            var maintenance = fixture.Maintenance(metrics, broadcaster);
+            var turns = 0;
+            var executor = new Executor(fixture.Claim.ProviderType, request =>
+            {
+                if (++turns == 1)
+                {
+                    metrics.Down = true;
+                    return Task.FromResult(Tools(new HarnessToolCall("compact", ContextTools.CompactName, "{}")));
+                }
+                Assert.Single(request.Messages, message => message.Kind == HarnessMessageKind.ToolResult);
+                return Task.FromResult(Done());
+            });
+
+            await Assert.ThrowsAsync<RunPausedException>(() =>
+                fixture.ExecuteAsync(executor, metrics, maintenance, pauses: harness.Pauses));
+
+            Assert.Equal(1, turns);
+            var paused = await RunWorkerPostgreSqlTests.ReadPauseAsync(fixture.ConnectionString, fixture.Claim.Id);
+            Assert.Equal(("running", true, (string?)null), (paused.Status, paused.Paused, paused.Error));
+            Assert.Equal((1, 1), (paused.State!.ToolSequence, paused.State.ProviderSteps));
+            // The compaction met the same outage and reported it; its group is settled either way.
+            Assert.Equal("execution_failed", (await fixture.ToolStateAsync("compact")).Status);
+
+            metrics.Down = false;
+            await harness.Pauses.ProviderRecoveredAsync(fixture.Claim.ProviderId, RunWorkerPostgreSqlTests.Live(fixture.Claim), token);
+            var resumed = Assert.IsType<RunWorker.RunClaim>(await RunWorker.ClaimAsync(fixture.ConnectionString));
+            Assert.Equal(fixture.Claim.Id, resumed.Id);
+            harness.Pauses.Claimed(resumed.Id);
+            await fixture.ExecuteAsync(executor, metrics, maintenance, pauses: harness.Pauses, claim: resumed);
+
+            Assert.Equal(2, turns);
+            Assert.Equal(1, await fixture.ToolCountAsync());
             Assert.Equal("succeeded", await fixture.RunStatusAsync());
         }
 

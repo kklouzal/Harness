@@ -1,8 +1,11 @@
-/** Elapsed time between two server timestamps for display (ms below a second, then seconds); null when either is
+import { formatWaitDuration } from './providerWait.ts'
+
+/** Elapsed time between two server timestamps for display (ms below a second, seconds below a minute); null when either is
  * unparsable or the interval is negative. Shared by exec-job and compaction receipts. */
 export function compactElapsed(from: string, to: string): string | null {
   const milliseconds = Date.parse(to) - Date.parse(from)
   if (!Number.isFinite(milliseconds) || milliseconds < 0) return null
+  if (milliseconds >= 60_000) return formatWaitDuration(milliseconds)
   return milliseconds < 1_000 ? `${milliseconds} ms` : `${(milliseconds / 1_000).toFixed(milliseconds < 10_000 ? 1 : 0)} s`
 }
 

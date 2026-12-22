@@ -65,6 +65,24 @@ internal static class PostgresTestSupport
             new ProviderRetirementProcessor(configuration, new AssistantDeltaBroadcaster(), NullLogger<ProviderRetirementProcessor>.Instance),
             new DatabaseInitializationReadiness(), NullLogger<ProviderMaintenanceWorker>.Instance).RetryGoalsAsync(cancellationToken);
 
+    /// <summary>Returns once that many backends wait for a lock the holder has, or for one of those waiting for it.</summary>
+    internal static async Task WaitForLockWaitersAsync(string connectionString, int holder, int waiters, CancellationToken cancellationToken)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(30));
+        await using var monitor = new NpgsqlConnection(connectionString);
+        await monitor.OpenAsync(deadline.Token);
+        await using var command = new NpgsqlCommand("""
+            WITH blocked AS MATERIALIZED (SELECT pid,pg_blocking_pids(pid) AS blockers FROM pg_stat_activity WHERE wait_event_type='Lock')
+            SELECT count(*)>=@waiters FROM blocked WHERE @holder=ANY(blockers)
+                OR blockers && ARRAY(SELECT pid FROM blocked WHERE @holder=ANY(blockers));
+            """, monitor);
+        command.Parameters.AddWithValue("holder", holder);
+        command.Parameters.AddWithValue("waiters", (long)waiters);
+        while (await command.ExecuteScalarAsync(deadline.Token) is not true)
+            await Task.Delay(10, deadline.Token);
+    }
+
     internal static async Task DeleteUsers(string connectionString, params Guid[] userIds)
     {
         await using var connection = new NpgsqlConnection(connectionString);
@@ -93,6 +111,16 @@ internal static class PostgresTestSupport
                 while (await reader.ReadAsync()) teams.Add(reader.GetGuid(0));
             }
         await SubagentStore.LockTeamsAsync(connection, transaction, teams, CancellationToken.None);
+        // Conversations first, as an account's purge does: the cascade from the user row reaches the user's tables in an order
+        // PostgreSQL derives from object ids, and one that takes a compaction before its conversation is refused as an edit.
+        await using (var conversations = new NpgsqlCommand(
+            "SELECT to_regclass('conversations') IS NOT NULL", connection, transaction))
+            if ((bool)(await conversations.ExecuteScalarAsync())!)
+            {
+                await using var delete = new NpgsqlCommand("DELETE FROM conversations WHERE owner_user_id = ANY(@ids)", connection, transaction);
+                delete.Parameters.AddWithValue("ids", userIds);
+                await delete.ExecuteNonQueryAsync();
+            }
         await using (var command = new NpgsqlCommand("DELETE FROM users WHERE id = ANY(@ids)", connection, transaction))
         {
             command.Parameters.AddWithValue("ids", userIds);

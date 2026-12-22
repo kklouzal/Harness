@@ -58,7 +58,7 @@ import { useDiscardConfirmation, useLeaveGuard } from './DiscardChangesDialog.ts
 import { SshContent, SshRail, sshPaneTitle, useSshInventory, type SshPane } from './SshViews.tsx'
 import { useVoiceDevices, VoiceDevicesContent, VoiceDevicesRail, voicePaneTitle, type VoicePane } from './VoiceDevicesView.tsx'
 import { formatDateTime } from './dateTime.ts'
-import { focusableByScript, keepFocusAfterDialog, keepFocusInSection, rememberFocus } from './focusRestore.ts'
+import { focusableByScript, keepFocusAfterDialog, keepFocusInSection, keepingFocus, rememberFocus } from './focusRestore.ts'
 
 type DeviceSnapshot = DeviceList & { generation: number }
 
@@ -247,7 +247,8 @@ export function DevicesView({ openHttpsSettings, openConversation, request = api
         {pane.kind === 'device' && (shownDevice
           ? <DeviceDetails key={shownDevice.id} device={shownDevice} now={now} openConversation={openConversation} remove={(id) => void remove(id)} removing={removing} request={request} support={support} />
           : list && <WorkspaceEmptyState description="It was removed. Choose another from the list." title="Device not found" />)}
-        {pane.kind === 'add' && <AddDevice
+        {/* The banner above says why, with Retry, when it was never read. */}
+        {pane.kind === 'add' && (support || !supportError) && <AddDevice
           now={now}
           openHttpsSettings={openHttpsSettings}
           list={list}
@@ -443,7 +444,7 @@ function ApprovedFolders({ device, request }: { device: CompanionDevice; request
    * stored. A list that changed meanwhile (a confirmation may have added a folder) is reloaded instead, and the change
    * is not made; a refused folder is named.
    */
-  async function save(current: DeviceApprovedFolders, next: string[], done: string, adding: string | null = null): Promise<boolean> {
+  const save = keepingFocus(async (current: DeviceApprovedFolders, next: string[], done: string, adding: string | null = null): Promise<boolean> => {
     const signal = lifetime.current?.signal
     setSaving(true); setSaveError(null); setNotice(null)
     try {
@@ -469,7 +470,7 @@ function ApprovedFolders({ device, request }: { device: CompanionDevice; request
     } finally {
       if (!signal?.aborted) setSaving(false)
     }
-  }
+  })
 
   async function add(event: FormEvent) {
     event.preventDefault()

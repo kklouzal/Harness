@@ -337,7 +337,9 @@ internal sealed class ExecJobStore(
         catch (JsonException)
         { return new(true, false, "The runtime returned invalid process-settlement metadata; the durable lease was not released."); }
         // TimeoutException: the reply deadline (ExecRuntimeClient.FileControlResponseTimeout) passed, which proves nothing either way.
-        catch (Exception exception) when (exception is HttpRequestException or IOException or InvalidOperationException or TimeoutException)
+        // Nor does a request cancelled because the environment's connection was dropped.
+        catch (Exception exception) when (exception is HttpRequestException or IOException or InvalidOperationException or TimeoutException
+            || exception is OperationCanceledException && !token.IsCancellationRequested)
         { return new(true, false, "Authenticated runtime cleanup is unavailable or unconfirmed; the durable lease was not released."); }
         if (!proof.SettlementConfirmed || proof.Fence != fence || proof.ExecutionId != jobId)
             return new(true, false, proof.Error ?? "Matching process settlement remains unconfirmed; lease is held.");
@@ -367,6 +369,8 @@ internal sealed class ExecJobStore(
                 || reader.GetGuid(1) != fence.RuntimeInstanceId || reader.GetInt64(2) != fence.Generation)
                 return new(true, false, "Process cleanup was confirmed for the original fence, but the durable job fence changed; no replacement lease was released.");
         }
+        // Before the signals: the scheduler and the clients read this row again at once.
+        await ownerDb.CommitAsync(token);
         wakeSignal.Signal();
         deltaBroadcaster.NotifyDurableStateChanged(ownerId, conversationId);
         return new(true, true, null);

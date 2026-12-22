@@ -11,6 +11,7 @@ import {
   type McpCapabilities, type McpCredentialMode, type McpConversationSelection, type McpConversationServer, type McpConversationTool, type McpPromptArgument,
   type McpServerStatus, type McpToolKind, type McpTotals,
 } from './mcp.ts'
+import { COMMAND_NAME_PATTERN } from './slashCommands.ts'
 
 // The instance's MCP server registry (Settings → MCP servers), OAuth sign-in, and the
 // conversation selection panel's editing. Loaded with those views, not at first paint; the decoding rules are
@@ -24,8 +25,6 @@ const optionalRecord = (value: unknown, path: string): Record<string, unknown> |
 
 const SHA256_PATTERN = /^[0-9a-f]{64}$/i
 const PROTOCOL_ERA_PATTERN = /^[A-Za-z0-9._-]{1,32}$/
-/** A command name (server CommandNames). */
-const COMMAND_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/
 
 export const mcpTransports = ['auto', 'streamable_http', 'sse'] as const
 export type McpTransport = typeof mcpTransports[number]
