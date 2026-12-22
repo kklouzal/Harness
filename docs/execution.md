@@ -502,6 +502,8 @@ A durable terminal row and physical process/callback settlement are different. P
 
 Startup recovery records interrupted work and verifies required runtime cleanup before claims proceed. If it cannot prove settlement, the conversation/runtime remains blocked. Restore connectivity or restart the relevant runtime, then follow normal recovery; do not release guards manually without understanding remaining processes.
 
+While PostgreSQL is unavailable, no queued run or background job starts; claiming resumes by itself when it returns. A claim whose commit lost its connection is read back from the run's or job's own row: it either took effect and is executed, or the work is still queued. A run or job whose end cannot be stored stops the server, because nothing but the next start's recovery ends a running row without an executor.
+
 Eligible conversational recovery notices instruct the model to inspect outputs before continuing. Completed/cancelled work is not revived, and Cron retains its separate scheduler-owned policy. Browser closures/restarts use bounded runtime-journal/wake paths; lost or overflowed notices are reported, not imagined into exact closure timestamps. Graceful and hard process exits have different evidence.
 
 The durable wake queue does not silently discard its oldest events. Its receipts distinguish pending, observed, native steer, safe boundary and admitted follow-up. Delivery can be delayed by actual work and provider readiness; no fixed latency or global exactly-once guarantee is claimed.

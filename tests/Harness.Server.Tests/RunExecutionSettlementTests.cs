@@ -101,6 +101,43 @@ public sealed partial class RunWorkerPostgreSqlTests
     /// <summary>One of RunWorkerPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
     public sealed class RunExecutionSettlementCases
     {
+        // A running run without an executor would wait for the next server start, and a claim repeated after it was committed
+        // would find nothing: the row decides which of the two happened.
+        [PostgreSqlTheory]
+        [InlineData(false, false)]
+        [InlineData(false, true)]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        public async Task AClaimWhoseCommitLostItsConnectionIsExecutedExactlyIfItTookEffect(bool paused, bool committed)
+        {
+            var fixture = await CreateFixture();
+            await using var proxy = new DatabaseConnectionProxy(fixture.ConnectionString);
+            var token = TestContext.Current.CancellationToken;
+            try
+            {
+                if (paused)
+                    await ExecuteAsync(fixture.ConnectionString, """
+                        UPDATE runs SET status='running', started_at=clock_timestamp(), provider_wait_since=clock_timestamp(),
+                            provider_wait_resume_at=clock_timestamp(), provider_wait_state=@value::jsonb WHERE id=@id
+                        """, fixture.RunId, new RunResumeState().Serialize());
+                proxy.Lose(committed ? DatabaseConnectionProxy.Loss.CommitReply : DatabaseConnectionProxy.Loss.CommitRequest);
+
+                var claiming = RunWorker.ClaimAsync(proxy.ConnectionString, token);
+
+                if (!committed)
+                {
+                    await Assert.ThrowsAnyAsync<NpgsqlException>(() => claiming);
+                    claiming = RunWorker.ClaimAsync(proxy.ConnectionString, token);
+                }
+                var claim = await claiming;
+                Assert.Equal((fixture.RunId, paused), (claim?.Id, claim?.Resume is not null));
+                Assert.Equal("running", await ScalarAsync<string>(fixture.ConnectionString,
+                    "SELECT status FROM runs WHERE id=@id AND provider_wait_since IS NULL", fixture.RunId));
+                Assert.Null(await RunWorker.ClaimAsync(proxy.ConnectionString, token));
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
         [PostgreSqlFact]
         public async Task DeletionRootLeaseBlocksQueuedDescendantsWhileUnrelatedClaimsContinue()
         {

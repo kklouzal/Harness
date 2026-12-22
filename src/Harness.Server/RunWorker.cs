@@ -136,10 +136,24 @@ internal sealed class RunWorker(
     {
         while (!stoppingToken.IsCancellationRequested)
         {
-            using var execution = await _settlement.ClaimAsync(_connectionString, wakeSignal.Signal, stoppingToken,
-                capacityBlocked: () => logger.LogWarning(
-                    "Run admission is waiting because all {GuardCapacity} foreground cleanup guards are occupied; verified outstanding cleanup or controlled server/runtime recovery is required, and no guard was evicted",
-                    RunExecutionSettlement.MaximumConversationGuards));
+            RunExecutionSettlement.Execution? claimed;
+            try
+            {
+                claimed = await _settlement.ClaimAsync(_connectionString, wakeSignal.Signal, stoppingToken,
+                    capacityBlocked: () => logger.LogWarning(
+                        "Run admission is waiting because all {GuardCapacity} foreground cleanup guards are occupied; verified outstanding cleanup or controlled server/runtime recovery is required, and no guard was evicted",
+                        RunExecutionSettlement.MaximumConversationGuards));
+            }
+            catch (Exception exception) when (!stoppingToken.IsCancellationRequested && exception is NpgsqlException or TimeoutException)
+            {
+                // Nothing was claimed (ClaimCommit), so queued runs stay queued. Only this step outlives a database error: ending
+                // the worker would stop the server and every active run. A failure to record a claimed run's end below still
+                // does that, because the run would stay running without an executor until the next start recovers it.
+                if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Queued runs could not be claimed; trying again");
+                await Task.Delay(IdlePollInterval, stoppingToken);
+                continue;
+            }
+            using var execution = claimed;
             if (execution is null)
             {
                 await wakeSignal.WaitAsync(IdlePollInterval, stoppingToken);
@@ -231,7 +245,7 @@ internal sealed class RunWorker(
                 await MarkFailedAsync(
                     _connectionString, claim.OwnerUserId, claim.Id, FailureText(exception),
                     stoppingToken, deltaBroadcaster, voiceOutboxWakeSignal: voiceWakeSignal);
-                await RefreshTerminalGoalLedgerAsync(_connectionString, goalLedgerObserver, claim, deltaBroadcaster, stoppingToken);
+                await RefreshTerminalGoalLedgerAsync(_connectionString, goalLedgerObserver, claim, deltaBroadcaster, logger, stoppingToken);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -251,7 +265,7 @@ internal sealed class RunWorker(
                     resume: exception is ForegroundSettlementException ? RunResume.AfterEnvironmentLoss : RunResume.None,
                     voiceOutboxWakeSignal: voiceWakeSignal);
                 if (exception is not GoalLedgerUnavailableException)
-                    await RefreshTerminalGoalLedgerAsync(_connectionString, goalLedgerObserver, claim, deltaBroadcaster, stoppingToken);
+                    await RefreshTerminalGoalLedgerAsync(_connectionString, goalLedgerObserver, claim, deltaBroadcaster, logger, stoppingToken);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
             }
             finally
@@ -368,7 +382,7 @@ internal sealed class RunWorker(
         if (claim.IsSubagent && subagents is not null)
             await CleanupDiagnostic.TryPersistAsync(token => subagents.SettleAsync(claim.OwnerUserId, claim.Id, token), claim.Id,
                 logger, stoppingToken);
-        await RefreshTerminalGoalLedgerAsync(_connectionString, goalLedgerObserver, claim, deltaBroadcaster, stoppingToken);
+        await RefreshTerminalGoalLedgerAsync(_connectionString, goalLedgerObserver, claim, deltaBroadcaster, logger, stoppingToken);
         NotifySubagentParent(deltaBroadcaster, claim);
         deltaBroadcaster.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
         deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -642,8 +656,17 @@ internal sealed class RunWorker(
         rotation ??= new();
         foreach (var ownerUserId in rotation.Order(await AccountDirectory.OwnersWithQueuedRunsAsync(connectionString, cancellationToken)))
         {
-            var claim = await ClaimForOwnerAsync(connectionString, ownerUserId, cancellationToken,
-                unsettledConversations, deletingAgents, deletingConversationRoots);
+            RunClaim? claim;
+            try
+            {
+                claim = await ClaimForOwnerAsync(connectionString, ownerUserId, cancellationToken,
+                    unsettledConversations, deletingAgents, deletingConversationRoots);
+            }
+            catch
+            {
+                rotation.Served(ownerUserId); // The next pass starts after an owner whose claim fails, not with it.
+                throw;
+            }
             if (claim is null) continue;
             rotation.Served(ownerUserId);
             return claim;
@@ -777,9 +800,8 @@ internal sealed class RunWorker(
                       r.started_at;
             """;
 
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand(sql, connection);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, ownerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, ownerDb.Connection, ownerDb.Transaction);
         command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("unsettled_conversations",
             NpgsqlDbType.Array | NpgsqlDbType.Uuid, unsettledConversations ?? []);
@@ -790,7 +812,7 @@ internal sealed class RunWorker(
         // Prepared: PostgreSQL then keeps its generic plan instead of planning the claim (2 ms) at every attempt.
         await command.PrepareAsync(cancellationToken);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        return await reader.ReadAsync(cancellationToken)
+        var claim = await reader.ReadAsync(cancellationToken)
             ? new RunClaim(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
                 reader.GetGuid(3), reader.GetString(4), reader.GetString(5),
                 reader.IsDBNull(6) ? null : new Uri(reader.GetString(6)),
@@ -804,6 +826,12 @@ internal sealed class RunWorker(
                 reader.IsDBNull(22) ? null : reader.GetDateTime(23).AddSeconds(reader.GetInt32(22)),
                 reader.IsDBNull(22) ? null : reader.GetInt32(22))
             : null;
+        await reader.DisposeAsync();
+        if (claim is not null)
+            await ClaimCommit.CommitAsync(connectionString, ownerDb,
+                "SELECT started_at IS NOT NULL AND provider_wait_since IS NULL FROM runs WHERE id=@id FOR NO KEY UPDATE NOWAIT",
+                claim.Id, cancellationToken);
+        return claim;
     }
 
     // Shared by provider admission, runtime status frame recording and the
@@ -1747,7 +1775,7 @@ internal sealed class RunWorker(
                     connectionString, claim, runSequence, turn.AssistantContent,
                     null, cancellationToken, voiceOutboxWakeSignal,
                     final?.StopReason);
-                await RefreshTerminalGoalLedgerAsync(connectionString, goalLedgerObserver, claim, deltaBroadcaster, cancellationToken);
+                await RefreshTerminalGoalLedgerAsync(connectionString, goalLedgerObserver, claim, deltaBroadcaster, logger, cancellationToken);
                 return;
             }
 
@@ -1894,7 +1922,7 @@ internal sealed class RunWorker(
                         result.TerminalContent,
                         result.Question is null ? null : parsedCall.ExecutionId,
                         cancellationToken, voiceOutboxWakeSignal);
-                    await RefreshTerminalGoalLedgerAsync(connectionString, goalLedgerObserver, claim, deltaBroadcaster, cancellationToken);
+                    await RefreshTerminalGoalLedgerAsync(connectionString, goalLedgerObserver, claim, deltaBroadcaster, logger, cancellationToken);
                     return;
                 }
                 messages.Add(HarnessMessage.ToolResult(
@@ -2864,7 +2892,7 @@ internal sealed class RunWorker(
                 continuationFingerprint, agentSystemPrompt,
                 pendingQuestionExecutionId,
                 cancellationToken, voiceOutboxWakeSignal);
-            await RefreshTerminalGoalLedgerAsync(connectionString, goalLedgerObserver, claim, deltaBroadcaster, cancellationToken);
+            await RefreshTerminalGoalLedgerAsync(connectionString, goalLedgerObserver, claim, deltaBroadcaster, logger, cancellationToken);
             return;
         }
     }
@@ -2901,7 +2929,7 @@ internal sealed class RunWorker(
 
     private static async Task RefreshTerminalGoalLedgerAsync(
         string connectionString, GoalLedgerObserver? observer, RunClaim claim,
-        AssistantDeltaBroadcaster? broadcaster, CancellationToken cancellationToken)
+        AssistantDeltaBroadcaster? broadcaster, ILogger? logger, CancellationToken cancellationToken)
     {
         if (claim.IsSubagent || observer is null || cancellationToken.IsCancellationRequested) return;
         try
@@ -2911,6 +2939,11 @@ internal sealed class RunWorker(
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             // Main work is already terminal; the observer leaves its evidence pending.
+        }
+        catch (Exception exception) when (exception is NpgsqlException or TimeoutException)
+        {
+            // Pending likewise. Escaping would end the run worker, and with it the server, after the run's end was recorded.
+            if (logger?.IsEnabled(LogLevel.Warning) == true) logger.LogWarning(exception, "The goal ledger of run {RunId} could not be refreshed at its end", claim.Id);
         }
     }
 

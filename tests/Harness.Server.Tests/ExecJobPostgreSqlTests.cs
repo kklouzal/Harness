@@ -873,6 +873,73 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
         }
     }
 
+    [PostgreSqlTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AClaimWhoseCommitLostItsConnectionIsExecutedExactlyIfItTookEffect(bool committed)
+    {
+        var fixture = await CreateFixture();
+        await using var proxy = new DatabaseConnectionProxy(fixture.ConnectionString);
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        using var cancellations = new ExecJobCancellationCoordinator();
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            using var worker = Worker(fixture with { ConnectionString = proxy.ConnectionString }, Workspace(fixture), new ExecJobWakeSignal(),
+                cancellations, broadcaster);
+            var jobId = await InsertJob(fixture, "true");
+            proxy.Lose(committed ? DatabaseConnectionProxy.Loss.CommitReply : DatabaseConnectionProxy.Loss.CommitRequest);
+
+            var claiming = worker.ClaimAsync(token);
+
+            if (!committed)
+            {
+                await Assert.ThrowsAnyAsync<NpgsqlException>(() => claiming);
+                Assert.Equal("queued", (await ReadJob(fixture.ConnectionString, jobId)).Status);
+                claiming = worker.ClaimAsync(token);
+            }
+            Assert.Equal(jobId, (await claiming)?.Id);
+            Assert.Equal("running", (await ReadJob(fixture.ConnectionString, jobId)).Status);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+            Directory.Delete(Workspace(fixture).ManagedRootPath, true);
+        }
+    }
+
+    // The worker's failure would stop the server and every active run.
+    [PostgreSqlFact]
+    public async Task TheWorkerOutlivesADatabaseThatIsAwayWhileItPolls()
+    {
+        var fixture = await CreateFixture();
+        await using var proxy = new DatabaseConnectionProxy(fixture.ConnectionString);
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        using var cancellations = new ExecJobCancellationCoordinator();
+        var workspace = Workspace(fixture);
+        using var worker = Worker(fixture with { ConnectionString = proxy.ConnectionString }, workspace, new ExecJobWakeSignal(),
+            cancellations, broadcaster);
+        try
+        {
+            await worker.StartAsync(TestContext.Current.CancellationToken);
+            await WaitForStatus(fixture.ConnectionString, await InsertJob(fixture, "true"), "succeeded");
+
+            proxy.Refusing = true;
+            await TestWait.UntilAsync(() => Task.FromResult(proxy.Refused > 1 || worker.ExecuteTask!.IsCompleted));
+            Assert.False(worker.ExecuteTask!.IsCompleted);
+            var jobId = await InsertJob(fixture, "true");
+            proxy.Refusing = false;
+
+            await WaitForStatus(fixture.ConnectionString, jobId, "succeeded");
+        }
+        finally
+        {
+            await worker.StopAsync(CancellationToken.None);
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+            Directory.Delete(workspace.ManagedRootPath, true);
+        }
+    }
+
     [PostgreSqlFact]
     public async Task SchedulerFailureCancelsAndJoinsActiveJobsBeforeFaulting()
     {
