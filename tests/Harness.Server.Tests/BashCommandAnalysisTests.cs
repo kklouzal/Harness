@@ -502,6 +502,27 @@ public sealed class BashCommandAnalysisTests
         Assert.Contains("write:.git", Paths(analysis));
     }
 
+    [Theory]
+    [InlineData("#!/usr/bin/env bash", true)]
+    [InlineData("#!/usr/bin/env /bin/bash", true)]
+    [InlineData("#!/usr/bin/env -S LANG=C bash -e", true)]
+    [InlineData("#!/usr/bin/env -Sbash -e", true)]
+    [InlineData("#!/usr/bin/env -S/bin/bash", true)]
+    [InlineData("#!/bin/busybox sh", true)]
+    [InlineData("#!/usr/bin/env -S python3 -u", false)]
+    public void AScriptIsShellTextWhateverStartsItsShell(string shebang, bool shell) =>
+        Assert.Equal(shell, Commands(Analyze("./x", new() { ["x"] = shebang + "\ngit push\n" })).Contains("git push"));
+
+    [Theory]
+    [InlineData("'~/x.sh'", "git push")]
+    [InlineData("\\~/x.sh", "git push")]
+    [InlineData("bash \"~/x.sh\"", "git push")]
+    [InlineData("cd '~' && ./x.sh", "git push")]
+    [InlineData("~/x.sh", "ls home")]
+    [InlineData("x=~/x.sh; \"$x\"", "ls home")]
+    public void AQuotedTildeIsADirectoryOfThatName(string command, string expected) =>
+        Assert.Contains(expected, Commands(Analyze(command, new() { ["~/x.sh"] = "git push", [".home/x.sh"] = "ls home" })));
+
     [Fact]
     public void ScriptsThatCannotBeInspectedAreOpaque()
     {

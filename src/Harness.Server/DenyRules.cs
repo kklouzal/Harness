@@ -548,7 +548,7 @@ internal static class DenyRuleEvaluator
         if (path.Count == 1 && path[0].Length == 0) return null;
         var absolute = path[0].Length == 0;
         if (absolute && root is null) return null;
-        var first = Text(path[0]);
+        var first = word.HasQuotedTilde ? null : Text(path[0]);
         if (first == "~") path[0] = Characters(".home");
         // ~+, ~- and ~1 name directories the shell was in, and cd is not followed.
         else if (first is { Length: > 1 } && first[0] == '~' && first.AsSpan(1).IndexOfAnyExcept("+-0123456789") < 0) path.RemoveAt(0);

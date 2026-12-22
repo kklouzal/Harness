@@ -80,6 +80,10 @@ internal sealed partial class ShellWord
         && Parts.Any(part => part.Dynamic);
     /// <summary>The value when <see cref="IsLiteral"/>; null otherwise.</summary>
     internal string? Literal => IsLiteral ? string.Concat(Parts.Select(part => part.Text)) : null;
+    /// <summary>The word starts with a <c>~</c> that is quoted where it is written: a file of that name, not the home directory.</summary>
+    internal bool HasQuotedTilde => Source is ['\'' or '"' or '\\', ..] && !Source.Contains('$') && Literal?.StartsWith('~') == true;
+    /// <summary><see cref="Literal"/> as a path in which a leading <c>~</c> is the home directory.</summary>
+    internal string? PathLiteral => HasQuotedTilde ? "./" + Literal : Literal;
 
     internal bool HasUnquotedGlob => Parts.Any(part => !part.Dynamic && !part.Quoted
         && part.Text.AsSpan().IndexOfAny("*?[") >= 0);
@@ -437,7 +441,7 @@ internal sealed partial class BashCommandAnalyzer
         AnalyzeSource(Encoding.UTF8.GetBytes(command), "command", 0, state);
         foreach (var (path, exists, construct) in state.ProgramFiles)
             if (state.Paths.Where(access => exists ? ReplacesContent(access) : (access.Access & PathAccess.Write) != 0)
-                    .Select(access => access.Path.Literal).Concat(state.PlacedFiles)
+                    .Select(access => access.Path.PathLiteral).Concat(state.PlacedFiles)
                     .Any(written => written is not null && ResolveScriptPath(written, out _) == path))
                 state.Opaque.Add(construct);
         // Alias expansion (shopt -s expand_aliases) rewrites a command's first word at run time, so
@@ -1022,7 +1026,7 @@ internal sealed partial class BashCommandAnalyzer
         var operands = arguments.SkipWhile(word => command == "cd" ? IsOption(word) : word.Literal is "-n").ToArray();
         if (command == "popd" || operands.Length > 1) { state.ComputedDirectoryChange = true; return; }
         // An unquoted glob names a directory only the shell knows.
-        var target = operands.Length == 0 ? (command == "cd" ? "~" : null) : operands[0].HasUnquotedGlob ? null : operands[0].Literal;
+        var target = operands.Length == 0 ? (command == "cd" ? "~" : null) : operands[0].HasUnquotedGlob ? null : operands[0].PathLiteral;
         if (target is null or "-" || target.StartsWith('+') || target.StartsWith('-')) { state.ComputedDirectoryChange = true; return; }
         string? relative;
         if (target == "~" || target.StartsWith("~/", StringComparison.Ordinal)) relative = state.HomeAssigned ? null : ".home" + target[1..];
@@ -1636,8 +1640,8 @@ internal sealed partial class BashCommandAnalyzer
         if (path.Resolved is [var resolvedPath]) path = resolvedPath;
         var state = scope.State;
         if (state.Scripts > MaxScripts) return; // Refused for the limit already.
-        if (_scripts is not null && path.Literal?.StartsWith('~') == true) state.HomeScript ??= (TextBounds.BoundDiagnostic(source, 300), scope.Origin);
-        if (path.Literal is not { } literal || literal.StartsWith('/') || literal.StartsWith('~')
+        if (_scripts is not null && path.PathLiteral?.StartsWith('~') == true) state.HomeScript ??= (TextBounds.BoundDiagnostic(source, 300), scope.Origin);
+        if (path.PathLiteral is not { } literal || literal.StartsWith('/') || literal.StartsWith('~')
             || state.DirectoryChanges.Count == 0 && !state.ComputedDirectoryChange)
         {
             InspectScriptAt(scope, [path], source, construct, arguments, requireShellInterpreter);
@@ -1649,7 +1653,7 @@ internal sealed partial class BashCommandAnalyzer
                 $"'{literal}' is run after cd to a directory only known at run time, so which file runs cannot be inspected. Run it by its path from the workspace root.");
             return;
         }
-        InspectScriptAt(scope, [path, .. state.DirectoryChanges.Select(directory => ShellWord.FromLiteral(directory + "/" + literal))],
+        InspectScriptAt(scope, [path, .. state.DirectoryChanges.Select(directory => ShellWord.FromLiteral("./" + directory + "/" + literal))],
             source, construct, arguments, requireShellInterpreter);
     }
 
@@ -1684,7 +1688,7 @@ internal sealed partial class BashCommandAnalyzer
     {
         resolved = "";
         // ~+, ~- and ~user name directories known only at run time.
-        if (path.Literal is not { } literal || literal.StartsWith('~') && !literal.StartsWith("~/", StringComparison.Ordinal))
+        if (path.PathLiteral is not { } literal || literal.StartsWith('~') && !literal.StartsWith("~/", StringComparison.Ordinal))
         {
             Opaque(scope, construct + " path computed at run time", source,
                 $"Name the script by a literal workspace path (for example 'bash scripts/build.sh') so it can be inspected.");
@@ -1802,11 +1806,10 @@ internal sealed partial class BashCommandAnalyzer
         var end = Array.IndexOf(content, (byte)'\n');
         var line = Encoding.UTF8.GetString(content, 2, (end < 0 ? content.Length : end) - 2).Trim();
         var words = line.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries);
-        if (words.Length == 0) return true;
-        var interpreter = words[0][(words[0].LastIndexOf('/') + 1)..];
-        if (interpreter == "env")
-            interpreter = words.Skip(1).FirstOrDefault(word => !word.StartsWith('-')) ?? "";
-        return Shells.Contains(interpreter);
+        // The shell can be behind a wrapper and its options: env -S A=1 bash, env -Sbash, env /bin/bash, busybox sh.
+        return words.Length == 0 || words
+            .Select(word => word.StartsWith("-S", StringComparison.Ordinal) ? word[2..] : word)
+            .Any(word => Shells.Contains(word[(word.LastIndexOf('/') + 1)..]));
     }
 
     /// <summary>Converts an absolute path inside the execution root to a root-relative one.</summary>
