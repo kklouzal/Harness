@@ -397,7 +397,6 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const [attachmentError, setAttachmentError] = useState<string | null>(null)
   const [attachmentAdmissionError, setAttachmentAdmissionError] = useState<string | null>(null)
   const [pendingUploadView, setPendingUploadView] = useState<AttachmentUploadView | null>(null)
-  const attachmentInputRef = useRef<HTMLInputElement>(null)
   const attachmentUploadRef = useRef<AttachmentUploadOperation | null>(null)
   const pendingAttachmentBatchRef = useRef<AttachmentUploadBatch | null>(null)
   const pendingAttachmentRemovalsRef = useRef<string[]>([])
@@ -2613,7 +2612,6 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     }
     if (pendingAttachmentBatchRef.current || attachmentUploadRef.current) {
       setAttachmentAdmissionError('These files were not added. Finish or discard the existing upload batch before selecting another batch.')
-      if (attachmentInputRef.current) attachmentInputRef.current.value = ''
       return
     }
     const limits = mediaLimitsRef.current
@@ -2634,7 +2632,6 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     pendingAttachmentBatchRef.current = batch
     stagedChoiceRef.current.edited = true
     stagedChoiceRef.current.ids = [...batch.selectedIds]
-    if (attachmentInputRef.current) attachmentInputRef.current.value = ''
     setAttachmentError(null)
     setAttachmentAdmissionError(null)
     publishAttachmentBatch(batch)
@@ -3699,7 +3696,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const stablePostMessage = useStableCallback(postMessage)
   const stableSubmitComposer = useStableCallback(submitComposer)
   const stableCancelQueuedTurnEdit = useStableCallback(cancelQueuedTurnEdit)
-  const stableUploadAttachments = useStableCallback((files: Iterable<File> | null) => { void uploadAttachments(files) })
+  const stableUploadAttachments = useStableCallback(uploadAttachments)
   const stableRemoveStagedAttachment = useStableCallback((attachmentId: string) => { void removeStagedAttachment(attachmentId) })
   const stableAttachSkill = useStableCallback((skill: SkillChip) => {
     if (selectedConversationId) setStagedSkills(selectedConversationId, withSkill(stagedSkills, skill))
@@ -4327,7 +4324,6 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         {selectedConversation && !shownSubagent && <ChatComposer
           activeRun={activeRun}
           attachmentError={[attachmentError, attachmentAdmissionError].filter(Boolean).join(' ') || null}
-          attachmentInputRef={attachmentInputRef}
           attachmentLimitsText={composerLimitsText(mediaLimits)}
           attachmentNotices={attachmentNotices}
           beginQueuedTurnEdit={stableBeginQueuedTurnEdit}

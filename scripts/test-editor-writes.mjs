@@ -1034,6 +1034,15 @@ try {
     assert.equal(stored.includes('owned synthetic file payload') || stored.includes('unsent.txt'), false)
   })
 
+  await scenario('a refused file selection leaves the file input empty, so choosing the same files again is a new choice', 'chat', async ({ page, state }) => {
+    const input = page.locator('.message-form input[type="file"]')
+    await input.setInputFiles(Array.from({ length: 7 }, (_, index) => payload(`refused-${index}.txt`)))
+    await page.locator('.attachment-error').filter({ hasText: 'A turn can include at most 6 files.' }).waitFor()
+    // A browser fires no change event when the chosen files equal the input's value.
+    assert.equal(await input.evaluate(element => element.value), '')
+    assert.equal(state.uploadAttempts, 0)
+  })
+
   await scenario('upload parked batch survives conversation ABA, rejects a replacement batch and resumes only its captured scope', 'chat', async ({ page, state, writes, holdNext }) => {
     const gate = holdNext()
     await selectFiles(page, [payload('interrupted.txt'), payload('captured-remaining.txt')])
