@@ -2988,12 +2988,10 @@ internal static class FeatureEndpoints
                 "Admitted turn could not be read after its durable commit.");
         var message = new MessageResponse(
             reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetInt32(3),
-            reader.GetString(4), reader.GetString(5), reader.GetDateTime(6),
-            await ReadMessageAttachmentsAsync(
-                configuration, ownerUserId, outcome.MessageId.Value,
-                cancellationToken));
+            reader.GetString(4), reader.GetString(5), reader.GetDateTime(6), []);
         var run = RunResponse.Read(reader, 7);
         await reader.DisposeAsync();
+        message = message with { Attachments = await ReadMessageAttachmentsAsync(connection, ownerUserId, message.Id, cancellationToken) };
         await using (var chips = new NpgsqlCommand(MessageSkillChips.MessagesSql("a.message_id=@message_id"), connection))
         {
             chips.Parameters.AddWithValue("owner_user_id", ownerUserId);
@@ -3514,8 +3512,7 @@ internal static class FeatureEndpoints
     }
 
     private static async Task<IReadOnlyList<AttachmentMetadata>> ReadMessageAttachmentsAsync(
-        IConfiguration configuration, Guid ownerUserId, Guid messageId,
-        CancellationToken cancellationToken)
+        NpgsqlConnection connection, Guid ownerUserId, Guid messageId, CancellationToken cancellationToken)
     {
         const string sql = """
             SELECT id, original_file_name, kind, media_type, byte_length,
@@ -3524,8 +3521,6 @@ internal static class FeatureEndpoints
             WHERE owner_user_id=@owner AND message_id=@message
             ORDER BY ordinal;
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, ownerUserId, cancellationToken);
-        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("message", messageId);
