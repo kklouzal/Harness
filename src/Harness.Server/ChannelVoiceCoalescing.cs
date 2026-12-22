@@ -5,11 +5,10 @@ using NpgsqlTypes;
 
 /// <summary>
 /// Voice turn coalescing (docs/channels.md#voice-turn-coalescing), for voice bindings with
-/// <c>voice_coalescing</c>. While a voice turn has not been heard yet (from its admission until its
-/// reply's first audio is handed to the bridge), a newly admitted triggering utterance supersedes it:
-/// the turn is cancelled (if still active) or its unplayed reply skipped, hidden from context, and one
-/// combined turn carrying all of its utterances plus the waiting ones is admitted in the same
-/// transaction. Once the reply is being heard, or when the turn may have had side effects or reached
+/// <c>voice_coalescing</c>. While a voice turn is still being worked on and none of its reply was handed
+/// to speech, a newly admitted triggering utterance supersedes it: the turn is cancelled and hidden from
+/// context, and one combined turn carrying all of its utterances plus the waiting ones is admitted in the
+/// same transaction. Once the turn finished or its speech began, or when it may have had side effects or reached
 /// <see cref="MaximumSupersedes"/> or <see cref="SupersedeWindow"/>, the waiting utterances are batched
 /// into the next turn instead, so the agent always answers.
 /// </summary>

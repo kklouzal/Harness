@@ -7202,9 +7202,8 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
       }))
     } else if (value?.type === 'voice_status') {
       // Roster refresh uses the SDK's own serialized cursor but does not touch
-      // the audio pump, so status remains inspectable during a long track. A
-      // Media repair is serialized; read-only status stays bounded independently
-      // so it remains inspectable while an admitted track is playing.
+      // the audio pump. Media repair is serialized; read-only status stays bounded
+      // independently, so it remains inspectable while an admitted track is playing.
       void enqueueVoiceStatus(value, () => voiceMedia !== null, handleVoice).catch((reason) => emit({
         type: 'voice_result', operationId: safeCorrelationId(value?.operationId),
         succeeded: false, error: safeError(reason),
