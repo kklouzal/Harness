@@ -29,6 +29,7 @@ internal sealed class OpenAiCompatibleContextService
 
     internal const string HttpClientName = "openai-compatible.context";
     internal const string NotUsedForConversations = "Not checked; this provider is not used for conversations.";
+    internal const string LlamaChatCountEndpoint = "v1/chat/completions/input_tokens";
     internal const int MaxMetadataResponseBytes = 262_144;
     internal const int MaxTemplateResponseBytes = HarnessProviderLimits.MaxProviderResponseBytes;
     // Whole-context measurement precedes chunk selection. Token-ID arrays can be
@@ -499,7 +500,8 @@ internal sealed class OpenAiCompatibleContextService
         IReadOnlyList<HarnessMessage> messages,
         CancellationToken cancellationToken) => await CountPromptTokensAsync(
             OpenAiCompatibleEndpoint.For(provider), messages, "auto", cancellationToken,
-            thinkingProfile: await thinkingDiscovery.ResolveProfileAsync(provider, cancellationToken));
+            thinkingProfile: await thinkingDiscovery.ResolveProfileAsync(provider, cancellationToken),
+            mediaBudget: MediaLimits.Resolve(provider.ConfigurationJson, null).EncodedBudget);
 
     internal async Task<int> CountPromptTokensAsync(
         ProviderConfig provider,
@@ -513,7 +515,8 @@ internal sealed class OpenAiCompatibleContextService
         return await CountPromptTokensAsync(
             OpenAiCompatibleEndpoint.For(provider),
             messages, toolChoice, cancellationToken, tools,
-            reasoningEffort is null ? ThinkingControl.Unknown : profile.Select(reasoningEffort), profile);
+            reasoningEffort is null ? ThinkingControl.Unknown : profile.Select(reasoningEffort), profile,
+            MediaLimits.Resolve(provider.ConfigurationJson, null).EncodedBudget);
     }
 
     internal async Task<int> CountPlainPromptTokensAsync(
@@ -543,14 +546,16 @@ internal sealed class OpenAiCompatibleContextService
         CancellationToken cancellationToken,
         IReadOnlyList<HarnessToolDefinition>? tools = null,
         ThinkingControl? thinkingControl = null,
-        ProviderThinkingProfile? thinkingProfile = null)
+        ProviderThinkingProfile? thinkingProfile = null,
+        int mediaBudget = HarnessProviderLimits.MaxMediaInputBytes)
     {
-        if (messages.Any(message => message.HasMediaInput))
-            throw new ProviderContextDiagnosticException("llama.cpp multimodal token measurement is not supported by this adapter.");
         try
         {
             using var templateTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             templateTimeout.CancelAfter(provider.RequestTimeout);
+            if (messages.Any(message => message.HasMediaInput))
+                return await CountLlamaMediaPromptAsync(provider, OpenAiCompatibleRequestBuilder.SerializeApplyTemplateRequest(
+                    messages, toolChoice, tools, thinkingControl, thinkingProfile, provider.Model, mediaBudget), templateTimeout.Token);
             var rendered = await ApplyTemplateAsync(provider, messages, toolChoice, templateTimeout.Token, tools, thinkingControl, thinkingProfile);
             return await TokenizeAsync(provider, rendered, templateTimeout.Token,
                 HarnessProviderLimits.MaxConversationRequestBytes, MaxContextMeasurementResponseBytes);
@@ -590,12 +595,15 @@ internal sealed class OpenAiCompatibleContextService
                 ["messages"] = OpenAiChatMessageTranslator.Translate(messages, thinkingProfile),
                 ["add_generation_prompt"] = true
             };
+            if (messages.Any(message => message.HasMediaInput)) payload["model"] = provider.Model;
             (thinkingControl ?? ThinkingControl.Unknown).ForRequest(enableThinking).Apply(payload, enableThinking);
             OpenAiCompatibleRequestBuilder.AddPrivateFunction(payload, function, additionalFunction);
             var requestBytes = JsonSerializer.SerializeToUtf8Bytes(payload);
             if (requestBytes.Length > HarnessProviderLimits.MaxProviderRequestBytes)
                 throw new ProviderPromptMeasurementTooLargeException(
                     "llama.cpp prompt-measurement request exceeded the provider request limit.");
+            if (messages.Any(message => message.HasMediaInput))
+                return await CountLlamaMediaPromptAsync(provider, requestBytes, templateTimeout.Token);
             using var applied = await SendJsonAsync(
                 provider,
                 HttpMethod.Post,
@@ -777,6 +785,33 @@ internal sealed class OpenAiCompatibleContextService
 
     internal static TimeSpan MinimumTimeout(TimeSpan first, TimeSpan second) =>
         first <= second ? first : second;
+
+    // A rendered template holds one marker per image or video, so only the server, which expands them exactly as
+    // generation does, can count such a prompt.
+    private async Task<int> CountLlamaMediaPromptAsync(OpenAiCompatibleEndpoint provider, byte[] requestBytes,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var document = await SendJsonAsync(provider, HttpMethod.Post, LlamaChatCountEndpoint, requestBytes,
+                MaxTemplateResponseBytes, cancellationToken, promptMeasurement: true, visualInput: true);
+            return TryReadInputTokens(document.RootElement, out var count) ? count
+                : throw new ProviderContextDiagnosticException("llama.cpp returned no valid input token count.");
+        }
+        // llama.cpp answers media it cannot decode with HTTP 500. Without a status this is a refusal of the request,
+        // not an outage that would pause the run and repeat it (ProviderTransientRetry.Classify).
+        catch (ProviderContextDiagnosticException exception) when (exception.StatusCode == HttpStatusCode.InternalServerError)
+        {
+            throw new ProviderContextDiagnosticException(exception.Message, exception);
+        }
+    }
+
+    internal static bool TryReadInputTokens(JsonElement root, out int count)
+    {
+        count = 0;
+        return root.ValueKind == JsonValueKind.Object && root.TryGetProperty("input_tokens", out var value)
+            && value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out count) && count >= 0;
+    }
 
     private async Task<string> ApplyTemplateAsync(
         OpenAiCompatibleEndpoint provider,

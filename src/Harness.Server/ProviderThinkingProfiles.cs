@@ -63,6 +63,10 @@ internal sealed record ProviderThinkingProfile(
         .Where(pair => ToolChatSelections.Contains(pair.Value, StringComparer.Ordinal))
         .ToFrozenDictionary(StringComparer.Ordinal);
 
+    // An unstated modality is left to the server's own validation, except where the adapter needs it advertised.
+    internal static bool Admits(bool? advertised, bool mustBeAdvertised) =>
+        mustBeAdvertised ? advertised == true : advertised != false;
+
     internal ThinkingControl Select(string selection) =>
         Selections.TryGetValue(CanonicalSelection(selection), out var control) ? control
             : throw new ProviderUnavailableException("The selected thinking mode is not supported by the effective provider model.");
@@ -149,6 +153,13 @@ internal static class ProviderThinkingProfiles
                 SupportsParallelToolCalls = ReadBoolean(caps, "supports_parallel_tool_calls")
             };
         }
+        if (providerType == ProviderTypes.LlamaCpp
+            && root.TryGetProperty("modalities", out var modalities) && modalities.ValueKind == JsonValueKind.Object)
+            profile = profile with
+            {
+                SupportsImages = ReadBoolean(modalities, "vision"),
+                SupportsVideos = ReadBoolean(modalities, "video")
+            };
         if (providerType == ProviderTypes.Vllm
             && root.TryGetProperty("capabilities", out var inputCapabilities) && inputCapabilities.ValueKind == JsonValueKind.Object)
             profile = profile with { SupportsAudio = ReadBoolean(inputCapabilities, "audio") };

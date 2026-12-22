@@ -344,6 +344,9 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
         if (metadata is null || provider.Type == ProviderTypes.TensorFold
             && !ValidTensorFoldEnvelope(provider, metadata.RootElement)) return ProviderThinkingProfile.Unknown;
         var profile = ProviderThinkingProfiles.FromMetadata(provider.Type, metadata.RootElement);
+        if (provider.Type == ProviderTypes.LlamaCpp && (profile.SupportsImages == true || profile.SupportsVideos == true)
+            && !await CountsChatInputAsync(provider, cancellationToken))
+            profile = profile with { SupportsImages = false, SupportsVideos = false };
         // llama.cpp already rendered each level it lists, so only TensorFold's declarations need the render probes.
         if (profile.Selections.Count == 0 || provider.Type != ProviderTypes.TensorFold) return profile;
 
@@ -378,6 +381,26 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
         // not refute an authoritative generation control or collapse its tiers.
         return profile.WithValidatedSelections(stable.ToDictionary(pair => pair.Key,
             pair => pair.Value.Control, StringComparer.Ordinal), toggle);
+    }
+
+    // Media is admitted only where it can be counted: a llama.cpp server older than its chat token counter
+    // loads a vision model but cannot measure a prompt with an image in it.
+    private async Task<bool> CountsChatInputAsync(ProviderConfig provider, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var counted = await SendAsync(provider, OpenAiCompatibleContextService.LlamaChatCountEndpoint, new
+            {
+                model = provider.Model,
+                messages = new[] { new { role = "user", content = "Reply briefly." } }
+            }, cancellationToken);
+            return counted is not null && OpenAiCompatibleContextService.TryReadInputTokens(counted.RootElement, out _);
+        }
+        // llama.cpp reports a request its template refuses as HTTP 500; the server itself is up.
+        catch (HttpRequestException exception) when (exception.StatusCode == System.Net.HttpStatusCode.InternalServerError)
+        {
+            return false;
+        }
     }
 
     private static Dictionary<string, object?> ProbePayload(ProviderConfig provider) => new()

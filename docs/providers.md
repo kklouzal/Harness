@@ -145,7 +145,7 @@ projection. Valid object arguments, including schema-rejected calls, stay exact.
 This prevents a rejected tool call from poisoning TensorFold's native chat template;
 it does not authorize execution or replay of an external effect.
 
-Exact prompt measurement is provider-specific. llama.cpp uses its template/tokenization facilities with the actual selected model and matching generation options; vLLM uses its supported model/tokenization contract. Training context size, another model’s metadata, byte length, or cumulative usage is not substituted for runtime capacity. Required measurement follows the configured timeout and cancellation; informational probes have their own short deadline.
+Exact prompt measurement is provider-specific. llama.cpp uses its template/tokenization facilities with the actual selected model and matching generation options, and its chat token counter when the prompt holds an image or video ([media](media.md#media_view)); vLLM uses its supported model/tokenization contract. Training context size, another model’s metadata, byte length, or cumulative usage is not substituted for runtime capacity. Required measurement follows the configured timeout and cancellation; informational probes have their own short deadline.
 
 For vLLM, exact counting with JSON output or required/named functions additionally
 needs an explicitly verified preparation contract. Set the advanced `vllmRenderer`
@@ -552,7 +552,7 @@ it when that model changes. Catalog reads do not change the provider's saved def
 Selection validation checks that model's advertised choices before saving.
 
 Local discovery uses explicit native capability metadata (TensorFold's launcher, above; vLLM's
-optional `/tokenizer_info` `capabilities.audio`; llama.cpp's `/props` `chat_template_caps`) or a
+optional `/tokenizer_info` `capabilities.audio`; llama.cpp's `/props` `chat_template_caps` and `modalities`) or a
 configured operator control. Harness never reads, fingerprints or classifies a chat template or a
 model name to decide behavior: the template is the provider's responsibility, so a provider's
 template change does not change what Harness sends. Generation-free `/v1/tokenize` checks validate
