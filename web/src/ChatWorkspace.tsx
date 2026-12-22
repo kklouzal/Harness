@@ -1327,6 +1327,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     let stopEvents = () => {}
     let receivedSnapshot = false
     let receivedConnectionSnapshot = false
+    // Whether a history read began after the current connection opened (its baseline then precedes the read).
+    let readSinceConnection = false
     let loadState = initialConversationLoad<ConversationState>()
     let reportedSetupFailure = false
     let invalidSnapshots = 0
@@ -1486,6 +1488,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           else historyReadRequested = true
         }
       }
+      // The first read can also end before the stream first opens (a slow or refused connection). What changed between
+      // the two was announced to nobody, and a partial baseline need not show it.
+      const baselineAfterRead = !receivedConnectionSnapshot && !historyReadInFlight && loadedRest && !readSinceConnection
+        && snapshot.coverage?.historyComplete === false
       receivedConnectionSnapshot = true
       latestSnapshot = snapshot
       invalidSnapshots = 0
@@ -1499,6 +1505,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         stopForProtocolFailure(reason)
         return
       }
+      if (baselineAfterRead && !historyReadInFlight) requestHistoryReconciliation()
       if (!loadState.restFailed && reportedSetupFailure) {
         reportedSetupFailure = false
         setChannelError('conversation', null)
@@ -1614,6 +1621,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       () => {
         liveConnected = true
         receivedConnectionSnapshot = false
+        readSinceConnection = false
         resetPartial()
         // A reconnect may have missed any number of durable notifications, including
         // mutations outside the newly visible suffix. Reload once, with coalescing.
@@ -1696,6 +1704,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     const loadInitialState = async () => {
       if (historyReadInFlight || !isCurrentLifecycle()) return
       historyReadInFlight = true
+      readSinceConnection = true
       const isBootstrap = firstHistoryRead
       const atStart = isBootstrap
         ? { messages: [], reasoningMessages: [], runs: [], toolExecutions: [] }
