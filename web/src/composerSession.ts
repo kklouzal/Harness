@@ -1,6 +1,7 @@
 import { isSkillChip, isSkillChips } from './skillChips.ts'
 import { decodeTurnEdit, TURN_EDIT_KEY, type TurnEdit } from './turnEdit.ts'
 import { isQueueVersion } from './serverQueue.ts'
+import { MAX_UPLOAD_FILES } from './attachmentUploads.ts'
 import { isRecord } from './jsonValues.ts'
 import type { SkillChip } from './appTypes.ts'
 import { restoreEditingQueuedTurn, type QueuedTurn } from './composerQueue.ts'
@@ -12,6 +13,7 @@ export const AMBIGUOUS_EDIT_ERROR = 'More than one queued edit was recovered. Re
 const MAX_CONTENT_LENGTH = 20_000
 const MAX_ID_LENGTH = 200
 const MAX_TITLE_LENGTH = 200
+const MAX_ERROR_LENGTH = 1_000
 const phases = new Set<QueuedTurn['phase']>([
   'pending', 'editing', 'dispatching', 'waiting-for-terminal', 'failed',
 ])
@@ -109,7 +111,7 @@ function decodeServerEdit(value: unknown): QueueEdit | undefined {
   const row = value.original
   if (!validKey(row.id) || !validKey(row.serverEntryId) || !isQueueVersion(row.queueVersion)
     || typeof row.content !== 'string' || !row.content.length || row.content.length > MAX_CONTENT_LENGTH
-    || row.attachmentIds !== undefined && (!Array.isArray(row.attachmentIds) || row.attachmentIds.length > 6
+    || row.attachmentIds !== undefined && (!Array.isArray(row.attachmentIds) || row.attachmentIds.length > MAX_UPLOAD_FILES
       || !row.attachmentIds.every(validKey))
     || row.skills !== undefined && !isSkillChips(row.skills, 3)) return
   return { conversationId: value.conversationId, original: {
@@ -137,7 +139,7 @@ export function decodeComposerSession(raw: string | null, legacy?: ComposerSessi
       if (!item || typeof item !== 'object') continue
       const turn = item as Record<string, unknown>
       const attachmentIds = Array.isArray(turn.attachmentIds)
-        ? turn.attachmentIds.filter(validKey).slice(0, 8)
+        ? turn.attachmentIds.filter(validKey).slice(0, MAX_UPLOAD_FILES)
         : []
       const skills = Array.isArray(turn.skills) ? turn.skills.filter(isSkillChip).slice(0, 3) : []
       if (!validKey(turn.id) || typeof turn.content !== 'string' || (!turn.content.trim() && attachmentIds.length === 0) || turn.content.length > MAX_CONTENT_LENGTH || !phases.has(turn.phase as QueuedTurn['phase'])) continue
@@ -148,8 +150,9 @@ export function decodeComposerSession(raw: string | null, legacy?: ComposerSessi
       if (turn.resumeRunId !== undefined && !validKey(turn.resumeRunId)) continue
       if (turn.answerToQuestionId !== undefined && !validKey(turn.answerToQuestionId)) continue
       if (turn.waitForInternalWake !== undefined && turn.waitForInternalWake !== true) continue
-      if (turn.error !== undefined && (typeof turn.error !== 'string' || turn.error.length > 1000)) continue
-      let phase = turn.phase as QueuedTurn['phase']; let error = turn.error as string | undefined; let retryAfterRunId = turn.retryAfterRunId as string | null | undefined; const steerRunId = turn.steerRunId as string | undefined; const answerToQuestionId = turn.answerToQuestionId as string | undefined
+      if (turn.error !== undefined && typeof turn.error !== 'string') continue
+      // A long reason is cut, never a cause to drop the message it is about.
+      let phase = turn.phase as QueuedTurn['phase']; let error = turn.error?.slice(0, MAX_ERROR_LENGTH); let retryAfterRunId = turn.retryAfterRunId as string | null | undefined; const steerRunId = turn.steerRunId as string | undefined; const answerToQuestionId = turn.answerToQuestionId as string | undefined
       // A reload interrupted this send. A turn's id is its request ID, and admission replays a request it already
       // admitted (the same turn comes back, nothing is sent twice), so the turn is simply sent again. A steering
       // attempt is not resent blindly: where it went decides what Retry does (ChatWorkspace retryFailedQueuedTurn).
