@@ -448,6 +448,7 @@ export function App({ session }: { session: AccountSession }) {
     current,
     channel,
     error === null ? null : { message: error, ...(scope ? { scope } : {}) },
+    scope,
   )), [])
 
   useLayoutEffect(() => {

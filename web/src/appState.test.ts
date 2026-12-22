@@ -198,6 +198,17 @@ test('unrelated mutation success does not clear a conversation stream error', ()
   assert.equal(errors.conversation?.message, 'Live updates are unavailable.')
 })
 
+test('a late success clears its own conversation’s error, not one another conversation reported meanwhile', () => {
+  const reported = (conversationId: string) => setErrorChannel(emptyErrors(), 'mutation', { message: 'Refused.', scope: { conversationId } })
+  // Steering finished in A after the person went on to B and was refused something there.
+  assert.equal(setErrorChannel(reported('b'), 'mutation', null, { conversationId: 'a' }).mutation?.message, 'Refused.')
+  assert.equal(setErrorChannel(reported('a'), 'mutation', null, { conversationId: 'a' }).mutation, null)
+  // A clear without a scope (a new action begins) and an error that names no conversation go as before.
+  assert.equal(setErrorChannel(reported('b'), 'mutation', null).mutation, null)
+  const unscoped = setErrorChannel(emptyErrors(), 'mutation', { message: 'Not created.' })
+  assert.equal(setErrorChannel(unscoped, 'mutation', null, { conversationId: 'a' }).mutation, null)
+})
+
 test('save and delete share one same-resource mutation guard', () => {
   const agentMutation = acquireRequest(new Set<string>(), 'agent-a')
   const conversationMutation = acquireRequest(new Set<string>(), 'conversation-a')

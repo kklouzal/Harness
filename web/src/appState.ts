@@ -191,12 +191,17 @@ export const isRecentToolCompletion = (
   return Number.isFinite(completedMilliseconds) && age >= 0 && age <= recentMilliseconds
 }
 
+/** Sets or clears a channel. A clear that names its conversation keeps an error another conversation reported meanwhile. */
 export function setErrorChannel(
   current: ErrorChannels,
   channel: ErrorChannel,
   error: ScopedError | null,
+  clearedScope?: ErrorScope,
 ): ErrorChannels {
-  if (current[channel] === error) return current
+  const shown = current[channel]
+  if (shown === error) return current
+  if (error === null && clearedScope?.conversationId !== undefined && shown?.scope?.conversationId !== undefined
+      && shown.scope.conversationId !== clearedScope.conversationId) return current
   return { ...current, [channel]: error }
 }
 
