@@ -1,26 +1,37 @@
 // Keyboard focus across a request. A control that disables itself while its request runs loses focus to <body>, and the
 // browser does not give it back when the control is enabled again: the next Tab then starts from the top of the page.
+import { useEffect, useRef, type SyntheticEvent } from 'react'
+
+type RestoreOptions = FocusOptions & { formField?: boolean }
+
+/** In the page and not hidden, by itself or by something around it. */
+const shown = (element: HTMLElement) => element.getClientRects().length > 0
 
 /**
  * Call before the work starts; call the returned function when it has ended and its state updates are queued. If focus
- * was dropped meanwhile, it returns to the control that had it. When that control is gone or still disabled (a Save
- * button whose form now holds nothing to save), it goes to the first usable field of the control's form, or, with the
- * form gone too, to `fallback()`. Focus that moved somewhere by itself (a dialog, an error field) is left where it is,
- * and only brought into view. With `preventScroll` nothing scrolls: for work that shows its own result elsewhere.
+ * was dropped meanwhile, it returns to the control that had it. When that control is gone, hidden or still disabled (a
+ * Save button whose form now holds nothing to save), it goes to the first usable field of the control's form, or, with
+ * the form gone or hidden too, to `fallback()`. Focus that moved somewhere by itself (a dialog, an error field) is left
+ * where it is, and only brought into view. With `preventScroll` nothing scrolls: for work that shows its own result
+ * elsewhere. With `formField: false` the form is skipped: for a control inside a form that is about something else.
  */
-export function rememberFocus(fallback?: () => HTMLElement | null | undefined, options?: FocusOptions): () => void {
+export function rememberFocus(fallback?: () => HTMLElement | null | undefined, options?: RestoreOptions): () => void {
   const active = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null
   const form = active?.closest('form') ?? null
   return () => {
     // After the commit that re-enables the control: a frame, then a task, so a scheduled render has run.
     requestAnimationFrame(() => setTimeout(() => {
-      if (document.activeElement !== null && document.activeElement !== document.body) {
+      const focused = document.activeElement
+      // On a pane around the control: catchDroppedFocus kept it there while the control was disabled.
+      const caught = focused !== null && focused !== active && focused.contains(active)
+      if (focused !== null && focused !== document.body && !caught) {
         // Focus never left, but what the work added to the page may have pushed the control out of sight.
-        if (!options?.preventScroll) document.activeElement.scrollIntoView({ block: 'nearest' })
+        if (!options?.preventScroll) focused.scrollIntoView({ block: 'nearest' })
         return
       }
-      const usable = active !== null && active.isConnected && !(active as HTMLElement & { disabled?: boolean }).disabled
-      const field = form?.isConnected ? form.querySelector<HTMLElement>('input:enabled, textarea:enabled, select:enabled') : null
+      const usable = active !== null && shown(active) && !(active as HTMLElement & { disabled?: boolean }).disabled
+      const field = form && options?.formField !== false
+        ? [...form.querySelectorAll<HTMLElement>('input:enabled, textarea:enabled, select:enabled')].find(shown) : null
       const target = usable ? active : field ?? fallback?.()
       target?.focus(options)
     }, 0))
@@ -32,7 +43,7 @@ export function rememberFocus(fallback?: () => HTMLElement | null | undefined, o
  * error banner: when the control is gone, focus goes to the nearest section around it that is still shown, so the next
  * Tab continues there.
  */
-export const keepingFocus = <Given extends unknown[], Result>(work: (...given: Given) => Promise<Result>, options?: FocusOptions) => (...given: Given): Promise<Result> => {
+export const keepingFocus = <Given extends unknown[], Result>(work: (...given: Given) => Promise<Result>, options?: RestoreOptions) => (...given: Given): Promise<Result> => {
   const sections: HTMLElement[] = []
   for (let around = document.activeElement?.closest<HTMLElement>('section'); around; around = around.parentElement?.closest<HTMLElement>('section'))
     sections.push(around)
@@ -45,10 +56,34 @@ export const keepFocusInSection = (work: () => Promise<unknown>) => (): void => 
 
 /** Focus for a place chosen by the caller, only when it was dropped: call once the work has ended. For a long form,
  * where rememberFocus's first field would scroll its result out of sight. */
-export function focusIfDropped(target: () => HTMLElement | null | undefined): void {
+export function focusIfDropped(target: () => HTMLElement | null | undefined, options?: FocusOptions): void {
   requestAnimationFrame(() => setTimeout(() => {
-    if (document.activeElement === null || document.activeElement === document.body) target()?.focus()
+    if (document.activeElement === null || document.activeElement === document.body) target()?.focus(options)
   }, 0))
+}
+
+/**
+ * The click handler of a pane whose buttons remove or disable themselves (Dismiss, Retry, Check now): the pane then has
+ * the focus, so the next Tab continues in it. rememberFocus, where a press uses it too, still returns to the button.
+ */
+export function catchDroppedFocus(event: SyntheticEvent<HTMLElement>): void {
+  const pane = event.currentTarget
+  if (!(event.target instanceof Element && event.target.closest('button'))) return
+  focusIfDropped(() => focusableByScript(pane), { preventScroll: true })
+}
+
+/**
+ * rememberFocus for work an effect owns, such as reading a further page: call the result in the press that starts it,
+ * and focus comes back once `busy` has ended. What was read stays where it is; nothing scrolls.
+ */
+export function useFocusAfter(busy: boolean): (fallback?: () => HTMLElement | null | undefined) => void {
+  const restore = useRef<(() => void) | null>(null)
+  useEffect(() => {
+    if (busy) return
+    restore.current?.()
+    restore.current = null
+  }, [busy])
+  return fallback => { restore.current = rememberFocus(fallback, { preventScroll: true }) }
 }
 
 /** A section or pane as a place for focus to go: focusable by script, never a tab stop. */

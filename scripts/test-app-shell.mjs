@@ -587,6 +587,8 @@ try {
         if (match && ['POST', 'PUT'].includes(request.method())) {
           const body = request.postDataJSON(), previous = channels.bindings.find((binding) => binding.id === match[1]) ?? channels.bindings[0]
           const owner = channels.accounts.find(item => item.id === body.accountId)
+          if (match[1] && body.expectedRevision !== previous.revision)
+            return json({ error: 'Channel binding changed since it was loaded. Refresh and try again.' }, 409)
           channels.writes.push({ method: request.method(), body })
           const saved = { ...previous, ...body, id: match[1] ?? uuid(805), accountName: owner.name,
             agentName: agents.find(agent => agent.id === body.agentId)?.name, selectedModel: body.model,
@@ -2635,6 +2637,44 @@ try {
         assert.equal(channels.writes[0].body.allowedUsers.find(user => user.nativeUserId === 'outside-disabled').enabled, false)
         assert.equal(await page.locator('#channel-binding-panel').isVisible(), false)
       } finally { release() }
+    })
+    await check('a binding changed elsewhere keeps the typed edits, saves after Refresh bindings and returns focus', async () => {
+      const writes = channels.writes.length, name = page.getByLabel('Display name', { exact: true })
+      const focused = (label) => page.waitForFunction((label) => (document.activeElement?.getAttribute('aria-label')
+        ?? document.activeElement?.textContent) === label, label)
+      await page.getByRole('button', { name: 'Edit Edited room', exact: true }).focus()
+      await page.keyboard.press('Enter')
+      await name.fill('Renamed room')
+      // A /new in the channel: the server counts it as a revision of the binding.
+      channels.bindings = channels.bindings.map(binding => binding.id === uuid(801) ? { ...binding, revision: binding.revision + 1 } : binding)
+      await page.getByRole('button', { name: 'Save binding', exact: true }).focus()
+      await page.keyboard.press('Enter')
+      await page.getByRole('alert').filter({ hasText: 'Channel binding changed since it was loaded.' }).waitFor()
+      await focused('Save binding')
+      await page.getByRole('button', { name: 'Refresh bindings', exact: true }).focus()
+      await page.keyboard.press('Enter')
+      await page.getByRole('status').filter({ hasText: 'This binding changed after you opened it.' }).waitFor()
+      await focused('Refresh bindings')
+      assert.equal(await name.inputValue(), 'Renamed room')
+      await page.getByRole('button', { name: 'Save binding', exact: true }).focus()
+      await page.keyboard.press('Enter')
+      await page.getByRole('status').filter({ hasText: 'Channel binding updated.' }).waitFor()
+      assert.equal(channels.writes.length, writes + 1)
+      assert.equal(channels.writes.at(-1).body.displayName, 'Renamed room')
+      // The save disabled the button it was made from and closed the form: focus is on the button that opened it.
+      await focused('Edit Renamed room')
+      // An access switch is disabled while its write runs and has the focus again afterwards.
+      const access = page.getByRole('checkbox', { name: 'Allow Speaker', exact: true })
+      await access.focus()
+      await page.keyboard.press('Space')
+      await page.getByRole('status').filter({ hasText: 'Binding access updated.' }).waitFor()
+      await focused('Allow Speaker')
+      await page.keyboard.press('Space')
+      await page.waitForFunction(() => document.querySelector('[aria-label="Allow Speaker"]').checked)
+      await page.getByRole('button', { name: 'Edit Renamed room', exact: true }).click()
+      await name.fill('Edited room')
+      await page.getByRole('button', { name: 'Save binding', exact: true }).click()
+      await page.getByRole('button', { name: 'Edit Edited room', exact: true }).waitFor()
     })
     await check('new binding drafts retain their selected account across refresh and page changes', async () => {
       const creates = state.requests.filter(request => request.method === 'POST' && request.path === '/api/channel-bindings').length
