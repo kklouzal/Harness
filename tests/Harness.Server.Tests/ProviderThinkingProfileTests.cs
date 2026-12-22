@@ -46,6 +46,55 @@ public sealed class ProviderThinkingProfileTests
         }
     }
 
+    [Theory]
+    [InlineData("[\"low\",\"medium\",\"high\",\"xhigh\"]", "low,medium,high,xhigh", false)]
+    [InlineData("[\"none\",\"low\",\"high\"]", "off,low,high", true)]
+    [InlineData("[\"none\"]", "off", true)]
+    [InlineData("[]", "", false)]
+    [InlineData("[\"low\",\"ultra\"]", "", false)]
+    [InlineData("[\"low\",\"low\"]", "", false)]
+    [InlineData("[\"none\",\"none\",\"low\"]", "", false)]
+    [InlineData("[\"low\",1]", "", false)]
+    [InlineData("\"low\"", "", false)]
+    public void LlamaCppAdvertisedEffortLevelsBecomeSelections(string levels, string expected, bool canStopThinking)
+    {
+        using var json = JsonDocument.Parse("{\"chat_template_caps\":{\"supports_tools\":true,\"reasoning_effort_levels\":" + levels + "}}");
+        var profile = ProviderThinkingProfiles.FromMetadata(ProviderTypes.LlamaCpp, json.RootElement);
+
+        Assert.Equal(expected, string.Join(',', profile.SupportedSelections));
+        Assert.True(profile.SupportsTools);
+        foreach (var selection in profile.SupportedSelections)
+        {
+            var payload = new Dictionary<string, object?>();
+            ThinkingControl.ApplyForGeneration(ProviderTypes.LlamaCpp, payload, profile.Select(selection), true);
+            Assert.Equal(selection == "off" ? "none" : selection, ((JsonElement)Assert.Single(payload).Value!).GetString());
+            Assert.True(payload.ContainsKey("reasoning_effort"));
+        }
+        if (canStopThinking)
+        {
+            var off = new Dictionary<string, object?>();
+            profile.Toggle.ForRequest(false).Apply(off, false);
+            Assert.Equal("none", ((JsonElement)off["reasoning_effort"]!).GetString());
+        }
+        else Assert.Throws<ProviderUnavailableException>(() => profile.Toggle.ForRequest(false));
+        Assert.Throws<ProviderUnavailableException>(() => profile.Toggle.ForRequest(true));
+        // vLLM has no such metadata: the same document grants it nothing.
+        Assert.Empty(ProviderThinkingProfiles.FromMetadata(ProviderTypes.Vllm, json.RootElement).SupportedSelections);
+    }
+
+    [Fact]
+    public void ConfiguredControlKeepsLlamaCppAdvertisedEfforts()
+    {
+        using var json = JsonDocument.Parse("{\"chat_template_caps\":{\"reasoning_effort_levels\":[\"low\",\"medium\"]}}");
+        var configured = ProviderThinkingProfiles.Configured(new ThinkingControl("reasoning_effort",
+                JsonSerializer.SerializeToElement("medium"), JsonSerializer.SerializeToElement("low"), IsTopLevel: true),
+            ProviderThinkingProfiles.FromMetadata(ProviderTypes.LlamaCpp, json.RootElement));
+        Assert.Equal(["off", "low", "medium"], configured.SupportedSelections);
+        var off = new Dictionary<string, object?>();
+        configured.Toggle.ForRequest(false).Apply(off, false);
+        Assert.Equal("low", ((JsonElement)off["reasoning_effort"]!).GetString());
+    }
+
     [Fact]
     public void TensorFoldTemplateFingerprintDoesNotChangeItsAdvertisedProfile()
     {

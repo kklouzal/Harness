@@ -80,15 +80,17 @@ internal sealed record ProviderThinkingProfile(
 
 internal static class ProviderThinkingProfiles
 {
+    // keepOn: the configured "on" stays a choice beside the model's own efforts, because conversations, schedules and
+    // channels may have it saved from before the server advertised any.
     internal static ProviderThinkingProfile Configured(ThinkingControl control,
-        ProviderThinkingProfile? modelProfile = null)
+        ProviderThinkingProfile? modelProfile = null, bool keepOn = false)
     {
         var original = modelProfile ?? ProviderThinkingProfile.Unknown;
         var modelActivation = Activation(original.Toggle);
         if (control.IsTopLevel && control.Keyword == "reasoning_effort")
             control = control with { OnControl = modelActivation };
         var configured = Create(control, original.SupportedSelections.Where(key => key is not ("on" or "off")).ToArray(),
-            "configured", modelActivation);
+            "configured", modelActivation, keepOn);
         var aliases = original.ReasoningEffortAliases?.Where(pair => configured.Selections.ContainsKey(pair.Value))
             .ToDictionary(StringComparer.Ordinal) ?? new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var pair in configured.ReasoningEffortAliases ?? FrozenDictionary<string, string>.Empty)
@@ -141,11 +143,14 @@ internal static class ProviderThinkingProfiles
             };
         }
         if (root.TryGetProperty("chat_template_caps", out var caps) && caps.ValueKind == JsonValueKind.Object)
+        {
+            if (providerType == ProviderTypes.LlamaCpp) profile = ReadLlamaCppEfforts(caps);
             profile = profile with
             {
                 SupportsTools = ReadBoolean(caps, "supports_tools"),
                 SupportsParallelToolCalls = ReadBoolean(caps, "supports_parallel_tool_calls")
             };
+        }
         if (providerType == ProviderTypes.Vllm
             && root.TryGetProperty("capabilities", out var inputCapabilities) && inputCapabilities.ValueKind == JsonValueKind.Object)
             profile = profile with { SupportsAudio = ReadBoolean(inputCapabilities, "audio") };
@@ -153,12 +158,12 @@ internal static class ProviderThinkingProfiles
     }
 
     internal static ProviderThinkingProfile Create(ThinkingControl toggle,
-        IReadOnlyList<string> efforts, string source, ThinkingControl? activation = null)
+        IReadOnlyList<string> efforts, string source, ThinkingControl? activation = null, bool keepOn = false)
     {
         var choices = new Dictionary<string, ThinkingControl>(StringComparer.Ordinal);
         if (toggle.OffValue is { } off)
             choices.Add("off", toggle with { OnValue = off, OffValue = null, OnControl = null });
-        if (efforts.Count == 0 && toggle.OnValue is not null)
+        if ((keepOn || efforts.Count == 0) && toggle.OnValue is not null)
             choices.Add("on", toggle with { OffValue = null });
         foreach (var effort in efforts)
             choices.Add(effort, ThinkingControl.ReasoningEffort(effort, source, activation ?? Activation(toggle)));
@@ -188,6 +193,23 @@ internal static class ProviderThinkingProfiles
             && (on.ValueKind != JsonValueKind.String || off.ValueKind != JsonValueKind.String))
             return ThinkingControl.Unknown;
         return new(name, on.Clone(), off.Clone(), top.Value, "native-metadata");
+    }
+
+    // llama.cpp lists the levels its loaded template renders distinctly. "none" among them is the off choice;
+    // without it the model has no advertised way to stop thinking, although the server accepts the value.
+    private static ProviderThinkingProfile ReadLlamaCppEfforts(JsonElement caps)
+    {
+        if (!caps.TryGetProperty("reasoning_effort_levels", out var levels) || levels.ValueKind != JsonValueKind.Array)
+            return ProviderThinkingProfile.Unknown;
+        var tiers = levels.EnumerateArray().Where(level => !IsNone(level)).ToArray();
+        var none = levels.GetArrayLength() - tiers.Length;
+        if (none > 1 || levels.GetArrayLength() == 0 || ReadEfforts(JsonSerializer.SerializeToElement(tiers)) is not { } efforts)
+            return ProviderThinkingProfile.Unknown;
+        var toggle = none == 0 ? ThinkingControl.Unknown : new ThinkingControl("reasoning_effort",
+            OffValue: JsonSerializer.SerializeToElement("none"), IsTopLevel: true, Source: "native-metadata");
+        return Create(toggle, efforts, "native-metadata");
+
+        static bool IsNone(JsonElement level) => level.ValueKind == JsonValueKind.String && level.ValueEquals("none");
     }
 
     private static string[]? ReadEfforts(JsonElement value)
