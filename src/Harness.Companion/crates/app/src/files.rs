@@ -193,6 +193,22 @@ fn walk_error(path: &Path, error: walkdir::Error) -> CallError {
     }
 }
 
+/// The file tools' `*` and `?`, for a whole path under the searched folder: `*` also spans its separators.
+fn wildcard(glob: &str) -> Result<regex::Regex, regex::Error> {
+    let mut source = String::from("(?s)^");
+    let mut characters = glob.chars();
+    while let Some(character) = characters.next() {
+        match character {
+            '*' => source.push_str(".*"),
+            '?' => source.push('.'),
+            '\\' => source.push_str(&regex::escape(&characters.next().unwrap_or('\\').to_string())),
+            literal => source.push_str(&regex::escape(&literal.to_string())),
+        }
+    }
+    source.push('$');
+    regex::Regex::new(&source)
+}
+
 pub fn search(params: &SearchParams, deadline: Instant, cancel: &CancelToken) -> Result<SearchResult, CallError> {
     let path = absolute(&params.path)?;
     let max = params.max_matches.unwrap_or(SEARCH_DEFAULT);
@@ -205,7 +221,7 @@ pub fn search(params: &SearchParams, deadline: Instant, cancel: &CancelToken) ->
     let source = if params.regex == Some(true) { params.pattern.clone() } else { regex::escape(&params.pattern) };
     let pattern = regex::RegexBuilder::new(&source).size_limit(4 * 1024 * 1024).build().map_err(|e| invalid(format!("Invalid pattern: {e}")))?;
     let filter = match params.glob.as_deref() {
-        Some(glob) => Some(globset::Glob::new(glob).map_err(|e| invalid(format!("Invalid glob: {e}")))?.compile_matcher()),
+        Some(glob) => Some(wildcard(glob).map_err(|e| invalid(format!("Invalid glob: {e}")))?),
         None => None,
     };
     std::fs::metadata(&path).map_err(|e| io_error(&path, e))?;
@@ -231,10 +247,14 @@ pub fn search(params: &SearchParams, deadline: Instant, cancel: &CancelToken) ->
         if !entry.file_type().is_file() {
             continue;
         }
-        if let Some(filter) = &filter
-            && !filter.is_match(entry.file_name())
-        {
-            continue;
+        if let Some(filter) = &filter {
+            // A file searched on its own is matched by its name.
+            let inside = entry.path().strip_prefix(&path).ok().filter(|inside| !inside.as_os_str().is_empty());
+            let name = inside.unwrap_or(Path::new(entry.file_name())).to_string_lossy();
+            let name = if cfg!(windows) { name.replace('\\', "/") } else { name.into_owned() };
+            if !filter.is_match(&name) {
+                continue;
+            }
         }
         // An unreadable or oversized file means not everything was searched, so "no match" could mislead.
         let Ok(Some(bytes)) = read_within(entry.path(), SEARCH_FILE_MAX_BYTES) else {
@@ -350,10 +370,36 @@ pub fn create_temp(temp: &Path, target: &Path) -> std::io::Result<std::fs::File>
     Ok(file)
 }
 
+/// Renames `temp` unless something is at `target`.
+#[cfg(unix)]
+fn rename_new(temp: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::from);
+    let (temp, target) = (path(temp)?, path(target)?);
+    // SAFETY: both paths are NUL-terminated and live through the call.
+    let renamed = unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, temp.as_ptr(), libc::AT_FDCWD, target.as_ptr(), libc::RENAME_NOREPLACE) };
+    if renamed == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+#[cfg(windows)]
+fn rename_new(temp: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let path = |path: &Path| path.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+    let (temp, target) = (path(temp), path(target));
+    // SAFETY: both paths are NUL-terminated and live through the call.
+    let renamed = unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileExW(temp.as_ptr(), target.as_ptr(), 0) };
+    if renamed == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+}
+
 /// Renames into place, or for create-only links so an existing file is never replaced.
 pub fn publish(temp: &Path, target: &Path, create_only: bool) -> Result<(), CallError> {
     let result = if create_only {
-        std::fs::hard_link(temp, target).and_then(|()| std::fs::remove_file(temp))
+        match std::fs::hard_link(temp, target) {
+            Ok(()) => std::fs::remove_file(temp),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
+            // FAT, exFAT and some network shares have no hard links.
+            Err(error) => rename_new(temp, target).map_err(|other| if other.kind() == std::io::ErrorKind::AlreadyExists { other } else { error }),
+        }
     } else {
         std::fs::rename(temp, target)
     };
@@ -544,6 +590,19 @@ mod tests {
     }
 
     #[test]
+    fn a_rename_for_a_new_file_replaces_nothing() {
+        let dir = dir();
+        let (temp, target) = (dir.join("temp"), dir.join("target"));
+        std::fs::write(&temp, b"new").unwrap();
+        rename_new(&temp, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        std::fs::write(&temp, b"other").unwrap();
+        assert_eq!(rename_new(&temp, &target).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn list_and_search_are_bounded() {
         let dir = dir();
         std::fs::create_dir(dir.join("sub")).unwrap();
@@ -563,6 +622,11 @@ mod tests {
         assert_eq!(all.matches[0].line, 1);
         let filtered = search(&SearchParams { glob: Some("*.rs".into()), ..base.clone() }, deadline(), &token).unwrap();
         assert_eq!(filtered.matches.len(), 1);
+        for (glob, found) in [("sub/*.txt", 1), ("s?b*", 1), ("*needle*", 0), ("b.txt", 0), ("*.t[x]t", 0)] {
+            assert_eq!(search(&SearchParams { glob: Some(glob.into()), ..base.clone() }, deadline(), &token).unwrap().matches.len(), found, "{glob}");
+        }
+        let alone = SearchParams { path: dir.join("sub/b.txt").display().to_string(), glob: Some("b.*".into()), ..base.clone() };
+        assert_eq!(search(&alone, deadline(), &token).unwrap().matches.len(), 1, "a file searched on its own is matched by its name");
         let regex = search(&SearchParams { pattern: "needle (one|two)$".into(), regex: Some(true), ..base.clone() }, deadline(), &token).unwrap();
         assert_eq!(regex.matches.len(), 2);
         let literal = search(&SearchParams { pattern: "needle (one|two)$".into(), ..base.clone() }, deadline(), &token).unwrap();
