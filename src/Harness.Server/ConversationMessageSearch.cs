@@ -45,25 +45,49 @@ internal static class ConversationMessageSearch
 
     /// <summary>
     /// The to_tsquery('simple') text for what the user typed: each word (letters and digits; anything else separates)
-    /// as a quoted prefix term, all required. Null when the text holds no word. Only letters and digits reach the query
-    /// text, so nothing the user types is tsquery syntax.
+    /// as a quoted prefix term, all required. The index's parser keeps a file name, path, host, address or version
+    /// ("api.md", "10.0.3") as one lexeme, whose later words no term of their own finds, so a typed run of several words
+    /// also matches as it was typed, read by that same parser. Null when the text holds no word. A word is letters and
+    /// digits only and a run is quoted, so nothing the user types is tsquery syntax.
     /// </summary>
     internal static string? PrefixQuery(string text)
     {
         var terms = new List<string>();
-        var word = new StringBuilder();
-        void Flush()
+        var count = 0;
+        foreach (var run in text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
         {
-            if (word.Length > 0 && terms.Count < MaxTerms) terms.Add($"'{word.ToString().ToLowerInvariant()}':*");
-            word.Clear();
+            var words = new List<string>();
+            var word = new StringBuilder();
+            var (position, end) = (0, 0);
+            void Flush()
+            {
+                if (word.Length > 0 && count < MaxTerms)
+                {
+                    words.Add(Term(word.ToString()));
+                    count++;
+                }
+                word.Clear();
+            }
+            foreach (var rune in run.EnumerateRunes())
+            {
+                position += rune.Utf16SequenceLength;
+                if (Rune.IsLetterOrDigit(rune))
+                {
+                    word.Append(rune.ToString());
+                    end = position;
+                }
+                else Flush();
+            }
+            Flush();
+            if (words.Count == 0) continue;
+            var all = string.Join(" & ", words);
+            // The parser drops markup tags and entities whole, so a run holding one would match on what is left of it.
+            terms.Add(words.Count == 1 || run.AsSpan(0, end).IndexOfAny('<', ';') >= 0 ? all : $"({all} | {Term(run[..end])})");
         }
-        foreach (var rune in text.EnumerateRunes())
-        {
-            if (Rune.IsLetterOrDigit(rune)) word.Append(rune.ToString());
-            else Flush();
-        }
-        Flush();
         return terms.Count == 0 ? null : string.Join(" & ", terms);
+
+        static string Term(string value) => $"'{value.ToLowerInvariant()
+            .Replace("\\", "\\\\", StringComparison.Ordinal).Replace("'", "''", StringComparison.Ordinal)}':*";
     }
 
     internal static void MapConversationMessageSearch(this WebApplication app) =>

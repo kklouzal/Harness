@@ -25,6 +25,7 @@ internal static class ActiveMemoryTestSupport
         internal int Calls;
         internal TimeSpan Delay = TimeSpan.Zero;
         internal Exception? Failure;
+        internal Func<Task>? Before;
         public int GetDimensions(ProviderConfig provider) => Dimensions;
 
         public async Task<float[]> EmbedAsync(ProviderConfig provider, string input, int expectedDimensions, CancellationToken token)
@@ -44,6 +45,7 @@ internal static class ActiveMemoryTestSupport
         private async Task Gate(string input, CancellationToken token)
         {
             lock (Inputs) { Inputs.Add(input); Calls++; }
+            if (Before is not null) await Before();
             if (Delay > TimeSpan.Zero) await Task.Delay(Delay, token);
             if (Failure is not null) throw Failure;
         }

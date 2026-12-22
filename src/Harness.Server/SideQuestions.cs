@@ -9,7 +9,8 @@ internal sealed class SideQuestionException(string disposition, string message, 
     internal string Disposition { get; } = disposition;
 }
 
-internal sealed record SideAnswer(string Content, bool CutAtLimit, long? PromptTokens, long? CompletionTokens);
+/// <param name="CutAtTokens">The completion limit that cut the answer; null for a whole one.</param>
+internal sealed record SideAnswer(string Content, int? CutAtTokens, long? PromptTokens, long? CompletionTokens);
 
 /// <summary>
 /// Side questions (<c>/btw</c>, docs/commands.md): one bounded generation that answers from the
@@ -160,7 +161,7 @@ internal sealed class SideQuestionService(
                 }
                 status = "completed";
                 failure = "";
-                return new(partial.Trim(), true, usage?.PromptTokens, usage?.CompletionTokens);
+                return new(partial.Trim(), maxCompletionTokens, usage?.PromptTokens, usage?.CompletionTokens);
             }
             RunWorker.ValidateProviderTurnResult(result, descriptor.DisplayName, allowDeferredToolCalls: true,
                 allowNativeIds: false, allowOrderedOutput: false);
@@ -185,8 +186,7 @@ internal sealed class SideQuestionService(
             }
             status = "completed";
             failure = "";
-            return new(result.AssistantContent.Trim(), result.FinishReason == HarnessFinishReason.OutputLimit,
-                usage.PromptTokens, usage.CompletionTokens);
+            return new(result.AssistantContent.Trim(), null, usage.PromptTokens, usage.CompletionTokens);
         }
         catch (OperationCanceledException exception) when (deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
@@ -342,8 +342,8 @@ internal sealed class SideQuestionCommands(SideQuestionService service) : IComma
         {
             var answer = await service.AskAsync(planned.OwnerUserId, planned.ConversationId, planned.Provider, question,
                 invocation.Surface, cancellationToken);
-            var text = answer.CutAtLimit
-                ? answer.Content + $"\n\n[Cut at the {SideQuestionService.MaximumCompletionTokens:N0}-token side-answer limit.]"
+            var text = answer.CutAtTokens is { } limit
+                ? answer.Content + $"\n\n[Cut at the {limit:N0}-token side-answer limit.]"
                 : answer.Content;
             return CommandResult.Completed(AnsweredDisposition, invocation.Surface == CommandSurface.Channel
                 ? "Side answer (not added to the conversation):\n\n" + text

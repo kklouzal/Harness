@@ -82,6 +82,9 @@ public sealed class ActiveMemoryUnitTests
         Assert.DoesNotContain(passages, passage => passage.Header.Contains("Unrelated", StringComparison.Ordinal));
         Assert.Equal(Enumerable.Range(0, passages.Count), passages.Select(passage => passage.Ordinal));
         Assert.Equal(passages, WikiPassages.Split("Pets", markdown));
+        // A closing '#' run is markup; a '#' of the title is not.
+        Assert.Equal(["Page: Languages › C#", "Page: Languages › F#", "Page: Languages › #general"],
+            WikiPassages.Split("Languages", "## C#\nOne.\n\n## F# ##\nTwo.\n\n#general\n---\nThree.\n").Select(passage => passage.Header));
         // A single unbroken run is cut too.
         Assert.All(WikiPassages.Split("Links", new string('u', 3000)), passage => Assert.True(passage.Content.Length <= WikiPassages.MaximumContentLength));
     }

@@ -410,10 +410,15 @@ internal sealed class ConversationWakeStore(
     // runs it cascades to, in route settlement's order (created_at, id): settlement's cancellation keeps the lock on a run
     // that finished while its UPDATE waited (the recheck fails, the row stays locked) and then locks fenced wakes, which
     // may be the deleted conversation's.
+    // The deleted conversations are the given ones and their subagents' at every depth.
     private const string DeletedConversationsSql = """
-        (conversation_id=ANY(@conversations) OR conversation_id IN (
-            SELECT conversation_id FROM team_members
-            WHERE owner_user_id=@owner AND parent_conversation_id=ANY(@conversations)))
+        conversation_id IN (
+            WITH RECURSIVE deleted(id) AS (
+                SELECT unnest(@conversations)
+                UNION
+                SELECT member.conversation_id FROM deleted JOIN team_members member
+                    ON member.owner_user_id=@owner AND member.parent_conversation_id=deleted.id)
+            SELECT id FROM deleted)
         """;
     private const string LockConversationRunsAndWakesSql = $"""
         SELECT 1 FROM runs WHERE owner_user_id=@owner AND {DeletedConversationsSql}
@@ -423,7 +428,7 @@ internal sealed class ConversationWakeStore(
         """;
 
     /// <summary>Before deleting <paramref name="conversations"/> in this transaction: locks every run and then every wake
-    /// the deletion cascades to (its subagents' conversations' too), in the run and wake lock orders.</summary>
+    /// the deletion cascades to (its subagents' conversations' too, at every depth), in the run and wake lock orders.</summary>
     internal static async Task LockConversationRunsAndWakesAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid owner, Guid[] conversations, CancellationToken cancellationToken)
     {
@@ -661,6 +666,15 @@ internal sealed class ConversationWakeStore(
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
+        // The run before its wake (the wake lock order above): the wake's delivered_run_id takes the run's key lock, which
+        // a deletion holds while it waits for the wake.
+        await using (var run = new NpgsqlCommand(
+            "SELECT 1 FROM runs WHERE id=@run AND owner_user_id=@owner FOR UPDATE;", connection, transaction))
+        {
+            run.Parameters.AddWithValue("run", runId);
+            run.Parameters.AddWithValue("owner", ownerUserId);
+            await run.ExecuteNonQueryAsync(cancellationToken);
+        }
         string? content;
         await using (var deliver = new NpgsqlCommand("""
             UPDATE conversation_wakes wake
@@ -1205,23 +1219,33 @@ internal sealed class ConversationWakeWorker(
             await runtimeReadiness.WaitAsync(stoppingToken);
             while (!stoppingToken.IsCancellationRequested)
             {
-                var schedule = await store.ReadScheduleAsync(
-                    timeProvider.GetUtcNow().UtcDateTime,
-                    FallbackInterval,
-                    stoppingToken);
-                var progressed = false;
-                var blockedConversations = new HashSet<Guid>();
-                foreach (var ownerUserId in schedule.DueOwners)
-                    progressed |= await SweepOwnerAsync(ownerUserId, blockedConversations, stoppingToken);
-
-                if (progressed)
+                try
                 {
-                    await Task.Yield();
-                    continue;
+                    var schedule = await store.ReadScheduleAsync(
+                        timeProvider.GetUtcNow().UtcDateTime,
+                        FallbackInterval,
+                        stoppingToken);
+                    var progressed = false;
+                    var blockedConversations = new HashSet<Guid>();
+                    foreach (var ownerUserId in schedule.DueOwners)
+                        progressed |= await SweepOwnerAsync(ownerUserId, blockedConversations, stoppingToken);
+
+                    if (progressed)
+                    {
+                        await Task.Yield();
+                        continue;
+                    }
+                    var delay = schedule.Delay;
+                    if (delay <= TimeSpan.Zero) delay = BlockedInterval;
+                    await wakeSignal.WaitAsync(delay, stoppingToken);
                 }
-                var delay = schedule.Delay;
-                if (delay <= TimeSpan.Zero) delay = BlockedInterval;
-                await wakeSignal.WaitAsync(delay, stoppingToken);
+                catch (Exception exception) when (exception is NpgsqlException { IsTransient: true } or TimeoutException)
+                {
+                    // Every wake is durable and each step commits or rolls back whole. Ending the worker would stop the
+                    // server, and every active run with it, for a deadlock or a lost connection the next sweep recovers from.
+                    if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Conversation wake storage is unavailable; due wakes remain pending");
+                    await Task.Delay(BlockedInterval, stoppingToken);
+                }
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)

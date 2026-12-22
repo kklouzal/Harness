@@ -52,7 +52,7 @@ internal static partial class WikiPassages
             {
                 Flush();
                 while (headings.Count > 0 && headings[^1].Level >= heading.Level) headings.RemoveAt(headings.Count - 1);
-                var text = HeadingText(Source(markdown, heading));
+                var text = HeadingText(Source(markdown, heading), heading.IsSetext);
                 if (text.Length > 0) headings.Add((heading.Level, text));
                 continue;
             }
@@ -71,12 +71,15 @@ internal static partial class WikiPassages
         return end < block.Span.Start ? "" : markdown[block.Span.Start..(end + 1)];
     }
 
-    // "## Title ##" -> "Title"; a setext heading's underline is dropped.
-    private static string HeadingText(string source)
+    // "## Title ##" -> "Title"; a setext heading's underline is dropped. A '#' that is part of the title ("## C#") stays:
+    // only a closing run after a space closes the heading.
+    private static string HeadingText(string source, bool setext)
     {
         var line = source.Split('\n')[0].Trim();
-        line = line.TrimStart('#').TrimEnd('#').Trim();
-        return Collapse(line);
+        if (setext) return Collapse(line);
+        line = line.TrimStart('#');
+        var title = line.TrimEnd('#');
+        return Collapse(title.Length == 0 || title[^1] is ' ' or '\t' ? title : line);
     }
 
     private static string Header(string title, List<(int Level, string Text)> headings)
@@ -330,10 +333,11 @@ internal sealed partial class MemoryStore
         }
         var passages = WikiPassages.Split(title, markdown);
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, job.OwnerUserId, cancellationToken);
+        // The page before its job, as everything that writes a page locks them (its trigger re-arms the job).
         await using (var lease = new NpgsqlCommand("""
             SELECT 1 FROM memory_wiki_passage_jobs job JOIN agent_memory_wiki_pages page ON page.id=job.page_id
             WHERE job.page_id=@page AND job.lease_id=@lease AND page.revision=@revision
-            FOR UPDATE OF job, page;
+            FOR UPDATE OF page, job;
             """, ownerDb.Connection, ownerDb.Transaction))
         {
             lease.Parameters.AddWithValue("page", job.PageId);
@@ -404,8 +408,12 @@ internal sealed partial class MemoryStore
         IReadOnlyList<PendingPassage> passages, IReadOnlyList<float[]> vectors, CancellationToken cancellationToken)
     {
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, job.OwnerUserId, cancellationToken);
-        await using (var lease = new NpgsqlCommand(
-            "SELECT 1 FROM memory_wiki_passage_jobs WHERE page_id=@page AND lease_id=@lease FOR UPDATE", ownerDb.Connection, ownerDb.Transaction))
+        // The page before its job here too: a page's deletion holds the page while its cascade takes the passages, then the job.
+        await using (var lease = new NpgsqlCommand("""
+            SELECT 1 FROM memory_wiki_passage_jobs job JOIN agent_memory_wiki_pages page ON page.id=job.page_id
+            WHERE job.page_id=@page AND job.lease_id=@lease
+            FOR KEY SHARE OF page FOR UPDATE OF job;
+            """, ownerDb.Connection, ownerDb.Transaction))
         {
             lease.Parameters.AddWithValue("page", job.PageId);
             lease.Parameters.AddWithValue("lease", job.LeaseId);

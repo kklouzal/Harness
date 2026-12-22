@@ -44,7 +44,8 @@ public sealed class SideQuestionPostgreSqlTests
         IProviderModelCatalogCapability, IProviderPromptMetricsCapability, IProviderDeferredToolExecutionCapability
     {
         internal const string Type = "test-side-question";
-        internal const int ContextMaximum = 50_000;
+        internal int ContextMaximum { get; set; } = 50_000;
+        internal int CountedTokens { get; private set; }
         internal List<HarnessTurnRequest> Requests { get; } = [];
         internal List<IReadOnlyList<HarnessToolDefinition>> CountedTools { get; } = [];
         internal Func<HarnessTurnRequest, HarnessTurnResult> Reply { get; set; } = _ =>
@@ -83,11 +84,18 @@ public sealed class SideQuestionPostgreSqlTests
         {
             Assert.Equal(HarnessToolChoice.Auto, toolChoice);
             CountedTools.Add(tools);
-            return CountPromptTokensAsync(provider, messages, toolChoice, cancellationToken);
+            CountedTokens = messages.Sum(message => message.Content?.Length ?? 0) / 4 + 1;
+            return Task.FromResult(CountedTokens);
         }
 
         public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
             CancellationToken cancellationToken) => throw new NotSupportedException();
+    }
+
+    private sealed class CutAnswer(HarnessPartialTurn partial) : Exception("The output limit was reached."), IHarnessCompletionLimitFailure
+    {
+        public HarnessPartialTurn PartialTurn => partial;
+        public HarnessTurnUsage? Usage => new(10, 2, null);
     }
 
     private static async Task<Guid> ProviderAsync(HttpClient client, string type, string name)
@@ -236,6 +244,14 @@ public sealed class SideQuestionPostgreSqlTests
             Assert.Equal("side_answer", (await BtwAsync(client, conversation.Id, "And now?")).GetProperty("disposition").GetString());
             Assert.Equal(1L, await ScalarAsync("SELECT count(*) FROM side_question_calls WHERE conversation_id=@conversation AND status='unknown'",
                 conversation.Id));
+            // In a nearly full context the answer has less room than the ordinary limit; a cut one names the limit it had.
+            plugin.ContextMaximum = plugin.CountedTokens + 1_500;
+            plugin.Reply = _ => throw new CutAnswer(new("Two, and then", null));
+            var cut = await BtwAsync(client, conversation.Id, "And now in detail?");
+            Assert.InRange(plugin.Requests[^1].MaxCompletionTokens!.Value, SideQuestionService.MinimumCompletionTokens, 2_000);
+            Assert.Equal($"Two, and then\n\n[Cut at the {plugin.Requests[^1].MaxCompletionTokens!.Value:N0}-token side-answer limit.]",
+                cut.GetProperty("message").GetString());
+            plugin.ContextMaximum = 50_000;
             await using (var connection = new NpgsqlConnection(cs))
             {
                 await connection.OpenAsync(Token);

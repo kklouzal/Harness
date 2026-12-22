@@ -873,6 +873,45 @@ public sealed class ConversationTurnQueuePostgreSqlTests
         Assert.Equal(5L, await ScalarAsync<long>(cs, "SELECT count(*) FROM runs WHERE conversation_id=@id", conversation.Id));
     }
 
+    // The question is dismissed while a further message is being queued: the message waited for the ended run's lock, then
+    // still read the queue as of before the wait. It joined the ended run and took the turn's later messages back to it.
+    [PostgreSqlFact]
+    public async Task AMessageQueuedWhileTheHeldQueueIsSentJoinsTheRunThatWasFormed()
+    {
+        await using var fixture = await Fixture.CreateAsync("queue-send-race", scoped: true);
+        var (client, cs, conversation) = (fixture.Client, fixture.ConnectionString, fixture.Conversation);
+        var asking = await fixture.StartRunAsync("Which one?");
+        await EnqueueAsync(client, conversation.Id, "Second", "race-2");
+        await EnqueueAsync(client, conversation.Id, "Third", "race-3");
+        await AskAndEndAsync(cs, asking, 1);
+        Assert.Equal(1L, await ScalarAsync<long>(cs, "SELECT count(*) FROM runs WHERE conversation_id=@id", conversation.Id));
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        await using var dismissal = new NpgsqlConnection(cs);
+        await dismissal.OpenAsync(timeout.Token);
+        Task<JsonElement> late;
+        await using (var transaction = await dismissal.BeginTransactionAsync(timeout.Token))
+        {
+            await using (var dismiss = new NpgsqlCommand(
+                "DELETE FROM pending_user_questions WHERE conversation_id=@id; SET CONSTRAINTS ALL IMMEDIATE;", dismissal, transaction))
+            {
+                dismiss.Parameters.AddWithValue("id", conversation.Id);
+                await dismiss.ExecuteNonQueryAsync(timeout.Token);
+            }
+            late = EnqueueAsync(client, conversation.Id, "Fourth", "race-4");
+            await fixture.WaitForBlockedAsync(1, "FROM runs", timeout.Token);
+            await transaction.CommitAsync(timeout.Token);
+        }
+        await late.WaitAsync(timeout.Token);
+        var formed = await ScalarAsync<Guid>(cs, "SELECT id FROM runs WHERE conversation_id=@id AND status='queued'", conversation.Id);
+        Assert.Equal("Third,Fourth", await ScalarAsync<string>(cs, """
+            SELECT string_agg(content, ',' ORDER BY created_at, id) FROM run_steering_requests
+            WHERE run_id=@id AND disposition='queued' AND delivery_status='pending'
+            """, formed));
+        Assert.Equal(0L, await ScalarAsync<long>(cs,
+            "SELECT count(*) FROM run_steering_requests WHERE run_id=@id AND delivery_status='pending'", asking));
+    }
+
     /// <summary>The run's last act is an ask_user question, saved with its end as the run worker saves it.</summary>
     private static async Task<Guid> AskAndEndAsync(string connectionString, Guid run, int sequence)
     {
