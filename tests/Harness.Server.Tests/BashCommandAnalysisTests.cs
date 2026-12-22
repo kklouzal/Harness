@@ -402,6 +402,8 @@ public sealed class BashCommandAnalysisTests
         var analysis = Analyze("[ -f a ] && make; [ \"$x\" = y ] || exit 1");
         Assert.Empty(analysis.Opaque);
         Assert.Contains("make", Commands(analysis));
+        // After the redirect of an assignment the grammar reads the next line as words.
+        Assert.Empty(Analyze("x=$(git rev-parse HEAD) 2>/dev/null\nif [[ -n $x ]]; then make; fi").Opaque);
     }
 
     [Fact]

@@ -967,8 +967,8 @@ internal sealed partial class BashCommandAnalyzer
         Emit(scope, argv, source);
         var name = argv[0];
         // An unquoted glob or brace in the command name expands (pathname/brace expansion) before the
-        // command runs, so the real program cannot be read; treat it as opaque rather than as a literal. A lone [ is test.
-        if (name.HasUnquotedGlobOrBrace && name.Literal != "[")
+        // command runs, so the real program cannot be read; treat it as opaque rather than as a literal. A lone [ or [[ is a test.
+        if (name.HasUnquotedGlobOrBrace && name.Literal is not ("[" or "[["))
         {
             Opaque(scope, "command name with a glob or brace", source,
                 $"The command name '{name.Source}' contains an unquoted glob or brace that bash expands before running, so the program that runs cannot be checked against the shell and path rules. Write the command name literally.");
