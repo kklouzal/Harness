@@ -109,8 +109,8 @@ internal static class RuntimeStatusFrames
         return frames;
     }
 
-    // Runs right after the canonical transcript is created and before goal/skill
-    // projection, which place "before" guidance ahead of a preceding runtime
+    // Runs right after the canonical transcript is created and before skill
+    // projection, which places "before" guidance ahead of a preceding runtime
     // instruction. A user-carrier frame is the exact prefix sent when late system
     // messages were unsupported (the same form TryProject creates).
     internal static List<HarnessMessage> Project(IReadOnlyList<HarnessMessage> messages,

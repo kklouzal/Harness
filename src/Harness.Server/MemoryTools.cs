@@ -1690,7 +1690,7 @@ internal sealed class MemoryIndexWakeSignal : CoalescingWakeSignal;
 
 /// <summary>
 /// Embeds queued index jobs and runs the backfill sweep. Jobs are trigger-written by message and attachment changes,
-/// which wake this worker through DurableConversationChangeSignals; the retry and recovery endpoint, embedding-default
+/// which wake this worker through AssistantDeltaBroadcaster.NotifyDurableStateChanged; the retry and recovery endpoint, embedding-default
 /// changes and a recall's width mismatch (a verification request) signal it directly. Without work it waits for a
 /// signal, at most until the earliest job in retry backoff or the next embedding-space verification is due, and at most
 /// <see cref="IdleFallback"/>, which bounds the unsignalled rest: jobs re-queued when Dream retracts a page a rewind

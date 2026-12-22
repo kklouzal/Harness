@@ -39,8 +39,6 @@ public sealed class ProviderOptionContractTests
     [InlineData("thinking-off")]
     [InlineData("schema")]
     [InlineData("function")]
-    [InlineData("additional-function")]
-    [InlineData("paired-functions")]
     [InlineData("unlimited-budget")]
     [InlineData("zero-budget")]
     [InlineData("positive-budget")]
@@ -138,7 +136,7 @@ public sealed class ProviderOptionContractTests
         IProviderTextCompletionCapability completion = adapter;
         var provider = Provider();
         HarnessMessage[] messages = [HarnessMessage.User("Continue")];
-        var options = Options("paired-functions") with
+        var options = Options("function") with
         {
             EnableThinking = false,
             ThinkingTokenBudget = 0,
@@ -161,15 +159,12 @@ public sealed class ProviderOptionContractTests
     {
         var schema = JsonSerializer.SerializeToElement(new { type = "object" });
         var function = new HarnessFunctionDefinition("submit", "Submit result.", schema);
-        var helper = new HarnessFunctionDefinition("summarize", "Summarize evidence.", schema);
         return control switch
         {
             "thinking-on" => new(true),
             "thinking-off" => new(false),
             "schema" => new(null, JsonSchema: new("result", schema)),
             "function" => new(null, Function: function),
-            "additional-function" => new(null, AdditionalFunction: helper),
-            "paired-functions" => new(null, Function: function, AdditionalFunction: helper),
             "unlimited-budget" => new(null, ThinkingTokenBudget: -1),
             "zero-budget" => new(null, ThinkingTokenBudget: 0),
             "positive-budget" => new(null, ThinkingTokenBudget: 1),

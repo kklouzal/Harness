@@ -70,17 +70,8 @@ internal static class SystemProjections
             $fn$;
         -- The same for the background workers that used to open an owner transaction per account on every idle pass.
         -- Each returns a superset of the accounts its worker's pass can find
-        -- work for, in the account states the worker visits: the goal and index workers start work only for active
+        -- work for, in the account states the worker visits: the index worker starts work only for active
         -- accounts; subagent reconciliation and device-job following also settle what a disabled account left.
-        CREATE OR REPLACE FUNCTION harness_owners_with_goal_evidence() RETURNS SETOF uuid
-            LANGUAGE sql STABLE SECURITY DEFINER AS
-            $fn$
-            SELECT account.id FROM users account
-            WHERE account.state='active' AND account.id IN (
-                SELECT scope.owner_user_id FROM goal_ledgers ledger JOIN execution_scopes scope ON scope.id=ledger.scope_id
-                WHERE {{GoalLedgerPendingWorker.ObservableEvidenceSql}})
-            ORDER BY account.id
-            $fn$;
         CREATE OR REPLACE FUNCTION harness_owners_with_memory_index_jobs() RETURNS SETOF uuid
             LANGUAGE sql STABLE SECURITY DEFINER AS
             $fn$
@@ -129,7 +120,7 @@ internal static class SystemProjections
                   AND p.proname IN ('harness_exec_capacity', 'harness_retirement_journal_owners',
                       'harness_reject_retired_attachment_identity', 'harness_owners_with_queued_runs',
                       'harness_owners_with_queued_exec_jobs', 'harness_owners_with_pending_wakes',
-                      'harness_owners_with_goal_evidence', 'harness_owners_with_memory_index_jobs',
+                      'harness_owners_with_memory_index_jobs',
                       'harness_owners_with_subagent_work', 'harness_owners_with_device_jobs',
                       'harness_owners_with_paused_runs', 'harness_owners_with_provider_wait_notices',
                       'harness_owners_with_wiki_passage_jobs', 'harness_owners_with_active_memory',

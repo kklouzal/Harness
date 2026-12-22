@@ -4,7 +4,7 @@ using static Harness.Server.Tests.SchemaVersionFivePostgreSqlTests;
 namespace Harness.Server.Tests;
 
 /// <summary>
-/// Schema 27 (SkillStore.UserSkillsSchemaSql, docs/goals-and-skills.md "Your own skills"): skills.origin with its check
+/// Schema 27 (SkillStore.UserSkillsSchemaSql, docs/skills.md "Your own skills"): skills.origin with its check
 /// (an owner's own skill has no creation agent and is never shadow), the 'user_authored' revision validation, the
 /// message_skill_attachments table, run_steering_requests.skill_ids, harness_attach_message_skills and the trigger that
 /// binds a delivered request's skills to its message. Existing skills become 'learned'. RestoreSchemaTwentySixSql is

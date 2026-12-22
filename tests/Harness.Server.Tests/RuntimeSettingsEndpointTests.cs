@@ -92,7 +92,6 @@ public sealed class RuntimeSettingsEndpointTests
             interactiveSessionLimit = 3,
             archiveSummaryTargetCharacters = 2048,
             recentSummaryTargetCharacters = 4096,
-            goalLedgerMaxTokens = 12000,
             expectedRevision = 0
         });
 
@@ -102,7 +101,6 @@ public sealed class RuntimeSettingsEndpointTests
         Assert.Equal(8192, saved?.ReservedCompletionTokens);
         Assert.Equal(2048, saved?.ArchiveSummaryTargetCharacters);
         Assert.Equal(4096, saved?.RecentSummaryTargetCharacters);
-        Assert.Equal(12000, saved?.GoalLedgerMaxTokens);
     }
 
     [Fact]
@@ -113,7 +111,7 @@ public sealed class RuntimeSettingsEndpointTests
         await using var factory = new SettingsFactory(store, handler);
         using var client = factory.CreateClient();
 
-        Assert.Equal(new RuntimeSettings(4096, 900, 3600, 3, 4096, 8192, 0, GoalLedgerMode: "disabled"),
+        Assert.Equal(new RuntimeSettings(4096, 900, 3600, 3, 4096, 8192, 0),
             await client.GetFromJsonAsync<RuntimeSettings>("/api/settings"));
 
         using var update = await client.PutAsJsonAsync("/api/settings", new
@@ -124,7 +122,7 @@ public sealed class RuntimeSettingsEndpointTests
             interactiveSessionLimit = 5,
             archiveSummaryTargetCharacters = 2048,
             recentSummaryTargetCharacters = 4096,
-            goalLedgerMaxTokens = 12000,
+            compactionEnableThinking = true,
             expectedRevision = 0
         });
         Assert.Equal(HttpStatusCode.OK, update.StatusCode);
@@ -173,7 +171,7 @@ public sealed class RuntimeSettingsEndpointTests
             expectedRevision = 1
         });
         Assert.Equal(HttpStatusCode.OK, olderClientUpdate.StatusCode);
-        Assert.Equal(12000, (await olderClientUpdate.Content.ReadFromJsonAsync<RuntimeSettings>())?.GoalLedgerMaxTokens);
+        Assert.True((await olderClientUpdate.Content.ReadFromJsonAsync<RuntimeSettings>())?.CompactionEnableThinking);
         Assert.NotEmpty(handler.Requests);
         Assert.All(handler.Requests, request =>
             Assert.StartsWith("http://durable-provider.invalid/current/", request.AbsoluteUri, StringComparison.Ordinal));
@@ -288,20 +286,17 @@ public sealed class RuntimeSettingsEndpointTests
     }
 
     [Fact]
-    public async Task AuxiliaryControlsPreserveDeploymentDefaultAndUpdateStatusWithoutRestart()
+    public async Task AuxiliaryControlsHaveDefaultsAndOmittedOnesKeepTheirValues()
     {
         var store = new MemoryRuntimeSettingsStore();
-        await using var factory = new SettingsFactory(store, goalMode: "active-canary");
+        await using var factory = new SettingsFactory(store);
         using var client = factory.CreateClient();
         var current = (await client.GetFromJsonAsync<RuntimeSettings>("/api/settings"))!;
-        Assert.Equal("activeCanary", current.GoalLedgerMode);
-        Assert.False(current.GoalLedgerEnableThinking);
         Assert.False(current.CompactionEnableThinking);
-        Assert.True(current.GoalLedgerPromptCaching);
         Assert.True(current.CompactionPromptCaching);
         Assert.True(current.MemoryPromptCaching);
         Assert.True(current.SkillLearningPromptCaching);
-        foreach (var mode in new[] { "active", "shadow", "disabled", "activeCanary" })
+        foreach (var enabled in new[] { true, false })
         {
             using var response = await client.PutAsJsonAsync("/api/settings", new
             {
@@ -312,27 +307,17 @@ public sealed class RuntimeSettingsEndpointTests
                 current.ArchiveSummaryTargetCharacters,
                 current.RecentSummaryTargetCharacters,
                 expectedRevision = current.Revision,
-                goalLedgerMode = mode,
-                goalLedgerEnableThinking = true,
-                compactionEnableThinking = true,
-                goalLedgerPromptCaching = true,
-                compactionPromptCaching = true,
-                memoryPromptCaching = true,
-                skillLearningPromptCaching = true
+                compactionEnableThinking = enabled,
+                compactionPromptCaching = enabled,
+                memoryPromptCaching = enabled,
+                skillLearningPromptCaching = enabled
             });
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
             current = (await response.Content.ReadFromJsonAsync<RuntimeSettings>())!;
-            Assert.Equal(mode, current.GoalLedgerMode);
-            Assert.True(current.GoalLedgerEnableThinking);
-            Assert.True(current.CompactionEnableThinking);
-            Assert.True(current.GoalLedgerPromptCaching);
-            Assert.True(current.CompactionPromptCaching);
-            Assert.True(current.MemoryPromptCaching);
-            Assert.True(current.SkillLearningPromptCaching);
-            var status = await client.GetFromJsonAsync<System.Text.Json.JsonElement>("/api/goal-ledger/status");
-            Assert.Equal(mode, status.GetProperty("mode").GetString());
-            Assert.Equal(mode != "disabled", status.GetProperty("observes").GetBoolean());
-            Assert.Equal(mode == "active", status.GetProperty("activeForAll").GetBoolean());
+            Assert.Equal(enabled, current.CompactionEnableThinking);
+            Assert.Equal(enabled, current.CompactionPromptCaching);
+            Assert.Equal(enabled, current.MemoryPromptCaching);
+            Assert.Equal(enabled, current.SkillLearningPromptCaching);
         }
         using var legacyUpdate = await client.PutAsJsonAsync("/api/settings", new
         {
@@ -349,35 +334,10 @@ public sealed class RuntimeSettingsEndpointTests
         Assert.Equal(current with { Revision = current.Revision + 1 }, preserved);
     }
 
-    [Theory]
-    [InlineData("")]
-    [InlineData("ACTIVE")]
-    [InlineData("unknown")]
-    public async Task InvalidGoalModeIsRejectedBeforeProviderLookup(string mode)
-    {
-        var handler = new MetadataHandler();
-        await using var factory = new SettingsFactory(new(), handler);
-        using var client = factory.CreateClient();
-        using var response = await client.PutAsJsonAsync("/api/settings", new
-        {
-            reservedCompletionTokens = 4096,
-            foregroundExecTimeoutSeconds = 900,
-            backgroundExecTimeoutSeconds = 3600,
-            interactiveSessionLimit = 3,
-            archiveSummaryTargetCharacters = 4096,
-            recentSummaryTargetCharacters = 8192,
-            expectedRevision = 0,
-            goalLedgerMode = mode
-        });
-        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
-        Assert.Equal(0, handler.RequestCount);
-    }
-
     private sealed class SettingsFactory(
         MemoryRuntimeSettingsStore store,
         MetadataHandler? handler = null,
-        ProviderConfig? provider = null,
-        string goalMode = "disabled") : HarnessWebApplicationFactory
+        ProviderConfig? provider = null) : HarnessWebApplicationFactory
     {
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
@@ -385,8 +345,6 @@ public sealed class RuntimeSettingsEndpointTests
                 new Dictionary<string, string?>
                 {
                     ["ConnectionStrings:Postgres"] = NoDatabase,
-                    ["GoalLedger:Mode"] = goalMode,
-                    ["GoalLedger:CanaryOwnerIds"] = TestApplicationFactory.User.Id.ToString(),
                     ["LlamaCpp:BaseUrl"] = "http://provider.invalid/prefix/",
                     ["LlamaCpp:Model"] = "test-model",
                     ["LlamaCpp:RequestTimeoutSeconds"] = "120"
@@ -442,29 +400,6 @@ public sealed class RuntimeSettingsEndpointTests
             CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(_provider);
     }
 
-    [Theory]
-    [InlineData(0)]
-    [InlineData(131073)]
-    public async Task PutRejectsInvalidGoalLedgerBudgetBeforeProviderLookup(int tokens)
-    {
-        var handler = new MetadataHandler();
-        await using var factory = new SettingsFactory(new MemoryRuntimeSettingsStore(), handler);
-        using var client = factory.CreateClient();
-        using var response = await client.PutAsJsonAsync("/api/settings", new
-        {
-            reservedCompletionTokens = 4096,
-            foregroundExecTimeoutSeconds = 900,
-            backgroundExecTimeoutSeconds = 3600,
-            interactiveSessionLimit = 3,
-            archiveSummaryTargetCharacters = 4096,
-            recentSummaryTargetCharacters = 8192,
-            goalLedgerMaxTokens = tokens,
-            expectedRevision = 0
-        });
-        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
-        Assert.Equal(0, handler.RequestCount);
-    }
-
     [Fact]
     public async Task OnlyAChangedHeadroomAsksTheChatDefaultForItsContextWindow()
     {
@@ -517,13 +452,9 @@ public sealed class RuntimeSettingsEndpointTests
             int interactiveSessionLimit,
             int archiveSummaryTargetCharacters,
             int recentSummaryTargetCharacters,
-            int goalLedgerMaxTokens,
             long expectedRevision,
             CancellationToken cancellationToken = default,
-            string? goalLedgerMode = null,
-            bool? goalLedgerEnableThinking = null,
             bool? compactionEnableThinking = null,
-            bool? goalLedgerPromptCaching = null,
             bool? compactionPromptCaching = null,
             bool? memoryPromptCaching = null,
             bool? skillLearningPromptCaching = null,
@@ -538,10 +469,7 @@ public sealed class RuntimeSettingsEndpointTests
                 archiveSummaryTargetCharacters,
                 recentSummaryTargetCharacters,
                 expectedRevision + 1,
-                goalLedgerMaxTokens, goalLedgerMode ?? _value.GoalLedgerMode,
-                goalLedgerEnableThinking ?? _value.GoalLedgerEnableThinking,
                 compactionEnableThinking ?? _value.CompactionEnableThinking,
-                goalLedgerPromptCaching ?? _value.GoalLedgerPromptCaching,
                 compactionPromptCaching ?? _value.CompactionPromptCaching,
                 memoryPromptCaching ?? _value.MemoryPromptCaching,
                 skillLearningPromptCaching ?? _value.SkillLearningPromptCaching);

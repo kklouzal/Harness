@@ -168,9 +168,6 @@ internal interface IProviderRegistryReader
     Task<ProviderConfig?> GetAsync(Guid ownerUserId, Guid providerId, CancellationToken cancellationToken);
     Task<ProviderConfig?> GetDefaultChatAsync(Guid ownerUserId, CancellationToken cancellationToken);
     Task<ProviderConfig?> GetInstanceDefaultChatAsync(CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(null);
-    Task<ProviderConfig?> GetDefaultGoalLedgerAsync(
-        Guid ownerUserId,
-        CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(null);
     Task<ProviderConfig?> GetDefaultSkillLearningAsync(Guid ownerUserId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(null);
     Task<ProviderConfig?> GetDefaultCompactionAsync(Guid ownerUserId, CancellationToken cancellationToken);
     Task<ProviderConfig?> GetDefaultMemoryCuratorAsync(Guid ownerUserId, CancellationToken cancellationToken) =>
@@ -207,7 +204,6 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
 {
     private const string DefaultCompactionSelector = "d.effective_compaction_provider_id";
     private const string DefaultSkillLearningSelector = "d.default_skill_learning_provider_id";
-    private const string DefaultGoalLedgerSelector = "d.default_goal_ledger_provider_id";
     private const string DefaultEmbeddingSelector = "d.default_embedding_provider_id";
     private const string DefaultMemoryCuratorSelector = "d.effective_memory_curator_provider_id";
     private const string DefaultSpeechToTextSelector = "d.default_speech_to_text_provider_id";
@@ -278,11 +274,6 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
 
     public Task<ProviderConfig?> GetDefaultSkillLearningAsync(Guid ownerUserId, CancellationToken cancellationToken)
         => GetDefaultAsync(DefaultSkillLearningSelector, ownerUserId, cancellationToken);
-
-    public Task<ProviderConfig?> GetDefaultGoalLedgerAsync(
-        Guid ownerUserId,
-        CancellationToken cancellationToken)
-        => GetDefaultAsync(DefaultGoalLedgerSelector, ownerUserId, cancellationToken);
 
     public Task<ProviderConfig?> GetDefaultEmbeddingAsync(
         Guid ownerUserId,
@@ -413,11 +404,6 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
         if (compaction is not null)
             await ImportTextServiceAsync(connection, transaction, "compaction_imported", "default_compaction_provider_id",
                 "Compaction llama.cpp", "llama.cpp", compaction.BaseUrl, compaction.Model, compaction.RequestTimeout, cancellationToken);
-
-        var goalLedger = GoalLedgerProviderBootstrapSettings.TryFromConfiguration(configuration);
-        if (goalLedger is not null)
-            await ImportTextServiceAsync(connection, transaction, "goal_ledger_imported", "default_goal_ledger_provider_id",
-                "Goal ledger observer", goalLedger.ProviderType, goalLedger.BaseUrl, goalLedger.Model, goalLedger.RequestTimeout, cancellationToken);
 
         if (HasCompleteEmbeddingConfiguration(configuration))
         {

@@ -5,25 +5,27 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-// Live run-start projection (skills, goals, then the status at the run input)
-// and the next run's reload (status frame, then skills and goals) must produce
+// Live run-start projection (skills, then the status at the run input) and the
+// next run's reload (status frame, then skills) must produce
 // the same wire bytes for the earlier run, in both carrier modes.
 public sealed class RuntimeStatusFrameProjectionTests
 {
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public void ReloadRendersTheLiveRunStartWireWithSkillAndGoalGuidance(bool systemRole)
+    public void ReloadRendersTheLiveRunWireWithSkillGuidance(bool systemRole)
     {
         var earlier = Guid.NewGuid();
         var input = Guid.NewGuid();
         var next = Guid.NewGuid();
+        var tool = Guid.NewGuid();
         var skill = new StoredSkill(Guid.NewGuid(), 1, "hash", SkillContractTests.Example, "Procedure body.", "evidence_reviewed");
         var created = new DateTimeOffset(2026, 10, 13, 0, 0, 0, TimeSpan.Zero);
-        (SkillGuidanceReference, StoredSkill)[] skills =
+        var later = skill with { Id = Guid.NewGuid(), Body = "Procedure found during the work." };
+        (SkillGuidanceReference, StoredSkill)[] initial =
             [(new SkillGuidanceReference(skill.Id, skill.Revision, input, CreatedAt: created), skill)];
-        GoalGuidanceFrame[] goals =
-            [new(Guid.NewGuid(), input, true, "[Harness goal ledger]\nFocus: finish.", systemRole, false, 10, "tokens", 1, created.AddSeconds(1))];
+        (SkillGuidanceReference, StoredSkill)[] skills =
+            [.. initial, (new(later.Id, later.Revision, input, tool, true, systemRole, created.AddSeconds(1)), later)];
         const string status = "[Harness context status]\nRuntime: test.\n[/Harness context status]";
         List<HarnessMessage> history =
         [
@@ -35,23 +37,53 @@ public sealed class RuntimeStatusFrameProjectionTests
         HarnessMessage[] work =
         [
             HarnessMessage.Assistant(null, [new HarnessToolCall("call-1", ExecTool.Name, "{}")]),
-            HarnessMessage.ToolResult("call-1", "tool output")
+            HarnessMessage.ToolResult("call-1", "tool output").WithSource(tool)
         ];
 
-        var live = GoalGuidance.Project(SkillContextSession.Project(history, skills), goals);
-        Assert.True(RuntimeStatusFrames.TryProject(live, status, systemRole, input, out var sent));
+        Assert.True(RuntimeStatusFrames.TryProject(SkillContextSession.Project(history, initial), status, systemRole, input, out var sent));
         sent.AddRange(work);
+        sent = SkillContextSession.Project(sent, skills);
 
         List<HarnessMessage> durable = [.. history, .. work, HarnessMessage.Assistant("final answer"),
             HarnessMessage.User("next request").WithSource(next)];
         IReadOnlyList<HarnessMessage> Reload(IReadOnlyList<RuntimeStatusFrame> frames) =>
-            GoalGuidance.Project(SkillContextSession.Project(RuntimeStatusFrames.Project(durable, frames), skills), goals);
+            SkillContextSession.Project(RuntimeStatusFrames.Project(durable, frames), skills);
 
         var before = Wire(sent);
         Assert.Equal(before, Wire(Reload([new(input, systemRole, status)])).Take(before.Length));
         // Sensitivity: rebuilding without the recorded frame (the previous
         // transient behavior) diverges inside the earlier run.
         Assert.NotEqual(before, Wire(Reload([])).Take(before.Length));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void StatusFrameProjectionDoesNotMutateDurableInput(bool systemRole)
+    {
+        var input = Guid.NewGuid();
+        IReadOnlyList<HarnessMessage> durable =
+        [
+            HarnessMessage.Instruction("policy"),
+            HarnessMessage.User("current request").WithSource(input)
+        ];
+
+        Assert.True(RuntimeStatusFrames.TryProject(
+            durable, "runtime notice\n\nruntime status", systemRole, input, out var projected));
+
+        Assert.Equal("current request", durable[^1].Content);
+        if (systemRole)
+        {
+            var envelope = Assert.Single(projected,
+                item => item.Kind == HarnessMessageKind.RuntimeInstruction);
+            Assert.Equal("runtime notice\n\nruntime status", envelope.Content);
+        }
+        else
+        {
+            Assert.DoesNotContain(projected,
+                item => item.Kind == HarnessMessageKind.RuntimeInstruction);
+            Assert.Equal("runtime notice\n\nruntime status\n\ncurrent request", projected[^1].Content);
+        }
     }
 
     [Fact]

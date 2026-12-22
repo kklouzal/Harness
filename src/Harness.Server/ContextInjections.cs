@@ -10,7 +10,7 @@ using NpgsqlTypes;
 // not show. It compares each outgoing message with the text the UI has for that message, so an
 // injection from any source is captured without a list of sources; only text added below the
 // message list (media labels, native wrappers and steering) is reported explicitly. Recording never
-// changes a request and never fails a run. Separate model calls (compaction, goal observer, curator,
+// changes a request and never fails a run. Separate model calls (compaction, curator,
 // Dream, skill learning, side questions) are not this conversation's context and are not recorded.
 internal enum ContextInjectionAnchor { None, Message, Tool }
 
@@ -65,8 +65,8 @@ internal static partial class ContextInjectionExtractor
                     // Kept whole: withdrawing a skill finds its copies by the id in this header.
                     Standalone(messages, index, "skill", message.Skill?.SystemRole == true ? "system_message" : "guidance", result, split: false);
                     break;
-                case HarnessMessageKind.GoalGuidance:
-                    Standalone(messages, index, "goal", message.GoalSystemRole ? "system_message" : "guidance", result);
+                case HarnessMessageKind.Guidance:
+                    Standalone(messages, index, "guidance", message.SystemRole ? "system_message" : "guidance", result);
                     break;
                 case HarnessMessageKind.User when message.SourceMessageId is { } source:
                     if (visibleMessages.TryGetValue(source, out var visible))
@@ -234,7 +234,7 @@ internal static partial class ContextInjectionExtractor
             "notice" => "Notice",
             "runtime" => "Runtime instruction",
             "skill" => SkillTitle().Match(content) is { Success: true } title ? "Skill guidance: " + title.Groups[1].Value.TrimEnd() : "Skill guidance",
-            "goal" => "Goal guidance",
+            "guidance" => "Guidance",
             "prefix" => "Added before this message",
             "suffix" => "Added after this message",
             _ => fallback,

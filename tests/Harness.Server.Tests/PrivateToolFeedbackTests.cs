@@ -5,14 +5,14 @@ namespace Harness.Server.Tests;
 
 public sealed class PrivateToolFeedbackTests
 {
-    private static readonly HarnessFunctionDefinition Function = PersistentGoalLedgerContract.SubmissionFunction;
+    private static readonly HarnessFunctionDefinition Function = SkillLearningContract.DiscoveryFunction;
 
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void RejectedCallsPreserveFullGroupAndOriginalProviderIds(bool multiple)
     {
-        var calls = multiple ? new[] { Call("call_0", "wrong_tool", "{}"), Call("call_1", "submit_goal_delta", "{}") }
+        var calls = multiple ? new[] { Call("call_0", "wrong_tool", "{}"), Call("call_1", "submit_skill_discovery", "{}") }
             : new[] { Call("call_0", "wrong_tool", "{}") };
         var error = Reject(calls);
         Assert.Equal(multiple ? "multiple_calls" : "unexpected_call", error.FailureCategory);
@@ -59,7 +59,7 @@ public sealed class PrivateToolFeedbackTests
     {
         const string arguments = "{ \"operations\" : [], \"decision\": \"apply\" }";
         IReadOnlyList<HarnessMessage> messages = [HarnessMessage.User("Observe")];
-        var received = new[] { new HarnessToolCall("call_0", "submit_goal_delta", arguments) };
+        var received = new[] { new HarnessToolCall("call_0", "submit_skill_discovery", arguments) };
         messages = PrivateToolFeedback.Append(messages, received, "first error");
         messages = PrivateToolFeedback.Append(messages, received, "second error");
         HarnessTranscript.Validate(messages);
@@ -76,8 +76,8 @@ public sealed class PrivateToolFeedbackTests
         Assert.Equal("missing_call", missing.FailureCategory);
         Assert.Empty(missing.ReceivedCalls);
         Assert.Empty(PrivateToolFeedback.Create(missing.ReceivedCalls, "No call received"));
-        var malformedSibling = new { id = "", type = "function", function = new { name = "submit_goal_delta", arguments = "{}" } };
-        var error = Reject([Call("good", "submit_goal_delta", "{}"), malformedSibling]);
+        var malformedSibling = new { id = "", type = "function", function = new { name = "submit_skill_discovery", arguments = "{}" } };
+        var error = Reject([Call("good", "submit_skill_discovery", "{}"), malformedSibling]);
         Assert.Empty(error.ReceivedCalls);
     }
 
@@ -87,14 +87,13 @@ public sealed class PrivateToolFeedbackTests
         using var document = JsonDocument.Parse(JsonSerializer.Serialize(new
         {
             choices = new[] { new { index = 0, finish_reason = "tool_calls", message = new
-            { role = "assistant", content = false, tool_calls = new[] { Call("id", "submit_goal_delta", "{}") } } } },
+            { role = "assistant", content = false, tool_calls = new[] { Call("id", "submit_skill_discovery", "{}") } } } },
             usage = new { prompt_tokens = 7, completion_tokens = 3, total_tokens = 10 }
         }));
         var error = Assert.Throws<ProviderFunctionSubmissionException>(() =>
             OpenAiNonStreamingCompletionParser.Parse(document.RootElement, "test", Function));
         Assert.Equal("invalid_call", error.FailureCategory);
         Assert.Equal("id", Assert.Single(error.ReceivedCalls).CallId);
-        Assert.NotNull(GoalLedgerObserver.SubmissionCorrection(error.FailureCategory, error.ReceivedCalls.Count > 0));
         HarnessTranscript.Validate(PrivateToolFeedback.Create(error.ReceivedCalls, "Invalid response fields; no operations applied."));
     }
 
@@ -104,11 +103,11 @@ public sealed class PrivateToolFeedbackTests
         Assert.Throws<ArgumentException>(() => PrivateToolFeedback.Create(
             [new("id", "invalid tool name", "{}")], "error"));
         Assert.Throws<ArgumentException>(() => PrivateToolFeedback.Create(
-            Enumerable.Repeat(new HarnessToolCall("id", "submit_goal_delta", "{}"), PrivateToolFeedback.MaximumCalls + 1).ToArray(), "error"));
+            Enumerable.Repeat(new HarnessToolCall("id", "submit_skill_discovery", "{}"), PrivateToolFeedback.MaximumCalls + 1).ToArray(), "error"));
         Assert.Throws<ArgumentException>(() => PrivateToolFeedback.Create(
-            [new("id", "submit_goal_delta", new string('x', HarnessProviderLimits.MaxProviderResponseBytes))], "error"));
+            [new("id", "submit_skill_discovery", new string('x', HarnessProviderLimits.MaxProviderResponseBytes))], "error"));
         Assert.Throws<ArgumentException>(() => PrivateToolFeedback.Create(
-            [new("id", "submit_goal_delta", "{}"), new("id", "other", "{}")], "error"));
+            [new("id", "submit_skill_discovery", "{}"), new("id", "other", "{}")], "error"));
     }
 
     private static object Call(string id, string name, string arguments) => new

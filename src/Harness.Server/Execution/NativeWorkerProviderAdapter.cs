@@ -326,7 +326,7 @@ internal abstract class NativeWorkerProviderAdapter(
     public string ProviderType => kind;
     public bool SupportsImageToolResults => true;
     // A derived class's own member would not implement the interface's: this class holds that mapping.
-    public virtual bool SupportsGoalGuidance => false;
+    public virtual bool SupportsGuidance => false;
 
     private static NativeProviderSnapshot AccountSnapshot(string kind) =>
         new(Guid.Empty, kind, "default", (long)AccountOperationTimeout.TotalMilliseconds, "{}");
@@ -680,7 +680,7 @@ internal sealed class CodexWorkerProviderAdapter(
         callRecorder),
     IProviderPromptCachingCapability, IProviderRunSteeringCapability
 {
-    public override bool SupportsGoalGuidance => true;
+    public override bool SupportsGuidance => true;
 }
 
 internal sealed class ClaudeCodeWorkerProviderAdapter(

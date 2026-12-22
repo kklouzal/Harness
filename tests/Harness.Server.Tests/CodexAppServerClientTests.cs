@@ -2751,10 +2751,12 @@ public sealed partial class CodexAppServerClientTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task RuntimeTracksEveryOutstandingComposingToolItem(bool matchingInvocationIds)
+    public async Task RuntimeOffersGuidanceOnlyOnceNoStartedToolItemIsOutstanding(bool matchingInvocationIds)
     {
-        var composition = new List<bool>();
+        var offeredAfterCalls = new List<int>();
+        var offered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var callCount = 0;
+        var itemsCompleted = 0;
         var factory = RuntimeFactory(async process =>
         {
             using var start = await process.ReadClientMessageAsync();
@@ -2789,6 +2791,10 @@ public sealed partial class CodexAppServerClientTests
                 });
                 using var response = await process.ReadClientMessageAsync();
                 Assert.True(response.RootElement.GetProperty("result").GetProperty("success").GetBoolean());
+                // The other started item is still outstanding here, so nothing may be offered in this quiet moment. An
+                // item the invocation ID does not name stays outstanding until its own completion.
+                if (ordinal == 1 || !matchingInvocationIds) await Task.Delay(100);
+                if (ordinal == 2) Volatile.Write(ref itemsCompleted, 1);
                 await process.WriteServerMessageAsync(new
                 {
                     method = "item/completed",
@@ -2800,6 +2806,7 @@ public sealed partial class CodexAppServerClientTests
                     }
                 });
             }
+            await offered.Task.WaitAsync(TimeSpan.FromSeconds(5));
             await process.WriteServerMessageAsync(new
             {
                 method = "item/completed",
@@ -2821,49 +2828,44 @@ public sealed partial class CodexAppServerClientTests
         });
         await using var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
         await runtime.ExecuteAsync(CodexAppServerLaunchOptions.Default, ClientInfo,
-            new CodexAppServerExecution("hello",
-                ToolCompositionCallback: active =>
+            new CodexAppServerExecution("hello", Guidance: new(
+                (_, _) => Task.CompletedTask,
+                _ =>
                 {
-                    composition.Add(active);
-                    return ValueTask.CompletedTask;
+                    offeredAfterCalls.Add(callCount);
+                    if (!matchingInvocationIds) Assert.Equal(1, Volatile.Read(ref itemsCompleted));
+                    offered.TrySetResult();
+                    return Task.FromResult<GuidanceOffer?>(null);
                 },
-                OutputCompletedCallback: (_, _) =>
-                {
-                    // Explicit item completion must release unmatched IDs before
-                    // the turn exits; final cleanup cannot make this assertion pass.
-                    Assert.Equal(new[] { true, false }, composition);
-                    return Task.CompletedTask;
-                }),
+                _ => Task.CompletedTask)),
             (_, _) =>
             {
                 callCount++;
-                Assert.Equal(callCount == 2 && matchingInvocationIds
-                    ? new[] { true, false } : new[] { true }, composition);
                 return Task.FromResult(new CodexAppServerProtocol.DynamicToolCallResponse(
                     [CodexAppServerProtocol.DynamicToolCallOutputContentItem.FromText("ok")], true));
             }, TimeSpan.FromSeconds(5));
         Assert.Equal(2, callCount);
-        Assert.Equal(new[] { true, false }, composition);
+        Assert.NotEmpty(offeredAfterCalls);
+        Assert.All(offeredAfterCalls, calls => Assert.Equal(2, calls));
     }
 
     [Fact]
-    public async Task RuntimeBoundsOutstandingComposingToolItemsAndReleasesOnFailure()
+    public async Task RuntimeBoundsOutstandingStartedToolItems()
     {
-        var composition = new List<bool>();
         var factory = RuntimeFactory(async process =>
         {
             using var start = await process.ReadClientMessageAsync();
-            await ReplyAsync(process, start, new { thread = new { id = "thread-composition-bound" } });
+            await ReplyAsync(process, start, new { thread = new { id = "thread-item-bound" } });
             using var turn = await process.ReadClientMessageAsync();
-            await ReplyAsync(process, turn, new { turn = new { id = "turn-composition-bound", status = "inProgress", items = Array.Empty<object>() } });
+            await ReplyAsync(process, turn, new { turn = new { id = "turn-item-bound", status = "inProgress", items = Array.Empty<object>() } });
             for (var index = 0; index <= CodexAppServerRuntime.MaxComposingToolItems; index++)
                 await process.WriteServerMessageAsync(new
                 {
                     method = "item/started",
                     @params = new
                     {
-                        threadId = "thread-composition-bound",
-                        turnId = "turn-composition-bound",
+                        threadId = "thread-item-bound",
+                        turnId = "turn-item-bound",
                         item = new { id = $"item-{index}", type = "dynamicToolCall" }
                     }
                 });
@@ -2872,13 +2874,8 @@ public sealed partial class CodexAppServerClientTests
         await using var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
         var failure = await Assert.ThrowsAsync<CodexAppServerProtocolException>(() =>
             runtime.ExecuteAsync(CodexAppServerLaunchOptions.Default, ClientInfo,
-                new CodexAppServerExecution("hello", ToolCompositionCallback: active =>
-                {
-                    composition.Add(active);
-                    return ValueTask.CompletedTask;
-                }), timeout: TimeSpan.FromSeconds(5)));
+                new CodexAppServerExecution("hello"), timeout: TimeSpan.FromSeconds(5)));
         Assert.Contains("outstanding dynamic-tool item limit", failure.Message);
-        Assert.Equal(new[] { true, false }, composition);
     }
 
     [Theory]
@@ -2888,7 +2885,6 @@ public sealed partial class CodexAppServerClientTests
     {
         IReadOnlyList<CodexAppServerOutputItem>? precedingOutput = null;
         var acknowledged = new List<IReadOnlyList<CodexAppServerOutputItem>>();
-        var composition = new List<bool>();
         var factory = RuntimeFactory(async process =>
         {
             using var start = await process.ReadClientMessageAsync();
@@ -2998,15 +2994,9 @@ public sealed partial class CodexAppServerClientTests
                     acknowledged.Add(output);
                     return Task.CompletedTask;
                 }
-        : null,
-                ToolCompositionCallback: active =>
-                {
-                    composition.Add(active);
-                    return ValueTask.CompletedTask;
-                }),
+        : null),
             (call, output, _) =>
             {
-                Assert.Equal(new[] { true, false }, composition);
                 Assert.Equal("call-ordered", call.CallId);
                 precedingOutput = output;
                 return Task.FromResult(new CodexAppServerProtocol.DynamicToolCallResponse(
@@ -3096,7 +3086,6 @@ public sealed partial class CodexAppServerClientTests
     [Fact]
     public async Task RuntimeRetainsCompletedOutputWhenDurableAcknowledgementFails()
     {
-        var composition = new List<bool>();
         var factory = RuntimeFactory(async process =>
         {
             using var start = await process.ReadClientMessageAsync();
@@ -3112,17 +3101,11 @@ public sealed partial class CodexAppServerClientTests
         var failure = await Assert.ThrowsAsync<CodexAppServerPartialFailureException>(() =>
             runtime.ExecuteAsync(CodexAppServerLaunchOptions.Default, ClientInfo,
                 new CodexAppServerExecution("hello", OutputCompletedCallback: (_, _) =>
-                    throw new InvalidOperationException("durable acknowledgement failed"),
-                    ToolCompositionCallback: active =>
-                    {
-                        composition.Add(active);
-                        return ValueTask.CompletedTask;
-                    }),
+                    throw new InvalidOperationException("durable acknowledgement failed")),
                 timeout: TimeSpan.FromSeconds(5)));
 
         Assert.Equal("must survive", failure.PartialTurn.Content);
         Assert.Equal("durable acknowledgement failed", failure.InnerException!.Message);
-        Assert.Equal(new[] { true, false }, composition);
     }
 
     [Fact]

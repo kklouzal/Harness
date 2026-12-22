@@ -14,7 +14,7 @@ internal static class ClientBootstrapEndpoints
     internal const string UpgradeClearSiteData = "\"cache\", \"storage\"";
     internal const int UpgradeGeneration = 1;
 
-    internal sealed record ContextSettingsView(long Revision, string GoalLedgerMode);
+    internal sealed record ContextSettingsView(long Revision);
     internal sealed record LanguagePackView(string Id, string Language);
     internal sealed record RootView(int Generation, string Sha256);
     internal sealed record TrustView(
@@ -40,7 +40,7 @@ internal static class ClientBootstrapEndpoints
     }
 
     private static async Task<IResult> GetAsync(
-        CurrentIdentity identity, IConfiguration configuration, IRuntimeSettingsStore settings, GoalLedgerSettings goalLedger,
+        CurrentIdentity identity, IConfiguration configuration, IRuntimeSettingsStore settings,
         LanguagePackManager languagePacks, IHttpsAutomation https, CompanionTrustView trust, CancellationToken cancellationToken)
     {
         var connectionString = ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
@@ -70,7 +70,7 @@ internal static class ClientBootstrapEndpoints
         return Results.Ok(new
         {
             instanceId,
-            contextSettings = new ContextSettingsView(current.Revision, goalLedger.Resolve(current).WireMode),
+            contextSettings = new ContextSettingsView(current.Revision),
             languagePacks = languagePacks.Catalog.Packs
                 .Where(pack => languagePacks.Installed.Any(installed => installed.Id == pack.Manifest.Id))
                 .Select(pack => new LanguagePackView(pack.Manifest.Id, pack.Manifest.Language))

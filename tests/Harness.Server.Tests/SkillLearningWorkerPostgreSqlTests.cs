@@ -1097,7 +1097,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
                 var claim = new RunWorker.RunClaim(nextRun, owner.Id, nextConversation, provider.Id, provider.Name, provider.Type,
                     provider.BaseUrl, provider.Model, null, provider.RequestTimeout);
                 var context = await SkillContextSession.CreateAsync(cs, catalog, claim, provider, agent, null, task, ct);
-                var prepared = await context.PrepareAsync([HarnessMessage.User(task).WithSource(anchor)], null, ct);
+                var prepared = await context.PrepareAsync([HarnessMessage.User(task).WithSource(anchor)], ct);
                 var outgoing = await context.SubmitAsync(prepared, ct);
                 var guidance = Assert.Single(outgoing, item => item.Skill is not null);
                 Assert.Equal(learned.Id, guidance.Skill!.SkillId);
@@ -1500,7 +1500,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
         public Task<ProviderConfig?> GetDefaultChatAsync(Guid ownerUserId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(provider);
         public Task<ProviderConfig?> GetDefaultCompactionAsync(Guid ownerUserId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(provider);
         public Task<ProviderConfig?> GetDefaultEmbeddingAsync(Guid ownerUserId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(null);
-        public Task<ProviderConfig?> GetDefaultMemoryCuratorAsync(Guid ownerUserId, CancellationToken cancellationToken) => throw new InvalidOperationException("Skill learning must use the goal-ledger provider.");
+        public Task<ProviderConfig?> GetDefaultMemoryCuratorAsync(Guid ownerUserId, CancellationToken cancellationToken) => throw new InvalidOperationException("Skill learning must use its own provider.");
         public Task<ProviderConfig?> GetDefaultSkillLearningAsync(Guid ownerUserId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(provider);
     }
     private sealed class LearningPlugin(string providerType, bool candidate, Guid source, Guid tool, int incompleteCalls, bool nullOutput, bool missingCall, bool capacityExceeded, string? repairStage, bool exhaustCorrections, bool rejectedFunction, bool emptyArguments) : IProviderPlugin, IProviderPromptMetricsCapability, IProviderTextCompletionCapability, IProviderFunctionSubmissionCapability

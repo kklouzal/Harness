@@ -67,7 +67,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     ? [new("image", MediaViewTool.Name, "{\"path\":\"fixture.png\"}")] : null, analysis).WithReasoningSource(reference);
                 var messages = new List<HarnessMessage> { HarnessMessage.User("task"), assistant };
                 if (visual) messages.Add(HarnessMessage.ToolResult("image", "receipt", new("data:image/png;base64," + Convert.ToBase64String(GeneratedImageSanitizerTests.CreatePng(false)))));
-                else messages.Add(HarnessMessage.GoalGuidance("optional notice", pending: true));
+                else messages.Add(HarnessMessage.Guidance("optional notice"));
 
                 await HarnessReasoningReplay.MaterializeAsync(messages, ProviderReasoningReplayPolicy.CurrentUserTurn,
                     fixture.ConnectionString, fixture.UserId, fixture.ConversationId, scope, TestContext.Current.CancellationToken);
@@ -112,7 +112,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 };
                 var messages = new List<HarnessMessage>
                 {
-                    HarnessMessage.User("task"), cached, HarnessMessage.GoalGuidance("new input"),
+                    HarnessMessage.User("task"), cached, HarnessMessage.Guidance("new input"),
                     HarnessMessage.Assistant("active").WithReasoningSource(requested)
                 };
                 await Assert.ThrowsAsync<ProviderProtocolException>(() => HarnessReasoningReplay.MaterializeAsync(messages,

@@ -98,8 +98,6 @@ builder.Services.AddSingleton<IProjectTreeGate>(sp => sp.GetRequiredService<Proj
 builder.Services.AddHostedService<ProjectStorageMonitor>();
 builder.Services.AddSingleton(sp => CompactionPolicySettings.FromConfiguration(
     sp.GetRequiredService<IConfiguration>()));
-builder.Services.AddSingleton(sp => GoalLedgerSettings.FromConfiguration(
-    sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton<ProviderCredentialStore>();
 builder.Services.AddSingleton<IProviderCredentialSource>(sp => sp.GetRequiredService<ProviderCredentialStore>());
 builder.Services.AddProviderHttpClients();
@@ -143,12 +141,7 @@ builder.Services.AddSingleton<WebFetchService>();
 builder.Services.AddSingleton<EbaySettingsStore>();
 builder.Services.AddSingleton(services => new EbayClient(services.GetRequiredService<TimeProvider>()));
 builder.Services.AddSingleton<EbayService>();
-builder.Services.AddSingleton<GoalLedgerStore>();
-builder.Services.AddSingleton<GoalProgressSummarizer>();
-builder.Services.AddSingleton<GoalLedgerObserver>();
-builder.Services.AddSingleton<GoalLedgerWakeSignal>();
 builder.Services.AddSingleton<MemoryIndexWakeSignal>();
-builder.Services.AddSingleton<DurableConversationChangeSignals>();
 builder.Services.AddSingleton<ICodexProviderReconciler, CodexProviderReconciler>();
 builder.Services.AddSingleton<IProviderAuthenticationReconciler, CodexAuthenticationReconciler>();
 builder.Services.AddSingleton<ProviderAuthenticationReconcilerCatalog>();
@@ -400,7 +393,6 @@ builder.Services.AddHostedService<RunWorker>();
 builder.Services.AddHostedService<RunCancellationListener>();
 builder.Services.AddHostedService<ConversationDirectoryListener>();
 builder.Services.AddHostedService<SubagentWorker>();
-builder.Services.AddHostedService<GoalLedgerPendingWorker>();
 builder.Services.AddHostedService<ConversationWakeWorker>();
 builder.Services.AddHostedService<CronJobWorker>();
 builder.Services.AddHostedService<CronJobRetirementWorker>();
@@ -665,17 +657,12 @@ app.MapGet("/api/channel-plugins", (ChannelPluginDescriptorCatalog descriptors) 
 
 app.MapGet("/api/settings", async (
     IRuntimeSettingsStore store,
-    GoalLedgerSettings goalLedgerSettings,
     CancellationToken cancellationToken) =>
-{
-    var current = await store.GetAsync(cancellationToken);
-    return Results.Ok(current with { GoalLedgerMode = goalLedgerSettings.Resolve(current).WireMode });
-}).RequireAdministrator();
+    Results.Ok(await store.GetAsync(cancellationToken))).RequireAdministrator();
 
 app.MapPut("/api/settings", async (
     UpdateRuntimeSettingsRequest request,
     IRuntimeSettingsStore store,
-    GoalLedgerSettings goalLedgerSettings,
     IProviderRegistryReader providerRegistry,
     ProviderAdapterCatalog providerAdapters,
     CancellationToken cancellationToken) =>
@@ -712,13 +699,6 @@ app.MapPut("/api/settings", async (
     {
         return Results.BadRequest(new { error = "Recent summary target characters must be greater than or equal to the archive target." });
     }
-    if (request.GoalLedgerMaxTokens is int goalLedgerMaxTokens
-        && !RuntimeSettingsDefaults.IsValidGoalLedgerMaxTokens(goalLedgerMaxTokens))
-    {
-        return Results.BadRequest(new { error = "Maximum goal ledger tokens must be from 1 to 131072." });
-    }
-    if (request.GoalLedgerMode is not null && !GoalLedgerSettings.IsValidWireMode(request.GoalLedgerMode))
-        return Results.BadRequest(new { error = "Goal ledger mode must be disabled, shadow, activeCanary, or active." });
     if (request.ExpectedRevision < 0)
     {
         return Results.BadRequest(new { error = "Expected revision must be non-negative." });
@@ -769,15 +749,13 @@ app.MapPut("/api/settings", async (
         request.InteractiveSessionLimit,
         request.ArchiveSummaryTargetCharacters,
         request.RecentSummaryTargetCharacters,
-        request.GoalLedgerMaxTokens ?? (await store.GetAsync(cancellationToken)).GoalLedgerMaxTokens,
         request.ExpectedRevision,
         cancellationToken,
-        request.GoalLedgerMode, request.GoalLedgerEnableThinking, request.CompactionEnableThinking,
-        request.GoalLedgerPromptCaching, request.CompactionPromptCaching,
+        request.CompactionEnableThinking, request.CompactionPromptCaching,
         request.MemoryPromptCaching, request.SkillLearningPromptCaching, request.DeviceCaptureRetentionDays);
     return updated is null
         ? Results.Conflict(new { error = "Settings changed since they were loaded. Refresh and try again." })
-        : Results.Ok(updated with { GoalLedgerMode = goalLedgerSettings.Resolve(updated).WireMode });
+        : Results.Ok(updated);
 }).RequireAdministrator();
 
 SubagentSettings.Map(app);
@@ -789,13 +767,11 @@ app.MapCommandEndpoints();
 app.MapConversationTurnEdits();
 app.MapConversationTurnQueue();
 app.MapToolCallDetails();
-app.MapGoalLedger();
 app.MapProviderOutages();
 app.MapSkills();
 app.MapSkillOutcomes();
 app.MapWebSearch();
 app.MapEbay();
-app.MapPersistentGoals();
 app.MapAttachments();
 app.MapCronJobs();
 app.MapConversationWakes();
@@ -836,11 +812,7 @@ internal sealed record UpdateRuntimeSettingsRequest(
     int ArchiveSummaryTargetCharacters,
     int RecentSummaryTargetCharacters,
     [property: System.Text.Json.Serialization.JsonRequired] long ExpectedRevision,
-    int? GoalLedgerMaxTokens = null,
-    string? GoalLedgerMode = null,
-    bool? GoalLedgerEnableThinking = null,
     bool? CompactionEnableThinking = null,
-    bool? GoalLedgerPromptCaching = null,
     bool? CompactionPromptCaching = null,
     bool? MemoryPromptCaching = null,
     bool? SkillLearningPromptCaching = null,

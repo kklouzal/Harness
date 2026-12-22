@@ -12,7 +12,7 @@ public sealed partial class SkillEvidenceRegressionTests
         var origin = await LibraryOrigin(f);
         Assert.NotNull(await PublishOrigin(f, origin));
         var session = f.Session("delete-owner-with-shared-guidance");
-        var prepared = await session.PrepareAsync(f.Input, "zebra archive", f.Token);
+        var prepared = await session.PrepareAsync(f.Input, f.Token);
         Assert.Single(prepared, message => message.OptionalSkill);
         await session.SubmitAsync(prepared, f.Token);
         await session.AcceptAsync(f.Token);
@@ -55,7 +55,7 @@ public sealed partial class SkillEvidenceRegressionTests
             await later.CommitAsync(deadline.Token);
         }
         var session = f.Session("out-of-order-library-commits");
-        var before = await session.PrepareAsync(f.Input, "zebra archive", deadline.Token);
+        var before = await session.PrepareAsync(f.Input, deadline.Token);
         Assert.Contains(before, message => message.Skill is { } reference && reference.SkillId == first.Id && reference.Revision == 1);
         Assert.True(await session.IsCurrentAsync(deadline.Token));
         var originalFingerprintBefore = await f.Scalar("SELECT count(*)::text || ':' || max(catalog_revision)::text FROM skills WHERE owner_user_id=@owner AND status='active'");
@@ -63,7 +63,7 @@ public sealed partial class SkillEvidenceRegressionTests
         var originalFingerprintAfter = await f.Scalar("SELECT count(*)::text || ':' || max(catalog_revision)::text FROM skills WHERE owner_user_id=@owner AND status='active'");
         Assert.Equal(originalFingerprintBefore, originalFingerprintAfter); // demonstrates the old collision
         Assert.False(await session.IsCurrentAsync(deadline.Token));
-        var after = await session.PrepareAsync(f.Input, "zebra archive", deadline.Token);
+        var after = await session.PrepareAsync(f.Input, deadline.Token);
         Assert.Contains(after, message => message.Skill is { } reference && reference.SkillId == revisedFirst.Id && reference.Revision == 2);
         Assert.DoesNotContain(after, message => message.Skill is { } reference && reference.SkillId == first.Id && reference.Revision == 1);
         Assert.True(await session.IsCurrentAsync(deadline.Token));
@@ -76,7 +76,7 @@ public sealed partial class SkillEvidenceRegressionTests
         var origin = await LibraryOrigin(f);
         var skill = Assert.IsType<StoredSkill>(await PublishOrigin(f, origin));
         var session = f.Session("uncommitted-library-change");
-        await session.PrepareAsync(f.Input, "zebra archive", f.Token);
+        await session.PrepareAsync(f.Input, f.Token);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(f.Token);
         deadline.CancelAfter(TimeSpan.FromSeconds(20));
         await using var writer = new NpgsqlConnection(f.ConnectionString);
@@ -139,7 +139,7 @@ public sealed partial class SkillEvidenceRegressionTests
             Assert.Equal(first.Body, (await f.Store.GetRevisionAsync(f.Owner, f.Claim.AgentId, id, 1, f.Token))!.Body);
         // Learning receives separate comparison statuses/provenance, as before.
         Assert.Equal(3, (await f.Store.SearchForLearningAsync(f.Owner, f.Claim.AgentId, "zebra archive", f.Token)).Count);
-        var prepared = await f.Session("legacy-body-reuse").PrepareAsync(f.Input, "zebra archive", f.Token);
+        var prepared = await f.Session("legacy-body-reuse").PrepareAsync(f.Input, f.Token);
         Assert.Equal(2, prepared.Count(message => message.OptionalSkill));
     }
 
@@ -165,7 +165,7 @@ public sealed partial class SkillEvidenceRegressionTests
         Assert.Equal(false, await f.Scalar("SELECT available FROM skill_revision_sources WHERE skill_id=@id AND revision=1", ("id", original.Id)));
         Assert.Equal(true, await f.Scalar("SELECT available FROM skill_revision_sources WHERE skill_id=@id AND revision=2", ("id", original.Id)));
         var session = f.Session("refined-orphan-consumer");
-        var prepared = await session.PrepareAsync(f.Input, "zebra archive", f.Token);
+        var prepared = await session.PrepareAsync(f.Input, f.Token);
         Assert.Equal(2, Assert.Single(prepared, message => message.OptionalSkill).Skill!.Revision);
         await session.SubmitAsync(prepared, f.Token);
         await session.AcceptAsync(f.Token);
@@ -189,7 +189,7 @@ public sealed partial class SkillEvidenceRegressionTests
         Assert.Equal(1L, await f.Scalar("SELECT count(*) FROM skill_revision_tombstones WHERE owner_user_id=@owner"));
         await f.Execute("DELETE FROM agents WHERE id=@origin", ("origin", origin.Agent));
         var session = f.Session("owner-delete-real-triggers");
-        await session.SubmitAsync(await session.PrepareAsync(f.Input, "zebra archive", f.Token), f.Token);
+        await session.SubmitAsync(await session.PrepareAsync(f.Input, f.Token), f.Token);
         await session.AcceptAsync(f.Token);
         await f.Execute("DELETE FROM users WHERE id=@owner");
         foreach (var table in new[] { "skills", "skill_source_tombstones", "skill_revision_tombstones" })

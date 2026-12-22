@@ -1210,8 +1210,7 @@ internal sealed class ConversationWakeWorker(
     DatabaseInitializationReadiness readiness,
     ServerRecoveryReadiness runtimeReadiness,
     TimeProvider timeProvider,
-    ILogger<ConversationWakeWorker> logger,
-    GoalLedgerObserver? goalLedgerObserver = null) : BackgroundService
+    ILogger<ConversationWakeWorker> logger) : BackgroundService
 {
     private static readonly TimeSpan FallbackInterval = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan BlockedInterval = TimeSpan.FromSeconds(1);
@@ -1345,7 +1344,6 @@ internal sealed class ConversationWakeWorker(
                     continue;
                 }
                 await store.MarkSteeredAsync(ownerUserId, wake.Id, activeRunId, stoppingToken);
-                goalLedgerObserver?.NotifyEvidence(candidate.OwnerUserId, candidate.ConversationId);
                 deltaBroadcaster.NotifyDurableStateChanged(
                     candidate.OwnerUserId, candidate.ConversationId);
                 progressed = true;

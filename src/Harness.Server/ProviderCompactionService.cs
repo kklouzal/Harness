@@ -419,7 +419,7 @@ internal sealed class ProviderCompactionService
                 case HarnessMessageKind.Instruction:
                 case HarnessMessageKind.RuntimeInstruction:
                 case HarnessMessageKind.SkillGuidance:
-                case HarnessMessageKind.GoalGuidance:
+                case HarnessMessageKind.Guidance:
                     continue;
                 case HarnessMessageKind.User:
                     rendered.AppendLine("USER:");

@@ -363,7 +363,7 @@ public sealed class TensorFoldProviderAdapterTests
         foreach (var purpose in new[]
         {
             ProviderPurpose.Chat, ProviderPurpose.Compaction, ProviderPurpose.MemoryCurator,
-            ProviderPurpose.GoalLedger, ProviderPurpose.SkillLearning
+            ProviderPurpose.SkillLearning
         })
             Assert.True(adapter.Descriptor.TypeSupports(purpose));
         foreach (var purpose in new[]

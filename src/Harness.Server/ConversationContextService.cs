@@ -3,12 +3,8 @@ using Npgsql;
 internal sealed class ConversationContextService(
     IConfiguration configuration,
     ProviderAdapterCatalog providerAdapters,
-    ProviderPluginDescriptorCatalog providerPlugins,
-    GoalLedgerSettings? goalLedgerSettings = null,
-    RuntimeContextStatusService? runtimeContextStatusService = null)
+    ProviderPluginDescriptorCatalog providerPlugins)
 {
-    private readonly RuntimeContextStatusService roleSupport = runtimeContextStatusService ?? new();
-
     internal async Task<ConversationContextEstimate?> EstimateAsync(
         Guid conversationId,
         Guid ownerUserId,
@@ -40,8 +36,8 @@ internal sealed class ConversationContextService(
     /// <summary>
     /// The provider request the next turn would send if <paramref name="userMessage"/> were its
     /// input: the same projection the context estimate measures (effective system prompt, visible
-    /// transcript after compaction projection, retained status, instruction and coding frames, goal
-    /// and skill guidance), the conversation's effective tool catalogue, and its exact prompt size.
+    /// transcript after compaction projection, retained status, instruction and coding frames, skill
+    /// guidance), the conversation's effective tool catalogue, and its exact prompt size.
     /// Null when the conversation is not the owner's.
     /// </summary>
     internal async Task<ConversationNextTurnRequest?> PrepareNextTurnAsync(
@@ -90,11 +86,7 @@ internal sealed class ConversationContextService(
                     : $"{providerLabel} context metadata was unavailable.");
         }
 
-        var useSystem = loaded.GoalLedger is not null && await GoalGuidance.UseSystemRoleAsync(
-            loaded.Provider, providerAdapters, roleSupport, cancellationToken, effectiveTools);
-        var retainedGoals = GoalGuidance.Retained(loaded.GoalState, loaded.Provider,
-            loaded.ReasoningEffort, loaded.SystemPrompt, loaded.Compaction?.Id);
-        return new(loaded, adapter, effectiveTools, contextMaximum, useSystem, retainedGoals);
+        return new(loaded, adapter, effectiveTools, contextMaximum);
     }
 
     // Retained status frames are real context; the next run adds its own.
@@ -108,7 +100,6 @@ internal sealed class ConversationContextService(
             loaded.Messages,
             loaded.Tools,
             candidateUserMessage, replayPolicy: loaded.ReplayPolicy), loaded.StatusFrames);
-        messages = GoalGuidance.Current(messages, prepared.RetainedGoals, loaded.GoalLedger, prepared.UseSystem);
         messages = SkillContextSession.Project(messages, loaded.Skills);
         await HarnessReasoningReplay.MaterializeAsync(messages, loaded.ReplayPolicy,
             configuration.GetConnectionString("Postgres")!, ownerUserId, conversationId, loaded.ScopeId, cancellationToken);
@@ -126,9 +117,7 @@ internal sealed class ConversationContextService(
         LoadedConversation Loaded,
         IProviderPromptMetricsCapability Metrics,
         IReadOnlyList<HarnessToolDefinition> Tools,
-        int ContextMaximum,
-        bool UseSystem,
-        IReadOnlyList<GoalGuidanceFrame> RetainedGoals);
+        int ContextMaximum);
 
     // Compacted-prefix payloads are omitted when CompactedHistoryPayload.OmitSql says so for the
     // scope (read with the scope, no extra round trip); otherwise the statement is the original full load.
@@ -152,7 +141,7 @@ internal sealed class ConversationContextService(
                    cc.context_tokens_before, cc.context_tokens_after,
                    cc.context_maximum_tokens, cc.protected_suffix_rendered_tokens,
                    cc.context_usage_unit,
-                   gl.revision, gl.ledger::text, c.agent_id, c.reasoning_effort, cc.completed_at,
+                   c.agent_id, c.reasoning_effort, cc.completed_at,
                    -- A member's delegates flag (its depth class); NULL for a conversation that is no member.
                    (SELECT task.delegates FROM team_members task
                        WHERE task.conversation_id=c.id AND task.owner_user_id=c.owner_user_id)
@@ -168,18 +157,6 @@ internal sealed class ConversationContextService(
                AND cc.owner_user_id = c.owner_user_id
                AND cc.conversation_id = c.id
                AND cc.status = 'succeeded'
-            LEFT JOIN LATERAL (
-                SELECT revision, ledger
-                FROM conversation_goal_ledger_updates
-                WHERE owner_user_id=c.owner_user_id AND conversation_id=c.id
-                  AND status='succeeded' AND execution_scope_id=scope.id
-                  AND evidence_version=scope.evidence_epoch
-                  AND (observation_cursor IS NOT NULL OR source_content_sha256=(
-                      SELECT sha256(convert_to(content, 'UTF8')) FROM messages
-                      WHERE id=source_message_id AND owner_user_id=c.owner_user_id
-                        AND conversation_id=c.id))
-                ORDER BY revision DESC LIMIT 1
-            ) gl ON {GoalLedgerSettings.ActiveSql}
             WHERE c.id = @conversation_id AND c.owner_user_id = @owner_user_id;
 
             SELECT m.id, m.run_id, m.run_sequence, m.role,
@@ -255,28 +232,21 @@ internal sealed class ConversationContextService(
         // The provider snapshot is in the first result set; model support is
         // resolved from it before projecting/admitting the remaining history.
         command.Parameters.AddWithValue("include_reasoning", true);
-        GoalLedgerSettings.AddActiveParameters(command, goalLedgerSettings, ownerUserId, conversationId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
         {
             return null;
         }
 
-        var isSubagent = !reader.IsDBNull(27);
-        var delegates = isSubagent && reader.GetBoolean(27);
+        var isSubagent = !reader.IsDBNull(25);
+        var delegates = isSubagent && reader.GetBoolean(25);
         var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(0), isSubagent, codingOverlay, mcpInstructions,
             multiUserChannel, delegates, voiceBinding && !isSubagent);
         var provider = ProviderConfig.Read(reader, 1);
         var compaction = ActiveConversationCompaction.Read(reader, 12);
-        GoalLedgerProjection? goalLedger = null;
-        if (!reader.IsDBNull(22) && !reader.IsDBNull(23))
-        {
-            var revision = reader.GetInt64(22);
-            goalLedger = GoalLedgerProjection.From(GoalLedgerContract.ParseStored(reader.GetString(23)), revision);
-        }
-        var agentId = reader.GetGuid(24);
-        var reasoningEffort = reader.IsDBNull(25) ? null : reader.GetString(25);
-        var compactedAt = reader.IsDBNull(26) ? (DateTime?)null : reader.GetDateTime(26);
+        var agentId = reader.GetGuid(22);
+        var reasoningEffort = reader.IsDBNull(23) ? null : reader.GetString(23);
+        var compactedAt = reader.IsDBNull(24) ? (DateTime?)null : reader.GetDateTime(24);
         var messages = new List<HarnessDurableMessage>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
@@ -292,7 +262,6 @@ internal sealed class ConversationContextService(
         }
 
         await reader.DisposeAsync();
-        var goals = await GoalGuidanceStore.ReadAsync(connection, transaction, ownerUserId, scopeId, cancellationToken);
         var window = SkillContextSession.WindowKey(compaction?.Id, provider, reasoningEffort);
         var skills = await SkillContextSession.LoadRetainedAsync(configuration.GetConnectionString("Postgres")!,
             ownerUserId, agentId, scopeId, window,
@@ -310,7 +279,7 @@ internal sealed class ConversationContextService(
         var replayHistory = HarnessReasoningReplay.Project(messages, tools, replayPolicy);
         var projected = ConversationCompactionProjection.Apply(replayHistory.Messages, replayHistory.Tools, compaction);
         return new(systemPrompt, provider, compaction, projected.Messages, projected.Tools,
-            goalLedger, scopeId, agentId, reasoningEffort, isSubagent, goals, skills, replayPolicy, statusFrames, delegates);
+            scopeId, agentId, reasoningEffort, isSubagent, skills, replayPolicy, statusFrames, delegates);
     }
 
     internal sealed record LoadedConversation(
@@ -319,8 +288,8 @@ internal sealed class ConversationContextService(
         ActiveConversationCompaction? Compaction,
         IReadOnlyList<HarnessDurableMessage> Messages,
         IReadOnlyList<HarnessDurableToolExecution> Tools,
-        GoalLedgerProjection? GoalLedger, Guid ScopeId, Guid AgentId, string? ReasoningEffort, bool IsSubagent,
-        GoalGuidanceState? GoalState, IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)> Skills,
+        Guid ScopeId, Guid AgentId, string? ReasoningEffort, bool IsSubagent,
+        IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)> Skills,
         ProviderReasoningReplayPolicy ReplayPolicy, IReadOnlyList<RuntimeStatusFrame> StatusFrames,
         // A member that may delegate (its catalogue and system block); false for any other conversation.
         bool Delegates = false);

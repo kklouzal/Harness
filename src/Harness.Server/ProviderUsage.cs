@@ -38,12 +38,12 @@ internal static class ProviderUsage
     internal static readonly IReadOnlyList<ProviderPurpose> ConversationPurposes =
     [
         ProviderPurpose.Chat, ProviderPurpose.Compaction, ProviderPurpose.MemoryCurator,
-        ProviderPurpose.GoalLedger, ProviderPurpose.SkillLearning, ProviderPurpose.FeedbackCuration
+        ProviderPurpose.SkillLearning, ProviderPurpose.FeedbackCuration
     ];
 
     // What each choice means, in the words Settings shows under the field.
     private const string ConversationsHelp =
-        "Conversations: the model chats; it serves conversations and the background work on a chat model (compaction, memory curation, goals, skill learning, feedback curation).";
+        "Conversations: the model chats; it serves conversations and the background work on a chat model (compaction, memory curation, skill learning, feedback curation).";
     private const string EmbeddingsHelp =
         "Embeddings: the model only turns text into vectors for memory search (llama.cpp started with --embeddings); it is never offered for conversations.";
     private const string BothHelp = "Both: one server does both.";
@@ -90,14 +90,11 @@ internal static class ProviderUsage
                 THEN 'conversations'
             WHEN EXISTS (SELECT 1 FROM provider_defaults d WHERE p.id IN (d.default_chat_provider_id,
                     d.default_compaction_provider_id, d.default_memory_curator_provider_id,
-                    d.default_goal_ledger_provider_id, d.default_skill_learning_provider_id))
+                    d.default_skill_learning_provider_id))
                 OR EXISTS (SELECT 1 FROM conversations c WHERE c.provider_id = p.id)
                 OR EXISTS (SELECT 1 FROM projects project WHERE project.default_provider_id = p.id)
                 OR EXISTS (SELECT 1 FROM runs r WHERE r.provider_id = p.id AND r.status IN ('queued', 'running'))
                 OR EXISTS (SELECT 1 FROM conversation_compactions cc WHERE cc.provider_id = p.id AND cc.status = 'pending')
-                OR EXISTS (SELECT 1 FROM conversation_goal_ledger_updates gl WHERE gl.status = 'pending'
-                    AND (gl.provider_id = p.id OR EXISTS (SELECT 1 FROM jsonb_array_elements(gl.summary_requests) summary
-                        WHERE summary->>'state' = 'running' AND summary->>'providerId' = p.id::text)))
                 OR EXISTS (SELECT 1 FROM skill_learning_calls call WHERE call.provider_id = p.id AND call.status = 'started')
                 OR EXISTS (SELECT 1 FROM side_question_calls side WHERE side.provider_id = p.id AND side.status = 'started')
                 THEN 'both'

@@ -4,7 +4,7 @@ using static Harness.Server.Tests.SchemaVersionFivePostgreSqlTests;
 namespace Harness.Server.Tests;
 
 /// <summary>
-/// Schema 29 (SkillOutcomeStore.SchemaSql, docs/goals-and-skills.md "Outcomes and the post-run pass"): skills.owner_verdict
+/// Schema 29 (SkillOutcomeStore.SchemaSql, docs/skills.md "Outcomes and the post-run pass"): skills.owner_verdict
 /// with its time and check; the tables skill_signatures, skill_aliases, skill_uses, skill_usage_reviews, skill_observations,
 /// skill_curator_state and skill_curator_events; and skill_learning_scopes.requested_at with
 /// request_note (a skill_save request's durable marker; a note needs its time and is 1 to 2,000 characters). Existing skills have no verdict and

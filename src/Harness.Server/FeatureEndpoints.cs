@@ -74,8 +74,6 @@ internal static class FeatureEndpoints
         app.MapDelete("/api/admin/providers/default-chat", ClearInstanceDefaultChatProviderAsync).RequireAdministrator();
         app.MapPut("/api/providers/default-skill-learning/{providerId:guid}", SetDefaultSkillLearningProviderAsync).RequireAdministrator();
         app.MapDelete("/api/providers/default-skill-learning", ClearDefaultSkillLearningProviderAsync).RequireAdministrator();
-        app.MapPut("/api/providers/default-goal-ledger/{providerId:guid}", SetDefaultGoalLedgerProviderAsync).RequireAdministrator();
-        app.MapDelete("/api/providers/default-goal-ledger", ClearDefaultGoalLedgerProviderAsync).RequireAdministrator();
         app.MapPut("/api/providers/default-compaction/{providerId:guid}", SetDefaultCompactionProviderAsync).RequireAdministrator();
         app.MapDelete("/api/providers/default-compaction", ClearDefaultCompactionProviderAsync).RequireAdministrator();
         app.MapPut("/api/providers/default-memory-curator/{providerId:guid}", SetDefaultMemoryCuratorProviderAsync).RequireAdministrator();
@@ -118,7 +116,6 @@ internal static class FeatureEndpoints
                    COALESCE(p.id = d.default_embedding_provider_id, FALSE),
                    COALESCE(p.id = d.default_speech_to_text_provider_id, FALSE),
                    COALESCE(p.id = d.default_text_to_speech_provider_id, FALSE),
-                   COALESCE(p.id = d.default_goal_ledger_provider_id, FALSE),
                    COALESCE(p.id = d.default_image_generation_provider_id, FALSE),
                    COALESCE(p.id = d.default_skill_learning_provider_id, FALSE),
                    EXISTS (SELECT 1 FROM provider_defaults own WHERE own.owner_user_id = @owner AND own.default_chat_provider_id = p.id)
@@ -142,7 +139,7 @@ internal static class FeatureEndpoints
                 reader.IsDBNull(9) ? null : reader.GetInt32(9),
                 native ? ProviderUsage.ApiConfiguration(descriptor, reader.GetString(10)) : null,
                 reader.GetBoolean(11), reader.GetBoolean(12), reader.GetBoolean(13), reader.GetBoolean(14), reader.GetBoolean(15),
-                reader.GetBoolean(16), reader.GetBoolean(17), reader.GetBoolean(18), reader.GetBoolean(19), reader.GetBoolean(20),
+                reader.GetBoolean(16), reader.GetBoolean(17), reader.GetBoolean(18), reader.GetBoolean(19),
                 ProviderUsage.ApiValue(descriptor, reader.GetString(10))));
         }
         return Results.Ok(result);
@@ -162,7 +159,6 @@ internal static class FeatureEndpoints
                    COALESCE(p.id = d.default_embedding_provider_id, FALSE),
                    COALESCE(p.id = d.default_speech_to_text_provider_id, FALSE),
                    COALESCE(p.id = d.default_text_to_speech_provider_id, FALSE),
-                   COALESCE(p.id = d.default_goal_ledger_provider_id, FALSE),
                    COALESCE(p.id = d.default_image_generation_provider_id, FALSE),
                    COALESCE(p.id = d.default_skill_learning_provider_id, FALSE),
                    p.retiring_at IS NOT NULL, p.credential_kind, p.credential_ciphertext,
@@ -284,7 +280,7 @@ internal static class FeatureEndpoints
         return Results.Created($"/api/providers/{id}", new ProviderResponse(id, owner, input.Name, input.Type,
             input.BaseUrl, input.Model, input.RequestTimeoutSeconds, input.Enabled, input.DisplayOrder,
             input.EmbeddingDimensions, ProviderConfiguration.Parse(input.ConfigurationJson),
-            false, false, false, false, false, false, false, false, false, false,
+            false, false, false, false, false, false, false, false, false,
             credential?.Ciphertext is { } stored ? credentials.Summarize(id, credential.Kind, stored) : ProviderCredentialSummary.None,
             ProviderUsage.ApiValue(descriptor, input.ConfigurationJson)));
     }
@@ -320,7 +316,6 @@ internal static class FeatureEndpoints
                    COALESCE(p.id = d.default_embedding_provider_id, FALSE),
                    COALESCE(p.id = d.default_speech_to_text_provider_id, FALSE),
                    COALESCE(p.id = d.default_text_to_speech_provider_id, FALSE),
-                   COALESCE(p.id = d.default_goal_ledger_provider_id, FALSE),
                    COALESCE(p.id = d.default_image_generation_provider_id, FALSE),
                    COALESCE(p.id = d.default_skill_learning_provider_id, FALSE),
                    p.retiring_at IS NOT NULL, p.credential_kind, p.base_url, p.configuration->>'useFor',
@@ -340,7 +335,6 @@ internal static class FeatureEndpoints
         bool isDefaultEmbedding;
         bool isDefaultSpeechToText;
         bool isDefaultTextToSpeech;
-        bool isDefaultGoalLedger;
         bool isDefaultImageGeneration;
         bool isDefaultSkillLearning;
         bool isDefaultMusicGeneration;
@@ -364,23 +358,22 @@ internal static class FeatureEndpoints
             isDefaultEmbedding = reader.GetBoolean(5);
             isDefaultSpeechToText = reader.GetBoolean(6);
             isDefaultTextToSpeech = reader.GetBoolean(7);
-            isDefaultGoalLedger = reader.GetBoolean(8);
-            isDefaultImageGeneration = reader.GetBoolean(9);
-            isDefaultSkillLearning = reader.GetBoolean(10);
-            if (reader.GetBoolean(11))
+            isDefaultImageGeneration = reader.GetBoolean(8);
+            isDefaultSkillLearning = reader.GetBoolean(9);
+            if (reader.GetBoolean(10))
                 return Results.Conflict(new { error = "This provider is being removed and cannot be changed." });
-            credentialKind = reader.GetString(12);
-            currentBaseUrl = reader.IsDBNull(13) ? null : new Uri(reader.GetString(13));
-            currentUseFor = ProviderUsage.FromStored(reader.IsDBNull(14) ? null : reader.GetString(14));
-            isDefaultMusicGeneration = reader.GetBoolean(15);
-            isDefaultSoundEffectGeneration = reader.GetBoolean(16);
-            isDefaultReranking = reader.GetBoolean(17);
-            isDefaultFeedbackCuration = reader.GetBoolean(18);
+            credentialKind = reader.GetString(11);
+            currentBaseUrl = reader.IsDBNull(12) ? null : new Uri(reader.GetString(12));
+            currentUseFor = ProviderUsage.FromStored(reader.IsDBNull(13) ? null : reader.GetString(13));
+            isDefaultMusicGeneration = reader.GetBoolean(14);
+            isDefaultSoundEffectGeneration = reader.GetBoolean(15);
+            isDefaultReranking = reader.GetBoolean(16);
+            isDefaultFeedbackCuration = reader.GetBoolean(17);
             // A full PUT can restore an old destination even on a name-only edit.
             // Compare the saved snapshot under the same writer lock as assignment.
             if (request.ExpectedFeedbackCuration is { } expected
                 && (expected.Assigned != isDefaultFeedbackCuration
-                    || (expected.Assigned && (expected.BaseUrl != currentBaseUrl?.OriginalString || expected.Model != reader.GetString(19)))))
+                    || (expected.Assigned && (expected.BaseUrl != currentBaseUrl?.OriginalString || expected.Model != reader.GetString(18)))))
                 return Results.Conflict(new
                 {
                     code = "feedback_destination_changed",
@@ -398,7 +391,7 @@ internal static class FeatureEndpoints
             return Invalid(error!);
         var isDefault = isDefaultChat || isDefaultCompaction
             || isDefaultMemoryCurator || isDefaultEmbedding
-            || isDefaultSpeechToText || isDefaultTextToSpeech || isDefaultGoalLedger
+            || isDefaultSpeechToText || isDefaultTextToSpeech
             || isDefaultImageGeneration || isDefaultSkillLearning
             || isDefaultMusicGeneration || isDefaultSoundEffectGeneration || isDefaultReranking || isDefaultFeedbackCuration;
         // The roles this provider holds, in words, for a refusal that says what to change first.
@@ -407,7 +400,7 @@ internal static class FeatureEndpoints
             .. new (bool Held, string Name)[]
             {
                 (isDefaultChat, "new conversations"), (isDefaultCompaction, "compaction"), (isDefaultMemoryCurator, "memory curation"),
-                (isDefaultGoalLedger, "goal observation"), (isDefaultSkillLearning, "skill learning"),
+                (isDefaultSkillLearning, "skill learning"),
                 (isDefaultFeedbackCuration, "feedback curation"), (isDefaultEmbedding, "embeddings"), (isDefaultReranking, "reranking"),
                 (isDefaultSpeechToText, "speech to text"), (isDefaultTextToSpeech, "text to speech"),
                 (isDefaultImageGeneration, "image generation"), (isDefaultMusicGeneration, "music generation"),
@@ -461,7 +454,6 @@ internal static class FeatureEndpoints
             || (isDefaultSoundEffectGeneration && !descriptor.Supports(ProviderPurpose.SoundEffectGeneration, useFor))
             || (isDefaultReranking && !descriptor.Supports(ProviderPurpose.Reranking, useFor))
             || (isDefaultFeedbackCuration && !descriptor.Supports(ProviderPurpose.FeedbackCuration, useFor))
-            || (isDefaultGoalLedger && !descriptor.Supports(ProviderPurpose.GoalLedger, useFor))
             || (isDefaultSkillLearning && !descriptor.Supports(ProviderPurpose.SkillLearning, useFor)))
             return Results.Conflict(new { error = $"{chooseAnother} before changing what it is used for." });
 
@@ -608,7 +600,6 @@ internal static class FeatureEndpoints
 
     private static Task<IResult> SetInstanceDefaultChatProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.Chat, c, p, a, t);
     private static Task<IResult> SetDefaultSkillLearningProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.SkillLearning, c, p, a, t);
-    private static Task<IResult> SetDefaultGoalLedgerProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.GoalLedger, c, p, a, t);
     private static Task<IResult> SetDefaultCompactionProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.Compaction, c, p, a, t);
     private static Task<IResult> SetDefaultMemoryCuratorProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.MemoryCurator, c, p, a, t);
     private static Task<IResult> SetDefaultEmbeddingProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, MemoryMaintenanceCoordinator m, MemoryWikiWakeSignal w, MemoryIndexWakeSignal index, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.Embedding, c, p, a, t, () =>
@@ -698,7 +689,6 @@ internal static class FeatureEndpoints
     private static (string Column, string Role) DefaultColumn(ProviderPurpose purpose) => purpose switch
     {
         ProviderPurpose.Chat => ("default_chat_provider_id", ProviderDefaultRoles.InstanceChatRole),
-        ProviderPurpose.GoalLedger => ("default_goal_ledger_provider_id", "goal_ledger"),
         ProviderPurpose.SkillLearning => ("default_skill_learning_provider_id", "skill_learning"),
         ProviderPurpose.Compaction => ("default_compaction_provider_id", "compaction"),
         ProviderPurpose.MemoryCurator => ("default_memory_curator_provider_id", "memory_curator"),
@@ -716,7 +706,6 @@ internal static class FeatureEndpoints
     private static Task<IResult> ClearInstanceDefaultChatProviderAsync(IConfiguration c, CancellationToken t) => ClearDefaultAsync(ProviderPurpose.Chat, c, t);
     private static Task<IResult> ClearDefaultCompactionProviderAsync(IConfiguration c, CancellationToken t) => ClearDefaultAsync(ProviderPurpose.Compaction, c, t);
     private static Task<IResult> ClearDefaultSkillLearningProviderAsync(IConfiguration c, CancellationToken t) => ClearDefaultAsync(ProviderPurpose.SkillLearning, c, t);
-    private static Task<IResult> ClearDefaultGoalLedgerProviderAsync(IConfiguration c, CancellationToken t) => ClearDefaultAsync(ProviderPurpose.GoalLedger, c, t);
     private static Task<IResult> ClearDefaultMemoryCuratorProviderAsync(IConfiguration c, CancellationToken t) => ClearDefaultAsync(ProviderPurpose.MemoryCurator, c, t);
     private static Task<IResult> ClearDefaultSpeechToTextProviderAsync(IConfiguration c, CancellationToken t) => ClearDefaultAsync(ProviderPurpose.SpeechToText, c, t);
     private static Task<IResult> ClearDefaultTextToSpeechProviderAsync(IConfiguration c, CancellationToken t) => ClearDefaultAsync(ProviderPurpose.TextToSpeech, c, t);
@@ -1287,9 +1276,9 @@ internal static class FeatureEndpoints
             r.GetBoolean(7), r.GetInt32(8), r.IsDBNull(9) ? null : r.GetInt32(9),
             ProviderUsage.ApiConfiguration(descriptor, r.GetString(10)),
             r.GetBoolean(11), r.GetBoolean(12), r.GetBoolean(13), r.GetBoolean(14),
-            r.GetBoolean(15), r.GetBoolean(16), r.GetBoolean(17), r.GetBoolean(18), r.GetBoolean(19), r.GetBoolean(20),
-            credentials.Summarize(r.GetGuid(0), r.GetString(21), r.IsDBNull(22) ? null : r.GetFieldValue<byte[]>(22)),
-            ProviderUsage.ApiValue(descriptor, r.GetString(10)), r.GetBoolean(23), r.GetBoolean(24), r.GetBoolean(25), r.GetBoolean(26),
+            r.GetBoolean(15), r.GetBoolean(16), r.GetBoolean(17), r.GetBoolean(18), r.GetBoolean(19),
+            credentials.Summarize(r.GetGuid(0), r.GetString(20), r.IsDBNull(21) ? null : r.GetFieldValue<byte[]>(21)),
+            ProviderUsage.ApiValue(descriptor, r.GetString(10)), r.GetBoolean(22), r.GetBoolean(23), r.GetBoolean(24), r.GetBoolean(25),
             FeedbackCurationProvider.LeavesNetwork(r.IsDBNull(4) ? null : r.GetString(4)));
     }
 
@@ -2434,12 +2423,6 @@ internal static class FeatureEndpoints
             if (await advanceCommand.ExecuteScalarAsync(cancellationToken) is not Guid)
                 throw new InvalidOperationException("Conversation context changed while it was being cleared.");
         }
-        await using (var clearLedger = new NpgsqlCommand(
-            "DELETE FROM goal_ledgers WHERE scope_id=@scope", connection, transaction))
-        {
-            clearLedger.Parameters.AddWithValue("scope", scopeId);
-            await clearLedger.ExecuteNonQueryAsync(cancellationToken);
-        }
         await transaction.CommitAsync(cancellationToken);
         deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
         return Results.Ok(new { status = "cleared", contextResetId = resetId });
@@ -2813,7 +2796,7 @@ internal static class FeatureEndpoints
 
             SELECT id, owner_user_id, conversation_id, status,
                    created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics,
-                   provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error, stop_reason,
+                   provider_id, provider_name, provider_model, provider_reasoning_effort, stop_reason,
                    {RunResponse.WakeSql("runs")},
                    {RunResponse.ProviderWaitSql}
             FROM runs
@@ -2961,7 +2944,7 @@ internal static class FeatureEndpoints
                    r.id, r.owner_user_id, r.conversation_id, r.status,
                    r.created_at, r.started_at, r.completed_at, r.error,
                    r.prompt_tokens, r.completion_tokens, r.total_tokens, r.cached_prompt_tokens, r.cache_write_prompt_tokens, r.provider_metrics,
-                   r.provider_id, r.provider_name, r.provider_model, r.provider_reasoning_effort, r.goal_ledger_error, r.stop_reason,
+                   r.provider_id, r.provider_name, r.provider_model, r.provider_reasoning_effort, r.stop_reason,
                    {RunResponse.WakeSql("r")}
             FROM runs r
             INNER JOIN messages m
@@ -3008,7 +2991,7 @@ internal static class FeatureEndpoints
         var sql = $"""
             SELECT id, owner_user_id, conversation_id, status,
                    created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics,
-                   provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error, stop_reason,
+                   provider_id, provider_name, provider_model, provider_reasoning_effort, stop_reason,
                    {RunResponse.WakeSql("runs")},
                    {RunResponse.ProviderWaitSql}
             FROM runs
@@ -3261,7 +3244,7 @@ internal static class FeatureEndpoints
         var existingSql = $"""
             SELECT id, owner_user_id, conversation_id, status,
                    created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics,
-                   provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error, stop_reason,
+                   provider_id, provider_name, provider_model, provider_reasoning_effort, stop_reason,
                    {RunResponse.WakeSql("runs")}
             FROM runs
             WHERE id = @id AND owner_user_id = @owner_user_id;
@@ -3598,7 +3581,7 @@ internal static class FeatureEndpoints
         JsonElement Configuration,
         bool IsDefaultChat, bool IsDefaultCompaction, bool IsDefaultMemoryCurator,
         bool IsDefaultEmbedding, bool IsDefaultSpeechToText, bool IsDefaultTextToSpeech,
-        bool IsDefaultGoalLedger, bool IsDefaultImageGeneration, bool IsDefaultSkillLearning,
+        bool IsDefaultImageGeneration, bool IsDefaultSkillLearning,
         bool Retiring, ProviderCredentialSummary Credential,
         // The Use for setting (ProviderUsage), or null for a type without it; also in Configuration.
         string? UseFor = null, bool IsDefaultMusicGeneration = false, bool IsDefaultSoundEffectGeneration = false,
@@ -3615,7 +3598,7 @@ internal static class FeatureEndpoints
         JsonElement? Configuration,
         bool IsDefaultChat, bool IsDefaultCompaction, bool IsDefaultMemoryCurator,
         bool IsDefaultEmbedding, bool IsDefaultSpeechToText, bool IsDefaultTextToSpeech,
-        bool IsDefaultGoalLedger, bool IsDefaultImageGeneration, bool IsDefaultSkillLearning,
+        bool IsDefaultImageGeneration, bool IsDefaultSkillLearning,
         bool IsPersonalDefaultChat,
         // The Use for setting even for a shared row, whose configuration is not shown, so pickers can honour it.
         string? UseFor = null);

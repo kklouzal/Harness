@@ -820,7 +820,7 @@ public sealed partial class AccountSessionPostgreSqlTests
                 ["contextSettings", "devices", "https", "instanceId", "languagePacks", "providers"],
                 body.EnumerateObject().Select(property => property.Name).Order(StringComparer.Ordinal));
             Assert.NotEqual(Guid.Empty, body.GetProperty("instanceId").GetGuid());
-            Assert.Equal(["goalLedgerMode", "revision"], body.GetProperty("contextSettings").EnumerateObject().Select(property => property.Name).Order(StringComparer.Ordinal));
+            Assert.Equal(["revision"], body.GetProperty("contextSettings").EnumerateObject().Select(property => property.Name).Order(StringComparer.Ordinal));
             Assert.Equal(0, body.GetProperty("devices").GetProperty("registered").GetInt32());
             Assert.Equal(0, body.GetProperty("devices").GetProperty("onTransitionRoot").GetInt32());
         }
@@ -1506,7 +1506,7 @@ public sealed partial class AccountSessionPostgreSqlTests
                 Assert.Equal(new[] { "activatedAt", "createdAt", "displayName", "id", "lastSignInAt", "networkAllowlist", "recoveryEmailConfirmed", "role", "settlement", "state", "username" },
                     row.EnumerateObject().Select(property => property.Name).Order(StringComparer.Ordinal));
             }
-            foreach (var path in new[] { "/api/admin/accounts", "/api/admin/audit", "/api/runtime", "/api/settings", "/api/storage", "/api/admin/providers", "/api/goal-ledger/status" })
+            foreach (var path in new[] { "/api/admin/accounts", "/api/admin/audit", "/api/runtime", "/api/settings", "/api/storage", "/api/admin/providers" })
             {
                 using var view = await admin.SendAsync(HttpMethod.Get, path);
                 Assert.True(view.IsSuccessStatusCode, path);

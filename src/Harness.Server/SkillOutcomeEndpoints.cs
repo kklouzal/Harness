@@ -2,7 +2,7 @@ using Npgsql;
 using NpgsqlTypes;
 
 /// <summary>
-/// The Skill Library's outcome numbers and report (docs/goals-and-skills.md "Outcomes and the post-run pass";
+/// The Skill Library's outcome numbers and report (docs/skills.md "Outcomes and the post-run pass";
 /// docs/api.md): per skill, its uses by triage, missed opportunities, recurrences and measured benefit; for the owner,
 /// misses by cause, uses by trigger and triage, lifecycle events and the provider calls this adds. Plus the owner's
 /// keep / not helpful verdict.

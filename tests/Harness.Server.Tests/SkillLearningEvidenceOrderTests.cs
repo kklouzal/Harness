@@ -3,10 +3,12 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-public sealed class GoalLedgerEvidenceOrderingTests
+// Learning reads each source once, in the order messages and tool results last changed. Evidence that commits late or
+// carries an old timestamp must not fall behind a window that is already frozen.
+public sealed class SkillLearningEvidenceOrderTests
 {
     [PostgreSqlFact]
-    public async Task ObservationWaitsForUncommittedToolEvidence()
+    public async Task AWindowWaitsForUncommittedToolEvidence()
     {
         await using var fixture = await Fixture.CreateAsync();
         await using var writer = new NpgsqlConnection(fixture.ConnectionString);
@@ -17,33 +19,38 @@ public sealed class GoalLedgerEvidenceOrderingTests
                 completed_at=clock_timestamp(),provider_result_content='Finished work'
             WHERE id=@tool;
             """, writer, transaction);
-        var observation = fixture.BeginAsync();
+        var freezing = fixture.NextAsync();
         await WaitUntilBlockedByAsync(fixture.ConnectionString, writer.ProcessID);
-        Assert.False(observation.IsCompleted);
+        Assert.False(freezing.IsCompleted);
         await transaction.CommitAsync();
-        var snapshot = await observation.WaitAsync(TimeSpan.FromSeconds(10));
-        Assert.Contains(snapshot.Events, item => item.Id == fixture.Tool);
+        var window = Assert.IsType<SkillLearningJob>(await freezing.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Contains(window.State.Sources, source => source.Id == fixture.Tool);
     }
 
     [PostgreSqlFact]
-    public async Task EvidenceAddedDuringGenerationRemainsBeyondPendingCursor()
+    public async Task EvidenceAddedWhileAWindowIsReadIsLeftForTheNextWindow()
     {
         await using var fixture = await Fixture.CreateAsync();
-        var pending = await fixture.BeginAsync();
+        var window = Assert.IsType<SkillLearningJob>(await fixture.NextAsync());
+        Assert.Equal(fixture.Message, Assert.Single(window.State.Sources).Id);
         await fixture.SqlAsync("""
             INSERT INTO messages (id,owner_user_id,conversation_id,run_id,run_sequence,role,content,created_at)
-            VALUES (gen_random_uuid(),@owner,@conversation,@run,2,'assistant','New progress',
+            VALUES (@answer,@owner,@conversation,@run,2,'assistant','New progress',
                 statement_timestamp()-interval '1 day');
             UPDATE tool_executions SET status='succeeded',exit_code=0,
                 completed_at=requested_at,provider_result_content='New tool result'
             WHERE id=@tool;
             """);
-        await fixture.CompleteAsync(pending);
-        var next = await fixture.BeginAsync();
-        Assert.Equal(2, next.Events.Count);
-        Assert.Contains(next.Events, item => item.Id == fixture.Tool);
-        Assert.Contains(next.Events, item => item.Role == "assistant");
-        Assert.All(next.Events, item => Assert.True(item.CreatedAt > pending.Events[^1].CreatedAt));
+        await fixture.Store.SaveAsync(window, "done", window.State, TestContext.Current.CancellationToken);
+        await fixture.SqlAsync("""
+            UPDATE skill_learning_scopes SET last_checked_at='-infinity'
+            WHERE scope_id=(SELECT id FROM execution_scopes WHERE conversation_id=@conversation);
+            """);
+        var next = Assert.IsType<SkillLearningJob>(await fixture.NextAsync());
+        // The user message is carried as the request this work belongs to; it is not read again.
+        var added = next.State.Sources.Where(source => !source.RelatedContext).ToArray();
+        Assert.Equal(new[] { fixture.Tool, fixture.Answer }.Order(), added.Select(source => source.Id).Order());
+        Assert.All(added, source => Assert.True(source.At > window.State.Sources[^1].At));
     }
 
     [PostgreSqlFact]
@@ -88,26 +95,31 @@ public sealed class GoalLedgerEvidenceOrderingTests
         internal Guid Agent { get; } = Guid.NewGuid();
         internal Guid Conversation { get; } = Guid.NewGuid();
         internal Guid Run { get; } = Guid.NewGuid();
+        internal Guid Message { get; } = Guid.NewGuid();
+        internal Guid Answer { get; } = Guid.NewGuid();
         internal Guid Tool { get; } = Guid.NewGuid();
-        internal required GoalLedgerStore Store { get; init; }
+        internal required SkillLearningStore Store { get; init; }
 
         internal static async Task<Fixture> CreateAsync()
         {
             var configuration = PostgresTestSupport.Configuration(PostgreSqlFactAttribute.ConnectionString!,
-                $"ledger-order-{Guid.NewGuid():N}", "Ledger ordering owner");
+                $"evidence-order-{Guid.NewGuid():N}", "Evidence order owner");
             var owner = await TestDatabase.InitializeAsync(configuration);
-            var fixture = new Fixture { Owner = owner.Id, Store = new(configuration) };
+            var catalog = new SkillStore(PostgreSqlFactAttribute.ConnectionString!);
+            var fixture = new Fixture { Owner = owner.Id, Store = new(configuration, catalog) };
             try
             {
+                // Learning starts before the evidence is written, so its windows follow the live cursor.
+                await catalog.SetModeAsync(owner.Id, SkillMode.Shadow, TestContext.Current.CancellationToken);
                 await fixture.SqlAsync("""
                     INSERT INTO agents (id,owner_user_id,name,system_prompt)
                     VALUES (@agent,@owner,'Ordering agent','Be precise');
                     INSERT INTO conversations (id,owner_user_id,agent_id,title)
                     VALUES (@conversation,@owner,@agent,'Ordering');
-                    INSERT INTO runs (id,owner_user_id,conversation_id,status,started_at)
-                    VALUES (@run,@owner,@conversation,'running',clock_timestamp());
+                    INSERT INTO runs (id,owner_user_id,conversation_id,status,started_at,completed_at)
+                    VALUES (@run,@owner,@conversation,'succeeded',clock_timestamp(),clock_timestamp());
                     INSERT INTO messages (id,owner_user_id,conversation_id,run_id,run_sequence,role,content)
-                    VALUES (gen_random_uuid(),@owner,@conversation,@run,0,'user','Start the work');
+                    VALUES (@message,@owner,@conversation,@run,0,'user','Start the work');
                     INSERT INTO tool_executions (id,owner_user_id,agent_id,conversation_id,run_id,sequence,
                         run_sequence,provider_call_id,provider_turn_id,provider_tool_name,provider_arguments_json,
                         command,status,requested_at,started_at)
@@ -128,12 +140,7 @@ public sealed class GoalLedgerEvidenceOrderingTests
             }
         }
 
-        internal Task<GoalLedgerObservationSource> BeginAsync() => Store.BeginAsync(
-            Owner, Conversation, Run, false, null, TestContext.Current.CancellationToken);
-
-        internal Task CompleteAsync(GoalLedgerObservationSource source) => Store.ApplyAsync(
-            source, Owner, Conversation,
-            GoalLedgerTestDelta.ForLedger(source, new("Continue", [new("Finish", "active", [])])), null, TestContext.Current.CancellationToken);
+        internal Task<SkillLearningJob?> NextAsync() => Store.NextAsync(TestContext.Current.CancellationToken);
 
         internal async Task SqlAsync(string sql, NpgsqlConnection? connection = null, NpgsqlTransaction? transaction = null)
         {
@@ -144,6 +151,8 @@ public sealed class GoalLedgerEvidenceOrderingTests
             command.Parameters.AddWithValue("agent", Agent);
             command.Parameters.AddWithValue("conversation", Conversation);
             command.Parameters.AddWithValue("run", Run);
+            command.Parameters.AddWithValue("message", Message);
+            command.Parameters.AddWithValue("answer", Answer);
             command.Parameters.AddWithValue("tool", Tool);
             await command.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
         }

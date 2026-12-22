@@ -163,9 +163,9 @@ public sealed class ProviderScopePostgreSqlTests
         Assert.Equal(HttpStatusCode.Forbidden, await StatusAsync(userClient, HttpMethod.Delete, $"/api/providers/{shared}"));
         Assert.Equal(HttpStatusCode.Forbidden, await StatusAsync(userClient, HttpMethod.Get, $"/api/providers/{shared}/deletion-preview"));
         Assert.Equal(HttpStatusCode.Forbidden, await StatusAsync(userClient, HttpMethod.Put, "/api/providers/reorder", new { providerIds = new[] { shared } }));
-        foreach (var path in new[] { "/api/admin/providers", "/api/settings", "/api/command-templates", "/api/web-search/settings", "/api/ebay/settings", "/api/language-packs", "/api/language-packs/runtime", "/api/https", "/api/goal-ledger/status", "/api/runtime", "/api/channel-plugins" })
+        foreach (var path in new[] { "/api/admin/providers", "/api/settings", "/api/command-templates", "/api/web-search/settings", "/api/ebay/settings", "/api/language-packs", "/api/language-packs/runtime", "/api/https", "/api/runtime", "/api/channel-plugins" })
             Assert.Equal(HttpStatusCode.Forbidden, await StatusAsync(userClient, HttpMethod.Get, path));
-        foreach (var role in new[] { "compaction", "embedding", "goal-ledger", "skill-learning", "memory-curator", "speech-to-text", "text-to-speech", "image-generation" })
+        foreach (var role in new[] { "compaction", "embedding", "skill-learning", "memory-curator", "speech-to-text", "text-to-speech", "image-generation" })
             Assert.Equal(HttpStatusCode.Forbidden, await StatusAsync(userClient, HttpMethod.Put, $"/api/providers/default-{role}/{shared}"));
         Assert.Equal(HttpStatusCode.Forbidden, await StatusAsync(userClient, HttpMethod.Put, $"/api/admin/providers/default-chat/{shared}"));
         Assert.Equal(sharedBefore, await ScalarAsync<long>("SELECT count(*) FROM providers WHERE owner_user_id IS NULL"));
@@ -420,7 +420,7 @@ public sealed class ProviderScopePostgreSqlTests
             Assert.Equal(HttpStatusCode.NotFound, await StatusAsync(idleClient, HttpMethod.Put, $"/api/providers/default-chat/{fixture.Provider}"));
         }
         await Assert.ThrowsAsync<PostgresException>(() => ExecuteAsync("UPDATE conversations SET provider_id=@p WHERE id=@c", ("p", fixture.Provider), ("c", fixture.IdleConversation)));
-        await Assert.ThrowsAsync<PostgresException>(() => ExecuteAsync("UPDATE provider_defaults SET default_goal_ledger_provider_id=@p WHERE owner_user_id IS NULL", ("p", fixture.Provider)));
+        await Assert.ThrowsAsync<PostgresException>(() => ExecuteAsync("UPDATE provider_defaults SET default_skill_learning_provider_id=@p WHERE owner_user_id IS NULL", ("p", fixture.Provider)));
         Assert.Equal(HttpStatusCode.Conflict, await StatusAsync(client, HttpMethod.Put, $"/api/providers/{fixture.Provider}", ProviderBody("Back", "llama.cpp", "http://retiring.invalid/")));
 
         // The idle owner moved to the approved shared replacement; the disabled one too, without being reactivated.
@@ -575,26 +575,6 @@ public sealed class ProviderScopePostgreSqlTests
         using var preview = await client.GetAsync($"/api/providers/{extra}/deletion-preview", Token);
         Assert.Equal(HttpStatusCode.NotFound, preview.StatusCode);
         Assert.Equal(0L, await ScalarAsync<long>("SELECT count(*) FROM provider_retirements WHERE provider_id=@id", ("id", extra)));
-    }
-
-    [PostgreSqlFact]
-    public async Task AGlobalProviderChangeRetriesEachAffectedOwnersGoalsThroughDurableMaintenance()
-    {
-        var (admin, _, user, otherUser) = await AccountsAsync();
-        var chat = await InstanceChatAsync();
-        await ExecuteAsync("UPDATE providers SET model='changed' WHERE id=@id", ("id", chat));
-        Assert.Equal(1L, await ScalarAsync<long>("SELECT count(*) FROM provider_maintenance_requests WHERE provider_id=@id", ("id", chat)));
-        await ExecuteAsync("UPDATE provider_defaults SET default_goal_ledger_provider_id=@id WHERE owner_user_id IS NULL", ("id", chat));
-        Assert.Equal(1L, await ScalarAsync<long>("SELECT count(*) FROM provider_maintenance_requests WHERE provider_id IS NULL"));
-        await using var factory = new DatabaseApplicationFactory(Cs, admin);
-        var worker = new ProviderMaintenanceWorker(
-            factory.Services.GetRequiredService<Microsoft.Extensions.Configuration.IConfiguration>(),
-            factory.Services.GetRequiredService<ProviderRetirementProcessor>(),
-            factory.Services.GetRequiredService<DatabaseInitializationReadiness>(),
-            Microsoft.Extensions.Logging.Abstractions.NullLogger<ProviderMaintenanceWorker>.Instance);
-        await worker.RunPassAsync(Token);
-        Assert.Equal(0L, await ScalarAsync<long>("SELECT count(*) FROM provider_maintenance_requests"));
-        Assert.NotEqual(user.Id, otherUser.Id);
     }
 
     [PostgreSqlFact]

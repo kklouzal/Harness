@@ -1,4 +1,4 @@
-// Delivery at the right time (docs/goals-and-skills.md "Delivery timing"). The task's words (SkillStore.LookupAsync,
+// Delivery at the right time (docs/skills.md "Delivery timing"). The task's words (SkillStore.LookupAsync,
 // with learned aliases) only nominate a skill that has a procedure signature; at each completed tool group the same
 // procedure matcher the maintenance pass uses (SkillProcedure) delivers it once the latest calls perform enough of its
 // procedure (SkillProcedure.NominatedFloor), and delivers any other active skill whose procedure the calls have begun

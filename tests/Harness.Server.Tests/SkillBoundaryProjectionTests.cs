@@ -43,24 +43,42 @@ public sealed class SkillBoundaryProjectionTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void ReprojectionRetainsImmutableSkillAndGoalOrderAtTheSameSource(bool skillFirst)
+    public void ReprojectionRetainsImmutableDeliveryOrderAtTheSameSource(bool firstIsOlder)
     {
-        var user = Guid.NewGuid(); var tool = Guid.NewGuid(); var skill = Skill();
+        var user = Guid.NewGuid(); var tool = Guid.NewGuid(); var first = Skill(); var second = Skill();
         var at = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
-        var reference = new SkillGuidanceReference(skill.Id, 1, user, tool, true, false,
-            skillFirst ? at : at.AddTicks(10));
-        var frame = new GoalGuidanceFrame(Guid.NewGuid(), tool, false, "Current restriction remains in force.", false,
-            true, 20, "tokens", 1, skillFirst ? at.AddTicks(10) : at);
+        (SkillGuidanceReference, StoredSkill)[] skills = [
+            (new(first.Id, 1, user, tool, true, false, firstIsOlder ? at : at.AddTicks(10)), first),
+            (new(second.Id, 1, user, tool, true, false, firstIsOlder ? at.AddTicks(10) : at), second)];
         var input = new[] { HarnessMessage.User("Task").WithSource(user),
             HarnessMessage.Assistant(null, [new("tool", "file_read", "{}")]),
             HarnessMessage.ToolResult("tool", "Source result").WithSource(tool) };
-        var projected = GoalGuidance.Project(SkillContextSession.Project(input, [(reference, skill)]), [frame]);
-        var reloaded = SkillContextSession.Project(GoalGuidance.Project(projected, [frame]), [(reference, skill)]);
+        var projected = SkillContextSession.Project(input, skills);
+        var reloaded = SkillContextSession.Project(projected, skills);
         Assert.Equal(projected.Select(message => message.Content), reloaded.Select(message => message.Content));
-        var kinds = reloaded.Skip(input.Length).Select(message => message.Kind).ToArray();
-        Assert.Equal(skillFirst
-            ? new[] { HarnessMessageKind.SkillGuidance, HarnessMessageKind.GoalGuidance }
-            : new[] { HarnessMessageKind.GoalGuidance, HarnessMessageKind.SkillGuidance }, kinds);
+        Assert.Equal(firstIsOlder ? new[] { first.Id, second.Id } : new[] { second.Id, first.Id },
+            reloaded.Skip(input.Length).Select(message => message.Skill!.SkillId));
+    }
+
+    [Fact]
+    public void AddedProceduresKeepEveryOriginalMessageAndFollowTheSourceRatherThanEqualText()
+    {
+        var skill = Skill();
+        var unrelated = HarnessMessage.User("Continue the implementation.").WithSource(Guid.NewGuid());
+        var runtime = HarnessMessage.RuntimeInstruction("Existing immutable runtime status");
+        var anchored = HarnessMessage.User(unrelated.Content!).WithSource(Guid.NewGuid());
+        var assistant = HarnessMessage.Assistant("Verified the change.").WithSource(Guid.NewGuid());
+        var steering = HarnessMessage.User("Preserve the API contract too.").WithSource(Guid.NewGuid());
+        var input = new[] { HarnessMessage.Instruction("System"), unrelated, assistant, runtime, anchored, assistant, steering };
+        var output = SkillContextSession.Project(input,
+            [(new(skill.Id, 1, anchored.SourceMessageId!.Value), skill)]);
+        HarnessTranscript.Validate(output);
+        var ordinary = output.Where(message => message.Skill is null).ToArray();
+        Assert.Equal(input.Length, ordinary.Length);
+        for (var index = 0; index < input.Length; index++) Assert.Same(input[index], ordinary[index]);
+        // Before the anchored request and its runtime status, not at the earlier request with the same text.
+        Assert.Equal(3, output.FindIndex(message => message.Skill is not null));
+        Assert.Equal("Continue the implementation.", anchored.Content);
     }
 
     [Fact]
@@ -72,7 +90,7 @@ public sealed class SkillBoundaryProjectionTests
         Assert.Equal(0, first.UtcTicks % 10);
         Assert.Equal(0, next.UtcTicks % 10);
         Assert.True(next > first);
-        var message = HarnessMessage.GoalGuidance("prior", deliveryId: Guid.NewGuid(), createdAt: next);
+        var message = HarnessMessage.SkillGuidance("prior", new(Guid.NewGuid(), 1, Guid.NewGuid(), CreatedAt: next));
         Assert.True(GuidancePlacement.NextTimestamp([message], [], at) > next);
     }
 
@@ -83,14 +101,14 @@ public sealed class SkillBoundaryProjectionTests
         var user = HarnessMessage.User("Complete the task.").WithSource(source);
         var inputs = new[] { HarnessMessage.Instruction("policy"),
             HarnessMessage.SkillGuidance(SkillContextSession.Render(skill), new(skill.Id, 1, source)),
-            HarnessMessage.GoalGuidance("Current goal state"), user };
+            HarnessMessage.Guidance("Current runtime notice"), user };
         var initial = CodexMessageTranslator.Translate(inputs, resumedThread: false);
         Assert.Equal("policy", initial.DeveloperInstructions);
         var native = CodexMessageTranslator.Translate(inputs.Skip(1).ToArray(), resumedThread: true);
         Assert.Equal(initial.UserText, native.UserText);
         Assert.Empty(native.HistoryItems);
         Assert.Contains(skill.Body, native.UserText);
-        Assert.Contains("Current goal state", native.UserText);
+        Assert.Contains("Current runtime notice", native.UserText);
         Assert.EndsWith("Complete the task.", native.UserText);
         Assert.Equal("Complete the task.", user.Content);
         Assert.Equal(HarnessMessageKind.SkillGuidance, inputs[1].Kind);
@@ -101,7 +119,7 @@ public sealed class SkillBoundaryProjectionTests
     {
         var source = Guid.NewGuid(); var skill = Skill();
         var input = new[] { HarnessMessage.Instruction("policy"), HarnessMessage.User("Task").WithSource(source),
-            HarnessMessage.GoalGuidance("goal delta"),
+            HarnessMessage.Guidance("runtime notice"),
             HarnessMessage.SkillGuidance(SkillContextSession.Render(skill), new(skill.Id, 1, source, AfterAnchor: true)) };
         using var generation = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeChatRequest("model", input, false, 128, tools: []));
         using var counting = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeApplyTemplateRequest(input, tools: []));
@@ -115,14 +133,14 @@ public sealed class SkillBoundaryProjectionTests
         var skill = Skill(); var source = Guid.NewGuid();
         var input = new[] { HarnessMessage.User("Actual user requirement").WithSource(source),
             HarnessMessage.SkillGuidance(SkillContextSession.Render(skill), new(skill.Id, 1, source, AfterAnchor: true)),
-            HarnessMessage.GoalGuidance("PRIVATE_GOAL_GUIDANCE"),
+            HarnessMessage.Guidance("PRIVATE_RUNTIME_GUIDANCE"),
             HarnessMessage.Assistant(null, [new("lookup", SkillLookupTool.Name, "{\"query\":\"archive\"}")]),
             HarnessMessage.ToolResult("lookup", SkillLookupTool.Result("matched", [skill])),
             HarnessMessage.Assistant("Observed checks passed, but deployment remains pending.") };
         var prompt = ProviderCompactionService.BuildRecentConversationMessages(new RecentConversationSummarySource(input), 8192);
         var text = string.Join("\n", prompt.Select(message => message.Content));
         Assert.DoesNotContain(skill.Body, text);
-        Assert.DoesNotContain("PRIVATE_GOAL_GUIDANCE", text);
+        Assert.DoesNotContain("PRIVATE_RUNTIME_GUIDANCE", text);
         Assert.Contains("Observed checks passed", text);
         Assert.Contains("Actual user requirement", text);
     }
@@ -148,20 +166,5 @@ public sealed class SkillBoundaryProjectionTests
         var reference = new SkillGuidanceReference(skill.Id, 1, source, Guid.NewGuid(), true);
         var input = new[] { HarnessMessage.User("Unrelated later work").WithSource(Guid.NewGuid()) };
         Assert.DoesNotContain(SkillContextSession.Project(input, [(reference, skill)]), message => message.Skill is not null);
-    }
-
-    [Fact]
-    public void FocusQueryKeepsTheCurrentOutcomeAheadOfVerboseProgress()
-    {
-        var selected = Guid.NewGuid();
-        var ledger = new GoalLedger("Validate migration", [
-            new("old unrelated outcome", "satisfied", []) { Id = Guid.NewGuid() },
-            new("migrate PostgreSQL schema", "active", [new("progress", new string('x', 5000))]) { Id = selected }])
-        { Version = 3, PrimaryGoalId = selected };
-        var query = SkillContextSession.FocusQuery(ledger, "file_read schema.sql");
-        Assert.StartsWith("migrate PostgreSQL schema", query);
-        Assert.Contains("file_read schema.sql", query);
-        Assert.DoesNotContain(new string('x', 20), query);
-        Assert.True(query.EnumerateRunes().Count() <= SkillContract.MaximumQueryScalars);
     }
 }

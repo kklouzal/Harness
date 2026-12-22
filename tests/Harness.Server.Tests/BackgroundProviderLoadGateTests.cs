@@ -26,7 +26,7 @@ public sealed class BackgroundProviderLoadGateTests
     public async Task MissingOrUnusableStatisticsAdmit(int status)
     {
         var fixture = new Fixture(_ => new HttpResponseMessage((HttpStatusCode)status));
-        Assert.True(await fixture.AdmitAsync(BackgroundProviderWorkload.GoalLedger));
+        Assert.True(await fixture.AdmitAsync(BackgroundProviderWorkload.MemoryCuration));
         Assert.Single(fixture.Handler.Paths);
         Assert.DoesNotContain(fixture.GateLog.Entries, entry => entry.Message.Contains("Deferring", StringComparison.Ordinal));
     }
@@ -82,20 +82,20 @@ public sealed class BackgroundProviderLoadGateTests
     public async Task IdleReadingEndsTheWindowAndASilentGapStartsANewOne()
     {
         var fixture = new Fixture(Busy);
-        Assert.False(await fixture.AdmitAsync(BackgroundProviderWorkload.GoalLedger));
+        Assert.False(await fixture.AdmitAsync(BackgroundProviderWorkload.MemoryCuration));
         fixture.Clock.Advance(TimeSpan.FromMinutes(1));
         fixture.Snapshot = Idle;
-        Assert.True(await fixture.AdmitAsync(BackgroundProviderWorkload.GoalLedger));
-        Assert.Contains("Resuming background GoalLedger", fixture.GateLog.Entries[^1].Message, StringComparison.Ordinal);
+        Assert.True(await fixture.AdmitAsync(BackgroundProviderWorkload.MemoryCuration));
+        Assert.Contains("Resuming background MemoryCuration", fixture.GateLog.Entries[^1].Message, StringComparison.Ordinal);
         Assert.Contains("after 60 s", fixture.GateLog.Entries[^1].Message, StringComparison.Ordinal);
 
         // Deferred, then nothing asked for longer than the window gap: the bound
         // counts from the next deferral, not from the stale one.
         fixture.Snapshot = Busy;
         fixture.Clock.Advance(TimeSpan.FromSeconds(3));
-        Assert.False(await fixture.AdmitAsync(BackgroundProviderWorkload.GoalLedger));
+        Assert.False(await fixture.AdmitAsync(BackgroundProviderWorkload.MemoryCuration));
         fixture.Clock.Advance(BackgroundProviderLoadGate.MaximumDeferral);
-        Assert.False(await fixture.AdmitAsync(BackgroundProviderWorkload.GoalLedger));
+        Assert.False(await fixture.AdmitAsync(BackgroundProviderWorkload.MemoryCuration));
         Assert.Equal(3, fixture.GateLog.Entries.Count(entry => entry.Message.StartsWith("Deferring", StringComparison.Ordinal)));
         Assert.DoesNotContain(fixture.GateLog.Entries, entry => entry.Level == LogLevel.Warning);
     }
@@ -173,15 +173,15 @@ public sealed class BackgroundProviderLoadGateTests
 
         for (var index = 0; index <= BackgroundProviderLoadGate.MaximumTrackedWindows; index++)
         {
-            Assert.False(await fixture.Gate.TryAdmitAsync(Server(index), BackgroundProviderWorkload.GoalLedger, token));
+            Assert.False(await fixture.Gate.TryAdmitAsync(Server(index), BackgroundProviderWorkload.MemoryCuration, token));
             fixture.Clock.Advance(TimeSpan.FromMilliseconds(1));
         }
         Assert.Equal(BackgroundProviderLoadGate.MaximumTrackedWindows + 1, Deferring());
 
         // Server 0's window was evicted for the newest one; server 2's is still open.
-        Assert.False(await fixture.Gate.TryAdmitAsync(Server(0), BackgroundProviderWorkload.GoalLedger, token));
+        Assert.False(await fixture.Gate.TryAdmitAsync(Server(0), BackgroundProviderWorkload.MemoryCuration, token));
         Assert.Equal(BackgroundProviderLoadGate.MaximumTrackedWindows + 2, Deferring());
-        Assert.False(await fixture.Gate.TryAdmitAsync(Server(2), BackgroundProviderWorkload.GoalLedger, token));
+        Assert.False(await fixture.Gate.TryAdmitAsync(Server(2), BackgroundProviderWorkload.MemoryCuration, token));
         Assert.Equal(BackgroundProviderLoadGate.MaximumTrackedWindows + 2, Deferring());
     }
 
@@ -226,14 +226,14 @@ public sealed class BackgroundProviderLoadGateTests
             Assert.False(await gate.TryAdmitAsync(llama, workload, token));
         // Far past the load deferral bound, still deferred: only the outage's probe ends it.
         clock.Advance(BackgroundProviderLoadGate.MaximumDeferral * 3);
-        Assert.False(await gate.TryAdmitAsync(llama, BackgroundProviderWorkload.GoalLedger, token));
+        Assert.False(await gate.TryAdmitAsync(llama, BackgroundProviderWorkload.MemoryCuration, token));
         Assert.Empty(handler.Paths);
 
         probe.Next(llama.Id, ProviderProbeResult.Up(llama));
         await ProviderOutageTests.Armed(time, tracker, llama.Id);
         time.Advance(TimeSpan.FromSeconds(30));
         await ProviderOutageTests.Eventually(() => !tracker.IsDown(llama.Id));
-        Assert.True(await gate.TryAdmitAsync(llama, BackgroundProviderWorkload.GoalLedger, token));
+        Assert.True(await gate.TryAdmitAsync(llama, BackgroundProviderWorkload.MemoryCuration, token));
     }
 
     private sealed class Fixture
