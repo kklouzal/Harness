@@ -1663,6 +1663,24 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         Assert.Equal(ProviderAuthenticationCompletionState.Failed, (await adapter.CancelAuthenticationAsync(actor, challenge.LoginId, Token)).State);
     }
 
+    // The poll that reads the outcome ends the sign-in's Pod, and with it a cancel that was on its way there.
+    [Fact]
+    public async Task ACancelThatLosesItsWorkerToASettledPollReportsTheSettledOutcome()
+    {
+        var owner = Guid.NewGuid();
+        var signIn = new SettledSignIn();
+        var runtimes = new TwoOwners((owner, signIn)) { SignInPod = _ => Task.FromResult<INativeWorkerClient>(signIn) };
+        var adapter = NativeAdapters.Claude(runtimes, new InMemoryNativeMetadata());
+        var actor = new ProviderAuthenticationActor(owner, Guid.NewGuid());
+        var challenge = await adapter.StartAuthenticationAsync(actor, Token);
+        signIn.BeforeCancelFails = async () => Assert.Equal(ProviderAuthenticationCompletionState.Succeeded,
+            (await adapter.PollAuthenticationAsync(actor, challenge.LoginId, TimeSpan.Zero, Token)).State);
+
+        Assert.Equal(ProviderAuthenticationCompletionState.Succeeded, (await adapter.CancelAuthenticationAsync(actor, challenge.LoginId, Token)).State);
+        Assert.False(runtimes.IsSignInActive(owner));
+        Assert.Equal(ProviderAuthenticationCompletionState.Succeeded, (await adapter.PollAuthenticationAsync(actor, challenge.LoginId, TimeSpan.Zero, Token)).State);
+    }
+
     // The server is what refuses an erase across Pods: an owner's worker cannot tell a pending sign-in elsewhere from an unresolved account, which erase must still clear.
     [Fact]
     public async Task APendingSignInInItsOwnPodRefusesTurnsChecksAndErasesAndThenLetsThemThrough()
@@ -1872,6 +1890,25 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         public override Task<NativeAuthStatusReply> ReadAuthenticationAsync(NativeCall call, CancellationToken cancellationToken) => Counted(inner.ReadAuthenticationAsync(call, cancellationToken));
         public override Task<NativeCatalogReply> ListModelsAsync(NativeCall call, NativeProviderSnapshot provider, CancellationToken cancellationToken) =>
             Counted(inner.ListModelsAsync(call, provider, cancellationToken));
+    }
+
+    /// <summary>A sign-in that has succeeded, on a worker that is gone by the time a cancel reaches it.</summary>
+    private sealed class SettledSignIn : UnusedNativeWorker
+    {
+        private static readonly DateTimeOffset Expires = DateTimeOffset.UtcNow.AddMinutes(5);
+        internal Func<Task> BeforeCancelFails { get; set; } = () => Task.CompletedTask;
+        public override Task<NativeAuthScope> FenceExternalSignInAsync(NativeCall call, CancellationToken cancellationToken) => Task.FromResult(new NativeAuthScope(0, false));
+        public override Task<NativeLoginStart> StartLoginAsync(NativeCall call, CancellationToken cancellationToken) =>
+            Task.FromResult(new NativeLoginStart("settled-login", "https://sign-in.test/", null, Expires, ProviderAuthenticationFlowKind.BrowserAuthorizationCode));
+        public override Task<NativeLoginCompletion> PollLoginAsync(NativeCall call, string loginId, TimeSpan wait, CancellationToken cancellationToken) =>
+            Task.FromResult(new NativeLoginCompletion(ProviderAuthenticationCompletionState.Succeeded, Expires));
+        public override Task<NativeAuthStatusReply> ReadAuthenticationAsync(NativeCall call, CancellationToken cancellationToken) =>
+            Task.FromResult(new NativeAuthStatusReply(true, "claude", null, null, null, false));
+        public override async Task<NativeLoginCompletion> CancelLoginAsync(NativeCall call, string loginId, CancellationToken cancellationToken)
+        {
+            await BeforeCancelFails();
+            throw new IOException("The sign-in's Pod has gone.");
+        }
     }
 
     /// <summary>A hostile or broken worker: real HTTP over a real socket, with whatever frames its script writes.</summary>
