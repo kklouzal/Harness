@@ -76,6 +76,19 @@ public sealed class DenyRuleEvaluatorTests
     }
 
     [Fact]
+    public void AComparisonTooLongToFinishDeniesButNeverAllows()
+    {
+        // Thousands of characters against hundreds of wildcards exhaust the comparison before it can decide.
+        var word = new string('a', 20_000);
+        var wildcards = string.Concat(Enumerable.Repeat("a*", 400)) + "b";
+        Assert.True(Assert.Single(Evaluate([Shell(DenyRuleScope.Global, DenyRuleEffect.Deny, $"echo {wildcards}")],
+            $"echo {word}").Denials).Uncertain);
+        Assert.Single(Evaluate([
+            Shell(DenyRuleScope.Global, DenyRuleEffect.Deny, "echo *"),
+            Shell(DenyRuleScope.Global, DenyRuleEffect.Allow, $"echo {wildcards}")], $"echo {word}").Denials);
+    }
+
+    [Fact]
     public void TheMostSpecificDenyingScopeIsReportedOncePerSubject()
     {
         var evaluation = Evaluate([

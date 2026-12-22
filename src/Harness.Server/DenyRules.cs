@@ -480,7 +480,7 @@ internal static class DenyRuleEvaluator
 
         foreach (var (path, access) in request.Paths)
             Decide(rules, DenyRuleKind.Path, access, "path", path, "file tool",
-                rule => rule.Path!.Matches(path) ? PatternMatch.Definite : PatternMatch.None, denials, matches,
+                rule => rule.Path!.Match(path), denials, matches,
                 "Choose a path the rules allow, or ask the user.");
 
         return new(denials, matches, analysis);

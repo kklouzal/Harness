@@ -134,7 +134,7 @@ public sealed class DenyRulePatternTests
     [InlineData("\\*.txt", "*.txt", true)]
     [InlineData("\\*.txt", "a.txt", false)]
     public void PathPatternsFollowGitignoreGlobs(string pattern, string path, bool matches) =>
-        Assert.Equal(matches, PathPattern(pattern).Matches(path));
+        Assert.Equal(matches, PathPattern(pattern).Match(path) == PatternMatch.Definite);
 
     [Theory]
     [InlineData("!keep")]

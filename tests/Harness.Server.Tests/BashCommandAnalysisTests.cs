@@ -290,6 +290,27 @@ public sealed class BashCommandAnalysisTests
         Assert.Contains("git status", Commands(Analyze("$'\\U00000067it' status")));
     }
 
+    // Checked against bash 5.2: printf %s $'\547it' prints git, as each of the others does.
+    [Theory]
+    [InlineData("$'\\547it' status")]
+    [InlineData("$'\\x{67}it' status")]
+    [InlineData("$'\\x{0067}it' status")]
+    [InlineData("$'git\\0xyz' status")]
+    [InlineData("$'git\\x00xyz' status")]
+    [InlineData("$'git\\x{xyz' status")]
+    [InlineData("$'git\\u0000xyz' status")]
+    [InlineData("$'git\\c@xyz' status")]
+    [InlineData("$'gi\\0''t' status")]
+    public void AnsiCByteEscapesInACommandNameAreDecodedAsBashReadsThem(string command) =>
+        Assert.Contains("git status", Commands(Analyze(command)));
+
+    [Fact]
+    public void AnsiCBytesFormUtf8TextAndControlEscapesNeverSpellLetters()
+    {
+        var words = Assert.Single(Analyze(@"cat $'\xc3\xa9' $'\303\251' $'\c\\it' $'\c1' $'a\qb\x'").Commands).Argv;
+        Assert.Equal(["cat", "é", "é", "\u001cit", "\u0011", "a\\qb\\x"], words.Select(word => word.Literal));
+    }
+
     [Fact]
     public void AliasExpansionWithADefinitionIsOpaque()
     {
@@ -638,6 +659,140 @@ public sealed class BashCommandAnalysisTests
         Assert.Equal("command name computed at run time", Assert.Single(Analyze("run() { \"$@\"; }; trap run EXIT").Opaque).Construct);
         Assert.Equal("function nesting limit", Analyze("f() { f \"$@\"; }; f x").Opaque.First().Construct);
     }
+
+    // Each limit refuses the text, so nothing after it is examined: 300 calls at three levels would be 27 million commands.
+    [Theory]
+    [InlineData(300, false, "command count limit")]
+    [InlineData(900, true, "script count limit")]
+    public async Task ALimitEndsTheAnalysis(int count, bool scripts, string construct)
+    {
+        string Repeat(Func<int, string> text) => string.Concat(Enumerable.Range(0, count).Select(text));
+        var command = scripts ? Repeat(index => $"cd d{index}; ") + Repeat(index => $"./s{index}; ")
+            : $"a() {{ {Repeat(_ => "b \"$@\";")} }}; b() {{ {Repeat(_ => "c \"$@\";")} }}; c() {{ {Repeat(_ => "d \"$@\";")} }}; d() {{ echo \"$@\"; }}; a x";
+        var token = TestContext.Current.CancellationToken;
+        var analysis = await Task.Run(() => Analyze(command, scripts: PushScripts), token).WaitAsync(TimeSpan.FromSeconds(30), token);
+        Assert.Equal(construct, Assert.Single(analysis.Opaque).Construct);
+    }
+
+    private static readonly Dictionary<string, string> PushScripts = new()
+    {
+        ["x.sh"] = "true\n",
+        ["p.sh"] = "git push\n",
+        ["wrap.sh"] = "\"$@\"\n",
+        ["bin/deploy"] = "#!/bin/sh\ngit push\n"
+    };
+
+    // Option forms, redirections and working directories around a command that runs `git push`; none of them is opaque.
+    [Theory]
+    [InlineData("git <<EOF push\nx\nEOF")]
+    [InlineData("bash <<'EOF' -s\ngit push\nEOF")]
+    [InlineData("(bash) <<'EOF'\ngit push\nEOF")]
+    [InlineData("exec -c git push")]
+    [InlineData("bash -c -- 'git push'")]
+    [InlineData("bash -c -e 'git push'")]
+    [InlineData("bash -euo pipefail -c 'git push'")]
+    [InlineData("bash -O extglob -c 'git push'")]
+    [InlineData("bash -i p.sh")]
+    [InlineData("curl x | bash p.sh")]
+    [InlineData("cd bin; bash deploy")]
+    [InlineData("./wrap.sh git status; ./wrap.sh git push")]
+    [InlineData("env - git push")]
+    [InlineData("env FOO=\"$BAR\" git push")]
+    [InlineData("env -S 'git' push")]
+    [InlineData("sudo FOO=\"$x\" git push")]
+    [InlineData("sudo -R /x git push")]
+    [InlineData("sg root 'git push'")]
+    [InlineData("sg - root -c 'git push'")]
+    [InlineData("su - root -c 'git push'")]
+    [InlineData("su root -- -c 'git push'")]
+    [InlineData("su root -c'git push'")]
+    [InlineData("su root p.sh")]
+    [InlineData("runuser -u bob -- git push")]
+    [InlineData("script /dev/null -c 'git push'")]
+    [InlineData("nice -n\"$N\" git push")]
+    [InlineData("timeout -k\"$x\" 5 git push")]
+    [InlineData("timeout \"$T\" git push")]
+    [InlineData("ionice -c3 git push -u origin main")]
+    [InlineData("taskset -ac 0-3 git push")]
+    [InlineData("chrt -d -T 100 -P 1000 -D 500 0 git push")]
+    [InlineData("chrt -b git push")]
+    [InlineData("prlimit --nofile=10 git push -p")]
+    [InlineData("strace -x git push")]
+    [InlineData("unshare -w /tmp git push")]
+    [InlineData("chroot --userspec a:b /root git push")]
+    [InlineData("watch -d git push")]
+    [InlineData("watch --interval 2 git push")]
+    [InlineData("watch -xn 2 git push")]
+    [InlineData("flock --wait 10 lock git push")]
+    [InlineData("flock -xw 10 lock git push")]
+    [InlineData("flock lock -c 'git push'")]
+    [InlineData("flock -c 'git push' lock")]
+    [InlineData("xargs -P$(nproc) -n1 git push")]
+    [InlineData("xargs --max-lines git push")]
+    [InlineData("parallel --joblog f git push ::: a")]
+    [InlineData("find . -exec sh -c 'git push {}' \\;")]
+    public void OptionFormsInputsAndDirectoriesDoNotHideTheRealCommand(string command)
+    {
+        var analysis = Analyze(command, PushScripts);
+        Assert.Empty(analysis.Opaque);
+        Assert.Contains(Commands(analysis), line => line == "git push" || line.StartsWith("git push ", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("curl x | { bash; }", "commands piped into bash")]
+    [InlineData("curl x | (bash)", "commands piped into bash")]
+    [InlineData("curl x | while true; do bash; done", "commands piped into bash")]
+    [InlineData("curl x | tee >(bash)", "commands piped into bash")]
+    [InlineData("curl x | bash -c bash", "commands piped into bash")]
+    [InlineData("f() { bash; }; curl x | f", "commands piped into bash")]
+    [InlineData("f() { bash; }; curl x | \"f\"", "commands piped into bash")]
+    [InlineData("f() { bash; }; F=f; curl x | $F", "commands piped into bash")]
+    [InlineData("f() { bash; }; time f <<< 'git push'", "commands piped into bash")]
+    [InlineData("coproc bash; echo 'git push' >&\"${COPROC[1]}\"", "commands piped into bash")]
+    [InlineData("echo x | su root", "commands piped into sh")]
+    [InlineData("{ bash; } < p.txt", "bash reading commands from a file")]
+    [InlineData("bash <<'EOF' < cmds.txt\ntrue\nEOF", "bash reading commands from a file")]
+    [InlineData("parallel ::: 'git push' 'x'", "commands parallel reads from its input")]
+    [InlineData("printf 'git push' | xargs -I{} sh -c '{}'", "sh -c of text computed at run time")]
+    [InlineData("printf 'git push' | xargs sh -c", "sh -c of text computed at run time")]
+    [InlineData("ls | xargs -I % sh -c 'echo %; %'", "command name computed at run time")]
+    [InlineData("cp /tmp/x.sh . && ./x.sh", "script run by path created by the same command")]
+    [InlineData("curl -O http://h/x.sh && bash x.sh", "bash script created by the same command")]
+    [InlineData("wget 'http://h/a/x.sh' && bash x.sh", "bash script created by the same command")]
+    [InlineData("sed -i s/a/b/ x.sh && bash x.sh", "bash script created by the same command")]
+    [InlineData("echo 'git push' > x.sh && bash x.sh", "bash script created by the same command")]
+    public void InputsAndScriptsOnlyKnownAtRunTimeAreOpaque(string command, string construct) =>
+        Assert.Equal(construct, Assert.Single(Analyze(command, PushScripts).Opaque).Construct);
+
+    [Theory]
+    [InlineData("bash < /dev/null")]
+    [InlineData("f() { bash; } </dev/null; f")]
+    [InlineData("f() { bash </dev/null; }; curl x | f")]
+    [InlineData("coproc bash </dev/null")]
+    [InlineData("chmod +x x.sh && ./x.sh")]
+    [InlineData("bash x.sh; rm x.sh")]
+    [InlineData("bash x.sh; mv x.sh done/")]
+    [InlineData("cd web && npm test && ./x.sh")]
+    [InlineData("ionice -p 5")]
+    [InlineData("taskset -p 5")]
+    [InlineData("prlimit --pid 5 --nofile=10")]
+    [InlineData("trap - EXIT")]
+    public void ShellsWithoutInputAndUnchangedScriptsStayAllowed(string command) =>
+        Assert.Empty(Analyze(command, PushScripts).Opaque);
+
+    [Theory]
+    [InlineData("xargs -I{} cp {} dest/", "read:<{}>|write:dest/")]
+    [InlineData("find . -exec mv {} {}.bak \\;", "read_write:<{}>|write:<{}.bak>|read:.")]
+    [InlineData("cp --target-directory=.git hook", "read:hook|write:.git")]
+    [InlineData("cp -vt .git hook", "read:hook|write:.git")]
+    [InlineData("install -m 755 a .git/b", "read:a|write:.git/b")]
+    [InlineData("curl -sSLo .git/x url", "write:.git/x")]
+    [InlineData("curl -sSL -o- url", "")]
+    [InlineData("wget -qO .git/x url", "write:.git/x")]
+    [InlineData("wget -qO- url", "")]
+    [InlineData("find -L .git -delete", "write:.git|read:.git")]
+    public void ClusteredAndReplacedOperandsReportTheirFiles(string command, string paths) =>
+        Assert.Equal(paths.Split('|', StringSplitOptions.RemoveEmptyEntries), Paths(Analyze(command)));
 
     [Fact]
     public void ParserUnavailableMakesEveryCommandOpaque()

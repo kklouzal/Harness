@@ -35,6 +35,25 @@ internal sealed class ShellWord
     internal static ShellWord FromLiteral(string text) => new([new(text, true, false)], text);
     internal static readonly ShellWord RuntimeArgument = new([new("", false, true)], "{}");
 
+    /// <summary>This word with each <paramref name="token"/> replaced by input known only at run time.</summary>
+    internal ShellWord WithInput(string token)
+    {
+        if (Literal == token) return RuntimeArgument;
+        var parts = new List<ShellWordPart>();
+        // A literal word is read whole: the grammar splits {}.bak into several parts.
+        IReadOnlyList<ShellWordPart> source = Literal is { } literal ? [new(literal, true, false)] : Parts;
+        foreach (var part in source)
+        {
+            var pieces = part.Dynamic ? [part.Text] : part.Text.Split(token);
+            for (var index = 0; index < pieces.Length; index++)
+            {
+                if (index > 0) parts.Add(new("", true, true));
+                parts.Add(part with { Text = pieces[index] });
+            }
+        }
+        return parts.Count == source.Count ? this : new(parts, Source) { CodeWithInput = Literal?.Replace(token, "\"$@\"", StringComparison.Ordinal) };
+    }
+
     internal IReadOnlyList<ShellWordPart> Parts { get; }
     /// <summary>The word as written, for diagnostics.</summary>
     internal string Source { get; }
@@ -45,6 +64,11 @@ internal sealed class ShellWord
     /// (<see cref="ShellBindings"/>), when that differs; used where the word names code to run.
     /// </summary>
     internal IReadOnlyList<ShellWord>? Resolved { get; init; }
+    /// <summary>
+    /// For a word <c>xargs -I</c>, <c>find -exec</c> or <c>parallel</c> writes its input into: the word as shell
+    /// code with <c>"$@"</c> in the input's place, analysed when the word is a command string (<c>sh -c '… {}'</c>).
+    /// </summary>
+    internal string? CodeWithInput { get; init; }
     internal bool IsLiteral => Parts.All(part => !part.Dynamic);
     internal bool IsFullyDynamic => Parts.Count > 0 && Parts.All(part => part.Dynamic || part.Text.Length == 0)
         && Parts.Any(part => part.Dynamic);
@@ -258,9 +282,10 @@ internal sealed partial class BashCommandAnalyzer
             return state.ToAnalysis();
         }
         AnalyzeSource(Encoding.UTF8.GetBytes(command), "command", 0, state);
-        foreach (var (path, construct) in state.MissingPrograms)
-            if (state.Paths.Any(access => (access.Access & PathAccess.Write) != 0 && access.Path.Literal is { } written
-                    && ResolveScriptPath(written, out _) == path))
+        foreach (var (path, exists, construct) in state.ProgramFiles)
+            if (state.Paths.Where(access => exists ? ReplacesContent(access) : (access.Access & PathAccess.Write) != 0)
+                    .Select(access => access.Path.Literal).Concat(state.PlacedFiles)
+                    .Any(written => written is not null && ResolveScriptPath(written, out _) == path))
                 state.Opaque.Add(construct);
         // Alias expansion (shopt -s expand_aliases) rewrites a command's first word at run time, so
         // an aliased command's real program cannot be read. The pair is rare outside interactive use.
@@ -272,14 +297,27 @@ internal sealed partial class BashCommandAnalyzer
         return state.ToAnalysis();
     }
 
+    /// <summary>Whether an access gives an existing file new content; chmod, touch, rm and moving it away do not.</summary>
+    private static bool ReplacesContent(ShellPathAccess access) => access.Construct == "sed" ? (access.Access & PathAccess.Write) != 0
+        : access.Access == PathAccess.Write && (access.Construct is "tee" or "cp" or "ln" or "install" or "mv" or "dd of="
+            || access.Construct.StartsWith("redirect", StringComparison.Ordinal)
+            || access.Construct.StartsWith("curl", StringComparison.Ordinal) || access.Construct.StartsWith("wget", StringComparison.Ordinal));
+
     private sealed class State
     {
         internal readonly List<ShellCommandInvocation> Commands = [];
         internal readonly List<ShellPathAccess> Paths = [];
         internal readonly List<ShellOpaqueConstruct> Opaque = [];
-        internal readonly HashSet<string> ScriptsSeen = new(StringComparer.Ordinal);
-        /// <summary>Programs run by path that did not exist yet: opaque only if this command writes them.</summary>
-        internal readonly List<(string Path, ShellOpaqueConstruct Construct)> MissingPrograms = [];
+        /// <summary>Scripts already analysed: the calls seen of one that uses its parameters, otherwise null.</summary>
+        internal readonly Dictionary<string, HashSet<string>?> ScriptsSeen = new(StringComparer.Ordinal);
+        internal readonly HashSet<string> ActiveScripts = new(StringComparer.Ordinal);
+        /// <summary>
+        /// Files run by path that did not exist yet, or were read here before the command ran: opaque only if this
+        /// command writes them, since what runs is then not what was inspected.
+        /// </summary>
+        internal readonly List<(string Path, bool Exists, ShellOpaqueConstruct Construct)> ProgramFiles = [];
+        /// <summary>Files a command names only by their directory: cp a.sh bin/ writes bin/a.sh, curl -O URL its last segment.</summary>
+        internal readonly List<string> PlacedFiles = [];
         /// <summary>Alias definitions; opaque only when <see cref="ExpandAliases"/> also appears.</summary>
         internal readonly List<(string Source, string Origin)> AliasDefinitions = [];
         internal readonly List<ShellAliasAssignment> AliasAssignments = [];
@@ -304,15 +342,18 @@ internal sealed partial class BashCommandAnalyzer
     /// <param name="Positional">Bound positional parameters of <paramref name="PositionalOwner"/>, or null when unknown.</param>
     /// <param name="PositionalOwner">The function whose parameters are bound (-1: the script or command line).</param>
     /// <param name="Inlined">Function definitions already analysed for a call in this text.</param>
+    /// <param name="Command">The syntax node of the command being examined.</param>
+    /// <param name="RuntimeInput">This text's own standard input is known only at run time (<c>… | bash -c '…'</c>).</param>
     private sealed record Scope(BashSyntaxTree Tree, string Origin, int Depth, State State, ShellBindings Bindings,
         HashSet<int> Inlined, int Wrappers = 0, IReadOnlyList<ShellWord>? Positional = null, int PositionalOwner = -1,
-        int InlineDepth = 0)
+        int InlineDepth = 0, int Command = 0, bool RuntimeInput = false)
     {
         internal ShellWordResolver Resolver(bool variables = false) =>
             new(Bindings, Positional, PositionalOwner, ResolveVariables: variables);
     }
 
-    private void AnalyzeSource(byte[] source, string origin, int depth, State state, IReadOnlyList<ShellWord>? positional = null)
+    private void AnalyzeSource(byte[] source, string origin, int depth, State state, IReadOnlyList<ShellWord>? positional = null,
+        bool runtimeInput = false)
     {
         state.TotalBytes += source.Length;
         if (state.TotalBytes > MaxTotalBytes)
@@ -345,7 +386,7 @@ internal sealed partial class BashCommandAnalyzer
         }
         var bindings = ShellBindings.Build(tree);
         var scope = new Scope(tree, origin, depth, state, bindings, [],
-            Positional: positional is null || bindings.ChangesPositional(-1) ? null : positional);
+            Positional: positional is null || bindings.ChangesPositional(-1) ? null : positional, RuntimeInput: runtimeInput);
         for (var node = 0; node < tree.Count; node++)
         {
             switch (tree.Kind(node))
@@ -423,8 +464,7 @@ internal sealed partial class BashCommandAnalyzer
                 setting = index + 1 < arguments.Count ? arguments[++index] : null;
             else if (literal.StartsWith("--config-env=", StringComparison.Ordinal))
                 setting = ShellWord.FromLiteral(literal["--config-env=".Length..]);
-            else if (literal is "-C" or "--git-dir" or "--work-tree" or "--namespace" or "--super-prefix" or "--exec-path"
-                     && !literal.Contains('='))
+            else if (literal is "-C" or "--git-dir" or "--work-tree" or "--namespace" or "--super-prefix" or "--exec-path")
             {
                 index++; // a separate value
                 continue;
@@ -477,7 +517,12 @@ internal sealed partial class BashCommandAnalyzer
         var argv = Words(scope, nameNode.Value, resolveVariables: true).ToList();
         foreach (var child in tree.Children(node))
             if (tree.Field(child) == "argument") argv.AddRange(Words(scope, child, resolveVariables: false));
-        Examine(scope with { Wrappers = 0 }, node, argv, tree.Text(node));
+        // Words after a here-document's delimiter (git <<EOF push) belong to the command; the grammar puts them in the redirect.
+        if (tree.Field(node) == "body" && tree.Kind(tree.Parent(node)) == "redirected_statement")
+            foreach (var redirect in tree.Children(tree.Parent(node)).Where(child => tree.Kind(child) == "heredoc_redirect"))
+                foreach (var child in tree.Children(redirect).Where(child => tree.Field(child) == "argument"))
+                    argv.AddRange(Words(scope, child, resolveVariables: false));
+        Examine(scope with { Wrappers = 0, Command = node }, argv, tree.Text(node));
     }
 
     /// <summary>
@@ -539,8 +584,10 @@ internal sealed partial class BashCommandAnalyzer
         scope.State.Opaque.Add(new(construct, TextBounds.BoundDiagnostic(source, 300), suggestion, scope.Origin));
 
     /// <summary>Records one simple command and follows wrappers, shells, scripts and file operands.</summary>
-    private void Examine(Scope scope, int node, IReadOnlyList<ShellWord> argv, string source, bool stdinFromRuntime = false)
+    private void Examine(Scope scope, IReadOnlyList<ShellWord> argv, string source)
     {
+        // The text is refused for the limit already; functions that call each other would multiply what is left to examine.
+        if (scope.State.CommandLimitReported) return;
         // A wrapped command name (sudo "$TOOL" …) is resolved like a direct one.
         if (argv.Count > 0 && argv[0].Resolved is { } resolvedName) argv = [.. resolvedName, .. argv.Skip(1)];
         if (argv.Count == 0) return;
@@ -582,14 +629,11 @@ internal sealed partial class BashCommandAnalyzer
         switch (command)
         {
             case "env":
-                foreach (var assignment in arguments.TakeWhile(word => word.Literal is { } literal && (literal.StartsWith('-') || literal.Contains('='))))
-                    if (assignment.Literal is { } literal && literal.IndexOf('=') is > 0 and var equals)
-                        CheckStartupVariable(scope, literal[..equals], source, ShellWord.FromLiteral(literal[(equals + 1)..]));
-                UnwrapEnv(scope, node, arguments, source);
+                UnwrapEnv(scope, arguments, source);
                 return;
             case "coproc":
-                // coproc [NAME] COMMAND: a simple command runs as written (NAME is only for compounds).
-                Continue(scope, node, arguments, source);
+                // coproc [NAME] COMMAND: a simple command runs as written (NAME is only for compounds), and reads what the shell writes to it.
+                Continue(scope with { RuntimeInput = true }, arguments, source);
                 return;
             case "mapfile" or "readarray":
                 InspectMapfileCallback(scope, arguments, source);
@@ -598,80 +642,85 @@ internal sealed partial class BashCommandAnalyzer
                 RecordDirectoryChange(scope, command, arguments);
                 return;
             case "command":
-                if (arguments.TakeWhile(IsOption).Any(word => word.Literal is "-v" or "-V" or "-vp" or "-pv" or "-Vp" or "-pV")) return;
-                Continue(scope, node, SkipOptions(arguments, []), source);
+                if (ReadOptions(arguments, [], out var named).Any(option => option.Name is "-v" or "-V")) return;
+                Continue(scope, named, source);
                 return;
             case "builtin" or "nohup" or "setsid" or "unbuffer" or "chronic":
-                Continue(scope, node, SkipOptions(arguments, []), source);
+                Continue(scope, SkipOptions(arguments, []), source);
                 return;
             case "exec":
-                Continue(scope, node, SkipOptions(arguments, ["-a"]), source);
+                Continue(scope, SkipOptions(arguments, ["-a"]), source);
                 return;
             case "time":
-                Continue(scope, node, SkipOptions(arguments, ["-f", "--format", "-o", "--output"]), source);
+                Continue(scope, SkipOptions(arguments, ["-f", "--format", "-o", "--output"]), source);
                 return;
             case "nice":
-                Continue(scope, node, SkipOptions(arguments, ["-n", "--adjustment"]), source);
+                Continue(scope, SkipOptions(arguments, ["-n", "--adjustment"]), source);
                 return;
             case "ionice":
-                if (arguments.Any(word => word.Literal is "-p" or "-P" or "-u"
-                        or "--pid" or "--pgid" or "--uid")) return;
-                Continue(scope, node, SkipOptions(arguments, ["-c", "--class", "-n", "--classdata"]), source);
+                // With -p/-P/-u the operands are running processes, not a command.
+                if (ReadOptions(arguments, ["-c", "--class", "-n", "--classdata", "-p", "--pid", "-P", "--pgid", "-u", "--uid"],
+                        out var scheduled).Any(option => option.Name is "-p" or "--pid" or "-P" or "--pgid" or "-u" or "--uid")) return;
+                Continue(scope, scheduled, source);
                 return;
             case "stdbuf":
-                Continue(scope, node, SkipOptions(arguments, ["-i", "--input", "-o", "--output", "-e", "--error"]), source);
+                Continue(scope, SkipOptions(arguments, ["-i", "--input", "-o", "--output", "-e", "--error"]), source);
                 return;
             case "doas":
-                Continue(scope, node, SkipOptions(arguments, ["-u", "-C"]), source);
+                Continue(scope, SkipOptions(arguments, ["-u", "-C"]), source);
                 return;
             case "timeout":
                 {
                     var rest = SkipOptions(arguments, ["-s", "--signal", "-k", "--kill-after"]);
-                    Continue(scope, node, rest.Skip(1).ToArray(), source); // the DURATION operand
+                    Continue(scope, rest.Skip(1).ToArray(), source); // the DURATION operand
                     return;
                 }
             case "taskset":
-                if (arguments.Any(word => word.Literal is "-p" or "--pid")) return;
-                {
-                    var listed = arguments.Any(word => word.Literal is "-c" or "--cpu-list"
-                        || word.Literal?.StartsWith("--cpu-list=", StringComparison.Ordinal) == true);
-                    var rest = SkipOptions(arguments, ["-c", "--cpu-list"]);
-                    // Without -c the first operand is the CPU MASK, then the command.
-                    Continue(scope, node, listed ? rest : rest.Skip(1).ToArray(), source);
-                    return;
-                }
+                // taskset [options] MASK-OR-LIST command; -c only says how the operand is written.
+                if (ReadOptions(arguments, [], out var pinned).Any(option => option.Name is "-p" or "--pid")) return;
+                Continue(scope, pinned.Skip(1).ToArray(), source);
+                return;
             case "chrt":
-                if (arguments.Any(word => word.Literal is "-p" or "--pid")) return;
-                // chrt [options] PRIORITY command; the priority operand precedes the command.
-                Continue(scope, node, SkipOptions(arguments, []).Skip(1).ToArray(), source);
+                // chrt [options] PRIORITY command; newer versions let policies without one omit the number.
+                if (ReadOptions(arguments, ["-T", "--sched-runtime", "-P", "--sched-period", "-D", "--sched-deadline"], out var realtime)
+                    .Any(option => option.Name is "-p" or "--pid")) return;
+                Continue(scope, realtime.Length > 0 && realtime[0].Literal is { } priority && !priority.All(char.IsAsciiDigit)
+                    ? realtime : realtime.Skip(1).ToArray(), source);
                 return;
             case "prlimit":
-                if (arguments.Any(word => word.Literal is "-p" or "--pid"
-                        || word.Literal?.StartsWith("--pid=", StringComparison.Ordinal) == true)) return;
-                Continue(scope, node, SkipOptions(arguments, []), source);
+                if (ReadOptions(arguments, ["-p", "--pid", "-o", "--output"], out var limited).Any(option => option.Name is "-p" or "--pid")) return;
+                Continue(scope, limited, source);
                 return;
-            case "strace" or "ltrace":
-                Continue(scope, node, SkipOptions(arguments,
-                    ["-o", "--output", "-e", "-E", "-s", "-a", "-u", "-S", "-P", "-I", "-x", "-X"]), source);
+            case "strace":
+                Continue(scope, SkipOptions(arguments,
+                    ["-a", "--columns", "-b", "--detach-on", "-e", "--trace", "--signal", "--status", "--inject", "--fault", "-E", "--env",
+                     "-I", "--interruptible", "-o", "--output", "-O", "-p", "--attach", "-P", "--trace-path", "-s", "--string-limit",
+                     "-S", "-u", "--user", "-U", "-X", "--const-print-style"]), source);
+                return;
+            case "ltrace":
+                Continue(scope, SkipOptions(arguments,
+                    ["-a", "--align", "-A", "-D", "--debug", "-e", "-F", "--config", "-l", "--library", "-n", "--indent", "-o", "--output",
+                     "-p", "-s", "-u", "-w", "--where", "-x"]), source);
                 return;
             case "unshare":
-                Continue(scope, node, SkipOptions(arguments,
-                    ["-S", "--setuid", "-G", "--setgid", "-R", "--root", "--map-user", "--map-group"]), source);
+                Continue(scope, SkipOptions(arguments,
+                    ["-S", "--setuid", "-G", "--setgid", "-R", "--root", "-w", "--wd", "-l", "--load-interp", "--map-user", "--map-group",
+                     "--map-users", "--map-groups", "--propagation", "--setgroups", "--monotonic", "--boottime"]), source);
                 return;
             case "nsenter":
-                Continue(scope, node, SkipOptions(arguments,
-                    ["-t", "--target", "-S", "--setuid", "-G", "--setgid"]), source);
+                Continue(scope, SkipOptions(arguments,
+                    ["-t", "--target", "-S", "--setuid", "-G", "--setgid", "-W", "--wdns"]), source);
                 return;
             case "chroot":
                 // chroot [options] NEWROOT [command]; NEWROOT precedes the command.
-                Continue(scope, node, SkipOptions(arguments, []).Skip(1).ToArray(), source);
+                Continue(scope, SkipOptions(arguments, ["--groups", "--userspec"]).Skip(1).ToArray(), source);
                 return;
             case "busybox":
                 // busybox APPLET [args]: the applet is the real command.
-                Continue(scope, node, SkipOptions(arguments, []), source);
+                Continue(scope, SkipOptions(arguments, []), source);
                 return;
             case "su" or "runuser":
-                UnwrapSuUser(scope, node, command, arguments, source);
+                UnwrapSuUser(scope, command, arguments, source);
                 return;
             case "sg":
                 UnwrapSg(scope, arguments, source);
@@ -680,22 +729,22 @@ internal sealed partial class BashCommandAnalyzer
                 UnwrapScript(scope, arguments, source);
                 return;
             case "parallel":
-                UnwrapParallel(scope, node, arguments, source);
+                UnwrapParallel(scope, arguments, source);
                 return;
             case "sudo":
-                UnwrapSudo(scope, node, arguments, source);
+                UnwrapSudo(scope, arguments, source);
                 return;
             case "xargs":
-                UnwrapXargs(scope, node, arguments, source);
+                UnwrapXargs(scope, arguments, source);
                 return;
             case "find":
-                InspectFind(scope, node, arguments, source);
+                InspectFind(scope, arguments, source);
                 return;
             case "flock":
-                UnwrapFlock(scope, node, arguments, source);
+                UnwrapFlock(scope, arguments, source);
                 return;
             case "watch":
-                UnwrapWatch(scope, node, arguments, source);
+                UnwrapWatch(scope, arguments, source);
                 return;
             case "curl" or "wget":
                 CollectDownloadOutputs(scope, command, arguments);
@@ -704,14 +753,14 @@ internal sealed partial class BashCommandAnalyzer
                 InspectGitGlobalOptions(scope, arguments, source);
                 break;
             case "eval":
-                AnalyzeCode(scope, arguments, source, "eval",
+                AnalyzeCode(scope, SkipOptions(arguments, []), source, "eval",
                     "Run the command directly instead of through eval; if it must be built at run time, write it to a workspace script and run the script.");
                 return;
             case "trap":
                 {
-                    var code = arguments.FirstOrDefault(word => !IsOption(word));
-                    if (code is not null && code.Literal is not "-" && arguments.Length > 1)
-                        AnalyzeCode(scope, [code], source, "trap handler",
+                    ReadOptions(arguments, [], out var handler);
+                    if (handler.Length > 1 && handler[0].Literal is not "-")
+                        AnalyzeCode(scope, [handler[0]], source, "trap handler",
                             "Write the trap handler literally, or put it in a function defined in the same command.");
                     return;
                 }
@@ -719,7 +768,7 @@ internal sealed partial class BashCommandAnalyzer
                 // Without operands a sourced script sees the caller's parameters.
                 if (arguments.Length > 0)
                     InspectScript(scope, arguments[0], source, "sourced script",
-                        arguments.Length > 1 ? arguments.Skip(1).ToArray() : scope.Resolver().PositionalAt(node));
+                        arguments.Length > 1 ? arguments.Skip(1).ToArray() : scope.Resolver().PositionalAt(scope.Command));
                 return;
             case "shopt":
                 if (arguments.Any(word => word.Literal == "-s") && arguments.Any(word => word.Literal == "expand_aliases"))
@@ -733,7 +782,7 @@ internal sealed partial class BashCommandAnalyzer
         }
         if (Shells.Contains(command))
         {
-            InspectShell(scope, node, command, arguments, source, stdinFromRuntime);
+            InspectShell(scope, command, arguments, source);
             return;
         }
         if (literalName?.Contains('/') == true)
@@ -868,22 +917,34 @@ internal sealed partial class BashCommandAnalyzer
         }
     }
 
-    /// <summary>Files written by curl -o/--output and wget -O/--output-document.</summary>
+    private static readonly string[] CurlValuedOptions =
+    [
+        "-o", "--output", "--output-dir", "-A", "-b", "-c", "-C", "-d", "-D", "-e", "-E", "-F", "-H", "-K", "-m", "-P", "-Q", "-r",
+        "-t", "-T", "-u", "-U", "-w", "-x", "-X", "-y", "-Y", "-z"
+    ];
+    private static readonly string[] WgetValuedOptions =
+    [
+        "-O", "--output-document", "-P", "--directory-prefix", "-a", "-A", "-B", "-D", "-e", "-i", "-I", "-l", "-o", "-Q", "-R", "-t",
+        "-T", "-U", "-w", "-X"
+    ];
+
+    /// <summary>Files written by curl -o/--output and wget -O/--output-document, and those named after their URL.</summary>
     private static void CollectDownloadOutputs(Scope scope, string command, IReadOnlyList<ShellWord> arguments)
     {
-        var flags = command == "curl" ? new[] { "-o", "--output" } : ["-O", "--output-document"];
-        for (var index = 0; index < arguments.Count; index++)
-        {
-            var literal = arguments[index].Literal;
-            if (literal is null) continue;
-            if (flags.Contains(literal, StringComparer.Ordinal) && index + 1 < arguments.Count)
-                scope.State.Paths.Add(new(arguments[++index], PathAccess.Write, $"{command} {literal}", scope.Origin));
-            else if (flags[1] is var longFlag && literal.StartsWith(longFlag + "=", StringComparison.Ordinal))
-                scope.State.Paths.Add(new(ShellWord.FromLiteral(literal[(longFlag.Length + 1)..]), PathAccess.Write, $"{command} {longFlag}", scope.Origin));
-        }
+        var curl = command == "curl";
+        var options = ReadOptions(arguments, curl ? CurlValuedOptions : WgetValuedOptions, out var urls, permute: true);
+        var named = options.Where(option => option.Name == (curl ? "-o" : "-O") || option.Name == (curl ? "--output" : "--output-document")).ToArray();
+        foreach (var option in named)
+            if (option.Value is { Literal: not "-" } file)
+                scope.State.Paths.Add(new(file, PathAccess.Write, $"{command} {option.Name}", scope.Origin));
+        if (curl ? !options.Any(option => option.Name is "-O" or "--remote-name" or "--remote-name-all") : named.Length > 0) return;
+        var directory = options.LastOrDefault(option => option.Name is "--output-dir" or "--directory-prefix" || !curl && option.Name == "-P").Value?.Literal;
+        foreach (var url in urls)
+            if (url.Literal?.Split('?', '#')[0] is { } location && location.LastIndexOf('/') is var slash && slash < location.Length - 1)
+                scope.State.PlacedFiles.Add((directory is null ? "" : directory + "/") + location[(slash + 1)..]);
     }
 
-    private void Continue(Scope scope, int node, IReadOnlyList<ShellWord> argv, string source, bool stdinFromRuntime = false)
+    private void Continue(Scope scope, IReadOnlyList<ShellWord> argv, string source)
     {
         if (argv.Count == 0) return;
         if (scope.Wrappers + 1 > MaxWrappers)
@@ -891,233 +952,222 @@ internal sealed partial class BashCommandAnalyzer
             Opaque(scope, "wrapper nesting limit", source, "Remove nested command wrappers.");
             return;
         }
-        Examine(scope with { Wrappers = scope.Wrappers + 1 }, node, argv, source, stdinFromRuntime);
+        Examine(scope with { Wrappers = scope.Wrappers + 1 }, argv, source);
     }
 
     private static bool IsOption(ShellWord word) =>
         word.Literal is { Length: > 1 } literal && literal[0] == '-' && literal != "--";
 
+    /// <param name="Name">The option as the caller names it: <c>-s</c>, or the full long name.</param>
+    /// <param name="Next">The index of the word after the option and its value.</param>
+    private readonly record struct CommandOption(string Name, ShellWord? Value, int Next);
+
     /// <summary>
-    /// Skips leading options. <paramref name="valued"/> lists the options that take the next word
-    /// as a value, both short (<c>-s</c>) and long (<c>--signal</c>); a long option's attached
-    /// <c>--name=value</c> form and a short option's attached value (in the same word or the rest of
-    /// a cluster) need no separate word. A value-taking short letter that ends a cluster consumes the
-    /// next word, so a mis-read value can never be taken for the real command (the fail-open this guards).
+    /// Reads options as getopt_long does, so an option's value is never taken for the command it precedes (the fail-open
+    /// this guards). <paramref name="valued"/> lists the options that take a value, short (<c>-s</c>) and long
+    /// (<c>--signal</c>): the rest of the word or, when nothing is attached, the next word. A short option listed with
+    /// <c>?</c> (<c>-i?</c>) takes only an attached value; an optional long one (<c>--replace[=R]</c>) is not listed.
+    /// Reading stops at the first operand, or with <paramref name="permute"/> at <c>--</c>.
     /// </summary>
-    private static ShellWord[] SkipOptions(IReadOnlyList<ShellWord> arguments, string[] valued) =>
-        arguments.Skip(SkipOptionsCount(arguments, valued)).ToArray();
-
-    private static int SkipOptionsCount(IReadOnlyList<ShellWord> arguments, string[] valued)
+    private static List<CommandOption> ReadOptions(IReadOnlyList<ShellWord> arguments, string[] valued, out ShellWord[] operands,
+        bool permute = false)
     {
-        var shortValued = valued.Where(option => option.Length == 2 && option[0] == '-').Select(option => option[1]).ToHashSet();
-        var longValued = valued.Where(option => option.StartsWith("--", StringComparison.Ordinal)).ToHashSet(StringComparer.Ordinal);
+        var options = new List<CommandOption>();
+        var others = new List<ShellWord>();
         var index = 0;
         while (index < arguments.Count)
         {
-            var literal = arguments[index].Literal;
-            if (literal == "--") return index + 1;
-            if (literal is not { Length: > 1 } || literal[0] != '-') break;
-            if (literal.StartsWith("--", StringComparison.Ordinal))
+            var word = arguments[index];
+            // A word with a run-time part (-P"$(nproc)", --user=$name) is read as far as its text is known.
+            var text = word.Literal ?? (word.Parts is [{ Dynamic: false } head, ..] ? head.Text : "");
+            if (text == "--" && word.IsLiteral)
             {
-                var equals = literal.IndexOf('=');
-                var name = equals >= 0 ? literal[..equals] : literal;
-                // GNU getopt_long also accepts an unambiguous prefix (--sig for --signal).
-                var takesValue = longValued.Contains(name)
-                    || (name.Length > 2 && longValued.Any(option => option.StartsWith(name, StringComparison.Ordinal)));
-                index += equals < 0 && takesValue ? 2 : 1;
-                continue;
+                index++;
+                break;
             }
-            if (char.IsAsciiDigit(literal[1])) { index++; continue; } // nice -10
-            // A short cluster: a value-taking letter takes the rest of the cluster as its value, or
-            // the next word when it is the last letter.
-            var consumesNextWord = false;
-            for (var position = 1; position < literal.Length; position++)
-                if (shortValued.Contains(literal[position]))
-                {
-                    consumesNextWord = position == literal.Length - 1;
-                    break;
-                }
-            index += consumesNextWord ? 2 : 1;
-        }
-        return index;
-    }
-
-    // GNU env's required-argument long options; the target image is Debian coreutils, whose
-    // getopt_long accepts any unambiguous prefix (--un, --ch, --sp). Each has a unique first
-    // letter among env's options, so the prefix is never ambiguous.
-    private static readonly string[] EnvValuedLongOptions = ["--unset", "--chdir", "--split-string", "--argv0"];
-
-    private static string? EnvValuedLongOption(string name) =>
-        name.Length > 2 ? EnvValuedLongOptions.FirstOrDefault(option => option.StartsWith(name, StringComparison.Ordinal)) : null;
-
-    private void UnwrapEnv(Scope scope, int node, IReadOnlyList<ShellWord> arguments, string source)
-    {
-        const string suggestion = "Run the command directly instead of through env -S.";
-        var index = 0;
-        while (index < arguments.Count)
-        {
-            var literal = arguments[index].Literal;
-            if (literal is null) break; // A run-time option word: stop; the remainder is checked as written.
-            if (literal == "--") { index++; break; }
-            if (literal.StartsWith("--", StringComparison.Ordinal))
+            if (!text.StartsWith('-') || word.IsLiteral && text.Length == 1)
             {
-                var equals = literal.IndexOf('=');
-                var name = equals >= 0 ? literal[..equals] : literal;
-                var option = EnvValuedLongOption(name);
-                if (option == "--split-string")
-                {
-                    var code = equals >= 0 ? ShellWord.FromLiteral(literal[(equals + 1)..])
-                        : index + 1 < arguments.Count ? arguments[index + 1] : null;
-                    if (code is not null) AnalyzeCode(scope, [code], source, "env -S", suggestion);
-                    return;
-                }
-                // --unset/--chdir/--argv0 take the next word (unless an =value is attached); a value
-                // is never mistaken for the command. Any other long option takes no command-relevant
-                // operand (optional-argument options only accept the =value form).
-                index += option is not null && equals < 0 ? 2 : 1;
-                continue;
-            }
-            if (literal is { Length: > 1 } && literal[0] == '-')
-            {
-                // A short cluster, read left to right as getopt does: i/0/v take no value; u/C/S take
-                // one (the rest of the cluster, or the next word). Only -S runs shell code; -u/-C
-                // consume their value so a later 'S' in the same cluster is that value, not -S.
-                var consumesNextWord = false;
-                for (var position = 1; position < literal.Length; position++)
-                {
-                    var flag = literal[position];
-                    if (flag is not ('u' or 'C' or 'S')) continue;
-                    var attached = literal[(position + 1)..];
-                    if (flag == 'S')
-                    {
-                        var code = attached.Length > 0 ? ShellWord.FromLiteral(attached)
-                            : index + 1 < arguments.Count ? arguments[index + 1] : null;
-                        if (code is not null) AnalyzeCode(scope, [code], source, "env -S", suggestion);
-                        return;
-                    }
-                    consumesNextWord = attached.Length == 0;
-                    break;
-                }
-                index += consumesNextWord ? 2 : 1;
-                continue;
-            }
-            // NAME=value assignments precede the command.
-            if (arguments[index].Parts.Count > 0 && !arguments[index].Parts[0].Dynamic
-                && arguments[index].Parts[0].Text.IndexOf('=') is > 0 and var assignment
-                && IsVariableName(arguments[index].Parts[0].Text[..assignment]))
-            {
+                if (!permute) break;
+                others.Add(word);
                 index++;
                 continue;
             }
-            break;
+            index++;
+            if (text.StartsWith("--", StringComparison.Ordinal))
+            {
+                var equals = text.IndexOf('=');
+                var name = equals >= 0 ? text[..equals] : text;
+                // GNU getopt_long also accepts an unambiguous prefix (--sig for --signal).
+                var option = valued.Contains(name, StringComparer.Ordinal) || name.Length == 2 ? name
+                    : valued.FirstOrDefault(candidate => candidate.StartsWith(name, StringComparison.Ordinal));
+                var value = equals >= 0 ? Tail(word, equals + 1)
+                    : option is not null && word.IsLiteral && index < arguments.Count ? arguments[index++] : null;
+                options.Add(new(option ?? name, value, index));
+                continue;
+            }
+            if (text.Length > 1 && char.IsAsciiDigit(text[1])) // nice -10
+            {
+                options.Add(new(text, null, index));
+                continue;
+            }
+            for (var position = 1; position < text.Length; position++)
+            {
+                var flag = "-" + text[position];
+                var optional = valued.Contains(flag + "?", StringComparer.Ordinal);
+                if (!optional && !valued.Contains(flag, StringComparer.Ordinal))
+                {
+                    options.Add(new(flag, null, index));
+                    continue;
+                }
+                var attached = position < text.Length - 1 || !word.IsLiteral;
+                var value = attached ? Tail(word, position + 1) : !optional && index < arguments.Count ? arguments[index++] : null;
+                options.Add(new(flag, value, index));
+                break;
+            }
         }
-        Continue(scope, node, arguments.Skip(index).ToArray(), source);
+        operands = [.. others, .. arguments.Skip(index)];
+        return options;
+
+        static ShellWord Tail(ShellWord word, int characters) =>
+            word.Literal is { } literal ? ShellWord.FromLiteral(literal[characters..]) : Strip(word, characters);
     }
 
-    private static bool IsVariableName(string text) =>
-        text.Length > 0 && (char.IsAsciiLetter(text[0]) || text[0] == '_')
-        && text.All(character => char.IsAsciiLetterOrDigit(character) || character == '_');
+    /// <summary>The words after the leading options (<see cref="ReadOptions"/>).</summary>
+    private static ShellWord[] SkipOptions(IReadOnlyList<ShellWord> arguments, string[] valued)
+    {
+        ReadOptions(arguments, valued, out var operands);
+        return operands;
+    }
 
-    private void UnwrapSudo(Scope scope, int node, IReadOnlyList<ShellWord> arguments, string source)
+    /// <summary>Skips the NAME=value words before the command env or sudo runs, checking each like an assignment.</summary>
+    private ShellWord[] SkipAssignments(Scope scope, ShellWord[] words, string source)
+    {
+        var count = 0;
+        for (; count < words.Length && words[count].Parts.Any(part => !part.Dynamic && part.Text.Contains('=')); count++)
+            if (words[count].Parts is [{ Dynamic: false } head, ..] && head.Text.IndexOf('=') is > 0 and var equals)
+                CheckStartupVariable(scope, head.Text[..equals], source, Strip(words[count], equals + 1));
+        return words[count..];
+    }
+
+    private void UnwrapEnv(Scope scope, IReadOnlyList<ShellWord> arguments, string source)
+    {
+        var options = ReadOptions(arguments, ["-u", "--unset", "-C", "--chdir", "-S", "--split-string", "-a", "--argv0"], out var rest);
+        if (options.FirstOrDefault(option => option.Name is "-S" or "--split-string") is { Value: { } code } split)
+        {
+            // env splits the string into words and runs them with the words that follow it.
+            AnalyzeCode(scope, [code, .. arguments.Skip(split.Next)], source, "env -S",
+                "Run the command directly instead of through env -S.");
+            return;
+        }
+        if (rest is [{ Literal: "-" }, ..]) rest = rest[1..]; // the older spelling of -i
+        Continue(scope, SkipAssignments(scope, rest, source), source);
+    }
+
+    private void UnwrapSudo(Scope scope, IReadOnlyList<ShellWord> arguments, string source)
+    {
+        var options = ReadOptions(arguments,
+            ["-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt", "-C", "--close-from", "-D", "--chdir", "-R", "--chroot",
+             "-r", "--role", "-t", "--type", "-T", "--command-timeout", "-U", "--other-user"], out var rest);
+        rest = SkipAssignments(scope, rest, source);
+        if (!options.Any(option => option.Name is "-s" or "--shell" or "-i" or "--login")) Continue(scope, rest, source);
+        else if (rest.Length > 0)
+            AnalyzeCode(scope, rest, source, "sudo -s/-i command", "Run the command without sudo's shell option.");
+        else InspectShellInput(scope, "sh", source);
+    }
+
+    private void UnwrapSuUser(Scope scope, string command, IReadOnlyList<ShellWord> arguments, string source)
     {
         string[] valued =
         [
-            "-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt", "-C", "--close-from",
-            "-D", "--chdir", "-r", "--role", "-t", "--type", "-T", "--command-timeout", "-U", "--other-user"
+            "-c", "--command", "-C", "--session-command", "-g", "--group", "-G", "--supp-group", "-s", "--shell", "-u", "--user",
+            "-w", "--whitelist-environment"
         ];
-        var count = SkipOptionsCount(arguments, valued);
-        var options = arguments.Take(count).ToArray();
-        var shell = options.Any(word => word.Literal is { } literal && literal.StartsWith('-')
-                        && !literal.StartsWith("--", StringComparison.Ordinal) && literal.AsSpan(1).IndexOfAny("is") >= 0)
-                    || options.Any(word => word.Literal is "--shell" or "--login");
-        var rest = arguments.Skip(count).ToArray();
-        if (shell && rest.Length > 0)
-            AnalyzeCode(scope, rest, source, "sudo -s/-i command",
-                "Run the command without sudo's shell option.");
-        else
-            Continue(scope, node, rest, source);
-    }
-
-    /// <summary>The value of a <c>-c</c>/<c>--command</c> option (a command string), or null.</summary>
-    private static ShellWord? CommandStringOption(IReadOnlyList<ShellWord> arguments)
-    {
-        for (var index = 0; index < arguments.Count; index++)
+        // runuser -u USER -- command (and su with --user) run the command directly, not a shell.
+        if (ReadOptions(arguments, valued, out var direct).Any(option => option.Name is "-u" or "--user"))
         {
-            var literal = arguments[index].Literal;
-            if (literal is null) continue;
-            if (literal.StartsWith("--command=", StringComparison.Ordinal))
-                return ShellWord.FromLiteral(literal["--command=".Length..]);
-            // -c or a short cluster ending in -c (su/script accept -qc) takes the next word.
-            if ((literal == "--command"
-                 || (literal.Length >= 2 && literal[0] == '-' && !literal.StartsWith("--", StringComparison.Ordinal) && literal[^1] == 'c'))
-                && index + 1 < arguments.Count)
-                return arguments[index + 1];
+            Continue(scope, direct, source);
+            return;
         }
-        return null;
-    }
-
-    private void UnwrapSuUser(Scope scope, int node, string command, IReadOnlyList<ShellWord> arguments, string source)
-    {
-        // -c runs a command string through the target user's shell.
-        if (CommandStringOption(arguments) is { } code)
-        {
+        // Every other form starts the target user's shell: with a command string, or with the words after the user name.
+        var options = ReadOptions(arguments, valued, out var operands, permute: true);
+        if (options.FirstOrDefault(option => option.Name is "-c" or "--command" or "-C" or "--session-command").Value is { } code)
             AnalyzeCode(scope, [code], source, $"{command} -c command",
                 $"Pass the command to {command} as separate words after '--' instead of a -c string.");
-            return;
-        }
-        // runuser -u USER -- command (and su with --user) run the command directly, not a shell.
-        if (arguments.Any(word => word.Literal is "-u" or "--user"))
-        {
-            Continue(scope, node, SkipOptions(arguments,
-                ["-u", "--user", "-g", "--group", "-G", "--supp-group", "-s", "--shell"]), source);
-            return;
-        }
-        // Otherwise an interactive login shell starts; it runs no command given on this line.
+        else
+            InspectShell(scope, "sh", operands.SkipWhile(word => word.Literal == "-").Skip(1).ToArray(), source);
     }
 
     private void UnwrapSg(Scope scope, IReadOnlyList<ShellWord> arguments, string source)
     {
-        // sg [-] group [-c command]: only -c carries a command to run; otherwise a shell starts.
-        if (CommandStringOption(arguments) is { } code)
-            AnalyzeCode(scope, [code], source, "sg -c command",
+        // sg [-] group [[-c] command]: without a command it starts a shell.
+        var rest = arguments.Skip(arguments.Count > 0 && arguments[0].Literal is "-" or "-l" ? 2 : 1).ToArray();
+        if (rest.Length > 1 && rest[0].Literal == "-c") rest = rest[1..];
+        if (rest.Length > 0)
+            AnalyzeCode(scope, [rest[0]], source, "sg -c command",
                 "Pass the command to sg with -c as a literal string, or run it without sg.");
+        else InspectShellInput(scope, "sh", source);
     }
 
     private void UnwrapScript(Scope scope, IReadOnlyList<ShellWord> arguments, string source)
     {
-        // script -c COMMAND logs one command; without -c it logs an interactive shell.
-        if (CommandStringOption(arguments) is { } code)
+        // script -c COMMAND logs one command; without -c it logs a shell.
+        var options = ReadOptions(arguments,
+            ["-c", "--command", "-I", "--log-in", "-O", "--log-out", "-B", "--log-io", "-T", "--log-timing", "-t?", "-m",
+             "--logging-format", "-E", "--echo", "-o", "--output-limit"], out _, permute: true);
+        if (options.FirstOrDefault(option => option.Name is "-c" or "--command").Value is { } code)
             AnalyzeCode(scope, [code], source, "script -c command",
                 "Pass the command to script with -c as a literal string.");
+        else InspectShellInput(scope, "sh", source);
     }
 
-    private void UnwrapParallel(Scope scope, int node, IReadOnlyList<ShellWord> arguments, string source)
+    private void UnwrapParallel(Scope scope, IReadOnlyList<ShellWord> arguments, string source)
     {
         var rest = SkipOptions(arguments,
-            ["-j", "--jobs", "-n", "--max-args", "-N", "-L", "--max-lines", "-S", "--sshlogin", "-I",
-             "--colsep", "-d", "--delimiter", "--results", "--retries", "--timeout"]);
+            ["-a", "--arg-file", "--basefile", "--block", "-C", "--colsep", "-d", "--delimiter", "--delay", "-E", "--env", "--halt", "-I",
+             "-j", "--jobs", "--joblog", "-L", "--load", "--memfree", "-n", "--max-args", "-N", "--max-replace-args", "--nice", "-P",
+             "--max-procs", "--recend", "--recstart", "--results", "--retries", "--return", "-s", "--max-chars", "-S", "--sshlogin",
+             "--slf", "--sshloginfile", "--tagstring", "--tempdir", "--timeout", "--tmpdir", "--wd", "--workdir"]);
         // The command template ends at the first ':::'/'::::' argument source; parallel appends input.
         var template = rest.TakeWhile(word => word.Literal is not (":::" or "::::" or ":::+" or "::::+")).ToArray();
-        var argv = template.Length == 0 ? [ShellWord.FromLiteral("echo")] : template;
-        Continue(scope, node, argv.Append(ShellWord.RuntimeArgument).ToArray(), source, stdinFromRuntime: true);
+        if (template.Length == 0)
+            Opaque(scope, "commands parallel reads from its input", source,
+                "Give parallel a literal command before its input, so the commands it runs can be checked.");
+        // One word is the whole command line, which parallel runs through a shell.
+        else if (template is [{ Literal: { } line }] && line.AsSpan().IndexOfAny(" \t\n;|&") >= 0)
+            AnalyzeCode(scope, [ShellWord.FromLiteral(template[0].WithInput("{}").CodeWithInput ?? line + " \"$@\"")], source, "parallel command",
+                "Write parallel's command literally.");
+        else Continue(scope with { RuntimeInput = true }, AppendInput(template, "{}"), source);
     }
 
-    private void UnwrapXargs(Scope scope, int node, IReadOnlyList<ShellWord> arguments, string source)
+    /// <summary>A command with run-time input in the places marked by <paramref name="token"/>, or after its last word.</summary>
+    private static ShellWord[] AppendInput(ShellWord[] command, string token)
     {
-        var rest = SkipOptions(arguments,
-            ["-a", "--arg-file", "-d", "--delimiter", "-E", "-I", "-L", "--max-lines", "-n", "--max-args",
-             "-P", "--max-procs", "-s", "--max-chars"]);
+        var placed = command.Select(word => word.WithInput(token)).ToArray();
+        return placed.Zip(command).Any(pair => !ReferenceEquals(pair.First, pair.Second)) ? placed : [.. command, ShellWord.RuntimeArgument];
+    }
+
+    private void UnwrapXargs(Scope scope, IReadOnlyList<ShellWord> arguments, string source)
+    {
+        var options = ReadOptions(arguments,
+            ["-a", "--arg-file", "-d", "--delimiter", "-E", "-e?", "-I", "-i?", "-L", "-l?", "-n", "--max-args",
+             "-P", "--max-procs", "--process-slot-var", "-s", "--max-chars"], out var rest);
         // xargs appends input words, and -I substitutes them, at run time.
         var argv = rest.Length == 0 ? [ShellWord.FromLiteral("echo")] : rest;
-        Continue(scope, node, argv.Append(ShellWord.RuntimeArgument).ToArray(), source, stdinFromRuntime: true);
+        var replacement = options.LastOrDefault(option => option.Name is "-I" or "-i" or "--replace");
+        Continue(scope, replacement.Name is null ? [.. argv, ShellWord.RuntimeArgument]
+            : argv.Select(word => word.WithInput(replacement.Value is null ? "{}" : replacement.Value.Literal ?? "")).ToArray(), source);
     }
 
-    private void InspectFind(Scope scope, int node, IReadOnlyList<ShellWord> arguments, string source)
+    private void InspectFind(Scope scope, IReadOnlyList<ShellWord> arguments, string source)
     {
         var starts = new List<ShellWord>();
         var index = 0;
-        while (index < arguments.Count && arguments[index].Literal is { } literal
-               && literal is not ("(" or "!" or ",") && !(literal.Length > 1 && literal[0] == '-'))
+        // Link and debug options precede the start paths.
+        while (index < arguments.Count && arguments[index].Literal is { } option
+               && (option is "-H" or "-L" or "-P" or "-D" || option.StartsWith("-O", StringComparison.Ordinal)))
+            index += option == "-D" ? 2 : 1;
+        while (index < arguments.Count && arguments[index].Literal is not ("(" or "!" or ",")
+               && !(arguments[index].Parts is [{ Dynamic: false } first, ..] && first.Text.StartsWith('-')))
             starts.Add(arguments[index++]);
         if (starts.Count == 0) starts.Add(ShellWord.FromLiteral("."));
         for (; index < arguments.Count; index++)
@@ -1135,44 +1185,39 @@ internal sealed partial class BashCommandAnalyzer
                 {
                     var current = arguments[index];
                     if (current.Literal is ";" or "+") break;
-                    argv.Add(current.Literal == "{}" ? ShellWord.RuntimeArgument : current);
+                    argv.Add(current.WithInput("{}"));
                 }
-                Continue(scope, node, argv, source);
+                Continue(scope, argv, source);
             }
         }
         foreach (var start in starts)
             scope.State.Paths.Add(new(start, PathAccess.Read, "find start path", scope.Origin));
     }
 
-    private void UnwrapFlock(Scope scope, int node, IReadOnlyList<ShellWord> arguments, string source)
+    private void UnwrapFlock(Scope scope, IReadOnlyList<ShellWord> arguments, string source)
     {
-        var index = 0;
-        while (index < arguments.Count && IsOption(arguments[index]))
+        var options = ReadOptions(arguments,
+            ["-E", "--conflict-exit-code", "-w", "--wait", "--timeout", "-c", "--command"], out var rest);
+        if (options.FirstOrDefault(option => option.Name is "-c" or "--command").Value is { } code)
         {
-            var literal = arguments[index].Literal!;
-            if (literal is "-c" or "--command" && index + 1 < arguments.Count)
-            {
-                AnalyzeCode(scope, [arguments[index + 1]], source, "flock -c",
-                    "Pass the command to flock as separate words instead of a string.");
-                return;
-            }
-            index += literal is "-E" or "-w" or "--timeout" or "--conflict-exit-code" ? 2 : 1;
+            AnalyzeCode(scope, [code], source, "flock -c",
+                "Pass the command to flock as separate words instead of a string.");
+            return;
         }
         // flock LOCKFILE [-c STRING | COMMAND ...]; a lone descriptor locks without running.
-        var rest = arguments.Skip(index + 1).ToArray();
+        rest = rest.Skip(1).ToArray();
         if (rest.Length > 1 && rest[0].Literal is "-c" or "--command")
             AnalyzeCode(scope, [rest[1]], source, "flock -c",
                 "Pass the command to flock as separate words instead of a string.");
         else
-            Continue(scope, node, rest, source);
+            Continue(scope, rest, source);
     }
 
-    private void UnwrapWatch(Scope scope, int node, IReadOnlyList<ShellWord> arguments, string source)
+    private void UnwrapWatch(Scope scope, IReadOnlyList<ShellWord> arguments, string source)
     {
-        var direct = arguments.TakeWhile(IsOption).Any(word => word.Literal is "-x" or "--exec");
-        var rest = SkipOptions(arguments, ["-n", "-d", "-q"]);
+        var options = ReadOptions(arguments, ["-n", "--interval", "-q", "--equexit", "-s", "--shotsdir", "-d?"], out var rest);
         if (rest.Length == 0) return;
-        if (direct) Continue(scope, node, rest, source);
+        if (options.Any(option => option.Name is "-x" or "--exec")) Continue(scope, rest, source);
         else AnalyzeCode(scope, rest, source, "watch command",
             "Pass the command to watch with -x as separate words.");
     }
@@ -1182,7 +1227,7 @@ internal sealed partial class BashCommandAnalyzer
     {
         if (words.Count == 0) return;
         words = words.SelectMany(word => word.Resolved ?? [word]).ToArray();
-        if (words.Any(word => !word.IsLiteral))
+        if (words.Any(word => !word.IsLiteral && word.CodeWithInput is null))
         {
             Opaque(scope, construct + " of text computed at run time", source, suggestion);
             return;
@@ -1193,11 +1238,12 @@ internal sealed partial class BashCommandAnalyzer
                 $"Shell code nested more than {MaxDepth} levels deep (bash -c, eval, scripts) cannot be analysed. Flatten it into one script.");
             return;
         }
-        var code = string.Join(' ', words.Select(word => word.Literal));
-        AnalyzeSource(Encoding.UTF8.GetBytes(code), $"{construct} in {scope.Origin}", scope.Depth + 1, scope.State);
+        var code = string.Join(' ', words.Select(word => word.CodeWithInput ?? word.Literal));
+        AnalyzeSource(Encoding.UTF8.GetBytes(code), $"{construct} in {scope.Origin}", scope.Depth + 1, scope.State,
+            runtimeInput: HasRuntimeInput(scope));
     }
 
-    private void InspectShell(Scope scope, int node, string shell, IReadOnlyList<ShellWord> arguments, string source, bool stdinFromRuntime)
+    private void InspectShell(Scope scope, string shell, IReadOnlyList<ShellWord> arguments, string source)
     {
         var index = 0;
         var commandString = false;
@@ -1226,7 +1272,7 @@ internal sealed partial class BashCommandAnalyzer
             }
             var flags = literal.AsSpan(1);
             if (literal[0] == '-' && flags.Contains('c')) commandString = true;
-            if (literal[0] == '-' && (flags.Contains('s') || flags.Contains('i'))) readStdin = true;
+            if (literal[0] == '-' && flags.Contains('s')) readStdin = true;
             interactive |= literal[0] == '-' && flags.Contains('i');
             login |= literal[0] == '-' && flags.Contains('l');
             // -o/-O (and +o/+O) take the next word as an option name.
@@ -1247,7 +1293,7 @@ internal sealed partial class BashCommandAnalyzer
                     .Select(name => ShellWord.FromLiteral(".home/" + name)));
             if (interactive && !noRc && shell == "bash") startup.Add(rcFile ?? ShellWord.FromLiteral(".home/.bashrc"));
             foreach (var file in startup)
-                InspectScriptAt(scope, file, source, $"{shell} startup file", null, requireShellInterpreter: true);
+                InspectScriptAt(scope, [file], source, $"{shell} startup file", null, requireShellInterpreter: true);
         }
         var operands = arguments.Skip(index).ToArray();
         if (commandString)
@@ -1262,21 +1308,22 @@ internal sealed partial class BashCommandAnalyzer
             InspectScript(scope, operands[0], source, $"{shell} script", operands.Skip(1).ToArray());
             return;
         }
-        InspectShellInput(scope, node, shell, source, stdinFromRuntime);
+        InspectShellInput(scope, shell, source);
     }
 
     /// <summary>A shell that reads its commands from standard input.</summary>
-    private void InspectShellInput(Scope scope, int node, string shell, string source, bool stdinFromRuntime)
+    private void InspectShellInput(Scope scope, string shell, string source)
     {
         var tree = scope.Tree;
-        foreach (var redirect in StdinRedirects(tree, node))
+        var (input, runtime) = StandardInput(scope, scope.Command);
+        if (input is { } redirect)
         {
             switch (tree.Kind(redirect))
             {
                 case "herestring_redirect":
                     {
                         var value = tree.NamedChildren(redirect).LastOrDefault();
-                        if (value == 0 || tree.Kind(value) is "file_descriptor") break; // 0 (the root) means none.
+                        if (value == 0 || tree.Kind(value) is "file_descriptor") return; // 0 (the root) means none.
                         AnalyzeCode(scope, [EvaluateWord(tree, value)], source, $"{shell} here-string",
                             $"Write the here-string literally, or pass the commands to {shell} -c.");
                         return;
@@ -1303,48 +1350,70 @@ internal sealed partial class BashCommandAnalyzer
                             scope.Depth + 1, scope.State);
                         return;
                     }
-                case "file_redirect":
+                default:
+                    if (IsEmptyInput(tree, redirect)) return;
                     Opaque(scope, $"{shell} reading commands from a file", source,
                         $"Run the file as a script ({shell} <file>) so it can be inspected.");
                     return;
             }
         }
-        if (stdinFromRuntime || IsPipedInput(tree, node))
+        if (runtime)
             Opaque(scope, $"commands piped into {shell}", source,
                 $"Do not pipe text into {shell}. Write the commands to a workspace script and run it with {shell} <script>, or pass a literal string to {shell} -c.");
     }
 
-    private static IEnumerable<int> StdinRedirects(BashSyntaxTree tree, int command)
+    /// <summary>
+    /// What a command reads as its standard input: the redirect that sets it (its own, or of a statement around it),
+    /// run-time text (a pipe, or what this text itself inherits), or neither.
+    /// </summary>
+    private static (int? Redirect, bool Runtime) StandardInput(Scope scope, int command)
     {
-        foreach (var child in tree.Children(command))
-            if (tree.Field(child) == "redirect" && IsStdinRedirect(tree, child)) yield return child;
-        var parent = tree.Parent(command);
-        if (parent >= 0 && tree.Kind(parent) == "redirected_statement")
-            foreach (var child in tree.Children(parent))
-                if (tree.Field(child) == "redirect" && IsStdinRedirect(tree, child)) yield return child;
+        var tree = scope.Tree;
+        if (StdinRedirect(tree, command) is { } own) return (own, false);
+        for (int current = command, parent = tree.Parent(current); parent >= 0; current = parent, parent = tree.Parent(current))
+            switch (tree.Kind(parent))
+            {
+                case "redirected_statement" when tree.Field(current) == "body" && StdinRedirect(tree, parent) is { } around:
+                    return (around, false);
+                // The pipe after a here-document's delimiter (cat <<EOF | bash) is a pipeline that starts with the bar.
+                case "pipeline" when tree.NamedChildren(parent).First() != current || !tree.IsNamed(tree.Children(parent).First()):
+                case "process_substitution" when tree.Text(parent).StartsWith('>'):
+                    return (null, true);
+                // Any call of the function can give it an input, also one that names it by a variable.
+                case "function_definition":
+                    return StdinRedirect(tree, parent) is { } defined ? (defined, false) : (null, true);
+            }
+        return (null, scope.RuntimeInput);
     }
 
-    private static bool IsStdinRedirect(BashSyntaxTree tree, int redirect)
+    /// <summary>Whether code the command runs reads run-time text when it reads standard input.</summary>
+    private static bool HasRuntimeInput(Scope scope)
     {
-        var kind = tree.Kind(redirect);
-        if (kind is "herestring_redirect" or "heredoc_redirect") return true;
-        if (kind != "file_redirect") return false;
-        var descriptor = tree.ChildByField(redirect, "descriptor");
-        if (descriptor is not null && tree.Text(descriptor.Value) != "0") return false;
-        return tree.Children(redirect).Any(child => !tree.IsNamed(child) && tree.Text(child) == "<");
+        var (redirect, runtime) = StandardInput(scope, scope.Command);
+        return redirect is { } input ? !IsEmptyInput(scope.Tree, input) : runtime;
     }
 
-    private static bool IsPipedInput(BashSyntaxTree tree, int command)
+    /// <summary>The last redirect of standard input among a node's redirects, which is the one in effect.</summary>
+    private static int? StdinRedirect(BashSyntaxTree tree, int node)
     {
-        var current = command;
-        var parent = tree.Parent(current);
-        if (parent >= 0 && tree.Kind(parent) == "redirected_statement")
+        int? last = null;
+        foreach (var child in tree.Children(node))
         {
-            current = parent;
-            parent = tree.Parent(current);
+            if (tree.Field(child) != "redirect") continue;
+            if (tree.Kind(child) is "herestring_redirect" or "heredoc_redirect"
+                || tree.Kind(child) == "file_redirect"
+                && (tree.ChildByField(child, "descriptor") is not { } descriptor || tree.Text(descriptor) == "0")
+                && tree.Children(child).Any(token => !tree.IsNamed(token) && tree.Text(token) is "<" or "<&" or "<&-"))
+                last = child;
+            // A redirect after a here-document's delimiter is part of the here-document's node.
+            if (tree.Kind(child) == "heredoc_redirect" && StdinRedirect(tree, child) is { } after) last = after;
         }
-        return parent >= 0 && tree.Kind(parent) == "pipeline" && tree.NamedChildren(parent).First() != current;
+        return last;
     }
+
+    /// <summary>A closed input (<c>&lt;&amp;-</c>) or /dev/null.</summary>
+    private static bool IsEmptyInput(BashSyntaxTree tree, int redirect) => tree.Kind(redirect) == "file_redirect"
+        && (tree.ChildByField(redirect, "destination") is not { } destination || tree.Text(destination) is "/dev/null" or "-");
 
     /// <summary>
     /// Reads and analyses a workspace script named by <paramref name="path"/>. After a cd/pushd in
@@ -1356,10 +1425,11 @@ internal sealed partial class BashCommandAnalyzer
     {
         if (path.Resolved is [var resolvedPath]) path = resolvedPath;
         var state = scope.State;
+        if (state.Scripts > MaxScripts) return; // Refused for the limit already.
         if (path.Literal is not { } literal || literal.StartsWith('/') || literal.StartsWith('~')
             || state.DirectoryChanges.Count == 0 && !state.ComputedDirectoryChange)
         {
-            InspectScriptAt(scope, path, source, construct, arguments, requireShellInterpreter);
+            InspectScriptAt(scope, [path], source, construct, arguments, requireShellInterpreter);
             return;
         }
         if (state.ComputedDirectoryChange)
@@ -1368,24 +1438,47 @@ internal sealed partial class BashCommandAnalyzer
                 $"'{literal}' is run after cd to a directory only known at run time, so which file runs cannot be inspected. Run it by its path from the workspace root.");
             return;
         }
-        foreach (var directory in state.DirectoryChanges.ToArray().Prepend(""))
-            InspectScriptAt(scope, directory.Length == 0 ? path : ShellWord.FromLiteral(directory + "/" + literal),
-                source, construct, arguments, requireShellInterpreter);
+        InspectScriptAt(scope, [path, .. state.DirectoryChanges.Select(directory => ShellWord.FromLiteral(directory + "/" + literal))],
+            source, construct, arguments, requireShellInterpreter);
     }
 
-    private void InspectScriptAt(Scope scope, ShellWord path, string source, string construct,
+    /// <param name="candidates">The files the path may name (after a cd, one per directory); each that exists is analysed.</param>
+    private void InspectScriptAt(Scope scope, IReadOnlyList<ShellWord> candidates, string source, string construct,
         IReadOnlyList<ShellWord>? arguments, bool requireShellInterpreter)
     {
         // A script's $@ is bound when its invocation's words are all known (count and bounds).
         if (arguments is not null && (arguments.Count > MaxPositionalWords || arguments.Any(word => word.UnknownWordCount))) arguments = null;
+        var missing = new List<string>();
+        foreach (var candidate in candidates)
+        {
+            if (scope.State.Scripts > MaxScripts) return;
+            if (!ScriptExists(scope, candidate, source, construct, arguments, requireShellInterpreter, out var resolved)) missing.Add(resolved);
+        }
+        // A program run by path that does not exist yet is built or installed by this command (a compiler, npm ci) or
+        // fails; a shell's script operand has to exist.
+        if (missing.Count == candidates.Count && !requireShellInterpreter)
+            Opaque(scope, construct + " not found", source,
+                $"'{missing[0]}' does not exist in the workspace yet, so the shell code it would run cannot be inspected (a relative path is resolved from the workspace root and from the directories of literal cd commands). Create the file in one call, then run it in a later call by its path from the workspace root.");
+        else foreach (var path in missing) scope.State.ProgramFiles.Add((path, false, WrittenAndRun(scope, path, source, construct)));
+    }
+
+    private static ShellOpaqueConstruct WrittenAndRun(Scope scope, string path, string source, string construct) =>
+        new(construct + " created by the same command", TextBounds.BoundDiagnostic(source, 300),
+            $"'{path}' is written and run in one command, so it cannot be inspected first. Write it in one call and run it in a later call.",
+            scope.Origin);
+
+    /// <summary>Analyses one script file. False when it does not exist; anything else that hides it is recorded as opaque.</summary>
+    private bool ScriptExists(Scope scope, ShellWord path, string source, string construct,
+        IReadOnlyList<ShellWord>? arguments, bool requireShellInterpreter, out string resolved)
+    {
+        resolved = "";
         if (path.Literal is not { } literal)
         {
             Opaque(scope, construct + " path computed at run time", source,
                 $"Name the script by a literal workspace path (for example 'bash scripts/build.sh') so it can be inspected.");
-            return;
+            return true;
         }
-        var resolved = ResolveScriptPath(literal, out var outsideKind);
-        if (resolved is null)
+        if (ResolveScriptPath(literal, out var outsideKind) is not { } file)
         {
             if (outsideKind == ScriptLocation.WritableTemporary)
                 Opaque(scope, construct + " outside the workspace", source,
@@ -1396,63 +1489,74 @@ internal sealed partial class BashCommandAnalyzer
                 // working directory), so what would run cannot be inspected.
                 Opaque(scope, construct + " through a /dev or /proc path", source,
                     $"'{literal}' names a /dev or /proc path, which aliases runtime input or another location and cannot be inspected. Run a literal workspace script instead.");
-            return; // System files (for example /usr/bin tools) are part of the image, not agent-written code.
+            return true; // System files (for example /usr/bin tools) are part of the image, not agent-written code.
         }
+        resolved = file;
         if (_scripts is null)
         {
             Opaque(scope, construct + " without a workspace", source,
                 "Scripts can only be inspected when the command runs in a workspace.");
-            return;
+            return true;
         }
         var state = scope.State;
-        if (!state.ScriptsSeen.Add(resolved)) return;
-        if (++state.Scripts > MaxScripts)
+        // Another call of a script that uses its parameters runs other commands; a script that runs itself does not get
+        // that far (the first call's analysis covers its text).
+        var call = arguments is null ? "" : string.Join('\0', arguments.Select(word => word.Literal ?? "$" + word.Source).Prepend(""));
+        if (state.ScriptsSeen.TryGetValue(file, out var calls))
         {
-            Opaque(scope, "script count limit", source, $"More than {MaxScripts} scripts would run. Combine them.");
-            return;
+            if (calls is null || state.ActiveScripts.Contains(file) || !calls.Add(call)) return true;
+        }
+        else
+        {
+            state.ScriptsSeen.Add(file, null);
+            if (++state.Scripts > MaxScripts)
+            {
+                Opaque(scope, "script count limit", source, $"More than {MaxScripts} scripts would run. Combine them.");
+                return true;
+            }
         }
         if (scope.Depth + 1 > MaxDepth)
         {
             Opaque(scope, "nesting limit", source,
                 $"Scripts nested more than {MaxDepth} levels deep cannot be analysed. Flatten them.");
-            return;
+            return true;
         }
-        var read = _scripts.Read(resolved, MaxScriptBytes);
+        var read = _scripts.Read(file, MaxScriptBytes);
         switch (read.Status)
         {
-            case ShellScriptReadStatus.NotFound when requireShellInterpreter:
-                // A program run by path that does not exist yet is built or installed by this
-                // command (a compiler, npm ci) or fails. It is opaque only when this command
-                // itself writes that file, which would make writing a script a way around rules.
-                scope.State.MissingPrograms.Add((resolved, new(construct + " created by the same command",
-                    TextBounds.BoundDiagnostic(source, 300),
-                    $"'{resolved}' is written and run in one command, so it cannot be inspected first. Write it in one call and run it in a later call.",
-                    scope.Origin)));
-                return;
             case ShellScriptReadStatus.NotFound:
-                Opaque(scope, construct + " not found", source,
-                    $"'{resolved}' does not exist in the workspace yet, so the shell code it would run cannot be inspected (paths are resolved from the workspace root; cd is not followed). Create the file in one call, then run it in a later call by its path from the workspace root.");
-                return;
+                return false;
             case ShellScriptReadStatus.OutsideRoot:
                 if (WritableTemporaryRoots.Any(root => read.Target == root || read.Target!.StartsWith(root + "/", StringComparison.Ordinal)))
                     Opaque(scope, construct + " outside the workspace", source,
-                        $"'{resolved}' links to '{read.Target}' in a temporary directory, which cannot be inspected. Keep scripts inside the workspace.");
-                return;
+                        $"'{file}' links to '{read.Target}' in a temporary directory, which cannot be inspected. Keep scripts inside the workspace.");
+                return true;
             case ShellScriptReadStatus.TooLarge when requireShellInterpreter && read.Content is { } prefix && !IsShellScript(prefix):
-                return; // A program run by path that is not shell (a built binary, a Python script) is not analysed.
+                return true; // A program run by path that is not shell (a built binary, a Python script) is not analysed.
             case ShellScriptReadStatus.TooLarge:
                 Opaque(scope, construct + " too large to inspect", source,
-                    $"'{resolved}' exceeds {MaxScriptBytes / 1024} KiB. Split it into smaller scripts.");
-                return;
+                    $"'{file}' exceeds {MaxScriptBytes / 1024} KiB. Split it into smaller scripts.");
+                return true;
             case ShellScriptReadStatus.Unreadable:
                 Opaque(scope, construct + " unreadable", source,
-                    $"'{resolved}' could not be read for inspection ({read.Error}). Symbolic links are not followed; run the target file by its own path.");
-                return;
+                    $"'{file}' could not be read for inspection ({read.Error}). Symbolic links are not followed; run the target file by its own path.");
+                return true;
         }
         var content = read.Content!;
-        if (requireShellInterpreter && !IsShellScript(content)) return;
-        AnalyzeSource(content, $"{construct} '{resolved}'", scope.Depth + 1, state, arguments);
+        if (requireShellInterpreter && !IsShellScript(content)) return true;
+        if (calls is null)
+        {
+            state.ProgramFiles.Add((file, true, WrittenAndRun(scope, file, source, construct)));
+            if (PositionalReference().IsMatch(Encoding.UTF8.GetString(content))) state.ScriptsSeen[file] = new(StringComparer.Ordinal) { call };
+        }
+        state.ActiveScripts.Add(file);
+        AnalyzeSource(content, $"{construct} '{file}'", scope.Depth + 1, state, arguments, HasRuntimeInput(scope));
+        state.ActiveScripts.Remove(file);
+        return true;
     }
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"\$\{?[#!]?[@*0-9]", System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
+    private static partial System.Text.RegularExpressions.Regex PositionalReference();
 
     private enum ScriptLocation { Workspace, WritableTemporary, System, RuntimeOrAlias }
 
@@ -1563,11 +1667,15 @@ internal sealed partial class BashCommandAnalyzer
             }
             return;
         }
+        if (command is "cp" or "install" or "ln" or "mv")
+        {
+            CollectCopyPaths(scope, command, arguments);
+            return;
+        }
         var operands = new List<ShellWord>();
         var explicitPattern = false;
         var inPlace = false;
         var optionsEnded = false;
-        ShellWord? targetDirectory = null;
         for (var index = 0; index < arguments.Count; index++)
         {
             var word = arguments[index];
@@ -1591,8 +1699,6 @@ internal sealed partial class BashCommandAnalyzer
                 if (command == "sed" && (literal == "--in-place" || literal.StartsWith("--in-place=", StringComparison.Ordinal)
                     || !literal.StartsWith("--", StringComparison.Ordinal) && literal.Contains('i')))
                     inPlace = true;
-                if (command is "cp" or "mv" or "ln" or "install" && literal is "-t" or "--target-directory" && index + 1 < arguments.Count)
-                    targetDirectory = arguments[++index];
                 if (literal is "-f" && command is "grep" or "egrep" or "fgrep" or "rg" or "awk" or "gawk" or "mawk" or "sed"
                     && index + 1 < arguments.Count)
                     scope.State.Paths.Add(new(arguments[++index], PathAccess.Read, $"{command} {literal}", scope.Origin));
@@ -1611,20 +1717,28 @@ internal sealed partial class BashCommandAnalyzer
             foreach (var operand in operands) Add(operand, PathAccess.Write);
         else if (ModeThenWriteOperands.Contains(command))
             foreach (var operand in operands.Skip(1)) Add(operand, PathAccess.Write);
-        else if (command is "cp" or "install" or "ln" or "mv")
+    }
+
+    // The last operand, or -t DIRECTORY, is written; the others are read, and mv also removes them.
+    private static void CollectCopyPaths(Scope scope, string command, IReadOnlyList<ShellWord> arguments)
+    {
+        string[] valued = ["-t", "--target-directory", "-S", "--suffix"];
+        if (command == "install") valued = [.. valued, "-g", "--group", "-m", "--mode", "-o", "--owner"];
+        var target = ReadOptions(arguments, valued, out var sources, permute: true)
+            .LastOrDefault(option => option.Name is "-t" or "--target-directory").Value;
+        if (target is null)
         {
-            var sourceAccess = command == "mv" ? PathAccess.ReadWrite : PathAccess.Read;
-            if (targetDirectory is not null)
-            {
-                foreach (var operand in operands) Add(operand, sourceAccess);
-                Add(targetDirectory, PathAccess.Write);
-            }
-            else if (operands.Count > 0)
-            {
-                foreach (var operand in operands.Take(operands.Count - 1)) Add(operand, sourceAccess);
-                Add(operands[^1], PathAccess.Write);
-            }
+            if (sources.Length == 0) return;
+            target = sources[^1];
+            sources = sources[..^1];
         }
+        foreach (var file in sources)
+        {
+            scope.State.Paths.Add(new(file, command == "mv" ? PathAccess.ReadWrite : PathAccess.Read, command, scope.Origin));
+            if (target.Literal is { } directory && file.Literal?.TrimEnd('/') is { } from)
+                scope.State.PlacedFiles.Add(directory + "/" + from[(from.LastIndexOf('/') + 1)..]);
+        }
+        scope.State.Paths.Add(new(target, PathAccess.Write, command, scope.Origin));
     }
 
     private static ShellWord Strip(ShellWord word, int characters)
@@ -1788,84 +1902,89 @@ internal sealed partial class BashCommandAnalyzer
         return builder.ToString();
     }
 
+    /// <summary>
+    /// $'…' as bash reads it: <c>\nnn</c> and <c>\x</c> each name one byte of UTF-8 text (<c>\547</c> is
+    /// <c>g</c>), and an escape for NUL ends the string.
+    /// </summary>
     private static string DecodeAnsiC(string text)
     {
-        var builder = new StringBuilder(text.Length);
+        var bytes = new List<byte>(text.Length);
         for (var index = 0; index < text.Length; index++)
         {
-            if (text[index] != '\\' || index + 1 >= text.Length)
+            var escape = text.IndexOf('\\', index);
+            if (escape < 0 || escape + 1 >= text.Length)
             {
-                builder.Append(text[index]);
-                continue;
+                Append(text[index..]);
+                break;
             }
-            var next = text[++index];
+            Append(text[index..escape]);
+            index = escape + 1;
+            var next = text[index];
+            var start = bytes.Count;
             switch (next)
             {
-                case 'n': builder.Append('\n'); break;
-                case 't': builder.Append('\t'); break;
-                case 'r': builder.Append('\r'); break;
-                case 'a': builder.Append('\a'); break;
-                case 'b': builder.Append('\b'); break;
-                case 'e' or 'E': builder.Append('\u001b'); break;
-                case 'f': builder.Append('\f'); break;
-                case 'v': builder.Append('\v'); break;
+                case 'n': bytes.Add((byte)'\n'); break;
+                case 't': bytes.Add((byte)'\t'); break;
+                case 'r': bytes.Add((byte)'\r'); break;
+                case 'a': bytes.Add((byte)'\a'); break;
+                case 'b': bytes.Add((byte)'\b'); break;
+                case 'e' or 'E': bytes.Add(0x1b); break;
+                case 'f': bytes.Add((byte)'\f'); break;
+                case 'v': bytes.Add((byte)'\v'); break;
                 case 'x':
                     {
-                        var digits = 0;
-                        var value = 0;
-                        while (digits < 2 && index + 1 < text.Length && char.IsAsciiHexDigit(text[index + 1]))
-                        {
-                            value = value * 16 + Convert.ToInt32(text[++index].ToString(), 16);
-                            digits++;
-                        }
-                        builder.Append(digits == 0 ? "\\x" : ((char)value).ToString());
+                        // \x{…} takes any number of digits; the closing brace may be missing.
+                        var braced = index + 1 < text.Length && text[index + 1] == '{';
+                        if (braced) index++;
+                        var value = Digits(16, braced ? int.MaxValue : 2, out var digits);
+                        if (braced && index + 1 < text.Length && text[index + 1] == '}') index++;
+                        if (digits == 0 && !braced) Append("\\x");
+                        else bytes.Add((byte)value);
                         break;
                     }
                 case >= '0' and <= '7':
-                    {
-                        var value = next - '0';
-                        var digits = 1;
-                        while (digits < 3 && index + 1 < text.Length && text[index + 1] is >= '0' and <= '7')
-                        {
-                            value = value * 8 + (text[++index] - '0');
-                            digits++;
-                        }
-                        builder.Append((char)value);
-                        break;
-                    }
+                    index--;
+                    bytes.Add((byte)Digits(8, 3, out _));
+                    break;
                 case 'u' or 'U':
                     {
-                        var max = next == 'u' ? 4 : 8;
-                        var digits = 0;
-                        var value = 0L;
-                        while (digits < max && index + 1 < text.Length && char.IsAsciiHexDigit(text[index + 1]))
-                        {
-                            value = value * 16 + Convert.ToInt32(text[++index].ToString(), 16);
-                            digits++;
-                        }
-                        // bash emits the code point in the locale encoding (UTF-8 here); an invalid
-                        // scalar value stays as the escape so a spelled-out name does not falsely match.
-                        if (digits == 0 || value > 0x10FFFF || value is >= 0xD800 and <= 0xDFFF)
-                            builder.Append('\\').Append(next);
-                        else
-                            builder.Append(char.ConvertFromUtf32((int)value));
+                        var value = Digits(16, next == 'u' ? 4 : 8, out var digits);
+                        // An invalid scalar value stays as the escape so a spelled-out name does not falsely match.
+                        Append(digits == 0 || !Rune.IsValid(value) ? "\\" + next : new Rune(value).ToString());
                         break;
                     }
                 case 'c':
-                    // \cX is the control character for X: toggle bit 6 of the upper-cased letter
-                    // (\c? is DEL). A lone trailing \c keeps the backslash.
+                    // \cX is the control character for X (\c? is DEL, \c\\ takes both backslashes). A lone trailing \c stays.
                     if (index + 1 < text.Length)
                     {
-                        var control = char.ToUpperInvariant(text[++index]);
-                        builder.Append((char)(control == '?' ? 0x7F : control ^ 0x40));
+                        var control = text[++index];
+                        if (control == '\\' && index + 1 < text.Length && text[index + 1] == '\\') index++;
+                        bytes.Add((byte)(control == '?' ? 0x7f : char.ToUpperInvariant(control) & 0x1f));
                     }
-                    else builder.Append("\\c");
+                    else Append("\\c");
                     break;
                 default:
-                    builder.Append(next is '\\' or '\'' or '"' or '?' ? next.ToString() : "\\" + next);
+                    Append(next is '\\' or '\'' or '"' or '?' ? next.ToString() : "\\" + next);
                     break;
             }
+            if (bytes.Count > start && bytes[start] == 0)
+            {
+                bytes.RemoveRange(start, bytes.Count - start);
+                break;
+            }
+
+            // The value of the digits after index, which it moves to the last of them; the low 32 bits are kept.
+            uint Digits(uint radix, int most, out int count)
+            {
+                var value = 0u;
+                for (count = 0; count < most && index + 1 < text.Length && char.IsAsciiHexDigit(text[index + 1])
+                    && Convert.ToUInt32(text[index + 1].ToString(), 16) is var digit && digit < radix; count++, index++)
+                    value = unchecked(value * radix + digit);
+                return value;
+            }
         }
-        return builder.ToString();
+        return Encoding.UTF8.GetString([.. bytes]);
+
+        void Append(string literal) => bytes.AddRange(Encoding.UTF8.GetBytes(literal));
     }
 }
