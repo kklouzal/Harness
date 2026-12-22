@@ -322,9 +322,9 @@ This site moved off the Harness-managed Ingress on 2026-11-04, and the Ingress m
 
 ## Build, distribute, and deploy
 
-`sites/home/site.env` records the image each workload runs. The companion proxy runs the same web image with its own configuration. These are recorded image selections, **not** proof that the current source is built or deployed. For an update, select one verified source revision and a corresponding immutable image tag, build all five images from that same checkout, and update the image entries and source commits in `sites/home/site.env` consistently before applying it. Do not label new source with an old release tag merely to reuse these examples.
+`sites/home/site.env` records the image each workload runs. The companion proxy runs the same web image with its own configuration. These are recorded image selections, **not** proof that the current source is built or deployed. For an update, select one release whose five images are all published (`ghcr.io/kklouzal/harness-<role>:<tag>`, the tag being the source commit's first 12 characters; the Release images workflow publishes them for every push to `master` that changes more than documentation), and update the image entries and source commits in `sites/home/site.env` consistently before applying it. Do not label new source with an old release tag merely to reuse these examples.
 
-Use the server Dockerfile’s default `final` stage for the server, its `exec-runtime` and `native-worker` targets for the two containers of an owner Pod, and `web/Dockerfile` for the web image. Save, copy, and import the images with `ctr -n k8s.io images import`; this site uses local image distribution rather than a registry. Verify imports on every eligible node. Exact transfer commands depend on operator access and are intentionally not automated here.
+The nodes pull the images from the registry without a pull secret. Pull them before stopping the server, so the outage does not include the download: the server, `exec-runtime`, `native-worker` and storage-helper images on `k8s-wk-01`, the server image on the rotator's node, and the web image on every node that may run a web proxy. For an unpublished build, use the server Dockerfile’s default `final` stage for the server, its `exec-runtime` and `native-worker` targets for the two containers of an owner Pod, and `web/Dockerfile` for the web image; then save, copy, and import the images with `ctr -n k8s.io images import`, and verify the imports on every eligible node. Exact transfer commands depend on operator access and are intentionally not automated here.
 
 The 2026-10-18 storage cleanup
 removed 1,362 unused image references and six verified import archives,
@@ -478,6 +478,8 @@ Verify schema 52, both application images, channel admission and Chatter before 
 ## Release notes
 
 What each recent rollout applied.
+
+The 2026-12-22 rollout of `ee49b0d4483f` applied every image, the first here from the registry instead of a local import. The schema version stays 58: the server was stopped and a dump taken as a precaution, and the migration only replaces two stored functions and the goal retry triggers. To go back, apply the previous image entries; no database restore is needed.
 
 The 2026-11-04 rollout of `97c7ad051779` applied the companion additions and the server and web Deployments, in the order given under [Native companion](#native-companion), and did not apply the storage helper: its source is unchanged, so its live DaemonSet still retains `d8ea6d9a1e4e`. The 2026-11-02 existing-installation rollout of `65bcd87dc6dc` changes only the server and web Deployments (including the server init and execution containers). All four artifacts are available on all three nodes; the storage-helper source is unchanged, so its live DaemonSet retains `d8ea6d9a1e4e` until a future apply selects the checked-in tag. The rollout preserves all seven current PVC/PV bindings.
 
