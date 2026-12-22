@@ -114,7 +114,15 @@ public sealed partial class SubagentStoreTests
             using (var again = JsonDocument.Parse(await Board(f, betaClaim)))
                 Assert.Equal("No new posts; these are the latest.", again.RootElement.GetProperty("note").GetString());
             using (var thread = JsonDocument.Parse(await Board(f, f.Parent, replyTo: 1)))
+            {
                 Assert.Equal([1, 2], thread.RootElement.GetProperty("posts").EnumerateArray().Select(post => post.GetProperty("n").GetInt32()));
+                Assert.False(thread.RootElement.TryGetProperty("more_in_thread", out _));
+            }
+            // A thread one read cannot hold says how much of it is missing.
+            for (var reply = 0; reply < SubagentStore.MaximumBoardCharacters / SubagentSchema.MaximumMessageCharacters; reply++)
+                await Board(f, f.Parent, new string('x', SubagentSchema.MaximumMessageCharacters), replyTo: 1);
+            using (var thread = JsonDocument.Parse(await Board(f, f.Parent, replyTo: 1)))
+                Assert.Equal((5, 1), (thread.RootElement.GetProperty("posts").GetArrayLength(), thread.RootElement.GetProperty("more_in_thread").GetInt32()));
         });
     }
 
@@ -333,6 +341,25 @@ public sealed partial class SubagentStoreTests
             await f.Store.SettleAsync(f.Parent.OwnerUserId, leaf.Id, f.Token);
             await f.Store.ReconcileAsync(f.Token);
             Assert.Equal(0L, await f.WakeCount(leaf.Id)); // Its parent asked for the end: no report.
+        });
+    }
+
+    // The root's page lists the whole tree, so a change of a nested member that no run worker reports reaches its stream too.
+    [PostgreSqlFact]
+    public async Task ANestedMembersChangesNotifyTheTeamRootsStream()
+    {
+        await WithSettings("max_depth=2", async f =>
+        {
+            var (_, leaf) = await TwoLevels(f);
+            using var root = f.Broadcaster.Subscribe(f.Parent.OwnerUserId, f.Parent.ConversationId)!;
+            await f.Execute("UPDATE subagent_tasks SET created_at=clock_timestamp()-interval '1 day' WHERE id=@leaf", ("leaf", leaf.Id));
+            await f.Store.ReconcileAsync(f.Token);
+            Assert.Equal("cancelled", (await RunAndReason(f, leaf.Id)).Status);
+            Assert.True(root.DurableStateChanges.TryRead(out _));
+            await f.Store.RecordCleanupFailureAsync(f.Parent.OwnerUserId, leaf.Id, f.Token);
+            Assert.True(root.DurableStateChanges.TryRead(out _));
+            await f.Store.SettleAsync(f.Parent.OwnerUserId, leaf.Id, f.Token);
+            Assert.True(root.DurableStateChanges.TryRead(out _));
         });
     }
 
