@@ -57,6 +57,20 @@ public sealed class ChannelVoiceSpeechTests
         Assert.Equal(expected, Streamed(text));
     }
 
+    // A long code block is cut at a space wherever the limit falls, also between the start of the line that closes it and
+    // that line's end: the text after the block is cut into sentences again.
+    [Fact]
+    public void TextAfterALongCodeBlockIsCutIntoSentencesWhereverTheBlockWasCut()
+    {
+        for (var length = 280; length <= 330; length++)
+        {
+            var text = "```\n" + string.Concat(Enumerable.Repeat("call(value); ", 30))[..length] + "\n```\n"
+                + "That block is the first example. Here is what it does for you. It calls the function.";
+            foreach (var pieces in new[] { Whole(text), Streamed(text) })
+                Assert.Equal(["Here is what it does for you.", "It calls the function."], pieces[^2..]);
+        }
+    }
+
     [Fact]
     public void ALongSentenceIsCutAtAClauseOrASpaceAndNothingIsLost()
     {

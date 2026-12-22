@@ -82,11 +82,18 @@ internal sealed class VoiceSpeechSegmenter
         var speakable = false;
         var first = -1;
         int clause = -1, space = -1;
+        var spaceFence = fence;
         for (var index = 0; index < text.Length; index++)
         {
             var character = text[index];
             if (first >= 0 && index - first >= MaximumPieceCharacters)
-                return Forced(text, first, clause, space);
+            {
+                var cut = Forced(text, first, clause, space);
+                // The state at the cut: a fence mark after it is read again with the next piece. A clause mark is never in a fence.
+                if (cut == clause) fence = false;
+                else if (cut == space) fence = spaceFence;
+                return cut;
+            }
             if (char.IsWhiteSpace(character))
             {
                 if (first < 0) continue;
@@ -98,6 +105,7 @@ internal sealed class VoiceSpeechSegmenter
                         return SkipWhiteSpace(text, index);
                 }
                 space = index + 1;
+                spaceFence = fence;
                 continue;
             }
             if (first < 0) first = index;
