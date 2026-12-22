@@ -37,7 +37,7 @@ internal sealed class CronJobRetirementWorker(
                         {
                             deferredInPass |= await store.RecoverRetirementAsync(recovery, stoppingToken) != CronMutationStatus.Succeeded;
                         }
-                        catch (Exception exception) when (CronJobWorker.IsTransient(exception))
+                        catch (Exception exception) when (DatabaseFailure.IsTransient(exception))
                         {
                             deferredInPass = true;
                             LogRetry(exception);
@@ -49,7 +49,7 @@ internal sealed class CronJobRetirementWorker(
                     {
                         attempt = await store.RetireNextOneShotAsync(cursor, passStartedUtc, stoppingToken);
                     }
-                    catch (Exception exception) when (CronJobWorker.IsTransient(exception))
+                    catch (Exception exception) when (DatabaseFailure.IsTransient(exception))
                     {
                         // No job was selected, so this pass ends here as a failed one; the next starts over.
                         attempt = null;

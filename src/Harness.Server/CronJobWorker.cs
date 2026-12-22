@@ -1,5 +1,3 @@
-using Npgsql;
-
 internal sealed class CronJobWorker(
     CronJobStore store,
     CronJobWakeSignal wakeSignal,
@@ -36,7 +34,7 @@ internal sealed class CronJobWorker(
                     foreach (var owner in _unconfirmed.ToArray()) await RepeatCancellationsAsync(owner, stoppingToken);
                     schedule = await store.ReadScheduleAsync(timeProvider.GetUtcNow().UtcDateTime, FallbackInterval, stoppingToken);
                 }
-                catch (Exception exception) when (IsTransient(exception))
+                catch (Exception exception) when (DatabaseFailure.IsTransient(exception))
                 {
                     failed = true;
                     LogRetry(exception);
@@ -46,7 +44,7 @@ internal sealed class CronJobWorker(
                     {
                         progressed |= await SweepOwnerAsync(scheduleOwner, stoppingToken);
                     }
-                    catch (Exception exception) when (IsTransient(exception))
+                    catch (Exception exception) when (DatabaseFailure.IsTransient(exception))
                     {
                         failed = true;
                         _unconfirmed.Add(scheduleOwner);
@@ -106,8 +104,6 @@ internal sealed class CronJobWorker(
         cancellationCoordinator.Cancel(run);
         deltaBroadcaster.NotifyDurableStateChanged(owner, conversation);
     }
-
-    internal static bool IsTransient(Exception exception) => exception is NpgsqlException { IsTransient: true } or TimeoutException;
 
     private void LogRetry(Exception exception)
     {

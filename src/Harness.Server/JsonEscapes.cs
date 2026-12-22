@@ -6,7 +6,7 @@ using System.Text.Json;
 /// JSON text from programs whose strings are UTF-16 (Node's language servers, linters and MCP servers) can escape half of a
 /// surrogate pair: text cut inside an emoji is written as <c>\ud83d</c>. System.Text.Json parses the document and then
 /// throws <see cref="InvalidOperationException"/> when that string is read, which would lose the whole reply over one
-/// character. <see cref="RepairSurrogates"/> runs before the parser at those boundaries.
+/// character. <see cref="RepairSurrogates(Span{byte}, bool)"/> runs before the parser at those boundaries.
 /// </summary>
 internal static class JsonEscapes
 {
@@ -56,18 +56,20 @@ internal static class JsonEscapes
         return json.Length;
     }
 
+    /// <summary>The JSON text with every escape of an unpaired surrogate as <c>\ufffd</c>.</summary>
+    internal static string RepairSurrogates(string json)
+    {
+        if (!json.Contains("\\u", StringComparison.Ordinal)) return json;
+        var bytes = Encoding.UTF8.GetBytes(json);
+        RepairSurrogates(bytes.AsSpan());
+        return Encoding.UTF8.GetString(bytes);
+    }
+
     /// <summary>
     /// Whether some name or string of the JSON text cannot be read, which <see cref="JsonDocument"/> reports only by throwing
     /// when it is.
     /// </summary>
-    internal static bool HasUnpairedSurrogate(string json)
-    {
-        if (!json.Contains("\\u", StringComparison.Ordinal)) return false;
-        var bytes = Encoding.UTF8.GetBytes(json);
-        var repaired = (byte[])bytes.Clone();
-        RepairSurrogates(repaired);
-        return !repaired.AsSpan().SequenceEqual(bytes);
-    }
+    internal static bool HasUnpairedSurrogate(string json) => RepairSurrogates(json) != json;
 
     // The code unit of a \uXXXX escape; null for anything else, which the parser reports.
     private static char? Unit(ReadOnlySpan<byte> escape) =>

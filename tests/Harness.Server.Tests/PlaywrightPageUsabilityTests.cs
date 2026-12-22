@@ -70,7 +70,7 @@ public sealed class PlaywrightPageUsabilityTests : IDisposable
         var failed = PlaywrightPageRunner.Interpret("click", "default", "conversation-0123", 1, """{"isError":true,"error":"No \ude00\ud83d button"}""", "");
         Assert.Equal("No \uFFFD\uFFFD button", failed.Error);
         const string intact = """{"a":"\\\\","b":"\u00e9 \ud83d\ude00"}""";
-        Assert.Same(intact, PlaywrightPageRunner.RepairUnpairedSurrogates(intact));
+        Assert.Equal(intact, JsonEscapes.RepairSurrogates(intact));
     }
 
     [Theory]

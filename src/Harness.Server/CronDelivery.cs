@@ -329,7 +329,7 @@ internal sealed class CronDeliveryWorker(
                 {
                     owners = await delivery.OwnersAsync(stoppingToken);
                 }
-                catch (Exception failure) when (CronJobWorker.IsTransient(failure))
+                catch (Exception failure) when (DatabaseFailure.IsTransient(failure))
                 {
                     if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(failure, "Scheduled-job delivery storage is unavailable; it is retried");
                 }

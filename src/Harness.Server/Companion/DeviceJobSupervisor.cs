@@ -253,7 +253,7 @@ internal sealed class DeviceJobSupervisor(
     {
         try { await FollowAsync(job, hostToken); }
         catch (OperationCanceledException) when (hostToken.IsCancellationRequested) { }
-        catch (Exception exception) when (IsOutage(exception))
+        catch (Exception exception) when (DatabaseFailure.IsTransient(exception))
         {
             // Nothing is known to be wrong with the job: the next pass follows it from where its logs end.
             if (logger.IsEnabled(LogLevel.Warning))
@@ -340,7 +340,7 @@ internal sealed class DeviceJobSupervisor(
                 await CompleteAsync(job.Id, job.OwnerId, job.ConversationId, job.Command, status, exitCode, error, stdout.Length, stderr.Length, CancellationToken.None);
                 return;
             }
-            catch (Exception exception) when (IsOutage(exception))
+            catch (Exception exception) when (DatabaseFailure.IsTransient(exception))
             {
                 // How it ended is known here, and an outage must not turn that into a failure.
                 if (logger.IsEnabled(LogLevel.Warning))
@@ -349,10 +349,6 @@ internal sealed class DeviceJobSupervisor(
             await Task.Delay(ScanInterval, time, hostToken);
         }
     }
-
-    // A server that is restarting ends its connections with the last two, which Npgsql does not call transient.
-    private static bool IsOutage(Exception exception) => exception is TimeoutException or NpgsqlException { IsTransient: true }
-        or PostgresException { SqlState: PostgresErrorCodes.AdminShutdown or PostgresErrorCodes.CrashShutdown };
 
     private static async ValueTask WriteChunkAsync(FileStream log, ReadOnlyMemory<byte> chunk, CancellationToken cancellation)
     {

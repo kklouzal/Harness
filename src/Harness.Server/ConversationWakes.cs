@@ -1239,7 +1239,7 @@ internal sealed class ConversationWakeWorker(
                     if (delay <= TimeSpan.Zero) delay = BlockedInterval;
                     await wakeSignal.WaitAsync(delay, stoppingToken);
                 }
-                catch (Exception exception) when (exception is NpgsqlException { IsTransient: true } or TimeoutException)
+                catch (Exception exception) when (DatabaseFailure.IsTransient(exception))
                 {
                     // Every wake is durable and each step commits or rolls back whole. Ending the worker would stop the
                     // server, and every active run with it, for a deadlock or a lost connection the next sweep recovers from.
