@@ -43,22 +43,31 @@ Computers with the [Harness companion](companion.md) keep this trust up to date 
 |---|---|
 | `sudo harness status` | the running release, where to open it, what is running, the latest backup |
 | `sudo harness doctor` | checks everything: k3s, networking and its policies, the database, the server, the certificate, the disk, backups. `--fix` repairs what is safe to repair |
-| `sudo harness upgrade` | moves to the newest release: stops the server, backs up, then starts the new one. If the backup fails, nothing changes and the server starts again. `--to <release>` picks one |
+| `sudo harness upgrade` | moves to the newest release: stops the server, backs up, then starts the new one. If the backup fails, nothing changes and the server starts again. `--to <release>` picks one; an older one than is installed is refused, because the database only moves forward (to go back, restore the backup from before the upgrade) |
 | `sudo harness backup` | backs up the database and its keys now, to `/var/lib/harness/backups` (the newest 7 are kept) |
-| `sudo harness restore <backup>` | puts a backup back, including the release it was taken on (backs up the current state first). On a new machine, or after `uninstall`, install first, then restore; the machine keeps the name you gave it at install |
+| `sudo harness restore <backup>` | puts a backup back, including the release it was taken on (backs up the current state first). Work that was waiting in it does not run, everyone signs in again and each computer is added again; `--as-is` skips that when nothing ran since the backup ([below](#going-back-to-a-backup)). On a new machine, or after `uninstall`, install first, then restore; the machine keeps the name you gave it at install |
 | `sudo harness admin <name>` | creates the first Administrator on an empty instance and prints a sign-in link |
 | `sudo harness recover <account ID>` | prints a new sign-in link for an account that lost its password (the ID is on its row in *Settings → Accounts*) |
 | `sudo harness login` | sets the token for a private registry (not needed for the public images) |
 | `sudo harness logs [server\|web\|postgres\|companion]` | the last lines of a part's log |
-| `sudo harness uninstall` | removes Harness and k3s; keeps `/srv/harness` and the backups unless `--purge`. It backs up first, and asks again if it cannot |
+| `sudo harness uninstall` | removes Harness and k3s; keeps `/srv/harness` and the backups unless `--purge`. It stops the server and backs up first, and asks again if it cannot |
 
-A backup holds the keys that decrypt saved credentials and sign-ins: keep copies somewhere safe, and only where you would keep passwords. A reinstall creates new keys, so after `uninstall` (which leaves a `before-uninstall` backup) install again and restore that backup.
+A backup holds the keys that decrypt saved credentials and sign-ins: keep copies somewhere safe, and only where you would keep passwords. A reinstall creates new keys, so after `uninstall` (which leaves a `before-uninstall` backup) install again and restore that backup with `--as-is`.
 
-A backup also holds what was waiting when it was taken: scheduled jobs that have come due since, queued turns and unsent channel replies run once Harness starts, even if they already ran after the backup. Sign-ins that were ended and accounts that were disabled since then are back as well; check *Settings → Accounts*.
+### Going back to a backup
+
+A backup holds what was waiting when it was taken, and Harness cannot know what happened after it. So `sudo harness restore <backup>` assumes all of it may already have happened:
+
+- Queued turns, commands and unsent channel replies end with a note instead of running. Their messages stay in the conversations.
+- A scheduled job skips what came due since and goes on at its next time. A one-time job that came due moves a year out: run it again or delete it.
+- Everyone signs in again, and each computer is added again on the Devices page: a sign-in or a computer removed since the backup would otherwise be back.
+- An account disabled, deleted or given another role since the backup is as it was then; check *Settings → Accounts*.
+
+`sudo harness restore --as-is <backup>` changes nothing in the backup. Use it only when nothing ran after it was taken: moving to a new machine with a `before-uninstall` backup, or undoing a restore that failed (the command prints the exact line). A schedule or reply that did run since then runs again.
 
 ## When something is wrong
 
-Run `sudo harness doctor`. Every problem it finds comes with what to run next; `sudo harness doctor --fix` restarts what has stopped and puts back a configuration that has drifted from the release. If an upgrade goes wrong, `harness upgrade` printed the backup it took: `sudo harness restore <that backup>` returns to the release and data from before it.
+Run `sudo harness doctor`. Every problem it finds comes with what to run next; `sudo harness doctor --fix` restarts what has stopped and puts back a configuration that has drifted from the release. If an upgrade goes wrong, `harness upgrade` printed the backup it took: `sudo harness restore <that backup>` returns to the release and data from before it ([what that means](#going-back-to-a-backup)).
 
 If downloads fail with `lookup ghcr.io: Try again` while the machine otherwise reaches the internet, its DNS server mishandles IPv6 (AAAA) lookups for names that have none, which the downloader treats as a temporary failure. Point the machine at another DNS server (for example `DNS=1.1.1.1` in `/etc/systemd/resolved.conf`, then `sudo systemctl restart systemd-resolved`) and run the command again.
 

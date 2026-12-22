@@ -103,6 +103,18 @@ site_set() {
 REGISTRY=${HARNESS_REGISTRY:-$(site_get REGISTRY || echo ghcr.io/kklouzal)}
 readonly REGISTRY
 
+# When a fetched release was committed, in seconds since 1970; empty for one from before releases carried it.
+committed_at() { # release
+  local at=''; [[ ! -f $RELEASES/$1/COMMITTED_AT ]] || at=$(<"$RELEASES/$1/COMMITTED_AT")
+  [[ ! $at =~ ^[0-9]{1,18}$ ]] || printf '%s' "$at"
+}
+
+# Whether the first release is older than the second. One that does not say when it was committed is older than one that does.
+older_than() { # release release
+  local first second; first=$(committed_at "$1"); second=$(committed_at "$2")
+  [[ -n $second ]] && (( ${first:-0} < second ))
+}
+
 # Empty, and success, when nothing is installed: callers assign it under errexit and then say so themselves.
 current_release() { local link; link=$(readlink "$RELEASES/current") || return 0; basename "$link"; }
 
@@ -432,8 +444,8 @@ database_login() { # migration|runtime field
   printf '%s' "$value"
 }
 
-postgres_sql() { # SQL on standard input, run as the superuser over the Pod's local socket
-  kc -n harness exec -i statefulset/harness-postgres -c postgres -- psql -q -v ON_ERROR_STOP=1 -U postgres -d postgres >/dev/null
+postgres_sql() { # [database]; SQL on standard input, run as the superuser over the Pod's local socket
+  kc -n harness exec -i statefulset/harness-postgres -c postgres -- psql -q -v ON_ERROR_STOP=1 -U postgres -d "${1:-postgres}" >/dev/null
 }
 
 # The logins' passwords follow their Secrets. The first start creates the logins (harness-postgres-init), but a data
@@ -487,9 +499,11 @@ wait_ready() {
 
 # Scaled to zero and gone: a Deployment reports its rollout done while the old Pod is still terminating.
 stop_server() {
-  kc -n harness scale deploy/harness-server --replicas=0 >/dev/null
+  local pods
+  kc -n harness scale deploy/harness-server --replicas=0 >/dev/null || die "the server could not be stopped"
   for _ in $(seq 150); do
-    [[ -z $(kc -n harness get pods -l app.kubernetes.io/name=harness,app.kubernetes.io/component=server -o name) ]] && return
+    # An answer that failed is not an answer that it is gone.
+    if pods=$(kc -n harness get pods -l app.kubernetes.io/name=harness,app.kubernetes.io/component=server -o name) && [[ -z $pods ]]; then return; fi
     sleep 2
   done
   die "the server did not stop; see: sudo harness logs server"
@@ -545,8 +559,9 @@ backup() { # [reason] [older backup to keep whatever its age]
 }
 
 # Before a command changes anything: a server that would not stop, or a backup that failed, leaves Harness running.
+start_again() { kc -n harness scale deploy/harness-server --replicas=1 >/dev/null && warn "nothing was changed; the server is starting again"; }
 stop_and_back_up() { # reason [backup to keep]
-  trap 'kc -n harness scale deploy/harness-server --replicas=1 >/dev/null && warn "nothing was changed; the server is starting again"' EXIT
+  trap start_again EXIT
   stop_server
   backup "$@"
   trap - EXIT
@@ -563,7 +578,7 @@ harness: run Harness on this machine.
   sudo harness doctor       check everything; --fix repairs what is safe to repair
   sudo harness upgrade      update to the newest release (backs up first); --to <release> for a specific one
   sudo harness backup       back up the database and keys now
-  sudo harness restore DIR  put a backup back (stops Harness while it runs)
+  sudo harness restore DIR  put a backup back (stops Harness while it runs); --as-is when nothing ran since it was taken
   sudo harness admin NAME   create the first Administrator and print a sign-in link
   sudo harness recover ID   print a new sign-in link for an account that lost its password
   sudo harness login        set the token for a private registry
@@ -779,6 +794,11 @@ cmd_upgrade() {
   step "Checking for $target"
   local release; release=$(fetch_release "$target")
   if [[ $release == "$from" ]]; then ok "already on $release"; return; fi
+  # The database only moves forward, and an older server may not read what a newer one wrote.
+  if older_than "$release" "$from"; then
+    [[ $target != stable ]] || { ok "already on $from, which is newer than the newest published release ($release)"; return; }
+    die "$release is older than the installed $from; to go back, restore the backup taken before the upgrade: sudo harness restore <backup>"
+  fi
   handoff "$release" upgrade --to "$release"
   step "Upgrading $from -> $release"
   converge_platform
@@ -798,17 +818,61 @@ cmd_upgrade() {
 
 cmd_backup() { require_root backup; lock; backup manual; }
 
+# What a restored database must not do again (docs/setup.md#restoring-a-database): it was the state at the backup, and Harness
+# ran on after it. As the migration login, which the scripts require, in this machine's time zone, the instance's.
+fence_restored_database() { # directory of the scripts, the migration login
+  local zone; zone=$(timedatectl show -p Timezone --value 2>/dev/null) || zone=''
+  [[ $zone =~ ^[A-Za-z0-9_+/-]+$ ]] || zone=UTC
+  { printf 'SET ROLE "%s";\n' "$2"
+    printf "SELECT set_config('TimeZone', name, false) FROM pg_timezone_names WHERE name = '%s';\n" "$zone"
+    cat "$1/restore-fence.sql" "$1/companion-restore-reset.sql"; } | postgres_sql harness_restored
+}
+
 cmd_restore() {
   require_root restore; lock
-  local source=${1:?usage: harness restore <backup directory>}
+  local source='' as_is=0 argument
+  for argument in "$@"; do
+    case $argument in
+      --as-is) as_is=1 ;;
+      -*) die "unknown option $argument (usage: harness restore [--as-is] <backup directory>)" ;;
+      *) [[ -z $source ]] || die "one backup at a time"; source=$argument ;;
+    esac
+  done
+  [[ -n $source ]] || die "usage: harness restore [--as-is] <backup directory>"
   [[ -f $source/harness.dump && -f $source/secrets.json && -f $source/RELEASE ]] || die "$source is not a Harness backup"
   [[ -n $(current_release) ]] || die "install Harness first (sudo harness install), then restore"
   local release; release=$(cat "$source/RELEASE")
   [[ $release =~ ^[0-9a-f]{12}$ ]] || die "$source names no release"
   step "Restoring $(basename "$source") (release $release)"
   [[ -d $RELEASES/$release ]] || release=$(fetch_release "$release")
+  # The backup's release knows its own schema; one from before releases carried the scripts takes the running release's.
+  local scripts=$RELEASES/$release/restore
+  [[ -d $scripts ]] || scripts=$RELEASES/$(current_release)/restore
+  (( as_is )) || [[ -f $scripts/restore-fence.sql && -f $scripts/companion-restore-reset.sql ]] \
+    || die "neither $release nor the running release can keep the backup's waiting work from running again; upgrade first, or restore with --as-is if nothing ran since the backup"
   pull_images "$release"
   stop_and_back_up before-restore "$source"
+  # Restored and fenced beside the live database, which only a finished one replaces: until then a failure changes nothing,
+  # and Harness never starts on a database whose waiting work would run again.
+  trap 'postgres_sql <<<"SET client_min_messages=warning; DROP DATABASE IF EXISTS harness_restored WITH (FORCE);" || true; start_again' EXIT
+  local owner runtime
+  owner=$(database_login migration username); runtime=$(database_login runtime username)
+  postgres_sql <<SQL || die "the database to restore into could not be created"
+SET client_min_messages=warning;
+DROP DATABASE IF EXISTS harness_restored WITH (FORCE);
+DROP DATABASE IF EXISTS harness_replaced WITH (FORCE);
+CREATE DATABASE harness_restored OWNER "$owner";
+REVOKE ALL ON DATABASE harness_restored FROM PUBLIC;
+GRANT CONNECT, TEMPORARY ON DATABASE harness_restored TO "$runtime";
+SQL
+  # As the superuser, keeping the dump's owners: the vector extension is the superuser's and the schema the migration
+  # login's, and the runtime login's grants come back with it (harness-postgres-init made the same split).
+  kc -n harness exec -i statefulset/harness-postgres -c postgres -- \
+    pg_restore -U postgres -d harness_restored --exit-on-error --single-transaction <"$source/harness.dump" >/dev/null \
+    || die "the database restore failed"
+  (( as_is )) || fence_restored_database "$scripts" "$owner" || die "the backup's waiting work could not be stopped"
+  # From here on the way back is the backup just taken: as it is, since nothing ran after it.
+  trap 'warn "the restore did not finish; to go back: sudo harness restore --as-is $LAST_BACKUP"' EXIT
   # The backup's Secrets without what this cluster's API server assigns (identity, versions, owners), which would make
   # the apply conflict with the objects it holds; service-account tokens belong to this cluster's accounts.
   python3 -I -c '
@@ -825,28 +889,25 @@ for item in backup["items"]:
     items.append(item)
 json.dump({"apiVersion": "v1", "kind": "List", "items": items}, sys.stdout)' <"$source/secrets.json" \
     | kc -n harness apply --server-side --force-conflicts -f - >/dev/null \
-    || die "the backup's keys could not be put back; the previous state is in $LAST_BACKUP"
-  local owner runtime
-  owner=$(database_login migration username); runtime=$(database_login runtime username)
-  postgres_sql <<SQL || die "the database could not be recreated; the previous state is in $LAST_BACKUP"
-DROP DATABASE IF EXISTS harness WITH (FORCE);
-CREATE DATABASE harness OWNER "$owner";
-REVOKE ALL ON DATABASE harness FROM PUBLIC;
-GRANT CONNECT, TEMPORARY ON DATABASE harness TO "$runtime";
+    || die "the backup's keys could not be put back"
+  postgres_sql <<'SQL' || die "the restored database could not be put in place"
+SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname IN ('harness', 'harness_restored');
+BEGIN;
+ALTER DATABASE harness RENAME TO harness_replaced;
+ALTER DATABASE harness_restored RENAME TO harness;
+COMMIT;
+DROP DATABASE harness_replaced WITH (FORCE);
 SQL
-  # As the superuser, keeping the dump's owners: the vector extension is the superuser's and the schema the migration
-  # login's, and the runtime login's grants come back with it (harness-postgres-init made the same split).
-  kc -n harness exec -i statefulset/harness-postgres -c postgres -- \
-    pg_restore -U postgres -d harness --exit-on-error --single-transaction <"$source/harness.dump" >/dev/null \
-    || die "the database restore failed; the previous state is in $LAST_BACKUP"
   render "$release"
   apply_release "$release"
   # The proxies read their keys from the restored Secrets only when they start.
   kc -n harness rollout restart deploy/harness-web deploy/harness-companion-proxy >/dev/null
   wait_ready
+  trap - EXIT
   # The restored database names the host it was taken on; this machine may have another name.
   grep -qxF "HOSTNAME=$(site_get HOSTNAME)" "$source/site.env" 2>/dev/null || configure_https
   ok "restored"
+  (( as_is )) || info "Work that was waiting in the backup was not run. Everyone signs in again, and each computer is added again on the Devices page."
 }
 
 cmd_admin() {
@@ -885,8 +946,9 @@ cmd_uninstall() {
   local purge=0; [[ ${1:-} == --purge ]] && purge=1
   local answer; read -r -p "Remove Harness and k3s from this machine? Type yes: " answer </dev/tty
   [[ $answer == yes ]] || die "nothing removed"
-  # k3s holds the only copy of the keys. --purge deletes the backups too, so it takes none.
-  if (( ! purge )) && [[ -n $(current_release) ]] && ! (backup before-uninstall); then
+  # k3s holds the only copy of the keys. --purge deletes the backups too, so it takes none. With the server stopped, so
+  # nothing runs after the backup and it can be restored as it is.
+  if (( ! purge )) && [[ -n $(current_release) ]] && ! (stop_and_back_up before-uninstall); then
     warn "without a backup, the saved credentials in $DATA can never be read again"
     read -r -p "Remove it without a backup? Type yes: " answer </dev/tty
     [[ $answer == yes ]] || die "nothing removed"

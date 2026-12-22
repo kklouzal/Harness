@@ -1,6 +1,7 @@
 -- The first step after restoring a database (docs/setup.md#restoring-a-database, spec 20.2): run with application writes
 -- stopped, with the migration role, after restoring and before starting Harness. Only for a rollback. An upgrade or a server
--- replacement never runs this, and valid sessions and registrations survive those.
+-- replacement never runs this, and valid sessions and registrations survive those. `harness restore` runs it by itself.
+-- Calendar schedules are computed in the session's time zone: set it to the instance's (PGTZ).
 --
 -- A database cannot detect wholesale rollback from state rolled back with it, so the operator's run of this script is what
 -- establishes it. Everything here assumes a row may already have had its effect after the backup was taken: nothing is replayed.
@@ -38,9 +39,23 @@ UPDATE tool_executions SET status = 'execution_failed',
         provider_result_content = CASE WHEN provider_turn_id IS NULL THEN provider_result_content
             ELSE jsonb_build_object('error', 'This database was restored from a backup; whether this tool ran is unknown. It was not repeated.')::text END
 WHERE status IN ('pending', 'running');
-UPDATE runs SET status = 'failed', completed_at = GREATEST(clock_timestamp(), COALESCE(started_at, created_at)),
-        error = 'This database was restored from a backup; whether this run went further is unknown. It was not repeated.'
-WHERE status IN ('queued', 'running');
+-- Ending a run turns a message waiting behind it into the conversation's next queued run, by a trigger deferred to commit.
+-- Fired here instead, each such turn ends like the others: its message stays in the conversation and does not run.
+-- An open question holds such messages until it is answered, and they would run then. So it goes first, as any new turn removes it.
+DO $restore_runs$ BEGIN
+    SET CONSTRAINTS runs_promote_pending_steering, pending_user_questions_release_turn_queue IMMEDIATE;
+    WITH cleared AS (
+        DELETE FROM pending_user_questions question WHERE EXISTS (SELECT 1 FROM run_steering_requests waiting
+            WHERE waiting.conversation_id = question.conversation_id AND waiting.delivery_status = 'pending' AND waiting.disposition = 'queued')
+        RETURNING tool_execution_id)
+    DELETE FROM user_notification_events event USING cleared WHERE event.question_execution_id = cleared.tool_execution_id;
+    LOOP
+        UPDATE runs SET status = 'failed', completed_at = GREATEST(clock_timestamp(), COALESCE(started_at, created_at)),
+                error = 'This database was restored from a backup; whether this run went further is unknown. It was not repeated.'
+        WHERE status IN ('queued', 'running');
+        EXIT WHEN NOT FOUND;
+    END LOOP;
+END $restore_runs$;
 UPDATE exec_jobs SET status = 'interrupted', completed_at = GREATEST(clock_timestamp(), COALESCE(started_at, created_at)),
         error = 'This database was restored from a backup; whether this command ran is unknown. It was not repeated.'
 WHERE status IN ('queued', 'running');
@@ -54,6 +69,9 @@ WHERE status = 'pending';
 UPDATE execution_scopes SET autonomous_epoch = autonomous_epoch + 1,
         provider_continuation_id = NULL, provider_continuation_fingerprint = NULL;
 UPDATE mcp_elicitations SET status = 'cancelled', resolved_at = clock_timestamp() WHERE status = 'pending';
+UPDATE device_action_confirmations SET status = 'cancelled', resolution = 'This database was restored from a backup.',
+        resolved_at = clock_timestamp()
+WHERE status = 'pending';
 UPDATE companion_device_calls SET state = 'unknown', completed_at = clock_timestamp() WHERE state IN ('accepted', 'started');
 DELETE FROM mcp_oauth_flows WHERE consumed_at IS NULL;
 -- A queued push may already have gone out; the next change queues its own.
@@ -63,15 +81,25 @@ WHERE pending_commit IS NOT NULL OR lease_id IS NOT NULL;
 -- A notification already sent would be sent twice; one lost is only a missed nudge, and its conversation still shows it.
 UPDATE web_push_deliveries SET abandoned_at = clock_timestamp(), last_error = 'database_restored' WHERE delivered_at IS NULL AND abandoned_at IS NULL;
 UPDATE user_notification_events SET published_at = clock_timestamp() WHERE published_at IS NULL;
+UPDATE pending_user_questions SET reminded_at = GREATEST(clock_timestamp(), created_at) WHERE reminded_at IS NULL;
 
 -- The deliberate missed-run decision for cron: every occurrence due before the cutoff is skipped, and a recurring job's next
--- occurrence keeps its phase. A one-shot that was due may have fired after the backup, so it does not fire again: it moves a
--- year out for its owner to retire or reschedule, rather than disappearing.
+-- occurrence keeps its phase, or its time of day on its chosen weekdays (bit 0 Monday, as CronSchedule). A one-shot that was
+-- due may have fired after the backup, so it does not fire again: it moves a year out for its owner to retire or reschedule,
+-- rather than disappearing.
 UPDATE cron_jobs SET
         next_run_at = CASE WHEN one_shot THEN clock_timestamp() + interval '1 year'
+            WHEN local_time IS NOT NULL THEN (
+                SELECT min((day + local_time)::timestamptz) FROM (SELECT clock_timestamp()::date + ahead AS day FROM generate_series(0, 8) AS ahead) days
+                WHERE weekdays & (1 << (extract(isodow FROM day)::int - 1)) <> 0 AND (day + local_time)::timestamptz > clock_timestamp())
             ELSE next_run_at + make_interval(secs => interval_seconds * (floor(extract(epoch FROM clock_timestamp() - next_run_at) / interval_seconds) + 1)) END,
         pending_due_at = NULL, revision = revision + 1, updated_at = clock_timestamp()
 WHERE next_run_at <= clock_timestamp() OR pending_due_at IS NOT NULL;
+-- An ended occurrence whose result had no delivery decision yet may have been delivered after the backup.
+UPDATE cron_job_runs SET delivery = 'unavailable', delivered_at = clock_timestamp(),
+        delivery_detail = 'This database was restored from a backup; whether this result was delivered is unknown. It was not sent again.'
+FROM cron_jobs WHERE cron_jobs.id = cron_job_runs.cron_job_id AND delivery IS NULL
+    AND (deliver_to_origin OR delivery_binding_id IS NOT NULL);
 
 -- Channel delivery: unsent is failed, a send in progress is unknown. Ending every route and connection generation also
 -- fences anything still queued, and makes later redelivery of a pre-cutoff or undated event fail provenance even when
