@@ -15,7 +15,7 @@ curl -fsSLO https://raw.githubusercontent.com/kklouzal/Harness/master/deploy/k3s
 sudo bash harness install
 ```
 
-It asks for the machine's address, the name to open Harness at (default `<machine>.local`, which other devices find on their own), an optional local model server, and a username for your Administrator account. Harness's images are public on GitHub's container registry, so no account or token is needed. (A fork that publishes private images sets `HARNESS_REGISTRY` to its registry and gives the token when asked.) Then it installs everything; the first install takes 15 to 30 minutes, most of it downloading. At the end it prints:
+It asks for the machine's address, the name to open Harness at (default `<machine>.local`, which other devices find on their own), an optional local model server, and a username for your Administrator account. Harness's images are public on GitHub's container registry, so no account or token is needed. (A fork installs with `sudo HARNESS_REGISTRY=<its registry> bash harness install`, and gives the token when asked if its images are private; later commands keep to that registry.) Then it installs everything; the first install takes 15 to 30 minutes, most of it downloading. At the end it prints:
 
 1. the address of the Harness certificate authority (see [Trust](#trust));
 2. the address to open, `https://<name>/`;
@@ -43,16 +43,18 @@ Computers with the [Harness companion](companion.md) keep this trust up to date 
 |---|---|
 | `sudo harness status` | the running release, where to open it, what is running, the latest backup |
 | `sudo harness doctor` | checks everything: k3s, networking and its policies, the database, the server, the certificate, the disk, backups. `--fix` repairs what is safe to repair |
-| `sudo harness upgrade` | moves to the newest release: stops the server, backs up, then starts the new one. `--to <release>` picks one |
+| `sudo harness upgrade` | moves to the newest release: stops the server, backs up, then starts the new one. If the backup fails, nothing changes and the server starts again. `--to <release>` picks one |
 | `sudo harness backup` | backs up the database and its keys now, to `/var/lib/harness/backups` (the newest 7 are kept) |
-| `sudo harness restore <backup>` | puts a backup back, including the release it was taken on (backs up the current state first). On a new machine, or after `uninstall`, install first, then restore |
+| `sudo harness restore <backup>` | puts a backup back, including the release it was taken on (backs up the current state first). On a new machine, or after `uninstall`, install first, then restore; the machine keeps the name you gave it at install |
 | `sudo harness admin <name>` | creates the first Administrator on an empty instance and prints a sign-in link |
 | `sudo harness recover <account ID>` | prints a new sign-in link for an account that lost its password (the ID is on its row in *Settings → Accounts*) |
 | `sudo harness login` | sets the token for a private registry (not needed for the public images) |
 | `sudo harness logs [server\|web\|postgres\|companion]` | the last lines of a part's log |
-| `sudo harness uninstall` | removes Harness and k3s; keeps `/srv/harness` and the backups unless `--purge` |
+| `sudo harness uninstall` | removes Harness and k3s; keeps `/srv/harness` and the backups unless `--purge`. It backs up first, and asks again if it cannot |
 
 A backup holds the keys that decrypt saved credentials and sign-ins: keep copies somewhere safe, and only where you would keep passwords. A reinstall creates new keys, so after `uninstall` (which leaves a `before-uninstall` backup) install again and restore that backup.
+
+A backup also holds what was waiting when it was taken: scheduled jobs that have come due since, queued turns and unsent channel replies run once Harness starts, even if they already ran after the backup. Sign-ins that were ended and accounts that were disabled since then are back as well; check *Settings → Accounts*.
 
 ## When something is wrong
 

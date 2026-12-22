@@ -41,11 +41,11 @@ Each release tag is the source commit's first 12 characters.
 
 | Command | What it does |
 |---|---|
-| `install` | Preflight (Ubuntu or Debian amd64, systemd, memory, disk, free ports, no other Kubernetes), then k3s, Cilium and cert-manager at pinned, checksummed versions. Registry credentials go in `/etc/rancher/k3s/registries.yaml`, node-wide, because owner Pods carry no pull secrets. Then: fetch the release bundle, write `/etc/harness/site.env`, generate the Secrets, deploy PostgreSQL and Harness, configure HTTPS, and print the first Administrator's one-time link. Run again, it keeps the running release. |
+| `install` | Preflight (Ubuntu or Debian amd64, systemd, memory, disk, free ports, no other Kubernetes), then k3s, Cilium and cert-manager at pinned, checksummed versions. Registry credentials go in `/etc/rancher/k3s/registries.yaml`, node-wide, because owner Pods carry no pull secrets. Then: fetch the release bundle, write `/etc/harness/site.env` (the answers and the registry), generate the Secrets, deploy PostgreSQL and Harness, configure HTTPS, and print the first Administrator's one-time link. Run again, it keeps the running release. |
 | `doctor [--fix]` | Checks platform health, rollouts, certificate expiry, that network policy is enforced (the server must not reach the web proxy), drift from the release (`kubectl diff`), the workspace-store markers, the machine's address, free disk, backup age and the mDNS announcements. `--fix` makes only safe repairs: restart, reapply, re-announce. Anything that touches data or certificates is reported with the command to run. |
-| `upgrade [--to <tag>]` | Resolves `stable` or the given tag, pulls the images, backs up, hands off to the new release's script, applies, waits for readiness. |
-| `backup`, `restore` | The database dump plus the Secrets a restored database needs (credential key, CA keys, database logins), so devices that trust this Harness keep trusting it. |
-| `status`, `logs`, `admin`, `recover`, `login`, `uninstall` | Day-to-day operation. `uninstall` keeps the data unless told otherwise. |
+| `upgrade [--to <tag>]` | Resolves `stable` or the given tag, hands off to the new release's script, pulls the images, stops the server, backs up, applies, waits for readiness. A stop or backup that fails starts the server again and changes nothing. |
+| `backup`, `restore` | The database dump plus the Secrets a restored database needs (credential key, CA keys, database logins), so devices that trust this Harness keep trusting it. The newest seven backups are kept; the one being restored is never pruned. |
+| `status`, `logs`, `admin`, `recover`, `login`, `uninstall` | Day-to-day operation. `uninstall` keeps the data unless told otherwise, and asks again when it cannot back up. |
 
 ## Manifests: one set, many sites
 
@@ -65,7 +65,7 @@ Each release tag is the source commit's first 12 characters.
 Managed HTTPS needs an `https` public origin, and it is normally enabled from Settings by a signed-in Administrator.
 On a fresh machine nobody can sign in yet, so the server has an operator mode,
 `--configure-https --hostname <name> [--companion-hostname <name>]`. It saves the hostname through the same code path
-as `PUT /api/https`. The installer runs it in a one-off Pod and restarts the server. The default name is the machine's
+as `PUT /api/https`. The installer runs it in the server's container and restarts the server. The default name is the machine's
 `<hostname>.local`, announced over mDNS on the LAN interface only and over IPv4 only, because Harness serves only
 there. The companion is published on port 8443, and its URLs carry the port (`HttpsAutomation:CompanionPort`).
 
