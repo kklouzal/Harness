@@ -3045,6 +3045,22 @@ try {
       await problem.waitFor({ state: 'detached' })
       await page.getByRole('region', { name: 'Subagent transcript' }).getByText('Inspect the parser and report evidence.').waitFor()
     })
+    await check('subagents: a deleted child’s stream is not reconnected, and the view says why', async () => {
+      const problem = page.locator('.subagent-view-problem')
+      await page.evaluate((match) => {
+        const fetch = window.fetch
+        window.__restoreFetch = () => { window.fetch = fetch }
+        window.fetch = (input, init) => String(input).includes(match) ? Promise.resolve(new Response(null, { status: 404 })) : fetch(input, init)
+        for (const source of window.__sources) if (source.readyState !== 2 && source.url.includes(match)) source.onerror(new Event('error'))
+      }, `/conversations/${childConversations.running}/events`)
+      await problem.getByText('This subagent’s conversation no longer exists: it was deleted.').waitFor()
+      await page.evaluate(() => window.__restoreFetch())
+      await problem.getByRole('button', { name: 'Retry' }).click()
+      await subagentEvents(page, childConversations.running)
+      await emitState(childConversations.running, agentA)
+      await problem.waitFor({ state: 'detached' })
+      await page.getByRole('region', { name: 'Subagent transcript' }).getByText('Inspect the parser and report evidence.').waitFor()
+    })
     await check('subagents: the parent snapshot updates the shown child’s status and rate without extra reads', async () => {
       const requestsBefore = state.requests.length
       state.subagents[plain].items[1] = { ...state.subagents[plain].items[1], status: 'finished', completedAt: stamp(26), retiresAt: stamp(86),

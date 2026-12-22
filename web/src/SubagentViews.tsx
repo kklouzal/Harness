@@ -25,7 +25,7 @@ import {
 import { isProviderProgress, providerActivityText, tokensPerSecondLabel, type ProviderProgress } from './providerTelemetry.ts'
 import { decodeReasoningContentRow, mergeReasoningMessages, reasoningContentPath } from './reasoningContent.ts'
 import { openReconnectingEventSource } from './reconnectingEventSource.ts'
-import { sessionEventSource } from './sessionEventStream.ts'
+import { sessionEventSource, streamRefusal } from './sessionEventStream.ts'
 import { reconcileRuns } from './runStatus.ts'
 import {
   childRunStatus, isLiveSubagent, subagentBranchLabel, subagentEndReason, subagentStatusDescription, subagentStatusLabel, subagentTree, tokenCountLabel,
@@ -510,10 +510,16 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
         // A reconnect may have missed any number of changes.
         if (receivedSnapshot) void readHistory()
       },
-      () => {
+      (event) => {
         if (stopped) return
         setPartialAssistant(null); setPartialReasoning(null)
+        // 404: the conversation was deleted. Its stream can never open again, so the reconnects stop (as in ChatWorkspace).
+        if (streamRefusal(event) === 404) {
+          stop(`This ${noun}’s conversation no longer exists: it was deleted.`)
+          return false
+        }
         setView(current => ({ loading: current.loading, problem: 'Live updates disconnected; reconnecting in the background.' }))
+        return undefined
       },
     )
     return () => {
