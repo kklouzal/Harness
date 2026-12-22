@@ -49,6 +49,9 @@ public sealed class CodingContractTests
     [InlineData(GitTools.SyncName, "{\"action\":\"start\",\"strategy\":\"squash\"}", "rebase or merge")]
     [InlineData(GitTools.SyncName, "{\"action\":\"start\",\"force\":true}", "unsupported property 'force'")]
     [InlineData(GitTools.SyncName, "[]", "JSON object")]
+    [InlineData(GitTools.SyncName, "{\"action\":\"\\ud800\"}", "valid Unicode")]
+    [InlineData(GitTools.CheckpointName, "{\"action\":\"restore\",\"paths\":[\"\\ud800\"]}", "valid Unicode")]
+    [InlineData(GitTools.InspectName, "{\"\\ud800\":1}", "valid Unicode")]
     public void GitToolParsersRefuseInvalidCombinationsWithActionableErrors(string name, string json, string expected)
     {
         Assert.False(GitTools.TryParseArguments(name, json, out var arguments, out var error));
