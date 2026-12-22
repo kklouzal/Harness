@@ -800,12 +800,13 @@ internal sealed partial class CodingService(
         }
         try
         {
-            var worktree = Worktree(current);
-            if (!Directory.Exists(worktree.ServerAdministration))
+            var recorded = await Store.LatestCheckpointAsync(current.OwnerUserId, current.ConversationId, cancellationToken) is not null;
+            if (!recorded) await RemoveInterruptedCreationAsync(current, cancellationToken);
+            if (!Directory.Exists(Worktree(current).ServerAdministration))
                 await engine.AddWorktreeAsync(current.ProjectRoot, current.ConversationId, current.BranchName, current.BaseCommit,
                     cancellationToken);
             var tree = await engine.TreeOfAsync(current.BuildRoot, current.BaseCommit, cancellationToken);
-            if (await Store.LatestCheckpointAsync(current.OwnerUserId, current.ConversationId, cancellationToken) is null)
+            if (!recorded)
             {
                 var id = Guid.NewGuid();
                 var reference = GitEngine.CheckpointRef(current.ConversationId, id);
@@ -826,6 +827,19 @@ internal sealed partial class CodingService(
             throw new CodingWorktreeUnavailableException(
                 "This coding conversation's worktree could not be created, so nothing was run: " + failure.Message, failure);
         }
+    }
+
+    // git worktree add creates the branch first and then checks the files out. One that was cancelled or killed leaves
+    // the branch, which git refuses to create again, or a directory with only some of the files. The creation's base
+    // checkpoint was never recorded, so nothing has worked in the worktree yet: remove both and create them again.
+    private async Task RemoveInterruptedCreationAsync(CodingBranch branch, CancellationToken cancellationToken)
+    {
+        var worktree = Worktree(branch);
+        if (Directory.Exists(worktree.ServerAdministration) || Directory.Exists(worktree.ServerPath))
+            await engine.RemoveWorktreeAsync(branch.ProjectRoot, branch.ConversationId, cancellationToken);
+        var reference = $"refs/heads/{branch.BranchName}";
+        if (await engine.ResolveAsync(branch.ProjectRoot, reference, cancellationToken) == branch.BaseCommit)
+            await engine.DeleteRefsAsync(branch.ProjectRoot, [reference], cancellationToken);
     }
 
     /// <summary>

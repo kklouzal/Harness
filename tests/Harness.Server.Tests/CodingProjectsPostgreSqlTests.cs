@@ -961,6 +961,49 @@ public sealed class CodingProjectsPostgreSqlTests
             }
         }
 
+        // git worktree add makes the branch before it checks the files out. Stopped by a cancelled request it leaves the
+        // branch; killed with the server it leaves some of the files. The next attempt starts over in both cases.
+        [PostgreSqlFact]
+        public async Task AnInterruptedWorktreeCreationIsStartedOver()
+        {
+            SkipWithoutGit();
+            await using var harness = await StartAsync("coding-worktree-interrupted");
+            var agent = await CreateAgentAsync(harness.Client);
+            var (project, conversation) = await ProjectWithConversationAsync(harness, agent);
+            var source = harness.Service.Worktree((await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!);
+            await File.WriteAllTextAsync(Path.Combine(source.ServerPath, "kept.txt"), "content\n", Token);
+            var fork = (await harness.Service.SaveUserMilestoneAsync(harness.Owner.Id, conversation, "A file", Token))!;
+            var runtime = (ManagedGitRuntime)((TestOwnerRuntimes)harness.Factory.Services.GetRequiredService<IOwnerRuntimes>()).Runtime!;
+
+            var cancelled = await ForkAsync("add");
+            await harness.Service.Engine.CreateRefAsync(cancelled.ProjectRoot, $"refs/heads/{cancelled.BranchName}", cancelled.BaseCommit, Token);
+            await CompletesAsync(cancelled);
+
+            var killed = await ForkAsync("lock");
+            File.Delete(Path.Combine(harness.Service.Worktree(killed).ServerPath, "kept.txt"));
+            await CompletesAsync(killed);
+
+            async Task<CodingBranch> ForkAsync(string failing)
+            {
+                runtime.Intercept = arguments => arguments is ["worktree", var action, ..] && action == failing
+                    ? new GitRunResult("failed", 128, [], "fatal: interrupted"u8.ToArray(), false, false, 1, ProcessSettlementConfirmed: true)
+                    : null;
+                using var response = await harness.Client.PostAsJsonAsync($"/api/projects/{project}/conversations",
+                    new { title = "Fork", forkFromCheckpointId = fork.Id }, Token);
+                runtime.Intercept = null;
+                var body = await Json(response);
+                Assert.Equal(JsonValueKind.String, body.GetProperty("worktreeError").ValueKind);
+                return (await harness.Store.GetBranchAsync(harness.Owner.Id,
+                    body.GetProperty("conversation").GetProperty("conversationId").GetGuid(), Token))!;
+            }
+
+            async Task CompletesAsync(CodingBranch branch)
+            {
+                Assert.Equal("present", (await harness.Service.EnsureWorktreeAsync(branch, Token)).WorktreeState);
+                Assert.True(File.Exists(Path.Combine(harness.Service.Worktree(branch).ServerPath, "kept.txt")));
+            }
+        }
+
         // The archive ref is written before the worktree or the branch is removed: a failed write keeps
         // both (the task fails and is retried), and the retry archives and removes them.
         [PostgreSqlFact]
