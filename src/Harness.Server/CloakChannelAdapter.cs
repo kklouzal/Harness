@@ -991,13 +991,24 @@ internal sealed class CloakBridgeLauncher(
             }, timeout.Token);
         try
         {
-            return await ready.Task.WaitAsync(timeout.Token);
+            return await WaitForVerdictAsync(ready.Task, process.OutputEnded, timeout.Token);
         }
         catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested)
         {
             throw new ChannelAuthenticationUnavailableException(
                 "Cloak authentication timed out.", exception);
         }
+    }
+
+    // A bridge that has stopped reports no verdict later, so its end is an answer too, not a wait for the deadline.
+    // Its last line is handled before its output ends, so a verdict it did give is always seen first.
+    internal static async Task<CloakBridgeIdentity> WaitForVerdictAsync(Task<CloakBridgeIdentity> verdict, Task outputEnded,
+        CancellationToken cancellationToken)
+    {
+        await Task.WhenAny(verdict, outputEnded).WaitAsync(cancellationToken);
+        if (!verdict.IsCompleted)
+            throw new ChannelAuthenticationUnavailableException("The Cloak bridge stopped before it could verify the bot token.");
+        return await verdict;
     }
 
     public async Task<CloakBridgeProcess> StartAsync(
@@ -1265,6 +1276,9 @@ internal sealed partial class CloakBridgeProcess(
 
     internal Task WaitSupervisorReadyAsync(CancellationToken cancellationToken) => settlement.WaitReadyAsync(process, cancellationToken);
     internal bool ProcessSettlementConfirmed => settlement.SettlementConfirmed;
+
+    /// <summary>Completes when the bridge can report nothing more: its output has ended and every line of it was handled.</summary>
+    internal Task OutputEnded => _reader ?? throw new InvalidOperationException("The Cloak bridge's output is not being read yet.");
 
     internal void StartReading()
     {

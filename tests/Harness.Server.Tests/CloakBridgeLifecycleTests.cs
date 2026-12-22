@@ -243,6 +243,33 @@ public sealed partial class CloakBridgeLifecycleTests(CloakSupervisorFixture nat
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ABridgeThatStopsEndsTheWaitForItsVerdictAtOnce(bool answers)
+    {
+        var root = Directory.CreateTempSubdirectory("harness-cloak-verdict-").FullName;
+        var verdict = new TaskCompletionSource<CloakBridgeIdentity>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bridge = StartFakeBridge(root, answers ? "process.stdout.write('{\"type\":\"ready\"}\\n')" : "process.exit(1)", _ =>
+        {
+            verdict.TrySetResult(new("bot", "Bot"));
+            return Task.CompletedTask;
+        });
+        try
+        {
+            // Far longer than the bridge lives: only its end, or its answer, can finish the wait in time.
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var waiting = CloakBridgeLauncher.WaitForVerdictAsync(verdict.Task, bridge.OutputEnded, deadline.Token);
+            if (answers) Assert.Equal(new CloakBridgeIdentity("bot", "Bot"), await waiting);
+            else Assert.Contains("stopped before", (await Assert.ThrowsAsync<ChannelAuthenticationUnavailableException>(() => waiting)).Message);
+        }
+        finally
+        {
+            await bridge.DisposeAsync();
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     [Fact]
     public async Task ACallerCancelledDuringItsLineNeverLeavesHalfOfItBeforeTheNextCommand()
     {
