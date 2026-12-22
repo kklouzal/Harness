@@ -2295,6 +2295,13 @@ async function attachVoiceMedia(connection) {
   // transport event during that await (FFI 'reconnected', 'connectionStateChanged') must not
   // advertise it early. The final assignment below reads the state at that point.
   let attached = false
+  // Media that ended (its room dropped, its receive stream failed) is released, so voice-follow's repair, a join or the
+  // next voice status attaches again; kept, it would leave the bot deaf and mute until it left the room.
+  const releaseEnded = () => {
+    if (stopping || voiceMedia !== session) return
+    void voiceQueue.runInternal(() => voiceMedia === session ? detachVoiceMedia() : undefined)
+      .catch((reason) => emit({ type: 'error', error: safeError(reason) }))
+  }
   try {
     const engine = await loadHarnessVoiceEngine({ ownResource: owner.ownResource, bufferBudget,
       inputEpoch: () => voiceContextEpoch,
@@ -2337,13 +2344,8 @@ async function attachVoiceMedia(connection) {
       receiveSampleRate: VOICE_RECEIVE_SAMPLE_RATE,
       receiveChannels: VOICE_RECEIVE_CHANNELS,
     })
-    observeVoiceRoomLoss(session, () => {
-      // The room's disconnected event already made capture, context and playback
-      // unavailable. Release the ended session so repair/status see no media.
-      if (stopping || voiceMedia !== session) return
-      void voiceQueue.runInternal(() => voiceMedia === session ? detachVoiceMedia() : undefined)
-        .catch((reason) => emit({ type: 'error', error: safeError(reason) }))
-    })
+    // The room's disconnected event already made capture, context and playback unavailable.
+    observeVoiceRoomLoss(session, releaseEnded)
   } catch (reason) {
     try {
       await owner.cleanup()
@@ -2406,8 +2408,9 @@ async function attachVoiceMedia(connection) {
         invalidateVoiceContext()
         interruptVoicePlayback()
         emit({ type: 'error', error: safeError(reason) })
-        // The failed stream has returned/cleared its owned buffers. Do not
-        // advertise duplex readiness; native owners remain until explicit detach.
+        // The failed stream has returned/cleared its owned buffers. Readiness stays
+        // off until the detach has joined the native owners and fresh media attached.
+        releaseEnded()
       })
     startVoiceReceiveRepair(session, connection, voiceCaptureRoom, speakerAllowed)
   }
