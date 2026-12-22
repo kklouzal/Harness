@@ -449,6 +449,28 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal("succeeded", await RunStatusAsync(rig));
         }
 
+        [PostgreSqlFact]
+        public async Task ASearchOfOneNamedFileFindsItInsideAHiddenFolderToo()
+        {
+            await using var rig = await NodeRigAsync();
+            rig.Router.OnCall = (call, _) => call.Method == CompanionProtocol.Methods.FileSearch
+                ? FakeDeviceRouter.Ok(call, new CompanionSearchResult([new(((CompanionSearchParams)call.Params!).Path, 3, "needle")], false))
+                : FakeDeviceRouter.Ok(call, new { });
+            var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+            var results = await NodeTurnAsync(rig, claim, [(FileTools.SearchName, new { query = "needle", path = "/home/me/.config/app.conf", node = "dev-01" })]);
+            Assert.Equal(3, (int)Assert.Single(JsonNode.Parse(results[0].Content)!["matches"]!.AsArray())!["line"]!);
+        }
+
+        [PostgreSqlFact]
+        public async Task ACopyIsRefusedForADigestTheDeviceWouldNotCompare()
+        {
+            await using var rig = await NodeRigAsync();
+            var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+            var results = await NodeTurnAsync(rig, claim, [(NodeTools.CopyName, new { from_path = "a", to_node = "dev-01", to_path = "/tmp/a", expected_sha256 = new string('A', 64) })]);
+            Assert.Contains("64 lowercase hex", results[0].Content);
+            Assert.Empty(rig.Router.Calls);
+        }
+
         // Its digest covers the whole file: the prefix would pass the compare-and-swap and replace it.
         [PostgreSqlFact]
         public async Task AFileThatGrewPastOneReadIsNotEdited()

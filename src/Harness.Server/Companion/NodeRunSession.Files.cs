@@ -189,7 +189,8 @@ internal sealed partial class NodeRunSession
         var truncated = result.Truncated;
         foreach (var match in result.Matches)
         {
-            var relative = match.Path.Length > prefix ? match.Path[prefix..] : match.Path;
+            // A file searched on its own is explicit, wherever it lies.
+            var relative = match.Path.Length > prefix ? match.Path[prefix..] : "";
             if (!arguments.IncludeHidden && relative.Split(separators).Any(segment => segment.StartsWith('.'))) continue;
             if (matches.Count == arguments.Limit) { truncated = true; break; }
             matches.Add(new(match.Path, checked((int)match.Line), match.Text));
