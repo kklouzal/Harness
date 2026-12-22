@@ -327,7 +327,7 @@ public sealed class SubagentToolsTests
             "{\"action\":\"send\",\"to\":\"a-1\",\"message\":\"x\"}", out _, out error));
         Assert.False(SubagentTools.TryParseArguments(SubagentTools.SubagentName,
             "{\"action\":\"wait\",\"handles\":\"children\"}", out _, out error));
-        Assert.Equal("\"children\" is not a handle.", error);
+        Assert.Equal("\"children\" is not a handle; subagent status lists your subagents' handles.", error);
         Assert.False(SubagentTools.TryParseArguments(SubagentTools.SubagentName,
             "{\"action\":\"status\",\"message\":\"x\"}", out _, out error));
     }
@@ -357,7 +357,10 @@ public sealed class SubagentToolsTests
         Assert.Equal("message does not apply to team wait, which takes to, for, timeout.", error);
         // A wait names members only: parent is no member to wait for.
         Assert.False(SubagentTools.TryParseArguments(SubagentTools.TeamName, "{\"action\":\"wait\",\"to\":\"parent\"}", out _, out error));
-        Assert.Equal("\"parent\" is not a handle.", error);
+        Assert.Equal("\"parent\" is not a handle; team board (without message) lists your siblings' handles.", error);
+        // A sibling addressed by its title.
+        Assert.False(SubagentTools.TryParseArguments(SubagentTools.TeamName, "{\"action\":\"send\",\"to\":\"Checker\",\"message\":\"97\"}", out _, out error));
+        Assert.Equal("\"checker\" is not a handle, parent or children; team board (without message) lists your siblings' handles.", error);
         // The one accepted slip: a wait written with to: any|all (seen on GB10) means for.
         Assert.True(SubagentTools.TryParseArguments(SubagentTools.TeamName, "{\"action\":\"wait\",\"to\":\"all\"}", out var all, out error), error);
         Assert.True(all!.WaitForAll);

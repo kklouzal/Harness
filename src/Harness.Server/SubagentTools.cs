@@ -392,7 +392,9 @@ internal static partial class SubagentTools
         foreach (var item in items)
         {
             if (IsHandle(item) || (groups && item is ParentAddress or ChildrenAddress)) continue;
-            error = $"\"{TextBounds.Truncate(item, 40)}\" is not a handle" + (groups ? ", parent or children." : ".");
+            // An agent that knows a subagent only by its title learns where its handle is (to is team's, handles subagent's).
+            error = $"\"{TextBounds.Truncate(item, 40)}\" is not a handle" + (groups ? ", parent or children" : "") +
+                (property == "to" ? "; team board (without message) lists your siblings' handles." : "; subagent status lists your subagents' handles.");
             return false;
         }
         if (groups && items.Length > 1 && items.Any(item => item is ParentAddress or ChildrenAddress))
