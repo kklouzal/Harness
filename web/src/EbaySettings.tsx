@@ -5,6 +5,7 @@ import { useReportUnsavedChanges } from './settingsDirty.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { ebayMarketplaceLabel, ebaySaveBody, readEbaySettings, type EbaySettingsData } from './ebaySettings.ts'
 import { formatDateTime } from './dateTime.ts'
+import { keepFocusInSection } from './focusRestore.ts'
 
 /** Instance-wide eBay keyset for the ebay_search tool (docs/ebay.md). The Client Secret is write-only. */
 export function EbaySettings({ request = api }: { request?: typeof api }) {
@@ -89,8 +90,8 @@ export function EbaySettings({ request = api }: { request?: typeof api }) {
     {error && <p className="error" role="alert">{error}</p>}
     {message && <p className="workspace-success" role="status">{message}</p>}
     {busy && <p role="status">{data ? 'Processing eBay request…' : 'Loading eBay settings…'}</p>}
-    {!data && !busy && <button type="button" onClick={() => void perform('load')}>Reload eBay settings</button>}
-    {data && <form className="settings-form" onSubmit={event => { event.preventDefault(); void perform('save') }}>
+    {!data && !busy && <button type="button" onClick={keepFocusInSection(() => perform('load'))}>Reload eBay settings</button>}
+    {data && <form className="settings-form" onSubmit={event => { event.preventDefault(); keepFocusInSection(() => perform('save'))() }}>
       <fieldset className="settings-timeouts" disabled={busy}>
         <legend>Keyset and marketplace</legend>
         <label><input type="checkbox" checked={enabled} onChange={event => setEnabled(event.target.checked)} /> Enable ebay_search for all agents</label>
@@ -109,14 +110,14 @@ export function EbaySettings({ request = api }: { request?: typeof api }) {
           </select></label>
         <div className="settings-actions">
           <button className="primary-button" type="submit" disabled={!dirty}>Save eBay settings</button>
-          <button type="button" disabled={!data.settings.secretConfigured || dirty} onClick={() => void perform('test')}>Test connection</button>
+          <button type="button" disabled={!data.settings.secretConfigured || dirty} onClick={keepFocusInSection(() => perform('test'))}>Test connection</button>
           <ConfirmButton className="danger" confirmLabel="Confirm removal" disabled={!data.settings.secretConfigured}
             message="Remove the saved eBay keyset and disable ebay_search for all agents? Unsaved changes will not be applied."
-            onConfirm={() => void perform('remove')}>Remove keyset</ConfirmButton>
+            onConfirm={keepFocusInSection(() => perform('remove'))}>Remove keyset</ConfirmButton>
           {dirty
             ? <ConfirmButton confirmLabel="Confirm discard and reload" className="secondary-button"
-              message="Discard your unsaved changes and reload the saved settings?" onConfirm={() => { setClientId(''); setClientSecret(''); void perform('load') }}>Reload settings</ConfirmButton>
-            : <button type="button" onClick={() => void perform('load')}>Reload settings</button>}
+              message="Discard your unsaved changes and reload the saved settings?" onConfirm={keepFocusInSection(() => { setClientId(''); setClientSecret(''); return perform('load') })}>Reload settings</ConfirmButton>
+            : <button type="button" onClick={keepFocusInSection(() => perform('load'))}>Reload settings</button>}
         </div>
         <small>Testing obtains a new token and makes one one-result search with the saved keyset, enabled or not. Save changes first.</small>
       </fieldset>

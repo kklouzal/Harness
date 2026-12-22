@@ -238,6 +238,8 @@ try {
   checks.push('Actual Web Search form saves exact owner configuration and clears submitted secret without echo')
   await page.getByRole('button',{name:'Test saved connection',exact:true}).click()
   await page.getByRole('status').filter({hasText:'completed one test request successfully'}).waitFor()
+  await page.waitForFunction(()=>document.activeElement?.textContent==='Test saved connection')
+  checks.push('A request that disables the Web Search form gives focus back to the button that sent it')
   failSearchTest=true
   await page.getByRole('button',{name:'Test saved connection',exact:true}).click()
   await page.getByRole('alert').filter({hasText:'Controlled credential rejection'}).waitFor()
@@ -246,7 +248,7 @@ try {
   checks.push('Failed explicit search test removes previous success presentation')
   await page.getByLabel('Default result country').selectOption('GB')
   await page.getByRole('button',{name:'Remove key',exact:true}).click()
-  await page.getByRole('status').filter({hasText:'disable Web Search for all your agents'}).waitFor()
+  await page.getByRole('status').filter({hasText:'disable Web Search for all agents'}).waitFor()
   await page.getByRole('button',{name:'Confirm removal',exact:true}).click()
   await page.getByRole('status').filter({hasText:'API key removed; Web Search disabled.'}).waitFor()
   assert.equal(searchWrites.at(-1).country,'US')

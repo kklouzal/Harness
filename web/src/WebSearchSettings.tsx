@@ -5,6 +5,7 @@ import { useReportUnsavedChanges } from './settingsDirty.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { readWebSearchSettings, webSearchCodeLabel, webSearchSaveBody, type WebSearchSettingsData } from './webSearchSettings.ts'
 import { formatDateTime } from './dateTime.ts'
+import { keepFocusInSection } from './focusRestore.ts'
 
 /** Instance-wide tool service; independent of model selection and runtime form saves. */
 export function WebSearchSettings({ request = api }: { request?: typeof api }) {
@@ -87,13 +88,13 @@ export function WebSearchSettings({ request = api }: { request?: typeof api }) {
   useReportUnsavedChanges('web-search', dirty)
   return <section aria-labelledby="web-search-title" className={`${workspaceClasses.surface} settings-group`} aria-busy={busy}>
     <WorkspaceSurfaceHeader description="Instance-wide tool service, independent of model selection." meta="Tool service" title="Brave Web Search" titleId="web-search-title" />
-    <p>One search service shared by all your agents. Searches return links and excerpts; they do not automatically browse pages or generate answers.</p>
+    <p>One search service shared by all agents of this Harness. Searches return links and excerpts; they do not automatically browse pages or generate answers.</p>
     <p className="muted">Queries are sent to Brave. Keep secrets and private records out of queries. Harness retains tool results: confirm that your Brave agreement permits storage and the intended downstream use before enabling searches.</p>
     {error && <p className="error" role="alert">{error}</p>}
     {message && <p className="workspace-success" role="status">{message}</p>}
     {busy && <p role="status">{data ? 'Processing Web Search request…' : 'Loading Web Search settings…'}</p>}
-    {!data && !busy && <button type="button" onClick={() => void perform('load')}>Reload Web Search settings</button>}
-    {data && <form className="settings-form" onSubmit={event => { event.preventDefault(); void perform('save') }}>
+    {!data && !busy && <button type="button" onClick={keepFocusInSection(() => perform('load'))}>Reload Web Search settings</button>}
+    {data && <form className="settings-form" onSubmit={event => { event.preventDefault(); keepFocusInSection(() => perform('save'))() }}>
       <fieldset className="settings-timeouts" disabled={busy}>
         <legend>Search access and defaults</legend>
         <label><input type="checkbox" checked={enabled} onChange={event => setEnabled(event.target.checked)} /> Enable web_search for all agents</label>
@@ -115,14 +116,14 @@ export function WebSearchSettings({ request = api }: { request?: typeof api }) {
           </select></label>
         <div className="settings-actions">
           <button className="primary-button" type="submit" disabled={!dirty}>Save Web Search settings</button>
-          <button type="button" disabled={!data.settings.keyConfigured || dirty} onClick={() => void perform('test')}>Test saved connection</button>
+          <button type="button" disabled={!data.settings.keyConfigured || dirty} onClick={keepFocusInSection(() => perform('test'))}>Test saved connection</button>
           <ConfirmButton className="danger" confirmLabel="Confirm removal" disabled={!data.settings.keyConfigured}
-            message="Remove the saved Brave key and disable Web Search for all your agents? Unsaved defaults will not be applied."
-            onConfirm={() => void perform('remove')}>Remove key</ConfirmButton>
+            message="Remove the saved Brave key and disable Web Search for all agents? Unsaved defaults will not be applied."
+            onConfirm={keepFocusInSection(() => perform('remove'))}>Remove key</ConfirmButton>
           {dirty
             ? <ConfirmButton confirmLabel="Confirm discard and reload" className="secondary-button"
-              message="Discard your unsaved changes and reload the saved settings?" onConfirm={() => { setApiKey(''); void perform('load') }}>Reload settings</ConfirmButton>
-            : <button type="button" onClick={() => void perform('load')}>Reload settings</button>}
+              message="Discard your unsaved changes and reload the saved settings?" onConfirm={keepFocusInSection(() => { setApiKey(''); return perform('load') })}>Reload settings</ConfirmButton>
+            : <button type="button" onClick={keepFocusInSection(() => perform('load'))}>Reload settings</button>}
         </div>
         <small>Testing makes one fixed search and may consume quota. It uses saved settings and also works while agent search is disabled. Unsaved changes must be saved first.</small>
       </fieldset>
