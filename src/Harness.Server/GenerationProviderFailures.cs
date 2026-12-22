@@ -25,6 +25,11 @@ internal static class GenerationProviderFailures
         {
             throw new ProviderUnavailableException($"{unusable.Message} Nothing was sent to the provider; {wording.Nothing}.", unusable);
         }
+        catch (ProviderRedirectRefusedException refused)
+        {
+            throw new ProviderUnavailableException(
+                $"{ProviderRedirectRefusedException.StatusDetail.TrimEnd('.')}; {wording.Nothing}.", refused);
+        }
         // No connection was made, so this request never reached a server.
         catch (HttpRequestException unreached) when (unreached.HttpRequestError
             is HttpRequestError.NameResolutionError or HttpRequestError.ConnectionError or HttpRequestError.SecureConnectionError)

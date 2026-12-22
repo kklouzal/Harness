@@ -33,6 +33,14 @@ public sealed class GenerationProviderFailuresTests
     }
 
     [Fact]
+    public async Task ARefusedRedirectNamesTheFixWithoutItsTarget()
+    {
+        var error = await Fails(new ProviderRedirectRefusedException("redirected to http://elsewhere.test"));
+        Assert.Equal("The server redirects to another address, which Harness does not follow. An Administrator can enter that address "
+            + "as the base URL in Settings → Providers; no image was generated.", error.Message);
+    }
+
+    [Fact]
     public async Task ATimeoutNamesTheProviderTimeoutAndOtherTransportFailuresStayGeneric()
     {
         Assert.Equal("Timed out after 45 s.", (await Fails(new TaskCanceledException())).Message);
