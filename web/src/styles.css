@@ -2180,8 +2180,8 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .queue-status:has(> .usage-toggle) > .queue-status-text { padding-block: 0.15rem; }
 .queue-status[data-one-line] .composer-status-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .usage-toggle { flex: none; min-height: 1.5rem; margin-block: -0.125rem; padding: 0 var(--space-1); gap: 0.25rem; border-color: transparent; color: var(--color-muted-strong); background: transparent; box-shadow: none; font-size: var(--text-2xs); }
-/* On phones the usage takes the full width under the status and the button. */
-@media (max-width: 720px) {
+/* A narrow pane (a phone, a tablet, the inspector open) gives the usage the full width under the status and the button. */
+@container chat-content (max-width: 40rem) {
   .queue-status { flex-wrap: wrap; gap: 0.25rem var(--space-3); }
   .queue-status-text { display: contents; }
   .queue-status .composer-status-text { flex: 1 1 0; min-width: calc(100% - 6rem); padding-block: 0.15rem; }
