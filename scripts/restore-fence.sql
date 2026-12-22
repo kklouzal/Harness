@@ -41,8 +41,14 @@ UPDATE tool_executions SET status = 'execution_failed',
 WHERE status IN ('pending', 'running');
 -- Ending a run turns a message waiting behind it into the conversation's next queued run, by a trigger deferred to commit.
 -- Fired here instead, each such turn ends like the others: its message stays in the conversation and does not run.
+-- An open question holds such messages until it is answered, and they would run then. So it goes first, as any new turn removes it.
 DO $restore_runs$ BEGIN
-    SET CONSTRAINTS runs_promote_pending_steering IMMEDIATE;
+    SET CONSTRAINTS runs_promote_pending_steering, pending_user_questions_release_turn_queue IMMEDIATE;
+    WITH cleared AS (
+        DELETE FROM pending_user_questions question WHERE EXISTS (SELECT 1 FROM run_steering_requests waiting
+            WHERE waiting.conversation_id = question.conversation_id AND waiting.delivery_status = 'pending' AND waiting.disposition = 'queued')
+        RETURNING tool_execution_id)
+    DELETE FROM user_notification_events event USING cleared WHERE event.question_execution_id = cleared.tool_execution_id;
     LOOP
         UPDATE runs SET status = 'failed', completed_at = GREATEST(clock_timestamp(), COALESCE(started_at, created_at)),
                 error = 'This database was restored from a backup; whether this run went further is unknown. It was not repeated.'

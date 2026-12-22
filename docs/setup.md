@@ -146,7 +146,7 @@ What the fence does (`harness_instance.restore_epoch` advances and `recovery_cut
 
 - Every browser session and outstanding invitation, setup or email capability ends, and every security stamp rotates, which voids reset tokens.
 - Restored `Ready` runtime rows stop being authority over any Pod.
-- Queued and running runs, tools, jobs, compactions and pending elicitations are failed with a message saying whether they ran is unknown. None is replayed, and a message waiting behind one of them stays in its conversation as a turn that did not run. Pending wakes and provider continuations end with an autonomous epoch.
+- Queued and running runs, tools, jobs, compactions and pending elicitations are failed with a message saying whether they ran is unknown. None is replayed, and a message waiting behind one of them stays in its conversation as a turn that did not run; an open question that was holding such a message closes. Pending wakes and provider continuations end with an autonomous epoch.
 - Cron: each recurring job skips what was due and keeps its phase, or its time on its chosen weekdays. A result with no delivery decision yet is not sent. A one-shot that was due may have fired after the backup, so it moves a year out for its owner to reschedule or remove.
 - Channels: unsent delivery fails, a send in progress becomes unknown, and every route and connection generation ends. A later redelivery from before the cutoff, or with no date, is refused even with its receipt lost to the rollback.
 
