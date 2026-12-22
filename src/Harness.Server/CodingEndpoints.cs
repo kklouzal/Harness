@@ -849,8 +849,7 @@ internal static class CodingEndpoints
         var name = reference?.Trim() is { Length: > 0 } text ? text : project.DefaultBranch;
         string revision;
         if (GitEngine.IsSha(name)) revision = name + "^{commit}";
-        else if (name == project.DefaultBranch || name.StartsWith("harness/", StringComparison.Ordinal)
-                 && name.Length <= 80 && name.All(character => char.IsAsciiLetterOrDigit(character) || character is '/' or '-'))
+        else if (name == project.DefaultBranch || IsConversationBranch(name))
             revision = $"refs/heads/{name}";
         else throw new ArgumentException(
             "ref must be the default branch, a conversation branch (harness/...), a full commit hash, or worktree with conversationId.");
@@ -858,6 +857,12 @@ internal static class CodingEndpoints
                      ?? throw new KeyNotFoundException("The ref was not found in this project.");
         return (project, root, commit);
     }
+
+    // The longest name project_branches allows is an isolated subagent's: harness/sub/<63 characters>/<24 characters>.
+    private const int MaxBranchNameLength = 100;
+
+    internal static bool IsConversationBranch(string name) => name.StartsWith("harness/", StringComparison.Ordinal)
+        && name.Length <= MaxBranchNameLength && name.All(character => char.IsAsciiLetterOrDigit(character) || character is '/' or '-');
 
     internal const int MaxBrowserPathLength = 4096;
 

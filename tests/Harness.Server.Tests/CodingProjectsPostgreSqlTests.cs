@@ -555,8 +555,9 @@ public sealed class CodingProjectsPostgreSqlTests
             Assert.False(Directory.Exists(worktree.ServerPath));
             Assert.False(Directory.Exists(Path.Combine(checkCaches, conversation.ToString("D"))));
             Assert.True(Directory.Exists(otherCache));
-            var archived = await harness.Service.Engine.ResolveAsync(projectRoot, GitEngine.ArchiveRef(conversation), Token);
-            Assert.Equal(branch.BaseCommit, archived);
+            // The archive holds the branch with the worktree's uncommitted files on top (without what snapshots omit).
+            Assert.Equal(branch.BaseCommit, await harness.Service.Engine.ResolveAsync(projectRoot, GitEngine.ArchiveRef(conversation) + "^", Token));
+            Assert.NotNull(await harness.Service.Engine.ResolveAsync(projectRoot, GitEngine.ArchiveRef(conversation) + ":parser.c", Token));
             Assert.Null(await harness.Service.Engine.ResolveAsync(projectRoot, $"refs/heads/{branch.BranchName}", Token));
 
             // Retention keeps every ref for 30 days after abandonment, then deletes them.
@@ -960,6 +961,49 @@ public sealed class CodingProjectsPostgreSqlTests
             }
         }
 
+        // git worktree add makes the branch before it checks the files out. Stopped by a cancelled request it leaves the
+        // branch; killed with the server it leaves some of the files. The next attempt starts over in both cases.
+        [PostgreSqlFact]
+        public async Task AnInterruptedWorktreeCreationIsStartedOver()
+        {
+            SkipWithoutGit();
+            await using var harness = await StartAsync("coding-worktree-interrupted");
+            var agent = await CreateAgentAsync(harness.Client);
+            var (project, conversation) = await ProjectWithConversationAsync(harness, agent);
+            var source = harness.Service.Worktree((await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!);
+            await File.WriteAllTextAsync(Path.Combine(source.ServerPath, "kept.txt"), "content\n", Token);
+            var fork = (await harness.Service.SaveUserMilestoneAsync(harness.Owner.Id, conversation, "A file", Token))!;
+            var runtime = (ManagedGitRuntime)((TestOwnerRuntimes)harness.Factory.Services.GetRequiredService<IOwnerRuntimes>()).Runtime!;
+
+            var cancelled = await ForkAsync("add");
+            await harness.Service.Engine.CreateRefAsync(cancelled.ProjectRoot, $"refs/heads/{cancelled.BranchName}", cancelled.BaseCommit, Token);
+            await CompletesAsync(cancelled);
+
+            var killed = await ForkAsync("lock");
+            File.Delete(Path.Combine(harness.Service.Worktree(killed).ServerPath, "kept.txt"));
+            await CompletesAsync(killed);
+
+            async Task<CodingBranch> ForkAsync(string failing)
+            {
+                runtime.Intercept = arguments => arguments is ["worktree", var action, ..] && action == failing
+                    ? new GitRunResult("failed", 128, [], "fatal: interrupted"u8.ToArray(), false, false, 1, ProcessSettlementConfirmed: true)
+                    : null;
+                using var response = await harness.Client.PostAsJsonAsync($"/api/projects/{project}/conversations",
+                    new { title = "Fork", forkFromCheckpointId = fork.Id }, Token);
+                runtime.Intercept = null;
+                var body = await Json(response);
+                Assert.Equal(JsonValueKind.String, body.GetProperty("worktreeError").ValueKind);
+                return (await harness.Store.GetBranchAsync(harness.Owner.Id,
+                    body.GetProperty("conversation").GetProperty("conversationId").GetGuid(), Token))!;
+            }
+
+            async Task CompletesAsync(CodingBranch branch)
+            {
+                Assert.Equal("present", (await harness.Service.EnsureWorktreeAsync(branch, Token)).WorktreeState);
+                Assert.True(File.Exists(Path.Combine(harness.Service.Worktree(branch).ServerPath, "kept.txt")));
+            }
+        }
+
         // The archive ref is written before the worktree or the branch is removed: a failed write keeps
         // both (the task fails and is retried), and the retry archives and removes them.
         [PostgreSqlFact]
@@ -1003,6 +1047,50 @@ public sealed class CodingProjectsPostgreSqlTests
             Assert.Null(await harness.Service.Engine.ResolveAsync(projectRoot, $"refs/heads/{branch.BranchName}", Token));
             Assert.False(Directory.Exists(worktree.ServerPath));
             Assert.Equal("removed", (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!.WorktreeState);
+        }
+
+        // Files no turn committed (a terminal's edits after the last turn) are archived on top of the branch before the worktree
+        // goes. A removal that failed half-way never archives what is left of it, and holds up no other branch.
+        [PostgreSqlFact]
+        public async Task ARemovedWorktreesUncommittedFilesStayInTheArchive()
+        {
+            SkipWithoutGit();
+            await using var harness = await StartAsync("coding-archive-uncommitted");
+            var agent = await CreateAgentAsync(harness.Client);
+            var (project, conversation) = await ProjectWithConversationAsync(harness, agent);
+            using var second = await harness.Client.PostAsJsonAsync($"/api/projects/{project}/conversations", new { title = "Other work" }, Token);
+            var other = (await Json(second)).GetProperty("conversation").GetProperty("conversationId").GetGuid();
+            var branch = (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!;
+            var worktree = harness.Service.Worktree(branch);
+            await File.WriteAllTextAsync(Path.Combine(worktree.ServerPath, "notes.txt"), "by hand\n", Token);
+            var maintenance = harness.Factory.Services.GetRequiredService<CodingMaintenance>();
+            var projectRoot = ExecRootDescriptor.Project(harness.Owner.Id, agent, project);
+            var now = harness.Clock.GetUtcNow().UtcDateTime;
+            await using (var connection = new NpgsqlConnection(harness.ConnectionString))
+            {
+                await connection.OpenAsync(Token);
+                await using var merge = new NpgsqlCommand("UPDATE project_branches SET status = 'merged' WHERE project_id = @project;", connection);
+                merge.Parameters.AddWithValue("project", project);
+                await merge.ExecuteNonQueryAsync(Token);
+            }
+            var runtime = (ManagedGitRuntime)((TestOwnerRuntimes)harness.Factory.Services.GetRequiredService<IOwnerRuntimes>()).Runtime!;
+            runtime.Intercept = arguments => arguments is ["worktree", "remove", ..] && arguments[^1].EndsWith(conversation.ToString("D"), StringComparison.Ordinal)
+                ? new GitRunResult("failed", 128, [], "fatal: failed to delete"u8.ToArray(), false, false, 1, ProcessSettlementConfirmed: true)
+                : null;
+            await Assert.ThrowsAsync<GitOperationException>(() => maintenance.ReconcileAsync(harness.Owner.Id, project, projectRoot, now, Token));
+            Assert.Equal("removed", (await harness.Store.GetBranchAsync(harness.Owner.Id, other, Token))!.WorktreeState);
+            Assert.Equal("removing", (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!.WorktreeState);
+
+            // The failed removal had already deleted the file.
+            File.Delete(Path.Combine(worktree.ServerPath, "notes.txt"));
+            runtime.Intercept = null;
+            Assert.Equal(1, await maintenance.ReconcileAsync(harness.Owner.Id, project, projectRoot, now, Token));
+            Assert.False(Directory.Exists(worktree.ServerPath));
+            var engine = harness.Service.Engine;
+            var archive = GitEngine.ArchiveRef(conversation);
+            Assert.NotNull(await engine.ResolveAsync(projectRoot, $"{archive}:notes.txt", Token));
+            Assert.Equal(branch.BaseCommit, await engine.ResolveAsync(projectRoot, $"{archive}^", Token));
+            Assert.Equal(branch.BaseCommit, await engine.ResolveAsync(projectRoot, GitEngine.ArchiveRef(other), Token)); // Nothing uncommitted: its tip.
         }
 
         // Project-check scratch that cannot be removed (a check still writing it) is left to the sidecar's
@@ -1937,7 +2025,7 @@ public sealed class CodingProjectsPostgreSqlTests
             using (var working = await harness.Client.PutAsJsonAsync($"/api/conversations/{conversation}/coding/mode", new { mode = "plan", revision = 1 }, Token))
             {
                 Assert.Equal(HttpStatusCode.Conflict, working.StatusCode);
-                Assert.Contains("subagent of this conversation is still working", (await Json(working)).GetProperty("error").GetString(), StringComparison.Ordinal);
+                Assert.Contains("A subagent of this conversation, or a background command it started, is still working", (await Json(working)).GetProperty("error").GetString(), StringComparison.Ordinal);
             }
             await using (var settleDb = new NpgsqlConnection(harness.ConnectionString))
             {

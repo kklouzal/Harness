@@ -265,13 +265,13 @@ internal static class SubagentSchema
 
         {{ActivationAuthoritySql(voiceDevices: false)}}
 
-        -- When the current turn of a team's root conversation began: its latest run that a wake did not start. Schema 15:
-        -- newest first with a limit (the runs index walks back from the newest run and stops at the first turn) instead of
-        -- max() over every run of the conversation; the same value (runs.created_at is NOT NULL).
+        -- When the current turn of a team's root conversation began: its latest run that Harness did not start itself (a wake
+        -- batch or a scheduled job's result notice continues the turn, budgets included). Schema 15: newest first with a
+        -- limit (the runs index walks back from the newest run and stops at the first turn) instead of max() over every run
+        -- of the conversation; the same value (runs.created_at is NOT NULL).
         CREATE OR REPLACE FUNCTION harness_team_turn_start(p_team uuid) RETURNS timestamptz LANGUAGE sql STABLE AS $body$
             SELECT COALESCE((SELECT turn.created_at FROM runs turn
-                WHERE turn.conversation_id = p_team AND NOT EXISTS (SELECT 1 FROM conversation_wakes started
-                    WHERE started.delivered_run_id = turn.id AND started.delivery_kind = 'turn')
+                WHERE turn.conversation_id = p_team AND NOT {{RunResponse.WakeSql("turn")}}
                 ORDER BY turn.created_at DESC LIMIT 1), '-infinity'::timestamptz)
         $body$;
 

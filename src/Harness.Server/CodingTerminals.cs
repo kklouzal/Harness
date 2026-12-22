@@ -67,11 +67,31 @@ internal sealed class CodingTerminalService(
     /// <summary>
     /// Removes the previous server lifetime's rows of owners with no generation, whose PTYs are certainly gone,
     /// then admits terminals. An owner with a generation keeps its rows until that generation's recovery
-    /// closes those PTYs or its termination is proved. Needs no live runtime.
+    /// closes those PTYs or its termination is proved. Needs no live runtime. Terminals are refused until it succeeds, so it is
+    /// retried each <see cref="SweepInterval"/>.
     /// </summary>
     internal async Task RecoverAsync(CancellationToken cancellationToken)
     {
         await recovery.WaitAsync(cancellationToken);
+        while (true)
+        {
+            try
+            {
+                await RemoveStoppedOwnersRowsAsync(cancellationToken);
+                break;
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning(exception, "Project terminals of the previous server lifetime could not be recovered; it will be retried");
+                await Task.Delay(SweepInterval, clock, cancellationToken);
+            }
+        }
+        _ready.TrySetResult();
+    }
+
+    private async Task RemoveStoppedOwnersRowsAsync(CancellationToken cancellationToken)
+    {
         var removed = 0;
         foreach (var owner in await AccountDirectory.AllOwnersAsync(store.ConnectionString, cancellationToken))
         {
@@ -83,7 +103,6 @@ internal sealed class CodingTerminalService(
         }
         if (removed > 0 && logger.IsEnabled(LogLevel.Information))
             logger.LogInformation("Removed {Count} project terminal row(s) of the previous server lifetime", removed);
-        _ready.TrySetResult();
     }
 
     private void EnsureReady()
@@ -161,6 +180,17 @@ internal sealed class CodingTerminalService(
         var transaction = ownerDb.Transaction;
         Guid agent;
         CodingMode mode;
+        // Locked first, on its own: an admission that waited here must see the terminal another one added, or the removal or git
+        // work that claimed the worktree.
+        await using (var fence = new NpgsqlCommand("""
+            SELECT 1 FROM coding_conversations cc JOIN conversations c ON c.id = cc.conversation_id AND c.owner_user_id = cc.owner_user_id
+            WHERE cc.conversation_id = @id AND cc.owner_user_id = @owner FOR UPDATE OF cc, c;
+            """, connection, transaction))
+        {
+            fence.Parameters.AddWithValue("id", branch.ConversationId);
+            fence.Parameters.AddWithValue("owner", branch.OwnerUserId);
+            await fence.ExecuteNonQueryAsync(cancellationToken);
+        }
         await using (var read = new NpgsqlCommand("""
             SELECT c.agent_id, cc.mode, b.status, b.worktree_state,
                 (SELECT count(*)::int FROM coding_terminals t WHERE t.conversation_id = cc.conversation_id),
@@ -169,8 +199,7 @@ internal sealed class CodingTerminalService(
             JOIN projects p ON p.id = cc.project_id
             JOIN conversations c ON c.id = cc.conversation_id AND c.owner_user_id = cc.owner_user_id
             JOIN project_branches b ON b.conversation_id = cc.conversation_id
-            WHERE cc.conversation_id = @id AND cc.owner_user_id = @owner
-            FOR UPDATE OF cc, c;
+            WHERE cc.conversation_id = @id AND cc.owner_user_id = @owner;
             """, connection, transaction))
         {
             read.Parameters.AddWithValue("id", branch.ConversationId);

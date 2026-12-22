@@ -224,8 +224,12 @@ public sealed class SkillLearningWorkerPostgreSqlTests
                 new(skill.Id, 1, [new("praise", [failed])]), ct).GetAwaiter().GetResult());
             Assert.NotNull(await context.Store.CreateUsageReviewJobAsync(context.Owner, scope, sources, new(skill.Id, 1, [new("failed_step", [failed])]), ct));
             Assert.Null(await context.Store.CreateUsageReviewJobAsync(context.Owner, scope, sources, new(skill.Id, 1, [new("failed_step", [failed])]), ct));
+            // What the conversation's last window left open is the next window's, not the review's.
+            await context.ExecuteAsync("UPDATE skill_learning_scopes SET unresolved='[{\"Id\":\"open\"}]' WHERE scope_id IN (SELECT id FROM execution_scopes WHERE conversation_id=@conversation)", ct);
             Assert.True(await context.Worker.ProcessOneAsync(ct));
             Assert.Equal(2, context.Plugin.Calls);
+            Assert.Equal(1L, await context.ScalarAsync<long>(
+                "SELECT count(*) FROM skill_learning_scopes c JOIN execution_scopes s ON s.id=c.scope_id WHERE s.conversation_id=@conversation AND jsonb_array_length(c.unresolved)=1", ct));
             if (rewording)
             {
                 Assert.Equal("done", (await context.JobAsync(ct)).Stage);
@@ -567,6 +571,45 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             Assert.Equal(duplicate, await context.Catalog.RestoreUserSkillAsync(context.Owner, newer.Id, ct));
         }, outcomes: true);
 
+    // A running turn that was given the newer skill keeps it, so the confirmed pair is asked again once that turn has ended.
+    [PostgreSqlFact]
+    public Task AConfirmedDuplicateHeldByARunningTurnIsAskedAgain() => RunScriptedAsync(
+        ["Check why the bars are clipped."],
+        (call, messages) => JsonSerializer.Serialize(new { reason = "Both list members, then extract.", duplicate = true, readRequests = Array.Empty<object>() }),
+        async (context, ct) =>
+        {
+            await ActiveWithoutPendingWindowAsync(context, ct);
+            var keeper = await LearnedElsewhereAsync(context, SkillContractTests.Example, TimeSpan.FromDays(3), incubate: false, ct);
+            var newer = await LearnedElsewhereAsync(context, SkillContractTests.Example with { Title = "Inspect a zebra tarball before unpacking" },
+                TimeSpan.FromDays(1), incubate: false, ct);
+            var run = await context.ScalarAsync<Guid>("SELECT id FROM runs WHERE conversation_id=@conversation", ct);
+            await using (var held = new NpgsqlCommand("""
+                INSERT INTO skill_curator_events(id,owner_user_id,skill_id,action,reason) VALUES(gen_random_uuid(),@owner,@newer,'duplicate',@reason);
+                UPDATE runs SET status='running',completed_at=NULL WHERE id=@run;
+                INSERT INTO skill_context_deliveries(scope_id,window_key,skill_id,revision,anchor_message_id,run_id,needed_run_id,status)
+                    SELECT r.execution_scope_id,'held',@newer,1,(SELECT id FROM messages WHERE conversation_id=r.conversation_id LIMIT 1),r.id,r.id,'accepted'
+                    FROM runs r WHERE r.id=@run;
+                """, context.Connection))
+            {
+                held.Parameters.AddWithValue("owner", context.Owner); held.Parameters.AddWithValue("newer", newer.Id); held.Parameters.AddWithValue("run", run);
+                held.Parameters.AddWithValue("reason", $"Near-duplicate of {keeper.Id:D}; merge awaits confirmation.");
+                await held.ExecuteNonQueryAsync(ct);
+            }
+            var queue = new SkillCurationQueue(context.ConnectionString, context.Outcomes, context.Store);
+            async Task AskAsync(string expected)
+            {
+                Assert.Equal(1, await queue.RunOwnerAsync(context.Owner, ct));
+                await context.ExecuteAsync("UPDATE skill_learning_jobs SET available_at=clock_timestamp()", ct);
+                Assert.True(await context.Worker.ProcessOneAsync(ct));
+                Assert.Equal(expected, await context.ScalarAsync<string>($"SELECT status FROM skills WHERE id='{newer.Id}'", ct));
+            }
+            await AskAsync("active");
+            await context.ExecuteAsync("UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE conversation_id=@conversation", ct);
+            await AskAsync("retired");
+            Assert.Equal(2, context.Plugin.Calls);
+            Assert.Equal(0, await queue.RunOwnerAsync(context.Owner, ct));
+        }, outcomes: true);
+
     // The usage-review queue becomes one usage-review job per skill and pass: its queued learnable uses (a correction cites
     // the user's next message) and its unassisted occurrences with a failed step, each queued once.
     [PostgreSqlFact]
@@ -597,6 +640,20 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             Assert.NotNull(use);
             Assert.True(await context.Outcomes.RecordProcedureAsync(context.Owner, skill.Id, 1, SkillWindow.ForRun(later, context.Conversation, DateTimeOffset.UtcNow),
                 0.8, false, 2, 1, ct));
+            // The oldest one's run was rewound: with nothing to read, it holds back none of the others.
+            var rewound = Guid.NewGuid();
+            await using (var gone = new NpgsqlCommand("""
+                INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@rewound,@owner,@agent,'Rewound');
+                INSERT INTO runs(id,owner_user_id,conversation_id,status,created_at,started_at,completed_at)
+                    VALUES(@rewound,@owner,@rewound,'succeeded',clock_timestamp()-interval '1 day',clock_timestamp()-interval '1 day',clock_timestamp()-interval '1 day');
+                """, context.Connection))
+            {
+                gone.Parameters.AddWithValue("rewound", rewound); gone.Parameters.AddWithValue("owner", context.Owner); gone.Parameters.AddWithValue("agent", context.Agent);
+                await gone.ExecuteNonQueryAsync(ct);
+            }
+            Assert.NotNull(await context.Outcomes.RecordUsageAsync(context.Owner,
+                learnable with { Window = SkillWindow.ForRun(rewound, rewound, DateTimeOffset.UtcNow.AddDays(-1)) }, ct));
+            await context.ExecuteAsync($"UPDATE skill_usage_reviews SET enqueued_at=clock_timestamp()-interval '1 day' WHERE use_id<>'{use}'", ct);
             var queue = new SkillCurationQueue(context.ConnectionString, context.Outcomes, context.Store);
             Assert.Equal(1, await queue.RunOwnerAsync(context.Owner, ct));
             var state = JsonSerializer.Deserialize<SkillLearningState>(await context.ScalarAsync<string>(
@@ -608,6 +665,13 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             Assert.Equal(new[] { run, later }.Order(), usage.Runs!.Order());
             Assert.All(usage.Uses.SelectMany(item => item.EvidenceRefs), reference => Assert.Contains(state.Sources, source => source.Id.ToString("D") == reference));
             Assert.Equal("reviewed", await context.ScalarAsync<string>($"SELECT status FROM skill_usage_reviews WHERE use_id='{use}'", ct));
+            // A mode change ends the review before its call: the same items wait again, and the next pass asks about them.
+            await context.Catalog.SetModeAsync(context.Owner, SkillMode.Shadow, ct);
+            var ended = Assert.IsType<SkillLearningJob>(await context.Store.NextAsync(ct));
+            await context.Store.SaveAsync(ended, "stale", ended.State, ct);
+            Assert.Equal("queued", await context.ScalarAsync<string>($"SELECT status FROM skill_usage_reviews WHERE use_id='{use}'", ct));
+            Assert.Equal(1, await queue.RunOwnerAsync(context.Owner, ct));
+            Assert.Equal(1L, await context.ScalarAsync<long>("SELECT count(*) FROM skill_learning_jobs WHERE stage='distill' AND jsonb_array_length(state->'Usage'->'Uses')=2", ct));
             // Done or not, neither the use nor the occurrence is queued again.
             await context.ExecuteAsync("UPDATE skill_learning_jobs SET stage='done' WHERE scope_id IN (SELECT id FROM execution_scopes WHERE conversation_id=@conversation)", ct);
             Assert.Equal(0, await queue.RunOwnerAsync(context.Owner, ct));

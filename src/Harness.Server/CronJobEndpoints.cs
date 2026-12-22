@@ -1,7 +1,5 @@
 internal static class CronJobEndpoints
 {
-    private const int MaximumPromptLength = 20_000;
-
     internal static void MapCronJobs(this WebApplication app)
     {
         app.MapGet("/api/agents/{agentId:guid}/cron-jobs", ListAsync);
@@ -265,8 +263,8 @@ internal static class CronJobEndpoints
     {
         if (string.IsNullOrWhiteSpace(request.Prompt)
             || !TextBounds.IsPersistable(request.Prompt)
-            || request.Prompt.Length > MaximumPromptLength)
-            return Invalid($"Prompt must contain 1 to {MaximumPromptLength} characters.");
+            || request.Prompt.Length > CronTools.MaxPromptLength)
+            return Invalid($"Prompt must contain 1 to {CronTools.MaxPromptLength} characters.");
         if (request.IntervalSeconds is < CronSchedule.MinimumIntervalSeconds
             or > CronSchedule.MaximumIntervalSeconds)
             return Invalid("Cadence must be from 1 minute to 365 days.");
@@ -337,7 +335,7 @@ internal static class CronJobEndpoints
         {
             if (!CronSchedule.TryParseTime(request.LocalTime, out var time) || request.Weekdays is not (>= 1 and <= CronSchedule.EveryDay))
                 return Invalid("A calendar schedule needs a time of day (HH:mm) and at least one weekday.");
-            if (request.NextRunAt is not null) return Invalid("A calendar schedule sets its own next run; leave Next run out.");
+            if (request.NextRunAt is not null) return Invalid(CronJobStore.CalendarNextRunError);
             (localTime, weekdays) = (time, request.Weekdays);
         }
         else if (request.LocalTime is not null || request.Weekdays is not null)

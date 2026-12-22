@@ -251,7 +251,7 @@ internal sealed class CodingRunSession(CodingService service, CodingWorktree wor
                     var (ahead, behind) = await engine.AheadBehindAsync(root, $"refs/heads/{branch.BaseBranch}", cancellationToken);
                     var (entries, truncated) = await engine.StatusAsync(root, 200, cancellationToken);
                     var conflicts = branch.SyncOperation is null ? [] : await engine.ConflictedPathsAsync(root, cancellationToken);
-                    var violations = await service.GuardAsync(Worktree, claim.Id, cancellationToken);
+                    var violations = await service.GuardAsync(Worktree, claim.Id, cancellationToken, source);
                     var latest = await service.Store.LatestCheckpointAsync(claim.OwnerUserId, branch.ConversationId, cancellationToken);
                     return ModelInputJson.Serialize(new
                     {

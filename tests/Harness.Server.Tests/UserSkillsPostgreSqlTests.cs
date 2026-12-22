@@ -101,6 +101,26 @@ public sealed class UserSkillsPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task OfTwoEditsSavedAtOnceTheSecondIsAConflict()
+    {
+        await using var fixture = await Fixture.CreateAsync("user-skills-concurrent");
+        var id = await CreateAsync(fixture.Client);
+        await using var holder = new NpgsqlConnection(fixture.ConnectionString);
+        await holder.OpenAsync();
+        await using var hold = await holder.BeginTransactionAsync();
+        await using (var fence = new NpgsqlCommand("SELECT 1 FROM skills WHERE id=@id FOR UPDATE", holder, hold))
+        { fence.Parameters.AddWithValue("id", id); await fence.ExecuteScalarAsync(); }
+        Task<HttpResponseMessage> SaveAsync(string title) => fixture.Client.PutAsJsonAsync($"/api/skills/{id}", new { document = Revised(title), expectedRevision = 1 });
+        var saves = new[] { SaveAsync("Rotate the build logs"), SaveAsync("Compress the build logs") };
+        await PostgresTestSupport.WaitForLockWaitersAsync(fixture.ConnectionString, holder.ProcessID, saves.Length, TestContext.Current.CancellationToken);
+        await hold.CommitAsync();
+        var responses = await Task.WhenAll(saves);
+        Assert.Equal([HttpStatusCode.OK, HttpStatusCode.Conflict], responses.Select(response => response.StatusCode).Order());
+        foreach (var response in responses) response.Dispose();
+        Assert.Equal(2L, await Scalar<long>(fixture.ConnectionString, "SELECT count(*) FROM skill_revisions WHERE skill_id=@id", id));
+    }
+
+    [PostgreSqlFact]
     public async Task KeepCopiesALearnedSkillOnceAndOwnSkillsOutliveTheSweepWhileLearningCannotTouchThem()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;

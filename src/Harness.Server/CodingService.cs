@@ -800,12 +800,13 @@ internal sealed partial class CodingService(
         }
         try
         {
-            var worktree = Worktree(current);
-            if (!Directory.Exists(worktree.ServerAdministration))
+            var recorded = await Store.LatestCheckpointAsync(current.OwnerUserId, current.ConversationId, cancellationToken) is not null;
+            if (!recorded) await RemoveInterruptedCreationAsync(current, cancellationToken);
+            if (!Directory.Exists(Worktree(current).ServerAdministration))
                 await engine.AddWorktreeAsync(current.ProjectRoot, current.ConversationId, current.BranchName, current.BaseCommit,
                     cancellationToken);
             var tree = await engine.TreeOfAsync(current.BuildRoot, current.BaseCommit, cancellationToken);
-            if (await Store.LatestCheckpointAsync(current.OwnerUserId, current.ConversationId, cancellationToken) is null)
+            if (!recorded)
             {
                 var id = Guid.NewGuid();
                 var reference = GitEngine.CheckpointRef(current.ConversationId, id);
@@ -826,6 +827,19 @@ internal sealed partial class CodingService(
             throw new CodingWorktreeUnavailableException(
                 "This coding conversation's worktree could not be created, so nothing was run: " + failure.Message, failure);
         }
+    }
+
+    // git worktree add creates the branch first and then checks the files out. One that was cancelled or killed leaves
+    // the branch, which git refuses to create again, or a directory with only some of the files. The creation's base
+    // checkpoint was never recorded, so nothing has worked in the worktree yet: remove both and create them again.
+    private async Task RemoveInterruptedCreationAsync(CodingBranch branch, CancellationToken cancellationToken)
+    {
+        var worktree = Worktree(branch);
+        if (Directory.Exists(worktree.ServerAdministration) || Directory.Exists(worktree.ServerPath))
+            await engine.RemoveWorktreeAsync(branch.ProjectRoot, branch.ConversationId, cancellationToken);
+        var reference = $"refs/heads/{branch.BranchName}";
+        if (await engine.ResolveAsync(branch.ProjectRoot, reference, cancellationToken) == branch.BaseCommit)
+            await engine.DeleteRefsAsync(branch.ProjectRoot, [reference], cancellationToken);
     }
 
     /// <summary>
@@ -1790,8 +1804,8 @@ internal sealed partial class CodingService(
 
     /// <summary>
     /// Hands a branch tip that moved since the last hand-over to the upstream push queue (it only queues; the upstream
-    /// worker pushes while the branch has an open pull request). Called when a run settles and after the user's own sync
-    /// or milestone; a rewritten history is pushed with a lease.
+    /// worker pushes while the branch has an open pull request). Called when a run settles and after the user's own sync,
+    /// milestone or parked-branch merge; a rewritten history is pushed with a lease.
     /// </summary>
     internal async Task QueueMovedTipAsync(CodingBranch branch, CancellationToken cancellationToken)
     {
@@ -1863,6 +1877,8 @@ internal sealed partial class CodingService(
         return (reader.GetDateTime(0), reader.GetBoolean(1));
     }
 
+    private const string SourceBranchMoved = "source_branch_moved";
+
     /// <summary>
     /// The source-branch rule for an isolated member: its parent's branch moved since the last check
     /// to a commit of the member's own history (not back to an earlier tip of its own, a restore or rewind), while the parent
@@ -1885,7 +1901,7 @@ internal sealed partial class CodingService(
         if (!active && !await engine.IsAncestorAsync(worktree.Root, current, previous, cancellationToken)
             && await engine.IsAncestorAsync(worktree.Root, current, "HEAD", cancellationToken)
             && !await engine.MovedByHarnessAsync(worktree.Root, reference, current, cancellationToken))
-            return new("source_branch_moved",
+            return new(SourceBranchMoved,
                 $"Your parent's branch {branch.BaseBranch} was moved from {previous[..12]} to {current[..12]}, a commit of your own branch. " +
                 $"Only your parent changes its branch (it merges your work with git_sync source). Put it back with " +
                 $"`git update-ref refs/heads/{branch.BaseBranch} {previous} {current}`.");
@@ -1904,8 +1920,9 @@ internal sealed partial class CodingService(
                 violations = [.. violations, moved];
             foreach (var violation in violations)
                 await DiagnoseAsync(worktree.Branch, runId, "invariant_violation", violation.Code, violation.Message);
+            // Without the run's watch (the conversation's state view) a moved source branch was not checked, so it is not settled.
             await Store.ResolveDiagnosticsAsync(worktree.Branch.OwnerUserId, worktree.Branch.ProjectId, worktree.ConversationId, ["invariant_violation"],
-                violations.Select(violation => violation.Code).ToArray(), cancellationToken);
+                [.. violations.Select(violation => violation.Code), .. source is null ? [SourceBranchMoved] : Array.Empty<string>()], cancellationToken);
             return violations;
         }
         catch (Exception failure) when (failure is not OperationCanceledException || !cancellationToken.IsCancellationRequested)

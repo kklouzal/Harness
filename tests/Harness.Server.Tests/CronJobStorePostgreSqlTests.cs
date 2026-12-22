@@ -223,22 +223,51 @@ public sealed partial class CronJobStorePostgreSqlTests
 
                 var sameOwner = store.CreateAsync(holder.Id, holderAgent,
                     new CronJobInput("Same owner.", 60, 60, false, false, holderProvider, holderProvider.Model, null), now, token);
-                await TestWait.UntilAsync(async () =>
-                {
-                    await using var connection = new NpgsqlConnection(connectionString);
-                    await connection.OpenAsync(token);
-                    await using var command = new NpgsqlCommand(
-                        """
-                        SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
-                            WHERE l.locktype='advisory' AND NOT l.granted AND l.classid=1214715
-                              AND a.application_name = current_setting('application_name'))
-                        """, connection);
-                    return await command.ExecuteScalarAsync(token) is true;
-                });
+                await UntilWaiting();
                 Assert.False(sameOwner.IsCompleted);
                 await held.CommitAsync(token);
                 Assert.Equal(CronMutationStatus.Succeeded, (await sameOwner.WaitAsync(TimeSpan.FromSeconds(15), token)).Status);
             }
+
+            // An edit that waited for a scheduler pass sees the occurrence that pass admitted, and is refused.
+            var job = (await store.CreateAsync(holder.Id, holderAgent,
+                new CronJobInput("Edited while admitted.", 60, 60, false, false, holderProvider, holderProvider.Model, null), now, token)).Job!;
+            await using (var admitting = await OwnerDb.BeginAsync(connectionString, holder.Id, token))
+            {
+                await store.LockScheduleForMutationAsync(admitting, token);
+                await using (var occurrence = new NpgsqlCommand("""
+                    SELECT 1 FROM cron_jobs WHERE id=@job FOR UPDATE;
+                    INSERT INTO runs(id,owner_user_id,conversation_id,status) VALUES(@run,@owner,@conversation,'queued');
+                    INSERT INTO cron_job_runs(cron_job_id,run_id,owner_user_id,agent_id,conversation_id,scheduled_for)
+                        VALUES(@job,@run,@owner,@agent,@conversation,clock_timestamp());
+                    """, admitting.Connection, admitting.Transaction))
+                {
+                    occurrence.Parameters.AddWithValue("job", job.Id);
+                    occurrence.Parameters.AddWithValue("run", Guid.NewGuid());
+                    occurrence.Parameters.AddWithValue("owner", holder.Id);
+                    occurrence.Parameters.AddWithValue("agent", holderAgent);
+                    occurrence.Parameters.AddWithValue("conversation", job.ConversationId);
+                    await occurrence.ExecuteNonQueryAsync(token);
+                }
+                var edit = store.UpdateAsync(holder.Id, job.Id, job.Revision,
+                    new CronJobInput("Changed.", 60, 60, false, false, holderProvider, holderProvider.Model, null), now, token);
+                await UntilWaiting();
+                await admitting.CommitAsync(token);
+                Assert.Equal(CronMutationStatus.Active, (await edit.WaitAsync(TimeSpan.FromSeconds(15), token)).Status);
+            }
+
+            Task UntilWaiting() => TestWait.UntilAsync(async () =>
+            {
+                await using var connection = new NpgsqlConnection(connectionString);
+                await connection.OpenAsync(token);
+                await using var command = new NpgsqlCommand(
+                    """
+                    SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+                        WHERE l.locktype='advisory' AND NOT l.granted AND l.classid=1214715
+                          AND a.application_name = current_setting('application_name'))
+                    """, connection);
+                return await command.ExecuteScalarAsync(token) is true;
+            });
         }
         finally { await PostgresTestSupport.DeleteUsers(connectionString, holder.Id, other.Id); }
     }

@@ -108,6 +108,16 @@ public sealed class SubagentWorktreeToolTests
         Assert.Equal(expected, SubagentWorktrees.MemberBranchName(source, handle));
 
     [Fact]
+    public void TheFileBrowserAcceptsTheLongestMemberBranchName()
+    {
+        var root = CodingSchema.BranchName("Investigate the intermittent failures of the nightly import", Guid.NewGuid());
+        var handle = new string('a', SubagentSchema.MaximumHandleCharacters - 2) + "-1";
+        Assert.True(CodingEndpoints.IsConversationBranch(SubagentWorktrees.MemberBranchName(root, handle)));
+        Assert.False(CodingEndpoints.IsConversationBranch("harness/a..b"));
+        Assert.False(CodingEndpoints.IsConversationBranch("other/branch"));
+    }
+
+    [Fact]
     public void RemindersComeAtHalfThreeQuartersAndElevenTwelfthsOfTheSettingAndAMissedMarkIsSkipped()
     {
         var activity = new DateTime(2026, 11, 10, 12, 0, 0, DateTimeKind.Utc);

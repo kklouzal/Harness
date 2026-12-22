@@ -398,7 +398,8 @@ internal sealed class SkillLearningWorker(
     }
 
     // A confirmation (SkillConfirmation): one call, then the decision is recorded and the job ends. The finished job keeps
-    // its question, which is how the maintenance step knows it was asked (SkillLearningStore.ConfirmationAskedAsync).
+    // its question, which is how the maintenance step knows it was asked (SkillLearningStore.ConfirmationAskedAsync), unless
+    // the decision could not be applied: then the pair is asked again on a later pass.
     private async Task ConfirmAsync(SkillLearningJob job, ProviderConfig provider, SkillLearningReferences references,
         SkillConfirmation confirm, CancellationToken authority, CancellationToken token)
     {
@@ -417,6 +418,7 @@ internal sealed class SkillLearningWorker(
             (output, corrections) => confirm.Parse(output, references, corrections), authority);
         if (await SaveExpansionAsync(job, submission.Expansion, token)) return;
         var confirmed = submission.Value.Confirmed;
+        var resolved = true;
         string outcome;
         if (confirm.Kind == SkillConfirmation.Recurrence)
         {
@@ -435,12 +437,12 @@ internal sealed class SkillLearningWorker(
         {
             var aliases = confirmed ? SkillAliases.Terms(string.Join('\n', skill.Document.Title, skill.Document.UseWhen, skill.Document.Summary),
                 other!.Document, await outcomes.AliasesAsync(job.Owner, other.Id, authority), []) : [];
-            var resolved = await outcomes.ResolveDuplicateAsync(job.Owner, skill.Id, other!.Id, confirmed, aliases, authority);
+            resolved = await outcomes.ResolveDuplicateAsync(job.Owner, skill.Id, other!.Id, confirmed, aliases, authority);
             outcome = !resolved ? "duplicate; still held by a running run" : confirmed ? "duplicate; retired" : "distinct";
         }
         if (logger.IsEnabled(LogLevel.Information))
             logger.LogInformation("Skill learning job {JobId}: {Kind} confirmation of skill {SkillId}: {Outcome}.", job.Id, confirm.Kind, skill.Id, outcome);
-        await store.SaveAsync(job, "done", job.State, token);
+        await store.SaveAsync(job, "done", resolved ? job.State : job.State with { Confirm = null }, token);
     }
 
     // A usage review: one call over a batch of a skill's learnable uses (the finished job keeps its batch: SkillCurationQueue
