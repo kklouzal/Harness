@@ -25,6 +25,7 @@ import {
   WorkspaceRail,
 } from './AppPrimitives.tsx'
 import { formatDateTime } from './dateTime.ts'
+import { focusIfDropped, focusableByScript, useFocusAfter } from './focusRestore.ts'
 
 export type MemoryWikiPanelProps = {
   agents: Agent[]
@@ -77,9 +78,21 @@ export function MemoryWikiPanel({
   // Directory reads replace an article but leave the status form mounted.
   const changeDirectory = (proceed: () => void) => statusShown ? proceed() : changePage(proceed)
   const paging = { wikiNext, wikiAfter, wikiCursorHistory, wikiPageNavigationPending, setWikiLoading, setWikiAfter, setWikiNext }
+  // A read disables the directory's controls and replaces the article with the link that was pressed in it: the focus
+  // returns to the control, or stays with the topics or the page.
+  const focusAfterRead = useFocusAfter(wikiLoading || wikiPageLoading)
+  const readDirectory = (proceed: () => void) => changeDirectory(() => {
+    focusAfterRead(() => focusableByScript(document.querySelector('.wiki-topic-navigator')))
+    proceed()
+  })
+  const keepPagePlace = () => {
+    const page = () => focusableByScript(document.querySelector('.memory-wiki-content'))
+    focusAfterRead(page)
+    focusIfDropped(page, { preventScroll: true })
+  }
   const selectPage = useStableCallback((id: string) => {
     if (!statusShown && id === selectedWikiPageId) return
-    changePage(() => { setStatusShown(false); setSelectedWikiPageId(id) })
+    changePage(() => { keepPagePlace(); setStatusShown(false); setSelectedWikiPageId(id) })
   })
   const navigateWikiLink = useCallback((path: string) => selectPage(`wiki:${path}`), [selectPage])
   const refreshMaintenance = useCallback(() => setWikiMaintenanceRefresh((value) => value + 1), [setWikiMaintenanceRefresh])
@@ -98,13 +111,13 @@ export function MemoryWikiPanel({
         <WorkspaceRail className="memory-wiki-rail" labelledBy="memory-wiki-title">
           <WorkspaceHeader
             actions={<>
-              {selectedAgent && <button disabled={wikiLoading} onClick={() => changeDirectory(() => setWikiRefresh((value) => value + 1))} type="button">Refresh pages</button>}
+              {selectedAgent && <button disabled={wikiLoading} onClick={() => readDirectory(() => setWikiRefresh((value) => value + 1))} type="button">Refresh pages</button>}
             </>}
             title="Memory Wiki"
             titleId="memory-wiki-title"
           />
           <AgentSelector agents={agents} id="wiki-agent" loading={loadingAgents} onSelect={id => changePage(() => selectAgent(id))} selectedAgentId={selectedAgent?.id ?? null} />
-          {selectedAgent && <button aria-current={statusShown ? 'page' : undefined} className={`rail-action memory-status-row${statusShown ? ' selected' : ''}`}
+          {selectedAgent && <button aria-current={statusShown ? 'true' : undefined} className={`rail-action memory-status-row${statusShown ? ' selected' : ''}`}
             onClick={() => { if (!statusShown) changePage(() => setStatusShown(true)) }} type="button">
             <span><strong>Memory status</strong><small>{memoryStatusSummary(wikiMaintenance, wikiMaintenanceUnavailable, Date.now())}</small></span>
             {attention > 0 && <CountBadge count={attention} label={`${attention} ${attention === 1 ? 'item needs' : 'items need'} attention`} />}
@@ -113,7 +126,7 @@ export function MemoryWikiPanel({
           {searchable && <form className="wiki-search" onSubmit={(event) => {
             event.preventDefault()
             const next = normalizeMemoryWikiQuery(wikiQueryInput)
-            if (next !== wikiQuery) changeDirectory(() => setWikiQuery(next))
+            if (next !== wikiQuery) readDirectory(() => setWikiQuery(next))
             // Results belong to the directory. Keep it open on a phone until the user picks a page.
             event.stopPropagation()
           }}>
@@ -136,15 +149,15 @@ export function MemoryWikiPanel({
             </div>
             {paged && <div className="wiki-topic-footer">
               <div className="wiki-pagination">
-                <button type="button" disabled={!selectedAgent || wikiLoading || wikiCursorHistory.current.length === 0} onClick={() => changeDirectory(() => showPreviousWikiTopics(paging))}>Previous topics</button>
-                <button type="button" disabled={!selectedAgent || wikiLoading || !wikiNext} onClick={() => changeDirectory(() => showNextWikiTopics(paging))}>Next topics</button>
+                <button type="button" disabled={!selectedAgent || wikiLoading || wikiCursorHistory.current.length === 0} onClick={() => readDirectory(() => showPreviousWikiTopics(paging))}>Previous topics</button>
+                <button type="button" disabled={!selectedAgent || wikiLoading || !wikiNext} onClick={() => readDirectory(() => showNextWikiTopics(paging))}>Next topics</button>
               </div>
             </div>}
           </nav>
         </WorkspaceRail>
       )}
     >
-      <WorkspaceContent label={statusShown ? 'Memory status' : 'Memory Wiki page'}>
+      <WorkspaceContent className="memory-wiki-content" label={statusShown ? 'Memory status' : 'Memory Wiki page'}>
         <SettingsDirtyContext value={reportDraft}>
         {statusShown && selectedAgent
           ? <MemoryStatusPage key={selectedAgent.id} agent={selectedAgent} openConversation={openConversation} openPage={navigateWikiLink} refresh={refreshMaintenance} request={api}
@@ -155,7 +168,7 @@ export function MemoryWikiPanel({
         {!wikiPageLoading && wikiLoading && !selectedWikiPage && <WorkspaceEmptyState announce description="Fetching this agent’s durable memory pages." title="Loading wiki pages…" />}
         {!wikiPageLoading && selectedWikiPage && selectedAgent && <>
           <WorkspaceHeader eyebrow={selectedWikiPage.path} meta={`Updated ${formatDateTime(selectedWikiPage.updatedAt)}`} title={selectedWikiPage.title} titleId="wiki-page-title" />
-          <WorkspaceBody as="article" className="wiki-page" labelledBy="wiki-page-title"><nav className="wiki-breadcrumbs" aria-label="Wiki topic path">{selectedWikiPage.path.split('/').map((segment, index, parts) => <button key={index} type="button" onClick={() => changeDirectory(() => browseWikiTopic({ wikiCursorHistory, setWikiQueryInput, setWikiQuery, setWikiAfter }, parts.slice(0, index + 1).join('/')))}>{segment}</button>)}</nav>
+          <WorkspaceBody as="article" className="wiki-page" labelledBy="wiki-page-title"><nav className="wiki-breadcrumbs" aria-label="Wiki topic path">{selectedWikiPage.path.split('/').map((segment, index, parts) => <button key={index} type="button" onClick={() => changeDirectory(() => { keepPagePlace(); browseWikiTopic({ wikiCursorHistory, setWikiQueryInput, setWikiQuery, setWikiAfter }, parts.slice(0, index + 1).join('/')) })}>{segment}</button>)}</nav>
             <MessageBody kind="wiki" content={selectedWikiPage.markdown} onWikiNavigate={navigateWikiLink} />
             <aside className="wiki-link-inspection" aria-label="Wiki organization and links">
               {!wikiLinks ? <small>Links to this page are still being checked, or the check is unavailable. The page itself is complete.</small> : <>
@@ -175,7 +188,7 @@ export function MemoryWikiPanel({
                 onQueued={refreshMaintenance} prefix={pageEditPrefix(selectedWikiPage.path, selectedWikiPage.title)} request={api} />
             </details>
             <PageHistory key={selectedWikiPage.id} pageId={selectedWikiPage.id} agentId={selectedAgent.id} request={api}
-              refresh={() => changeDirectory(() => { setWikiRefresh(value => value + 1); refreshMaintenance() })} />
+              refresh={() => changeDirectory(() => { keepPagePlace(); setWikiRefresh(value => value + 1); refreshMaintenance() })} />
           </WorkspaceBody>
         </>}
         {!wikiPageLoading && !wikiLoading && !selectedWikiPage && !wikiError && (selectedAgent && wikiPages.length === 0 && !wikiQuery && !wikiAfter

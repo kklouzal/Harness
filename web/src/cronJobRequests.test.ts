@@ -23,7 +23,7 @@ const names = [
   'currentAgentIdRef', 'currentAgentGenerationRef', 'editorGenerationRef', 'draftGenerationRef',
   'loadGenerationRef', 'selectedJobIdRef', 'defaultSelectionOnCatalog', 'jobsRef',
   'durationSeconds', 'durationParts', 'cronAgentRequestIsCurrent', 'jsonRequest',
-  'AcknowledgedResponseError', 'acknowledgedCronJobPath', 'decodeCronJob', 'decodeCronJobs', 'mergeCronJobSnapshot',
+  'AcknowledgedResponseError', 'ApiError', 'acknowledgedCronJobPath', 'decodeCronJob', 'decodeCronJobs', 'mergeCronJobSnapshot',
   'captureEditRevision', 'latestRequestGuard', 'window', 'document',
   'setSaving', 'setUnconfirmedWrite', 'setError', 'setNotice', 'setJobs', 'setLoadError', 'setLoading',
   'setMutation', 'setSelectedJobId', 'setFormMode', 'setEditRevision', 'setPrompt',
@@ -90,7 +90,7 @@ function fixture(mode: 'create' | 'edit' = 'create', selected = 'job-a') {
     validateCronNextRun, localDateTimeInputValue,
     selectedJob: mode === 'edit' ? job(selected) : null, cronJobIsActive, nodeWriteField,
     durationSeconds, durationParts, cronAgentRequestIsCurrent, captureEditRevision, latestRequestGuard,
-    AcknowledgedResponseError, acknowledgedCronJobPath, decodeCronJob, decodeCronJobs, mergeCronJobSnapshot,
+    AcknowledgedResponseError, ApiError, acknowledgedCronJobPath, decodeCronJob, decodeCronJobs, mergeCronJobSnapshot,
     jsonRequest: (body: unknown, method: string) => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
     request: (path: string, init?: RequestInit, onAcknowledged?: (receipt: ApiResponseAcknowledgement) => void) => new Promise((resolve, reject) => {
       const call = { path, init, acknowledgement: { status: init?.method === 'POST' ? 201 : 200, location: null } as ApiResponseAcknowledgement,
@@ -235,6 +235,22 @@ for (const oneShot of [false, true]) {
     assert.equal(f.state.error, null)
   })
 }
+
+test('cron save: a revision conflict reads the changed job at once and keeps the edit and its error', async () => {
+  const f = fixture('edit')
+  const work = f.handlers.save({ preventDefault() {} })
+  f.pending[0].reject(new ApiError('Cron job changed since it was loaded.', 409, 'cron_revision_conflict'))
+  await flush()
+  assert.equal(f.pending.length, 2)
+  assert.equal(f.pending[1].init?.method ?? 'GET', 'GET')
+  f.pending[1].resolve([job('job-a', 2)])
+  await work
+  assert.equal(f.state.jobs[0].revision, 2)
+  assert.deepEqual(f.state.editRevision, { id: 'job-a', revision: 1 }, 'only the person may choose to replace the other change')
+  assert.equal(f.state.prompt, 'draft')
+  assert.equal(f.state.error, 'Cron job changed since it was loaded.')
+  assert.equal(f.state.saving, false)
+})
 
 for (const action of ['save', 'cancel', 'remove'] as const) {
   test(`cron ${action}: rejected mutation is not presented as committed`, async () => {
@@ -427,7 +443,11 @@ for (const mode of ['create', 'edit'] as const) {
     const next = f.render().save({ preventDefault() {} })
     assert.equal(JSON.parse(f.pending[2].init!.body as string).expectedRevision, ownRevision)
     f.pending[2].reject(new ApiError('Controlled revision conflict.', 409))
+    await flush()
+    // The refusal reads the job again.
+    f.pending[3].resolve([external])
     await next
+    assert.deepEqual(f.state.editRevision, { id, revision: ownRevision })
     assert.equal(f.state.prompt, 'Retained local draft')
     assert.deepEqual(f.state.jobs, [external])
     assert.match(f.state.error, /revision conflict/)

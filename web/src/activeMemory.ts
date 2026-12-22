@@ -1,6 +1,7 @@
 // Active memory settings, report and binding availability (docs/design/active-memory.md sections 2 and 10).
 // GET/PUT /api/agents/{id}/active-memory and its override/revert routes return one view, decoded here.
 import { isOneOf, isRecord } from './jsonValues.ts'
+import { formatDate } from './dateTime.ts'
 
 export type GateThresholds = { minScore: number; minMargin: number; semanticBypass: number }
 export type ActiveMemoryThresholds = { strict: GateThresholds; summarize: GateThresholds }
@@ -154,7 +155,6 @@ export function calibrationChangeText(change: { mode: string; field: string; fro
   return `${mode}: ${field} ${formatThreshold(change.from)} → ${formatThreshold(change.to)}`
 }
 
-/** When the weekly calibration runs next, in words; null when the server does not say. */
 /** Whether "Calibrate now" can be pressed: the server supports it, the models have a profile, and nothing is requested or running. */
 export function canRequestCalibration(view: Pick<ActiveMemoryView, 'profile' | 'calibrations' | 'calibrationRequestedAt'>): boolean {
   return view.calibrationRequestedAt === null && view.profile !== null && view.calibrations[0]?.status !== 'running'
@@ -165,6 +165,7 @@ export function calibrationInProgress(view: Pick<ActiveMemoryView, 'calibrations
   return Boolean(view.calibrationRequestedAt) || view.calibrations[0]?.status === 'running'
 }
 
+/** When the weekly calibration runs next, in words; null when the server does not say. */
 export function nextCalibrationText(view: Pick<ActiveMemoryView, 'enabled' | 'bindingsEnabled' | 'nextCalibrationAt' | 'calibrations' | 'calibrationRequestedAt'>, now: number): string | null {
   if (view.nextCalibrationAt === undefined) return null
   if (view.calibrations[0]?.status === 'running') return 'A calibration is running now. Its result appears below when it finishes.'
@@ -174,7 +175,7 @@ export function nextCalibrationText(view: Pick<ActiveMemoryView, 'enabled' | 'bi
   const due = Date.parse(view.nextCalibrationAt)
   return due <= now + 3_600_000
     ? 'The next calibration is due: it starts within the hour, once the compaction model is idle.'
-    : `Next calibration: ${new Date(due).toLocaleDateString(undefined, { dateStyle: 'medium' })}, when the compaction model is idle.`
+    : `Next calibration: ${formatDate(due)}, when the compaction model is idle.`
 }
 
 // ---- Try a message (POST …/active-memory/preview): a dry run with the saved settings; nothing is recorded.

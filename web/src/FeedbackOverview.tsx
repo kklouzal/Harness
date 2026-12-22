@@ -104,7 +104,13 @@ function TopicCard({ topic, others, busy, onOpen, onAct }: {
   </article>
 }
 
-export function FeedbackOverview({ configured, onOpen, onChanged }: { configured: boolean; onOpen: (feedbackId: string) => void; onChanged: () => void }) {
+export function FeedbackOverview({ configured, revision, onOpen, onChanged }: {
+  configured: boolean
+  /** Advances on Refresh and on every change in the review panel: the topics are read again behind the chosen sort and filters. */
+  revision: number
+  onOpen: (feedbackId: string) => void
+  onChanged: () => void
+}) {
   const [topics, setTopics] = useState<FeedbackTopic[] | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [status, setStatus] = useState<FormStatusValue | null>(null)
@@ -124,7 +130,7 @@ export function FeedbackOverview({ configured, onOpen, onChanged }: { configured
     const controller = new AbortController()
     void load(controller.signal)
     return () => controller.abort()
-  }, [load])
+  }, [load, revision])
   const shown = useMemo(() => topics ? arrangeTopics(topics, sort, filter) : [], [topics, sort, filter])
   const areas = useMemo(() => topics ? topicAreas(topics) : [], [topics])
 

@@ -113,7 +113,11 @@ export function useConversationNode({ conversationId, active, locked, request = 
   // The first render after a conversation change still holds the previous one's state.
   const shown = selection?.conversationId === conversationId ? selection : null
   return { selection: shown, readFailure, saving, saveError, choose: (nodeId) => void choose(nodeId),
-    retry: () => { void poll.current?.refreshNow() } }
+    retry: () => {
+      // The note with the button goes once the node is read.
+      const restoreFocus = rememberFocus(() => document.getElementById('conversation-node'), { preventScroll: true })
+      void poll.current?.refreshNow().then(restoreFocus)
+    } }
 }
 
 /** The header's Node field, beside Provider, Model and Thinking. */

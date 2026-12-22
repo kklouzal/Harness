@@ -85,7 +85,8 @@ function settleSignIn(state) {
   const pending = state.servers.find(item => item.oauth?.pendingFlow)
   if (pending) signIn(pending)
 }
-const signIn = (current) => Object.assign(current, { status: 'connected', lastError: null, lastCheckedAt: stamp(40),
+// Storing the new tokens advances updatedAt; the revision counts settings saves only.
+const signIn = (current) => Object.assign(current, { status: 'connected', lastError: null, lastCheckedAt: stamp(40), updatedAt: new Date().toISOString(),
   oauth: { ...current.oauth, signedIn: true, issuer: 'https://auth.linear.example', scope: 'read write', expiresAt: '2026-10-26T10:40:00.000Z', pendingFlow: null } })
 const definition = (title, description, properties = { query: { type: 'string', description: 'What to look for.' } }) =>
   ({ title, description, inputSchema: { type: 'object', properties, required: Object.keys(properties) }, outputSchema: null, annotations: null })
@@ -1241,6 +1242,14 @@ try {
       assert.equal(state.bodies.filter(item => item.path.endsWith('/oauth/sign-out')).length, 0)
       await section.getByText('https://auth.linear.example').waitFor()
     })
+    await check('a new sign-in that was denied or expired is reported as unfinished while the earlier one stays in use', async () => {
+      await section.getByRole('button', { name: 'Sign in again', exact: true }).click()
+      await section.getByText('Waiting for sign-in in the other tab.').waitFor()
+      state.servers.find(item => item.id === linear).oauth.pendingFlow = null
+      await content.getByRole('alert').getByText('linear: the new sign-in did not finish. The earlier sign-in is kept.').waitFor({ timeout: 15_000 })
+      assert.equal(await content.getByText('linear: signed in and connected.').count(), 0)
+      await section.locator('.status-chip', { hasText: 'Signed in' }).waitFor()
+    })
     await check('Sign out deletes the tokens and returns to sign-in required', async () => {
       await section.getByRole('button', { name: 'Sign out' }).click()
       await section.getByText(/Signing out removes the shared tokens and closes every account/).waitFor()
@@ -1829,6 +1838,16 @@ try {
       assert.equal(await row.getByText('Waiting for sign-in in the other tab.').count(), 0)
       assert.equal(state.bodies.filter(item => item.method === 'DELETE' && item.path === `/api/account/mcp-credentials/${desk}`).length, removals)
       assert.equal(await row.getByText(/did not finish/).count(), 0)
+      // Cancel went with the sign-in it ended: the keyboard stays in the server's row.
+      await page.waitForFunction(() => document.activeElement !== document.body)
+      assert.equal(await row.evaluate(element => element.contains(document.activeElement)), true)
+      // One that is denied or expires leaves the earlier sign-in in use, and is not reported as a success.
+      await row.getByRole('button', { name: 'Sign in again to desk' }).click()
+      await row.getByText('Waiting for sign-in in the other tab.').waitFor()
+      delete state.ownPending[desk]
+      await row.getByRole('alert').getByText('The new sign-in to desk did not finish. Your earlier sign-in is kept.').waitFor({ timeout: 15_000 })
+      assert.equal(await row.getByText('Signed in to desk.').count(), 0)
+      await row.locator('.status-chip', { hasText: 'Signed in' }).waitFor()
     })
     await check(`${size} per-account: a User requests nothing administrative, no credential is echoed, no page errors`, () => {
       assert.deepEqual(state.requests.filter(item => item.path.startsWith('/api/mcp/')), [])

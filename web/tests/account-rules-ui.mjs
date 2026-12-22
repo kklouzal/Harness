@@ -74,6 +74,7 @@ try {
         if (stored.scope === 'global' && role !== 'Administrator') return json(globalRefusal, 403)
         if (method === 'DELETE') { state.rules = state.rules.filter((item) => item !== stored); return route.fulfill({ status: 204 }) }
         const { expectedRevision, ...body } = request.postDataJSON()
+        if (expectedRevision !== stored.revision) return json({ error: 'The rule changed since it was loaded. Refresh and try again.' }, 409)
         Object.assign(stored, body, { revision: expectedRevision + 1 })
         return json(stored)
       }
@@ -131,6 +132,8 @@ try {
     if (page.viewportSize().width <= 800) await page.getByRole('button', { name: 'Account', exact: true }).last().click()
     await page.getByRole('button', { name: 'Rules Guardrails for your agents', exact: true }).click()
   }
+  /** The keyboard focus is on the button with this text, once the request that disabled it is over. */
+  const focusedOn = (page, text) => page.waitForFunction((expected) => document.activeElement?.textContent === expected, text)
   const group = (page, title) => page.locator('.deny-rule-group', { has: page.getByRole('heading', { name: title }) })
 
   {
@@ -154,6 +157,7 @@ try {
       assert.equal(write.method + ' ' + write.path, `PUT /api/rules/${id(13)}`)
       assert.equal(write.body.enabled, false)
       assert.equal(write.body.scope, 'agent')
+      await focusedOn(page, 'Enable')
     })
     await shot(page, 'user-list-1440')
     await check('the editor offers only the account’s own agents and projects, starting on an agent', async () => {
@@ -183,6 +187,7 @@ try {
       assert.deepEqual({ scope: write.body.scope, projectId: write.body.projectId, agentId: write.body.agentId, pattern: write.body.pattern },
         { scope: 'project', projectId, agentId: null, pattern: 'rm -rf *' })
       await group(page, /^Project: Harness repo/).getByText('rm -rf *', { exact: true }).waitFor()
+      await focusedOn(page, 'Add rule')
     })
     await check('Test runs against the rules that bind the account', async () => {
       await page.getByRole('textbox', { name: 'Command', exact: true }).fill('git push -f')
@@ -191,12 +196,29 @@ try {
       await page.getByRole('button', { name: 'Test against rules', exact: true }).click()
       await page.locator('.rule-evaluation').getByText('refused', { exact: true }).waitFor()
       assert.deepEqual(state.writes.at(-1), { method: 'POST', path: '/api/rules/evaluate', body: { agentId, command: 'git push -f' } })
+      await focusedOn(page, 'Test against rules')
       const subject = page.getByRole('combobox', { name: 'Check', exact: true })
       await subject.selectOption('tool')
       assert.equal(await page.locator('.rule-evaluation').count(), 0)
       assert.equal(await page.locator('.rule-test select').last().inputValue(), '')
       await subject.selectOption('command')
       assert.equal(await page.getByRole('textbox', { name: 'Command', exact: true }).inputValue(), 'git push -f')
+    })
+    await check('a rule changed elsewhere keeps the typed edits, and saves after Reload rules', async () => {
+      const own = group(page, /^Agent: Coder/)
+      await own.getByRole('button', { name: 'Edit', exact: true }).click()
+      await page.getByLabel('Note').fill('Typed here.')
+      state.rules.find((item) => item.id === id(13)).revision += 1
+      const save = page.getByRole('button', { name: 'Save rule', exact: true })
+      await save.click()
+      await page.getByRole('alert').filter({ hasText: 'The rule changed since it was loaded.' }).waitFor()
+      await page.getByRole('button', { name: 'Reload rules', exact: true }).click()
+      await focusedOn(page, 'Reload rules')
+      assert.equal(await page.getByLabel('Note').inputValue(), 'Typed here.')
+      await save.click()
+      await page.getByRole('status').filter({ hasText: "Rule 'npm publish *' saved." }).waitFor()
+      assert.equal(state.writes.at(-1).body.note, 'Typed here.')
+      await focusedOn(page, 'Edit')
     })
     await check('deleting an own rule asks first and then removes it', async () => {
       const own = group(page, /^Agent: Coder/)

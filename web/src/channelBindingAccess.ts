@@ -1,4 +1,5 @@
 import { normalizeProfileLabel } from './channelDiscovery.ts'
+import { isRecord } from './jsonValues.ts'
 import type { ChannelBinding } from './channelManagement.ts'
 
 export type BindingAllowedUser = Pick<ChannelBinding['allowedUsers'][number], 'nativeUserId' | 'displayName' | 'enabled'>
@@ -20,26 +21,22 @@ export type BindingVoiceParticipants = {
   participants: BindingVoiceParticipant[]
 }
 
-const object = (value: unknown): Record<string, unknown> | null =>
-  value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null
 const text = (value: unknown, maximum = 500): value is string =>
   typeof value === 'string' && value.length > 0 && value.length <= maximum
 const timestamp = (value: unknown): value is string => typeof value === 'string' && Number.isFinite(Date.parse(value))
 
 /** Decode only lightweight current participants; no transcript history is requested. */
 export function decodeBindingVoiceParticipants(value: unknown, binding: Pick<ChannelBinding, 'nativeScopeId' | 'nativeConversationId'>): BindingVoiceParticipants | null {
-  const envelope = object(value)
-  if (!envelope || !('context' in envelope)) throw new Error('Voice participant response is invalid.')
-  if (envelope.context === null) return null
-  const context = object(envelope.context)
-  if (!context || !text(context.sessionId, 100) || context.scopeId !== binding.nativeScopeId
+  if (!isRecord(value) || !('context' in value)) throw new Error('Voice participant response is invalid.')
+  const { context } = value
+  if (context === null) return null
+  if (!isRecord(context) || !text(context.sessionId, 100) || context.scopeId !== binding.nativeScopeId
       || context.conversationId !== binding.nativeConversationId || !timestamp(context.joinedAt)
       || !timestamp(context.observedAt) || !Array.isArray(context.participants) || context.participants.length > 10_000)
     throw new Error('Voice participants do not match this binding.')
   const ids = new Set<string>()
-  const participants = context.participants.map((value): BindingVoiceParticipant => {
-    const participant = object(value)
-    if (!participant || !text(participant.nativeUserId) || ids.has(participant.nativeUserId)
+  const participants = context.participants.map((participant: unknown): BindingVoiceParticipant => {
+    if (!isRecord(participant) || !text(participant.nativeUserId) || ids.has(participant.nativeUserId)
         || !(participant.displayName === null || typeof participant.displayName === 'string' && participant.displayName.length <= 500)
         || typeof participant.muted !== 'boolean' || typeof participant.deafened !== 'boolean'
         || typeof participant.serverMuted !== 'boolean' || typeof participant.serverDeafened !== 'boolean'

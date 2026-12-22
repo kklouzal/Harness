@@ -448,6 +448,44 @@ try {
       if (creating) assert.deepEqual(state.jobs.find(job => job.id === ids.cron), initialCron)
     })
   }
+  await scenario('a cron job changed elsewhere is followed by an untouched form and never replaced by edits without being asked', 'cron', async ({ page, state, writes, submit }) => {
+    const changeElsewhere = prompt => { state.jobs = state.jobs.map(job => job.id === ids.cron ? { ...job, prompt, revision: job.revision + 1 } : job) }
+    // The next read of the list, without waiting for the idle poll.
+    const returnToPage = () => page.evaluate(() => {
+      Object.defineProperty(document, 'hidden', { configurable: true, value: true })
+      document.dispatchEvent(new Event('visibilitychange'))
+      delete document.hidden
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+    const prompt = page.locator('#cron-prompt'), changed = page.getByRole('region', { name: 'Changed elsewhere' })
+    await page.getByRole('button').filter({ hasText: 'Original cron prompt' }).click()
+    changeElsewhere('Second cron prompt')
+    await returnToPage()
+    await page.waitForFunction(() => document.querySelector('#cron-prompt')?.value === 'Second cron prompt')
+    assert.equal(await changed.count(), 0)
+
+    await prompt.fill('My cron prompt')
+    changeElsewhere('Third cron prompt')
+    await submit(page.getByRole('button', { name: 'Save job', exact: true }))
+    await changed.getByRole('alert').getByText(/was changed elsewhere after you opened it/).waitFor()
+    assert.equal(writes[0].body.expectedRevision, 2)
+    assert.equal(await prompt.inputValue(), 'My cron prompt')
+    await page.waitForFunction(() => document.activeElement !== document.body)
+    await changed.getByRole('button', { name: 'Keep my edits and replace that change' }).click()
+    assert.equal(await prompt.evaluate(element => element === document.activeElement), true)
+    assert.equal(await changed.count(), 0)
+    await submit(page.getByRole('button', { name: 'Save job', exact: true }))
+    await page.getByRole('status').filter({ hasText: 'Scheduled job updated.' }).waitFor()
+    assert.equal(writes[1].body.expectedRevision, 3)
+    assert.equal(state.jobs.find(job => job.id === ids.cron).prompt, 'My cron prompt')
+
+    await prompt.fill('Edits to drop')
+    changeElsewhere('Fifth cron prompt')
+    await returnToPage()
+    await changed.getByRole('button', { name: 'Discard my edits and show it' }).click()
+    assert.equal(await prompt.inputValue(), 'Fifth cron prompt')
+    assert.equal(writes.length, 2)
+  })
   await scenario('runtime save retains newer numeric draft across navigation and advances its expected revision', 'settings', async ({ page, state, writes, holdNext, release, submit }) => {
     await page.getByRole('button', { name: 'Runtime Context and command limits', exact: true }).click()
     await page.locator('#settings-reserve-tokens').fill('6000')

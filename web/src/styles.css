@@ -96,7 +96,6 @@
   --color-failure: #fb7185;
   --color-failure-border: #a8203f;
   --color-failure-bg: #2a1119;
-  --color-positive-fill: #0f766e;
   --color-info: #93c5fd;
   --color-info-border: #2f4d66;
   --color-info-bg: #0f1a24;
@@ -157,7 +156,6 @@
   --shadow-md: 0 0.25rem 1rem -0.25rem rgba(0, 0, 0, 0.6), 0 1px 2px rgba(0, 0, 0, 0.35);
   --shadow-popover: 0 1.25rem 3.5rem -0.75rem rgba(0, 0, 0, 0.75), 0 0 0 1px rgba(255, 255, 255, 0.03);
   --shadow-dialog: 0 1.5rem 4rem -1rem rgba(0, 0, 0, 0.55);
-  --shadow-float: 0 6px 20px rgb(0 0 0 / 0.35);
   --shadow-sheet: 0 -12px 40px rgb(0 0 0 / 0.5);
   --focus-ring: 2px solid var(--color-accent-soft);
   /* Stacking: header < topbar (holds the status popover) < toasts < skip link. */
@@ -309,7 +307,6 @@
   --color-failure: #b5133c;
   --color-failure-border: #df6982;
   --color-failure-bg: #fde8ed;
-  --color-positive-fill: #0f766e;
   --color-info: #1b5797;
   --color-info-border: #98bde3;
   --color-info-bg: #e7f0fa;
@@ -363,7 +360,6 @@
   --shadow-md: 0 0.25rem 1rem -0.25rem rgba(16, 40, 36, 0.14), 0 1px 2px rgba(16, 40, 36, 0.06);
   --shadow-popover: 0 1.25rem 3.5rem -0.75rem rgba(16, 40, 36, 0.26), 0 0 0 1px rgba(16, 40, 36, 0.06);
   --shadow-dialog: 0 1.5rem 4rem -1rem rgba(16, 40, 36, 0.26);
-  --shadow-float: 0 6px 20px rgb(16 40 36 / 0.16);
   --shadow-sheet: 0 -12px 40px rgb(16 40 36 / 0.18);
 }
 @media (prefers-contrast: more) {
@@ -436,7 +432,7 @@ legend { padding-inline: var(--space-1); color: var(--color-heading); font-size:
   .conversation-controls > summary,
   .goal-ledger-inspector > summary, .workspace-body, .workspace-list, .messages, .jobs-inspector-body, .error-list,
   .assistant-message-body pre, .assistant-message-table-scroll, .language-pack-table, .tool-bubble pre, .job-output pre, .help-content pre,
-  .interactive-terminal-scroll, .unsent-work, .status-list,
+  .interactive-terminal-scroll, .unsent-work, .status-list, .workspace-pane, .wiki-topic-navigator,
   [tabindex="0"]:not(a, button, input, select, textarea, summary)):focus-visible { outline-offset: -2px; }
 
 .error-list, .workspace-frame, .workspace-pane, .workspace-list, .workspace-body, .primary-navigation,

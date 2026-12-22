@@ -2,6 +2,7 @@ import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { formatDateTime } from './dateTime.ts'
+import { keepFocusInSection } from './focusRestore.ts'
 import { channelDirectoryPath, decodeChannelDirectory, type ChannelDirectory,
   type ChannelDirectoryEntry, type ChannelDirectoryKind, type ChannelDiscoveryRequest } from './channelDiscovery.ts'
 
@@ -97,7 +98,7 @@ export function ChannelDirectoryPicker({ accountId, accountRevision, scopeId, se
     <WorkspaceSurfaceHeader title="Browse server channels" titleId={`${id}-title`} headingLevel="h4"
       description="Load this server’s channels and choose one, or type the IDs below yourself."
       actions={<button type="button" disabled={disabled || loading || !scopeId.trim() || !accountId}
-        onClick={() => { void load() }}>Load channels</button>} />
+        onClick={keepFocusInSection(load)}>Load channels</button>} />
     {loading && <p role="status">Loading server channels…</p>}
     {error && <p className="error" role="alert">{error}</p>}
     {visible && <>

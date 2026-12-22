@@ -218,11 +218,13 @@ export function useCodingProjects(enabled: boolean) {
     storagePolls.current.clear()
   }, [])
 
-  /** A create or settings save returned the project: show it without a list read. */
-  const upsertProject = useCallback((project: CodingProject) => setProjects(current => {
-    const items = current?.status === 'loaded' ? current.value.filter(item => item.id !== project.id) : []
-    return { status: 'loaded', value: [...items, project].sort((left, right) => left.name.localeCompare(right.name)) }
-  }), [])
+  /** A create or settings save returned the project: show it without a list read, or read the list that was not there yet. */
+  const listed = projects?.status === 'loaded'
+  const upsertProject = useCallback((project: CodingProject) => {
+    if (!listed) { reloadProjects(); return }
+    setProjects(current => current?.status !== 'loaded' ? current : { status: 'loaded',
+      value: [...current.value.filter(item => item.id !== project.id), project].sort((left, right) => left.name.localeCompare(right.name)) })
+  }, [listed, reloadProjects])
 
   const removeProject = useCallback((projectId: string) => {
     setProjects(current => current?.status === 'loaded'

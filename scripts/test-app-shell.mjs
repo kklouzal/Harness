@@ -592,6 +592,8 @@ try {
         if (match && ['POST', 'PUT'].includes(request.method())) {
           const body = request.postDataJSON(), previous = channels.bindings.find((binding) => binding.id === match[1]) ?? channels.bindings[0]
           const owner = channels.accounts.find(item => item.id === body.accountId)
+          if (match[1] && body.expectedRevision !== previous.revision)
+            return json({ error: 'Channel binding changed since it was loaded. Refresh and try again.' }, 409)
           channels.writes.push({ method: request.method(), body })
           const saved = { ...previous, ...body, id: match[1] ?? uuid(805), accountName: owner.name,
             agentName: agents.find(agent => agent.id === body.agentId)?.name, selectedModel: body.model,
@@ -916,7 +918,7 @@ try {
       await status.getByRole('heading', { name: 'Memory status' }).waitFor()
       await status.getByText('The latest run failed: provider could not measure or admit the context.', { exact: false }).waitFor()
       assert.equal(await status.getByText('context_unavailable', { exact: false }).count(), 0)
-      assert.equal(await statusRow.getAttribute('aria-current'), 'page')
+      assert.equal(await statusRow.getAttribute('aria-current'), 'true')
     })
 
     await check('a curation requeue acknowledgement survives a failing status refresh', async () => {
@@ -2277,6 +2279,14 @@ try {
       assert.equal(await authCard.getByText('ABCD-1234', { exact: true }).count(), 0)
       assert.deepEqual(state.errors, [])
     })
+    await check(`returning to the providers after a ${outcome.status} sign-in reads them without waking the native client`, async () => {
+      const refreshes = requested(/^\/api\/account\/providers\/codex\/refresh$/).length, reads = requested(/^\/api\/account\/providers$/).length
+      await page.getByRole('button', { name: /^Profile and security/ }).click()
+      await page.getByRole('button', { name: /^Providers/ }).click()
+      while (requested(/^\/api\/account\/providers$/).length === reads) await page.waitForTimeout(20)
+      await page.waitForTimeout(200)
+      assert.equal(requested(/^\/api\/account\/providers\/codex\/refresh$/).length, refreshes)
+    })
     await context.close()
   })
 
@@ -2632,6 +2642,44 @@ try {
         assert.equal(channels.writes[0].body.allowedUsers.find(user => user.nativeUserId === 'outside-disabled').enabled, false)
         assert.equal(await page.locator('#channel-binding-panel').isVisible(), false)
       } finally { release() }
+    })
+    await check('a binding changed elsewhere keeps the typed edits, saves after Refresh bindings and returns focus', async () => {
+      const writes = channels.writes.length, name = page.getByLabel('Display name', { exact: true })
+      const focused = (label) => page.waitForFunction((label) => (document.activeElement?.getAttribute('aria-label')
+        ?? document.activeElement?.textContent) === label, label)
+      await page.getByRole('button', { name: 'Edit Edited room', exact: true }).focus()
+      await page.keyboard.press('Enter')
+      await name.fill('Renamed room')
+      // A /new in the channel: the server counts it as a revision of the binding.
+      channels.bindings = channels.bindings.map(binding => binding.id === uuid(801) ? { ...binding, revision: binding.revision + 1 } : binding)
+      await page.getByRole('button', { name: 'Save binding', exact: true }).focus()
+      await page.keyboard.press('Enter')
+      await page.getByRole('alert').filter({ hasText: 'Channel binding changed since it was loaded.' }).waitFor()
+      await focused('Save binding')
+      await page.getByRole('button', { name: 'Refresh bindings', exact: true }).focus()
+      await page.keyboard.press('Enter')
+      await page.getByRole('status').filter({ hasText: 'This binding changed after you opened it.' }).waitFor()
+      await focused('Refresh bindings')
+      assert.equal(await name.inputValue(), 'Renamed room')
+      await page.getByRole('button', { name: 'Save binding', exact: true }).focus()
+      await page.keyboard.press('Enter')
+      await page.getByRole('status').filter({ hasText: 'Channel binding updated.' }).waitFor()
+      assert.equal(channels.writes.length, writes + 1)
+      assert.equal(channels.writes.at(-1).body.displayName, 'Renamed room')
+      // The save disabled the button it was made from and closed the form: focus is on the button that opened it.
+      await focused('Edit Renamed room')
+      // An access switch is disabled while its write runs and has the focus again afterwards.
+      const access = page.getByRole('checkbox', { name: 'Allow Speaker', exact: true })
+      await access.focus()
+      await page.keyboard.press('Space')
+      await page.getByRole('status').filter({ hasText: 'Binding access updated.' }).waitFor()
+      await focused('Allow Speaker')
+      await page.keyboard.press('Space')
+      await page.waitForFunction(() => document.querySelector('[aria-label="Allow Speaker"]').checked)
+      await page.getByRole('button', { name: 'Edit Renamed room', exact: true }).click()
+      await name.fill('Edited room')
+      await page.getByRole('button', { name: 'Save binding', exact: true }).click()
+      await page.getByRole('button', { name: 'Edit Edited room', exact: true }).waitFor()
     })
     await check('new binding drafts retain their selected account across refresh and page changes', async () => {
       const creates = state.requests.filter(request => request.method === 'POST' && request.path === '/api/channel-bindings').length
@@ -3215,11 +3263,22 @@ try {
       assert.equal(requested(new RegExp(`/api/agents/${agentC}/memory-wiki/directory`)).length, gammaReads)
       assert.equal(requested(new RegExp(`/api/agents/${agentB}/memory-wiki/directory`)).length, betaReads + 1, 'returning refreshes the listing')
     })
+    await check('on a phone the back control goes to the open Wiki page in the list', async () => {
+      await page.setViewportSize({ width: 360, height: 800 })
+      const frame = page.locator('.workspace-frame[data-view="memory-wiki"]')
+      const switcher = frame.locator(':scope > .workspace-pane-switch > button')
+      if (await frame.getAttribute('data-pane') === 'rail') await switcher.click()
+      await switcher.click()
+      await page.waitForFunction(() => document.activeElement?.textContent?.startsWith('Beta second'))
+      await page.keyboard.press('Enter')
+      await article('Beta second').waitFor()
+      await page.setViewportSize({ width: 1400, height: 1000 })
+    })
     await check('the open Wiki page survives Refresh, and each agent returns to its own page, also after a reload', async () => {
       await page.getByRole('button', { name: 'Refresh pages', exact: true }).click()
       await page.waitForFunction(() => !document.querySelector('.wiki-topic-navigator[aria-busy="true"]'))
       await article('Beta second').waitFor()
-      assert.match(await page.locator('.wiki-topic-page button[aria-current="page"]').textContent(), /^Beta second/)
+      assert.match(await page.locator('.wiki-topic-page button[aria-current="true"]').textContent(), /^Beta second/)
       await page.locator('#wiki-agent').selectOption(agentA)
       await article('Alpha second').waitFor()
       await page.reload()

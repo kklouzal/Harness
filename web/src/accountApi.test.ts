@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync, readdirSync } from 'node:fs'
 import test from 'node:test'
 import { accountProviderPaths, decodeAccountProviders } from './accountApi.ts'
 
@@ -98,6 +99,20 @@ test('the audit query carries its filters only when set, and an account row carr
   assert.equal('removed' in signedIn! ? null : signedIn!.lastSignInAt, '2026-11-09T08:00:00Z')
   assert.equal('removed' in older! ? 'x' : older!.lastSignInAt, null, 'a server without the field reads as no sign-in recorded')
   assert.throws(() => decodeManagedAccounts([{ ...row, lastSignInAt: 'yesterday' }]), /invalid response/)
+})
+
+// The areas are read from the server's sources, so an action in a new area cannot ship without its filter.
+test('every audited area has a filter', async () => {
+  const { auditAreas } = await import('./accountApi.ts')
+  const root = new URL('../../src/Harness.Server/', import.meta.url)
+  const areas = new Set<string>()
+  for (const file of readdirSync(root, { recursive: true, encoding: 'utf8' })) {
+    if (!file.endsWith('.cs') || /^(bin|obj)\b/.test(file)) continue
+    const source = readFileSync(new URL(file, root), 'utf8')
+    for (const call of source.matchAll(/\b\w*AuditAsync\(/g))
+      for (const action of source.slice(call.index, call.index + 200).matchAll(/"([a-z_]+)\.[a-z_]+(?:\.[a-z_]+)*"/g)) areas.add(action[1]!)
+  }
+  assert.deepEqual([...areas].sort(), auditAreas.map((area) => area.value).sort())
 })
 
 test('a Cloak user id is normalized the way the server stores it', async () => {

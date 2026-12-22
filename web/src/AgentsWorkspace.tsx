@@ -7,6 +7,7 @@ import { ApiError, api, jsonRequest } from './appApi.ts'
 import type { RequestGuard } from './appState.ts'
 import type { Agent, Conversation } from './appTypes.ts'
 import { decodeAgent } from './workspaceContracts.ts'
+import { keepingFocus, rememberFocus } from './focusRestore.ts'
 import type { ComposerSessionState } from './composerSession.ts'
 import {
   describeLocalUnsentWork,
@@ -158,6 +159,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
       setSystemPrompt('')
       return true
     }
+    const restoreFocus = rememberFocus(() => document.getElementById('agent-create-toggle'))
     setCreatingAgent(true)
     setAgentError(null)
     try {
@@ -200,6 +202,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
     } finally {
       creatingAgentRef.current = false
       setCreatingAgent(false)
+      restoreFocus()
     }
   }
 
@@ -423,7 +426,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
     >
       <WorkspaceContent label="Agent editor">
         {editingAgent ? (
-          <form aria-labelledby="agent-editor-title" className="content-form" onSubmit={updateAgent}>
+          <form aria-labelledby="agent-editor-title" className="content-form" onSubmit={(event) => void keepingFocus(updateAgent, { formField: false, preventScroll: true })(event)}>
             <WorkspaceHeader
               titleId="agent-editor-title"
               title={editingAgent.name}
@@ -477,7 +480,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
                     {agentDeletionWarning.unsentWork && <p className="error">{agentDeletionWarning.unsentWork}</p>}
                   </div>
                   <ConfirmButton key={editingAgent.id} className="danger-button" confirmLabel="Confirm delete" disabled={editingAgentMutating}
-                    message={agentDeletionWarning.message} onConfirm={() => void deleteAgent()}>
+                    message={agentDeletionWarning.message} onConfirm={() => void keepingFocus(deleteAgent)()}>
                     {deletingAgentId === editingAgent.id ? 'Deleting…' : `Delete ${editingAgent.name}`}
                   </ConfirmButton>
                 </div>

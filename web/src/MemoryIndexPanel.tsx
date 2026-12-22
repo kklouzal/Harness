@@ -2,6 +2,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { decodeMemoryIndexStatus, memoryIndexFailureLabel, memoryIndexPath, retryMemoryIndexJobs, type MemoryIndexStatus } from './memoryIndex.ts'
 import { formatDateTime } from './dateTime.ts'
+import { keepingFocus, useFocusAfter } from './focusRestore.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 
 type Request = <T,>(path: string, init?: RequestInit) => Promise<T>
@@ -60,7 +61,8 @@ export function MemoryIndexPanel({ agentId, request, onSettled, openConversation
   }, [agentId, request, refresh])
   const visible = status?.agentId === agentId ? status.value : null
 
-  async function recover() {
+  const focusAfterRead = useFocusAfter(loading)
+  const recover = keepingFocus(async () => {
     if (loading || recovering || selected.length === 0) return
     const owner = agentId
     const sources = [...selected]
@@ -83,7 +85,7 @@ export function MemoryIndexPanel({ agentId, request, onSettled, openConversation
       setRecovering(false)
       if (currentAgent.current === owner) { setRefresh((value) => value + 1); onSettled?.() }
     }
-  }
+  })
 
   const failures = visible?.failures ?? []
   const allSelected = failures.length > 0 && selected.length === failures.length
@@ -91,7 +93,7 @@ export function MemoryIndexPanel({ agentId, request, onSettled, openConversation
 
   return <section aria-labelledby={titleId} className={`${workspaceClasses.surface} memory-status-section memory-index`}>
     <WorkspaceSurfaceHeader
-      actions={<button disabled={loading || recovering} onClick={() => setRefresh((value) => value + 1)} type="button">{loading ? 'Refreshing…' : 'Refresh'}</button>}
+      actions={<button disabled={loading || recovering} onClick={() => { focusAfterRead(); setRefresh((value) => value + 1) }} type="button">{loading ? 'Refreshing…' : 'Refresh'}</button>}
       description="Finished messages are indexed so the agent’s memory search and active memory can find past conversations. This is separate from the Wiki."
       title="Conversation search index"
       titleId={titleId}

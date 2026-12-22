@@ -2,7 +2,6 @@
 import { isRecord, isUuid } from './jsonValues.ts'
 import { formatDateTime } from './dateTime.ts'
 
-
 export type NodeSummary = {
   id: string | null
   kind: 'harness' | 'device'

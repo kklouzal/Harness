@@ -5,7 +5,6 @@ import { scopedStorage, type ScopedStorage, type StorageScope } from './accountS
 import { WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import {
   decodePushConfiguration,
-  defaultPushPreferences,
   disablePush,
   enablePush,
   inspectPushState,
@@ -39,9 +38,7 @@ export function DesktopNotificationsCard() {
   const { session } = useAccountSession()
   const storage = useMemo(() => pushStorage(session.scope), [session.scope])
   const [configuration, setConfiguration] = useState<PushConfiguration | null>(null)
-  const [preferences, setPreferences] = useState<PushPreferences>(() => {
-    try { return readPushPreferences(storage) } catch { return defaultPushPreferences }
-  })
+  const [preferences, setPreferences] = useState<PushPreferences>(() => readPushPreferences(storage))
   const [state, setState] = useState<PushUiState>('checking')
   const [attempt, setAttempt] = useState(0)
   const [busy, setBusy] = useState(false)
@@ -130,8 +127,12 @@ export function DesktopNotificationsCard() {
       await sendTestPush(storage, (path, init) => api<unknown>(path, init))
       setStatus('A test notification was sent to this browser. It should appear within a few seconds; if it does not, check this site’s notification permission and the operating system’s notification settings.')
     } catch (error) {
-      // The server removed a subscription the push service had forgotten: this browser is no longer enabled.
-      if (error instanceof ApiError && (error.code === 'subscription_expired' || error.code === 'subscription_not_found')) setState('disabled')
+      // The server removed a subscription the push service had forgotten: this browser is no longer enabled. The browser
+      // lets go of it too, or Enable would save the same dead endpoint again.
+      if (error instanceof ApiError && (error.code === 'subscription_expired' || error.code === 'subscription_not_found')) {
+        try { await disablePush(storage) } catch { /* Enable reports what still stands in the way. */ }
+        setState('disabled')
+      }
       setTestFailed(true)
       setStatus(failureText(error, 'The test notification could not be sent.'))
     } finally {
@@ -141,9 +142,13 @@ export function DesktopNotificationsCard() {
   }
 
   async function save(next: PushPreferences) {
+    const previous = preferences
     setPreferences(next)
-    try { writePushPreferences(storage, next) } catch { /* Still applies this session. */ }
-    if (state !== 'enabled') return
+    if (state !== 'enabled') {
+      // Kept for when notifications are enabled here.
+      try { writePushPreferences(storage, next) } catch { /* Still applies this session. */ }
+      return
+    }
     const restoreFocus = keepFocus()
     setBusy(true)
     setStatus(null)
@@ -152,6 +157,8 @@ export function DesktopNotificationsCard() {
       await updatePushPreferences(next, storage)
       setStatus('Notification preferences saved.')
     } catch (error) {
+      // The server still sends what it did before.
+      setPreferences(previous)
       setState('error')
       setStatus(error instanceof Error ? error.message : 'Notification preferences could not be saved.')
     } finally {

@@ -2164,6 +2164,21 @@ try {
       await rail.getByRole('alert').getByRole('button', { name: 'Retry' }).click()
       await rail.locator('.project-toggle', { hasText: 'Harness web' }).waitFor()
       assert.deepEqual(await roles(), state.projects.map(() => 'listitem'))
+      assert.equal(await page.evaluate(() => document.activeElement?.id), 'projects-title', 'the banner went with its Retry button: focus stays in the rail')
+    })
+    await check('a project created while the list could not be read does not stand for the whole list', async () => {
+      state.projectsUnavailable = true
+      await page.reload()
+      await rail.getByRole('alert').getByText('Projects are unavailable while the database restarts.').waitFor()
+      await rail.getByRole('button', { name: /New project/ }).click()
+      const dialog = page.getByRole('dialog', { name: 'New project' })
+      await dialog.getByLabel('Name').fill('Made meanwhile')
+      state.projectsUnavailable = false
+      await dialog.getByRole('button', { name: 'Create project' }).click()
+      await dialog.waitFor({ state: 'detached' })
+      await rail.locator('.project-toggle', { hasText: 'Made meanwhile' }).waitFor()
+      await rail.locator('.project-toggle', { hasText: 'Harness web' }).waitFor()
+      assert.deepEqual(await roles(), state.projects.map(() => 'listitem'))
     })
     await check('no unexpected requests or page errors (project read failure)', () => assert.deepEqual(state.errors, []))
     await context.close()
