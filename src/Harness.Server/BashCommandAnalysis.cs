@@ -442,6 +442,10 @@ internal sealed partial class BashCommandAnalyzer
             return state.ToAnalysis();
         }
         AnalyzeSource(Encoding.UTF8.GetBytes(command), "command", 0, state);
+        if (state.Budget.Exhausted)
+            state.Opaque.Add(new("analysis size limit", "command",
+                "This text repeats too much of itself through its variables, function calls or nested substitutions to be analysed. Write it with less repetition, or split it.",
+                "command"));
         foreach (var (path, exists, construct) in state.ProgramFiles)
             if (state.Paths.Where(access => exists ? ReplacesContent(access) : (access.Access & PathAccess.Write) != 0)
                     .Select(access => access.Path.PathLiteral).Concat(state.PlacedFiles)
@@ -496,6 +500,7 @@ internal sealed partial class BashCommandAnalyzer
         /// <summary>A cd/pushd/popd whose target is only known at run time.</summary>
         internal bool ComputedDirectoryChange;
         internal int TotalBytes;
+        internal readonly AnalysisBudget Budget = new(8 * MaxTotalBytes);
         internal int Scripts;
         internal bool CommandLimitReported;
         /// <summary>Characters brace expansion may still produce; negative once it needed more.</summary>
@@ -533,7 +538,7 @@ internal sealed partial class BashCommandAnalyzer
                 $"The command and the scripts it runs exceed the {MaxTotalBytes / 1024} KiB analysis limit. Split the work into smaller scripts or commands.", origin));
             return;
         }
-        source = SeparateEscapedLines(source);
+        source = SeparateLines(source);
         var outcome = _parser!.Parse(source);
         if (outcome.Status != BashParseStatus.Ok || outcome.Tree is null)
         {
@@ -556,13 +561,17 @@ internal sealed partial class BashCommandAnalyzer
                 origin));
             return;
         }
-        var bindings = ShellBindings.Build(tree);
+        var bindings = ShellBindings.Build(tree, state.Budget);
         var scope = new Scope(tree, origin, depth, state, bindings, [],
             Positional: positional is null || bindings.ChangesPositional(-1) ? null : positional, RuntimeInput: runtimeInput);
-        for (var node = 0; node < tree.Count; node++)
+        // Past either limit the text is refused, whatever the rest of it does.
+        for (var node = 0; node < tree.Count && !state.Budget.Exhausted && !state.CommandLimitReported; node++)
         {
             switch (tree.Kind(node))
             {
+                case "declaration_command" or "unset_command" or "file_redirect" or "variable_assignment" or "expansion"
+                    when !state.Budget.Spend(tree.EndByte(node) - tree.StartByte(node)):
+                    break;
                 // Commands of a function that use its parameters are analysed per call (Inline).
                 case "command" when !bindings.IsDeferred(node):
                     ProcessCommand(scope, node);
@@ -575,6 +584,10 @@ internal sealed partial class BashCommandAnalyzer
                     break;
                 case "heredoc_redirect":
                     ProcessHereDocument(scope, node);
+                    break;
+                case "redirected_statement" when HidesCommand(tree, node):
+                    Opaque(scope, "command after a redirect", tree.Text(node),
+                        "The command's name follows a redirect in a place where it cannot be read. Write the redirect after the command.");
                     break;
                 // The grammar leaves backquotes in ${x:-`…`} unread.
                 case "expansion" when tree.NamedChildren(node).SelectMany(child => tree.NamedChildren(child).Prepend(child))
@@ -596,19 +609,23 @@ internal sealed partial class BashCommandAnalyzer
     }
 
     /// <summary>
-    /// tree-sitter-bash 0.25.1 takes a line that starts with a backslash (<c>\rm x</c>) for a part of the line before it;
-    /// with a blank in front it is read as the command it is. A line that continues the one before stays as it is.
+    /// Changes the blanks at line starts that tree-sitter-bash 0.25.1 misreads. It takes a line that starts with a backslash
+    /// (<c>\rm x</c>) for a part of the line before it; with a blank in front it is read as the command it is. In a
+    /// here-document it takes <c>$(…)</c> after leading blanks for text; without them it is read. A line that continues the one
+    /// before stays as it is, unless a blank already ends the word there: that backslash can also be the end of a comment.
     /// </summary>
-    private static byte[] SeparateEscapedLines(byte[] source)
+    private static byte[] SeparateLines(byte[] source)
     {
-        if (source.AsSpan().IndexOf("\n\\"u8) < 0) return source;
         var separated = new List<byte>(source.Length + 16);
         for (var index = 0; index < source.Length; index++)
         {
+            var continues = source[index] == '\\' && index + 1 < source.Length;
+            if (continues) separated.Add(source[index++]);
             separated.Add(source[index]);
-            if (index + 1 == source.Length) break;
-            if (source[index] == '\\') separated.Add(source[++index]);
-            else if (source[index] == '\n' && source[index + 1] == '\\') separated.Add((byte)' ');
+            if (source[index] != '\n' || continues && !(index > 1 && source[index - 2] is (byte)' ' or (byte)'\t')) continue;
+            var line = source.AsSpan(index + 1);
+            if (line.StartsWith("\\"u8)) separated.Add((byte)' ');
+            else if (line.TrimStart(" \t\r\v\f"u8).StartsWith("$("u8)) index += line.Length - line.TrimStart(" \t\r\v\f"u8).Length;
         }
         return [.. separated];
     }
@@ -692,8 +709,8 @@ internal sealed partial class BashCommandAnalyzer
     }
 
     /// <summary>
-    /// The substitutions of an unquoted here-document that the grammar leaves unread: all in backquotes, and
-    /// <c>$(…)</c> after leading blanks or another <c>$</c>.
+    /// The substitutions of an unquoted here-document that the grammar leaves unread: all in backquotes, and the
+    /// <c>$(…)</c> that <see cref="SeparateLines"/> cannot help, such as one behind <c>\\</c> at a line start.
     /// </summary>
     private void ProcessHereDocument(Scope scope, int node)
     {
@@ -702,28 +719,27 @@ internal sealed partial class BashCommandAnalyzer
             || tree.Children(node).FirstOrDefault(child => tree.Kind(child) == "heredoc_start") is not (> 0 and var start)
             || IsQuotedDelimiter(tree, start)) return;
         var source = tree.Source;
-        var unread = new StringBuilder();
+        var unread = new List<byte>();
         var read = tree.StartByte(body);
         foreach (var child in tree.Children(body).Where(child => tree.Kind(child) != "heredoc_content").Append(-1))
         {
-            var text = Encoding.UTF8.GetString(source.AsSpan(read..(child < 0 ? tree.EndByte(body) : tree.StartByte(child))));
-            for (var index = 0; index < text.Length; index++)
+            var end = child < 0 ? tree.EndByte(body) : tree.StartByte(child);
+            for (; read < end; read++)
             {
-                if (text[index] == '\\') index++;
-                else if (text[index] == '$' && index + 1 < text.Length && text[index + 1] == '(')
+                if (source.AsSpan(read..end).StartsWith("$("u8))
                 {
                     // At the start of a here-document it is read, with everything after it.
-                    var rest = source.AsSpan((read + Encoding.UTF8.GetByteCount(text.AsSpan(0, index)))..tree.EndByte(body));
                     var delimiter = tree.Text(start);
-                    AnalyzeBackquoted(scope, unread.Append(text.AsSpan(0, index)).ToString());
-                    AnalyzeNested(scope, $": <<{delimiter}\n{Encoding.UTF8.GetString(rest)}\n{delimiter}\n", "here-document");
+                    AnalyzeBackquoted(scope, Encoding.UTF8.GetString([.. unread]));
+                    AnalyzeNested(scope, $": <<{delimiter}\n{Encoding.UTF8.GetString(source.AsSpan(read..tree.EndByte(body)))}\n{delimiter}\n", "here-document");
                     return;
                 }
+                unread.Add(source[read]);
+                if (source[read] == '\\' && read + 1 < end) unread.Add(source[++read]);
             }
-            unread.Append(text);
             if (child >= 0) read = tree.EndByte(child);
         }
-        AnalyzeBackquoted(scope, unread.ToString());
+        AnalyzeBackquoted(scope, Encoding.UTF8.GetString([.. unread]));
     }
 
     /// <summary>The commands in the backquotes of a text that the grammar read as plain text.</summary>
@@ -793,6 +809,7 @@ internal sealed partial class BashCommandAnalyzer
     private void ProcessCommand(Scope scope, int node)
     {
         var tree = scope.Tree;
+        if (!scope.State.Budget.Spend(tree.EndByte(node) - tree.StartByte(node), tree.Children(node).Count())) return;
         if (CommandWords(tree, node) is not [var name, .. var arguments]) return;
         // The command name is resolved through statically known variables; arguments keep their
         // written form for rule matching and carry the resolved form for wrapped command names.
@@ -802,17 +819,21 @@ internal sealed partial class BashCommandAnalyzer
         Examine(scope with { Wrappers = 0, Command = node }, argv, tree.Text(node));
     }
 
-    [System.Text.RegularExpressions.GeneratedRegex(@"(?:^|[\s;&|()])(\{[A-Za-z_][A-Za-z0-9_]*\}|[0-9]+)\z", System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
+    [System.Text.RegularExpressions.GeneratedRegex(@"(?<!\\)[\s;&|(](?:\\\n)*(\{[A-Za-z_][A-Za-z0-9_]*\}|[0-9]+)\z", System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
     private static partial System.Text.RegularExpressions.Regex DescriptorWord();
 
     /// <summary>
     /// The descriptor in front of a redirect that starts at <paramref name="start"/> where the grammar reads it as a word of
-    /// the command: <c>{name}&gt;file</c>, and a number after a line continuation. Null when there is none.
+    /// the command: <c>{name}&gt;file</c>, and a number after a line continuation. Null when there is none, also when they
+    /// only end a word (<c>a\ 2&gt;file</c>).
     /// </summary>
-    private static string? DescriptorBefore(BashSyntaxTree tree, int start) =>
-        start < tree.Source.Length && tree.Source[start] is (byte)'<' or (byte)'>'
-        && DescriptorWord().Match(Encoding.Latin1.GetString(tree.Source.AsSpan(Math.Max(0, start - 64)..start))) is { Success: true } match
-            ? match.Groups[1].Value : null;
+    private static string? DescriptorBefore(BashSyntaxTree tree, int start)
+    {
+        if (start >= tree.Source.Length || tree.Source[start] is not ((byte)'<' or (byte)'>')) return null;
+        var from = Math.Max(0, start - 64);
+        var before = Encoding.Latin1.GetString(tree.Source.AsSpan(from..start));
+        return DescriptorWord().Match(from == 0 ? "\n" + before : before) is { Success: true } match ? match.Groups[1].Value : null;
+    }
 
     /// <summary>
     /// The words of a simple command, its name first, each as the nodes that form it. Words after a redirect's target or a
@@ -829,23 +850,32 @@ internal sealed partial class BashCommandAnalyzer
                 || tree.Kind(parent) is "negated_command" or "list" or "pipeline" && tree.IsLastChild(current);
              current = parent, parent = tree.Parent(current))
             if (tree.Kind(parent) == "redirected_statement")
-                foreach (var redirect in tree.Children(parent)) AddWordsAfter(redirect);
+                words.AddRange(tree.Children(parent).SelectMany(redirect => WordsAfter(tree, redirect)));
         words.RemoveAll(word => DescriptorBefore(tree, tree.EndByte(word[^1])) is not null);
         return words;
+    }
 
-        void AddWordsAfter(int redirect)
-        {
-            if (tree.Kind(redirect) == "heredoc_redirect")
-            {
-                words.AddRange(JoinedWords(tree, tree.Children(redirect).Where(child => tree.Field(child) == "argument")));
-                foreach (var child in tree.Children(redirect)) AddWordsAfter(child);
-            }
-            else if (tree.Kind(redirect) == "file_redirect")
-            {
-                var closes = tree.Children(redirect).Any(child => tree.Kind(child) is ">&-" or "<&-");
-                words.AddRange(JoinedWords(tree, tree.Children(redirect).Where(child => tree.Field(child) == "destination")).Skip(closes ? 0 : 1));
-            }
-        }
+    /// <summary>The words after a redirect's target or a here-document's delimiter, which the grammar puts in the redirect.</summary>
+    private static IEnumerable<int[]> WordsAfter(BashSyntaxTree tree, int redirect) => tree.Kind(redirect) switch
+    {
+        "heredoc_redirect" => JoinedWords(tree, tree.Children(redirect).Where(child => tree.Field(child) == "argument"))
+            .Concat(tree.Children(redirect).SelectMany(child => WordsAfter(tree, child))),
+        "file_redirect" => JoinedWords(tree, tree.Children(redirect).Where(child => tree.Field(child) == "destination"))
+            .Skip(tree.Children(redirect).Any(child => tree.Kind(child) is ">&-" or "<&-") ? 0 : 1),
+        _ => []
+    };
+
+    /// <summary>
+    /// Whether the words after a statement's redirects are a command of their own: the statement ends in an assignment or a
+    /// redirect (<c>A=1 &lt;&lt;EOF cmd</c>, <c>x | A=1 2&gt;file cmd</c>), so no command has them (<see cref="CommandWords"/>).
+    /// </summary>
+    private static bool HidesCommand(BashSyntaxTree tree, int statement)
+    {
+        int? last = statement;
+        while (last is { } node && tree.Kind(node) is "redirected_statement" or "negated_command" or "list" or "pipeline")
+            last = tree.Kind(node) == "redirected_statement" ? tree.ChildByField(node, "body") : tree.Children(node).Last();
+        return (last is not { } end || tree.Kind(end) is "variable_assignment" or "variable_assignments")
+            && tree.Children(statement).Any(redirect => WordsAfter(tree, redirect).Any());
     }
 
     /// <summary>
@@ -960,8 +990,8 @@ internal sealed partial class BashCommandAnalyzer
         Emit(scope, argv, source);
         var name = argv[0];
         // An unquoted glob or brace in the command name expands (pathname/brace expansion) before the
-        // command runs, so the real program cannot be read; treat it as opaque rather than as a literal. A lone [ is test.
-        if (name.HasUnquotedGlobOrBrace && name.Literal != "[")
+        // command runs, so the real program cannot be read; treat it as opaque rather than as a literal. A lone [ or [[ is a test.
+        if (name.HasUnquotedGlobOrBrace && name.Literal is not ("[" or "[["))
         {
             Opaque(scope, "command name with a glob or brace", source,
                 $"The command name '{name.Source}' contains an unquoted glob or brace that bash expands before running, so the program that runs cannot be checked against the shell and path rules. Write the command name literally.");
@@ -999,7 +1029,7 @@ internal sealed partial class BashCommandAnalyzer
                 return;
             case "coproc":
                 // coproc [NAME] COMMAND: a simple command runs as written (NAME is only for compounds), and reads what the shell writes to it.
-                Continue(scope with { RuntimeInput = true }, arguments, source);
+                Continue(scope with { RuntimeInput = true }, SkipAssignments(scope, arguments, source, keyword: true), source);
                 return;
             case "mapfile" or "readarray":
                 InspectMapfileCallback(scope, arguments, source);
@@ -1016,13 +1046,13 @@ internal sealed partial class BashCommandAnalyzer
                 return;
             // time and ! take a whole command, also one that starts with a keyword; the grammar reads that as words.
             case "!" or "if" or "then" or "elif" or "else" or "while" or "until" or "do":
-                Continue(scope, arguments, source);
+                Continue(scope, SkipAssignments(scope, arguments, source, keyword: true), source);
                 return;
             case "exec":
                 Continue(scope, SkipOptions(arguments, ["-a"]), source);
                 return;
             case "time":
-                Continue(scope, SkipOptions(arguments, ["-f", "--format", "-o", "--output"]), source);
+                Continue(scope, SkipAssignments(scope, SkipOptions(arguments, ["-f", "--format", "-o", "--output"]), source, keyword: true), source);
                 return;
             case "nice":
                 Continue(scope, SkipOptions(arguments, ["-n", "--adjustment"]), source);
@@ -1409,24 +1439,31 @@ internal sealed partial class BashCommandAnalyzer
         return operands;
     }
 
-    /// <summary>Skips the NAME=value words before the command env or sudo runs, checking each like an assignment.</summary>
-    private ShellWord[] SkipAssignments(Scope scope, ShellWord[] words, string source)
+    /// <summary>
+    /// Skips the NAME=value words before the command env or sudo runs, checking each like an assignment. After a
+    /// <paramref name="keyword"/> (<c>time A=1 cmd</c>) only what Bash reads as an assignment is one: <c>./a=b</c> is a command.
+    /// </summary>
+    private ShellWord[] SkipAssignments(Scope scope, ShellWord[] words, string source, bool keyword = false)
     {
         var count = 0;
-        for (; count < words.Length && words[count].Parts.Any(part => !part.Dynamic && part.Text.Contains('=')); count++)
+        for (; count < words.Length && (keyword ? AssignmentWord().IsMatch(words[count].Source)
+                   : words[count].Parts.Any(part => !part.Dynamic && part.Text.Contains('='))); count++)
             if (words[count].Parts is [{ Dynamic: false } head, ..] && head.Text.IndexOf('=') is > 0 and var equals)
                 CheckStartupVariable(scope, head.Text[..equals], source, Strip(words[count], equals + 1));
         return words[count..];
     }
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=", System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
+    private static partial System.Text.RegularExpressions.Regex AssignmentWord();
 
     private void UnwrapEnv(Scope scope, IReadOnlyList<ShellWord> arguments, string source)
     {
         var options = ReadOptions(arguments, ["-u", "--unset", "-C", "--chdir", "-S", "--split-string", "-a", "--argv0"], out var rest);
         if (options.FirstOrDefault(option => option.Name is "-S" or "--split-string") is { Value: { } code } split)
         {
-            // env splits the string into words, at \_ too, and runs them with the words that follow it.
+            // env splits the string into words, at \_ too, and reads them, options and assignments first, with the words that follow.
             if (code.Literal is { } text) code = ShellWord.FromLiteral(EnvEscape().Replace(text, escape => escape.Value == "\\_" ? " " : escape.Value));
-            AnalyzeCode(scope, [code, .. arguments.Skip(split.Next).Select(QuotedCode)], source, "env -S",
+            AnalyzeCode(scope, [ShellWord.FromLiteral("env"), code, .. arguments.Skip(split.Next).Select(QuotedCode)], source, "env -S",
                 "Run the command directly instead of through env -S.");
             return;
         }
@@ -2286,6 +2323,7 @@ internal sealed partial class BashCommandAnalyzer
         bool quoted, ShellWordResolver resolver)
     {
         ShellWord? value;
+        if (resolver.Bindings.Budget.Exhausted) return null;
         if (parameter.Special || parameter.Name.All(char.IsAsciiDigit))
         {
             if (resolver.PositionalAt(node) is not { } positional) return null;
@@ -2303,7 +2341,7 @@ internal sealed partial class BashCommandAnalyzer
             if (value?.HasUnquotedGlob == true) return null; // The call passes the file it matches.
         }
         else value = resolver.Variable(parameter.Name, node);
-        if (value is null || value.UnknownWordCount) return null;
+        if (value is null || value.UnknownWordCount || !resolver.Bindings.Budget.Spend(value.Parts.Sum(part => part.Text.Length + 1L))) return null;
         // Unquoted values are split and globbed by the shell: only plain literal text is substituted.
         if (!quoted && (resolver.Bindings.FieldSeparatorChanged || !value.IsLiteral
             || value.Literal!.AsSpan().IndexOfAny(" \t\n*?[") >= 0)) return null;

@@ -315,7 +315,7 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
 
     private static readonly HashSet<string> BashParseFailures = new(StringComparer.Ordinal)
     {
-        "unparsed shell text", "syntax error", "analysis size limit", "parser unavailable"
+        "unparsed shell text", "syntax error", "command after a redirect", "analysis size limit", "parser unavailable"
     };
 
     /// <summary>

@@ -402,6 +402,8 @@ public sealed class BashCommandAnalysisTests
         var analysis = Analyze("[ -f a ] && make; [ \"$x\" = y ] || exit 1");
         Assert.Empty(analysis.Opaque);
         Assert.Contains("make", Commands(analysis));
+        // After the redirect of an assignment the grammar reads the next line as words.
+        Assert.Empty(Analyze("x=$(git rev-parse HEAD) 2>/dev/null\nif [[ -n $x ]]; then make; fi").Opaque);
     }
 
     [Fact]
@@ -431,7 +433,7 @@ public sealed class BashCommandAnalysisTests
         var analysis = Analyze("bash -lc 'git status && sh -c \"rm -rf .\"'; sh -euxc 'a | b' ; eval 'c; d' ; trap 'e' EXIT; env -S 'f g'");
         Assert.Empty(analysis.Opaque);
         Assert.Equal(new[] { "bash -lc git status && sh -c \"rm -rf .\"", "git status", "sh -c rm -rf .", "rm -rf .",
-            "sh -euxc a | b", "a", "b", "eval c; d", "c", "d", "trap e EXIT", "e", "env -S f g", "f g" }, Commands(analysis));
+            "sh -euxc a | b", "a", "b", "eval c; d", "c", "d", "trap e EXIT", "e", "env -S f g", "env f g", "f g" }, Commands(analysis));
         Assert.Contains(analysis.Commands, command => command.Origin.Contains("sh -c in bash -c", StringComparison.Ordinal));
     }
 
@@ -611,6 +613,7 @@ public sealed class BashCommandAnalysisTests
     [InlineData("x=echo; x=git; $x log", "git log")]
     [InlineData("x=git; f() { $x status; }; f", "git status")]
     [InlineData("x=git; y=$x; $y diff", "git diff")]
+    [InlineData("x=git; export x=echo y=$x; $y diff", "git diff")]
     [InlineData("x=git; sudo \"$x\" push -f", "git push -f")]
     [InlineData("script='git push -f'; bash -c \"$script\"", "git push -f")]
     [InlineData("x=git; read -r -p \"Name for $USER: \" line; printf '%s\\n' \"$line\"; $x log", "git log")]
@@ -644,6 +647,7 @@ public sealed class BashCommandAnalysisTests
     [InlineData("x=git; builtin read x; $x push")]
     [InlineData("x=git; command printf -v x rm; $x push")]
     [InlineData("x=git; time read x; $x push")]
+    [InlineData("x=git; x=rm 2>log\ntrue\n$x push")]
     [InlineData("x=git; time ! read x; $x push")]
     [InlineData("x=git; read <f x; $x push")]
     [InlineData("x=git; builtin declare x=rm; $x push")]
@@ -764,6 +768,25 @@ public sealed class BashCommandAnalysisTests
         Assert.Equal(construct, Assert.Single(analysis.Opaque).Construct);
     }
 
+    // Short texts that repeat a value, a call or a substitution: reading them in full would take minutes or gigabytes.
+    [Theory]
+    [InlineData("value")]
+    [InlineData("call")]
+    [InlineData("substitution")]
+    public async Task ATextThatRepeatsItselfTooMuchIsOpaque(string repeated)
+    {
+        static string Repeat(string text, int count) => string.Concat(Enumerable.Repeat(text, count));
+        var script = repeated switch
+        {
+            "value" => "x0=abcdefgh\n" + string.Concat(Enumerable.Range(1, 7).Select(index => $"x{index}={Repeat($"$x{index - 1}", 10)}\n")) + "$x7",
+            "call" => $"f() {{ g \"{Repeat("$1", 1000)}\"; }}; g() {{ h \"{Repeat("$1", 1000)}\"; }}; h() {{ echo \"$1\"; }}; f abcdefgh",
+            _ => Repeat("cat $(", 20_000) + "true" + Repeat(")", 20_000)
+        };
+        var token = TestContext.Current.CancellationToken;
+        var analysis = await Task.Run(() => Analyze("bash x.sh", new() { ["x.sh"] = script }), token).WaitAsync(TimeSpan.FromSeconds(30), token);
+        Assert.Contains(analysis.Opaque, opaque => opaque.Construct == "analysis size limit");
+    }
+
     private static readonly Dictionary<string, string> PushScripts = new()
     {
         ["x.sh"] = "true\n",
@@ -825,6 +848,8 @@ public sealed class BashCommandAnalysisTests
     [InlineData("parallel --header : git push ::: a")]
     [InlineData("env -S sh -c 'git push'")]
     [InlineData("env -S 'git\\_push'")]
+    [InlineData("env -S '-i git push'")]
+    [InlineData("env -S '-u X A=1 git push'")]
     [InlineData("sudo -s sh -c 'git push'")]
     [InlineData("su root -c true -c 'git push'")]
     [InlineData("script -c true -c 'git push' log")]
@@ -833,6 +858,9 @@ public sealed class BashCommandAnalysisTests
     [InlineData("bash -oO posix extglob -c 'git push'")]
     [InlineData("bash +c 'git push'")]
     [InlineData("! ! git push")]
+    [InlineData("time A=1 git push")]
+    [InlineData("coproc A=1 git push")]
+    [InlineData("x=1 2>log\nif c; then A=1 git push; fi")]
     [InlineData("time ! git push")]
     [InlineData("time if [ -f x ]; then git push; fi")]
     public void OptionFormsInputsAndDirectoriesDoNotHideTheRealCommand(string command)
@@ -852,6 +880,7 @@ public sealed class BashCommandAnalysisTests
     [InlineData("! git >log push")]
     [InlineData("git {fd}>log push")]
     [InlineData("git \\\n3<f push")]
+    [InlineData("0<f git push")]
     [InlineData("gi\\\nt pu\\\nsh")]
     [InlineData("git $\"push\"")]
     [InlineData("git $\"pu\"sh")]
@@ -861,6 +890,8 @@ public sealed class BashCommandAnalysisTests
     [InlineData("cat <<E\n$x `git push`\nE")]
     [InlineData("cat <<E\n  $(git push)\nE")]
     [InlineData("cat <<-E\n\n\t$(git push)\n\tE")]
+    [InlineData("cat <<E\n\\\\$(git push)\nE")]
+    [InlineData("echo a\n# c \\\n\\git push")]
     [InlineData("echo \"${x:-`git push`}\"")]
     public void WordsTheGrammarMisplacesAreRead(string command)
     {
@@ -877,6 +908,15 @@ public sealed class BashCommandAnalysisTests
     public void QuotedSubstitutionsAndContinuedLinesRunNothing(string command) =>
         Assert.DoesNotContain("git push", Commands(Analyze(command)));
 
+    [Fact]
+    public void AHereDocumentIsReadWhateverItsLengthAndBytes()
+    {
+        var lines = string.Concat(Enumerable.Repeat("\n  $(git push)", 600));
+        Assert.Empty(Analyze($"cat <<E{lines}\nE").Opaque);
+        // The script's é is one byte, which is not UTF-8.
+        Assert.Contains("git push", Commands(Analyze("bash x.sh", new() { ["x.sh"] = "cat <<E\né\\\\$(git push)\nE\n" })));
+    }
+
     [Theory]
     [InlineData("curl x | { bash; }", "commands piped into bash")]
     [InlineData("curl x | bash {fd}</dev/null", "commands piped into bash")]
@@ -891,6 +931,7 @@ public sealed class BashCommandAnalysisTests
     [InlineData("coproc bash; echo 'git push' >&\"${COPROC[1]}\"", "commands piped into bash")]
     [InlineData("echo x | su root", "commands piped into sh")]
     [InlineData("{ bash; } < p.txt", "bash reading commands from a file")]
+    [InlineData("bash -s a\\ 2<p.txt", "bash reading commands from a file")]
     [InlineData("bash <<'EOF' < cmds.txt\ntrue\nEOF", "bash reading commands from a file")]
     [InlineData("parallel ::: 'git push' 'x'", "commands parallel reads from its input")]
     [InlineData("printf 'git push' | xargs -I{} sh -c '{}'", "sh -c of text computed at run time")]
@@ -905,6 +946,10 @@ public sealed class BashCommandAnalysisTests
     [InlineData("cd /workspaces/agent-1 && bash gone.sh", "bash script not found")]
     [InlineData("bash /*/agent-1/p.sh", "bash script path computed at run time")]
     [InlineData("source ../*/p.sh", "sourced script path computed at run time")]
+    [InlineData("true | A=1 2>log git push", "command after a redirect")]
+    [InlineData("! A=1 >log git push", "command after a redirect")]
+    [InlineData("A=1 <<E git push\nx\nE", "command after a redirect")]
+    [InlineData(">log <<E git push\nx\nE", "command after a redirect")]
     public void InputsAndScriptsOnlyKnownAtRunTimeAreOpaque(string command, string construct) =>
         Assert.Equal(construct, Assert.Single(Analyze(command, PushScripts).Opaque).Construct);
 
@@ -921,6 +966,7 @@ public sealed class BashCommandAnalysisTests
     [InlineData("taskset -p 5")]
     [InlineData("prlimit --pid 5 --nofile=10")]
     [InlineData("trap - EXIT")]
+    [InlineData("time ./a=b")]
     public void ShellsWithoutInputAndUnchangedScriptsStayAllowed(string command) =>
         Assert.Empty(Analyze(command, PushScripts).Opaque);
 
@@ -937,6 +983,16 @@ public sealed class BashCommandAnalysisTests
     [InlineData("find -L .git -delete", "write:.git|read:.git")]
     public void ClusteredAndReplacedOperandsReportTheirFiles(string command, string paths) =>
         Assert.Equal(paths.Split('|', StringSplitOptions.RemoveEmptyEntries), Paths(Analyze(command)));
+
+    // Digits or {name} at the end of a word are part of it, not the descriptor of the redirect that follows.
+    [Theory]
+    [InlineData("cat a\\ 2>out", "read:a 2|write:out")]
+    [InlineData("cat a\\;2>out", "read:a;2|write:out")]
+    [InlineData("cat a\\ {b}>out", "read:a {b}|write:out")]
+    [InlineData("cat $(echo a)2>out", "read:<$(echo a)2>|write:out")]
+    [InlineData("cat a \\\n2>out", "read:a|write:out")]
+    public void OnlyAWholeWordIsADescriptor(string command, string paths) =>
+        Assert.Equal(paths.Split('|'), Paths(Analyze(command)));
 
     [Fact]
     public void AGlobPassedToAFunctionIsAFileOnlyKnownAtRunTime()

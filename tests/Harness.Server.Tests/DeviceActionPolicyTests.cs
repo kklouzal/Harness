@@ -79,6 +79,7 @@ public sealed class DeviceActionPolicyTests
     [InlineData("find /tmp -name x -exec rm {} \\;")]
     [InlineData("D=/tmp/out; rm -rf \"$D\"")]
     [InlineData("rm -rf ~/Harness")]
+    [InlineData("true | A=1 2>/dev/null ls")]
     public void LinuxBashCommandsThatRunFreely(string command) => Expect("", Exec("linux", "bash", command), command);
 
     [Theory]
@@ -117,6 +118,8 @@ public sealed class DeviceActionPolicyTests
     [InlineData("rm /etc/nginx/sites-enabled/default")]
     [InlineData("for f in a b; do rm \"$f\"; done")]
     [InlineData("f() { rm \"$1\"; }; f ~/x")]
+    [InlineData("time A=1 rm ~/x")]
+    [InlineData("true | A=1 2>/dev/null rm ~/x")]
     public void LinuxBashDeletesOutsideApprovedFoldersAsk(string command) => Expect("delete", Exec("linux", "bash", command), command);
 
     [Theory]
