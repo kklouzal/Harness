@@ -44,12 +44,13 @@ internal abstract record FeedbackReviewAction
 /// Curation rows (docs/design/feedback.md section 7). Every statement runs in an active Administrator's own transaction:
 /// the routes act as the signed-in Administrator, and the curation worker as the instance's earliest active Administrator
 /// (<see cref="ActingAdministratorAsync"/>), so row-level security applies to the worker exactly as to a person. Changes
-/// to a submission lock its row; changes to topic membership also take one transaction lock, so a merge, a split and a
-/// curator's join never interleave.
+/// to a submission lock its row; whatever reads or changes a topic's members or decision also takes one transaction lock,
+/// so a merge, a split and a curator's join never interleave. That lock is always taken first: an Administrator's topic
+/// change updates submissions and queues jobs while it holds it. An account's purge takes it too (its feedback leaves).
 /// </summary>
 internal sealed class FeedbackCurationStore(IConfiguration configuration)
 {
-    private const long TopicLockKey = 0x48524E53544F5043; // "HRNSTOPC"
+    internal const long TopicLockKey = 0x48524E53544F5043; // "HRNSTOPC"
     internal const int MaximumAttempts = 4;
     internal static readonly TimeSpan[] Backoff = [TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(30)];
     internal static readonly TimeSpan Lease = TimeSpan.FromMinutes(30);
@@ -82,7 +83,7 @@ internal sealed class FeedbackCurationStore(IConfiguration configuration)
     private static NpgsqlParameter Uuid(string name, Guid? value) => new(name, NpgsqlDbType.Uuid) { Value = (object?)value ?? DBNull.Value };
     private static NpgsqlParameter Jsonb(string name, string? value) => new(name, NpgsqlDbType.Jsonb) { Value = (object?)value ?? DBNull.Value };
 
-    private static async Task LockTopicsAsync(OwnerTransaction scope, CancellationToken cancellationToken)
+    internal static async Task LockTopicsAsync(OwnerTransaction scope, CancellationToken cancellationToken)
     {
         await using var command = Command(scope, "SELECT pg_advisory_xact_lock(@key)", ("key", TopicLockKey));
         await command.ExecuteNonQueryAsync(cancellationToken);
@@ -167,9 +168,10 @@ internal sealed class FeedbackCurationStore(IConfiguration configuration)
     }
 
     private async Task<FeedbackReviewAction> ActAsync(Guid administrator, Guid id, long expectedRevision, CancellationToken cancellationToken,
-        Func<OwnerTransaction, Locked, Task<FeedbackReviewAction?>> action)
+        Func<OwnerTransaction, Locked, Task<FeedbackReviewAction?>> action, bool topics = false)
     {
         await using var scope = await OwnerDb.BeginAsync(_connectionString, administrator, cancellationToken);
+        if (topics) await LockTopicsAsync(scope, cancellationToken);
         var locked = await LockFeedbackAsync(scope, id, cancellationToken);
         if (locked is null) return new FeedbackReviewAction.NotFound();
         if (locked.Revision != expectedRevision) return new FeedbackReviewAction.Conflict(locked.Revision);
@@ -238,7 +240,7 @@ internal sealed class FeedbackCurationStore(IConfiguration configuration)
             await QueueAsync(scope, "overview", id, administrator, cancellationToken);
             await AuditAsync(scope, administrator, "feedback.review", locked, new { feedbackId = id, previousState = locked.ReviewState, state = "ready" }, cancellationToken);
             return null;
-        });
+        }, topics: true);
 
     /// <summary>Decline: never reaches the overview; it leaves its topic, and pending curation for it is withdrawn.</summary>
     internal Task<FeedbackReviewAction> DeclineAsync(Guid administrator, Guid id, string? reason, long expectedRevision, CancellationToken cancellationToken) =>
@@ -246,7 +248,6 @@ internal sealed class FeedbackCurationStore(IConfiguration configuration)
         {
             if (locked.ReviewState == "declined") return Frozen(locked);
             await CancelJobsAsync(scope, id, ["reply", "overview"], cancellationToken);
-            await LockTopicsAsync(scope, cancellationToken);
             await LeaveTopicAsync(scope, id, cancellationToken);
             await AppendAsync(scope, id, "declined", administrator, reason, null, null, cancellationToken);
             await using (var update = Command(scope, """
@@ -261,7 +262,7 @@ internal sealed class FeedbackCurationStore(IConfiguration configuration)
             }
             await AuditAsync(scope, administrator, "feedback.review", locked, new { feedbackId = id, previousState = locked.ReviewState, state = "declined" }, cancellationToken);
             return null;
-        });
+        }, topics: true);
 
     /// <summary>Reopen a ready or declined submission for discussion. A ready one keeps its topic until it is marked ready again.</summary>
     internal Task<FeedbackReviewAction> ReopenAsync(Guid administrator, Guid id, long expectedRevision, CancellationToken cancellationToken) =>
@@ -680,9 +681,9 @@ internal sealed class FeedbackCurationStore(IConfiguration configuration)
     {
         var feedbackId = job.FeedbackId!.Value;
         await using var scope = await OwnerDb.BeginAsync(_connectionString, administrator, cancellationToken);
+        await LockTopicsAsync(scope, cancellationToken);
         var locked = await LockFeedbackAsync(scope, feedbackId, cancellationToken);
         if (locked is null || locked.ReviewState != "ready" || !await RetireJobAsync(scope, job, cancellationToken)) return false;
-        await LockTopicsAsync(scope, cancellationToken);
         Guid topicId;
         int version;
         if (overview.Join)
@@ -728,8 +729,8 @@ internal sealed class FeedbackCurationStore(IConfiguration configuration)
         IReadOnlyCollection<Guid> members, CancellationToken cancellationToken)
     {
         await using var scope = await OwnerDb.BeginAsync(_connectionString, administrator, cancellationToken);
-        if (!await RetireJobAsync(scope, job, cancellationToken)) return false;
         await LockTopicsAsync(scope, cancellationToken);
+        if (!await RetireJobAsync(scope, job, cancellationToken)) return false;
         await using (var current = Command(scope, "SELECT current_version FROM feedback_topics WHERE id = @id AND retired_at IS NULL FOR UPDATE", ("id", topicId)))
         {
             if (await current.ExecuteScalarAsync(cancellationToken) is not int version) { await scope.CommitAsync(cancellationToken); return false; }

@@ -344,6 +344,70 @@ public sealed class FeedbackCurationPostgreSqlTests
         Assert.Equal("triage", await ScalarAsync<string>(scene.Cs, "SELECT kind FROM feedback_review_messages WHERE feedback_id=@id", ("id", id)));
     }
 
+    // A topic change holds the topics lock while it updates member submissions and queues rewrites. Whoever needs that lock too
+    // must wait for it holding nothing, or the two deadlock and one of them fails.
+    [PostgreSqlFact]
+    public async Task ActionsThatTouchTopicsWaitForATopicChangeHoldingNothing()
+    {
+        await using var scene = await Scene.CreateAsync();
+        var token = TestContext.Current.CancellationToken;
+        var id = await scene.SubmitAsync(scene.Alice, "The send button is hidden on phones.");
+        scene.Model.Fallback = Researcher;
+        Assert.Equal(1, await scene.PassAsync());
+
+        Assert.IsType<FeedbackReviewAction.Done>(await DuringATopicChangeAsync(async () =>
+            await scene.ActAsync(revision => scene.Store.MarkReadyAsync(scene.Admin.Id, id, "Fix it.", revision, token), id)));
+        var placement = (await scene.Store.ClaimAsync(scene.Admin.Id, token))!;
+        Assert.Equal("overview", placement.Kind);
+        Assert.True(await DuringATopicChangeAsync(() => scene.Store.CompleteOverviewAsync(scene.Admin.Id, placement,
+            new(false, null, "The report.", Topic("Send button", id)), token)));
+        var topic = await ScalarAsync<Guid>(scene.Cs, "SELECT topic_id FROM feedback_topic_members WHERE feedback_id=@id", ("id", id));
+        await ExecuteAsync(scene.Cs, "INSERT INTO feedback_curation_jobs (id, kind, topic_id) VALUES (gen_random_uuid(), 'refresh', @topic)", ("topic", topic));
+        var rewrite = (await scene.Store.ClaimAsync(scene.Admin.Id, token))!;
+        Assert.Equal("refresh", rewrite.Kind);
+        Assert.True(await DuringATopicChangeAsync(() => scene.Store.CompleteRefreshAsync(scene.Admin.Id, rewrite, topic, Topic("Send button", id), [id], token)));
+        Assert.IsType<FeedbackReviewAction.Done>(await DuringATopicChangeAsync(async () =>
+            await scene.ActAsync(revision => scene.Store.DeclineAsync(scene.Admin.Id, id, null, revision, token), id)));
+
+        async Task<T> DuringATopicChangeAsync<T>(Func<Task<T>> act)
+        {
+            await using var connection = new NpgsqlConnection(scene.Cs);
+            await connection.OpenAsync(token);
+            await using var change = await connection.BeginTransactionAsync(token);
+            await using (var hold = new NpgsqlCommand("SELECT pg_advisory_xact_lock(@key)", connection, change))
+            {
+                hold.Parameters.AddWithValue("key", FeedbackCurationStore.TopicLockKey);
+                await hold.ExecuteNonQueryAsync(token);
+            }
+            var acting = act();
+            await ProviderOutageTests.Eventually(() => Waits());
+            await using (var update = new NpgsqlCommand("""
+                SET LOCAL lock_timeout = '5s';
+                UPDATE feedback SET updated_at = updated_at WHERE id = @id;
+                UPDATE feedback_curation_jobs SET available_at = available_at;
+                """, connection, change))
+            {
+                update.Parameters.AddWithValue("id", id);
+                await update.ExecuteNonQueryAsync(token);
+            }
+            await change.CommitAsync(token);
+            return await acting;
+
+            bool Waits()
+            {
+                using var observer = new NpgsqlConnection(scene.Cs);
+                observer.Open();
+                using var waiting = new NpgsqlCommand("""
+                    SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+                        AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                        AND ((classid::bigint << 32) | objid::bigint) = @key)
+                    """, observer);
+                waiting.Parameters.AddWithValue("key", FeedbackCurationStore.TopicLockKey);
+                return (bool)waiting.ExecuteScalar()!;
+            }
+        }
+    }
+
     [PostgreSqlFact]
     public async Task TheReviewConversationRoundTripsAndMarkReadyPlacesFeedbackInTheOverview()
     {
