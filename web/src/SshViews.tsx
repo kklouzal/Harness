@@ -37,6 +37,7 @@ import {
 import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
 import { formatDateTime } from './dateTime.ts'
+import { copyText } from './copyText.ts'
 import { keepFocusInSection, rememberFocus } from './focusRestore.ts'
 
 export type SshPane = { kind: 'ssh-keys' } | { kind: 'ssh-add' } | { kind: 'ssh-host'; id: string }
@@ -144,12 +145,7 @@ export function SshContent({ pane, state, request, select, setDirty }: {
 function CopyField({ label, value }: { label: string; value: string }) {
   const [copied, setCopied] = useState<string | null>(null)
   async function copy() {
-    try {
-      await navigator.clipboard.writeText(value)
-      setCopied('Copied.')
-    } catch {
-      setCopied('This browser would not copy it. Select the text and copy it by hand.')
-    }
+    setCopied(await copyText(value) ? 'Copied.' : 'This browser would not copy it. Select the text and copy it by hand.')
   }
   return <div className="ssh-copy">
     <label>{label}<textarea onFocus={(event) => event.target.select()} readOnly rows={2} spellCheck={false} value={value} /></label>
