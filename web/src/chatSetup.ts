@@ -32,7 +32,7 @@ export function chatSetupNeed(facts: ChatSetupFacts): ChatSetupNeed | null {
 /** Where a setup hint sends the person. */
 export type ChatSetupTarget = 'connections' | 'account' | 'agents'
 
-export type ChatSetupCopy = {
+type ChatSetupCopy = {
   title: string
   description: string
   /** The step this account can take itself; a User's provider hint has only the second one. */

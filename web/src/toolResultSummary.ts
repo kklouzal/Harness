@@ -4,7 +4,7 @@ import { isRecord } from './jsonValues.ts'
 // their shapes changed over releases, so every field is optional here: a result this module does not understand has no
 // summary (null) and the transcript shows the raw result alone, never a broken or half-filled one.
 
-export type ToolResultSummary = {
+type ToolResultSummary = {
   /** One sentence: what the call did and what came of it. */
   headline: string
   /** What it found, stored or listed, one line each (bounded). */

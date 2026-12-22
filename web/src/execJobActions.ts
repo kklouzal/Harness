@@ -17,7 +17,7 @@ export function execJobNoticeForSelection(notice: ExecJobNotice | null, conversa
 }
 
 /** State seams of the chat owner that background-job actions read and write. */
-export type ExecJobActionEnvironment = {
+type ExecJobActionEnvironment = {
   selectedConversationId: string | null
   cancellingExecJobId: string | null
   selectedConversationIdRef: { readonly current: string | null }

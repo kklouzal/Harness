@@ -66,7 +66,7 @@ function withoutQuestionBinding(turn: QueuedTurn): QueuedTurn {
 }
 
 /** The chat owner's state seams that publish an admitted turn. */
-export type AcceptedTurnEnvironment = Pick<QueuedTurnDispatchEnvironment, 'forceMessagesScrollToBottom' | 'setMessages'
+type AcceptedTurnEnvironment = Pick<QueuedTurnDispatchEnvironment, 'forceMessagesScrollToBottom' | 'setMessages'
   | 'setRuns' | 'setPartialAssistant' | 'setPartialReasoning' | 'setToolCallStarts' | 'setProviderProgress' | 'setChannelError'>
 
 /** Publishes a turn admission (`{ message, run }`) for the selected conversation. */

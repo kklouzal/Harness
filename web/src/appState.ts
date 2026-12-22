@@ -29,7 +29,7 @@ import { MAX_TOOL_OUTPUT_BYTES, withKnownToolOutput } from './toolOutput.ts'
 // run's next tool step, or the next turn if the run ends first). next_turn: it
 // already became the conversation's next turn. restart: the run was cancelled
 // and the client sends the message as the next turn itself.
-export type SteerRunResponse = { disposition: 'steered' | 'pending' | 'next_turn' | 'restart'; queueRetained?: boolean }
+type SteerRunResponse = { disposition: 'steered' | 'pending' | 'next_turn' | 'restart'; queueRetained?: boolean }
 
 const steerDispositions = new Set(['steered', 'pending', 'next_turn', 'restart'])
 

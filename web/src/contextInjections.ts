@@ -22,7 +22,7 @@ export type ContextInjection = {
 /** Harness-written text inside a user row, shown in the bubble as if the user typed it. */
 export type ContextInputSpan = { messageId: string; origin: string; content: string }
 
-export type ContextInjectionPage = { injections: ContextInjection[]; inputSpans: ContextInputSpan[]; nextSequence: number | null; lastSequence: number }
+type ContextInjectionPage = { injections: ContextInjection[]; inputSpans: ContextInputSpan[]; nextSequence: number | null; lastSequence: number }
 
 const text = (value: unknown): value is string => typeof value === 'string'
 const nullableText = (value: unknown): value is string | null => value === null || text(value)
@@ -78,7 +78,7 @@ export function inputSpanLabel(origin: string): string {
       : 'Added to this message by Harness'
 }
 
-export type InjectionPlacement = {
+type InjectionPlacement = {
   before: Map<string, ContextInjection[]>
   after: Map<string, ContextInjection[]>
   spans: Map<string, ContextInputSpan[]>
