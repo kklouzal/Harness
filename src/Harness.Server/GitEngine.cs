@@ -819,7 +819,7 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
     internal static string IdentityName(string name)
     {
         var cleaned = new string(name.Where(character => !char.IsControl(character) && character is not ('<' or '>' or '\n')).ToArray()).Trim();
-        return cleaned.All(character => character is ' ' or '.' or ',' or ':' or ';' or '"' or '\'' or '\\') ? "Agent" : cleaned.Length > 100 ? cleaned[..100] : cleaned;
+        return cleaned.All(character => character is ' ' or '.' or ',' or ':' or ';' or '"' or '\'' or '\\') ? "Agent" : TextBounds.Truncate(cleaned, 100);
     }
 
     private string Date() => timeProvider.GetUtcNow().UtcDateTime.ToString("yyyy'-'MM'-'dd'T'HH':'mm':'ss'Z'", CultureInfo.InvariantCulture);
