@@ -52,7 +52,7 @@ internal static partial class WikiPassages
             {
                 Flush();
                 while (headings.Count > 0 && headings[^1].Level >= heading.Level) headings.RemoveAt(headings.Count - 1);
-                var text = HeadingText(Source(markdown, heading));
+                var text = HeadingText(Source(markdown, heading), heading.IsSetext);
                 if (text.Length > 0) headings.Add((heading.Level, text));
                 continue;
             }
@@ -71,12 +71,15 @@ internal static partial class WikiPassages
         return end < block.Span.Start ? "" : markdown[block.Span.Start..(end + 1)];
     }
 
-    // "## Title ##" -> "Title"; a setext heading's underline is dropped.
-    private static string HeadingText(string source)
+    // "## Title ##" -> "Title"; a setext heading's underline is dropped. A '#' that is part of the title ("## C#") stays:
+    // only a closing run after a space closes the heading.
+    private static string HeadingText(string source, bool setext)
     {
         var line = source.Split('\n')[0].Trim();
-        line = line.TrimStart('#').TrimEnd('#').Trim();
-        return Collapse(line);
+        if (setext) return Collapse(line);
+        line = line.TrimStart('#');
+        var title = line.TrimEnd('#');
+        return Collapse(title.Length == 0 || title[^1] is ' ' or '\t' ? title : line);
     }
 
     private static string Header(string title, List<(int Level, string Text)> headings)
