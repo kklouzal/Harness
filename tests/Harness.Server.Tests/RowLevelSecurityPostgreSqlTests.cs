@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using Xunit;
 
@@ -507,6 +508,49 @@ public sealed class RowLevelSecurityPostgreSqlTests(PrivatePostgresSchema schema
         {
             await PostgresTestSupport.DeleteUsers(Owner, alice, bob);
         }
+    }
+
+    // The web's Compact action and /compact read the conversation before they start. Outside its owner's context the serving
+    // role sees no conversation, so every one would be answered as missing.
+    [PostgreSqlFact]
+    public async Task AManualCompactionStartsForTheConversationsOwnerOnly()
+    {
+        await MigrateAsync();
+        var token = TestContext.Current.CancellationToken;
+        var (alice, bob, agent) = await TwoProvidedOwnersAsync();
+        var conversation = Guid.NewGuid();
+        var compacted = new List<(Guid Owner, Guid Conversation)>();
+        using var service = new ManualConversationCompactionService((owner, id, _, _) =>
+        {
+            lock (compacted) compacted.Add((owner, id));
+            return Task.FromResult(new ConversationCompactionOutcome("not_needed", "Nothing to compact."));
+        }, NullLogger.Instance);
+        await service.StartAsync(token);
+        try
+        {
+            await ExecuteAsOwnerRoleAsync("INSERT INTO conversations (id, owner_user_id, agent_id, title) VALUES (@conversation, @owner, @agent, 'Long')",
+                ("conversation", conversation), ("owner", alice), ("agent", agent));
+            Assert.Equal(ManualCompactionStartStatus.NotFound, await ManualCompactionStart.StartAsync(Runtime, service, bob, conversation, token));
+            Assert.Equal(ManualCompactionStartStatus.Accepted, await ManualCompactionStart.StartAsync(Runtime, service, alice, conversation, token));
+        }
+        finally
+        {
+            await service.StopAsync(token);
+            await PostgresTestSupport.DeleteUsers(Owner, alice, bob);
+        }
+        Assert.Equal([(alice, conversation)], compacted);
+    }
+
+    // Tests serve as the schema's owner unless a connection goes through OwnerDb, so one opened beside it works in every
+    // test and reads no private row in production.
+    [Fact]
+    public void OnlyTheOwnerDatabaseTheMigrationAndTheKeyRepositoryOpenConnections()
+    {
+        var source = Path.Combine(DeploymentConfigurationTests.RepositoryRoot, "src");
+        Assert.Equal(["AccountAuthentication.cs", "DatabaseInitializer.cs", "OwnerDb.cs"], Directory.EnumerateFiles(source, "*.cs", SearchOption.AllDirectories)
+            .Where(file => !file.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.Ordinal)
+                && File.ReadAllText(file).Contains("NpgsqlConnection(", StringComparison.Ordinal))
+            .Select(file => Path.GetFileName(file)).Order(StringComparer.Ordinal));
     }
 
     // Attachment ids are global and a pending journal row reserves one, whoever owns it. The journal is private,

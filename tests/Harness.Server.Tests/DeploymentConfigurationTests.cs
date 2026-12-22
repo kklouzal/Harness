@@ -28,7 +28,7 @@ public sealed class DeploymentConfigurationTests
         Assert.DoesNotContain("unexpected-success", await stdout, StringComparison.Ordinal);
     }
 
-    private static string RepositoryRoot => Path.GetFullPath(
+    internal static string RepositoryRoot => Path.GetFullPath(
         Path.Combine(AppContext.BaseDirectory, "../../../../../"));
 
     [Fact]
