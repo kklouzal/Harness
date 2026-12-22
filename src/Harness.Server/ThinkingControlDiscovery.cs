@@ -304,7 +304,8 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
                 if (down is not null)
                     throw DiscoveryOutage(down)!;
                 var profile = discovered ?? ProviderThinkingProfile.Unknown;
-                if (configured is not null) profile = ProviderThinkingProfiles.Configured(configured, profile);
+                if (configured is not null) profile = ProviderThinkingProfiles.Configured(configured, profile,
+                    keepOn: provider.Type == ProviderTypes.LlamaCpp);
                 profile = profile with { PromptPreparation = preparation };
                 entry.Profile = profile;
                 entry.Answered = discovered is not null;

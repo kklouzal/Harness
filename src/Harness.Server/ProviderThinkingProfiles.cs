@@ -80,15 +80,17 @@ internal sealed record ProviderThinkingProfile(
 
 internal static class ProviderThinkingProfiles
 {
+    // keepOn: the configured "on" stays a choice beside the model's own efforts, because conversations, schedules and
+    // channels may have it saved from before the server advertised any.
     internal static ProviderThinkingProfile Configured(ThinkingControl control,
-        ProviderThinkingProfile? modelProfile = null)
+        ProviderThinkingProfile? modelProfile = null, bool keepOn = false)
     {
         var original = modelProfile ?? ProviderThinkingProfile.Unknown;
         var modelActivation = Activation(original.Toggle);
         if (control.IsTopLevel && control.Keyword == "reasoning_effort")
             control = control with { OnControl = modelActivation };
         var configured = Create(control, original.SupportedSelections.Where(key => key is not ("on" or "off")).ToArray(),
-            "configured", modelActivation);
+            "configured", modelActivation, keepOn);
         var aliases = original.ReasoningEffortAliases?.Where(pair => configured.Selections.ContainsKey(pair.Value))
             .ToDictionary(StringComparer.Ordinal) ?? new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var pair in configured.ReasoningEffortAliases ?? FrozenDictionary<string, string>.Empty)
@@ -156,12 +158,12 @@ internal static class ProviderThinkingProfiles
     }
 
     internal static ProviderThinkingProfile Create(ThinkingControl toggle,
-        IReadOnlyList<string> efforts, string source, ThinkingControl? activation = null)
+        IReadOnlyList<string> efforts, string source, ThinkingControl? activation = null, bool keepOn = false)
     {
         var choices = new Dictionary<string, ThinkingControl>(StringComparer.Ordinal);
         if (toggle.OffValue is { } off)
             choices.Add("off", toggle with { OnValue = off, OffValue = null, OnControl = null });
-        if (efforts.Count == 0 && toggle.OnValue is not null)
+        if ((keepOn || efforts.Count == 0) && toggle.OnValue is not null)
             choices.Add("on", toggle with { OffValue = null });
         foreach (var effort in efforts)
             choices.Add(effort, ThinkingControl.ReasoningEffort(effort, source, activation ?? Activation(toggle)));
