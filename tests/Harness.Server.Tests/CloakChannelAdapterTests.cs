@@ -1138,6 +1138,12 @@ public sealed class CloakChannelAdapterTests
                 type = "fatal",
                 category = "sdk_outdated"
             })));
+        Assert.Equal("media_cleanup_failed", CloakBridgeLauncher.ReadFatalCategory(
+            JsonSerializer.SerializeToElement(new
+            {
+                type = "fatal",
+                category = "media_cleanup_failed"
+            })));
         Assert.Null(CloakBridgeLauncher.ReadFatalCategory(
             JsonSerializer.SerializeToElement(new
             {

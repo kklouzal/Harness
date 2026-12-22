@@ -1193,6 +1193,7 @@ internal sealed class CloakBridgeLauncher(
         value.TryGetProperty("category", out var category)
         && category.ValueKind == JsonValueKind.String
         && category.GetString() is "credentials_rejected" or "sdk_outdated" or "unavailable" or "keystore_persistence_failed"
+            or "media_cleanup_failed"
             ? category.GetString()
             : null;
 
