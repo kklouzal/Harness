@@ -185,8 +185,11 @@ function ProfilePanel({ setUnsaved, requestSignOut }: { setUnsaved: SetUnsaved; 
 
 function DisplayNameForm({ current, username, role, setUnsaved }: { current: string; username: string; role: string; setUnsaved: SetUnsaved }) {
   const { controller } = useAccountSession()
-  const [name, setName] = useState(current)
-  useUnsavedReport(setUnsaved, 'name', name !== current)
+  // Null follows the saved name, which a rename in another tab changes too. The server trims, so spaces alone are no edit.
+  const [draft, setDraft] = useState<string | null>(null)
+  const name = draft ?? current
+  const changed = name.trim() !== current
+  useUnsavedReport(setUnsaved, 'name', changed)
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState<FormStatusValue | null>(null)
   async function submit(event: FormEvent) {
@@ -197,6 +200,7 @@ function DisplayNameForm({ current, username, role, setUnsaved }: { current: str
     try {
       await api<void>('/api/account/profile', jsonRequest({ displayName: name }, 'PUT'))
       await controller.revalidate()
+      setDraft(null)
       setStatus({ text: 'Display name saved.', failed: false })
     } catch (failure) {
       setStatus({ text: failureText(failure, 'Your display name could not be saved.'), failed: true })
@@ -208,9 +212,9 @@ function DisplayNameForm({ current, username, role, setUnsaved }: { current: str
   return <section aria-labelledby="account-profile-title" className={workspaceClasses.surface}>
     <WorkspaceSurfaceHeader description={`Signed in as ${username}. Role: ${role}.`} title="Profile" titleId="account-profile-title" />
     <form onSubmit={(event) => void submit(event)}>
-      <label>Display name<input disabled={busy} maxLength={128} onChange={(event) => setName(event.target.value)} required value={name} /></label>
+      <label>Display name<input disabled={busy} maxLength={128} onChange={(event) => setDraft(event.target.value)} required value={name} /></label>
       <FormStatus status={status} />
-      <div className="form-actions"><button disabled={busy || name.trim().length === 0 || name === current} type="submit">{busy ? 'Saving…' : 'Save name'}</button></div>
+      <div className="form-actions"><button disabled={busy || name.trim().length === 0 || !changed} type="submit">{busy ? 'Saving…' : 'Save name'}</button></div>
     </form>
   </section>
 }

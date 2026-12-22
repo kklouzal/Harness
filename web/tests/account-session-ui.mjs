@@ -211,7 +211,7 @@ async function handle(server, route, labels) {
     return reply({ cloakUserId: value })
   }
   if (pathname === '/api/account/profile') {
-    server.account.displayName = request.postDataJSON().displayName
+    server.account.displayName = request.postDataJSON().displayName.trim()
     return empty()
   }
   if (pathname === '/api/account/password' && method === 'POST')
@@ -906,7 +906,7 @@ try {
 
   await check('an antiforgery refusal refreshes the token, tells the person, and retries nothing', async () => {
     await nav(first, 'Account').click()
-    await first.getByLabel('Display name').fill('Alice Renamed')
+    await first.getByLabel('Display name').fill('Alice Renamed ')
     const puts = () => server.log.filter((entry) => entry.pathname === '/api/account/profile').length
     const before = puts()
     server.pendingAntiforgeryFailure = true
@@ -919,6 +919,8 @@ try {
     await first.getByText('Display name saved.').waitFor()
     // Save name has nothing left to save and is disabled: focus goes to the form's field, not to the top of the page.
     await focusOn(first, 'Display name')
+    assert.equal(await first.getByLabel('Display name').inputValue(), 'Alice Renamed', 'The field follows the saved name, which the server trims')
+    assert.equal(await first.getByRole('button', { name: 'Save name' }).isDisabled(), true)
     assert.equal(server.log.filter((entry) => entry.pathname === '/api/account/profile').at(-1).antiforgery, server.token)
     assert.equal(await first.locator('.status-list').getByText('Alice Renamed').count(), 1, 'The shell follows without a remount')
   })

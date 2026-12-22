@@ -141,13 +141,14 @@ function NativeKindCard({ active, kind, plugin, reload }: {
     },
     setProviderError: setStatus,
   })
+  // Removed in another tab: its form is gone from the list, and nothing of the edit can be saved.
+  const savedEdit = editing && kind.configurations.find((item) => item.id === editing.id)
   useSessionDraft('Account → Providers', () => {
     // A successful add clears the name but leaves the last model selected.
     if (name || model && model !== (lastAddedModel.current ?? kind.models[0]?.id)) return true
-    if (!editing) return false
-    const saved = kind.configurations.find(item => item.id === editing.id)
-    return !saved || editing.name !== saved.name || editing.model !== saved.model
-      || editing.timeout !== String(saved.requestTimeoutSeconds) || editing.enabled !== saved.enabled
+    if (!editing || !savedEdit) return false
+    return editing.name !== savedEdit.name || editing.model !== savedEdit.model
+      || editing.timeout !== String(savedEdit.requestTimeoutSeconds) || editing.enabled !== savedEdit.enabled
   })
   async function act(action: () => Promise<unknown>, failed: string) {
     if (busy) return
@@ -264,7 +265,7 @@ function NativeKindCard({ active, kind, plugin, reload }: {
             : <>
               <span><strong>{configuration.name}</strong><small> {kind.models.find((option) => option.id === configuration.model)?.displayName ?? configuration.model} · timeout {configuration.requestTimeoutSeconds} s{configuration.enabled ? '' : ' · disabled'}{configuration.isPersonalDefaultChat ? ' · your default' : ''}</small></span>
               <span className="provider-list-actions">
-                <button aria-label={`Edit ${configuration.name}`} className="secondary-button" disabled={busy || editing !== null} onClick={() => setEditing({ id: configuration.id, name: configuration.name, model: configuration.model, timeout: String(configuration.requestTimeoutSeconds), enabled: configuration.enabled, displayOrder: configuration.displayOrder })} type="button">Edit</button>
+                <button aria-label={`Edit ${configuration.name}`} className="secondary-button" disabled={busy || Boolean(savedEdit)} onClick={() => setEditing({ id: configuration.id, name: configuration.name, model: configuration.model, timeout: String(configuration.requestTimeoutSeconds), enabled: configuration.enabled, displayOrder: configuration.displayOrder })} type="button">Edit</button>
                 <ConfirmButton className="danger-button" confirmLabel={`Confirm remove ${configuration.name}`} disabled={busy} label={`Remove ${configuration.name}`}
                   message={`Remove ${configuration.name}? Your ${kind.displayName} sign-in stays in place for your other configurations.`}
                   onConfirm={() => void act(() => api<void>(`/api/providers/${encodeURIComponent(configuration.id)}`, { method: 'DELETE' }), 'That configuration could not be removed.')}>Remove</ConfirmButton>

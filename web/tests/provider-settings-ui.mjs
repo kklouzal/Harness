@@ -622,6 +622,14 @@ try {
       assert.equal(state.personalDefault, null)
       assert.equal(state.writes.at(-1).body.model, 'gpt-codex')
     })
+    await check('a configuration removed elsewhere while it is edited leaves the others editable', async () => {
+      await card.getByRole('button', { name: 'Edit Extra' }).click()
+      await card.getByRole('form', { name: 'Edit Extra' }).getByLabel('Name', { exact: true }).fill('Unsaved')
+      state.configurations = state.configurations.filter((item) => item.name !== 'Extra')
+      await card.getByRole('button', { name: 'Check now' }).click()
+      await card.getByRole('form', { name: 'Edit Extra' }).waitFor({ state: 'detached' })
+      assert.equal(await card.getByRole('button', { name: 'Edit Codex deep' }).isEnabled(), true)
+    })
     await check('sign-out names retained feedback and provider drafts without showing their contents', async () => {
       const writes = state.writes.length
       const name = card.getByRole('form', { name: 'Add a Codex configuration' }).getByLabel('Name')
