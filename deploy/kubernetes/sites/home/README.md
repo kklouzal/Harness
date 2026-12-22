@@ -479,6 +479,8 @@ Verify schema 52, both application images, channel admission and Chatter before 
 
 What each recent rollout applied.
 
+The 2026-12-22 web rollout of `4f6a9ca2225f` applied only the web Deployment and its two Services' source annotations: since `ee49b0d4483f` nothing else that runs here changed (the server image differs only in the installer bundle it carries). No stop and no dump: the old Pod serves until the new one is ready. To go back, apply the previous web image entry.
+
 The 2026-12-22 rollout of `ee49b0d4483f` applied every image, the first here from the registry instead of a local import. The schema version stays 58: the server was stopped and a dump taken as a precaution, and the migration only replaces two stored functions and the goal retry triggers. To go back, apply the previous image entries; no database restore is needed.
 
 The 2026-11-04 rollout of `97c7ad051779` applied the companion additions and the server and web Deployments, in the order given under [Native companion](#native-companion), and did not apply the storage helper: its source is unchanged, so its live DaemonSet still retains `d8ea6d9a1e4e`. The 2026-11-02 existing-installation rollout of `65bcd87dc6dc` changes only the server and web Deployments (including the server init and execution containers). All four artifacts are available on all three nodes; the storage-helper source is unchanged, so its live DaemonSet retains `d8ea6d9a1e4e` until a future apply selects the checked-in tag. The rollout preserves all seven current PVC/PV bindings.
