@@ -25,6 +25,7 @@ internal static class ExecTool
     private const string OutputRoot = ".harness/exec-output";
     private const int SigTerm = 15;
     private const int SigKill = 9;
+    private const int SigStop = 19;
     private const int NoSuchProcessErrno = 3;
     private static readonly TimeSpan ProcessGroupShutdownGrace = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan ReaderShutdownGrace = TimeSpan.FromSeconds(2);
@@ -666,6 +667,7 @@ internal static class ExecTool
         // process group is the only handle on them.
         try
         {
+            await StopAsync(process);
             process.Kill(entireProcessTree: true);
         }
         catch (Exception exception) when (exception is InvalidOperationException
@@ -677,6 +679,24 @@ internal static class ExecTool
         }
 
         await TerminateProcessGroupAsync(processGroupId);
+        // The kill returns before the runtime has seen the exit, and settlement asks for the exit. One that is not seen
+        // in time leaves the settlement unconfirmed.
+        using var exitDeadline = new CancellationTokenSource(ProcessGroupShutdownGrace);
+        try { await process.WaitForExitAsync(exitDeadline.Token); }
+        catch (OperationCanceledException) when (exitDeadline.IsCancellationRequested) { }
+    }
+
+    // Process.Kill(entireProcessTree) sends SIGSTOP and then lists the children without waiting for the stop. A child forked
+    // in between is missed, and while the process leads no group of its own the group signal does not reach that child
+    // either. A process that has not stopped in time is killed as it is.
+    private static async Task StopAsync(Process process)
+    {
+        if (process.HasExited || kill(process.Id, SigStop) != 0) return;
+        var deadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency;
+        while (StartedProcessSignals.ReadProcFile($"/proc/{process.Id}/stat", 4096) is { } stat
+            && TryReadProcessGroup(Encoding.UTF8.GetString(stat), out var state, out _) && state is not ('T' or 't' or 'Z' or 'X')
+            && Stopwatch.GetTimestamp() < deadline)
+            await Task.Delay(1);
     }
 
     // The trusted launcher owns every descendant (subreaper) and stops them itself, through
