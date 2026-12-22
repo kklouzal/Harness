@@ -558,7 +558,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
                     AND status IN ('queued','running'))
                 OR EXISTS (SELECT 1 FROM exec_jobs WHERE conversation_id=@conversation AND owner_user_id=@owner
                     AND (status IN ('queued','running') OR (started_at IS NOT NULL AND process_settled_at IS NULL)))
-                OR {SubagentsUnfinishedSql("@conversation", reports: false)};
+                OR {SubagentStore.UnfinishedBelowSql("@conversation", reports: false)};
             """, connection, transaction))
         {
             active.Parameters.AddWithValue("conversation", conversationId); active.Parameters.AddWithValue("owner", ownerUserId);
@@ -577,15 +577,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         {
             // The delete cascades to these rows in the order they were written. Locking them first, each table in its lock order,
             // keeps it from holding one row while it waits for another that an outbox expiry or a run's settlement holds.
-            await using (var messages = new NpgsqlCommand("""
-                SELECT 1 FROM channel_outbox WHERE owner_user_id=@owner AND source_cron_run_id IN (
-                    SELECT id FROM runs WHERE owner_user_id=@owner AND conversation_id=@conversation)
-                ORDER BY id FOR UPDATE;
-                """, connection, transaction))
-            {
-                messages.Parameters.AddWithValue("owner", ownerUserId); messages.Parameters.AddWithValue("conversation", conversationId);
-                await messages.ExecuteNonQueryAsync(cancellationToken);
-            }
+            await ChannelOutboxStore.LockConversationDeliveryAsync(connection, transaction, ownerUserId, [conversationId], cancellationToken);
             await ConversationWakeStore.LockConversationRunsAndWakesAsync(connection, transaction, ownerUserId, [conversationId], cancellationToken);
             await using var command = new NpgsqlCommand("DELETE FROM conversations WHERE id=@id AND owner_user_id=@owner", connection, transaction);
             command.Parameters.AddWithValue("id", conversationId); command.Parameters.AddWithValue("owner", ownerUserId);
@@ -864,18 +856,6 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         return CronMutationStatus.Succeeded;
     }
 
-    // A subagent below the conversation, at any depth (one that waits for its own subagents is itself settled), has an
-    // activation that is not settled (or not reported, when that counts) or an unsettled background command.
-    private static string SubagentsUnfinishedSql(string conversation, bool reports) => $"""
-        EXISTS (WITH RECURSIVE {CodingStore.SubtreeSql(conversation)}
-            SELECT 1 FROM subtree WHERE EXISTS (SELECT 1 FROM subagent_tasks task
-                    WHERE task.child_conversation_id=subtree.conversation_id
-                        AND (task.settled_at IS NULL{(reports ? " OR task.reported_at IS NULL" : "")}))
-                OR EXISTS (SELECT 1 FROM exec_jobs execution WHERE execution.conversation_id=subtree.conversation_id
-                    AND (execution.status IN ('queued','running')
-                        OR (execution.started_at IS NOT NULL AND execution.process_settled_at IS NULL))))
-        """;
-
     // Alias j is a cron job. This is also the goal-observation admission fence:
     // terminal history with no resumable work has no further interpretation consumer.
     internal static readonly string FinishedOneShotSql = $$"""
@@ -898,7 +878,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
                          AND execution.owner_user_id=j.owner_user_id
                          AND (execution.status IN ('queued','running')
                              OR (execution.started_at IS NOT NULL AND execution.process_settled_at IS NULL)))
-                   AND NOT {{SubagentsUnfinishedSql("j.conversation_id", reports: true)}}
+                   AND NOT {{SubagentStore.UnfinishedBelowSql("j.conversation_id", reports: true)}}
                    AND NOT EXISTS (
                        SELECT 1 FROM conversation_wakes wake
                        WHERE wake.conversation_id=j.conversation_id

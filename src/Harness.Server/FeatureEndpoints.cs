@@ -2596,7 +2596,7 @@ internal static class FeatureEndpoints
                       AND sc.conversation_id=@conversation_id))
             FOR UPDATE OF b;
             """;
-        const string activeSql = """
+        var activeSql = $"""
             SELECT EXISTS (
                 SELECT 1 FROM runs
                 WHERE conversation_id = @conversation_id AND status IN ('queued', 'running') AND NOT @stopping
@@ -2604,12 +2604,8 @@ internal static class FeatureEndpoints
                 SELECT 1 FROM exec_jobs
                 WHERE conversation_id = @conversation_id AND (status IN ('queued', 'running')
                     OR (started_at IS NOT NULL AND process_settled_at IS NULL))),
-                EXISTS (SELECT 1 FROM subagent_tasks t JOIN runs child ON child.id=t.id
-                WHERE t.child_conversation_id=@conversation_id OR (t.parent_conversation_id=@conversation_id
-                    AND (child.status IN ('queued','running') OR t.settled_at IS NULL OR t.reported_at IS NULL
-                        OR EXISTS(SELECT 1 FROM exec_jobs job WHERE job.conversation_id=t.child_conversation_id
-                            AND (job.status IN ('queued','running')
-                                OR (job.started_at IS NOT NULL AND job.process_settled_at IS NULL)))))),
+                EXISTS (SELECT 1 FROM subagent_tasks t WHERE t.child_conversation_id=@conversation_id)
+                    OR {SubagentStore.UnfinishedBelowSql("@conversation_id", reports: true)},
                 EXISTS (SELECT 1 FROM run_steering_requests
                 WHERE conversation_id=@conversation_id AND disposition='queued' AND delivery_status='pending');
             """;

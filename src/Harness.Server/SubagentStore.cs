@@ -280,6 +280,18 @@ internal sealed class SubagentStore(
         return teams;
     }
 
+    /// <summary>True while a subagent below the conversation, at any depth (one that waits for its own subagents is itself
+    /// settled), has an activation that is not settled (or not reported, when that counts) or an unsettled background command.</summary>
+    internal static string UnfinishedBelowSql(string conversation, bool reports) => $"""
+        EXISTS (WITH RECURSIVE {CodingStore.SubtreeSql(conversation)}
+            SELECT 1 FROM subtree WHERE EXISTS (SELECT 1 FROM subagent_tasks task
+                    WHERE task.child_conversation_id=subtree.conversation_id
+                        AND (task.settled_at IS NULL{(reports ? " OR task.reported_at IS NULL" : "")}))
+                OR EXISTS (SELECT 1 FROM exec_jobs execution WHERE execution.conversation_id=subtree.conversation_id
+                    AND (execution.status IN ('queued','running')
+                        OR (execution.started_at IS NOT NULL AND execution.process_settled_at IS NULL))))
+        """;
+
     /// <summary>
     /// For a run about to be queued in <paramref name="conversation"/>: false when it is a member's conversation whose
     /// parent has no free active-children slot or whose team has no free active-members slot (the start waits; a settling

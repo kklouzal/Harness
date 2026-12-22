@@ -2414,8 +2414,12 @@ internal sealed class ChannelOutboxStore(
     // is not active, and settlement serializes with it on the account row.
     private const string LockConversationDeliverySql = """
         SELECT 1 FROM channel_outbox
-        WHERE owner_user_id=@owner AND source_run_id IN (
-            SELECT id FROM runs WHERE owner_user_id=@owner AND conversation_id=ANY(@conversations))
+        WHERE owner_user_id=@owner AND id IN (
+            SELECT reply.id FROM runs r JOIN channel_outbox reply ON reply.source_run_id=r.id
+            WHERE r.owner_user_id=@owner AND r.conversation_id=ANY(@conversations)
+            UNION ALL
+            SELECT scheduled.id FROM runs r JOIN channel_outbox scheduled ON scheduled.source_cron_run_id=r.id
+            WHERE r.owner_user_id=@owner AND r.conversation_id=ANY(@conversations))
         ORDER BY id FOR UPDATE;
         SELECT 1 FROM channel_voice_outbox
         WHERE owner_user_id=@owner AND source_run_id IN (

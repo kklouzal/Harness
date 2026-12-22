@@ -337,6 +337,67 @@ public sealed class ManagedBrowserDeletionPostgreSqlTests
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
     }
 
+    // A subagent that waits for its own subagents is itself settled while they work: the deletion looks at every depth.
+    [PostgreSqlFact]
+    public async Task ASubagentBelowASettledOneKeepsTheConversation()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+            cs, $"nested-delete-{Guid.NewGuid():N}", "Nested deletion owner"));
+        var runtime = new DeletionRuntime((_, _, _) => Task.FromResult(new PlaywrightScopeCloseResult(true, true, 1, true)));
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            await using var factory = CreateFactory(cs, owner, null, runtime);
+            using var client = factory.CreateClient();
+            var parent = await PostgresTestSupport.CreateConversation(client);
+            var nested = Guid.NewGuid();
+            await using var connection = new NpgsqlConnection(cs);
+            await connection.OpenAsync(token);
+            await using (var command = new NpgsqlCommand("""
+                INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@child,@owner,@agent,'Waiting member'),(@grandchild,@owner,@agent,'Working member');
+                INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at,completed_at)
+                VALUES(@parent_run,@owner,@parent,'succeeded',clock_timestamp(),clock_timestamp()),
+                      (@member,@owner,@child,'succeeded',clock_timestamp(),clock_timestamp()),
+                      (@nested,@owner,@grandchild,'succeeded',clock_timestamp(),clock_timestamp());
+                INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,
+                    provider_call_id,command,status,requested_at,started_at,completed_at,exit_code)
+                VALUES(@tool,@owner,@agent,@parent,@parent_run,1,1,'delegate','subagent','succeeded',clock_timestamp(),clock_timestamp(),clock_timestamp(),0),
+                      (@nested_tool,@owner,@agent,@child,@member,1,1,'delegate','subagent','succeeded',clock_timestamp(),clock_timestamp(),clock_timestamp(),0);
+                INSERT INTO team_members(id,owner_user_id,team_conversation_id,parent_conversation_id,parent_member_id,depth,conversation_id,handle,title,creation_tool_id)
+                VALUES(@member,@owner,@parent,@parent,NULL,1,@child,'waiting-1','Waiting member',@tool),
+                      (@nested,@owner,@parent,@child,@member,2,@grandchild,'working-1','Working member',@nested_tool);
+                INSERT INTO subagent_tasks(id,owner_user_id,parent_conversation_id,parent_run_id,parent_execution_scope_id,
+                    child_conversation_id,member_id,settled_at,reported_at)
+                SELECT @member,@owner,@parent,id,execution_scope_id,@child,@member,clock_timestamp(),clock_timestamp() FROM runs WHERE id=@parent_run
+                UNION ALL SELECT @nested,@owner,@child,id,execution_scope_id,@grandchild,@nested,NULL,NULL FROM runs WHERE id=@member;
+                """, connection))
+            {
+                command.Parameters.AddWithValue("child", Guid.NewGuid());
+                command.Parameters.AddWithValue("grandchild", Guid.NewGuid());
+                command.Parameters.AddWithValue("member", Guid.NewGuid());
+                command.Parameters.AddWithValue("nested", nested);
+                command.Parameters.AddWithValue("parent_run", Guid.NewGuid());
+                command.Parameters.AddWithValue("parent", parent.Id);
+                command.Parameters.AddWithValue("agent", parent.AgentId);
+                command.Parameters.AddWithValue("owner", owner.Id);
+                command.Parameters.AddWithValue("tool", Guid.NewGuid());
+                command.Parameters.AddWithValue("nested_tool", Guid.NewGuid());
+                await command.ExecuteNonQueryAsync(token);
+            }
+            using (var refused = await client.DeleteAsync($"/api/conversations/{parent.Id}", token))
+                Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
+            await using (var settle = new NpgsqlCommand("UPDATE subagent_tasks SET settled_at=clock_timestamp(),reported_at=clock_timestamp() WHERE id=@nested", connection))
+            {
+                settle.Parameters.AddWithValue("nested", nested);
+                Assert.Equal(1, await settle.ExecuteNonQueryAsync(token));
+            }
+            using (var deleted = await client.DeleteAsync($"/api/conversations/{parent.Id}", token))
+                Assert.Equal(HttpStatusCode.NoContent, deleted.StatusCode);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
     private static DatabaseApplicationFactory CreateFactory(string cs, CurrentUser user, string? workspace,
         DeletionRuntime runtime) => new(cs, user, workspace, services =>
         {
