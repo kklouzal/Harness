@@ -1914,15 +1914,17 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     return () => narrowScreen.removeEventListener('change', collapse)
   }, [])
 
+  // A coding conversation shows its jobs in the coding inspector's Runtime tab instead of the Runtime panel.
+  const execJobsShown = selectedCoding ? codingInspector.open && codingInspector.tab === 'runtime' : execJobsOpen
   useEffect(() => {
-    if (!execJobsOpen || visibleExecJobs.length === 0) return
+    if (!execJobsShown || visibleExecJobs.length === 0) return
     if (!selectedExecJobId || !visibleExecJobs.some((job) => job.id === selectedExecJobId)) {
       setSelectedExecJobId(visibleExecJobs[0]?.id ?? null)
     }
-  }, [execJobsOpen, visibleExecJobs, selectedExecJobId])
+  }, [execJobsShown, visibleExecJobs, selectedExecJobId])
 
   useEffect(() => {
-    if (!execJobsOpen || !selectedConversationId || !selectedExecJob) {
+    if (!execJobsShown || !selectedConversationId || !selectedExecJob) {
       execJobDetailRequestRef.current = null
       setExecJobDetail(null)
       setExecJobDetailLoading(false)
@@ -1959,7 +1961,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         execJobDetailRequestRef.current = null
       }
     }
-  }, [execJobsOpen, selectedConversationId, selectedExecJobId, selectedExecJobRevision])
+  }, [execJobsShown, selectedConversationId, selectedExecJobId, selectedExecJobRevision])
 
   useEffect(() => {
     const previous = contextEstimateIdentityRef.current

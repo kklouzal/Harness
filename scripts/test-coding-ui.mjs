@@ -335,7 +335,7 @@ const snapshot = (state, conversationId, agentId) => {
   const transcript = state.transcripts[conversationId]
   return { conversationId, agentId, messages: transcript?.messages ?? [{ id: uuid(800), conversationId, runId: null, runSequence: null, role: 'user',
     content: 'Build the Coding mode UI.', createdAt: stamp(2) }], runs: transcript?.runs ?? [], reasoningMessages: [],
-  toolExecutions: transcript?.toolExecutions ?? [], execJobs: [],
+  toolExecutions: transcript?.toolExecutions ?? [], execJobs: state.execJobs?.[conversationId] ?? [],
   interactiveSessions: [], compactions: [], goalLedger: null, maintenanceFailures: [], ...(coding ? { coding } : {}),
   ...(state.subagents[conversationId] ? { subagents: { ...state.subagents[conversationId],
     teamMessagesVersion: teamMessagesVersion(state.teamMessages[conversationId] ?? []) } } : {}) }
@@ -806,7 +806,11 @@ async function route(state, request) {
         createdAt: stamp(50) }, run: { ...state.transcripts[id].runs[0], id: uuid(44), status: 'queued', startedAt: null, completedAt: null,
         createdAt: stamp(50) } }, 202)
     }
-    if (['compactions', 'exec-jobs', 'attachments'].includes(tail)) return json([])
+    if (tail === 'exec-jobs') return json(state.execJobs?.[id] ?? [])
+    const execJob = tail.startsWith('exec-jobs/') && state.execJobs?.[id]?.find(item => tail === `exec-jobs/${item.id}`)
+    if (execJob) return json({ ...execJob, stdoutTail: `output of ${execJob.command}`, stderrTail: '', stdoutTruncated: false, stderrTruncated: false,
+      stdoutTailAvailable: true, stderrTailAvailable: true })
+    if (['compactions', 'attachments'].includes(tail)) return json([])
     if (tail === 'reasoning-messages') return json([])
     if (tail === 'subagents') {
       const tool = url.searchParams.get('toolExecutionId'), subagent = url.searchParams.get('subagent')
@@ -2324,6 +2328,19 @@ try {
           [['Terminal 1', String(expected === 'Terminal 1')], ['Terminal 2', String(expected === 'Terminal 2')]])
         assert.deepEqual(await shownPanel(), [expected])
       }
+    })
+    await check('the Runtime tab shows a job’s output, of the first job at once and of a chosen one', async () => {
+      const finished = (n, command) => ({ id: uuid(n), command, status: 'succeeded', createdAt: stamp(n - 880), startedAt: stamp(n - 880),
+        completedAt: stamp(n - 879), exitCode: 0, error: null, stdoutBytes: 20, stderrBytes: 0, stdoutPath: null, stderrPath: null })
+      state.execJobs = { [c1]: [finished(901, 'npm run build'), finished(902, 'npm test')] }
+      await emitState(c1, agentA)
+      const outputReads = () => state.requests.filter(item => item.path.includes('/exec-jobs/')).length
+      assert.equal(outputReads(), 0, 'no output is read while another tab is shown')
+      await inspector.getByRole('tab', { name: /^Runtime/ }).click()
+      await inspector.getByText('output of npm test', { exact: true }).waitFor()
+      await inspector.getByRole('list', { name: 'Background jobs' }).getByRole('button', { name: /npm run build/ }).click()
+      await inspector.getByText('output of npm run build', { exact: true }).waitFor()
+      await inspector.getByRole('tab', { name: /Terminal/ }).click()
     })
     await check('a quarantined environment is explained in the Runtime and Terminal panes, with what an Administrator must do', async () => {
       assert.equal(await inspector.getByText(/execution environment is quarantined/).count(), 0, 'nothing is said while the environment is fine')
