@@ -37,6 +37,7 @@ try {
   let metrics = { ...emptyMetrics, timeToFirstTokenMilliseconds: 10, outputTokensPerSecond: 19 }
   let malformedRestMetrics = false
   let runStatus = 'succeeded'
+  let mcpServers = []
   let cancellationCount = 0
   let turnCount = 0
   let acceptedRun = null
@@ -194,9 +195,9 @@ try {
     if (pathname === '/api/https') return route.fulfill({ json: { supported: false, configured: false, state: 'unavailable', hostname: null } })
     if (pathname === '/api/storage') return route.fulfill({ status: 503, json: { error: 'Storage is outside this isolated fixture.' } })
     if (pathname === '/api/skills/settings') return route.fulfill({ json: { mode: 'disabled' } })
-    // The conversation header's MCP control reads the selection; this fixture registers no MCP servers.
+    // The conversation header's MCP control reads the selection.
     if (/^\/api\/conversations\/[^/]+\/mcp$/.test(pathname) && request.method() === 'GET')
-      return route.fulfill({ json: { readOnly: false, servers: [], totals: { enabledTools: 0, tokenEstimate: 0 } } })
+      return route.fulfill({ json: { readOnly: false, servers: mcpServers, totals: { enabledTools: 0, tokenEstimate: 0 } } })
     if (/^\/api\/conversations\/[^/]+\/maintenance-failures\/[^/]+\/conversation$/.test(pathname) && request.method() === 'DELETE') {
       maintenanceDismissCount++
       maintenanceFailures = maintenanceFailures.filter(row => row.kind !== 'conversation')
@@ -311,8 +312,22 @@ try {
     assert.equal(await controls.evaluate(element => element === document.activeElement), true, 'the button keeps the focus')
     await controls.click()
   }
-  await page.setViewportSize({ width: 1400, height: 1000 })
   await controls.click()
+  // The MCP control stays in that row while a server needs attention, and leaves the title and Stop their room.
+  mcpServers = [{ serverId: '55555555-5555-4555-8555-555555555555', name: 'linear', status: 'sign_in_required', lastError: null, enabled: true,
+    capabilities: null, offerPrompts: false, credentialMode: 'shared', ownCredential: null, ownCredentialKind: null, tools: [] }]
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  const mcp = page.getByRole('button', { name: /^MCP .*Sign-in required$/ })
+  await mcp.waitFor()
+  for (const [width, height] of [[1100, 800], [800, 900], [390, 844], [320, 700], [390, 420], [320, 420]]) {
+    await page.setViewportSize({ width, height })
+    const size = `with an MCP server that needs attention at ${width}x${height}`
+    await page.waitForFunction(short => document.documentElement.hasAttribute('data-viewport-short') === short, height <= 620)
+    assert.deepEqual(await headerFits(), [], size)
+    for (const button of [mcp, stop]) assert.equal(await button.evaluate(element => element.scrollWidth <= element.clientWidth), true, `${size}: ${await button.textContent()} fits its button`)
+  }
+  mcpServers = []
+  await page.setViewportSize({ width: 1400, height: 1000 })
   await page.reload({ waitUntil: 'domcontentloaded' })
   await label.waitFor()
   assert.deepEqual([await controls.getAttribute('aria-expanded'), await page.locator('#conversation-model').isVisible(), await stop.isVisible()], ['false', false, true])
