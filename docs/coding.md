@@ -114,7 +114,7 @@ Stop revokes a follow-up that has not started, and any later turn replaces it.
 
 **Who has it.** The lead only: not its subagents, not ordinary chats. *Settings → Runtime → Task ledger* turns it off for the instance from each conversation's next turn; the tool, its instructions and the `part` parameter are then absent, and stored ledgers are kept but not shown. A channel binding can switch the `ledger` tool off, and it goes with the `subagent` tool. Native providers (Codex, Claude Code) have the tool, the instructions, the line in a turn that reports start and the follow-up, but no status block; they read the ledger with the tool.
 
-The web shows the ledger above the composer and in the inspector ([snapshot field `taskLedger`](api.md#the-task-ledger)).
+The web shows the ledger above the transcript: one line with what is done and what needs attention, which opens to the goal and the parts ([snapshot field `taskLedger`](api.md#the-task-ledger)).
 
 ## Plan mode
 

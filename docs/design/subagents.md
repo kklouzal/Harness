@@ -130,13 +130,36 @@ Offering the `subagent` tool did not make agents delegate: most long coding turn
 A coding conversation's main agent is therefore given the job, in `CodingLead.cs` ([what it reads and when](../coding.md#the-main-agent-leads)).
 Design rules:
 
-- **Who.** `CodingLead.AppliesAsync`: the conversation codes in a worktree of its own, is no member, and the run's tool switches
+- **Who.** `CodingLead.ReadAsync`: the conversation codes in a worktree of its own, is no member, and the run's tool switches
   leave `subagent` on. The prompt's assemblies ask with the same run id as the tool catalogue, so the block and the tools agree.
 - **Cost.** The role is fixed text in the cached prefix. The rule and team line join the status frame, and the report lines join the
   report batch: both are appended at the input, once per run or batch. The reminder is a projection on one request.
 - **The team line** (`SubagentStore.RosterAsync`) has the states of `StateSql`, so it agrees with `subagent status` and the
   Subagents list; unmerged work is the record the branch list uses.
 - **Not enforced.** Nothing refuses a lead that works alone: the size of a task is its judgement.
+
+### The lead's task ledger (schema 59)
+
+A long task outlasts the history a model can keep. The lead therefore keeps the task's parts in a [ledger](../coding.md#the-task-ledger)
+(`TaskLedger.cs`, `TaskLedgerStore.cs`). It replaces the goal ledger, in which a second model read the conversation and wrote goals:
+that cost a model call per turn, could misread the work, and did not know the subagents. Design rules:
+
+- **One writer.** The lead writes what only it can judge. Who works on a part, what is not merged and what is ready is derived from
+  the team at each reading (`TaskLedger.StateOf`), never stored: an assignment is a handle with the ledger revision that made it, and
+  a subagent works on the part given to it last.
+- **Hard to keep wrong.** `done` is refused while the part's subagent works or its branch is unmerged. A new subagent finds its part by
+  title, and a receipt says when the ledger does not follow it.
+- **Follows the transcript.** A revision's key is the tool execution that made it, so rewinds and redos need no code of their own
+  (`TranscriptVisibility`). Whole revisions, not deltas: at most 40 parts.
+- **Cost.** One tool definition and a few sentences in the cached prefix. The ledger is in the status frame, once per turn and per
+  compaction; a report batch and the tool's result carry one line.
+- **Sent on by an event.** `TaskLedgerStore.ContinueAsync` runs in the transaction that completes the turn and records a
+  `conversation_wakes` row of kind `ledger`, whose source is that run. The scheduler, Stop (the epoch) and batching then treat it as any
+  other event; `UnsuppressedWakeSql` drops it once a later run exists.
+- **Bounded.** The number in a row is counted from delivered events since the ledger first had as many closed parts as now, so
+  reopening and closing a part is no progress.
+- **Switched off per run.** `harness_run_tool_exclusions` adds `ledger` to a run's switched-off tools while the setting is off, so
+  the prompt, the catalogue and the store agree for the whole run.
 
 ## Isolated worktree members (release 4, schema 14)
 
