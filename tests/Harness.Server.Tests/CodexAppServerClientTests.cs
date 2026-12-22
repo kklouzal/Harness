@@ -3779,6 +3779,8 @@ public sealed partial class CodexAppServerClientTests
     public async Task RuntimeCompletesATurnOfManySmallDeltas()
     {
         const int deltas = 12_000;
+        // A model writes slower than the runtime reads. The test server must too, or it fills the bounded notification queue.
+        using var unread = new SemaphoreSlim(32);
         var factory = RuntimeFactory(async process =>
         {
             using var start = await process.ReadClientMessageAsync();
@@ -3786,14 +3788,17 @@ public sealed partial class CodexAppServerClientTests
             using var turn = await process.ReadClientMessageAsync();
             await ReplyAsync(process, turn, new { turn = new { id = "turn-long", status = "inProgress", items = Array.Empty<object>() } });
             for (var index = 0; index < deltas; index++)
+            {
+                await unread.WaitAsync();
                 await process.WriteServerMessageAsync(new { method = "item/agentMessage/delta", @params = new { threadId = "thread-long", turnId = "turn-long", itemId = "answer", delta = "word" } });
+            }
             await process.WriteServerMessageAsync(new { method = "turn/completed", @params = new { threadId = "thread-long", turn = new { id = "turn-long", status = "completed", items = Array.Empty<object>() } } });
             await process.ServerLifetime;
         });
         await using var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
 
         var result = await runtime.ExecuteAsync(CodexAppServerLaunchOptions.Default, ClientInfo, new CodexAppServerExecution("hello"),
-            timeout: TimeSpan.FromSeconds(30));
+            timeout: TimeSpan.FromSeconds(30), onContentDelta: _ => { unread.Release(); return ValueTask.CompletedTask; });
 
         Assert.Equal(deltas * "word".Length, result.AssistantText.Length);
     }
