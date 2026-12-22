@@ -2118,6 +2118,26 @@ internal sealed class RunWorker(
             goalLedgerObserver,
             logger, claim, cancellationToken);
         DropOptionalSkillsForTransport(messages, HarnessProviderLimits.ConversationContextContentBytes(supportsNativeContinuation), context.ReplayPolicy);
+        // The whole projected history as the input of a new native thread (or a rebuilt context window), with the
+        // skills and goal guidance of that window.
+        async Task PrepareFreshInputAsync()
+        {
+            messages = context.Messages.ToList();
+            if (skillStore is not null)
+            {
+                skillSession = await SkillContextSession.CreateAsync(connectionString, skillStore, claim, provider,
+                    context.AgentId, context.Compaction?.Id,
+                    context.CurrentRunMessages.LastOrDefault(message => message.Kind == HarnessMessageKind.User)?.Content ?? "",
+                    cancellationToken, supportsNativeContinuation, null, continuationScope, context.Messages, timeProvider);
+                messages = await PrepareSkillsAsync(skillSession, messages, goalLedgerProjection, logger, claim.Id, cancellationToken);
+            }
+            goalSession = goalLedgerObserver is null || claim.IsSubagent ? null : await CreateGoalSessionAsync(
+                connectionString, claim, provider, providerPromptMetrics, context, supportsNativeContinuation,
+                null, continuationScope, supportsNativeContinuation, logger, timeProvider, cancellationToken);
+            messages = await PrepareGoalInputAsync(goalSession, messages, goalSystemRole, false, goalLedgerObserver,
+                logger, claim, cancellationToken);
+            DropOptionalSkillsForTransport(messages, HarnessProviderLimits.ConversationContextContentBytes(supportsNativeContinuation), context.ReplayPolicy);
+        }
         int? preparedMaxCompletionTokens = null;
         if (!supportsNativeContinuation)
         {
@@ -2293,22 +2313,7 @@ internal sealed class RunWorker(
                 await ClearProviderContinuationAsync(connectionString, claim, continuationId!, cancellationToken);
                 continuationId = null;
                 restoreMissingCodexThread = false;
-                messages = context.Messages.ToList();
-                if (skillStore is not null)
-                {
-                    skillSession = await SkillContextSession.CreateAsync(connectionString, skillStore, claim, provider,
-                        context.AgentId, context.Compaction?.Id,
-                        context.CurrentRunMessages.LastOrDefault(message => message.Kind == HarnessMessageKind.User)?.Content ?? "",
-                        cancellationToken, true, null, continuationScope, context.Messages, timeProvider);
-                    messages = await PrepareSkillsAsync(skillSession, messages, goalLedgerProjection, logger,
-                        claim.Id, cancellationToken);
-                }
-                goalSession = goalLedgerObserver is null || claim.IsSubagent ? null : await CreateGoalSessionAsync(
-                    connectionString, claim, provider, providerPromptMetrics, context, true, null, continuationScope, true,
-                    logger, timeProvider, cancellationToken);
-                messages = await PrepareGoalInputAsync(goalSession, messages, false, false, goalLedgerObserver,
-                    logger, claim, cancellationToken);
-                DropOptionalSkillsForTransport(messages, HarnessProviderLimits.MaxNativeContextContentBytes, context.ReplayPolicy);
+                await PrepareFreshInputAsync();
             }
             if (await toolCatalog.RefreshAsync(cancellationToken))
             {
@@ -2326,21 +2331,7 @@ internal sealed class RunWorker(
                             maximumContentBytes: HarnessProviderLimits.MaxNativeContextContentBytes,
                             omitCompactedPayloads: context.OmitCompactedPayloads);
                         contextTools.Context = context;
-                        messages = context.Messages.ToList();
-                        if (skillStore is not null)
-                        {
-                            skillSession = await SkillContextSession.CreateAsync(connectionString, skillStore, claim, provider,
-                                context.AgentId, context.Compaction?.Id,
-                                context.CurrentRunMessages.LastOrDefault(message => message.Kind == HarnessMessageKind.User)?.Content ?? "",
-                                cancellationToken, true, null, continuationScope, context.Messages, timeProvider);
-                            messages = await PrepareSkillsAsync(skillSession, messages, goalLedgerProjection, logger,
-                                claim.Id, cancellationToken, nativeInputOnly: true);
-                        }
-                        goalSession = goalLedgerObserver is null || claim.IsSubagent ? null : await CreateGoalSessionAsync(
-                            connectionString, claim, provider, providerPromptMetrics, context, true,
-                            null, continuationScope, true, logger, timeProvider, cancellationToken);
-                        messages = await PrepareGoalInputAsync(goalSession, messages, false, false,
-                            goalLedgerObserver, logger, claim, cancellationToken);
+                        await PrepareFreshInputAsync();
                     }
                 }
             }
@@ -2793,21 +2784,7 @@ internal sealed class RunWorker(
                         context.ProviderContinuationId, cancellationToken);
                 continuationId = null;
                 resumeContextCheckpoint = supportsNativeContinuation;
-                messages = context.Messages.ToList();
-                if (skillStore is not null)
-                {
-                    skillSession = await SkillContextSession.CreateAsync(connectionString, skillStore, claim, provider,
-                        context.AgentId, context.Compaction?.Id, context.CurrentRunMessages.LastOrDefault(message => message.Kind == HarnessMessageKind.User)?.Content ?? "", cancellationToken,
-                        supportsNativeContinuation, continuationId, continuationScope, context.Messages, timeProvider);
-                    messages = await PrepareSkillsAsync(skillSession, messages, goalLedgerProjection, logger, claim.Id, cancellationToken);
-                }
-                goalSession = goalLedgerObserver is null || claim.IsSubagent ? null : await CreateGoalSessionAsync(
-                    connectionString, claim, provider, providerPromptMetrics, context, supportsNativeContinuation,
-                    null, continuationScope, supportsNativeContinuation, logger, timeProvider, cancellationToken);
-                messages = await PrepareGoalInputAsync(goalSession, messages, goalSystemRole, false,
-                    goalLedgerObserver,
-                    logger, claim, cancellationToken);
-                DropOptionalSkillsForTransport(messages, HarnessProviderLimits.ConversationContextContentBytes(supportsNativeContinuation), context.ReplayPolicy);
+                await PrepareFreshInputAsync();
                 if (!supportsNativeContinuation)
                 {
                     var refreshed = await PreparePromptAsync(provider, messages, HarnessToolChoice.Auto,
