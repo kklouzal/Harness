@@ -126,7 +126,8 @@ internal static partial class UsageReportEndpoints
     private static async Task<IResult> ReportAsync(string connectionString, CurrentIdentity identity, Guid? owner, ReportQuery query,
         object subject, ProviderAdapterCatalog? pricingCatalog, CancellationToken cancellationToken)
     {
-        await using var scope = await OwnerDb.ScopeAsync(connectionString, identity.User.Id, cancellationToken);
+        // One snapshot, so a call recorded while this reads is in every part of the report or in none.
+        await using var scope = await OwnerDb.ScopeAsync(connectionString, identity.User.Id, cancellationToken, System.Data.IsolationLevel.RepeatableRead);
         var systemKind = $"h.purpose IN ({ProviderCallContract.SystemPurposeSqlList})";
         Dictionary<string, object?>? totals = null;
         await using (var command = Command($"SELECT {TotalsSql} {RowsSql}", scope, owner, query))
