@@ -153,6 +153,52 @@ public sealed partial class SubagentStoreTests
     });
 
     [PostgreSqlFact]
+    public Task ATurnThatWritesALedgerAndEndsIsSentOn() => VerifyLedgerTurn(inline: false);
+
+    [PostgreSqlFact]
+    public Task ANativeTurnThatWritesALedgerAndEndsIsSentOn() => VerifyLedgerTurn(inline: true);
+
+    // Through the run loop: the tool is offered, its call is kept, and the turn's completion records the follow-up.
+    private static Task VerifyLedgerTurn(bool inline) => WithWorktrees(async (f, rig) =>
+    {
+        var claim = inline ? f.Parent with { ProviderType = ProviderTypes.Codex, ProviderBaseUrl = null } : f.Parent;
+        var calls = new[] { new HarnessToolCall("write", TaskLedgerTool.Name, TwoParts), new HarnessToolCall("wrong", TaskLedgerTool.Name, """{"parts":[{"id":"parser","state":"finished"}]}""") };
+        const string next = "Ledger: 0 of 2 parts done. Ready to start: parser. Waiting for others: report.", wrong = "The state of parser must be open, done, blocked or dropped";
+        var turns = 0;
+        var executor = new ChildExecutor(claim.ProviderType, async request =>
+        {
+            Assert.Contains(request.Tools!, tool => tool.Name == TaskLedgerTool.Name);
+            Assert.Contains(CodingLead.RoleWithLedger.ReplaceLineEndings("\n"), request.Messages[0].Content, StringComparison.Ordinal);
+            if (inline)
+            {
+                Assert.Contains(next, (await request.OrderedToolCallback!(new(calls[0], []), f.Token)).Content, StringComparison.Ordinal);
+                var refused = await request.OrderedToolCallback!(new(calls[1], []), f.Token);
+                Assert.False(refused.Success);
+                Assert.Contains(wrong, refused.Content, StringComparison.Ordinal);
+            }
+            else if (++turns == 1) return new(null, null, null, null, calls, new(null, null, null), HarnessFinishReason.ToolCalls);
+            else
+            {
+                var results = request.Messages.Where(message => message.Kind == HarnessMessageKind.ToolResult).Select(message => message.Content!).ToArray();
+                Assert.Contains(results, content => content.Contains(next, StringComparison.Ordinal));
+                Assert.Contains(results, content => content.Contains(wrong, StringComparison.Ordinal));
+            }
+            return new(inline ? "lead-thread" : null, inline ? "lead-turn" : null, "I will start with the parser.", null, [], new(null, null, null), HarnessFinishReason.Completed);
+        });
+        await f.Execute("INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content) VALUES(gen_random_uuid(),@owner,@conversation,@run,0,'user','Fix the importer.')");
+        await RunWorker.ExecuteClaimedRunAsync(f.ConnectionString, rig.Workspaces, claim, executor, inline ? null : new ChildMetrics(requireScoped: false),
+            inline ? ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution : ProviderCapabilities.DeferredToolExecution,
+            cancellationToken: f.Token, runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(16),
+            providerNativeContinuation: inline ? new ChildNativeScope() : null, contextStatusService: new(new()), subagents: f.Store,
+            executionRoots: new ExecutionRootResolver(rig.Workspaces, rig.Service.Store), coding: rig.Hooks);
+        Assert.Equal("succeeded", await f.Scalar("SELECT status FROM runs WHERE id=@run"));
+        Assert.Equal(1L, await f.Scalar("SELECT count(*) FROM task_ledger_revisions WHERE conversation_id=@conversation"));
+        Assert.Equal(TaskLedgerStore.Notice(["parser (ready to start)"], 1, 3),
+            await f.Scalar("SELECT content FROM conversation_wakes WHERE kind='ledger' AND source_id=@run"));
+        Assert.Equal(0L, await f.Scalar("SELECT count(*) FROM user_notification_events WHERE run_id=@run AND kind='turn_completed'"));
+    });
+
+    [PostgreSqlFact]
     public Task WhateverElseResumesALeadComesFirst() => WithWorktrees(async (f, rig) =>
     {
         async Task<bool> SentOn(string arrange, string undo)
