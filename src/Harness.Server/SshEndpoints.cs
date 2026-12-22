@@ -187,7 +187,7 @@ internal static class SshEndpoints
         var host = await ssh.Store.ReadHostAsync(owner, id, token);
         if (host is null) return NotFound("host");
         var accept = request?.AcceptFingerprint?.Trim();
-        if (accept is not null && !System.Text.RegularExpressions.Regex.IsMatch(accept, "^SHA256:[A-Za-z0-9+/]{43}$"))
+        if (accept is not null && !System.Text.RegularExpressions.Regex.IsMatch(accept, "^SHA256:[A-Za-z0-9+/]{43}\\z"))
             return Refused(StatusCodes.Status400BadRequest, "invalid_fingerprint", "acceptFingerprint must be an SHA256: fingerprint.", "acceptFingerprint");
         OwnerRuntimeLease lease;
         try { lease = await runtimes.AcquireAsync(owner, OwnerRuntimePurpose.Ssh, token); }

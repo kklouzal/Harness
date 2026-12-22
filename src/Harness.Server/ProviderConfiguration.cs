@@ -284,6 +284,6 @@ internal static partial class ProviderConfiguration
         return false;
     }
 
-    [GeneratedRegex("^[a-z][A-Za-z0-9]{0,99}$", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("^[a-z][A-Za-z0-9]{0,99}\\z", RegexOptions.CultureInvariant)]
     private static partial Regex ConfigurationKey();
 }

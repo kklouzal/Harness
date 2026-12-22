@@ -119,25 +119,25 @@ internal sealed partial record LanguagePackManifest(
     /// <summary>A project check's file list: one whole argument that becomes one argument per file.</summary>
     internal const string FilesPlaceholder = "${files}";
 
-    [GeneratedRegex(@"^(?=.{1,64}$)[A-Za-z0-9.+_*-]*[A-Za-z0-9+_*-][A-Za-z0-9.+_*-]*$", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^(?=.{1,64}\z)[A-Za-z0-9.+_*-]*[A-Za-z0-9+_*-][A-Za-z0-9.+_*-]*\z", RegexOptions.CultureInvariant)]
     private static partial Regex MarkerPattern();
 
-    [GeneratedRegex(@"^[a-z][a-z0-9-]{0,31}$", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^[a-z][a-z0-9-]{0,31}\z", RegexOptions.CultureInvariant)]
     private static partial Regex IdentifierPattern();
 
-    [GeneratedRegex(@"^[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}$", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}\z", RegexOptions.CultureInvariant)]
     private static partial Regex VersionPattern();
 
-    [GeneratedRegex(@"^[a-z][a-z0-9_.-]{0,31}$", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^[a-z][a-z0-9_.-]{0,31}\z", RegexOptions.CultureInvariant)]
     private static partial Regex LanguageIdPattern();
 
-    [GeneratedRegex(@"^[A-Za-z0-9.+ ()-]{1,128}$", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^[A-Za-z0-9.+ ()-]{1,128}\z", RegexOptions.CultureInvariant)]
     private static partial Regex LicencePattern();
 
-    [GeneratedRegex(@"^[A-Z_][A-Z0-9_]{0,63}$", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^[A-Z_][A-Z0-9_]{0,63}\z", RegexOptions.CultureInvariant)]
     private static partial Regex EnvironmentNamePattern();
 
-    [GeneratedRegex(@"^(\*\.[A-Za-z0-9+_-][A-Za-z0-9.+_-]{0,31}|[A-Za-z0-9+_-][A-Za-z0-9.+_-]{0,63})$", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^(\*\.[A-Za-z0-9+_-][A-Za-z0-9.+_-]{0,31}|[A-Za-z0-9+_-][A-Za-z0-9.+_-]{0,63})\z", RegexOptions.CultureInvariant)]
     private static partial Regex FilePatternPattern();
 
     private sealed class Reader(string sha256)

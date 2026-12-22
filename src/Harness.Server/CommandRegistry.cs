@@ -223,7 +223,7 @@ internal static partial class CommandNames
         return true;
     }
 
-    [GeneratedRegex("^[a-z0-9][a-z0-9_-]{0,31}$", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("^[a-z0-9][a-z0-9_-]{0,31}\\z", RegexOptions.CultureInvariant)]
     private static partial Regex NamePattern();
 
     [GeneratedRegex(@"^\s*/([A-Za-z0-9][A-Za-z0-9_-]{0,31})(?:\s+(.*))?\s*$",

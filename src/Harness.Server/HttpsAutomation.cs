@@ -99,7 +99,7 @@ internal sealed record HttpsAutomationSettings(
 
     private static bool IsDnsLabel(string value) =>
         value.Length is >= 1 and <= 63
-        && Regex.IsMatch(value, "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$", RegexOptions.CultureInvariant);
+        && Regex.IsMatch(value, "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\\z", RegexOptions.CultureInvariant);
 }
 
 internal sealed record HttpsAutomationStatus(

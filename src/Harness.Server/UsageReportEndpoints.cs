@@ -24,7 +24,7 @@ internal static partial class UsageReportEndpoints
 
     internal sealed record ReportQuery(DateTime From, DateTime To, string Bucket, string TimeZone);
 
-    [GeneratedRegex("^[A-Za-z0-9_+\\-/]{1,64}$")]
+    [GeneratedRegex("^[A-Za-z0-9_+\\-/]{1,64}\\z")]
     private static partial Regex TimeZoneName();
 
     /// <summary>The report's range, bucket and zone, or why they are refused.</summary>
