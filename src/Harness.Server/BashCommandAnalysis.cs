@@ -802,17 +802,21 @@ internal sealed partial class BashCommandAnalyzer
         Examine(scope with { Wrappers = 0, Command = node }, argv, tree.Text(node));
     }
 
-    [System.Text.RegularExpressions.GeneratedRegex(@"(?:^|[\s;&|()])(\{[A-Za-z_][A-Za-z0-9_]*\}|[0-9]+)\z", System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
+    [System.Text.RegularExpressions.GeneratedRegex(@"(?<!\\)[\s;&|(](?:\\\n)*(\{[A-Za-z_][A-Za-z0-9_]*\}|[0-9]+)\z", System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
     private static partial System.Text.RegularExpressions.Regex DescriptorWord();
 
     /// <summary>
     /// The descriptor in front of a redirect that starts at <paramref name="start"/> where the grammar reads it as a word of
-    /// the command: <c>{name}&gt;file</c>, and a number after a line continuation. Null when there is none.
+    /// the command: <c>{name}&gt;file</c>, and a number after a line continuation. Null when there is none, also when they
+    /// only end a word (<c>a\ 2&gt;file</c>).
     /// </summary>
-    private static string? DescriptorBefore(BashSyntaxTree tree, int start) =>
-        start < tree.Source.Length && tree.Source[start] is (byte)'<' or (byte)'>'
-        && DescriptorWord().Match(Encoding.Latin1.GetString(tree.Source.AsSpan(Math.Max(0, start - 64)..start))) is { Success: true } match
-            ? match.Groups[1].Value : null;
+    private static string? DescriptorBefore(BashSyntaxTree tree, int start)
+    {
+        if (start >= tree.Source.Length || tree.Source[start] is not ((byte)'<' or (byte)'>')) return null;
+        var from = Math.Max(0, start - 64);
+        var before = Encoding.Latin1.GetString(tree.Source.AsSpan(from..start));
+        return DescriptorWord().Match(from == 0 ? "\n" + before : before) is { Success: true } match ? match.Groups[1].Value : null;
+    }
 
     /// <summary>
     /// The words of a simple command, its name first, each as the nodes that form it. Words after a redirect's target or a

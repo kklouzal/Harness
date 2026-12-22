@@ -852,6 +852,7 @@ public sealed class BashCommandAnalysisTests
     [InlineData("! git >log push")]
     [InlineData("git {fd}>log push")]
     [InlineData("git \\\n3<f push")]
+    [InlineData("0<f git push")]
     [InlineData("gi\\\nt pu\\\nsh")]
     [InlineData("git $\"push\"")]
     [InlineData("git $\"pu\"sh")]
@@ -891,6 +892,7 @@ public sealed class BashCommandAnalysisTests
     [InlineData("coproc bash; echo 'git push' >&\"${COPROC[1]}\"", "commands piped into bash")]
     [InlineData("echo x | su root", "commands piped into sh")]
     [InlineData("{ bash; } < p.txt", "bash reading commands from a file")]
+    [InlineData("bash -s a\\ 2<p.txt", "bash reading commands from a file")]
     [InlineData("bash <<'EOF' < cmds.txt\ntrue\nEOF", "bash reading commands from a file")]
     [InlineData("parallel ::: 'git push' 'x'", "commands parallel reads from its input")]
     [InlineData("printf 'git push' | xargs -I{} sh -c '{}'", "sh -c of text computed at run time")]
@@ -937,6 +939,16 @@ public sealed class BashCommandAnalysisTests
     [InlineData("find -L .git -delete", "write:.git|read:.git")]
     public void ClusteredAndReplacedOperandsReportTheirFiles(string command, string paths) =>
         Assert.Equal(paths.Split('|', StringSplitOptions.RemoveEmptyEntries), Paths(Analyze(command)));
+
+    // Digits or {name} at the end of a word are part of it, not the descriptor of the redirect that follows.
+    [Theory]
+    [InlineData("cat a\\ 2>out", "read:a 2|write:out")]
+    [InlineData("cat a\\;2>out", "read:a;2|write:out")]
+    [InlineData("cat a\\ {b}>out", "read:a {b}|write:out")]
+    [InlineData("cat $(echo a)2>out", "read:<$(echo a)2>|write:out")]
+    [InlineData("cat a \\\n2>out", "read:a|write:out")]
+    public void OnlyAWholeWordIsADescriptor(string command, string paths) =>
+        Assert.Equal(paths.Split('|'), Paths(Analyze(command)));
 
     [Fact]
     public void AGlobPassedToAFunctionIsAFileOnlyKnownAtRunTime()
