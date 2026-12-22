@@ -188,6 +188,27 @@ public sealed class DenyRuleEvaluatorTests
     }
 
     [Fact]
+    public void BraceListsInArgumentsAreMatchedAsTheWordsTheyBecome()
+    {
+        DenyRule[] rules = [Shell(DenyRuleScope.Global, DenyRuleEffect.Deny, "git push * --force *"),
+            Rule(DenyRuleScope.Global, DenyRuleKind.Path, DenyRuleEffect.Deny, "config/prod.env", PathAccess.Read)];
+        Assert.Single(Evaluate(rules, "git push origin {main,--force}").Denials);
+        Assert.Single(Evaluate(rules, "sudo {git,push,--force}").Denials);
+        Assert.Single(Evaluate(rules, "cat config/{dev,prod}.env").Denials);
+        Assert.Single(Evaluate(rules, "cp config/{prod.env,x} /tmp").Denials);
+        // Globs match dot files here.
+        DenyRule[] hidden = [Rule(DenyRuleScope.Global, DenyRuleKind.Path, DenyRuleEffect.Deny, ".env", PathAccess.Read)];
+        Assert.Empty(Evaluate(hidden, "cat *").Denials);
+        foreach (var command in new[] { "shopt -s dotglob; cat *", "bash -O dotglob -c 'cat *'", "GLOBIGNORE=x; cat *", "env BASHOPTS=dotglob bash -c 'cat *'" })
+            Assert.Single(Evaluate(hidden, command).Denials);
+        Assert.Empty(Evaluate(rules, "cat config/'{dev,prod}'.env").Denials);
+        Assert.Empty(Evaluate(rules, "cat config/{dev,test}.env").Denials);
+        // 2 to the 40th words.
+        var endless = string.Concat(Enumerable.Repeat("{a,b}", 40));
+        Assert.Equal("brace list", Assert.Single(Evaluate(rules, $"echo {endless}; echo {endless}").Denials).Construct);
+    }
+
+    [Fact]
     public void ToolRulesMatchExactNames()
     {
         DenyRule[] rules = [Rule(DenyRuleScope.Agent, DenyRuleKind.Tool, DenyRuleEffect.Deny, ExecInteractiveTool.Name, note: "Use exec.")];

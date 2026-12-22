@@ -161,12 +161,16 @@ internal sealed partial class ShellBindings
             var text = tree.Text(name);
             var value = tree.ChildByField(child, "value");
             var valid = topLevel && attributesAllowed && tree.Kind(name) == "variable_name"
-                && (value is null || tree.Kind(value.Value) != "array")
+                && (value is null || tree.Kind(value.Value) != "array" && !ListsBraces(value.Value))
                 && !tree.Children(child).Any(token => !tree.IsNamed(token) && tree.Text(token) == "+=");
             if (valid) (_definitions.TryGetValue(text, out var list) ? list : _definitions[text] = []).Add((tree.StartByte(child), value ?? -1));
             else _invalid.Add(text);
         }
     }
+
+    // declare x={a,b} is declare x=a x=b; a plain assignment keeps the braces.
+    private bool ListsBraces(int value) =>
+        BashCommandAnalyzer.EvaluateWord(_tree, value).Parts.Any(part => part is { Dynamic: false, Quoted: false } && part.Text.Contains('{'));
 
     // One word of a simple command after quote removal: its text up to the first run-time part, and whether that is all of it.
     private readonly record struct CommandWord(string Prefix, bool Literal)

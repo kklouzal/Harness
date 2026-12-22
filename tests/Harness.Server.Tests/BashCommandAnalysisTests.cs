@@ -31,6 +31,73 @@ public sealed class BashCommandAnalysisTests
         analysis.Paths.Select(path => $"{DenyRuleNames.Access(path.Access)}:{path.Path.Literal ?? $"<{path.Path.Source}>"}").ToArray();
 
     // Each of these ran `git push` while the analysis saw no such command and nothing opaque.
+    // What bash 5.2 prints for them.
+    [Theory]
+    [InlineData("{.env,x}", ".env x")]
+    [InlineData(".en{v,x}", ".env .enx")]
+    [InlineData("a{b,c}{d,e}", "abd abe acd ace")]
+    [InlineData("{a,{b,c}}x", "ax bx cx")]
+    [InlineData("{p{q,r}s}", "{pqs} {prs}")]
+    [InlineData("{a}{b,c}", "{a}b {a}c")]
+    [InlineData("{}{a,b}", "{}a {}b")]
+    [InlineData("{a,b}}", "a} b}")]
+    [InlineData("{a,b", "{a,b")]
+    [InlineData("{a\\,b,c}", "a,b c")]
+    [InlineData("\"{a,b}\"", "{a,b}")]
+    [InlineData("{,a}", "a")]
+    [InlineData("{a}", "{a}")]
+    [InlineData("{a..b..c}", "{a..b..c}")]
+    [InlineData("x{a..c}", "<x{a..c}>")]
+    [InlineData("{1..3}", "<{1..3}>")]
+    [InlineData("{\"a b\",c}", "a b c")]
+    // $a and ba, $xq and $xr, "$x"q and "$x"r.
+    [InlineData("{b,$}a", "ba <{b,$}a>")]
+    [InlineData("a$b$/c", "<a$b$/c>")]
+    [InlineData("a$\"b\"c x$", "abc x$")]
+    [InlineData("$x{q,r}", "<$x{q,r}> <$x{q,r}>")]
+    public void BraceListsInArgumentsExpandAsInBash(string argument, string words) =>
+        Assert.Equal("echo " + words, Assert.Single(Commands(Analyze("echo " + argument))));
+
+    [Theory]
+    [InlineData("bash ../agent-1/run.sh")]
+    [InlineData("bash /usr/../workspaces/agent-1/run.sh")]
+    [InlineData("/workspaces/agent-2/../agent-1/run.sh")]
+    public void AScriptIsInspectedHoweverItsPathReachesTheRoot(string command) =>
+        Assert.Contains("git push", Commands(Analyze(command, new() { ["run.sh"] = "git push" })));
+
+    [Theory]
+    [InlineData("sh -c $'alias g=\"git push\"\\ng'")]
+    [InlineData("bash -O expand_aliases -c $'alias g=\"git push\"\\ng'")]
+    [InlineData("bash --posix -c $'alias g=\"git push\"\\ng'")]
+    [InlineData("set -o posix\nalias g='git push'\ng")]
+    [InlineData("env SHELLOPTS=posix bash -c $'alias g=\"git push\"\\ng'")]
+    [InlineData("POSIXLY_CORRECT=1 bash -c $'alias g=\"git push\"\\ng'")]
+    public void AnAliasIsOpaqueWhereverItsShellExpandsIt(string command) =>
+        Assert.Contains(Analyze(command).Opaque, opaque => opaque.Construct == "alias expansion enabled");
+
+    [Theory]
+    [InlineData("HOME=tools; ~/run.sh", true)]
+    [InlineData("export HOME=tools; bash ~/run.sh", true)]
+    [InlineData("HOME=tools bash -i -c ls", true)]
+    [InlineData("HOME=tools; cd; ./run.sh", true)]
+    [InlineData("HOME=tools ls", false)]
+    [InlineData("bash ~/run.sh", false)]
+    [InlineData("~+/run.sh", true)]
+    public void AScriptFromAnUnknownHomeDirectoryIsOpaque(string command, bool opaque) =>
+        Assert.Equal(opaque, Analyze(command, new() { [".home/run.sh"] = "ls" }).Opaque.Count > 0);
+
+    [Fact]
+    public void ABraceListInADeclarationLeavesItsVariableUnknown()
+    {
+        // export x={ls,rm} is export x=ls x=rm.
+        Assert.Contains(Analyze("export x={ls,rm}; $x -rf build").Opaque, opaque => opaque.Construct.StartsWith("command name", StringComparison.Ordinal));
+        Assert.Contains("{ls,rm} -rf build", Commands(Analyze("x='{ls,rm}'; $x -rf build")));
+    }
+
+    [Fact]
+    public void AProgramRunAfterAChangeToAGlobbedDirectoryIsOpaque() =>
+        Assert.NotEmpty(Analyze("cd script* && ./deploy.sh", []).Opaque);
+
     [Theory]
     [InlineData("coproc git push")]
     [InlineData("mapfile -C 'git push' -c 1 lines < list.txt")]

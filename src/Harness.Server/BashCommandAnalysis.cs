@@ -8,6 +8,12 @@ using System.Text;
 /// </remarks>
 internal readonly record struct ShellWordPart(string Text, bool Quoted, bool Dynamic);
 
+/// <summary>One character of a word after quote removal, or a run-time value.</summary>
+internal readonly record struct ShellWordCharacter(char Value, bool Quoted, bool Dynamic)
+{
+    internal bool Is(char value) => Value == value && !Quoted && !Dynamic;
+}
+
 internal enum WordElementKind
 {
     Char,
@@ -22,8 +28,8 @@ internal enum WordElementKind
 /// <param name="ComponentStart">For globs: the glob begins a path component, so it cannot produce a leading <c>.</c>.</param>
 internal readonly record struct WordElement(WordElementKind Kind, char Char = '\0', bool ComponentStart = false);
 
-/// <summary>A shell word with quoting removed; globs and brace lists are not expanded.</summary>
-internal sealed class ShellWord
+/// <summary>A shell word with quoting removed; globs are not expanded, brace lists only by <see cref="ExpandBraces"/>.</summary>
+internal sealed partial class ShellWord
 {
     internal ShellWord(IReadOnlyList<ShellWordPart> parts, string source, bool unknownWordCount = false)
     {
@@ -97,36 +103,174 @@ internal sealed class ShellWord
         return elements.ToArray();
     }
 
+    private List<ShellWordCharacter> Characters()
+    {
+        var characters = new List<ShellWordCharacter>();
+        foreach (var part in Parts)
+        {
+            if (part.Dynamic) characters.Add(new('\0', part.Quoted, true));
+            else foreach (var character in part.Text) characters.Add(new(character, part.Quoted, false));
+        }
+        return characters;
+    }
+
     /// <summary>Elements for path rules: unquoted glob characters become glob elements.</summary>
     internal WordElement[] PathElements()
     {
-        var elements = new List<WordElement>();
-        foreach (var part in Parts)
+        var characters = Characters();
+        var elements = new List<WordElement>(characters.Count);
+        for (var index = 0; index < characters.Count; index++)
         {
-            if (part.Dynamic)
+            var character = characters[index];
+            var componentStart = elements.Count == 0
+                || elements[^1] is { Kind: WordElementKind.Char, Char: '/' };
+            if (character.Dynamic) elements.Add(new(WordElementKind.Hole));
+            else if (character.Is('*')) elements.Add(new(WordElementKind.GlobAny, ComponentStart: componentStart));
+            else if (character.Is('?')) elements.Add(new(WordElementKind.GlobOne, ComponentStart: componentStart));
+            else if (character.Is('[') && BracketExpression(characters, index) is var (end, computed))
             {
-                elements.Add(new(WordElementKind.Hole));
-                continue;
+                elements.Add(computed ? new(WordElementKind.Hole) : new(WordElementKind.GlobOne, ComponentStart: componentStart));
+                index = end;
             }
-            var text = part.Text;
-            for (var index = 0; index < text.Length; index++)
-            {
-                var character = text[index];
-                var componentStart = elements.Count == 0
-                    || elements[^1] is { Kind: WordElementKind.Char, Char: '/' };
-                if (!part.Quoted && character == '*')
-                    elements.Add(new(WordElementKind.GlobAny, ComponentStart: componentStart));
-                else if (!part.Quoted && character == '?')
-                    elements.Add(new(WordElementKind.GlobOne, ComponentStart: componentStart));
-                else if (!part.Quoted && character == '[' && text.IndexOf(']', index + 1) is var close and > 0)
-                {
-                    elements.Add(new(WordElementKind.GlobOne, ComponentStart: componentStart));
-                    index = close;
-                }
-                else elements.Add(new(WordElementKind.Char, character));
-            }
+            else elements.Add(new(WordElementKind.Char, character.Value));
         }
         return elements.ToArray();
+    }
+
+    /// <summary>The word with every path component that holds a glob, or a leading <c>~</c>, as a run-time value.</summary>
+    internal ShellWord WithRunTime(bool globs, bool home)
+    {
+        if (!globs && !home) return this;
+        var characters = Characters();
+        var changed = new List<ShellWordCharacter>(characters.Count);
+        for (var start = 0; start <= characters.Count;)
+        {
+            var end = characters.FindIndex(start, character => character is { Dynamic: false, Value: '/' });
+            if (end < 0) end = characters.Count;
+            var component = characters.GetRange(start, end - start);
+            if (home && start == 0 && component.Count > 0 && component[0].Is('~')
+                || globs && component.Any(character => character.Is('*') || character.Is('?') || character.Is('[')))
+                changed.Add(new('\0', false, true));
+            else changed.AddRange(component);
+            if (end < characters.Count) changed.Add(characters[end]);
+            start = end + 1;
+        }
+        return changed.SequenceEqual(characters) ? this : FromCharacters(changed);
+    }
+
+    private const int MaxBracketLength = 128;
+    private const int MaxBracketClassLength = 24;
+
+    /// <summary>
+    /// The bracket expression an unquoted <c>[</c> starts, or null when the <c>[</c> is literal: a first <c>]</c> is a
+    /// member, <c>[:lower:]</c>, <c>[.x.]</c> and <c>[=x=]</c> hold a <c>]</c> of their own, quoted characters are members,
+    /// and a <c>/</c> ends the attempt. A run-time value in it can close it early, so it can then be any text; so can one
+    /// too long to read.
+    /// </summary>
+    private static (int End, bool Computed)? BracketExpression(List<ShellWordCharacter> characters, int start)
+    {
+        var computed = false;
+        var first = start + 1;
+        if (first < characters.Count && (characters[first].Is('!') || characters[first].Is('^'))) first++;
+        for (var index = first; index < characters.Count; index++)
+        {
+            var character = characters[index];
+            if (index - start > MaxBracketLength) return (characters.Count - 1, true);
+            if (character.Dynamic) computed = true;
+            else if (character.Value == '/') return computed ? (index - 1, true) : null;
+            else if (character.Is(']') && index > first) return (index, computed);
+            else if (character.Is('[') && index + 1 < characters.Count && characters[index + 1] is { Quoted: false, Value: ':' or '.' or '=' } kind)
+            {
+                for (var close = index + 2; close + 1 < characters.Count && close - index < MaxBracketClassLength; close++)
+                    if (characters[close].Is(kind.Value) && characters[close + 1].Is(']'))
+                    {
+                        index = close + 1;
+                        break;
+                    }
+            }
+        }
+        return computed ? (characters.Count - 1, true) : null;
+    }
+
+    /// <summary>
+    /// The words Bash's brace expansion makes of this one: one for each alternative of a <c>{a,b}</c> list, nested and
+    /// repeated lists included. A range (<c>{a..z}</c>) is a run-time value. Null when they hold more characters than
+    /// <paramref name="budget"/> has left.
+    /// </summary>
+    internal IReadOnlyList<ShellWord>? ExpandBraces(ref int budget)
+    {
+        if (!Parts.Any(part => !part.Dynamic && !part.Quoted && part.Text.Contains('{'))) return [this];
+        var pending = new Stack<List<ShellWordCharacter>>();
+        pending.Push(Characters());
+        budget -= pending.Peek().Count;
+        if (budget < 0) return null;
+        if (FirstBraceList(pending.Peek()) is null) return [this];
+        var words = new List<ShellWord>();
+        while (pending.TryPop(out var word))
+        {
+            if (FirstBraceList(word) is not { } list)
+            {
+                // {$,a}x makes $x and ax: what follows a $ that braces moved is only known at run time.
+                if (word.FindIndex(character => character.Is('$')) is >= 0 and var dollar) word = [.. word[..dollar], new('\0', false, true)];
+                if (word.Count > 0) words.Add(FromCharacters(word)); // Bash drops an empty one.
+                continue;
+            }
+            List<ShellWordCharacter>[] alternatives = list.Commas.Count == 0
+                ? [[new('\0', false, true)]]
+                : [.. list.Commas.Prepend(list.Open).Zip(list.Commas.Append(list.Close), (from, to) => word.GetRange(from + 1, to - from - 1))];
+            foreach (var alternative in alternatives.Reverse())
+            {
+                List<ShellWordCharacter> rest = [.. alternative, .. word[(list.Close + 1)..]];
+                // Braces expand before variables, so $x{a,b} names $xa and $xb.
+                if (list.Open > 0 && word[list.Open - 1] is { Dynamic: true, Quoted: false })
+                    rest.RemoveRange(0, rest.TakeWhile(character => character is { Quoted: false, Dynamic: false }
+                        && (char.IsAsciiLetterOrDigit(character.Value) || character.Value == '_')).Count());
+                List<ShellWordCharacter> expanded = [.. word[..list.Open], .. rest];
+                budget -= expanded.Count + 1;
+                if (budget < 0) return null;
+                pending.Push(expanded);
+            }
+        }
+        return words;
+    }
+
+    /// <summary>The first brace group that expands: one with a comma of its own, or a range.</summary>
+    private static (int Open, int Close, List<int> Commas)? FirstBraceList(List<ShellWordCharacter> word)
+    {
+        var open = new Stack<(int Index, List<int> Commas)>();
+        (int Open, int Close, List<int> Commas)? first = null;
+        for (var index = 0; index < word.Count; index++)
+        {
+            if (word[index].Is('{')) open.Push((index, []));
+            else if (word[index].Is(',') && open.TryPeek(out var list)) list.Commas.Add(index);
+            else if (word[index].Is('}') && open.TryPop(out var closed) && !(first?.Open < closed.Index)
+                     && (closed.Commas.Count > 0 || IsRange(word, closed.Index + 1, index)))
+                first = (closed.Index, index, closed.Commas);
+        }
+        return first;
+    }
+
+    private static bool IsRange(List<ShellWordCharacter> word, int start, int end) =>
+        end - start is >= 4 and <= 64 && word.GetRange(start, end - start) is var range
+        && range.All(character => !character.Quoted && !character.Dynamic)
+        && BraceRange().IsMatch(string.Concat(range.Select(character => character.Value)));
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"^(?:[A-Za-z]\.\.[A-Za-z]|[+-]?[0-9]+\.\.[+-]?[0-9]+)(?:\.\.[+-]?[0-9]+)?\z", System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
+    private static partial System.Text.RegularExpressions.Regex BraceRange();
+
+    private ShellWord FromCharacters(List<ShellWordCharacter> characters)
+    {
+        var parts = new List<ShellWordPart>();
+        for (var start = 0; start < characters.Count;)
+        {
+            var (_, quoted, dynamic) = characters[start];
+            var end = start + 1;
+            while (!dynamic && end < characters.Count && !characters[end].Dynamic && characters[end].Quoted == quoted) end++;
+            parts.Add(new(dynamic ? "" : string.Concat(characters.GetRange(start, end - start).Select(character => character.Value)), quoted, dynamic));
+            start = end;
+        }
+        var literal = characters.All(character => !character.Dynamic);
+        return new(parts, literal ? string.Concat(parts.Select(part => part.Text)) : Source);
     }
 
     public override string ToString() => Source;
@@ -149,11 +293,15 @@ internal sealed record ShellOpaqueConstruct(string Construct, string Source, str
 /// </summary>
 internal sealed record ShellAliasAssignment(ShellWord? Name, ShellWord? Value, bool Append, string Source);
 
+/// <param name="GlobsChanged">A shell option or variable changes what globs match (dotglob, globstar, …).</param>
+/// <param name="HomeAssigned">HOME is assigned, so <c>~</c> may be any directory.</param>
 internal sealed record BashAnalysis(
     IReadOnlyList<ShellCommandInvocation> Commands,
     IReadOnlyList<ShellPathAccess> Paths,
     IReadOnlyList<ShellOpaqueConstruct> Opaque,
-    IReadOnlyList<ShellAliasAssignment> AliasAssignments);
+    IReadOnlyList<ShellAliasAssignment> AliasAssignments,
+    bool GlobsChanged,
+    bool HomeAssigned);
 
 internal enum ShellScriptReadStatus
 {
@@ -252,6 +400,7 @@ internal sealed partial class BashCommandAnalyzer
     internal const int MaxScripts = 16;
     internal const int MaxTotalBytes = 1024 * 1024;
     internal const int MaxCommands = 4096;
+    internal const int MaxBraceCharacters = 128 * 1024;
 
     private static readonly HashSet<string> Shells = new(StringComparer.Ordinal) { "bash", "sh", "dash", "zsh", "ksh", "ash", "mksh", "rbash" };
     private static readonly HashSet<string> WritableTemporaryRoots = new(StringComparer.Ordinal) { "/tmp", "/dev/shm", "/var/tmp", "/run" };
@@ -260,9 +409,13 @@ internal sealed partial class BashCommandAnalyzer
     private readonly string? _parserDiagnostic;
     private readonly IShellScriptReader? _scripts;
     private readonly ShellPathRoot? _root;
+    private readonly bool _expandBraces;
 
-    internal BashCommandAnalyzer(IBashParser? parser, string? parserDiagnostic, IShellScriptReader? scripts, ShellPathRoot? root)
+    /// <param name="expandBraces">Whether an argument's brace list becomes the words bash makes of it; false for a caller that expands them itself.</param>
+    internal BashCommandAnalyzer(IBashParser? parser, string? parserDiagnostic, IShellScriptReader? scripts, ShellPathRoot? root,
+        bool expandBraces = true)
     {
+        _expandBraces = expandBraces;
         _parser = parser;
         _parserDiagnostic = parserDiagnostic;
         _scripts = scripts;
@@ -294,6 +447,10 @@ internal sealed partial class BashCommandAnalyzer
                 state.Opaque.Add(new("alias expansion enabled", aliasSource,
                     "This text turns on alias expansion and defines an alias, so a later command's real program cannot be determined. Call commands by their real names instead of defining and using aliases.",
                     origin));
+        if (state is { HomeAssigned: true, HomeScript: { } homeScript })
+            state.Opaque.Add(new("script in an assigned home directory", homeScript.Source,
+                "This text sets HOME and runs a script or shell startup file from ~, so which file runs cannot be determined. Run the script by its path from the workspace root, or leave HOME unchanged.",
+                homeScript.Origin));
         return state.ToAnalysis();
     }
 
@@ -322,6 +479,10 @@ internal sealed partial class BashCommandAnalyzer
         internal readonly List<(string Source, string Origin)> AliasDefinitions = [];
         internal readonly List<ShellAliasAssignment> AliasAssignments = [];
         internal bool ExpandAliases;
+        internal bool GlobsChanged;
+        internal bool HomeAssigned;
+        /// <summary>A script or shell startup file run from <c>~</c>; opaque only when <see cref="HomeAssigned"/> is also set.</summary>
+        internal (string Source, string Origin)? HomeScript;
         /// <summary>Root-relative directories cd/pushd may have changed to, in text order.</summary>
         internal readonly List<string> DirectoryChanges = [];
         /// <summary>A cd/pushd/popd whose target is only known at run time.</summary>
@@ -329,8 +490,10 @@ internal sealed partial class BashCommandAnalyzer
         internal int TotalBytes;
         internal int Scripts;
         internal bool CommandLimitReported;
+        /// <summary>Characters brace expansion may still produce; negative once it needed more.</summary>
+        internal int BraceBudget = MaxBraceCharacters;
 
-        internal BashAnalysis ToAnalysis() => new(Commands.ToArray(), Paths.ToArray(), Opaque.ToArray(), AliasAssignments.ToArray());
+        internal BashAnalysis ToAnalysis() => new(Commands.ToArray(), Paths.ToArray(), Opaque.ToArray(), AliasAssignments.ToArray(), GlobsChanged, HomeAssigned);
     }
 
     private const int MaxWrappers = 8;
@@ -437,6 +600,14 @@ internal sealed partial class BashCommandAnalyzer
         if (name is "BASH_ENV" or "ENV")
             Opaque(scope, "shell startup file variable", source,
                 $"{name} makes a later shell run a startup file before its commands, and that file cannot be inspected here. Run the file as a script (bash <file>) instead of naming it in {name}.");
+        else if (name is "HOME") scope.State.HomeAssigned = true;
+        else if (name is "GLOBIGNORE") scope.State.GlobsChanged = true; // Also turns dotglob on.
+        else if (name is "POSIXLY_CORRECT") SetShellOption(scope.State, "posix");
+        else if (name is "BASHOPTS" or "SHELLOPTS") // Options of the bash it runs.
+        {
+            if (value.Literal is not { } options) SetShellOption(scope.State, null);
+            else foreach (var option in options.Split(':')) SetShellOption(scope.State, option);
+        }
         // GIT_CONFIG_KEY_<n> and GIT_CONFIG_PARAMETERS add git configuration for the git it runs; an
         // alias.* entry makes a git subcommand name run another command (or shell code).
         else if (name is not null && (name == "GIT_CONFIG_PARAMETERS" || GitConfigKeyVariable().IsMatch(name))
@@ -444,7 +615,14 @@ internal sealed partial class BashCommandAnalyzer
             GitAliasOpaque(scope, source);
     }
 
-    [System.Text.RegularExpressions.GeneratedRegex(@"^GIT_CONFIG_KEY_[0-9]+$", System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
+    /// <summary>Records an option that changes how words are read; null for one only known at run time.</summary>
+    private static void SetShellOption(State state, string? option)
+    {
+        if (option is null or "expand_aliases" or "posix") state.ExpandAliases = true;
+        if (option is null or "dotglob" or "extglob" or "globskipdots" or "globstar" or "nocaseglob") state.GlobsChanged = true;
+    }
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"^GIT_CONFIG_KEY_[0-9]+\z", System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
     private static partial System.Text.RegularExpressions.Regex GitConfigKeyVariable();
 
     private void GitAliasOpaque(Scope scope, string source) =>
@@ -504,7 +682,9 @@ internal sealed partial class BashCommandAnalyzer
             default:
                 return;
         }
-        scope.State.Paths.Add(new(word, access, $"redirect '{operation}'", scope.Origin));
+        // More than one word is an error in bash, but {a,} is one.
+        foreach (var target in ExpandBraces(scope, word))
+            scope.State.Paths.Add(new(target, access, $"redirect '{operation}'", scope.Origin));
     }
 
     private void ProcessCommand(Scope scope, int node)
@@ -515,14 +695,38 @@ internal sealed partial class BashCommandAnalyzer
         // The command name is resolved through statically known variables; arguments keep their
         // written form for rule matching and carry the resolved form for wrapped command names.
         var argv = Words(scope, nameNode.Value, resolveVariables: true).ToList();
+        var name = argv.Count;
+        var end = tree.EndByte(nameNode.Value);
         foreach (var child in tree.Children(node))
-            if (tree.Field(child) == "argument") argv.AddRange(Words(scope, child, resolveVariables: false));
+        {
+            if (tree.Field(child) != "argument") continue;
+            var words = Words(scope, child, resolveVariables: false);
+            // The grammar ends a word after a lone $ (a$/b, {a,$}b); without a space before it, the next node goes on with it.
+            var continues = tree.StartByte(child) == end && argv.Count > 0 && words.Count > 0;
+            if (continues)
+                argv[^1] = new([.. argv[^1].Parts, .. words[0].Parts], argv[^1].Source + words[0].Source,
+                    argv[^1].UnknownWordCount || words[0].UnknownWordCount);
+            argv.AddRange(continues ? words.Skip(1) : words);
+            end = tree.EndByte(child);
+        }
+        argv = [.. argv.Take(name), .. argv.Skip(name).SelectMany(word => ExpandBraces(scope, word))];
         // Words after a here-document's delimiter (git <<EOF push) belong to the command; the grammar puts them in the redirect.
         if (tree.Field(node) == "body" && tree.Kind(tree.Parent(node)) == "redirected_statement")
             foreach (var redirect in tree.Children(tree.Parent(node)).Where(child => tree.Kind(child) == "heredoc_redirect"))
                 foreach (var child in tree.Children(redirect).Where(child => tree.Field(child) == "argument"))
-                    argv.AddRange(Words(scope, child, resolveVariables: false));
+                    argv.AddRange(Words(scope, child, resolveVariables: false).SelectMany(word => ExpandBraces(scope, word)));
         Examine(scope with { Wrappers = 0, Command = node }, argv, tree.Text(node));
+    }
+
+    private IReadOnlyList<ShellWord> ExpandBraces(Scope scope, ShellWord word)
+    {
+        if (!_expandBraces) return [word];
+        var reported = scope.State.BraceBudget < 0;
+        if (word.ExpandBraces(ref scope.State.BraceBudget) is { } expanded) return expanded;
+        if (!reported)
+            Opaque(scope, "brace list", word.Source,
+                $"The brace lists of this text expand to more than {MaxBraceCharacters} characters, which are not checked. Write fewer words, or use a loop.");
+        return [word];
     }
 
     /// <summary>
@@ -770,9 +974,9 @@ internal sealed partial class BashCommandAnalyzer
                     InspectScript(scope, arguments[0], source, "sourced script",
                         arguments.Length > 1 ? arguments.Skip(1).ToArray() : scope.Resolver().PositionalAt(scope.Command));
                 return;
-            case "shopt":
-                if (arguments.Any(word => word.Literal == "-s") && arguments.Any(word => word.Literal == "expand_aliases"))
-                    scope.State.ExpandAliases = true;
+            // An option turned off again counts too: rare, and it only makes the analysis stricter.
+            case "shopt" or "set":
+                foreach (var word in arguments.TakeWhile(word => word.Literal is not "--")) SetShellOption(scope.State, word.Literal);
                 return;
             case "alias":
                 // An alias definition (NAME=VALUE) only rewrites a command when expansion is on.
@@ -817,10 +1021,11 @@ internal sealed partial class BashCommandAnalyzer
         var state = scope.State;
         var operands = arguments.SkipWhile(word => command == "cd" ? IsOption(word) : word.Literal is "-n").ToArray();
         if (command == "popd" || operands.Length > 1) { state.ComputedDirectoryChange = true; return; }
-        var target = operands.Length == 0 ? (command == "cd" ? "~" : null) : operands[0].Literal;
+        // An unquoted glob names a directory only the shell knows.
+        var target = operands.Length == 0 ? (command == "cd" ? "~" : null) : operands[0].HasUnquotedGlob ? null : operands[0].Literal;
         if (target is null or "-" || target.StartsWith('+') || target.StartsWith('-')) { state.ComputedDirectoryChange = true; return; }
         string? relative;
-        if (target == "~" || target.StartsWith("~/", StringComparison.Ordinal)) relative = ".home" + target[1..];
+        if (target == "~" || target.StartsWith("~/", StringComparison.Ordinal)) relative = state.HomeAssigned ? null : ".home" + target[1..];
         else if (target.StartsWith('/')) relative = _root is null ? null : WorkspaceRelative(target, _root);
         else relative = state.DirectoryChanges.Count > 0 ? state.DirectoryChanges[^1] + "/" + target : target;
         if (relative is null || NormalizeRelative(relative) is not { } normalized) { state.ComputedDirectoryChange = true; return; }
@@ -1266,6 +1471,7 @@ internal sealed partial class BashCommandAnalyzer
                 login |= literal == "--login";
                 noRc |= literal == "--norc";
                 noProfile |= literal == "--noprofile";
+                if (literal == "--posix") SetShellOption(scope.State, "posix");
                 if (literal is "--rcfile" or "--init-file" && index + 1 < arguments.Count) rcFile = arguments[index + 1];
                 index += literal is "--rcfile" or "--init-file" ? 2 : 1;
                 continue;
@@ -1276,11 +1482,14 @@ internal sealed partial class BashCommandAnalyzer
             interactive |= literal[0] == '-' && flags.Contains('i');
             login |= literal[0] == '-' && flags.Contains('l');
             // -o/-O (and +o/+O) take the next word as an option name.
-            index += flags.ContainsAny("oO") ? 2 : 1;
+            var named = flags.ContainsAny("oO");
+            if (named && index + 1 < arguments.Count) SetShellOption(scope.State, arguments[index + 1].Literal);
+            index += named ? 2 : 1;
         }
         // An interactive shell expands aliases by default, so an alias defined and used in its own
-        // code (bash -i -c '…') rewrites a later command's name just as `shopt -s expand_aliases` does.
-        if (interactive) scope.State.ExpandAliases = true;
+        // code (bash -i -c '…') rewrites a later command's name just as `shopt -s expand_aliases` does. The other shells
+        // expand them always.
+        if (interactive || shell != "bash") scope.State.ExpandAliases = true;
         // An interactive bash runs its rc file (~/.bashrc, or --rcfile) and a login shell its profile
         // (~/.bash_profile, ~/.bash_login, ~/.profile) before any command. HOME is the root's .home,
         // which commands can write, so those files are inspected like sourced scripts (a missing
@@ -1292,6 +1501,7 @@ internal sealed partial class BashCommandAnalyzer
                 startup.AddRange((shell == "bash" ? new[] { ".bash_profile", ".bash_login", ".profile" } : [".profile"])
                     .Select(name => ShellWord.FromLiteral(".home/" + name)));
             if (interactive && !noRc && shell == "bash") startup.Add(rcFile ?? ShellWord.FromLiteral(".home/.bashrc"));
+            if (startup.Count > 0) scope.State.HomeScript ??= (TextBounds.BoundDiagnostic(source, 300), scope.Origin);
             foreach (var file in startup)
                 InspectScriptAt(scope, [file], source, $"{shell} startup file", null, requireShellInterpreter: true);
         }
@@ -1426,6 +1636,7 @@ internal sealed partial class BashCommandAnalyzer
         if (path.Resolved is [var resolvedPath]) path = resolvedPath;
         var state = scope.State;
         if (state.Scripts > MaxScripts) return; // Refused for the limit already.
+        if (_scripts is not null && path.Literal?.StartsWith('~') == true) state.HomeScript ??= (TextBounds.BoundDiagnostic(source, 300), scope.Origin);
         if (path.Literal is not { } literal || literal.StartsWith('/') || literal.StartsWith('~')
             || state.DirectoryChanges.Count == 0 && !state.ComputedDirectoryChange)
         {
@@ -1472,7 +1683,8 @@ internal sealed partial class BashCommandAnalyzer
         IReadOnlyList<ShellWord>? arguments, bool requireShellInterpreter, out string resolved)
     {
         resolved = "";
-        if (path.Literal is not { } literal)
+        // ~+, ~- and ~user name directories known only at run time.
+        if (path.Literal is not { } literal || literal.StartsWith('~') && !literal.StartsWith("~/", StringComparison.Ordinal))
         {
             Opaque(scope, construct + " path computed at run time", source,
                 $"Name the script by a literal workspace path (for example 'bash scripts/build.sh') so it can be inspected.");
@@ -1527,7 +1739,7 @@ internal sealed partial class BashCommandAnalyzer
             case ShellScriptReadStatus.NotFound:
                 return false;
             case ShellScriptReadStatus.OutsideRoot:
-                if (WritableTemporaryRoots.Any(root => read.Target == root || read.Target!.StartsWith(root + "/", StringComparison.Ordinal)))
+                if (IsBelow(read.Target!, WritableTemporaryRoots))
                     Opaque(scope, construct + " outside the workspace", source,
                         $"'{file}' links to '{read.Target}' in a temporary directory, which cannot be inspected. Keep scripts inside the workspace.");
                 return true;
@@ -1564,26 +1776,22 @@ internal sealed partial class BashCommandAnalyzer
 
     private string? ResolveScriptPath(string literal, out ScriptLocation location)
     {
-        location = ScriptLocation.Workspace;
         var path = literal;
         if (path.StartsWith("~/", StringComparison.Ordinal)) path = ".home/" + path[2..];
-        if (path.StartsWith('/'))
-        {
-            var relative = _root is null ? null : WorkspaceRelative(path, _root);
-            if (relative is null)
-            {
-                location = RuntimeOrAliasRoots.Any(root => path == root || path.StartsWith(root + "/", StringComparison.Ordinal))
-                    ? ScriptLocation.RuntimeOrAlias
-                    : WritableTemporaryRoots.Any(root => path == root || path.StartsWith(root + "/", StringComparison.Ordinal))
-                        ? ScriptLocation.WritableTemporary : ScriptLocation.System;
-                return null;
-            }
-            path = relative;
-        }
-        var normalized = NormalizeRelative(path);
-        if (normalized is null) location = ScriptLocation.System; // Escapes the root, which the sandbox does not grant.
-        return normalized is "." ? null : normalized;
+        location = ScriptLocation.RuntimeOrAlias;
+        // Before the dot segments are resolved: what /proc/self/cwd/.. names is not /proc/self.
+        if (IsBelow(path, RuntimeOrAliasRoots)) return null;
+        // A relative path can leave the root, and either kind can come back to it.
+        if (_root is not null) path = NormalizeAbsolute(path.StartsWith('/') ? path : _root.ExecVisibleRoot + "/" + path);
+        var relative = !path.StartsWith('/') ? NormalizeRelative(path) : _root is null ? null : WorkspaceRelative(path, _root);
+        location = relative is not null ? ScriptLocation.Workspace
+            : IsBelow(path, RuntimeOrAliasRoots) ? ScriptLocation.RuntimeOrAlias
+            : IsBelow(path, WritableTemporaryRoots) ? ScriptLocation.WritableTemporary : ScriptLocation.System;
+        return relative is "." ? null : relative;
     }
+
+    private static bool IsBelow(string path, IEnumerable<string> directories) =>
+        directories.Any(directory => path == directory || path.StartsWith(directory + "/", StringComparison.Ordinal));
 
     private static bool IsShellScript(byte[] content)
     {
@@ -1612,6 +1820,19 @@ internal sealed partial class BashCommandAnalyzer
             if (absolute.StartsWith(trimmed + "/", StringComparison.Ordinal)) return absolute[(trimmed.Length + 1)..];
         }
         return null;
+    }
+
+    /// <summary>Lexically normalizes an absolute path; <c>/..</c> is <c>/</c>.</summary>
+    private static string NormalizeAbsolute(string path)
+    {
+        var parts = new List<string>();
+        foreach (var part in path.Split('/'))
+        {
+            if (part is "" or ".") continue;
+            if (part != "..") parts.Add(part);
+            else if (parts.Count > 0) parts.RemoveAt(parts.Count - 1);
+        }
+        return "/" + string.Join('/', parts);
     }
 
     /// <summary>Lexically normalizes a root-relative path; null when it leaves the root.</summary>
@@ -1765,7 +1986,14 @@ internal sealed partial class BashCommandAnalyzer
         switch (tree.Kind(node))
         {
             case "command_name" or "concatenation":
-                foreach (var child in tree.NamedChildren(node)) AppendWord(tree, child, parts, quoted, resolver);
+                var translated = tree.Children(node).Where(child => tree.Kind(child) is "string").Select(tree.StartByte).ToHashSet();
+                foreach (var child in tree.Children(node))
+                    // A lone $ is itself, except in front of a string: $"…" is that string.
+                    if (tree.IsNamed(child) || tree.Kind(child) == "$" && !translated.Contains(tree.EndByte(child)))
+                        AppendWord(tree, child, parts, quoted, resolver);
+                return;
+            case "$" or "==" or "=~":
+                parts.Add(new(tree.Text(node), quoted, false));
                 return;
             case "word" or "number" or "extglob_pattern" or "special_variable_name" or "variable_name" or "regex"
                 or "test_operator" or "file_descriptor":
