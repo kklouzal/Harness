@@ -16,6 +16,7 @@ public sealed partial class SubagentStoreTests
         private Guid Owner => f.Parent.OwnerUserId;
         internal ExecRootDescriptor ProjectRoot => ExecRootDescriptor.Project(Owner, f.Parent.AgentId, project);
         internal WorkspaceSettings Workspaces => workspaces;
+        internal required ManagedGitRuntime Runtime { get; init; }
 
         internal async Task<CodingBranch> Branch(Guid conversation) => (await service.Store.GetBranchAsync(Owner, conversation, f.Token))!;
 
@@ -139,7 +140,8 @@ public sealed partial class SubagentStoreTests
                     """, ("project", project.Id), ("branch", CodingSchema.BranchName("Lead work", f.Parent.ConversationId)), ("base", project.MainCommit!));
                 await service.EnsureWorktreeAsync((await service.Store.GetBranchAsync(f.Parent.OwnerUserId, f.Parent.ConversationId, f.Token))!, f.Token);
                 var maintenance = new CodingMaintenance(service, workspaces, TimeProvider.System, owners, NullLogger<CodingMaintenance>.Instance);
-                await test(f, new(f, workspaces, service, new CodingRunHooks(service, NullLogger<CodingRunHooks>.Instance), maintenance, project.Id));
+                await test(f, new(f, workspaces, service, new CodingRunHooks(service, NullLogger<CodingRunHooks>.Instance), maintenance, project.Id)
+                { Runtime = runtime });
             }
             finally
             {
@@ -341,6 +343,48 @@ public sealed partial class SubagentStoreTests
         });
     }
 
+    // A merge stopped before its commit (the run's Stop, a failure) leaves the parent as it was, and the member's work unmerged.
+    // One a crash interrupted before it was applied has nothing to continue.
+    [PostgreSqlFact]
+    public async Task AnInterruptedMergeIsUndoneAndNeverMarksTheWorkMerged()
+    {
+        await WithWorktrees(async (f, rig) =>
+        {
+            var (member, _) = await rig.CreateIsolated();
+            await rig.Work(member, "First part.", ("a.txt", "one\n"));
+            var parent = await rig.Worktree(f.Parent.ConversationId);
+            // Stopped as the change is applied, and once it is in the files.
+            foreach (var command in new[] { "cherry-pick", "write-tree" })
+            {
+                using var stop = CancellationTokenSource.CreateLinkedTokenSource(f.Token);
+                var applied = false;
+                rig.Runtime.Intercept = arguments =>
+                {
+                    applied |= arguments[0] == "cherry-pick";
+                    if (applied && arguments[0] == command) stop.Cancel();
+                    return null;
+                };
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => rig.Service.SquashAsync(parent, f.Parent.ConversationId, member.Handle,
+                    f.Parent.Id, null, "Lead", stop.Token));
+                rig.Runtime.Intercept = null;
+                Assert.False(File.Exists(Path.Combine(parent.ServerPath, "a.txt")));
+                Assert.Null((await rig.Branch(f.Parent.ConversationId)).SyncOperation);
+                Assert.NotNull(await rig.Unmerged(member.Conversation));
+            }
+
+            await f.Execute("""
+                UPDATE coding_conversations SET sync_operation='squash',sync_started_at=clock_timestamp(),sync_source_conversation_id=@member
+                WHERE conversation_id=@conversation
+                """, ("member", member.Conversation));
+            await Assert.ThrowsAsync<CodingConflictException>(() => rig.Sync(f.Parent.ConversationId, "continue"));
+            Assert.NotNull(await rig.Unmerged(member.Conversation));
+            Assert.Equal("aborted", (await rig.Sync(f.Parent.ConversationId, "abort")).Status);
+            Assert.Equal("completed", (await rig.Merge(member.Handle)).Status);
+            Assert.Equal("one\n", await rig.File(f.Parent.ConversationId, "a.txt"));
+            Assert.Null(await rig.Unmerged(member.Conversation));
+        });
+    }
+
     [PostgreSqlFact]
     public async Task ASquashMergeBringsOnlyNewChangesAndAResumedMemberContinuesInItsWorktree()
     {
@@ -516,8 +560,21 @@ public sealed partial class SubagentStoreTests
             Assert.Equal("Plan mode changes no files or history, so it cannot merge a parked branch. Switch to Build first.", planned.Message);
             Assert.Equal("parked", await rig.Status(member.Conversation));
             await f.Execute("UPDATE coding_conversations SET mode='build' WHERE conversation_id=@conversation");
-            var merged = await rig.Service.MergeParkedAsync(f.Parent.OwnerUserId, f.Parent.ConversationId, member.Conversation, f.Token);
+            // Once claimed it runs to its end, whatever becomes of the request.
+            using var request = CancellationTokenSource.CreateLinkedTokenSource(f.Token);
+            rig.Runtime.Intercept = arguments =>
+            {
+                if (arguments[0] == "cherry-pick") request.Cancel();
+                return null;
+            };
+            var merged = await rig.Service.MergeParkedAsync(f.Parent.OwnerUserId, f.Parent.ConversationId, member.Conversation, request.Token);
+            rig.Runtime.Intercept = null;
             Assert.Equal("merged", merged.Status);
+            // A checkpoint without a run, as for the user's own sync: editing the next message restores files to it, not to before it.
+            Assert.Equal(merged.Commit, await f.Scalar("""
+                SELECT commit_sha FROM (SELECT kind,run_id,commit_sha FROM coding_checkpoints WHERE conversation_id=@conversation
+                    ORDER BY sequence DESC LIMIT 1) latest WHERE kind='sync' AND run_id IS NULL
+                """));
             Assert.Equal("late\n", await rig.File(f.Parent.ConversationId, "late.txt"));
             Assert.Equal(merged.Commit, await rig.Resolve($"refs/heads/{(await rig.Branch(f.Parent.ConversationId)).BranchName}"));
             Assert.Equal("abandoned", await rig.Status(member.Conversation));

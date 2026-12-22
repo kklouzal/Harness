@@ -196,5 +196,5 @@ the project storage gate. Deleting the parent conversation, its agent or the acc
 the affected teams' locks first, in one order, like every team writer: `SubagentStore.LockTeamsAsync`); their
 branch records then follow the ordinary rule (a branch whose conversation is gone is abandoned, archived and deleted by
 `reconcile`; a parked branch goes with its parent conversation). Restarts lose nothing: every mark is durable, a crash
-mid-merge leaves `squash` in progress for continue or abort, and the sweep and maintenance resume where they were.
+mid-merge leaves `squash` in progress for continue or abort (abort only, when it had not been applied yet), and the sweep and maintenance resume where they were.
 

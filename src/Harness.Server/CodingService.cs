@@ -1790,8 +1790,8 @@ internal sealed partial class CodingService(
 
     /// <summary>
     /// Hands a branch tip that moved since the last hand-over to the upstream push queue (it only queues; the upstream
-    /// worker pushes while the branch has an open pull request). Called when a run settles and after the user's own sync
-    /// or milestone; a rewritten history is pushed with a lease.
+    /// worker pushes while the branch has an open pull request). Called when a run settles and after the user's own sync,
+    /// milestone or parked-branch merge; a rewritten history is pushed with a lease.
     /// </summary>
     internal async Task QueueMovedTipAsync(CodingBranch branch, CancellationToken cancellationToken)
     {
