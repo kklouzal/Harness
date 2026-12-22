@@ -32,9 +32,12 @@ import {
 import { WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { formatDateTime } from './dateTime.ts'
-import { focusIfDropped } from './focusRestore.ts'
+import { focusIfDropped, keepingFocus } from './focusRestore.ts'
 
 const CALIBRATION_POLL_MILLISECONDS = 15_000
+
+/** The section sits inside the agent's form, whose first field is the agent's name: focus stays in the section. */
+const inSection = { formField: false, preventScroll: true }
 
 const date = (value: string) => formatDateTime(value)
 
@@ -64,7 +67,7 @@ function ActiveMemoryTry({ agentId, disabled, id, settingsKey }: { agentId: stri
   useEffect(() => () => { generation.current++ }, [])
   const shown = result?.key === settingsKey ? result.preview : null
 
-  async function run() {
+  const run = keepingFocus(async () => {
     const text = message.trim()
     if (!text || running) return
     const current = ++generation.current
@@ -77,7 +80,7 @@ function ActiveMemoryTry({ agentId, disabled, id, settingsKey }: { agentId: stri
     } finally {
       if (current === generation.current) setRunning(false)
     }
-  }
+  }, inSection)
 
   return <div aria-labelledby={`${id}-try-title`} className="active-memory-try" role="group">
     <h4 id={`${id}-try-title`}>Try a message</h4>
@@ -147,12 +150,11 @@ export function AgentActiveMemory({ agentId, agentName, override, onOverride, op
   // Requesting disables Calibrate now and withdrawing removes Withdraw request: focus goes to the other one, which is then usable.
   const calibrationToolbar = useRef<HTMLDivElement>(null)
   const calibration = (method: 'POST' | 'DELETE', done: string) => {
-    // Not rememberFocus: inside the agent's form it would choose the form's first field.
-    void mutate('/calibrate', { method }, done)
+    void write('/calibrate', { method }, done)
       .finally(() => focusIfDropped(() => calibrationToolbar.current?.querySelector<HTMLElement>('button:enabled')))
   }
   /** One write at a time; its response is the whole view again. */
-  async function mutate(path: string, init: RequestInit, done: string, optimistic?: ActiveMemoryView) {
+  async function write(path: string, init: RequestInit, done: string, optimistic?: ActiveMemoryView) {
     if (busyRef.current || !view) return
     const previous = view
     busyRef.current = true
@@ -176,6 +178,7 @@ export function AgentActiveMemory({ agentId, agentName, override, onOverride, op
       if (mountedRef.current) setBusy(false)
     }
   }
+  const mutate = keepingFocus(write, inSection)
 
   const saveSetting = (key: keyof ActiveMemorySettingsValues, value: boolean) => {
     if (!view) return
