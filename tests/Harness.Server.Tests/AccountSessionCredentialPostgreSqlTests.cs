@@ -288,6 +288,12 @@ public sealed partial class AccountSessionPostgreSqlTests
                 Assert.Equal(HttpStatusCode.BadRequest, locked.StatusCode);
                 Assert.Equal("locked_out", await CodeAsync(locked));
             }
+            // The confirmation before a sensitive change says so too, rather than that the right password is wrong.
+            using (var locked = await browser.SendAsync(HttpMethod.Post, "/api/auth/reauthenticate", new { password = Password }))
+            {
+                Assert.Equal(HttpStatusCode.BadRequest, locked.StatusCode);
+                Assert.Equal("locked_out", await CodeAsync(locked));
+            }
             Assert.IsType<DateTime>(await ScalarAsync(fixture.ConnectionString, "SELECT lockout_end FROM user_credentials WHERE user_id=@id", id));
             // Unchanged, and locked like any login.
             using var login = await fixture.Factory.NewBrowser().LoginAsync(username, Password);

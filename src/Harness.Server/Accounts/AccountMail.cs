@@ -244,7 +244,8 @@ internal sealed class AccountResetStore(IConfiguration configuration, TimeProvid
             if (await consume.ExecuteNonQueryAsync(cancellationToken) != 1) return false;
         }
         await using (var credentials = new NpgsqlCommand("""
-            UPDATE user_credentials SET password_hash=@password, security_stamp=@next WHERE user_id=@user AND security_stamp=@verified
+            UPDATE user_credentials SET password_hash=@password, security_stamp=@next, access_failed_count=0, lockout_end=NULL
+            WHERE user_id=@user AND security_stamp=@verified
             """, connection, transaction))
         {
             credentials.Parameters.AddWithValue("password", passwordHash);

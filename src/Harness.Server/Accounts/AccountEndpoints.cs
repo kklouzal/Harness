@@ -153,6 +153,9 @@ internal static class AccountEndpoints
     private static IResult RateLimited() => Results.Json(
         new { error = "Too many attempts. Wait a minute and try again.", code = "rate_limited" }, statusCode: StatusCodes.Status429TooManyRequests);
 
+    private static IResult LockedOut() => Results.Json(
+        new { error = "Too many wrong passwords. Try again later.", code = "locked_out" }, statusCode: StatusCodes.Status400BadRequest);
+
     private static readonly HarnessAccount DummyAccount = new() { Id = Guid.Empty };
     private static readonly Lazy<string> DummyHash = new(() =>
         new PasswordHasher<HarnessAccount>().HashPassword(DummyAccount, Convert.ToBase64String(RandomNumberGenerator.GetBytes(32))));
@@ -249,9 +252,9 @@ internal static class AccountEndpoints
         return Results.NoContent();
     }
 
-    // Whether a reset link can still be redeemed, without changing anything: the reset page asks on arrival, so a used,
-    // replaced or expired link says so before a password is typed twice. It answers no more than a redemption attempt
-    // does, and shares its rate limit.
+    // Whether a reset link can still be redeemed, without changing anything: the reset page asks on arrival, so a used
+    // or expired link says so before a password is typed twice. It answers no more than a redemption attempt does, and
+    // shares its rate limit.
     private static async Task<IResult> CheckResetAsync(
         CapabilityCheckRequest request, HttpContext context, AccountRateLimits limits, UserManager<HarnessAccount> users, AccountMailService mail)
     {
@@ -305,6 +308,7 @@ internal static class AccountEndpoints
         var account = await users.FindByIdAsync(authority.UserId.ToString("D"));
         if (account is null) return Results.Unauthorized();
         var check = await signIn.CheckPasswordSignInAsync(account, request.Password ?? "", lockoutOnFailure: true);
+        if (check.IsLockedOut) return LockedOut();
         // Only a password was asked for here, so the refusal names only that.
         if (!check.Succeeded)
             return Results.Json(new { error = "That password did not work.", code = "invalid_credentials" }, statusCode: StatusCodes.Status401Unauthorized);
@@ -378,8 +382,7 @@ internal static class AccountEndpoints
         var account = await users.FindByIdAsync(identity.User.Id.ToString("D"));
         if (account is null) return Results.Unauthorized();
         // The current password is a password check like a login's, so it honours and feeds the same lockout (spec 20.3).
-        if (await users.IsLockedOutAsync(account))
-            return Results.Json(new { error = "Too many wrong passwords. Try again later.", code = "locked_out" }, statusCode: StatusCodes.Status400BadRequest);
+        if (await users.IsLockedOutAsync(account)) return LockedOut();
         var result = await users.ChangePasswordAsync(account, request.CurrentPassword ?? "", request.NewPassword ?? "");
         if (!result.Succeeded)
         {

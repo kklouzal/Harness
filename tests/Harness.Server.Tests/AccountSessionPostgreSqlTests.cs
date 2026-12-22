@@ -1056,6 +1056,15 @@ public sealed partial class AccountSessionPostgreSqlTests
                 Assert.Equal(HttpStatusCode.BadRequest, weak.StatusCode);
                 Assert.NotEqual("capability_invalid", (await weak.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("code").GetString());
             }
+            // Whoever forgot a password has often locked the account out trying: the new one must work at once.
+            await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+            {
+                await connection.OpenAsync();
+                await using var lockout = new NpgsqlCommand(
+                    "UPDATE user_credentials SET access_failed_count=3, lockout_end=clock_timestamp()+interval '15 minutes' WHERE user_id=@id", connection);
+                lockout.Parameters.AddWithValue("id", id);
+                Assert.Equal(1, await lockout.ExecuteNonQueryAsync());
+            }
             var raced = await Task.WhenAll(
                 browser.SendAsync(HttpMethod.Post, "/api/auth/password-reset/complete", new { capability, password = next }),
                 browser.SendAsync(HttpMethod.Post, "/api/auth/password-reset/complete", new { capability, password = next }));
