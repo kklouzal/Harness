@@ -437,14 +437,18 @@ RUN cd /snapshot \
 FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS deploy-bundle
 # What a single-machine install applies (deploy/k3s/harness): the generic manifests and the installer, never a site's own
 # overlay. COMMIT is the commit git archive writes into source-commit and RELEASE its first 12 characters, the release;
-# a build from a working tree carries none, so the installer refuses it.
+# a build from a working tree carries none, so the installer refuses it. COMMITTED_AT orders releases for its upgrades.
 COPY deploy/kubernetes/base/ /bundle/kubernetes/base/
 COPY deploy/kubernetes/components/ /bundle/kubernetes/components/
 COPY deploy/k3s/ /bundle/k3s/
+COPY scripts/restore-fence.sql scripts/companion-restore-reset.sql /bundle/restore/
+COPY deploy/committed-at /tmp/committed-at
 COPY src/Harness.Server/Feedback/source-commit /tmp/source-commit
 RUN commit="$(tr -d '[:space:]' < /tmp/source-commit)" \
     && case "$commit" in ([0-9a-f]*) [ "${#commit}" -eq 40 ] && printf '%s\n' "$commit" > /bundle/COMMIT \
         && printf '%s\n' "${commit%"${commit#????????????}"}" > /bundle/RELEASE ;; esac \
+    && at="$(tr -d '[:space:]' < /tmp/committed-at)" \
+    && case "$at" in (*[!0-9]*|'') ;; (*) printf '%s\n' "$at" > /bundle/COMMITTED_AT ;; esac \
     && chmod -R a=rX /bundle && chmod a+x /bundle/k3s/*
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS esphome-adapter

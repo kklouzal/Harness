@@ -16,12 +16,20 @@ expect() { # description, then a command that must succeed
 refute() { ! "$@"; }
 said() { grep -qF -- "$1" "$HARNESS_LIB/output"; }
 called() { grep -qF -- "$1" "$HARNESS_LIB/calls"; }
+ran_sql() { grep -qF -- "$1" "$HARNESS_LIB/sql" 2>/dev/null; }
+in_order() { # two calls, each made once: the first before the second
+  local first second
+  first=$(grep -nF -- "$1" "$HARNESS_LIB/calls" | cut -d: -f1); second=$(grep -nF -- "$2" "$HARNESS_LIB/calls" | cut -d: -f1)
+  [[ -n $first && -n $second ]] && (( first < second ))
+}
 
 # Runs one command of the script the way main does: errexit on, its exit status recorded.
 attempt() { local status=0; set +e; ( set -e; "$@" ) >"$HARNESS_LIB/output" 2>&1; status=$?; set -e; printf -v result %s "$status"; }
 
 installed() { # an installation of $OLD, with $1 backups
-  mkdir -p "$RELEASES/$OLD/k3s" "$RELEASES/$NEW/k3s"
+  mkdir -p "$RELEASES/$OLD/k3s" "$RELEASES/$NEW/k3s" "$RELEASES/$OLD/restore"
+  printf 'OLD FENCE;\n' >"$RELEASES/$OLD/restore/restore-fence.sql"
+  printf 'OLD COMPANION RESET;\n' >"$RELEASES/$OLD/restore/companion-restore-reset.sql"
   touch "$RELEASES/$OLD/rendered.yaml" "$RELEASES/$NEW/rendered.yaml"
   ln -s "$RELEASES/$OLD" "$RELEASES/current"
   site_set HOSTNAME box.local
@@ -46,6 +54,7 @@ fakes() {
   configure_https() { echo configure_https >>"$HARNESS_LIB/calls"; }
   fetch_release() { printf '%s' "$NEW"; }
   hostname() { echo box; }
+  timedatectl() { echo Europe/Paris; }
   install() { if [[ ${*: -1} == /usr/local/bin/harness ]]; then return 0; fi; command install "$@"; }
   # The cluster. $refuse names the call that fails.
   kc() {
@@ -55,6 +64,7 @@ fakes() {
       *pg_dump*) printf dump ;;
       *'get secrets -o json'*) printf '{"items":[]}' ;;
       *'get secret harness-postgres-'*) printf login | base64 ;;
+      *'exec -i '*psql*) cat >>"$HARNESS_LIB/sql" ;;
       *' -f -'|*'exec -i '*) cat >/dev/null ;;
     esac
   }
@@ -87,6 +97,63 @@ restoring_the_oldest_backup() {
   expect "an ordinary backup prunes to the newest seven" test "$(list_backups | wc -l)" = 7
 }
 
+restoring_keeps_waiting_work_from_running_again() {
+  installed 1
+  attempt cmd_restore "$BACKUPS/20260101T000000Z-manual"
+  expect "the restore succeeds: $(cat "$HARNESS_LIB/output")" test "$result" = 0
+  expect "the fence runs" ran_sql 'OLD FENCE;'
+  expect "and the companion reset" ran_sql 'OLD COMPANION RESET;'
+  expect "as the migration login" ran_sql 'SET ROLE "login";'
+  expect "in the machine's time zone" ran_sql "name = 'Europe/Paris'"
+  expect "after the data is back" in_order pg_restore 'psql -q -v ON_ERROR_STOP=1 -U postgres -d harness'
+  expect "and before the server starts" in_order 'psql -q -v ON_ERROR_STOP=1 -U postgres -d harness' 'rendered.yaml'
+  expect "it says what that means" said 'Everyone signs in again'
+}
+
+restoring_as_it_is() {
+  installed 1
+  attempt cmd_restore --as-is "$BACKUPS/20260101T000000Z-manual"
+  expect "the restore succeeds: $(cat "$HARNESS_LIB/output")" test "$result" = 0
+  expect "the database was restored" called 'pg_restore'
+  expect "nothing in it is changed" refute ran_sql 'FENCE'
+  expect "and nothing is said about signing in" refute said 'signs in again'
+  attempt cmd_restore --as-if "$BACKUPS/20260101T000000Z-manual"
+  expect "a mistyped option is refused" said 'unknown option --as-if'
+}
+
+restoring_a_release_without_the_scripts() {
+  installed 1
+  # The backup's release is from before releases carried them, and the running one has them.
+  mv "$RELEASES/$OLD/restore" "$RELEASES/$NEW/restore"; ln -sfn "$RELEASES/$NEW" "$RELEASES/current"
+  attempt cmd_restore "$BACKUPS/20260101T000000Z-manual"
+  expect "the restore succeeds: $(cat "$HARNESS_LIB/output")" test "$result" = 0
+  expect "the running release's scripts are used" ran_sql 'OLD FENCE;'
+  rm -rf "$RELEASES/$NEW/restore"; : >"$HARNESS_LIB/calls"
+  attempt cmd_restore "$BACKUPS/20260101T000000Z-manual"
+  expect "without any it refuses" test "$result" != 0
+  expect "and names the way on" said 'restore with --as-is'
+  expect "before anything stops" refute called 'replicas=0'
+}
+
+a_fence_that_fails() {
+  installed 1
+  kc() { # The restore itself works; only the script fails.
+    printf '%s\n' "$*" >>"$HARNESS_LIB/calls"
+    case "$*" in
+      *pg_restore*|*' -f -'*) cat >/dev/null ;;
+      *'psql'*' -d harness'*) cat >/dev/null; echo refused >&2; return 1 ;;
+      *pg_dump*) printf dump ;;
+      *'get secrets -o json'*) printf '{"items":[]}' ;;
+      *'get secret harness-postgres-'*) printf login | base64 ;;
+      *'exec -i '*) cat >/dev/null ;;
+    esac
+  }
+  attempt cmd_restore "$BACKUPS/20260101T000000Z-manual"
+  expect "the restore fails" test "$result" != 0
+  expect "Harness is not started" refute called 'rendered.yaml'
+  expect "it names the way back" said "restore --as-is $(compgen -G "$BACKUPS/*-before-restore")"
+}
+
 restoring_onto_another_name() {
   installed 1
   site_set HOSTNAME other.local
@@ -114,6 +181,36 @@ an_upgrade() {
   expect "only the release starts the server" test "$(grep -o 'replicas=.' "$HARNESS_LIB/calls" | tail -n 1)" = replicas=0
   attempt cmd_upgrade "$OLD"
   expect "a release without --to is refused, not read as stable" said 'unknown option'
+}
+
+an_older_release() {
+  installed 1
+  echo 2000 >"$RELEASES/$OLD/COMMITTED_AT"
+  echo 1000 >"$RELEASES/$NEW/COMMITTED_AT"
+  attempt cmd_upgrade --to "$NEW"
+  expect "it is refused" test "$result" != 0
+  expect "with the way back" said 'sudo harness restore'
+  attempt cmd_upgrade
+  expect "a published release that moved back is nothing to do: $(cat "$HARNESS_LIB/output")" test "$result" = 0
+  expect "and it says so" said "already on $OLD"
+  rm "$RELEASES/$NEW/COMMITTED_AT"
+  attempt cmd_upgrade --to "$NEW"
+  expect "one from before releases said their age is older" test "$result" != 0
+  expect "nothing stopped" refute called 'replicas=0'
+  expect "the release stays" test "$(current_release)" = "$OLD"
+  echo 2001 >"$RELEASES/$NEW/COMMITTED_AT"
+  attempt cmd_upgrade --to "$NEW"
+  expect "a newer one is installed: $(cat "$HARNESS_LIB/output")" test "$(current_release)" = "$NEW"
+}
+
+a_server_that_cannot_be_asked() {
+  installed 0
+  sleep() { :; }
+  refuse='get pods'
+  # As uninstall asks: in a condition, where errexit is off.
+  if (stop_and_back_up before-uninstall) >/dev/null 2>&1; then expect "an unanswered question is not a stopped server" false; fi
+  expect "no backup was taken" refute called pg_dump
+  expect "the server is started again" test "$(grep -o 'replicas=.' "$HARNESS_LIB/calls" | tail -n 1)" = replicas=1
 }
 
 a_backup_without_the_keys() {
@@ -169,9 +266,15 @@ harness-mdns@my\x2dai.local.service'
 }
 
 test_case 'restoring the oldest backup keeps it' restoring_the_oldest_backup
+test_case 'a restore keeps waiting work from running again' restoring_keeps_waiting_work_from_running_again
+test_case 'a restore as it is changes nothing in the backup' restoring_as_it_is
+test_case 'a restore to a release without the scripts takes the running one'"'"'s' restoring_a_release_without_the_scripts
+test_case 'a restore whose waiting work cannot be stopped starts nothing' a_fence_that_fails
 test_case 'a restore onto a machine of another name sets up HTTPS for it' restoring_onto_another_name
 test_case 'a failed backup before an upgrade leaves the server running' a_failed_backup_before_an_upgrade
 test_case 'an upgrade backs up, applies and moves on' an_upgrade
+test_case 'an upgrade to an older release is refused' an_older_release
+test_case 'a server that cannot be asked is not taken as stopped' a_server_that_cannot_be_asked
 test_case 'a backup without the keys fails and is not kept' a_backup_without_the_keys
 test_case 'a repair that cannot apply is not reported as done' a_repair_that_cannot_apply
 test_case 'the registry named at install is kept' the_registry_named_at_install

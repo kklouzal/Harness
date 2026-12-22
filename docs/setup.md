@@ -127,13 +127,15 @@ A server restart ends process-local browser and PTY handles. Durable background 
 
 ### Restoring a database
 
+On a single machine, `sudo harness restore` does steps 1 to 3 and 5 ([Going back to a backup](install.md#going-back-to-a-backup)). Anywhere else they are the operator's.
+
 A database cannot detect wholesale rollback using only state rolled back with it, and Harness keeps no external revocation evidence, so everything in a restored database is treated as possibly stale. Ordinary upgrades and server replacement never do this; valid sessions and registrations survive those.
 
 1. Stop application writes and admissions (`kubectl -n harness scale deployment harness-server --replicas=0`, or stop the Compose `server` service). Stop device and owner-Pod work first where you can: what keeps running stays unknown.
 2. Restore the database, with the rest of the backup set in section 20.2 of the [multi-user design](design/multi-user-implementation.md#202-backups-and-restore).
-3. Run the fence and the companion reset, in either order, with the **migration role**: row-level security would hide every other owner's rows from anything else, and both scripts refuse to run under it. Both are safe to repeat.
+3. Run the fence and the companion reset, in either order, with the **migration role**: row-level security would hide every other owner's rows from anything else, and both scripts refuse to run under it. Both are safe to repeat. `PGTZ` is the instance's time zone, in which the fence finds the next run of a schedule set to a time of day; without it that one run comes at the database's.
    ```
-   psql "$MIGRATION_CONNECTION_STRING" -v ON_ERROR_STOP=1 -f scripts/restore-fence.sql
+   PGTZ=America/Denver psql "$MIGRATION_CONNECTION_STRING" -v ON_ERROR_STOP=1 -f scripts/restore-fence.sql
    psql "$MIGRATION_CONNECTION_STRING" -v ON_ERROR_STOP=1 -f scripts/companion-restore-reset.sql
    ```
 4. Reconcile accounts by hand against what happened after the backup: a role, a disablement, a recovery address or a deletion made since then is not in the restored state. Use `--recover-account` and the account routes once Harness is up; until then, keep any account in doubt disabled with `UPDATE users SET state='disabled' WHERE id=...`. A deletion made after the backup has to be requested again, since its rows are back while its files are gone. An account created after the backup is the reverse: its rows are gone and its files stay under `workspaces/users/<uuid>` and `native/<uuid>` for you to remove.
@@ -144,8 +146,8 @@ What the fence does (`harness_instance.restore_epoch` advances and `recovery_cut
 
 - Every browser session and outstanding invitation, setup or email capability ends, and every security stamp rotates, which voids reset tokens.
 - Restored `Ready` runtime rows stop being authority over any Pod.
-- Queued and running runs, tools, jobs, compactions and pending elicitations are failed with a message saying whether they ran is unknown. None is replayed. Pending wakes and provider continuations end with an autonomous epoch.
-- Cron: each recurring job skips what was due and keeps its phase. A one-shot that was due may have fired after the backup, so it moves a year out for its owner to reschedule or remove.
+- Queued and running runs, tools, jobs, compactions and pending elicitations are failed with a message saying whether they ran is unknown. None is replayed, and a message waiting behind one of them stays in its conversation as a turn that did not run. Pending wakes and provider continuations end with an autonomous epoch.
+- Cron: each recurring job skips what was due and keeps its phase, or its time on its chosen weekdays. A result with no delivery decision yet is not sent. A one-shot that was due may have fired after the backup, so it moves a year out for its owner to reschedule or remove.
 - Channels: unsent delivery fails, a send in progress becomes unknown, and every route and connection generation ends. A later redelivery from before the cutoff, or with no date, is refused even with its receipt lost to the rollback.
 
 As an independent check, the connection route refuses a leaf whose serial is absent from the issuance records, which catches a device newer than the restored database, and reports `registration_required`. See [Native companion](companion.md).
