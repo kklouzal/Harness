@@ -105,6 +105,25 @@ test('a stream sends the session context, delivers named events, and reconnects 
   assert.equal(requests[1]!.signal.aborted, true)
 })
 
+test('a connection that went silent without closing is replaced; a quiet one that still sends comments is kept', async () => {
+  const silent = stream(), quiet = stream()
+  const { transport, requests } = fixture([(signal) => silent.following(signal), (signal) => quiet.following(signal)])
+  transport.bind(alice)
+  const lifecycle: string[] = []
+  const stop = openReconnectingEventSource(
+    sessionEventSource('/api/notifications/events/v2', transport, { checkMilliseconds: 40, checks: 3 }),
+    () => undefined, () => lifecycle.push('open'), () => { lifecycle.push('disconnect') }, backoff)
+  await until(() => lifecycle.length === 3)
+  assert.deepEqual(lifecycle, ['open', 'disconnect', 'open'])
+  assert.equal(requests[0]!.signal.aborted, true)
+  for (let beat = 0; beat < 20; beat += 1) {
+    quiet.send(': heartbeat\n\n')
+    await new Promise((resolve) => setTimeout(resolve, 15))
+  }
+  assert.deepEqual(lifecycle, ['open', 'disconnect', 'open'])
+  stop()
+})
+
 test('an old stream never reconnects under whoever is signed in now', async () => {
   const first = stream()
   const { transport, requests } = fixture([() => first.response])

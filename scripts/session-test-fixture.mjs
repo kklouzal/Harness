@@ -67,9 +67,12 @@ export function installFetchEventStreams() {
     const end = (failure) => {
       if (ended) return
       ended = true
+      clearInterval(heartbeat)
       close()
       control.error(failure)
     }
+    // As the server does on every quiet stream; the page replaces a connection that stays silent.
+    const heartbeat = setInterval(() => control.enqueue(encoder.encode(': heartbeat\n\n')), 15_000)
     source.dispatchEvent = (event) => {
       if (!ended && event instanceof MessageEvent) control.enqueue(encoder.encode(`event: ${event.type}\n${String(event.data).split('\n').map((line) => `data: ${line}`).join('\n')}\n\n`))
       return true
