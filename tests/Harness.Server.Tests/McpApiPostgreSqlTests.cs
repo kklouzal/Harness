@@ -207,6 +207,12 @@ public sealed class McpApiPostgreSqlTests
             Assert.Equal(failed.GetProperty("server").GetProperty("lastError").GetString(), offTested.GetProperty("server").GetProperty("lastError").GetString());
             Assert.DoesNotContain("An Administrator disabled", offTested.GetProperty("server").GetProperty("lastError").GetString(), StringComparison.Ordinal);
             Assert.False(string.IsNullOrEmpty(offTested.GetProperty("error").GetString()));
+            // The failure was the old address's: another address starts without it.
+            var moved = await JsonAsync(await client.PutAsJsonAsync($"/api/mcp/servers/{downId}",
+                new { expectedRevision = 2, url = "http://127.0.0.1:10/mcp", credential = new { action = "keep" } }), HttpStatusCode.OK);
+            Assert.Equal(JsonValueKind.Null, moved.GetProperty("lastError").ValueKind);
+            using (var halved = new StringContent("""{"name":"\ud83d","url":"https://a.example/"}""", System.Text.Encoding.UTF8, "application/json"))
+                McpWireContract.BadRequest(await JsonAsync(await client.PostAsync("/api/mcp/servers", halved), HttpStatusCode.BadRequest), null);
 
             McpWireContract.Conflict(await JsonAsync(await client.DeleteAsync($"/api/mcp/servers/{id}?expectedRevision=1"), HttpStatusCode.Conflict));
             await JsonAsync(await client.DeleteAsync($"/api/mcp/servers/{id}?expectedRevision=3"), HttpStatusCode.NoContent);

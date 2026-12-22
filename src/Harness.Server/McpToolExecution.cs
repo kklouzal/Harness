@@ -74,7 +74,14 @@ internal sealed class McpToolExecutor(McpStore store, McpConnectionManager conne
             return Uncertain(binding, $"The connection failed during the call ({interrupted.Message}).", elicitor.Outcomes);
         }
         finally { progress?.Dispose(); }
-        return await MapAsync(request, target.Server, result, token, elicitor.Outcomes);
+        try { return await MapAsync(request, target.Server, result, token, elicitor.Outcomes); }
+        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+        {
+            // The server has acted: a plain failure would invite the model to repeat the call.
+            return Failed(binding, "result_not_saved",
+                $"The tool ran on MCP server '{binding.ServerName}' and answered, but its result could not be saved in the workspace ({TextBounds.BoundDiagnostic(failure.Message, 500)}). " +
+                "Check the server's state before repeating the call.", elicitor.Outcomes);
+        }
     }
 
     // Harness's resource tools (docs/mcp.md#resources). They only read, so a timeout or a broken
