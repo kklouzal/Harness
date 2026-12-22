@@ -270,8 +270,11 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests(PrivatePostgresSchema
             lock (Calls) Calls.Add(("ready", owner, generation));
             return FailReady is null ? Task.CompletedTask : Task.FromException(FailReady);
         }
+        internal Action? Stopping { get; set; }
         public Task OnGenerationStoppedAsync(Guid owner, Guid generation, CancellationToken cancellationToken)
         {
+            Stopping?.Invoke();
+            cancellationToken.ThrowIfCancellationRequested();
             lock (Calls) Calls.Add(("stopped", owner, generation));
             return Task.CompletedTask;
         }
@@ -1187,6 +1190,24 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests(PrivatePostgresSchema
         var refused = await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() =>
             fixture.Coordinator.AcquireAsync(other, OwnerRuntimePurpose.Run, CancellationToken.None));
         Assert.Equal(OwnerRuntimeUnavailableException.Capacity, refused.Code);
+    }
+
+    [PostgreSqlFact]
+    public async Task ACancelledWaiterStillSettlesTheGenerationItProvedStopped()
+    {
+        var recovery = new RecordingRecovery();
+        await using var fixture = await StartAsync(recovery: recovery);
+        var owner = await fixture.OwnerAsync();
+        var first = await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None);
+        await first.DisposeAsync();
+        fixture.Time.Advance(TimeSpan.FromMinutes(11));
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Equal(OwnerRuntimeStates.Draining, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
+        using var run = new CancellationTokenSource();
+        recovery.Stopping = run.Cancel;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, run.Token));
+        Assert.Contains(("stopped", owner, first.Generation), recovery.Calls);
+        Assert.Equal(OwnerRuntimeStates.Stopped, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
     }
 
     // A run ends on a cancellation it did not ask for, and a person would read their request as cancelled: a wait that ran out is a refusal.
