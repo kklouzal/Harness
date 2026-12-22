@@ -896,6 +896,13 @@ try {
       await page.getByRole('button', { name: 'Save host' }).click()
       await page.getByText('Host saved.').waitFor()
       assert.equal(s.writes.at(-1).body.expectedRevision, 2)
+      // The outcome was for the address it used: a host saved with another address has not been tested.
+      await outcome.waitFor()
+      await page.locator('.ssh-host-form').getByLabel('Address').fill('172.16.8.9')
+      await page.getByRole('button', { name: 'Save host' }).click()
+      await outcome.waitFor({ state: 'detached' })
+      await page.getByText('Host saved.').waitFor()
+      assert.equal(s.writes.at(-1).body.address, '172.16.8.9')
       await context.close()
       assert.deepEqual(s.errors, [])
     })

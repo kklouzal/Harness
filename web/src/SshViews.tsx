@@ -714,7 +714,8 @@ function SshHostDetails({ host, keys, available, request, state, select, setDirt
         {host.tags.length > 0 && <div><dt>Tags</dt><dd>{host.tags.join(', ')}</dd></div>}
       </dl>
     </section>
-    <SshTest available={available} host={host} key={host.id} request={request} select={select} sshKey={key} state={state} />
+    {/* What a test found holds for the address and key it used. */}
+    <SshTest available={available} host={host} key={`${host.id} ${sshHostTarget(host)} ${host.keyId}`} request={request} select={select} sshKey={key} state={state} />
     {error && <div className="error" role="alert"><span>{error.message}</span>{error.conflict && <ConfirmButton disabled={reloading || deleting || updating}
       message="Reload the host settings and discard your unsaved changes?" confirmLabel="Confirm host reload" onConfirm={() => void reloadForm()}>Reload</ConfirmButton>}</div>}
     {saved && <p className="workspace-success" role="status">{saved}</p>}
