@@ -42,22 +42,22 @@ internal sealed partial class ShellWord
     internal static readonly ShellWord RuntimeArgument = new([new("", false, true)], "{}");
 
     /// <summary>This word with each <paramref name="token"/> replaced by input known only at run time.</summary>
-    internal ShellWord WithInput(string token)
+    internal ShellWord WithInput(System.Text.RegularExpressions.Regex token)
     {
-        if (Literal == token) return RuntimeArgument;
+        if (Literal is { Length: > 0 } whole && token.Match(whole) is { Success: true, Index: 0 } match && match.Length == whole.Length) return RuntimeArgument;
         var parts = new List<ShellWordPart>();
         // A literal word is read whole: the grammar splits {}.bak into several parts.
         IReadOnlyList<ShellWordPart> source = Literal is { } literal ? [new(literal, true, false)] : Parts;
         foreach (var part in source)
         {
-            var pieces = part.Dynamic ? [part.Text] : part.Text.Split(token);
+            var pieces = part.Dynamic ? [part.Text] : token.Split(part.Text);
             for (var index = 0; index < pieces.Length; index++)
             {
                 if (index > 0) parts.Add(new("", true, true));
                 parts.Add(part with { Text = pieces[index] });
             }
         }
-        return parts.Count == source.Count ? this : new(parts, Source) { CodeWithInput = Literal?.Replace(token, "\"$@\"", StringComparison.Ordinal) };
+        return parts.Count == source.Count ? this : new(parts, Source) { CodeWithInput = Literal is { } text ? token.Replace(text, "\"$$@\"") : null };
     }
 
     internal IReadOnlyList<ShellWordPart> Parts { get; }
@@ -956,8 +956,8 @@ internal sealed partial class BashCommandAnalyzer
         Emit(scope, argv, source);
         var name = argv[0];
         // An unquoted glob or brace in the command name expands (pathname/brace expansion) before the
-        // command runs, so the real program cannot be read; treat it as opaque rather than as a literal.
-        if (name.HasUnquotedGlobOrBrace)
+        // command runs, so the real program cannot be read; treat it as opaque rather than as a literal. A lone [ is test.
+        if (name.HasUnquotedGlobOrBrace && name.Literal != "[")
         {
             Opaque(scope, "command name with a glob or brace", source,
                 $"The command name '{name.Source}' contains an unquoted glob or brace that bash expands before running, so the program that runs cannot be checked against the shell and path rules. Write the command name literally.");
@@ -1009,6 +1009,10 @@ internal sealed partial class BashCommandAnalyzer
                 return;
             case "builtin" or "nohup" or "setsid" or "unbuffer" or "chronic":
                 Continue(scope, SkipOptions(arguments, []), source);
+                return;
+            // time and ! take a whole command, also one that starts with a keyword; the grammar reads that as words.
+            case "!" or "if" or "then" or "elif" or "else" or "while" or "until" or "do":
+                Continue(scope, arguments, source);
                 return;
             case "exec":
                 Continue(scope, SkipOptions(arguments, ["-a"]), source);
@@ -1329,7 +1333,8 @@ internal sealed partial class BashCommandAnalyzer
     /// Reads options as getopt_long does, so an option's value is never taken for the command it precedes (the fail-open
     /// this guards). <paramref name="valued"/> lists the options that take a value, short (<c>-s</c>) and long
     /// (<c>--signal</c>): the rest of the word or, when nothing is attached, the next word. A short option listed with
-    /// <c>?</c> (<c>-i?</c>) takes only an attached value; an optional long one (<c>--replace[=R]</c>) is not listed.
+    /// <c>?</c> (<c>-i?</c>) takes only an attached value; an optional long one (<c>--replace[=R]</c>) is not listed. A long
+    /// option without a value is listed with <c>!</c> (<c>--tag!</c>) when a listed one (<c>--tagstring</c>) starts with it.
     /// Reading stops at the first operand, or with <paramref name="permute"/> at <c>--</c>.
     /// </summary>
     private static List<CommandOption> ReadOptions(IReadOnlyList<ShellWord> arguments, string[] valued, out ShellWord[] operands,
@@ -1362,15 +1367,11 @@ internal sealed partial class BashCommandAnalyzer
                 var name = equals >= 0 ? text[..equals] : text;
                 // GNU getopt_long also accepts an unambiguous prefix (--sig for --signal).
                 var option = valued.Contains(name, StringComparer.Ordinal) || name.Length == 2 ? name
+                    : valued.Contains(name + "!", StringComparer.Ordinal) ? null
                     : valued.FirstOrDefault(candidate => candidate.StartsWith(name, StringComparison.Ordinal));
                 var value = equals >= 0 ? Tail(word, equals + 1)
                     : option is not null && word.IsLiteral && index < arguments.Count ? arguments[index++] : null;
                 options.Add(new(option ?? name, value, index));
-                continue;
-            }
-            if (text.Length > 1 && char.IsAsciiDigit(text[1])) // nice -10
-            {
-                options.Add(new(text, null, index));
                 continue;
             }
             for (var position = 1; position < text.Length; position++)
@@ -1417,14 +1418,23 @@ internal sealed partial class BashCommandAnalyzer
         var options = ReadOptions(arguments, ["-u", "--unset", "-C", "--chdir", "-S", "--split-string", "-a", "--argv0"], out var rest);
         if (options.FirstOrDefault(option => option.Name is "-S" or "--split-string") is { Value: { } code } split)
         {
-            // env splits the string into words and runs them with the words that follow it.
-            AnalyzeCode(scope, [code, .. arguments.Skip(split.Next)], source, "env -S",
+            // env splits the string into words, at \_ too, and runs them with the words that follow it.
+            if (code.Literal is { } text) code = ShellWord.FromLiteral(EnvEscape().Replace(text, escape => escape.Value == "\\_" ? " " : escape.Value));
+            AnalyzeCode(scope, [code, .. arguments.Skip(split.Next).Select(QuotedCode)], source, "env -S",
                 "Run the command directly instead of through env -S.");
             return;
         }
         if (rest is [{ Literal: "-" }, ..]) rest = rest[1..]; // the older spelling of -i
         Continue(scope, SkipAssignments(scope, rest, source), source);
     }
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"\\.", System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
+    private static partial System.Text.RegularExpressions.Regex EnvEscape();
+
+    /// <summary>A word that stays one word in the code it is added to (<c>env -S sh -c 'git push'</c>).</summary>
+    private static ShellWord QuotedCode(ShellWord word) =>
+        word.CodeWithInput is null && (word.Resolved is [var known] ? known : word).Literal is { } text
+            ? ShellWord.FromLiteral("'" + text.Replace("'", "'\\''", StringComparison.Ordinal) + "'") : word;
 
     private void UnwrapSudo(Scope scope, IReadOnlyList<ShellWord> arguments, string source)
     {
@@ -1434,7 +1444,7 @@ internal sealed partial class BashCommandAnalyzer
         rest = SkipAssignments(scope, rest, source);
         if (!options.Any(option => option.Name is "-s" or "--shell" or "-i" or "--login")) Continue(scope, rest, source);
         else if (rest.Length > 0)
-            AnalyzeCode(scope, rest, source, "sudo -s/-i command", "Run the command without sudo's shell option.");
+            AnalyzeCode(scope, [rest[0], .. rest.Skip(1).Select(QuotedCode)], source, "sudo -s/-i command", "Run the command without sudo's shell option.");
         else InspectShellInput(scope, "sh", source);
     }
 
@@ -1453,7 +1463,7 @@ internal sealed partial class BashCommandAnalyzer
         }
         // Every other form starts the target user's shell: with a command string, or with the words after the user name.
         var options = ReadOptions(arguments, valued, out var operands, permute: true);
-        if (options.FirstOrDefault(option => option.Name is "-c" or "--command" or "-C" or "--session-command").Value is { } code)
+        if (options.LastOrDefault(option => option.Name is "-c" or "--command" or "-C" or "--session-command").Value is { } code)
             AnalyzeCode(scope, [code], source, $"{command} -c command",
                 $"Pass the command to {command} as separate words after '--' instead of a -c string.");
         else
@@ -1477,7 +1487,7 @@ internal sealed partial class BashCommandAnalyzer
         var options = ReadOptions(arguments,
             ["-c", "--command", "-I", "--log-in", "-O", "--log-out", "-B", "--log-io", "-T", "--log-timing", "-t?", "-m",
              "--logging-format", "-E", "--echo", "-o", "--output-limit"], out _, permute: true);
-        if (options.FirstOrDefault(option => option.Name is "-c" or "--command").Value is { } code)
+        if (options.LastOrDefault(option => option.Name is "-c" or "--command").Value is { } code)
             AnalyzeCode(scope, [code], source, "script -c command",
                 "Pass the command to script with -c as a literal string.");
         else InspectShellInput(scope, "sh", source);
@@ -1485,11 +1495,19 @@ internal sealed partial class BashCommandAnalyzer
 
     private void UnwrapParallel(Scope scope, IReadOnlyList<ShellWord> arguments, string source)
     {
-        var rest = SkipOptions(arguments,
-            ["-a", "--arg-file", "--basefile", "--block", "-C", "--colsep", "-d", "--delimiter", "--delay", "-E", "--env", "--halt", "-I",
-             "-j", "--jobs", "--joblog", "-L", "--load", "--memfree", "-n", "--max-args", "-N", "--max-replace-args", "--nice", "-P",
-             "--max-procs", "--recend", "--recstart", "--results", "--retries", "--return", "-s", "--max-chars", "-S", "--sshlogin",
-             "--slf", "--sshloginfile", "--tagstring", "--tempdir", "--timeout", "--tmpdir", "--wd", "--workdir"]);
+        var options = ReadOptions(arguments,
+            ["-a", "--arg-file", "--arg-file-sep", "--arg-sep", "--basefile", "--bf", "--bin", "--block", "--block-timeout", "-C", "--colsep",
+             "--compress!", "--compress-program", "--ctag!", "--ctagstring", "-d", "--decompress-program", "--delimiter", "--delay", "-E",
+             "--env", "--filter", "--group!", "--group-by", "--halt", "--header", "-I", "--id", "-j", "-J", "--jobs", "--joblog", "-L",
+             "--limit", "--load", "--memfree", "--memsuspend", "-n", "--max-args", "-N", "--max-replace-args", "--nice", "-P",
+             "--max-procs", "--parens", "--process-slot-var", "--profile", "--recend", "--recstart", "--results", "--retries", "--return",
+             "--rpl", "--rsync-opts", "-s", "--max-chars", "-S", "--semaphore!", "--semaphore-name", "--semaphorename", "--semaphore-timeout", "--semaphoretimeout", "--shard",
+             "--sql-and-worker", "--sqlmaster", "--sqlworker", "--ssh", "--sshdelay", "--sshlogin", "--slf", "--sshloginfile", "--st",
+             "--tag!", "--tagstring", "--tempdir", "--template", "--term-seq", "--termseq", "--tf", "--timeout", "--tmpdir", "--tmpl", "--total-jobs",
+             "--transfer!", "--transferfile", "--trc", "--trim", "-U", "--wd", "-W", "--workdir"], out var rest);
+        var token = options.LastOrDefault(option => option.Name == "-I").Value?.Literal is { Length: > 0 } named
+            ? new System.Text.RegularExpressions.Regex(ParallelInput() + "|" + System.Text.RegularExpressions.Regex.Escape(named))
+            : ParallelInput();
         // The command template ends at the first ':::'/'::::' argument source; parallel appends input.
         var template = rest.TakeWhile(word => word.Literal is not (":::" or "::::" or ":::+" or "::::+")).ToArray();
         if (template.Length == 0)
@@ -1497,13 +1515,17 @@ internal sealed partial class BashCommandAnalyzer
                 "Give parallel a literal command before its input, so the commands it runs can be checked.");
         // One word is the whole command line, which parallel runs through a shell.
         else if (template is [{ Literal: { } line }] && line.AsSpan().IndexOfAny(" \t\n;|&") >= 0)
-            AnalyzeCode(scope, [ShellWord.FromLiteral(template[0].WithInput("{}").CodeWithInput ?? line + " \"$@\"")], source, "parallel command",
+            AnalyzeCode(scope, [ShellWord.FromLiteral(template[0].WithInput(token).CodeWithInput ?? line + " \"$@\"")], source, "parallel command",
                 "Write parallel's command literally.");
-        else Continue(scope with { RuntimeInput = true }, AppendInput(template, "{}"), source);
+        else Continue(scope with { RuntimeInput = true }, AppendInput(template, token), source);
     }
 
+    // {}, {.}, {2}, {/.}, {name}, {= perl =}: what parallel replaces with its input.
+    [System.Text.RegularExpressions.GeneratedRegex(@"\{(?:=[^{}]*=|[^{}\s]*)\}", System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
+    private static partial System.Text.RegularExpressions.Regex ParallelInput();
+
     /// <summary>A command with run-time input in the places marked by <paramref name="token"/>, or after its last word.</summary>
-    private static ShellWord[] AppendInput(ShellWord[] command, string token)
+    private static ShellWord[] AppendInput(ShellWord[] command, System.Text.RegularExpressions.Regex token)
     {
         var placed = command.Select(word => word.WithInput(token)).ToArray();
         return placed.Zip(command).Any(pair => !ReferenceEquals(pair.First, pair.Second)) ? placed : [.. command, ShellWord.RuntimeArgument];
@@ -1517,9 +1539,18 @@ internal sealed partial class BashCommandAnalyzer
         // xargs appends input words, and -I substitutes them, at run time.
         var argv = rest.Length == 0 ? [ShellWord.FromLiteral("echo")] : rest;
         var replacement = options.LastOrDefault(option => option.Name is "-I" or "-i" or "--replace");
-        Continue(scope, replacement.Name is null ? [.. argv, ShellWord.RuntimeArgument]
-            : argv.Select(word => word.WithInput(replacement.Value is null ? "{}" : replacement.Value.Literal ?? "")).ToArray(), source);
+        if (replacement.Name is null)
+        {
+            Continue(scope, [.. argv, ShellWord.RuntimeArgument], source);
+            return;
+        }
+        var token = replacement.Value is null ? FindInput()
+            : replacement.Value.Literal is { Length: > 0 } text ? new System.Text.RegularExpressions.Regex(System.Text.RegularExpressions.Regex.Escape(text)) : null;
+        Continue(scope, token is null ? argv : argv.Select(word => word.WithInput(token)).ToArray(), source);
     }
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"\{\}")]
+    private static partial System.Text.RegularExpressions.Regex FindInput();
 
     private void InspectFind(Scope scope, IReadOnlyList<ShellWord> arguments, string source)
     {
@@ -1548,7 +1579,7 @@ internal sealed partial class BashCommandAnalyzer
                 {
                     var current = arguments[index];
                     if (current.Literal is ";" or "+") break;
-                    argv.Add(current.WithInput("{}"));
+                    argv.Add(current.WithInput(FindInput()));
                 }
                 Continue(scope, argv, source);
             }
@@ -1635,14 +1666,15 @@ internal sealed partial class BashCommandAnalyzer
                 continue;
             }
             var flags = literal.AsSpan(1);
-            if (literal[0] == '-' && flags.Contains('c')) commandString = true;
-            if (literal[0] == '-' && flags.Contains('s')) readStdin = true;
+            // Bash reads +c, +s and +l like -c, -s and -l.
+            commandString |= flags.Contains('c');
+            readStdin |= flags.Contains('s');
             interactive |= literal[0] == '-' && flags.Contains('i');
-            login |= literal[0] == '-' && flags.Contains('l');
-            // -o/-O (and +o/+O) take the next word as an option name.
-            var named = flags.ContainsAny("oO");
-            if (named && index + 1 < arguments.Count) SetShellOption(scope.State, arguments[index + 1].Literal);
-            index += named ? 2 : 1;
+            login |= flags.Contains('l');
+            index++;
+            // Each o and O (also after +) takes one of the next words as an option name.
+            foreach (var flag in flags)
+                if (flag is 'o' or 'O' && index < arguments.Count) SetShellOption(scope.State, arguments[index++].Literal);
         }
         // An interactive shell expands aliases by default, so an alias defined and used in its own
         // code (bash -i -c '…') rewrites a later command's name just as `shopt -s expand_aliases` does. The other shells

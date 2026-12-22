@@ -821,6 +821,20 @@ public sealed class BashCommandAnalysisTests
     [InlineData("xargs --max-lines git push")]
     [InlineData("parallel --joblog f git push ::: a")]
     [InlineData("find . -exec sh -c 'git push {}' \\;")]
+    [InlineData("parallel --tag git push ::: a")]
+    [InlineData("parallel --header : git push ::: a")]
+    [InlineData("env -S sh -c 'git push'")]
+    [InlineData("env -S 'git\\_push'")]
+    [InlineData("sudo -s sh -c 'git push'")]
+    [InlineData("su root -c true -c 'git push'")]
+    [InlineData("script -c true -c 'git push' log")]
+    [InlineData("xargs -0n 1 git push")]
+    [InlineData("xargs -0I {} git push {}")]
+    [InlineData("bash -oO posix extglob -c 'git push'")]
+    [InlineData("bash +c 'git push'")]
+    [InlineData("! ! git push")]
+    [InlineData("time ! git push")]
+    [InlineData("time if [ -f x ]; then git push; fi")]
     public void OptionFormsInputsAndDirectoriesDoNotHideTheRealCommand(string command)
     {
         var analysis = Analyze(command, PushScripts);
