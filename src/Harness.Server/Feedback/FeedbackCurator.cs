@@ -418,7 +418,7 @@ internal sealed class FeedbackCurator(
         return text.ToString();
     }
 
-    private static string Clip(string text, int maximum) => text.Length <= maximum ? text : text[..maximum] + "…";
+    private static string Clip(string text, int maximum) => text.Length <= maximum ? text : TextBounds.Truncate(text, maximum) + "…";
 
     // ---- Embeddings --------------------------------------------------------------------------------------------------
 
@@ -593,17 +593,13 @@ internal sealed class FeedbackCurator(
             }
             messages.Add(HarnessMessage.Assistant(string.IsNullOrWhiteSpace(result.AssistantContent) ? null : result.AssistantContent, result.ToolCalls,
                 replay ? result.ReasoningContent : null));
-            T? submitted = default;
-            var accepted = false;
             foreach (var toolCall in result.ToolCalls)
             {
-                if (toolCall.Name == submit.Name && !accepted && tools.Contains(submit))
+                if (toolCall.Name == submit.Name && tools.Contains(submit))
                 {
                     try
                     {
-                        submitted = parse(toolCall.ArgumentsJson);
-                        accepted = true;
-                        messages.Add(HarnessMessage.ToolResult(toolCall.CallId, ModelInputJson.Serialize(new { status = "accepted" })));
+                        return parse(toolCall.ArgumentsJson);
                     }
                     catch (FeedbackCurationOutput.Rejected rejected)
                     {
@@ -619,7 +615,6 @@ internal sealed class FeedbackCurator(
                 var (content, image) = await ExecuteToolAsync(call, toolCall, tools, cancellationToken);
                 messages.Add(HarnessMessage.ToolResult(toolCall.CallId, content, image));
             }
-            if (accepted) return submitted!;
         }
         throw new FeedbackCuratorException($"The model did not submit a valid result within {call.Budget.Steps} steps.");
     }
