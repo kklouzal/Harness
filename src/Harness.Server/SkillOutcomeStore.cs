@@ -43,10 +43,8 @@ internal sealed record SkillUsage(Guid SkillId, int Revision, SkillTrigger Trigg
 /// curator's state and events. Writes from multi-user channel conversations are ignored unless their binding allows
 /// memory lookups (the memory rule: no learning effects from other people's channels).
 /// </summary>
-internal sealed class SkillOutcomeStore(string connectionString, TimeProvider? timeProvider = null)
+internal sealed class SkillOutcomeStore(string connectionString)
 {
-    private readonly TimeProvider _clock = timeProvider ?? TimeProvider.System;
-
     internal SkillOutcomeStore(IConfiguration configuration) : this(configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing."))
     { }
@@ -577,6 +575,4 @@ internal sealed class SkillOutcomeStore(string connectionString, TimeProvider? t
         catch (JsonException) { return null; }
     }
     private static readonly JsonSerializerOptions SignatureJson = new(JsonSerializerDefaults.Web);
-
-    internal DateTimeOffset Now => _clock.GetUtcNow();
 }
