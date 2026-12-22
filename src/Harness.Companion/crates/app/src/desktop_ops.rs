@@ -566,7 +566,7 @@ impl DesktopManager {
             }
             Self::check_owner(&mut inner, desktop_session_id, binding)?;
         }
-        self.end_ownership("Released.", false);
+        self.end_ownership_if("Released.", false, |owner| owner.id == desktop_session_id);
         Ok(())
     }
 
@@ -879,9 +879,15 @@ impl DesktopManager {
     /// Ends the current ownership: cancels its input, releases what it holds, invalidates its frames
     /// and stops frame acquisition before anyone else can own the desktop (spec 14.1).
     pub fn end_ownership(&self, reason: &str, notify: bool) {
+        self.end_ownership_if(reason, notify, |_| true);
+    }
+
+    /// Asked under the lock the owner is taken under: since the caller looked, it may have renewed its lease or
+    /// given way to another conversation.
+    fn end_ownership_if(&self, reason: &str, notify: bool, ends: impl Fn(&Owner) -> bool) {
         let (owner, recording) = {
             let mut inner = self.inner.lock().expect("desktop lock");
-            let owner = inner.owner.take();
+            let owner = inner.owner.take_if(|owner| ends(owner));
             let recording = match (&owner, inner.recording.as_ref()) {
                 (Some(o), Some(r)) if r.owner_id == o.id => inner.recording.take(),
                 _ => None,
@@ -945,7 +951,7 @@ impl DesktopManager {
             release_held(input, expired_hold.iter());
         }
         if lease_expired {
-            self.end_ownership("The desktop lease expired.", true);
+            self.end_ownership_if("The desktop lease expired.", true, |owner| Instant::now() >= owner.lease_until);
         }
         self.poll_recording();
         if !check_readiness {
