@@ -5848,10 +5848,12 @@ test('leaving the room ends a reply that is still waiting for dead air or behind
   const seen = []
   let entered
   const waiting = new Promise(resolve => { entered = resolve })
-  // The room never falls quiet and the time limit never comes: only the departure can end the wait.
+  // The room never falls quiet: without the departure the wait lasts to its time limit.
+  let clock = 0
+  const sleep = ms => { clock += ms; return new Promise(resolve => setImmediate(resolve)) }
   const handle = async (command, received) => {
     if (command.type !== 'voice_play') { seen.push(command.type); return }
-    seen.push(await waitForVoiceDeadAir({ now: () => 0, speaking: () => true, sleep: () => new Promise(resolve => setImmediate(resolve)),
+    seen.push(await waitForVoiceDeadAir({ now: () => clock, speaking: () => true, sleep,
       isCurrent: () => { entered(); return !interlock.departedSince(received.departureMark) } }))
   }
   const plays = [enqueueVoiceMedia(queue, interlock, { type: 'voice_play' }, handle),
