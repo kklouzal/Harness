@@ -585,6 +585,7 @@ async function route(state, request) {
     { name: 'btw', description: 'Ask a side question without adding it to the conversation.', argumentHint: '<question>', source: 'builtin',
       kind: 'control', aliases: [], path: null, mcp: null },
     { name: 'undo', description: 'Undo the last turn’s file changes.', argumentHint: null, source: 'builtin', kind: 'control', aliases: [], path: null, mcp: null },
+    { name: 'think', description: 'Show or select the thinking level.', argumentHint: '[level|default]', source: 'builtin', kind: 'control', aliases: [], path: null, mcp: null },
   ], diagnostics: [] })
 
   // The conversation's own settled deletion (the rail's Delete, and a project deleted with its conversations).
@@ -614,6 +615,10 @@ async function route(state, request) {
     if (tail === 'commands' && method === 'POST') {
       body()
       await state.commandGate
+      if (state.commandRefusal) return json({ error: state.commandRefusal }, 409)
+      if (request.postDataJSON().name === 'think') return json({ command: 'think', outcome: 'reply', disposition: 'command_thinking_selected', tone: 'success',
+        message: 'Thinking set to high.', turn: null,
+        conversation: { ...Object.values(state.agentConversations).flat().find(item => item.id === id), reasoningEffort: 'high' } })
       return json({ command: 'btw', outcome: 'reply', disposition: 'side_answer', tone: 'info', conversation: null, turn: null,
         message: 'The rail lists **projects** first.\n\n<img src="x" onerror="window.__sideAnswerInjected = true">' })
     }
@@ -2102,6 +2107,46 @@ try {
       assert.match(edits[0].requestId, /^[0-9a-f-]{36}$/)
       assert.equal(await composer.inputValue(), 'an unsent draft', 'the draft the edit replaced comes back')
       assert.equal(state.bodies.some(item => item.path === `/api/conversations/${c1}/turns`), false, 'an edit is not a plain turn')
+    })
+    await check('a command that fails after a switch to another conversation says so when its conversation is shown again', async () => {
+      const gate = Promise.withResolvers()
+      state.commandGate = gate.promise
+      state.commandRefusal = 'The side question could not be asked.'
+      const composer = page.locator('#message')
+      const row = title => page.locator('.project-rail .coding-row', { hasText: title })
+      await composer.fill('/btw is this lost?')
+      await page.keyboard.press('Enter')
+      await page.locator('.slash-command-notice').getByText('Running /btw…').waitFor()
+      await row('Explore the parser').click()
+      await page.locator('#messages-title', { hasText: 'Explore the parser' }).waitFor()
+      const answered = page.waitForResponse(response => response.url().endsWith(`/api/conversations/${c1}/commands`))
+      gate.resolve()
+      await answered
+      await row('Add the coding UI').click()
+      await page.locator('.slash-command-notice.error').getByText('The side question could not be asked.').waitFor()
+      assert.equal(await composer.inputValue(), '/btw is this lost?', 'the refused command stays in the box')
+    })
+    await check('a selection command that ends after a switch leaves the shown conversation its context measurement', async () => {
+      const gate = Promise.withResolvers()
+      state.commandGate = gate.promise
+      state.commandRefusal = null
+      const composer = page.locator('#message')
+      const row = title => page.locator('.project-rail .coding-row', { hasText: title })
+      const status = page.locator('#message-queue-status .composer-status-text')
+      await composer.fill('/think high')
+      await page.keyboard.press('Enter')
+      await page.locator('.slash-command-notice').getByText('Running /think…').waitFor()
+      await row('Explore the parser').click()
+      await page.locator('#messages-title', { hasText: 'Explore the parser' }).waitFor()
+      await status.getByText('100 / 262,144').waitFor()
+      const answered = page.waitForResponse(response => response.url().endsWith(`/api/conversations/${c1}/commands`))
+      gate.resolve()
+      await (await answered).finished()
+      await page.waitForTimeout(300)
+      assert.match(await status.textContent(), /100 \/ 262,144/)
+      await row('Add the coding UI').click()
+      await page.locator('.slash-command-notice').getByText('Thinking set to high.').waitFor()
+      assert.equal(await composer.inputValue(), '', 'the accepted command left the box')
     })
     await check('no unexpected requests or page errors (issues and side answers)', () => assert.deepEqual(state.errors, []))
     await context.close()

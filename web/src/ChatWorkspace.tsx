@@ -2868,6 +2868,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     const explicitNavigationGeneration = explicitNavigationGenerationRef.current
     const label = `/${invocation.name}`
     let notice: CommandNotice | null = null
+    // After a switch to another conversation the problem waits with this one's command results.
+    const reportProblem = (text: string) => {
+      if (selectedConversationIdRef.current === conversationId) setChannelError('mutation', text, { conversationId })
+      else notice = { conversationId, tone: 'error', text, pending: false }
+    }
     // Acceptance consumes the submitted draft, not text typed while the command ran.
     const consumeDraft = () => setComposerDrafts((current) => composerDraft(current, conversationId) === content
       ? setComposerDraft(current, conversationId, '')
@@ -2884,8 +2889,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       consumeDraft()
       let result: CommandResult
       try { result = decodeCommandResult(value) } catch {
-        if (selectedConversationIdRef.current === conversationId)
-          setChannelError('mutation', `${label} was accepted, but the server returned an invalid result. Reload Harness to see its effect; do not run it again.`, { conversationId })
+        reportProblem(`${label} was accepted, but the server returned an invalid result. Reload Harness to see its effect; do not run it again.`)
         return
       }
       if (result.conversation?.id === conversationId) applyConversationProviderSelection(conversationId, result.conversation)
@@ -2903,10 +2907,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       // Cancelled by the user: the draft stays for another try. A command the server had already finished keeps its effect.
       if (controller.signal.aborted) notice = { conversationId, tone: 'info', pending: false,
         text: `${label} was cancelled. If it had already finished on the server, its effect stays.` }
-      else if (selectedConversationIdRef.current === conversationId)
-        setChannelError('mutation', reason instanceof AcknowledgedResponseError
-          ? `${label} was accepted, but its response could not be read. Reload Harness to see its effect; do not run it again.`
-          : reason instanceof Error ? reason.message : `${label} could not be run.`, { conversationId })
+      else reportProblem(reason instanceof AcknowledgedResponseError
+        ? `${label} was accepted, but its response could not be read. Reload Harness to see its effect; do not run it again.`
+        : reason instanceof Error ? reason.message : `${label} could not be run.`)
     } finally {
       commandSubmissionsRef.current.delete(conversationId)
       setCommandNotice(conversationId, (current) => current?.pending ? notice : current)
@@ -2953,16 +2956,13 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     if (!conversationId || selectionInFlight() || conversationContextEmpty || clearingContext || manualCompacting || activeRun || pendingCompaction || queueBlocksIdleActions) return
     setClearingContext(true)
     setChannelError('mutation', null)
+    // Success needs nothing here: the durable-state event reloads the compaction projection. Keeping the
+    // transcript intact is intentional; only its model-visible boundary moves.
     void api<{ status: string }>(
       `/api/conversations/${encodeURIComponent(conversationId)}/context-reset`,
       { method: 'POST' },
-    ).then(() => {
-      if (selectedConversationIdRef.current !== conversationId) return
-      // The durable-state event reloads the compaction projection. Keeping the
-      // transcript intact is intentional; only its model-visible boundary moves.
-    }).catch((reason: unknown) => {
-      if (selectedConversationIdRef.current === conversationId)
-        setChannelError('mutation', reason instanceof Error ? reason.message : 'Could not clear conversation context.')
+    ).catch((reason: unknown) => {
+      setChannelError('mutation', reason instanceof Error ? reason.message : 'Could not clear conversation context.', { conversationId })
     }).finally(() => {
       setClearingContext(false)
     })
@@ -3422,7 +3422,6 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setConversations((current) => current.map((conversation) => conversation.id === conversationId
       ? updated
       : conversation))
-    setContextEstimate(null)
   }
 
   async function persistConversationProviderSelection(selection: ConversationProviderSelection) {
