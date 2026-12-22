@@ -1,5 +1,5 @@
 import { wikiLinkPath } from './wikiNavigation.ts'
-import { createElement, memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { createElement, memo, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react'
 import ReactMarkdown, { defaultUrlTransform, type Components, type Options } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { CopyButton } from './CopyButton.ts'
@@ -14,6 +14,23 @@ const remarkPlugins: NonNullable<Options['remarkPlugins']> = [remarkGfm]
 
 const externalLink = (href: string | undefined, props: object, children: ReactNode) =>
   createElement('a', { ...props, ...(href ? { href } : {}), target: '_blank', rel: 'noopener noreferrer' }, children)
+
+/** Footnote links (GFM) lead to the note and back inside the same text. The page's own fragment is its route, and several
+ * messages can each have a note 1, so the target is found and focused here instead of being navigated to. */
+const FOOTNOTE_LINK = '#user-content-fn'
+const footnoteLink = (href: string, props: object, children: ReactNode) => createElement('a', { ...props, href,
+  onClick: (event: MouseEvent<HTMLAnchorElement>) => {
+    event.preventDefault()
+    // The renderer writes a note's label with the same escapes into the link and the id.
+    const id = href.slice(1)
+    const target = [...event.currentTarget.closest('.assistant-message-body')?.querySelectorAll<HTMLElement>('[id]') ?? []].find((element) => element.id === id)
+    if (!target) return
+    if (target.tabIndex < 0) target.tabIndex = -1
+    target.focus()
+  } }, children)
+
+const link = (href: string | undefined, props: object, children: ReactNode) =>
+  href?.startsWith(FOOTNOTE_LINK) ? footnoteLink(href, props, children) : externalLink(href, props, children)
 
 const overflows = (element: HTMLElement) =>
   element.scrollWidth > element.clientWidth || element.scrollHeight > element.clientHeight
@@ -80,7 +97,7 @@ const sharedComponents: Components = {
 
 const assistantComponents: Components = {
   ...sharedComponents,
-  a: ({ children, href, node: _node, ...props }) => externalLink(href, props, children),
+  a: ({ children, href, node: _node, ...props }) => link(href, props, children),
 }
 
 const messageComponents: Components = { ...assistantComponents, ...demotedHeadings }
@@ -89,7 +106,7 @@ const wikiComponents = (onWikiNavigate: ((path: string) => void) | undefined): C
   ...sharedComponents,
   a: ({ children, href, node: _node, ...props }) => {
     const path = wikiLinkPath(href)
-    if (path === null) return externalLink(href, props, children)
+    if (path === null) return link(href, props, children)
     return createElement('button', {
       type: 'button', className: 'wiki-internal-link', disabled: !onWikiNavigate,
       onClick: () => onWikiNavigate?.(path), title: path,

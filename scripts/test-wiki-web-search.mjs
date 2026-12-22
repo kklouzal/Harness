@@ -77,7 +77,7 @@ try {
       if(pathname.endsWith('/directory'))return route.fulfill({json:{pages:[wikiPages[url.searchParams.has('after')?1:0]],hasMore:!url.searchParams.has('after')||repeatCursor,nextCursor:!url.searchParams.has('after')||repeatCursor?'next':null}})
       if(pathname.endsWith('/links'))return route.fulfill({json:{backlinks:[],missingTargets:[],lint:[],incomplete:false,updatedAt:stamp}})
       const selected=pathname.endsWith('/'+pageA)?wikiPages[0]:wikiPages[1]
-      return route.fulfill({json:{...selected,markdown:'[Related page](wiki:systems/operations) and [External docs](https://example.invalid/docs)'}})
+      return route.fulfill({json:{...selected,markdown:'[Related page](wiki:systems/operations) and [External docs](https://example.invalid/docs), with a note[^é].\n\n[^é]: The note itself.'}})
     }
     if(pathname==='/api/web-search/settings'||pathname==='/api/web-search/test'){
       if(request.method()==='PUT'){
@@ -129,6 +129,14 @@ try {
   assert.ok(wikiRequests.some(url=>url.pathname.endsWith('/page')&&url.searchParams.get('path')==='systems/operations'))
   assert.equal(await page.getByRole('link',{name:'External docs',exact:true}).getAttribute('target'),'_blank')
   checks.push('Internal Wiki Markdown references use owned path requests while external links remain separate')
+  const route=await page.evaluate(()=>location.hash),tabs=page.context().pages().length
+  await page.getByRole('link',{name:'1',exact:true}).click()
+  assert.match(await page.evaluate(()=>document.activeElement.textContent),/^\s*The note itself\./)
+  await page.keyboard.press('Tab')
+  await page.keyboard.press('Enter')
+  assert.equal(await page.evaluate(()=>document.activeElement.id),'user-content-fnref-%C3%A9')
+  assert.deepEqual([await page.evaluate(()=>location.hash),page.context().pages().length],[route,tabs])
+  checks.push('A footnote link moves focus to its note and back without leaving the page or its route')
   repeatCursor=true
   await page.getByRole('button',{name:'Next topics',exact:true}).click()
   await page.getByRole('alert').filter({hasText:'pagination did not advance'}).waitFor()
