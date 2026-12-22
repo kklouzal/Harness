@@ -1163,6 +1163,7 @@ internal sealed class SubagentStore(
     internal const int MaximumBoardCharacters = 16_000;
     internal const int MaximumDigestPosts = 8;
     internal const int MaximumDigestLineCharacters = 160;
+    private const int MaximumSiblingTitleCharacters = 60;
 
     // A board post's author as agents see it: "main" for the team's root, else its handle (marked when retired: handles are
     // never reused, and a retired author can no longer be addressed).
@@ -1717,15 +1718,15 @@ internal sealed class SubagentStore(
     /// <see cref="MaximumDigestPosts"/>, then a count), and the team's token use when a budget is set. Appended to a frame
     /// that is recorded with the run's input and replayed unchanged, so provider prefix caches keep hitting and no call is
     /// added. A coding conversation's main agent (<paramref name="lead"/>, <see cref="CodingLead"/>) also gets its turn's rule
-    /// and its subagents by state, with or without a team; not in a run its subagents' reports started, whose input ends with
-    /// both already. A subagent gets its own handle and its siblings (<see cref="SiblingsAsync"/>). Null when there is nothing to say. Read-only: the caller advances the read position
-    /// (<see cref="RecordDigestAsync"/>) once the frame is recorded.
+    /// and its subagents by state, with or without a team; also in a run its subagents' reports started, whose status is
+    /// written anew after a compaction, when the team line in its input is out of date. A subagent gets its own handle and its siblings (<see cref="SiblingsAsync"/>). Null when there is nothing
+    /// to say. Read-only: the caller advances the read position (<see cref="RecordDigestAsync"/>) once the frame is recorded.
     /// </summary>
     internal static async Task<TeamStatus?> TeamStatusAsync(string connectionString, RunWorker.RunClaim claim, bool lead, CancellationToken token)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, token);
         var lines = new List<string>();
-        if (lead && !await StartedByReportsAsync(ownerDb.Connection, ownerDb.Transaction, claim.Id, token))
+        if (lead)
         {
             lines.Add(CodingLead.TurnRule);
             if (CodingLead.RosterLine(await RosterAsync(ownerDb.Connection, ownerDb.Transaction, claim.ConversationId, token)) is { } roster)
@@ -1778,28 +1779,19 @@ internal sealed class SubagentStore(
         // Those waiting are the caller's children, and every parent has subagent; a member also has team (its board tool).
         if (waiting.Length > 0) lines.Add(WaitingLine(waiting));
         foreach (var post in posts)
-        {
-            var text = string.Join(' ', post.Body.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
-            if (text.Length > MaximumDigestLineCharacters) text = TextBounds.Truncate(text, MaximumDigestLineCharacters - 1) + "…";
-            lines.Add($"Board #{post.Number} {post.Author}{(post.ReplyTo is { } replied ? $" (re #{replied})" : "")}: {text}");
-        }
+            lines.Add($"Board #{post.Number} {post.Author}{(post.ReplyTo is { } replied ? $" (re #{replied})" : "")}: " +
+                OneLine(post.Body, MaximumDigestLineCharacters));
         if (fresh > posts.Count) lines.Add($"Board: {fresh - posts.Count} more new posts " +
             $"({(claim.IsSubagent ? SubagentTools.TeamName : SubagentTools.SubagentName)} board reads them).");
         if (budget > 0) lines.Add($"Team tokens this turn: {Compact(used)} of the {Compact(budget)} budget.");
         return lines.Count == 0 ? null : new(string.Join('\n', lines), posts.Count == 0 ? null : posts[^1].Number);
     }
 
+    private static string OneLine(string text, int maximum) =>
+        TextBounds.Ellipsize(string.Join(' ', text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)), maximum);
+
     internal static string WaitingLine(IEnumerable<string> handles) =>
         $"Team: waiting for your reply: {string.Join(", ", handles)} (answer with subagent send).";
-
-    private static async Task<bool> StartedByReportsAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid run, CancellationToken token)
-    {
-        await using var command = new NpgsqlCommand(
-            "SELECT EXISTS (SELECT 1 FROM conversation_wakes WHERE delivered_run_id=@run AND kind='subagent' AND delivery_kind='turn')",
-            connection, transaction);
-        command.Parameters.AddWithValue("run", run);
-        return await command.ExecuteScalarAsync(token) is true;
-    }
 
     /// <summary>
     /// A live subagent of a conversation: its state (as the team list gives it), whether its branch has unmerged work, and
@@ -1838,8 +1830,9 @@ internal sealed class SubagentStore(
 
     /// <summary>
     /// A subagent's own handle and its siblings (its parent's other subagents that are not retired, which team send reaches),
-    /// each as "handle: title (working)". Its prompt cannot name them all: a handle exists only once its subagent does. Those
-    /// at work come first; at most <see cref="MaximumListed"/>.
+    /// each as "handle: title (working)", the title on one line and cut at <see cref="MaximumSiblingTitleCharacters"/>: a
+    /// status holds them all (<see cref="RuntimeStatusFrames.MaximumContentLength"/>). Its prompt cannot name them all: a
+    /// handle exists only once its subagent does. Those at work come first; at most <see cref="MaximumListed"/>.
     /// </summary>
     private static async Task<(string Self, IReadOnlyList<string> Siblings)> SiblingsAsync(NpgsqlConnection connection,
         NpgsqlTransaction? transaction, Guid conversation, CancellationToken token)
@@ -1852,6 +1845,7 @@ internal sealed class SubagentStore(
                 WHERE m.parent_conversation_id=self.parent_conversation_id AND m.id<>self.id AND m.retired_at IS NULL AND {VisibleSql("m")}
                 ORDER BY ({StateSql("m")} IN ('queued','running','waiting')) DESC,m.created_at,m.id LIMIT {MaximumListed}) m ON TRUE
             WHERE self.conversation_id=@conversation
+            ORDER BY (m.state IN ('queued','running','waiting')) DESC,m.created_at,m.id;
             """, connection, transaction);
         command.Parameters.AddWithValue("conversation", conversation);
         var self = "";
@@ -1862,7 +1856,8 @@ internal sealed class SubagentStore(
             self = reader.GetString(0);
             if (reader.IsDBNull(1)) continue;
             var state = reader.GetString(3);
-            siblings.Add($"{reader.GetString(1)}: {reader.GetString(2)} ({(state is "queued" or "running" or "waiting" ? "working" : state)})");
+            siblings.Add($"{reader.GetString(1)}: {OneLine(reader.GetString(2), MaximumSiblingTitleCharacters)} " +
+                $"({(state is "queued" or "running" or "waiting" ? "working" : state)})");
         }
         return (self, siblings);
     }

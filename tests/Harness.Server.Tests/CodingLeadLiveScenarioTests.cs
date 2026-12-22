@@ -9,7 +9,8 @@ namespace Harness.Server.Tests;
 /// <summary>
 /// Does the main agent of a coding conversation lead (docs/coding.md#the-main-agent-leads) when nobody tells it to? The
 /// requests here name the work and never subagents. <see cref="AListOfIndependentItems"/> is work to split,
-/// <see cref="ComplaintsWithACommonCause"/> work whose parts touch, and <see cref="OneSmallChange"/> work the lead should do
+/// <see cref="ComplaintsWithACommonCause"/> work whose parts touch, <see cref="ARoadmapInStages"/> longer work whose stages build
+/// on each other (give it a server that advertises a small context window, and history is compacted on the way), and <see cref="OneSmallChange"/> work the lead should do
 /// itself. They check the resulting files; how the work was done is recorded, not asserted, because it is the measurement:
 /// subagents created, how many with a worktree of their own, the most at work at once, the main agent's own calls and edits,
 /// merges, messages, files that more than one agent changed, time and tokens. Opt-in like
@@ -47,6 +48,62 @@ public sealed class CodingLeadLiveScenarioTests(ITestOutputHelper output)
         ["tests/test_entry.py"] = "import unittest\n\nfrom ledger import Entry\n\n\nclass EntryTests(unittest.TestCase):\n    def test_defaults(self):\n        self.assertEqual(Entry(\"2026-01-02\", 5).memo, \"\")\n",
     };
 
+    private static readonly Dictionary<string, string> Roadmap = new()
+    {
+        ["README.md"] = "# ledger\n\nA small bookkeeping tool. `ledger/` is the package, `tests/` its unittest suite\n(`python3 -m unittest discover -s tests`). Standard library only.\n",
+        ["ROADMAP.md"] = """
+            # Roadmap
+
+            Build the ledger tool in this order: every stage uses the one before it. Negative cents are spending, positive cents income.
+            Every item needs its own test file under `tests/`.
+
+            ## Stage 1: foundations
+
+            1. `ledger/money.py`: `parse_amount(text)` returns an int of cents for "12", "12.5", "12.50", "-3.07", "1,234.56" and surrounding
+               spaces, and raises ValueError for anything else ("", "1.234", "abc", "1,23"). `format_amount(cents)` is its inverse with two
+               decimals and thousands commas: "1,234.56", "-3.07", "0.00".
+            2. `ledger/dates.py`: `parse_date(text)` returns "YYYY-MM-DD" for "2026-01-05", "2026-1-5" and "5 Jan 2026" (English month
+               abbreviations, any case) and raises ValueError for anything else, impossible dates included. `month_of(date)` returns "YYYY-MM".
+            3. `ledger/rules.py`: `load_rules(text)` reads one `pattern = category` per line into a list of (pattern, category), skipping blank
+               lines and lines that start with `#`; a line without `=` raises ValueError naming its line number. `categorize(memo, rules)`
+               returns the category of the first rule whose pattern occurs in the memo, ignoring case, or "other".
+
+            ## Stage 2: features on the foundations
+
+            4. `ledger/importer.py`: `read_csv(path)` reads a CSV file with the header `date,amount,memo` into a list of Entry, using items 1
+               and 2. A bad row raises ValueError naming its line number in the file (the header is line 1).
+            5. `ledger/store.py`: `save(path, entries)` and `load(path)` keep entries as JSON lines with the keys date, cents and memo. `load`
+               returns an empty list for a missing file.
+            6. `ledger/report.py`: `monthly_totals(entries)` returns a dict month to cents and `category_totals(entries, rules)` a dict category
+               to cents, both with sorted keys. `format_table(totals)` returns one line per key: the key padded to 12 on the right, then
+               `format_amount` right-aligned to 12.
+            7. `ledger/budget.py`: `load_limits(text)` reads one `category = amount` per line (same rules as item 3) into a dict category to
+               cents. `overspent(entries, rules, limits)` returns a sorted list of (month, category, cents over the limit), where only spending
+               counts and a month that meets its limit exactly is not over.
+            8. `ledger/search.py`: `find(entries, text=None, minimum=None, maximum=None)` filters by memo text (ignoring case) and inclusive
+               cents bounds.
+            9. `ledger/duplicates.py`: `find_duplicates(entries)` returns a list of lists: entries with the same date, the same cents and the
+               same memo ignoring case and surrounding spaces, only groups of two or more, in order of first appearance.
+
+            ## Stage 3: the program
+
+            10. `ledger/cli.py` with `main(argv)` and `ledger/__main__.py`, so that `python3 -m ledger --store FILE COMMAND` works:
+                `import CSV` adds the CSV's entries to the store and prints `imported N`; `report` prints the monthly table;
+                `report --rules FILE` prints the category table instead; `find TEXT` prints one line per entry: date, two spaces, the amount
+                right-aligned to 12, two spaces, memo.
+            11. In the same program: `budget --rules FILE --limits FILE` prints `MONTH CATEGORY over by AMOUNT` per line, or `within budget`;
+                `duplicates` prints each group as `N x DATE AMOUNT MEMO` with its first entry's memo, or `no duplicates`. A ValueError anywhere
+                ends the program with exit code 2 and `error: MESSAGE` on standard error.
+            12. `README.md`: a Usage section that shows every command, and `tests/test_end_to_end.py`, which imports a CSV and runs every
+                command through `main`.
+
+            """,
+        ["ledger/__init__.py"] = "from ledger.entry import Entry\n\n__all__ = [\"Entry\"]\n",
+        ["ledger/entry.py"] = "from dataclasses import dataclass\n\n\n@dataclass(frozen=True)\nclass Entry:\n    date: str  # \"YYYY-MM-DD\"\n    cents: int\n    memo: str = \"\"\n",
+        ["tests/__init__.py"] = "",
+        ["tests/test_entry.py"] = "import unittest\n\nfrom ledger import Entry\n\n\nclass EntryTests(unittest.TestCase):\n    def test_defaults(self):\n        self.assertEqual(Entry(\"2026-01-02\", 5).memo, \"\")\n",
+    };
+
     private static readonly Dictionary<string, string> Project = new()
     {
         ["README.md"] = "# ledger\n\nA small bookkeeping library. `ledger/` is the package, `tests/` its unittest suite\n(`python3 -m unittest discover -s tests`). Standard library only.\n",
@@ -75,6 +132,100 @@ public sealed class CodingLeadLiveScenarioTests(ITestOutputHelper output)
         ["tests/__init__.py"] = "",
         ["tests/test_entry.py"] = "import unittest\n\nfrom ledger import Entry\n\n\nclass EntryTests(unittest.TestCase):\n    def test_defaults(self):\n        self.assertEqual(Entry(\"2026-01-02\", 5).memo, \"\")\n",
     };
+
+    private const string RoadmapCheck = """
+        import os, subprocess, sys, tempfile
+        root = sys.argv[1]
+        sys.path.insert(0, root)
+        failed = []
+        def check(name, test):
+            try:
+                assert test()
+            except BaseException as error:
+                failed.append(f"{name} ({type(error).__name__} {str(error)[:60]})")
+        def raises(call):
+            try:
+                call()
+            except ValueError as error:
+                return str(error) or "ValueError"
+            return ""
+        def temp(name, text=None):
+            path = os.path.join(folder, name)
+            if text is not None:
+                with open(path, "w", encoding="utf-8") as file: file.write(text)
+            return path
+        folder = tempfile.mkdtemp()
+        def money():
+            from ledger.money import parse_amount as p, format_amount as f
+            return [p(t) for t in ("12", "12.5", "12.50", "-3.07", "1,234.56", " 7 ")] == [1200, 1250, 1250, -307, 123456, 700] \
+                and all(raises(lambda t=t: p(t)) for t in ("", "1.234", "abc", "1,23")) and [f(c) for c in (123456, -307, 0)] == ["1,234.56", "-3.07", "0.00"]
+        def dates():
+            from ledger.dates import parse_date as p, month_of
+            return [p(t) for t in ("2026-01-05", "2026-1-5", "5 Jan 2026", "5 JAN 2026")] == ["2026-01-05"] * 4 and month_of("2026-01-05") == "2026-01" \
+                and all(raises(lambda t=t: p(t)) for t in ("", "2026-02-30", "5 Foo 2026", "05/01/2026"))
+        RULES = "# comment\n\nrent = housing\nCafe = food\nmarket=food\n"
+        def rules():
+            from ledger.rules import load_rules, categorize
+            r = load_rules(RULES)
+            return list(map(tuple, r)) == [("rent", "housing"), ("Cafe", "food"), ("market", "food")] and categorize("RENT May", r) == "housing" \
+                and categorize("the cafe", r) == "food" and categorize("x", r) == "other" and "2" in raises(lambda: load_rules("a = b\nbad\n"))
+        CSV = 'date,amount,memo\n2026-01-31,"-1,000.00",Rent\n5 Feb 2026,-12.50,"Cafe, corner"\n2026-2-5,-12.5,"cafe, corner "\n2026-02-28,2500,Salary\n'
+        def importer():
+            from ledger import Entry
+            from ledger.importer import read_csv
+            got = read_csv(temp("a.csv", CSV))
+            return [(e.date, e.cents) for e in got] == [("2026-01-31", -100000), ("2026-02-05", -1250), ("2026-02-05", -1250), ("2026-02-28", 250000)] \
+                and got[1].memo == "Cafe, corner" and "3" in raises(lambda: read_csv(temp("b.csv", "date,amount,memo\n2026-01-01,1,a\nbad,1,b\n")))
+        def store():
+            from ledger import Entry
+            from ledger.store import save, load
+            entries = [Entry("2026-01-01", 5, "é"), Entry("2026-01-02", -5)]
+            save(temp("s.jsonl"), entries)
+            return list(load(temp("s.jsonl"))) == entries and list(load(temp("none.jsonl"))) == []
+        def report():
+            from ledger import Entry
+            from ledger.report import monthly_totals, category_totals, format_table
+            e = [Entry("2026-02-01", -100, "Rent"), Entry("2026-01-09", 1000, "gift"), Entry("2026-02-10", -250, "Cafe")]
+            r = [("rent", "housing"), ("cafe", "food")]
+            return list(monthly_totals(e).items()) == [("2026-01", 1000), ("2026-02", -350)] \
+                and list(category_totals(e, r).items()) == [("food", -250), ("housing", -100), ("other", 1000)] \
+                and format_table({"2026-01": 123456}).rstrip("\n") == "2026-01".ljust(12) + "1,234.56".rjust(12)
+        def budget():
+            from ledger import Entry
+            from ledger.budget import load_limits, overspent
+            e = [Entry("2026-02-01", -100, "Rent"), Entry("2026-02-03", -250, "Cafe"), Entry("2026-02-04", 900, "cafe refund"), Entry("2026-01-04", -300, "cafe")]
+            r = [("rent", "housing"), ("cafe", "food")]
+            return dict(load_limits("food = 2.00\nhousing = 1\n")) == {"food": 200, "housing": 100} \
+                and list(map(tuple, overspent(e, r, {"food": 200, "housing": 100}))) == [("2026-01", "food", 100), ("2026-02", "food", 50)]
+        def search():
+            from ledger import Entry
+            from ledger.search import find
+            e = [Entry("2026-01-09", 1000, "food"), Entry("2026-01-10", 250, "Food out"), Entry("2026-02-01", 100, "Rent")]
+            return list(find(e, text="FOOD", minimum=250, maximum=999)) == [e[1]] and list(find(e)) == e
+        def duplicates():
+            from ledger import Entry
+            from ledger.duplicates import find_duplicates
+            a, b, c = Entry("2026-01-01", 5, "X"), Entry("2026-01-01", 5, " x "), Entry("2026-01-01", 6, "x")
+            return [list(g) for g in find_duplicates([c, a, b])] == [[a, b]]
+        def run(*args):
+            return subprocess.run([sys.executable, "-m", "ledger", "--store", temp("cli.jsonl"), *args], cwd=root, capture_output=True, text=True, timeout=30)
+        def cli():
+            temp("r.txt", RULES)
+            first = run("import", temp("c.csv", CSV)); table = run("report"); cats = run("report", "--rules", temp("r.txt")); found = run("find", "salary")
+            return first.stdout.strip() == "imported 4" and table.stdout.splitlines() == ["2026-01".ljust(12) + "-1,000.00".rjust(12), "2026-02".ljust(12) + "2,475.00".rjust(12)] \
+                and cats.stdout.splitlines()[0] == "food".ljust(12) + "-25.00".rjust(12) and found.stdout.splitlines() == ["2026-02-28  " + "2,500.00".rjust(12) + "  Salary"]
+        def cli_more():
+            over = run("budget", "--rules", temp("r.txt"), "--limits", temp("l.txt", "food = 20\n")); fine = run("budget", "--rules", temp("r.txt"), "--limits", temp("m.txt", "food = 25\n"))
+            dup = run("duplicates"); bad = run("import", temp("bad.csv", "date,amount,memo\nx,1,b\n"))
+            return over.stdout.strip() == "2026-02 food over by 5.00" and fine.stdout.strip() == "within budget" and dup.stdout.strip() == "2 x 2026-02-05 -12.50 Cafe, corner" \
+                and bad.returncode == 2 and bad.stderr.startswith("error: ")
+        def readme():
+            text = open(os.path.join(root, "README.md"), encoding="utf-8").read()
+            return "usage" in text.lower() and all(c in text for c in ("import", "report", "find", "budget", "duplicates")) and os.path.exists(os.path.join(root, "tests/test_end_to_end.py"))
+        tests = (money, dates, rules, importer, store, report, budget, search, duplicates, cli, cli_more, readme)
+        for test in tests: check(test.__name__, test)
+        print(f"{len(tests) - len(failed)} of {len(tests)} items correct" + (": " + "; ".join(failed) if failed else ""))
+        """;
 
     private const string ComplaintsCheck = """
         import csv, os, sys, tempfile
@@ -138,6 +289,11 @@ public sealed class CodingLeadLiveScenarioTests(ITestOutputHelper output)
     public Task ComplaintsWithACommonCause() => RunAsync("complaints", Complaints,
         "Please resolve all issues in ISSUES.md. When you are done all tests must pass, including the new ones.", root => CheckAsync(root, ComplaintsCheck));
 
+    [Fact]
+    public Task ARoadmapInStages() => RunAsync("roadmap", Roadmap,
+        "Please carry out ROADMAP.md completely, all three stages. When you are done all tests must pass, including the new ones.",
+        root => CheckAsync(root, RoadmapCheck), minutes: 75);
+
     private static async Task<string> CheckAsync(string root, string check)
     {
         var script = Path.Combine(Path.GetTempPath(), $"ledger-check-{Guid.NewGuid():N}.py");
@@ -174,7 +330,8 @@ public sealed class CodingLeadLiveScenarioTests(ITestOutputHelper output)
         return ((await output) + (await error)).Trim();
     }
 
-    private async Task RunAsync(string name, IReadOnlyDictionary<string, string> files, string request, Func<string, Task<string>> verify)
+    private async Task RunAsync(string name, IReadOnlyDictionary<string, string> files, string request, Func<string, Task<string>> verify,
+        int minutes = 25)
     {
         var live = LiveProvider.Require();
         Assert.SkipWhen(!OperatingSystem.IsLinux() || !File.Exists(ExecSandbox.GitExecutable), "Sandboxed git needs Linux Landlock and /usr/bin/git.");
@@ -222,7 +379,7 @@ public sealed class CodingLeadLiveScenarioTests(ITestOutputHelper output)
             using (var admitted = await client.PostAsJsonAsync($"/api/conversations/{root.ConversationId}/turns",
                 new { content = request, requestId = "lead-live" }, token))
                 Assert.Equal(System.Net.HttpStatusCode.Accepted, admitted.StatusCode);
-            var finished = await SubagentWorktreeLiveScenarioTests.QuietAsync(cs, TimeSpan.FromMinutes(25), token);
+            var finished = await SubagentWorktreeLiveScenarioTests.QuietAsync(cs, TimeSpan.FromMinutes(minutes), token);
             var outcome = await verify(coding.Worktree((await coding.Store.GetBranchAsync(owner.Id, root.ConversationId, token))!).ServerPath);
             await using var read = new NpgsqlConnection(cs);
             await read.OpenAsync(token);
@@ -247,14 +404,15 @@ public sealed class CodingLeadLiveScenarioTests(ITestOutputHelper output)
                         WHERE te.provider_tool_name IN ('file_edit','file_create') AND te.status='succeeded' AND te.provider_arguments_json IS JSON OBJECT
                         GROUP BY 1 HAVING count(DISTINCT te.conversation_id)>1) shared),
                     (SELECT string_agg(sender.handle || ': ' || left(message.body,300), E'\n    message ' ORDER BY message.created_at)
-                        FROM team_messages message JOIN team_members sender ON sender.conversation_id=message.sender_conversation_id WHERE message.kind<>'task')
+                        FROM team_messages message JOIN team_members sender ON sender.conversation_id=message.sender_conversation_id WHERE message.kind<>'task'),
+                    (SELECT count(*) FROM conversation_compactions)
                 """, read);
             measured.Parameters.AddWithValue("root", root.ConversationId);
             await using var reader = await measured.ExecuteReaderAsync(token);
             await reader.ReadAsync(token);
             SubagentLiveScenarioTests.Record(output, $"LEAD {name}: subagents {reader.GetInt64(0)} (worktree {reader.GetInt64(1)}, at once {reader.GetInt64(2)}), " +
                 $"main agent: calls {reader.GetInt64(3)}, edits {reader.GetInt64(4)}, merges {reader.GetInt64(5)}, runs {reader.GetInt64(6)}; " +
-                $"messages: lead {reader.GetInt64(11)}, subagents {reader.GetInt64(12)}, board {reader.GetInt64(13)}; files changed by several {reader.GetInt64(14)}; " +
+                $"messages: lead {reader.GetInt64(11)}, subagents {reader.GetInt64(12)}, board {reader.GetInt64(13)}; files changed by several {reader.GetInt64(14)}; compactions {reader.GetInt64(16)}; " +
                 $"{(DateTime.UtcNow - started).TotalSeconds:F0} s{(finished ? "" : " (NOT FINISHED)")}, prompt {reader.GetInt64(7)}, completion {reader.GetInt64(8)}; result: {outcome}" +
                 $"\n    [{(reader.IsDBNull(9) ? "" : reader.GetString(9))}]{(reader.IsDBNull(10) ? "" : "\n    not succeeded: " + TextBounds.Truncate(reader.GetString(10), 400))}" +
                 (reader.IsDBNull(15) ? "" : "\n    message " + reader.GetString(15)));

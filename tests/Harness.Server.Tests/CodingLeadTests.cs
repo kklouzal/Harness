@@ -59,10 +59,10 @@ public sealed partial class SubagentStoreTests
         Assert.Contains("The parser is fixed.", input, StringComparison.Ordinal);
         Assert.EndsWith($"Handle relevant events together; do not merely acknowledge them.\nTeam now: Working: {shared.Handle}. " +
             $"Ended, not merged: {isolated.Handle}.\n{CodingLead.ReportRule}", input, StringComparison.Ordinal);
-        // That run's status does not repeat them.
+        // That run's status has the team too: a compaction during the run writes it anew, when the input's line is out of date.
         f.Parent = f.Parent with { Id = next.Id };
         await f.Execute("UPDATE runs SET status='running',started_at=clock_timestamp() WHERE id=@run");
-        Assert.Null(await Lines());
+        Assert.Equal($"{CodingLead.TurnRule}\nTeam now: Working: {shared.Handle}. Ended, not merged: {isolated.Handle}.", await Lines());
 
         // A report that arrives while the lead works says the same.
         await f.Complete(shared, "Surveyed.");
@@ -115,6 +115,24 @@ public sealed partial class SubagentStoreTests
 
         await f.Execute("UPDATE team_members SET retired_at=clock_timestamp() WHERE handle=@h", ("h", beta.Handle));
         Assert.Equal(expected[..1], Siblings(await Board(f, alphaClaim)));
+    });
+
+    // A title may hold line breaks and characters of two code units, and a status that exceeds its frame fails the run.
+    [PostgreSqlFact]
+    public Task ManySiblingsWithLongTitlesStayOneLineWithinTheStatusFrame() => WithStore(async f =>
+    {
+        var alpha = await f.Create("Alpha part");
+        var alphaClaim = await f.Running(alpha);
+        for (var index = 1; index < SubagentStore.MaximumListed; index++)
+            await SubagentTestSupport.CreateAsync(f.Store, f.ConnectionString, f.Parent, await f.Tool(f.Parent),
+                $"Part {index:D2}\n" + string.Concat(Enumerable.Repeat("\U0001F9E9", SubagentTools.MaxTitleCharacters - 8)), "Do it.", f.Token);
+        for (var index = 0; index < SubagentStore.MaximumDigestPosts; index++) await Board(f, f.Parent, new string('x', 400));
+        var lines = (await TeamLines(f, alphaClaim))!;
+        Assert.Equal(1 + SubagentStore.MaximumDigestPosts, lines.Split('\n').Length);
+        Assert.Contains(": Part 31 \U0001F9E9", lines, StringComparison.Ordinal);
+        var status = RuntimeContextStatusService.WithTeam(new RuntimeContextStatusService().Create(1_000_000, 2_000_000,
+            tools: HarnessToolCatalog.All), lines);
+        Assert.InRange(status.Length, 1, RuntimeStatusFrames.MaximumContentLength);
     });
 
     [PostgreSqlFact]
