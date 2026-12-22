@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Text;
@@ -68,10 +67,7 @@ internal sealed record PlaywrightSessionClosed(
 
 internal static partial class PlaywrightPageRunner
 {
-    private const string NodeExecutable = "/usr/local/bin/node";
     private static readonly TimeSpan DaemonShutdownGrace = TimeSpan.FromSeconds(2);
-    private const string DaemonScript =
-        "/opt/harness-browser/node_modules/playwright-core/lib/entry/cliDaemon.js";
 
     internal static async Task<PlaywrightPageResult> ExecuteAsync(
         string workspace,
@@ -231,39 +227,6 @@ internal static partial class PlaywrightPageRunner
         return root.Clone();
     }
 
-    private static async Task<BoundedText> ReadBoundedAsync(
-        Stream stream,
-        int maximumBytes,
-        CancellationToken cancellationToken)
-    {
-        var retained = new MemoryStream(Math.Min(maximumBytes, 8_192));
-        var buffer = ArrayPool<byte>.Shared.Rent(8_192);
-        long total = 0;
-        try
-        {
-            while (true)
-            {
-                var read = await stream.ReadAsync(buffer.AsMemory(), cancellationToken);
-                if (read == 0) break;
-                if (total < maximumBytes)
-                {
-                    var keep = (int)Math.Min(read, maximumBytes - total);
-                    retained.Write(buffer, 0, keep);
-                }
-                total += read;
-            }
-            return total > maximumBytes
-                ? new BoundedText("", true)
-                : new BoundedText(new UTF8Encoding(false, true).GetString(
-                    retained.GetBuffer(), 0, checked((int)retained.Length)), false);
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(buffer);
-            retained.Dispose();
-        }
-    }
-
     // Model-facing diagnostics: drop terminal color escapes from Playwright call logs
     // and its injected UtilityScript wrapper frames, which never locate the caller's code.
     private static string Bound(string value) =>
@@ -277,46 +240,9 @@ internal static partial class PlaywrightPageRunner
     [GeneratedRegex("\\r?\\n[ \\t]*at UtilityScript\\.[^\\r\\n]*", RegexOptions.CultureInvariant)]
     private static partial Regex UtilityScriptFrame();
 
-    internal static async Task<bool> TerminateSessionBestEffortAsync(
-        string workspace,
-        string runtimeSession)
-    {
-        if (!OperatingSystem.IsLinux()) return false;
-        try
-        {
-            var processId = FindSessionDaemonProcessId(workspace, runtimeSession);
-            if (processId is null) return true;
-            // The daemon leads its own group; it and its browser are stopped through pinned
-            // process handles, never by a numeric group that may have been reused.
-            if (!await StartedProcessSignals.TerminateIdentifiedGroupAsync(processId.Value,
-                    pid => FindSessionDaemonProcessId(workspace, runtimeSession) == pid, DaemonShutdownGrace))
-                return false;
-            return FindSessionDaemonProcessId(workspace, runtimeSession) is null;
-        }
-        catch (Exception exception) when (
-            exception is IOException or UnauthorizedAccessException
-                or ArgumentException or InvalidOperationException)
-        {
-            return false;
-        }
-    }
-
-    internal static bool IsSessionDaemonCommandLine(
-        ReadOnlySpan<byte> commandLine,
-        string runtimeSession) => TryParseSessionDaemonCommandLine(
-            commandLine, out var parsedSession)
-        && string.Equals(parsedSession, runtimeSession, StringComparison.Ordinal);
-
     internal static IReadOnlyList<PlaywrightDaemonSession> EnumerateSessionDaemons(
-        string workspaceRoot) => EnumerateSessionDaemons(workspaceRoot, out _);
-
-    /// <param name="uninspectable">Sessions of live daemons whose working directory or start
-    /// time could not be read: neither absence nor a match is known for them.</param>
-    internal static IReadOnlyList<PlaywrightDaemonSession> EnumerateSessionDaemons(
-        string workspaceRoot, out IReadOnlySet<string> uninspectable)
+        string workspaceRoot)
     {
-        var unknown = new HashSet<string>(StringComparer.Ordinal);
-        uninspectable = unknown;
         if (!OperatingSystem.IsLinux()) return [];
         var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspaceRoot));
         var sessions = new List<PlaywrightDaemonSession>();
@@ -324,7 +250,6 @@ internal static partial class PlaywrightPageRunner
         {
             if (!int.TryParse(Path.GetFileName(path), out var processId)) continue;
             Microsoft.Win32.SafeHandles.SafeFileHandle? pinned = null;
-            string? matchedSession = null;
             try
             {
                 // Pinned across the reads below, so command line, directory and start time
@@ -334,7 +259,6 @@ internal static partial class PlaywrightPageRunner
                 var commandLine = File.ReadAllBytes(Path.Combine(path, "cmdline"));
                 if (!TryParseSessionDaemonCommandLine(commandLine, out var runtimeSession))
                     continue;
-                matchedSession = runtimeSession;
                 var workingDirectory = new DirectoryInfo(
                     Path.Combine(path, "cwd")).ResolveLinkTarget(returnFinalTarget: true);
                 if (workingDirectory is null
@@ -349,19 +273,11 @@ internal static partial class PlaywrightPageRunner
                 exception is IOException or UnauthorizedAccessException
                     or ArgumentException or InvalidOperationException)
             {
-                // Processes routinely exit while /proc is being enumerated; a daemon that is
-                // still alive but could not be read is unknown, not absent.
-                if (matchedSession is not null && pinned is not null && IsStillAlive(pinned)) unknown.Add(matchedSession);
+                // Processes routinely exit while /proc is being enumerated; the next sweep reads again.
             }
             finally { pinned?.Dispose(); }
         }
         return sessions;
-    }
-
-    private static bool IsStillAlive(Microsoft.Win32.SafeHandles.SafeFileHandle pinned)
-    {
-        try { return StartedProcessSignals.IsAlive(pinned); }
-        catch (IOException) { return true; }
     }
 
     internal static async Task<bool> TerminateDaemonBestEffortAsync(
@@ -395,57 +311,23 @@ internal static partial class PlaywrightPageRunner
         }
     }
 
-    private static int? FindSessionDaemonProcessId(
-        string workspace,
-        string runtimeSession)
-    {
-        var expectedWorkingDirectory = Path.TrimEndingDirectorySeparator(
-            Path.GetFullPath(workspace));
-        var found = EnumerateSessionDaemons(Path.GetDirectoryName(expectedWorkingDirectory)!, out var uninspectable)
-            .FirstOrDefault(candidate =>
-                string.Equals(candidate.Workspace, expectedWorkingDirectory, StringComparison.Ordinal)
-                && string.Equals(
-                    candidate.RuntimeSession, runtimeSession, StringComparison.Ordinal))
-            ?.ProcessId;
-        // Absence is a cleanup proof only when no live daemon of this session was unreadable.
-        if (found is null && uninspectable.Contains(runtimeSession))
-            throw new IOException("A live browser daemon of this session could not be inspected; its cleanup is unconfirmed.");
-        return found;
-    }
-
-    private static bool TryParseSessionDaemonCommandLine(
+    internal static bool TryParseSessionDaemonCommandLine(
         ReadOnlySpan<byte> commandLine,
         out string runtimeSession)
     {
         runtimeSession = "";
-        string[] arguments;
         try
         {
-            arguments = new UTF8Encoding(false, true).GetString(commandLine)
-                .Split('\0', StringSplitOptions.RemoveEmptyEntries);
+            if (!PlaywrightProcessObservationReader.TryDaemonCommandLine(
+                    new UTF8Encoding(false, true).GetString(commandLine), out var session, out _))
+                return false;
+            runtimeSession = session!;
+            return true;
         }
         catch (DecoderFallbackException)
         {
             return false;
         }
-        if (arguments.Length < 3
-            || !string.Equals(arguments[0], NodeExecutable, StringComparison.Ordinal)
-            || !string.Equals(arguments[1], DaemonScript, StringComparison.Ordinal))
-            return false;
-        runtimeSession = arguments[2];
-        return runtimeSession.Length > 0
-               && arguments.Skip(3).All(argument => IsDaemonOption(argument));
-    }
-
-    private static bool IsDaemonOption(string value)
-    {
-        return value is "--headed" or "--mobile" or "--persistent" or "--extension"
-               || value.StartsWith("--device=", StringComparison.Ordinal)
-               || value.StartsWith("--browser=", StringComparison.Ordinal)
-               || value.StartsWith("--profile=", StringComparison.Ordinal)
-               || value.StartsWith("--config=", StringComparison.Ordinal)
-               || value.StartsWith("--cdp=", StringComparison.Ordinal)
-               || value.StartsWith("--endpoint=", StringComparison.Ordinal);
     }
 
     private static bool TryGetAgentWorkspace(
@@ -466,8 +348,6 @@ internal static partial class PlaywrightPageRunner
         workspace = Path.Combine(workspaceRoot, agentSegment);
         return true;
     }
-
-    private sealed record BoundedText(string Text, bool Truncated);
 }
 
 internal sealed class PlaywrightSessionManager : IAsyncDisposable
@@ -532,8 +412,8 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
         _enforceFence = runner is null || admissionFence is not null || executionScopes is not null;
         _admissionFence = admissionFence ?? executionScopes?.State().Fence ?? new(RuntimeIdentity.Current.InstanceId, 0);
         _executionScopes = executionScopes;
-        _terminateSession = terminateSession
-                            ?? PlaywrightPageRunner.TerminateSessionBestEffortAsync;
+        // Used only with a substituted runner, which starts no process of its own.
+        _terminateSession = terminateSession ?? ((_, _) => Task.FromResult(true));
         _listDaemonSessions = listDaemonSessions
                               ?? (() => PlaywrightPageRunner.EnumerateSessionDaemons(
                                   _workspaces.RootPath));

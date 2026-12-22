@@ -35,6 +35,7 @@ internal static class PlaywrightProcessObservationReader
     private const string NodeExecutable = "/usr/local/bin/node";
     private const string DaemonScript = "/opt/harness-browser/node_modules/playwright-core/lib/entry/cliDaemon.js";
     private static readonly UTF8Encoding Utf8 = new(false, true);
+    private static readonly byte[] DaemonPrefix = Utf8.GetBytes(NodeExecutable + "\0" + DaemonScript + "\0");
 
     internal static PlaywrightProcessObservation Observe(int processId, string workspaceRoot)
     {
@@ -119,7 +120,10 @@ internal static class PlaywrightProcessObservationReader
     {
         try
         {
-            var commandLine = ReadText(process, "cmdline", MaximumCommandLineBytes);
+            // Other processes of the Pod run commands with any argument bytes and up to
+            // 2 MiB of them: only a command line that starts as the daemon's is judged.
+            var commandLine = ReadText(process, "cmdline", MaximumCommandLineBytes, DaemonPrefix);
+            if (commandLine is null) return new(id, PlaywrightProcessObservationKind.Unmatched);
             if (!TryDaemonCommandLine(commandLine, out var session, out var malformed))
                 return malformed ? Unknown(id, "malformed_command_line") : new(id, PlaywrightProcessObservationKind.Unmatched);
             var first = ReadStat(process, id);
@@ -152,12 +156,10 @@ internal static class PlaywrightProcessObservationReader
     {
         session = null;
         malformed = false;
-        if (commandLine.Length == 0) return false;
-        if (commandLine[^1] != '\0') { malformed = true; return false; }
         var remaining = commandLine.AsSpan();
         if (!TakeArgument(ref remaining, out var executable) || !executable.SequenceEqual(NodeExecutable)
             || !TakeArgument(ref remaining, out var script) || !script.SequenceEqual(DaemonScript)) return false;
-        if (!TakeArgument(ref remaining, out var name) || name.Length is < 1 or > 256)
+        if (commandLine[^1] != '\0' || !TakeArgument(ref remaining, out var name) || name.Length is < 1 or > 256)
         { malformed = true; return false; }
         foreach (var character in name)
             if (char.IsControl(character)) { malformed = true; return false; }
@@ -189,7 +191,7 @@ internal static class PlaywrightProcessObservationReader
 
     private static ProcessStat ReadStat(SafeFileHandle process, int expectedId)
     {
-        var text = ReadText(process, "stat", MaximumStatBytes);
+        var text = ReadText(process, "stat", MaximumStatBytes, [])!;
         var open = text.IndexOf('(');
         var close = text.LastIndexOf(')');
         if (open < 2 || close <= open || close + 2 >= text.Length || text[open - 1] != ' '
@@ -206,7 +208,8 @@ internal static class PlaywrightProcessObservationReader
         return new(parent, start);
     }
 
-    private static string ReadText(SafeFileHandle process, string name, int maximum)
+    // Null when the file does not begin with the given prefix; its rest is then neither read, bounded nor decoded.
+    private static string? ReadText(SafeFileHandle process, string name, int maximum, ReadOnlySpan<byte> prefix)
     {
         var descriptor = OpenAt(process, name, ONoFollow | OCloexec);
         if (descriptor < 0) throw new ProcReadException(Marshal.GetLastPInvokeError());
@@ -219,8 +222,10 @@ internal static class PlaywrightProcessObservationReader
             while (length <= maximum)
             {
                 var count = stream.Read(buffer, length, maximum + 1 - length);
-                if (count == 0) return Utf8.GetString(buffer, 0, length);
+                if (count == 0) return length < prefix.Length ? null : Utf8.GetString(buffer, 0, length);
                 length += count;
+                var compared = Math.Min(length, prefix.Length);
+                if (!buffer.AsSpan(0, compared).SequenceEqual(prefix[..compared])) return null;
             }
             throw new InvalidDataException("process_metadata_bound");
         }
