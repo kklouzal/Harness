@@ -545,7 +545,7 @@ internal sealed class MemoryCuratorWorker(
                         if (page is null) throw new WikiEditorialException([new("wiki_context_missing", "loadPageIds", "A requested page is no longer available in this agent scope; no edits were applied.", true)]);
                         loaded.Add(page);
                     }
-                    context = ExpandContext(context, loaded);
+                    context = ExpandContext(context, loaded, conflictPages);
                     view?.Include(context, await wikiStore.ProvenanceAsync(first.OwnerUserId, first.AgentId, loaded.Select(page => page.Id).ToArray(), token));
                     // The next source contains the expanded full-page view.
                     // Keep any earlier rejected proposal and its correction:
@@ -648,12 +648,14 @@ internal sealed class MemoryCuratorWorker(
     }
 
     // The supplied pages plus newly loaded ones; a loaded page that cannot fit fails the expansion (never an excerpt).
-    private static List<SelectedContextPage> ExpandContext(IReadOnlyList<SelectedContextPage> context,
-        IReadOnlyList<MemoryWikiStore.WikiPage> loaded)
+    // Other supplied pages may give way to it, but a change review's conflict pages stay: its gates judge the decision
+    // against every one of them.
+    internal static List<SelectedContextPage> ExpandContext(IReadOnlyList<SelectedContextPage> context,
+        IReadOnlyList<MemoryWikiStore.WikiPage> loaded, IReadOnlyList<MemoryWikiStore.WikiPage> required)
     {
         var prior = context.Select(page => new MemoryWikiStore.WikiPage(page.PageId, page.Path, page.Payload.Title,
-            page.Payload.Markdown, page.PageUpdatedAt, page.PageUpdatedAt)).ToArray();
-        var combined = SelectContextPages(loaded.Concat(prior).ToArray()).ToList();
+            page.Payload.Markdown, page.PageUpdatedAt, page.PageUpdatedAt)).ToLookup(page => required.Any(item => item.Id == page.Id));
+        var combined = SelectContextPages([.. prior[true], .. loaded, .. prior[false]]).ToList();
         if (loaded.Any(page => combined.All(item => item.PageId != page.Id)))
             throw new WikiEditorialException([new("wiki_context_capacity", "loadPageIds", "The complete target does not fit. Preserve its identity/content; do not create a duplicate or replace an excerpt.", true)]);
         return combined;

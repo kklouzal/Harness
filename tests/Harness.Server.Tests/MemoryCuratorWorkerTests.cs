@@ -405,6 +405,24 @@ public sealed class MemoryCuratorWorkerTests
             selected.Select(page => page.Payload)).Length <= MemoryCuratorWorker.MaxContextUtf8Bytes);
     }
 
+    // A change review's gates judge the decision against every conflict page: loading a further page may displace the
+    // others, never those. Before, the loaded page took a conflict page's room and the decision was checked without it.
+    [Fact]
+    public void ContextExpansion_KeepsTheConflictPagesAndRefusesAPageThatDoesNotFitBesideThem()
+    {
+        var timestamp = new DateTime(2026, 8, 21, 13, 57, 0, DateTimeKind.Utc);
+        const int Third = MemoryCuratorWorker.MaxContextUtf8Bytes / 3;
+        var conflict = Page("conflict", new string('c', Third), timestamp);
+        var other = Page("other", new string('o', Third), timestamp);
+        var context = MemoryCuratorWorker.SelectContextPages([conflict, other]);
+
+        Assert.Equal(["conflict", "loaded"], MemoryCuratorWorker.ExpandContext(context,
+            [Page("loaded", new string('l', Third + 1_000), timestamp)], [conflict]).Select(page => page.Path));
+        var refused = Assert.Throws<WikiEditorialException>(() => MemoryCuratorWorker.ExpandContext(context,
+            [Page("loaded", new string('l', 2 * Third), timestamp)], [conflict]));
+        Assert.Equal("wiki_context_capacity", Assert.Single(refused.Issues).Code);
+    }
+
     [Fact]
     public void ContextQueries_AreIntentAwareBoundedAndFairAcrossRequests()
     {
