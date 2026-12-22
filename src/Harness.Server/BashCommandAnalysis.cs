@@ -576,6 +576,10 @@ internal sealed partial class BashCommandAnalyzer
                 case "heredoc_redirect":
                     ProcessHereDocument(scope, node);
                     break;
+                case "redirected_statement" when HidesCommand(tree, node):
+                    Opaque(scope, "command after a redirect", tree.Text(node),
+                        "The command's name follows a redirect in a place where it cannot be read. Write the redirect after the command.");
+                    break;
                 // The grammar leaves backquotes in ${x:-`…`} unread.
                 case "expansion" when tree.NamedChildren(node).SelectMany(child => tree.NamedChildren(child).Prepend(child))
                         .Any(child => tree.Kind(child) is "word" or "regex" && tree.Text(child).Contains('`')):
@@ -836,23 +840,32 @@ internal sealed partial class BashCommandAnalyzer
                 || tree.Kind(parent) is "negated_command" or "list" or "pipeline" && tree.IsLastChild(current);
              current = parent, parent = tree.Parent(current))
             if (tree.Kind(parent) == "redirected_statement")
-                foreach (var redirect in tree.Children(parent)) AddWordsAfter(redirect);
+                words.AddRange(tree.Children(parent).SelectMany(redirect => WordsAfter(tree, redirect)));
         words.RemoveAll(word => DescriptorBefore(tree, tree.EndByte(word[^1])) is not null);
         return words;
+    }
 
-        void AddWordsAfter(int redirect)
-        {
-            if (tree.Kind(redirect) == "heredoc_redirect")
-            {
-                words.AddRange(JoinedWords(tree, tree.Children(redirect).Where(child => tree.Field(child) == "argument")));
-                foreach (var child in tree.Children(redirect)) AddWordsAfter(child);
-            }
-            else if (tree.Kind(redirect) == "file_redirect")
-            {
-                var closes = tree.Children(redirect).Any(child => tree.Kind(child) is ">&-" or "<&-");
-                words.AddRange(JoinedWords(tree, tree.Children(redirect).Where(child => tree.Field(child) == "destination")).Skip(closes ? 0 : 1));
-            }
-        }
+    /// <summary>The words after a redirect's target or a here-document's delimiter, which the grammar puts in the redirect.</summary>
+    private static IEnumerable<int[]> WordsAfter(BashSyntaxTree tree, int redirect) => tree.Kind(redirect) switch
+    {
+        "heredoc_redirect" => JoinedWords(tree, tree.Children(redirect).Where(child => tree.Field(child) == "argument"))
+            .Concat(tree.Children(redirect).SelectMany(child => WordsAfter(tree, child))),
+        "file_redirect" => JoinedWords(tree, tree.Children(redirect).Where(child => tree.Field(child) == "destination"))
+            .Skip(tree.Children(redirect).Any(child => tree.Kind(child) is ">&-" or "<&-") ? 0 : 1),
+        _ => []
+    };
+
+    /// <summary>
+    /// Whether the words after a statement's redirects are a command of their own: the statement ends in an assignment or a
+    /// redirect (<c>A=1 &lt;&lt;EOF cmd</c>, <c>x | A=1 2&gt;file cmd</c>), so no command has them (<see cref="CommandWords"/>).
+    /// </summary>
+    private static bool HidesCommand(BashSyntaxTree tree, int statement)
+    {
+        int? last = statement;
+        while (last is { } node && tree.Kind(node) is "redirected_statement" or "negated_command" or "list" or "pipeline")
+            last = tree.Kind(node) == "redirected_statement" ? tree.ChildByField(node, "body") : tree.Children(node).Last();
+        return (last is not { } end || tree.Kind(end) is "variable_assignment" or "variable_assignments")
+            && tree.Children(statement).Any(redirect => WordsAfter(tree, redirect).Any());
     }
 
     /// <summary>
@@ -1006,7 +1019,7 @@ internal sealed partial class BashCommandAnalyzer
                 return;
             case "coproc":
                 // coproc [NAME] COMMAND: a simple command runs as written (NAME is only for compounds), and reads what the shell writes to it.
-                Continue(scope with { RuntimeInput = true }, arguments, source);
+                Continue(scope with { RuntimeInput = true }, SkipAssignments(scope, arguments, source, keyword: true), source);
                 return;
             case "mapfile" or "readarray":
                 InspectMapfileCallback(scope, arguments, source);
@@ -1023,13 +1036,13 @@ internal sealed partial class BashCommandAnalyzer
                 return;
             // time and ! take a whole command, also one that starts with a keyword; the grammar reads that as words.
             case "!" or "if" or "then" or "elif" or "else" or "while" or "until" or "do":
-                Continue(scope, arguments, source);
+                Continue(scope, SkipAssignments(scope, arguments, source, keyword: true), source);
                 return;
             case "exec":
                 Continue(scope, SkipOptions(arguments, ["-a"]), source);
                 return;
             case "time":
-                Continue(scope, SkipOptions(arguments, ["-f", "--format", "-o", "--output"]), source);
+                Continue(scope, SkipAssignments(scope, SkipOptions(arguments, ["-f", "--format", "-o", "--output"]), source, keyword: true), source);
                 return;
             case "nice":
                 Continue(scope, SkipOptions(arguments, ["-n", "--adjustment"]), source);
@@ -1416,15 +1429,22 @@ internal sealed partial class BashCommandAnalyzer
         return operands;
     }
 
-    /// <summary>Skips the NAME=value words before the command env or sudo runs, checking each like an assignment.</summary>
-    private ShellWord[] SkipAssignments(Scope scope, ShellWord[] words, string source)
+    /// <summary>
+    /// Skips the NAME=value words before the command env or sudo runs, checking each like an assignment. After a
+    /// <paramref name="keyword"/> (<c>time A=1 cmd</c>) only what Bash reads as an assignment is one: <c>./a=b</c> is a command.
+    /// </summary>
+    private ShellWord[] SkipAssignments(Scope scope, ShellWord[] words, string source, bool keyword = false)
     {
         var count = 0;
-        for (; count < words.Length && words[count].Parts.Any(part => !part.Dynamic && part.Text.Contains('=')); count++)
+        for (; count < words.Length && (keyword ? AssignmentWord().IsMatch(words[count].Source)
+                   : words[count].Parts.Any(part => !part.Dynamic && part.Text.Contains('='))); count++)
             if (words[count].Parts is [{ Dynamic: false } head, ..] && head.Text.IndexOf('=') is > 0 and var equals)
                 CheckStartupVariable(scope, head.Text[..equals], source, Strip(words[count], equals + 1));
         return words[count..];
     }
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=", System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
+    private static partial System.Text.RegularExpressions.Regex AssignmentWord();
 
     private void UnwrapEnv(Scope scope, IReadOnlyList<ShellWord> arguments, string source)
     {

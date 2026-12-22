@@ -646,6 +646,7 @@ public sealed class BashCommandAnalysisTests
     [InlineData("x=git; builtin read x; $x push")]
     [InlineData("x=git; command printf -v x rm; $x push")]
     [InlineData("x=git; time read x; $x push")]
+    [InlineData("x=git; x=rm 2>log\ntrue\n$x push")]
     [InlineData("x=git; time ! read x; $x push")]
     [InlineData("x=git; read <f x; $x push")]
     [InlineData("x=git; builtin declare x=rm; $x push")]
@@ -835,6 +836,9 @@ public sealed class BashCommandAnalysisTests
     [InlineData("bash -oO posix extglob -c 'git push'")]
     [InlineData("bash +c 'git push'")]
     [InlineData("! ! git push")]
+    [InlineData("time A=1 git push")]
+    [InlineData("coproc A=1 git push")]
+    [InlineData("x=1 2>log\nif c; then A=1 git push; fi")]
     [InlineData("time ! git push")]
     [InlineData("time if [ -f x ]; then git push; fi")]
     public void OptionFormsInputsAndDirectoriesDoNotHideTheRealCommand(string command)
@@ -920,6 +924,10 @@ public sealed class BashCommandAnalysisTests
     [InlineData("cd /workspaces/agent-1 && bash gone.sh", "bash script not found")]
     [InlineData("bash /*/agent-1/p.sh", "bash script path computed at run time")]
     [InlineData("source ../*/p.sh", "sourced script path computed at run time")]
+    [InlineData("true | A=1 2>log git push", "command after a redirect")]
+    [InlineData("! A=1 >log git push", "command after a redirect")]
+    [InlineData("A=1 <<E git push\nx\nE", "command after a redirect")]
+    [InlineData(">log <<E git push\nx\nE", "command after a redirect")]
     public void InputsAndScriptsOnlyKnownAtRunTimeAreOpaque(string command, string construct) =>
         Assert.Equal(construct, Assert.Single(Analyze(command, PushScripts).Opaque).Construct);
 
@@ -936,6 +944,7 @@ public sealed class BashCommandAnalysisTests
     [InlineData("taskset -p 5")]
     [InlineData("prlimit --pid 5 --nofile=10")]
     [InlineData("trap - EXIT")]
+    [InlineData("time ./a=b")]
     public void ShellsWithoutInputAndUnchangedScriptsStayAllowed(string command) =>
         Assert.Empty(Analyze(command, PushScripts).Opaque);
 

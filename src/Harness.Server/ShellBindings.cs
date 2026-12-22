@@ -192,6 +192,10 @@ internal sealed partial class ShellBindings
     private void Command(int node, ref bool disabled)
     {
         var tree = _tree;
+        // After a redirect the grammar takes the next line for the command (x=1 2>file ⏎ cmd), so x can be this shell's own.
+        if (tree.Children(node).Select(tree.Field).FirstOrDefault(field => field is "redirect" or "name") == "redirect")
+            foreach (var assignment in tree.Children(node).Where(child => tree.Kind(child) == "variable_assignment"))
+                if (tree.ChildByField(assignment, "name") is { } assigned) _invalid.Add(tree.Text(assigned));
         // Quotes and escapes removed, as bash and the analyser read them: "eval" and \eval are eval.
         var words = BashCommandAnalyzer.CommandWords(tree, node)
             .Select(word => CommandWord.Of(BashCommandAnalyzer.EvaluateWord(tree, word))).ToList();
