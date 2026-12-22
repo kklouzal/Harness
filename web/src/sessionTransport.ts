@@ -30,19 +30,19 @@ export class SessionEndedError extends Error {
   }
 }
 
-export type SessionIdentity = Readonly<{ sessionContext: string; userId: string }>
+type SessionIdentity = Readonly<{ sessionContext: string; userId: string }>
 
 /** One authenticated page session. Its signal aborts every request and stream it started. */
 export type SessionBinding = SessionIdentity & Readonly<{ signal: AbortSignal }>
 
 export type SessionRefusal = 'authentication_required' | 'session_context_mismatch' | 'antiforgery_failed' | 'fresh_authentication_required'
 
-export type SessionRefusalListener = (refusal: SessionRefusal, binding: SessionBinding | null) => void
+type SessionRefusalListener = (refusal: SessionRefusal, binding: SessionBinding | null) => void
 /**
  * Asks the person to confirm their password for an action the server refused as stale; true once it is confirmed. When
  * `signal` aborts first, that request stops waiting (the promise rejects with its reason) and the others keep the dialog.
  */
-export type Reauthenticator = (signal: AbortSignal | null) => Promise<boolean>
+type Reauthenticator = (signal: AbortSignal | null) => Promise<boolean>
 
 /** A request option beyond fetch's own: bounds each network exchange, not the wait for a password confirmation between them. */
 export type SessionRequestInit = RequestInit & { timeoutMilliseconds?: number }

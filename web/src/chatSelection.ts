@@ -78,7 +78,7 @@ export function recordShownSelection(current: ChatModeSelections, shown: {
   return { ...current, [shown.mode]: { agentId: shown.agentId, conversationId: shown.conversationId } }
 }
 
-export type ModeSwitchStep =
+type ModeSwitchStep =
   /** Stay on the current agent and show this conversation of the mode, or its empty state. */
   | { navigate: false; conversationId: string | null }
   /** Load the agent's list, then show the conversation if it still exists in the mode (else the empty state). */

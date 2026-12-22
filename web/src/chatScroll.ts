@@ -23,7 +23,7 @@ export type ChatScrollState = {
   intentUntil: number
 }
 
-export type ChatScrollDecision = {
+type ChatScrollDecision = {
   state: ChatScrollState
   /** The position to write, or null to leave it. */
   scrollTop: number | null

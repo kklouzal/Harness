@@ -142,7 +142,6 @@ export type StorageGovernanceStatus = {
   canonicalHistoryAutomaticDeletion: boolean
   pendingManagedCopyRetirements?: number
   blockedManagedCopyRetirements?: number
-  /** The cleanup worker's schedule and last finished pass since the server started; absent from an older server. */
   /** The last housekeeping pass over every account: null unless the reader is an Administrator. */
   housekeeping?: StorageHousekeeping | null
 }
@@ -605,7 +604,7 @@ export type MaintenanceFailure = {
   resolvedAt: string | null
 }
 
-export type GoalLedgerDetail = {
+type GoalLedgerDetail = {
   supportPending?: boolean
   detailRef?: string
   relatedGoalRef?: string

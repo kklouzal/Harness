@@ -1,5 +1,6 @@
-import { lazy, memo, useEffect, useId, useLayoutEffect, useRef, useState, type ClipboardEvent, type Dispatch, type FormEvent, type KeyboardEvent, type RefObject, type SetStateAction } from 'react'
+import { lazy, memo, useEffect, useId, useLayoutEffect, useRef, useState, type ClipboardEvent, type Dispatch, type FormEvent, type KeyboardEvent, type SetStateAction } from 'react'
 import type { Attachment, ExecutionScopes, Run, SkillChip } from './appTypes.ts'
+import { MAX_UPLOAD_FILES } from './attachmentUploads.ts'
 import { COMPOSER_MAX_LENGTH, composerLengthNote, composerPasteAttachesFiles, shouldSubmitComposerKey } from './appState.ts'
 import { setComposerDraft } from './composerDrafts.ts'
 import { composerActionLabel, queuedTurnPreview, type QueuedTurn } from './composerQueue.ts'
@@ -60,7 +61,6 @@ type ChatComposerProps = {
   removeStagedSkill: (skillId: string) => void
   uploadingAttachments: boolean
   attachmentError: string | null
-  attachmentInputRef: RefObject<HTMLInputElement | null>
   /** The current upload limits, in words. */
   attachmentLimitsText: string
   /** What the selected model will do with staged files; selection can change after staging. */
@@ -107,7 +107,7 @@ export const ChatComposer = memo(function ChatComposer({
   queuedEditBusy, queuedEditProblem,
   editedTurn, sendingTurnEdit, cancelTurnEdit, queuedTurns, queueHold, queueBlocksIdleActions, editReplacesRewind, failedQueuedTurn, steeringQueuedTurnId, steerInterrupts, stagedAttachments,
   stagedSkills, skillNote, attachSkill, removeStagedSkill, uploadingAttachments,
-  attachmentError, attachmentInputRef, attachmentLimitsText, attachmentNotices, mcpSelection, stageMcpAttachments, contextEmpty, contextStatus, latestRun, activeRun, pendingCompaction,
+  attachmentError, attachmentLimitsText, attachmentNotices, mcpSelection, stageMcpAttachments, contextEmpty, contextStatus, latestRun, activeRun, pendingCompaction,
   expandReasoningBlocks, expandTools, setExpandTools, showInjections, clearingContext, manualCompacting, setComposerDrafts, setResumeRuns,
   setExpandReasoningBlocks, setShowInjections, showChatter, setShowChatter, postMessage, cancelQueuedTurnEdit, uploadAttachments, removeStagedAttachment,
   retryFailedQueuedTurn, steerQueuedHead, beginQueuedTurnEdit, discardQueuedTurn, clearConversationContext,
@@ -175,12 +175,13 @@ export const ChatComposer = memo(function ChatComposer({
       setCaret(position)
     },
   })
+  const attachmentInput = useRef<HTMLInputElement>(null)
   const [fileLimitsFor, setFileLimitsFor] = useState<string | null>(null)
   const [resourcePickerFor, setResourcePickerFor] = useState<string | null>(null)
   const resourceServers = mcpSelection?.servers.filter((server) => server.enabled && server.capabilities?.resources === true) ?? []
   const waitingForContext = !executionScopes && !editedTurn && !editedQueuedTurn
   const lengthNote = composerLengthNote(messageContent.length)
-  const attachDisabled = Boolean(editedQueuedTurn) || Boolean(editedTurn) || uploadingAttachments || stagedAttachments.length >= 6
+  const attachDisabled = Boolean(editedQueuedTurn) || Boolean(editedTurn) || uploadingAttachments || stagedAttachments.length >= MAX_UPLOAD_FILES
   // Typing on a short phone screen, styles.css sets aside the channel chatter toggle, the composer's label, the pane switch and
   // the Runtime strip; More (shown only then) brings them back until focus leaves the composer.
   // Only the message box starts the typing layout. Focusing a button (Retry,
@@ -355,7 +356,7 @@ export const ChatComposer = memo(function ChatComposer({
           const files = Array.from(event.clipboardData.files)
           if (!composerPasteAttachesFiles(event.clipboardData.types, files.length, event.clipboardData.getData('text/plain'))) return
           event.preventDefault()
-          void uploadAttachments(files)
+          uploadAttachments(files)
         }}
         onKeyDown={(event: KeyboardEvent<HTMLTextAreaElement>) => {
           if (slashMenu.handleKeyDown(event) || argumentMenu.handleKeyDown(event)) return
@@ -376,14 +377,18 @@ export const ChatComposer = memo(function ChatComposer({
           disabled={Boolean(editedQueuedTurn) || Boolean(editedTurn)}
           hidden
           multiple
-          onChange={(event) => void uploadAttachments(event.target.files)}
-          ref={attachmentInputRef}
+          onChange={(event) => {
+            uploadAttachments(event.target.files)
+            // The files are taken (or refused). A kept value would make choosing the same file again change nothing.
+            event.target.value = ''
+          }}
+          ref={attachmentInput}
           type="file"
         />
         <button
           disabled={attachDisabled}
           title={`Attach files · ${attachmentLimitsText}`}
-          onClick={() => attachmentInputRef.current?.click()}
+          onClick={() => attachmentInput.current?.click()}
           type="button"
         >
           <Icon name="paperclip" /><span className="attach-label">{uploadingAttachments ? 'Uploading…' : 'Attach files'}</span>

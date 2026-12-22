@@ -86,6 +86,8 @@ test('an untitled conversation is titled by its first message', async () => {
   assert.equal(autoConversationTitle('Please review the pull request that changes the conversation rail ordering and tell me what breaks'),
     'Please review the pull request that changes the…')
   assert.equal(autoConversationTitle('x'.repeat(100)), `${'x'.repeat(60)}…`)
+  // The 60-unit cut falls inside the emoji: half of it could not be stored.
+  assert.equal(autoConversationTitle(`${'x'.repeat(59)}🚀${'y'.repeat(20)}`), `${'x'.repeat(59)}…`)
   assert.equal(autoConversationTitle('[Harness command /review · .harness/commands/review.md]\nReview pull request 12'), '/review')
   assert.equal(autoConversationTitle('   \n\t'), null)
 })

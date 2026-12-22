@@ -34,7 +34,7 @@ import { CopyButton } from './CopyButton.ts'
 import { placeChatter, transcriptRowTime, useChannelChatter, type ChatterSource } from './channelChatter.ts'
 import { chatterInterleave } from './ChannelChatter.tsx'
 
-export type ChatTranscriptRow = TranscriptRow<Message, ToolExecution, ReasoningMessage, Run, ConversationCompaction>
+type ChatTranscriptRow = TranscriptRow<Message, ToolExecution, ReasoningMessage, Run, ConversationCompaction>
 
 type ChatTranscriptProps = {
   rows: ChatTranscriptRow[]

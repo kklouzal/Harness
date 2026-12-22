@@ -781,6 +781,8 @@ While the reader follows the newest history (at the bottom, no older section ope
 
 ## SSE and client reconciliation
 
+Every event stream of this API sends a comment line when it was quiet for 15 seconds. The browser treats about a minute without a byte as a lost connection and reconnects.
+
 The conversation stream carries bounded durable snapshots plus process-local assistant/reasoning/tool and usage events. Shared REST/SSE row readers keep the underlying message/run/tool shapes consistent. Snapshot contents include the relevant run/tool/job/compaction/goal state; a client must validate actual current fields rather than assume the historical minimal example is exhaustive.
 
 `liveWindow=true` keeps at most 50 messages/reasoning rows, 100 recent runs plus the active run and referenced session-fallback identities, 100 tool receipts, and a 50-record summary window that can retain the additionally probed active anchor. Message/tool/summary text is budgeted using stored octet lengths before transfer; JSON escaping shares the 16 MiB frame ceiling. Only complete rows can leave a window. Reasoning rows carry `contentBytes` for by-ID loading; tool output follows `includeOutput` and its existing 120-second inline-success policy. The optional `coverage` object reports `messagesComplete`, `reasoningComplete`, `runsComplete`, `toolsComplete`, `compactionsComplete`, and their conjunction `historyComplete`; false never attests absence of historical rows.

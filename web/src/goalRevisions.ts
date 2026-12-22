@@ -5,7 +5,7 @@ import { hasServerText, isRecord } from './jsonValues.ts'
 // route returns each revision's stored goal; only the fields a person reads are decoded here.
 type RevisionDetail = { id: string; kind: string; text: string; retracted: boolean }
 export type GoalRevision = { revision: string; changedAt: string; outcome: string; state: string; details: RevisionDetail[] }
-export type GoalRevisionPage = { revisions: GoalRevision[]; nextCursor: string | null }
+type GoalRevisionPage = { revisions: GoalRevision[]; nextCursor: string | null }
 
 export function goalRevisionsPath(conversationId: string, goalId: string, cursor?: string | null): string {
   const query = new URLSearchParams({ limit: '50' })

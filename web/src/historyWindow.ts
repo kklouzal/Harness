@@ -72,6 +72,10 @@ export function historyFloorAfterRead(from: HistoryCursor | null, runs: readonly
   return { runId: run.id, createdAt: run.createdAt, runSequence: from.runSequence }
 }
 
+/** The window from `floor` on holds the run from its start: it is no use to read older history for one of its rows. */
+export const historyHoldsRun = (floor: Exclude<HistoryFloor, null>, run: RunKey) =>
+  run.id === floor.runId ? floor.runSequence === null : compareRunOrder(run, { id: floor.runId, createdAt: floor.createdAt }) > 0
+
 /** A row of the floor's run lies before the floor when the window starts inside that run after it. */
 const beforeFloorInRun = (floor: HistoryCursor, row: { runId: string; runSequence: number | null }) =>
   row.runId === floor.runId && floor.runSequence !== null && (row.runSequence ?? -1) < floor.runSequence

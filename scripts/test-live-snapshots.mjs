@@ -208,7 +208,15 @@ try {
   await installSessionRoutes(page)
   await page.goto(origin)
   await page.getByText('Durable message 0', { exact: true }).waitFor()
+  await idle()
+  // The stream's first baseline comes after the first read ended: an older row changed between the two, which no event says.
+  const readsBeforeBaseline = reads
+  messages = messages.map(row => row.id === 'message-0' ? { ...row, content: 'Changed before the first baseline' } : row)
   await emit('conversation-state', snapshot(false))
+  await page.getByText('Changed before the first baseline', { exact: true }).waitFor()
+  await idle()
+  assert.equal(reads, readsBeforeBaseline + 1)
+  checks.push('A partial first baseline after the first read ended reads the history once more')
   assert.ok((await page.evaluate(() => window.__liveFixture.urls())).some(url =>
     url.includes('liveWindow=true') && url.includes('targetedHistory=true')))
   await idle()

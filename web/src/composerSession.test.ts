@@ -47,6 +47,12 @@ test('composer session round-trips drafts, FIFO identity, phases, and retry targ
   assert.deepEqual(decodeComposerSession(encodeComposerSession(state)), state)
 })
 
+test('a queued message survives a reload whatever the length of its failure reason', () => {
+  const turn = { id: 'turn', content: 'Keep this message', phase: 'failed' as const, error: 'x'.repeat(5_000) }
+  const saved = encodeComposerSession({ drafts: {}, queues: { chat: [turn] }, conversations: {} })
+  assert.deepEqual(decodeComposerSession(saved).queues.chat, [{ ...turn, error: 'x'.repeat(1_000) }])
+})
+
 test('queued question answers retain their question identity across reload', () => {
   const state = {
     drafts: {},

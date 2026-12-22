@@ -6,7 +6,7 @@ import { toolOutputBytes } from './toolOutput.ts'
 export type ContextSettings = Pick<RuntimeSettings, 'revision' | 'goalLedgerMode'>
 
 type SourceValue = string | number | boolean | null | readonly SourceValue[]
-export type ContextEstimateSource = readonly SourceValue[]
+type ContextEstimateSource = readonly SourceValue[]
 
 // This is an immutable witness of the inputs visible in this tab, not a server
 // revision or proof of invisible skill-delivery / other-tab changes. Copy only

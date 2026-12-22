@@ -335,7 +335,7 @@ const snapshot = (state, conversationId, agentId) => {
   const transcript = state.transcripts[conversationId]
   return { conversationId, agentId, messages: transcript?.messages ?? [{ id: uuid(800), conversationId, runId: null, runSequence: null, role: 'user',
     content: 'Build the Coding mode UI.', createdAt: stamp(2) }], runs: transcript?.runs ?? [], reasoningMessages: [],
-  toolExecutions: transcript?.toolExecutions ?? [], execJobs: [],
+  toolExecutions: transcript?.toolExecutions ?? [], execJobs: state.execJobs?.[conversationId] ?? [],
   interactiveSessions: [], compactions: [], goalLedger: null, maintenanceFailures: [], ...(coding ? { coding } : {}),
   ...(state.subagents[conversationId] ? { subagents: { ...state.subagents[conversationId],
     teamMessagesVersion: teamMessagesVersion(state.teamMessages[conversationId] ?? []) } } : {}) }
@@ -585,6 +585,7 @@ async function route(state, request) {
     { name: 'btw', description: 'Ask a side question without adding it to the conversation.', argumentHint: '<question>', source: 'builtin',
       kind: 'control', aliases: [], path: null, mcp: null },
     { name: 'undo', description: 'Undo the last turn’s file changes.', argumentHint: null, source: 'builtin', kind: 'control', aliases: [], path: null, mcp: null },
+    { name: 'think', description: 'Show or select the thinking level.', argumentHint: '[level|default]', source: 'builtin', kind: 'control', aliases: [], path: null, mcp: null },
   ], diagnostics: [] })
 
   // The conversation's own settled deletion (the rail's Delete, and a project deleted with its conversations).
@@ -614,6 +615,10 @@ async function route(state, request) {
     if (tail === 'commands' && method === 'POST') {
       body()
       await state.commandGate
+      if (state.commandRefusal) return json({ error: state.commandRefusal }, 409)
+      if (request.postDataJSON().name === 'think') return json({ command: 'think', outcome: 'reply', disposition: 'command_thinking_selected', tone: 'success',
+        message: 'Thinking set to high.', turn: null,
+        conversation: { ...Object.values(state.agentConversations).flat().find(item => item.id === id), reasoningEffort: 'high' } })
       return json({ command: 'btw', outcome: 'reply', disposition: 'side_answer', tone: 'info', conversation: null, turn: null,
         message: 'The rail lists **projects** first.\n\n<img src="x" onerror="window.__sideAnswerInjected = true">' })
     }
@@ -806,7 +811,11 @@ async function route(state, request) {
         createdAt: stamp(50) }, run: { ...state.transcripts[id].runs[0], id: uuid(44), status: 'queued', startedAt: null, completedAt: null,
         createdAt: stamp(50) } }, 202)
     }
-    if (['compactions', 'exec-jobs', 'attachments'].includes(tail)) return json([])
+    if (tail === 'exec-jobs') return json(state.execJobs?.[id] ?? [])
+    const execJob = tail.startsWith('exec-jobs/') && state.execJobs?.[id]?.find(item => tail === `exec-jobs/${item.id}`)
+    if (execJob) return json({ ...execJob, stdoutTail: `output of ${execJob.command}`, stderrTail: '', stdoutTruncated: false, stderrTruncated: false,
+      stdoutTailAvailable: true, stderrTailAvailable: true })
+    if (['compactions', 'attachments'].includes(tail)) return json([])
     if (tail === 'reasoning-messages') return json([])
     if (tail === 'subagents') {
       const tool = url.searchParams.get('toolExecutionId'), subagent = url.searchParams.get('subagent')
@@ -2099,6 +2108,46 @@ try {
       assert.equal(await composer.inputValue(), 'an unsent draft', 'the draft the edit replaced comes back')
       assert.equal(state.bodies.some(item => item.path === `/api/conversations/${c1}/turns`), false, 'an edit is not a plain turn')
     })
+    await check('a command that fails after a switch to another conversation says so when its conversation is shown again', async () => {
+      const gate = Promise.withResolvers()
+      state.commandGate = gate.promise
+      state.commandRefusal = 'The side question could not be asked.'
+      const composer = page.locator('#message')
+      const row = title => page.locator('.project-rail .coding-row', { hasText: title })
+      await composer.fill('/btw is this lost?')
+      await page.keyboard.press('Enter')
+      await page.locator('.slash-command-notice').getByText('Running /btw…').waitFor()
+      await row('Explore the parser').click()
+      await page.locator('#messages-title', { hasText: 'Explore the parser' }).waitFor()
+      const answered = page.waitForResponse(response => response.url().endsWith(`/api/conversations/${c1}/commands`))
+      gate.resolve()
+      await answered
+      await row('Add the coding UI').click()
+      await page.locator('.slash-command-notice.error').getByText('The side question could not be asked.').waitFor()
+      assert.equal(await composer.inputValue(), '/btw is this lost?', 'the refused command stays in the box')
+    })
+    await check('a selection command that ends after a switch leaves the shown conversation its context measurement', async () => {
+      const gate = Promise.withResolvers()
+      state.commandGate = gate.promise
+      state.commandRefusal = null
+      const composer = page.locator('#message')
+      const row = title => page.locator('.project-rail .coding-row', { hasText: title })
+      const status = page.locator('#message-queue-status .composer-status-text')
+      await composer.fill('/think high')
+      await page.keyboard.press('Enter')
+      await page.locator('.slash-command-notice').getByText('Running /think…').waitFor()
+      await row('Explore the parser').click()
+      await page.locator('#messages-title', { hasText: 'Explore the parser' }).waitFor()
+      await status.getByText('100 / 262,144').waitFor()
+      const answered = page.waitForResponse(response => response.url().endsWith(`/api/conversations/${c1}/commands`))
+      gate.resolve()
+      await (await answered).finished()
+      await page.waitForTimeout(300)
+      assert.match(await status.textContent(), /100 \/ 262,144/)
+      await row('Add the coding UI').click()
+      await page.locator('.slash-command-notice').getByText('Thinking set to high.').waitFor()
+      assert.equal(await composer.inputValue(), '', 'the accepted command left the box')
+    })
     await check('no unexpected requests or page errors (issues and side answers)', () => assert.deepEqual(state.errors, []))
     await context.close()
   })
@@ -2324,6 +2373,19 @@ try {
           [['Terminal 1', String(expected === 'Terminal 1')], ['Terminal 2', String(expected === 'Terminal 2')]])
         assert.deepEqual(await shownPanel(), [expected])
       }
+    })
+    await check('the Runtime tab shows a job’s output, of the first job at once and of a chosen one', async () => {
+      const finished = (n, command) => ({ id: uuid(n), command, status: 'succeeded', createdAt: stamp(n - 880), startedAt: stamp(n - 880),
+        completedAt: stamp(n - 879), exitCode: 0, error: null, stdoutBytes: 20, stderrBytes: 0, stdoutPath: null, stderrPath: null })
+      state.execJobs = { [c1]: [finished(901, 'npm run build'), finished(902, 'npm test')] }
+      await emitState(c1, agentA)
+      const outputReads = () => state.requests.filter(item => item.path.includes('/exec-jobs/')).length
+      assert.equal(outputReads(), 0, 'no output is read while another tab is shown')
+      await inspector.getByRole('tab', { name: /^Runtime/ }).click()
+      await inspector.getByText('output of npm test', { exact: true }).waitFor()
+      await inspector.getByRole('list', { name: 'Background jobs' }).getByRole('button', { name: /npm run build/ }).click()
+      await inspector.getByText('output of npm run build', { exact: true }).waitFor()
+      await inspector.getByRole('tab', { name: /Terminal/ }).click()
     })
     await check('a quarantined environment is explained in the Runtime and Terminal panes, with what an Administrator must do', async () => {
       assert.equal(await inspector.getByText(/execution environment is quarantined/).count(), 0, 'nothing is said while the environment is fine')
@@ -2980,6 +3042,22 @@ try {
       await problem.getByText(/The subagent’s full history could not be loaded/).waitFor()
       await problem.getByRole('button', { name: 'Retry' }).waitFor()
       await page.evaluate(([value, data]) => window.__emit(value, 'conversation-history-invalidated', data), [match, { conversationId: childConversations.running }])
+      await problem.waitFor({ state: 'detached' })
+      await page.getByRole('region', { name: 'Subagent transcript' }).getByText('Inspect the parser and report evidence.').waitFor()
+    })
+    await check('subagents: a deleted child’s stream is not reconnected, and the view says why', async () => {
+      const problem = page.locator('.subagent-view-problem')
+      await page.evaluate((match) => {
+        const fetch = window.fetch
+        window.__restoreFetch = () => { window.fetch = fetch }
+        window.fetch = (input, init) => String(input).includes(match) ? Promise.resolve(new Response(null, { status: 404 })) : fetch(input, init)
+        for (const source of window.__sources) if (source.readyState !== 2 && source.url.includes(match)) source.onerror(new Event('error'))
+      }, `/conversations/${childConversations.running}/events`)
+      await problem.getByText('This subagent’s conversation no longer exists: it was deleted.').waitFor()
+      await page.evaluate(() => window.__restoreFetch())
+      await problem.getByRole('button', { name: 'Retry' }).click()
+      await subagentEvents(page, childConversations.running)
+      await emitState(childConversations.running, agentA)
       await problem.waitFor({ state: 'detached' })
       await page.getByRole('region', { name: 'Subagent transcript' }).getByText('Inspect the parser and report evidence.').waitFor()
     })

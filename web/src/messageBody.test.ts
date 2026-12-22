@@ -50,6 +50,19 @@ test('assistant content renders broader GFM semantics', () => {
   assert.match(html, /<a href="https:\/\/example\.com\/path" target="_blank" rel="noopener noreferrer">https:\/\/example\.com\/path<\/a>/)
 })
 
+test('footnote links stay in the page: they lead to the note and back in the same text', () => {
+  for (const kind of ['assistant', 'message', 'wiki'] as const) {
+    const html = renderToStaticMarkup(createElement(MessageBody, { kind, content: 'A claim[^1].\n\n[^1]: The note.' }))
+    const links = [...html.matchAll(/<a [^>]*>/g)].map((match) => match[0])
+    assert.deepEqual(links.map((anchor) => /href="([^"]*)"/.exec(anchor)?.[1]), ['#user-content-fn-1', '#user-content-fnref-1'])
+    for (const anchor of links) assert.doesNotMatch(anchor, /target=/)
+    assert.match(html, /<li id="user-content-fn-1">/)
+    // A click finds the note by comparing the link's fragment with the ids as written.
+    const accented = renderToStaticMarkup(createElement(MessageBody, { kind, content: 'A claim[^é].\n\n[^é]: The note.' }))
+    assert.equal(accented.includes(`<li id="${/href="#(user-content-fn-[^"]*)"/.exec(accented)?.[1]}">`), true)
+  }
+})
+
 test('assistant HTML is not executed and unsafe links have no href', () => {
   const html = renderToStaticMarkup(createElement(MessageBody, {
     kind: 'assistant',

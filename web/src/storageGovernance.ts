@@ -62,7 +62,7 @@ const housekeepingSteps: Record<string, string> = {
   pass: 'the whole run',
 }
 
-export type HousekeepingSummary = { schedule: string; last: string; failure: string | null }
+type HousekeepingSummary = { schedule: string; last: string; failure: string | null }
 
 /** What the cleanup worker last did and when it runs next, in words. Counts cover every account on the server. */
 export function describeHousekeeping(housekeeping: StorageHousekeeping, formatTime: (time: number) => string): HousekeepingSummary {

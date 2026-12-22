@@ -1,5 +1,6 @@
 import { createElement, Fragment, useLayoutEffect, useRef, type ReactNode } from 'react'
 import { InteractiveTerminalPanel } from './InteractiveTerminalPanel.ts'
+import { statusWords } from './appState.ts'
 import type { ExecJob, ExecJobStatus, InteractiveSession } from './appTypes.ts'
 import { compactByteCount, compactElapsed } from './byteCount.ts'
 import { decodeExecJobScheduling, execJobReadiness } from './execJobScheduling.ts'
@@ -199,7 +200,7 @@ export function RuntimeInspectorBody({
   return createElement(Fragment, null,
     error && createElement('p', { className: 'job-inspector-error', role: 'alert' }, error),
     actionError && createElement('p', { className: 'job-inspector-error', role: 'alert' }, actionError),
-    notice && createElement('p', { className: 'job-inspector-error', role: 'status' }, notice),
+    notice && createElement('p', { className: 'muted jobs-empty', role: 'status' }, notice),
     createElement('section', { 'aria-labelledby': 'interactive-sessions-heading', className: 'runtime-section' },
       createElement('h3', { id: 'interactive-sessions-heading' },
         `Interactive terminals · ${activeInteractiveSessions} active`),
@@ -211,7 +212,7 @@ export function RuntimeInspectorBody({
           key: session.sessionId,
         },
         createElement('div', { className: 'interactive-session-heading' },
-          createElement('span', { className: `job-status ${session.status}` }, session.status.replaceAll('_', ' ')),
+          createElement('span', { className: `job-status ${session.status}` }, statusWords(session.status)),
           createElement('span', null, `${session.rows}×${session.columns} · model controlled`),
         ),
         createElement('code', { title: session.command }, session.command),
@@ -252,7 +253,7 @@ export function RuntimeInspectorBody({
             },
             type: 'button',
           },
-          createElement('span', { className: `job-status ${job.status}` }, job.status),
+          createElement('span', { className: `job-status ${job.status}` }, statusWords(job.status)),
           createElement('code', null, job.command),
           createElement('small', null,
             `Created ${formatDateTime(job.createdAt)} · ${compactByteCount(job.stdoutBytes)} out · ${compactByteCount(job.stderrBytes)} err`,
@@ -271,7 +272,7 @@ export function RuntimeInspectorBody({
       }, 'Back to jobs'),
       createElement('div', { className: 'job-detail-heading' },
         createElement('div', null,
-          createElement('span', { className: `job-status ${selectedJob.status}` }, selectedJob.status),
+          createElement('span', { className: `job-status ${selectedJob.status}` }, statusWords(selectedJob.status)),
           createElement(KeyboardScrollable, { as: 'div', label: 'Job command', className: 'job-command', contentKey: selectedJob.command },
             createElement('code', null, selectedJob.command)),
         ),
@@ -298,8 +299,8 @@ export function RuntimeInspectorBody({
           ? `${selectedJob.scheduling.capacity.serviceRunning} / ${selectedJob.scheduling.capacity.serviceLimit} running; ${selectedJob.scheduling.capacity.serviceOutstanding} reserved`
           : `${selectedJob.scheduling.capacity.finiteRunning} / ${selectedJob.scheduling.capacity.finiteLimit} running`) : null,
         selectedJob.scheduling ? value('Queue', `${selectedJob.scheduling.capacity.queued} / ${selectedJob.scheduling.capacity.queuedLimit} waiting`) : null,
-        selectedJob.scheduling?.waitingReason ? value('Waiting for', selectedJob.scheduling.waitingReason.replaceAll('_', ' ')) : null,
-        selectedJob.scheduling?.settlement ? value('Process settlement', selectedJob.scheduling.settlement.replaceAll('_', ' ')) : null,
+        selectedJob.scheduling?.waitingReason ? value('Waiting for', statusWords(selectedJob.scheduling.waitingReason)) : null,
+        selectedJob.scheduling?.settlement ? value('Process settlement', statusWords(selectedJob.scheduling.settlement)) : null,
         selectedJob.scheduling?.capacity.finiteQuarantined !== undefined ? value('Held finite leases', selectedJob.scheduling.capacity.finiteQuarantined) : null,
         selectedJob.scheduling?.capacity.serviceQuarantined !== undefined ? value('Held service leases', selectedJob.scheduling.capacity.serviceQuarantined) : null,
         value('Started', selectedJob.startedAt

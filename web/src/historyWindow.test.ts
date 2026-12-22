@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  compactionAnchorHeld, compareRunOrder, historyCutLinked, historyFloorAfterRead, historyFloorOfSnapshot, historyListPath, historyRelease,
+  compactionAnchorHeld, compareRunOrder, historyCutLinked, historyFloorAfterRead, historyFloorOfSnapshot, historyHoldsRun, historyListPath, historyRelease,
   historyWindowCut, readHistoryWindowStart, releasedHistoryFloor, withinHistoryWindow, HISTORY_RELEASE_ITEMS, HISTORY_WINDOW_ITEMS,
   type HistoryCutRow,
 } from './historyWindow.ts'
@@ -59,6 +59,14 @@ test('the floor is the read window\'s first position, or none when the window re
   // An older window that ends inside the floor's run does not list that run: the floor it was read before supplies it.
   assert.deepEqual(historyFloorAfterRead({ runId: 'r3', runSequence: 7 }, [...runs, { id: 'r3', createdAt: '2026-01-01T00:00:03Z' }]),
     { runId: 'r3', createdAt: '2026-01-01T00:00:03Z', runSequence: 7 })
+})
+
+test('the held window has a run whole from its first run on, unless it starts inside that run', () => {
+  const floor = { runId: 'b', createdAt: '2026-10-01T00:02:00Z', runSequence: null }
+  assert.equal(historyHoldsRun(floor, run('a', '2026-10-01T00:01:00Z')), false)
+  assert.equal(historyHoldsRun(floor, run('b', '2026-10-01T00:02:00Z')), true)
+  assert.equal(historyHoldsRun(floor, run('c', '2026-10-01T00:03:00Z')), true)
+  assert.equal(historyHoldsRun({ ...floor, runSequence: 4 }, run('b', '2026-10-01T00:02:00Z')), false)
 })
 
 test('a snapshot contributes only rows of the held window', () => {
