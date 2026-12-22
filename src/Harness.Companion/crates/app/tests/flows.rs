@@ -627,6 +627,29 @@ async fn captures_map_coordinates_and_artifacts_transfer_with_acknowledgment() {
     app.begin_exit();
 }
 
+/// An action of several events can fail between them: the model must look before it repeats it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_action_that_failed_part_way_says_it_may_have_had_an_effect() {
+    let harness = FakeHarness::start().await;
+    let (_bed, fake, app, mut session) = connected(&harness).await;
+    let acquired = session.call_ok("desktop.acquire", serde_json::Value::Null, Some("run-1")).await;
+    let mut attempt = async |events: usize, action: serde_json::Value| {
+        {
+            let mut desktop = fake.0.lock().unwrap();
+            desktop.events.clear();
+            desktop.fail_input_after = Some(events);
+        }
+        let error = session.call_err("desktop.perform", serde_json::json!({ "desktop_session_id": acquired["desktop_session_id"], "actions": [action] }), Some("run-1")).await.error.unwrap();
+        assert_eq!(error.code, codes::INPUT_FAILED);
+        error.may_have_executed
+    };
+    let chord = serde_json::json!({ "op": "key_chord", "keys": ["CTRL", "A"] });
+    assert!(!attempt(0, chord.clone()).await, "its first key never went down");
+    assert!(attempt(2, chord).await, "CTRL+A was pressed");
+    assert!(attempt(0, serde_json::json!({ "op": "text", "text": "ab", "method": "type" })).await, "some of the text may be typed");
+    app.begin_exit();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a29_geometry_changes_stop_the_batch_with_partial_progress() {
     let harness = FakeHarness::start().await;
@@ -1083,6 +1106,30 @@ async fn artifact_write_flows_to_disk_with_acks_and_digest_checks() {
     app.begin_exit();
 }
 
+/// Stop Agent refuses an upload's end as it does anything that changes this computer, and nothing of it is left behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_cut_short_by_stop_agent_leaves_nothing() {
+    let harness = FakeHarness::start().await;
+    let (bed, _fake, app, mut session) = connected(&harness).await;
+    let folder = bed.root.join("uploads");
+    std::fs::create_dir(&folder).unwrap();
+    let files = || std::fs::read_dir(&folder).unwrap().count();
+    let mut begin = Vec::new();
+    for name in ["ended.txt", "aborted.txt"] {
+        let (text, _) = transfer_id();
+        session.call_ok("artifact.write_begin", serde_json::json!({ "transfer_id": text, "path": folder.join(name).display().to_string(), "size": 0, "sha256": harness_companion_trust::sha256_hex(b"") }), None).await;
+        begin.push(text);
+    }
+    assert_eq!(files(), 2);
+    app.stop_agent();
+    let refused = session.call_err("artifact.write_end", serde_json::json!({ "transfer_id": begin[0] }), None).await.error.unwrap();
+    assert_eq!(refused.code, codes::DEVICE_STOPPED_BY_USER);
+    assert_eq!(files(), 1);
+    session.call_ok("artifact.write_abort", serde_json::json!({ "transfer_id": begin[1] }), None).await;
+    assert_eq!(files(), 0);
+    app.begin_exit();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acknowledging_bytes_never_sent_ends_the_connection() {
     let harness = FakeHarness::start().await;
@@ -1194,6 +1241,47 @@ async fn a57a_a_connected_device_learns_a_new_address_and_moves_when_its_work_en
     app.begin_exit();
 }
 
+/// An upload is several calls with only chunks between them, and the connection's end loses it: whatever waits for this
+/// computer to be idle waits for its end too, and lets it end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a57a_an_upload_under_way_is_work_and_may_finish() {
+    let harness = FakeHarness::start().await;
+    let moved = harness.second_listener().await;
+    let (bed, _fake, app, mut session) = connected(&harness).await;
+    let target = bed.root.join("pushed.txt");
+    let (text, id) = transfer_id();
+    session.call_ok("artifact.write_begin", serde_json::json!({ "transfer_id": text, "path": target.display().to_string(), "size": 5, "sha256": harness_companion_trust::sha256_hex(b"hello") }), None).await;
+
+    // Taken up long ago, so it moves at once unless something runs, and then refuses new work.
+    let document = published_address(&harness, &moved);
+    harness.script(|s| s.trust_document = Some(document));
+    app.refresh_trust().await;
+    app.config.update(|c| c.companion_url_moved_at -= 7 * 86_400).unwrap();
+    // A pass already under way, from the session's own timer, takes this one's place: the state it sends is what to wait for.
+    let passes = tokio::spawn({
+        let app = app.clone();
+        async move {
+            loop {
+                app.maintenance_pass().await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    });
+    session.device_state(|s| s.companion_url_error.as_deref().is_some_and(|t| t.contains("refusing new work"))).await;
+    let refused = session.call_err("process.start", sh("true"), None).await.error.expect("this session goes on, and refuses new work");
+    assert_eq!(refused.code, codes::DEVICE_UPDATING);
+
+    let header = ArtifactChunkHeader { version: wire::REVISION as u8, transfer_id: id, offset: 0, length: 5 };
+    let mut message = header.encode().to_vec();
+    message.extend_from_slice(b"hello");
+    let _ = session.to_device.send(Message::binary(message));
+    session.call_ok("artifact.write_end", serde_json::json!({ "transfer_id": text }), None).await;
+    assert_eq!(std::fs::read(&target).unwrap(), b"hello");
+    assert_eq!(harness.next_session().await.hello.companion_url, moved);
+    passes.abort();
+    app.begin_exit();
+}
+
 /// Never idle: a job cannot hold the old name for good. New work is refused first, as retryable, and at the limit the move ends the
 /// job, which the device reports the way any lost connection is: cancelled, with the connection named, and its output kept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1226,10 +1314,7 @@ async fn a57a_a_device_that_is_never_idle_still_moves_by_the_limit() {
     assert!(refused.retryable, "the model can wait this out");
 
     app.config.update(|c| c.companion_url_moved_at -= 2 * 3600).unwrap();
-    // Seen once under load and not explained: say what the device was doing.
-    let Some(mut through_new) = harness.session_within(Duration::from_secs(30)).await else {
-        panic!("no session through the moved address within 30 seconds; the device's diagnostics:\n{}", app.diagnostics_text());
-    };
+    let mut through_new = harness.next_session().await;
     passes.abort();
     assert_eq!(through_new.hello.companion_url, moved);
     let ack = through_new.device_state(|s| s.companion_url_ack.is_some()).await;
@@ -1240,6 +1325,79 @@ async fn a57a_a_device_that_is_never_idle_still_moves_by_the_limit() {
     assert_eq!(ended["state"], "cancelled");
     assert!(ended["reason"].as_str().unwrap().contains("connection to Harness was lost"), "{ended}");
     through_new.call_ok("process.start", sh("true"), None).await;
+    app.begin_exit();
+}
+
+/// Harness answered a check before the address changed, and the answer came after a later check had already followed the change:
+/// what it said is old, and must not move the device back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a57a_a_late_answer_cannot_undo_a_newer_address() {
+    let harness = FakeHarness::start().await;
+    let moved = harness.second_listener().await;
+    let (_bed, _fake, app, mut session) = connected(&harness).await;
+    let _job = start_long_job(&mut session).await;
+    let original = app.config.get().companion_url;
+    let answer = std::sync::Arc::new(tokio::sync::Notify::new());
+    harness.script(|s| s.hold_trust = Some((original, answer.clone())));
+    let refresh = |app: &std::sync::Arc<harness_companion::app::App>| {
+        let app = app.clone();
+        tokio::spawn(async move { app.refresh_trust().await })
+    };
+    // The session's own first pass may be the one held here, which is the same case.
+    let earlier = refresh(&app);
+    wait_for("the earlier check's answer to be under way", || harness.observed(|o| o.trust_held) == 1).await;
+
+    let document = published_address(&harness, &moved);
+    harness.script(|s| s.trust_document = Some(document));
+    let mut later = refresh(&app);
+    // Long enough for the later check to finish, if it does not wait for the earlier one.
+    let _ = tokio::time::timeout(Duration::from_secs(1), &mut later).await;
+    answer.notify_one();
+    earlier.await.unwrap();
+    if !later.is_finished() {
+        later.await.unwrap();
+    }
+    app.refresh_trust().await;
+    assert_eq!(app.config.get().companion_url, moved);
+    let moves = app.diagnostics_text().matches("hostname moved to").count();
+    assert_eq!(moves, 1, "the late answer moved the device back in between:\n{}", app.diagnostics_text());
+    app.begin_exit();
+}
+
+/// `welcome` names an address, and it changes again before the device has checked that one. The document its session then reads
+/// is the newer word, however long the address in `welcome` takes to answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a57a_the_address_in_welcome_cannot_undo_a_newer_document() {
+    let harness = FakeHarness::start().await;
+    let (named_by_welcome, newest) = (harness.second_listener().await, harness.second_listener().await);
+    let (_bed, _fake, app, session) = connected(&harness).await;
+    let welcome = std::sync::Arc::new(tokio::sync::Notify::new());
+    harness.script(|s| s.hold_welcome = Some(welcome.clone()));
+    let hellos = harness.observed(|o| o.seen_serials.len());
+    drop(session);
+    wait_for("the next hello", || harness.observed(|o| o.seen_serials.len()) > hellos).await;
+
+    let answer = std::sync::Arc::new(tokio::sync::Notify::new());
+    let document = published_address(&harness, &newest);
+    harness.script(|s| {
+        s.announce_url = Some(named_by_welcome.clone());
+        s.trust_document = Some(document);
+        s.hold_trust = Some((named_by_welcome.clone(), answer.clone()));
+    });
+    welcome.notify_one();
+    let announced = harness.next_session().await;
+    harness.script(|s| s.announce_url = None);
+    // Time for a check of the welcome's address to be asked, if one is made; it must not outlive this session.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(announced);
+    let through_newest = harness.next_session().await;
+    assert_eq!(through_newest.hello.companion_url, newest);
+    answer.notify_one();
+    // Time for a check of the older address to finish, if one is waiting for that answer.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(app.config.get().companion_url, newest);
+    let events = app.diagnostics_text();
+    assert!(!events.contains(&format!("moved to {named_by_welcome}")), "a check of the older address moved the device:\n{events}");
     app.begin_exit();
 }
 
@@ -1264,15 +1422,7 @@ async fn a57a_an_address_changed_back_ends_the_warning_about_it() {
 
     let document = published_address(&harness, &original);
     harness.script(|s| s.trust_document = Some(document));
-    // The session's own first pass may still be checking the old answer, and a later check clears what it leaves.
-    let until = Instant::now() + Duration::from_secs(30);
-    loop {
-        app.refresh_trust().await;
-        if app.settings_snapshot().last_error.is_none() || Instant::now() > until {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    app.refresh_trust().await;
     assert_eq!(app.settings_snapshot().last_error, None);
     let cleared = session.device_state(|s| s.companion_url_ack.is_some()).await;
     assert_eq!(cleared.companion_url_ack.as_deref(), Some(original.as_str()));
@@ -1322,6 +1472,12 @@ async fn a42_an_offered_update_downloads_resumably_verifies_and_is_ready() {
     app.check_updates().await;
     assert_eq!(harness.observed(|o| o.range_requests.len()), requests);
     assert!(app.settings_snapshot().update_state.contains("ready"));
+
+    // Harness was rolled back before it was applied: what it no longer offers is not installed.
+    harness.script(|s| s.manifest.as_mut().unwrap()["version"] = serde_json::json!("1.0.0"));
+    app.check_updates().await;
+    assert_eq!(harness_companion::update::UpdateRecord::load(&bed.paths).unwrap().ready, None);
+    assert!(!app.settings_snapshot().update_state.contains("ready"));
     app.begin_exit();
 }
 

@@ -258,7 +258,7 @@ async fn close(session: Live) {
 }
 
 async fn start_session(shared: &Arc<Shared>) -> Result<Live, Status> {
-    let unavailable = |error: ashpd::Error| Status::Unavailable(format!("The desktop portal is unavailable: {error}"));
+    let unavailable = |error: ashpd::Error| Status::Unavailable { at: Instant::now(), reason: format!("The desktop portal is unavailable: {error}") };
     let denied = |reason: String| Status::Denied { at: Instant::now(), reason };
 
     let proxy = RemoteDesktop::new().await.map_err(unavailable)?;
@@ -356,7 +356,7 @@ async fn start_session(shared: &Arc<Shared>) -> Result<Live, Status> {
         let fd = screencast.open_pipe_wire_remote(&session, Default::default()).await.map_err(unavailable);
         let fd: OwnedFd = closed(&session, fd).await?;
         let started = PipewireHandle::start(fd, None, streams.iter().map(|stream| stream.node_id).collect(), shared.frames.clone(), shared.commands.clone())
-            .map_err(|reason| Status::Unavailable(format!("PipeWire could not start: {reason}")));
+            .map_err(|reason| Status::Unavailable { at: Instant::now(), reason: format!("PipeWire could not start: {reason}") });
         Some(closed(&session, started).await?)
     } else {
         None

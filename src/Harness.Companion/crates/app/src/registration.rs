@@ -105,7 +105,7 @@ impl Registration {
     }
 }
 
-/// Uppercase fingerprints are refused so a digest compares as one exact string.
+/// Lowercase only, as Harness writes them, so an identifier compares as one exact string.
 pub fn is_uuid(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes.len() == 36

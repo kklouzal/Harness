@@ -301,8 +301,9 @@ impl Journal {
     }
 
     pub fn finish(&self, call_id: &str, state: CallState, status: &str, result: Option<serde_json::Value>, error: Option<ErrorBody>) -> Result<(), Failure> {
+        let answered = result.is_some();
         let stored = result.filter(|r| serde_json::to_vec(r).map(|b| b.len() <= MAX_STORED_RESULT_BYTES).unwrap_or(false));
-        let dropped = stored.is_none() && state == CallState::Completed;
+        let dropped = answered && stored.is_none() && state == CallState::Completed;
         self.change(call_id, |r| {
             r.state = state;
             r.status = Some(status.to_string());
@@ -526,6 +527,10 @@ mod tests {
         journal.finish("c", CallState::Completed, "ok", Some(big), None).unwrap();
         let record = journal.inspect("c").unwrap();
         assert!(record.result.is_none() && record.result_dropped);
+        // Some calls answer with nothing, and nothing was dropped.
+        journal.reserve("e", "d", "m", 200, 100).unwrap();
+        journal.finish("e", CallState::Completed, "ok", None, None).unwrap();
+        assert!(!journal.inspect("e").unwrap().result_dropped);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

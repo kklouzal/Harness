@@ -228,7 +228,6 @@ pub fn prepare_wizard_setup() -> Result<(SetupPlan, Option<Replacement>), Failur
 
 /// Every rule about the setup file against what is installed. Reads only the ledger.
 pub fn decide_setup(options: &SetupOptions, existing: &crate::state::Config, registration: &Registration, machine: &MachinePaths, now: i64) -> Result<SetupDecision, Failure> {
-
     let replaces_pending = existing.enrollment_unbound() && existing.instance_id == registration.instance_id;
     let repair = existing.state != RegistrationState::Unconfigured && existing.instance_id == registration.instance_id && !options.replace && !replaces_pending;
     if existing.state != RegistrationState::Unconfigured && existing.instance_id != registration.instance_id && !options.replace {
@@ -582,7 +581,7 @@ fn remove_install_tree(_paths: &Paths) -> Result<(), Failure> {
     let copy = std::env::temp_dir().join(format!("harness-companion-uninstall-{}.exe", std::process::id()));
     std::fs::copy(current_exe()?, &copy).map_err(|e| Failure::io("uninstall helper copy", e))?;
     platform::delete_at_next_signin(&copy);
-    std::process::Command::new(&copy).arg("uninstall-finish").arg(std::process::id().to_string()).spawn().map_err(|e| Failure::io("uninstall helper", e))?;
+    std::process::Command::new(&copy).arg("uninstall-finish").spawn().map_err(|e| Failure::io("uninstall helper", e))?;
     Ok(())
 }
 

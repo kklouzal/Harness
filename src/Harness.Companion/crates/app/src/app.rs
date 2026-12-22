@@ -4,7 +4,7 @@ use crate::activity::Activity;
 use crate::artifacts::ArtifactStore;
 use crate::credentials::{self, DeviceFacts};
 use crate::desktop_ops::DesktopManager;
-use crate::exec::{Dispatcher, Services, WorkGate};
+use crate::exec::{Dispatcher, Services, SessionLink, WorkGate};
 use crate::failure::{Failure, codes};
 use crate::http::HttpClient;
 use crate::jobs::JobManager;
@@ -27,7 +27,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::Notify;
 
 const SLOW_RETRY: Duration = Duration::from_secs(300);
 const TRUST_POLL: Duration = Duration::from_secs(30);
@@ -141,7 +141,7 @@ pub struct App {
     artifacts: Arc<ArtifactStore>,
     journal: Arc<Journal>,
     activity: Arc<Activity>,
-    link: Arc<Mutex<Option<mpsc::Sender<Frame>>>>,
+    link: Arc<Mutex<Option<Arc<SessionLink>>>>,
     status: Mutex<Status>,
     /// Retry, or a configuration change the supervisor should see at once.
     wake: Notify,
@@ -159,6 +159,9 @@ pub struct App {
     started: Instant,
     trust_document: Mutex<Option<TrustDocument>>,
     trust_refresh_at: Mutex<i64>,
+    /// Held from asking for the trust document to the end of what it changes. Nothing in a document orders it against
+    /// another of the same generation, so this does: an answer that arrives late cannot undo what a newer one changed.
+    trust_turn: tokio::sync::Mutex<()>,
     /// Stop, Resume and a retried save each read and write both the stopped flag and its saved copy.
     stop_transition: Mutex<()>,
     renewal_check_at: Mutex<i64>,
@@ -183,7 +186,7 @@ impl App {
         let config = ConfigStore::load(&options.paths)?;
         let journal = Arc::new(Journal::open(&options.paths.journal(), now())?);
         let artifacts = ArtifactStore::open(&options.paths.artifacts())?;
-        let link: Arc<Mutex<Option<mpsc::Sender<Frame>>>> = Arc::new(Mutex::new(None));
+        let link: Arc<Mutex<Option<Arc<SessionLink>>>> = Arc::new(Mutex::new(None));
         let activity = Arc::new(Activity::default());
         let gate = Arc::new(WorkGate::default());
         gate.stopped.store(config.get().agent_stopped, Ordering::SeqCst);
@@ -196,9 +199,9 @@ impl App {
                 job_journal.job_finished(&frame.job_id);
                 job_activity.job_ended(&frame);
             }
-            if let Some(sender) = job_link.lock().expect("link lock").as_ref() {
+            if let Some(link) = job_link.lock().expect("link lock").as_ref() {
                 // Advisory: a lost event is reconciled by inspection.
-                let _ = sender.try_send(Frame::JobState(frame));
+                let _ = link.control.try_send(Frame::JobState(frame));
             }
         });
         let jobs = Arc::new(JobManager::open(&options.paths.jobs(), artifacts.clone(), job_events, now())?);
@@ -206,8 +209,8 @@ impl App {
 
         let lost_link = link.clone();
         let lost: Arc<dyn Fn(wire::DesktopLostFrame) + Send + Sync> = Arc::new(move |frame| {
-            if let Some(sender) = lost_link.lock().expect("link lock").as_ref() {
-                let _ = sender.try_send(Frame::DesktopLost(frame));
+            if let Some(link) = lost_link.lock().expect("link lock").as_ref() {
+                let _ = link.control.try_send(Frame::DesktopLost(frame));
             }
         });
         let desktop = Arc::new(DesktopManager::new(options.backend.as_ref().map(Arc::clone).map_err(Clone::clone), artifacts.clone(), lost));
@@ -241,6 +244,7 @@ impl App {
             started: Instant::now(),
             trust_document: Mutex::new(None),
             trust_refresh_at: Mutex::new(0),
+            trust_turn: tokio::sync::Mutex::new(()),
             stop_transition: Mutex::new(()),
             renewal_check_at: Mutex::new(0),
             forced_renewal_retry: Mutex::new((0, 0)),
@@ -480,7 +484,7 @@ impl App {
         let established = session::handshake(socket, hello).await?;
         let welcome = established.welcome.clone();
         let channels = session::channels(&welcome.session_id);
-        *self.link.lock().expect("link lock") = Some(channels.link.control.clone());
+        *self.link.lock().expect("link lock") = Some(channels.link.clone());
         // Before this session shows as connected: a pass that saw it connected with the move still unacknowledged
         // would plan the move again and end the very session that completes it.
         self.acknowledge_address();
@@ -572,8 +576,8 @@ impl App {
     }
 
     fn send_state(&self, frame: DeviceStateFrame) {
-        if let Some(sender) = self.link.lock().expect("link lock").as_ref() {
-            let _ = sender.try_send(Frame::DeviceState(frame));
+        if let Some(link) = self.link.lock().expect("link lock").as_ref() {
+            let _ = link.control.try_send(Frame::DeviceState(frame));
         }
     }
 
@@ -610,15 +614,11 @@ impl App {
     }
 
     /// Applies what `welcome` announced (spec 8.6, 18.1).
-    fn on_welcome(self: &Arc<Self>, welcome: &wire::WelcomeFrame) {
+    fn on_welcome(&self, welcome: &wire::WelcomeFrame) {
         let config = self.config.get();
-        if welcome.companion_url != config.companion_url {
-            *self.url_retry_at.lock().expect("url lock") = 0;
-            let this = self.clone();
-            let url = welcome.companion_url.clone();
-            self.runtime.spawn(async move { this.verify_companion_url(&url).await });
-        }
-        if welcome.trust_generation > config.trust_generation {
+        // This session's first pass reads the document, which publishes the same address and generation and is the newer word:
+        // a check of the copy here could end after the address had changed again, and move the device back.
+        if welcome.companion_url != config.companion_url || welcome.trust_generation > config.trust_generation {
             *self.trust_refresh_at.lock().expect("trust lock") = 0;
         }
         // Check at every connect (spec 18.1), unless failed checks are backing off.
@@ -628,16 +628,13 @@ impl App {
     }
 
     /// Verifies the new address with full TLS checks and only then persists it (spec 8.2 step 2).
-    pub async fn verify_companion_url(self: &Arc<Self>, url: &str) {
+    async fn verify_companion_url(&self, url: &str) {
         let config = self.config.get();
         let result: Result<(), Failure> = async {
             let origin = check_origin(url, "https").map_err(|e| Failure::new(codes::SETUP_INVALID, e))?;
-            let (document, _) = machine_trust::fetch(&self.http(), url, &config.instance_id, 0).await?;
-            if document.instance_id != config.instance_id {
-                return Err(Failure::new(codes::WRONG_INSTANCE, "The new address answers for another Harness."));
-            }
+            machine_trust::fetch(&self.http(), url, &config.instance_id, 0).await?;
             let control = control_url_for(&origin);
-            // A second check that finished later must not restart the limit on the first's move.
+            // A Settings import may have brought this address meanwhile, and then it is no new move.
             self.config.update(|c| {
                 if c.companion_url != url {
                     c.companion_url = url.to_string();
@@ -669,6 +666,7 @@ impl App {
 
     /// Fetches the trust document, spools it for the helper and works out what to acknowledge.
     pub async fn refresh_trust(self: &Arc<Self>) {
+        let _turn = self.trust_turn.lock().await;
         let config = self.config.get();
         match machine_trust::fetch(&self.http(), &config.companion_url, &config.instance_id, config.trust_generation).await {
             Ok((document, bytes)) => {
@@ -680,7 +678,6 @@ impl App {
                 let installed = document.highest_step_generation().filter(|g| view.generation.is_some_and(|have| have >= *g));
                 let staged = document.device_ca.staged_generation;
                 let credential_generation = config.credential.as_ref().map(|c| c.device_ca_generation).unwrap_or(0);
-                let new_generation = view.generation.unwrap_or(config.trust_generation).max(config.trust_generation);
                 let active = document.device_ca.active_generation;
                 let move_credential = match (staged, installed) {
                     (Some(g), Some(_)) if g > credential_generation => Some(g),
@@ -691,7 +688,7 @@ impl App {
                     _ => None,
                 };
                 let _ = self.config.update(|c| {
-                    c.trust_generation = new_generation;
+                    c.trust_generation = c.trust_generation.max(view.generation.unwrap_or(0));
                     c.successor_root_acknowledged = installed.or(c.successor_root_acknowledged);
                     if move_credential.is_some() {
                         c.renew_for_device_ca = move_credential;
@@ -704,7 +701,12 @@ impl App {
                 self.send_state(state);
                 self.follow_published_address(&published).await;
             }
-            Err(failure) => self.diag("trust", format!("{}: {}", failure.code, failure.message)),
+            Err(failure) => {
+                self.diag("trust", format!("{}: {}", failure.code, failure.message));
+                // `welcome` may have named what this did not reach, so it does not wait for the hourly refresh.
+                let mut at = self.trust_refresh_at.lock().expect("trust lock");
+                *at = (*at).min(now() + URL_RETRY_SECONDS);
+            }
         }
     }
 
@@ -883,27 +885,21 @@ impl App {
     }
 
     async fn retry_url(self: &Arc<Self>, time: i64) {
-        let pending = self.status.lock().expect("status lock").url_error.clone();
-        let at = *self.url_retry_at.lock().expect("url lock");
-        let Some(text) = pending else { return };
-        if time < at {
+        let _turn = self.trust_turn.lock().await;
+        if self.status.lock().expect("status lock").url_error.is_none() || time < *self.url_retry_at.lock().expect("url lock") {
             return;
         }
         // What is published now, since the name that failed may have been changed since.
         let published = self.trust_document.lock().expect("trust lock").as_ref().map(|d| d.companion_url.clone());
-        match published {
-            Some(url) => self.follow_published_address(&url).await,
-            None => {
-                if let Some((url, _)) = text.split_once(": ") {
-                    self.verify_companion_url(url).await;
-                }
-            }
+        if let Some(url) = published {
+            self.follow_published_address(&url).await;
         }
     }
 
     fn is_busy(&self) -> bool {
         let (owner, recording) = self.desktop.owner_summary();
-        owner || recording || self.jobs.active_count() > 0 || self.dispatcher.inflight_count() > 0
+        let transferring = self.link.lock().expect("link lock").as_ref().is_some_and(|link| link.is_transferring());
+        owner || recording || transferring || self.jobs.active_count() > 0 || self.dispatcher.inflight_count() > 0
     }
 
     fn set_update_state(&self, state: UpdateState) {
@@ -953,6 +949,7 @@ impl App {
             Ok(manifest) => manifest,
             Err(failure) if failure.code == codes::UPDATE_UNAVAILABLE => {
                 *self.update_interval.lock().expect("update lock") = wire::UPDATE_CHECK_SECONDS;
+                self.withdraw_ready(None);
                 return;
             }
             Err(failure) => {
@@ -965,6 +962,7 @@ impl App {
             // This process is the version under test: the launcher owns the record until it decides.
             return;
         }
+        self.withdraw_ready(Some(&manifest.version));
         if !wants_offer(&record, &self.options.version, &manifest.version) {
             *self.update_interval.lock().expect("update lock") = wire::UPDATE_CHECK_SECONDS;
             return;
@@ -998,6 +996,21 @@ impl App {
         }
         *self.update_interval.lock().expect("update lock") = wire::UPDATE_CHECK_SECONDS;
         self.set_update_state(UpdateState { state: "ready".into(), version: Some(manifest.version), error: None });
+    }
+
+    /// Forgets a version made ready that Harness no longer offers, as after its own rollback. Applying it would
+    /// leave Harness's version, and Harness refusing it would mark it bad here for good.
+    fn withdraw_ready(&self, offered: Option<&str>) {
+        if self.update_record().ready.is_none_or(|ready| Some(ready.version.as_str()) == offered) {
+            return;
+        }
+        if let Err(failure) = self.change_update_record(|record| record.ready = None) {
+            self.record_error("update", &failure);
+            return;
+        }
+        // What else waits for work to end asks for this again on its next pass.
+        self.gate.draining.store(false, Ordering::SeqCst);
+        self.set_update_state(initial_update_state(&self.update_record(), &self.options.version));
     }
 
     fn update_check_failed(&self, failure: &Failure) {

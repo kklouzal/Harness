@@ -420,6 +420,58 @@ fn literal_text_round_trips_including_characters_outside_the_keymap() {
     assert_eq!(client.text(), text);
 }
 
+/// As a layout change or another keyboard does: what the spare keys held is gone with the old keymap, or stays beside it.
+#[test]
+fn remapped_characters_stay_right_when_the_keymap_changes() {
+    let xvfb = Xvfb::start(320, 240, &[]);
+    let backend = X11Backend::open_unwatched(&xvfb.display).unwrap();
+    let client = TestClient::start(&xvfb.display, 0, 0, 320, 240, 0);
+    let (min, max) = (client.conn.setup().min_keycode, client.conn.setup().max_keycode);
+    let original = client.conn.get_keyboard_mapping(min, max - min + 1).unwrap().reply().unwrap();
+    let per = original.keysyms_per_keycode;
+    let mut input = backend.input().unwrap();
+    let mut types = |text: &str| {
+        input.type_text(text).unwrap();
+        client.wait_for("remapped text", |recorded| recorded.text.chars().count() >= text.chars().count());
+        assert_eq!(client.text(), text);
+        *client.events.lock().unwrap() = Recorded::default();
+    };
+    types("日");
+
+    client.conn.change_keyboard_mapping(max - min + 1, min, per, &original.keysyms).unwrap().check().unwrap();
+    types("日");
+
+    // One key only, so the spare keys keep what they hold, until it is replaced.
+    let last = original.keysyms.chunks(usize::from(per)).rposition(|keysyms| keysyms[0] != 0).unwrap();
+    let key = &original.keysyms[last * usize::from(per)..][..usize::from(per)];
+    client.conn.change_keyboard_mapping(1, min + last as u8, per, key).unwrap().check().unwrap();
+    types("日");
+    let others: String = (0x4e00u32..0x4e00 + 300).filter_map(char::from_u32).collect();
+    types(&others);
+    types("日");
+
+    // Nor does the end of the session take a key that a new keymap put where a spare one was. A key held when the
+    // keymap changes is released where it went down.
+    let symbols = || {
+        let reply = client.conn.get_keyboard_mapping(min, max - min + 1).unwrap().reply().unwrap();
+        (usize::from(reply.keysyms_per_keycode), reply.keysyms)
+    };
+    let (width, mapped) = symbols();
+    let spare = mapped.iter().position(|&keysym| keysym == 0x0100_65e5).unwrap() / width;
+    let mut replaced = original.keysyms.clone();
+    let of = |letter: char| replaced.iter().position(|&keysym| keysym == u32::from(letter)).unwrap();
+    let (a, b) = (of('a'), of('b'));
+    replaced.swap(a, b);
+    replaced[spare * usize::from(per)] = u32::from('x');
+    input.key("A", true).unwrap();
+    client.conn.change_keyboard_mapping(max - min + 1, min, per, &replaced).unwrap().check().unwrap();
+    input.key("A", false).unwrap();
+    client.wait_for("the held key", |recorded| recorded.keys.len() >= 2 && recorded.held_keycodes.is_empty());
+    drop(input);
+    let (width, mapped) = symbols();
+    assert_eq!(mapped[spare * width], u32::from('x'));
+}
+
 #[test]
 fn an_unsupported_character_types_nothing_and_names_itself() {
     let xvfb = Xvfb::start(320, 240, &[]);

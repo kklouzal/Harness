@@ -207,7 +207,7 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
         catch (JsonException exception) { return Refuse($"node_copy arguments are invalid: {TextBounds.BoundDiagnostic(exception.Message, 300)}. Nothing was copied."); }
         if (copy?.FromPath is not { Length: > 0 } || copy.ToPath is not { Length: > 0 })
             return Refuse("node_copy needs from_path and to_path. Nothing was copied.");
-        if (copy.ExpectedSha256 is { } digest && (digest.Length != 64 || !digest.All(Uri.IsHexDigit)))
+        if (copy.ExpectedSha256 is { } digest && (digest.Length != 64 || !digest.All(char.IsAsciiHexDigitLower)))
             return Refuse("node_copy expected_sha256 must be 64 lowercase hex characters. Nothing was copied.");
         // A fixed conversation moves files only between its node and Harness, whose storage holds the conversation.
         NodeResolution ResolveSide(string? name, bool defaultSource)

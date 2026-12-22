@@ -449,6 +449,28 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal("succeeded", await RunStatusAsync(rig));
         }
 
+        [PostgreSqlFact]
+        public async Task ASearchOfOneNamedFileFindsItInsideAHiddenFolderToo()
+        {
+            await using var rig = await NodeRigAsync();
+            rig.Router.OnCall = (call, _) => call.Method == CompanionProtocol.Methods.FileSearch
+                ? FakeDeviceRouter.Ok(call, new CompanionSearchResult([new(((CompanionSearchParams)call.Params!).Path, 3, "needle")], false))
+                : FakeDeviceRouter.Ok(call, new { });
+            var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+            var results = await NodeTurnAsync(rig, claim, [(FileTools.SearchName, new { query = "needle", path = "/home/me/.config/app.conf", node = "dev-01" })]);
+            Assert.Equal(3, (int)Assert.Single(JsonNode.Parse(results[0].Content)!["matches"]!.AsArray())!["line"]!);
+        }
+
+        [PostgreSqlFact]
+        public async Task ACopyIsRefusedForADigestTheDeviceWouldNotCompare()
+        {
+            await using var rig = await NodeRigAsync();
+            var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+            var results = await NodeTurnAsync(rig, claim, [(NodeTools.CopyName, new { from_path = "a", to_node = "dev-01", to_path = "/tmp/a", expected_sha256 = new string('A', 64) })]);
+            Assert.Contains("64 lowercase hex", results[0].Content);
+            Assert.Empty(rig.Router.Calls);
+        }
+
         // Its digest covers the whole file: the prefix would pass the compare-and-swap and replace it.
         [PostgreSqlFact]
         public async Task AFileThatGrewPastOneReadIsNotEdited()
@@ -471,10 +493,12 @@ public sealed partial class RunWorkerPostgreSqlTests
         public async Task AnUnknownOutcomeReachesTheModelNothingIsRepeatedAndTheRunContinues()
         {
             await using var rig = await NodeRigAsync();
+            var asked = 0;
             rig.Router.OnCall = (call, _) => call.Method switch
             {
                 CompanionProtocol.Methods.ProcessStart => new(call.CallId!.Value, "unknown", null, new(CompanionProtocol.Errors.OutcomeUnknown, "connection ended", true, false), true),
-                CompanionProtocol.Methods.CallInspect => FakeDeviceRouter.Ok(call, new { state = "unknown" }),
+                CompanionProtocol.Methods.CallInspect => FakeDeviceRouter.Ok(call, asked++ == 0 ? new CompanionCallInspectResult("unknown", null, null, null, null)
+                    : new CompanionCallInspectResult("started", null, null, null, "unattached")),
                 _ => FakeDeviceRouter.Ok(call, new { })
             };
             var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
@@ -483,7 +507,9 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal(CompanionProtocol.Errors.OutcomeUnknown, (string)receipt["code"]!);
             Assert.Equal("unknown", (string)receipt["executed"]!);
             Assert.Single(rig.Router.Calls, call => call.Method == CompanionProtocol.Methods.ProcessStart);
-            Assert.Single(rig.Router.Calls, call => call.Method == CompanionProtocol.Methods.CallInspect);
+            // It is asked about once for its outcome, and once more for a job it may have started: nothing here would follow that one.
+            Assert.Equal(2, asked);
+            Assert.Equal("unattached", ((CompanionJobParams)Assert.Single(rig.Router.Calls, call => call.Method == CompanionProtocol.Methods.ProcessCancel).Params!).JobId);
             Assert.Equal("succeeded", await RunStatusAsync(rig));
             // The journal says the same: no terminal outcome, and the call has its record.
             Assert.Equal("unknown", await rig.ScalarAsync<string>("SELECT state FROM companion_device_calls WHERE owner_user_id=@owner"));
@@ -517,6 +543,22 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal("/srv/app", starts[0].GetProperty("cwd").GetString());
             Assert.Equal("/srv/app", starts[1].GetProperty("cwd").GetString());
             Assert.Equal("/srv/app", await rig.ScalarAsync<string>("SELECT working_directory FROM conversation_node_state WHERE conversation_id=@conversation"));
+        }
+
+        [PostgreSqlFact]
+        public async Task AForegroundCommandThatCannotBeFollowedIsCancelled()
+        {
+            await using var rig = await NodeRigAsync();
+            rig.Router.OnCall = (call, _) => call.Method switch
+            {
+                CompanionProtocol.Methods.ProcessStart => FakeDeviceRouter.Ok(call, new CompanionStartResult("job-1", 7)),
+                CompanionProtocol.Methods.ProcessInspect => new(call.CallId ?? Guid.NewGuid(), "ok", null, null, true),
+                _ => FakeDeviceRouter.Ok(call, new { })
+            };
+            var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+            var results = await NodeTurnAsync(rig, claim, [(ExecTool.Name, new { command = "make", node = "dev-01" })]);
+            Assert.Equal("unknown", (string)JsonNode.Parse(results[0].Content)!["executed"]!);
+            Assert.Equal("job-1", ((CompanionJobParams)Assert.Single(rig.Router.Calls, call => call.Method == CompanionProtocol.Methods.ProcessCancel).Params!).JobId);
         }
 
         // Dispatch reuses the device list its route was resolved from: one read per device call, after the run's one for its frame.
@@ -909,6 +951,26 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
 
         [PostgreSqlFact]
+        public async Task ARecordingWhoseDesktopLeaseWasLostAcquiresItOnceMore()
+        {
+            await using var rig = await NodeRigAsync();
+            var acquired = 0;
+            rig.Router.OnCall = (call, _) => call.Method switch
+            {
+                CompanionProtocol.Methods.DesktopAcquire => FakeDeviceRouter.Ok(call, new CompanionAcquireResult($"desktop-{++acquired}", 120)),
+                CompanionProtocol.Methods.RecordingStart => JsonSerializer.SerializeToElement(call.Params).GetProperty("desktop_session_id").GetString() == "desktop-1"
+                    ? new(call.CallId ?? Guid.NewGuid(), "error", null, new(CompanionProtocol.Errors.DesktopSessionInvalid, "ended", false, true), true)
+                    : FakeDeviceRouter.Ok(call, new CompanionRecordingStartResult("rec-1")),
+                _ => FakeDeviceRouter.Ok(call, new { })
+            };
+            var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+            var results = await NodeTurnAsync(rig, claim, [(NodeTools.DesktopRecordName, new { node = "dev-01", action = "start", seconds = 5 })]);
+            Assert.True(results[0].Success, results[0].Content);
+            Assert.Equal("rec-1", (string)JsonNode.Parse(results[0].Content)!["recording_id"]!);
+            Assert.Equal(2, acquired);
+        }
+
+        [PostgreSqlFact]
         public async Task ARecordingIsCappedByTheModelAndAModelWithNoVideoPathGetsAClearReceipt()
         {
             await using var rig = await NodeRigAsync();
@@ -1287,11 +1349,14 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
 
         // A publish's answer can be lost with its connection. Asked again when the device is back: nothing is sent twice.
+        // An edited file too large for one call is published the same way as a copy.
         [PostgreSqlFact]
-        public async Task ACopyWhosePublishAnswerWasLostAsksTheDeviceInsteadOfSendingAgain()
+        public async Task AnUploadWhosePublishAnswerWasLostAsksTheDeviceInsteadOfSendingAgain()
         {
             await using var rig = await NodeRigAsync();
             await File.WriteAllTextAsync(Path.Combine(rig.WorkspaceOf, "lost.txt"), "lost answer", rig.Token);
+            var large = Encoding.UTF8.GetBytes("old" + new string('n', NodeRunSession.DirectWriteBytes));
+            var digest = Convert.ToHexString(SHA256.HashData(large)).ToLowerInvariant();
             var end = Guid.NewGuid();
             var uploads = 0;
             rig.Router.OnUpload = (_, _, _, _, _) =>
@@ -1299,13 +1364,25 @@ public sealed partial class RunWorkerPostgreSqlTests
                 uploads++;
                 return Task.FromResult(new CompanionCallOutcome(end, "unknown", null, new CompanionErrorBody(CompanionProtocol.Errors.OutcomeUnknown, "The connection ended.", true, false), true));
             };
-            rig.Router.OnCall = (call, _) => call.Method == "call.inspect"
-                ? FakeDeviceRouter.Ok(call, new CompanionCallInspectResult("completed", "ok", JsonSerializer.SerializeToElement(new { path = "/home/me/lost.txt" }), null, null))
-                : FakeDeviceRouter.Ok(call, new { });
+            rig.Router.OnDownload = async (_, destination) =>
+            {
+                await destination.WriteAsync(large);
+                return new(new(Guid.NewGuid(), "ok", null, null, true), null, large.Length);
+            };
+            rig.Router.OnCall = (call, _) => call.Method switch
+            {
+                "call.inspect" => FakeDeviceRouter.Ok(call, new CompanionCallInspectResult("completed", "ok", JsonSerializer.SerializeToElement(new { path = "/home/me/lost.txt" }), null, null)),
+                CompanionProtocol.Methods.FileStat => FakeDeviceRouter.Ok(call, new CompanionStatResult("/home/me/large.txt", "file", large.Length, null, digest)),
+                CompanionProtocol.Methods.ArtifactFromPath => FakeDeviceRouter.Ok(call, new CompanionArtifactInfo("artifact-1", large.Length, digest, "text/plain", "2026-11-03T00:00:00Z")),
+                _ => FakeDeviceRouter.Ok(call, new { })
+            };
             var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
-            var results = await NodeTurnAsync(rig, claim, [(NodeTools.CopyName, new { from_node = "harness", from_path = "lost.txt", to_node = "dev-01", to_path = "/home/me/lost.txt" })]);
+            var results = await NodeTurnAsync(rig, claim, [
+                (NodeTools.CopyName, new { from_node = "harness", from_path = "lost.txt", to_node = "dev-01", to_path = "/home/me/lost.txt" }),
+                (FileTools.EditName, new { path = "large.txt", old_text = "old", new_text = "new", node = "dev-01" })]);
             Assert.Equal("copied", (string)JsonNode.Parse(results[0].Content)!["status"]!);
-            Assert.Equal(1, uploads);
+            Assert.True(results[1].Success, results[1].Content);
+            Assert.Equal(2, uploads);
         }
 
         // Spec 4.2 and 17.4: the same pair as a job, listed with its run's sessions, read by exec_status, and it ends with its run.
@@ -1448,6 +1525,46 @@ public sealed partial class RunWorkerPostgreSqlTests
             {
                 await stop.CancelAsync();
                 await supervisor.StopAsync(CancellationToken.None);
+            }
+        }
+
+        [PostgreSqlFact]
+        public async Task ADatabaseOutageAsAJobEndsDoesNotTurnItsResultIntoAFailure()
+        {
+            await using var rig = await NodeRigAsync();
+            var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+            var session = await InsertSessionAsync(rig, claim.Id, "pty-outage");
+            // The first attempt to record an end fails as a restarting server's connections do. A sequence outlives the rollback.
+            await rig.SqlAsync($$"""
+                CREATE SEQUENCE job_end_attempts;
+                GRANT USAGE ON SEQUENCE job_end_attempts TO {{TestDatabase.RuntimeRole}};
+                CREATE FUNCTION fail_first_job_end() RETURNS trigger LANGUAGE plpgsql AS $fixture$
+                BEGIN
+                    IF NEW.status <> 'running' AND nextval('job_end_attempts') = 1 THEN
+                        RAISE EXCEPTION 'Synthetic outage' USING ERRCODE='57P01';
+                    END IF;
+                    RETURN NEW;
+                END $fixture$;
+                CREATE TRIGGER fail_first_job_end BEFORE UPDATE ON exec_jobs FOR EACH ROW EXECUTE FUNCTION fail_first_job_end();
+                """);
+            var (supervisor, store, _) = JobRig(rig);
+            rig.Router.OnCall = (call, _) => FakeDeviceRouter.Ok(call,
+                call.Method == CompanionProtocol.Methods.ProcessInspect ? Terminal("exited", exit: 0) : new { });
+            using var stop = new CancellationTokenSource();
+            await supervisor.StartAsync(stop.Token);
+            try
+            {
+                var finished = await EventuallyAsync(() => store.GetProviderPayloadReadAsync(rig.Fixture.UserId, rig.Fixture.ConversationId, session, rig.Token),
+                    read => read.ObservedTerminal, "terminal session");
+                Assert.Equal("succeeded", finished.Status);
+                Assert.Equal(2L, await rig.ScalarAsync<long>("SELECT last_value FROM job_end_attempts"));
+            }
+            finally
+            {
+                await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, claim.OwnerUserId, claim.Id, "Fixture run is not executed.");
+                await stop.CancelAsync();
+                await supervisor.StopAsync(CancellationToken.None);
+                await rig.SqlAsync("DROP TRIGGER fail_first_job_end ON exec_jobs; DROP FUNCTION fail_first_job_end(); DROP SEQUENCE job_end_attempts;");
             }
         }
 

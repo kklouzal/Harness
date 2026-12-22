@@ -11,7 +11,7 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC_EX, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC_EX, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LWIN,
     VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT, VK_TAB, VK_V,
 };
@@ -137,18 +137,20 @@ fn keyboard_input(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT
     INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 } } }
 }
 
-/// A named key, sent with its scan code as well, because some programs read only that.
+/// A named key, sent with its scan code as well, because some programs read only that. Not by scan code
+/// (`KEYEVENTF_SCANCODE`): the foreground window's layout would decide which key that is, so Ctrl+A could
+/// arrive as Ctrl+Q, and Pause's code (0xe11d) without its prefix is Ctrl's.
 fn key_input(key: &keys::KeyDef, down: bool) -> INPUT {
     // SAFETY: takes values only.
     let scan = unsafe { MapVirtualKeyW(u32::from(key.vk), MAPVK_VK_TO_VSC_EX) } as u16;
-    let mut flags = KEYEVENTF_SCANCODE;
+    let mut flags = KEYBD_EVENT_FLAGS(0);
     if key.extended || scan >> 8 == 0xe0 {
         flags |= KEYEVENTF_EXTENDEDKEY;
     }
     if !down {
         flags |= KEYEVENTF_KEYUP;
     }
-    keyboard_input(VIRTUAL_KEY(key.vk), scan & 0xff, flags)
+    keyboard_input(VIRTUAL_KEY(key.vk), if scan >> 8 == 0xe1 { 0 } else { scan & 0xff }, flags)
 }
 
 fn button_flags(button: Button, down: bool) -> MOUSE_EVENT_FLAGS {

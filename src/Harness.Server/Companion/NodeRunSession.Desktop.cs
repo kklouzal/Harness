@@ -293,13 +293,20 @@ internal sealed partial class NodeRunSession
                     var fps = arguments.Fps ?? 5;
                     if (fps < 1 || fps > CompanionProtocol.RecordingFpsMax)
                         return Refuse($"desktop_record fps must be 1 to {CompanionProtocol.RecordingFpsMax}. Nothing was started.");
-                    var (desktop, failure) = await DesktopAsync(target, request.ExecutionId, cancellationToken);
-                    if (failure is not null) return NodeToolOutcome.Failed(ToReceipt(target, failure, book, NodeTools.DesktopRecordName));
                     var cap = RecordingByteCap(request.Limits, request.SupportsVideos);
-                    var started = await CallAsync(target, CompanionProtocol.Methods.RecordingStart,
-                        new CompanionRecordingStartParams(desktop!.SessionId, arguments.Display, arguments.Crop?.X, arguments.Crop?.Y, arguments.Crop?.Width, arguments.Crop?.Height,
-                            seconds, fps, (int)CompanionProtocol.RecordingWidthMax, (int)CompanionProtocol.RecordingHeightMax, cap),
-                        request.ExecutionId, null, cancellationToken);
+                    CompanionCallOutcome started;
+                    for (var attempt = 0; ; attempt++)
+                    {
+                        var (desktop, failure) = await DesktopAsync(target, request.ExecutionId, cancellationToken);
+                        if (failure is not null) return NodeToolOutcome.Failed(ToReceipt(target, failure, book, NodeTools.DesktopRecordName));
+                        started = await CallAsync(target, CompanionProtocol.Methods.RecordingStart,
+                            new CompanionRecordingStartParams(desktop!.SessionId, arguments.Display, arguments.Crop?.X, arguments.Crop?.Y, arguments.Crop?.Width, arguments.Crop?.Height,
+                                seconds, fps, (int)CompanionProtocol.RecordingWidthMax, (int)CompanionProtocol.RecordingHeightMax, cap),
+                            request.ExecutionId, null, cancellationToken);
+                        // A lost lease started nothing, so as with a view the desktop is acquired once more.
+                        if (attempt > 0 || !LostOwnership(started)) break;
+                        await ForgetDesktopAsync(target.DeviceId!.Value);
+                    }
                     if (!started.IsOk) return NodeToolOutcome.Failed(ToReceipt(target, started, book, NodeTools.DesktopRecordName));
                     var recording = started.ResultAs<CompanionRecordingStartResult>() ?? throw new ProviderProtocolException("The device returned no recording.");
                     _recordings[recording.RecordingId] = new(recording.RecordingId, target.DeviceId!.Value);

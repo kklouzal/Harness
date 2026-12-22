@@ -57,11 +57,7 @@ internal sealed partial class NodeRunSession
             {
                 destination = await DevicePathAsync(plan.To, plan.ToPath, cancellationToken);
                 await using var input = File.OpenRead(local);
-                var uploaded = await Router.UploadArtifactAsync(plan.To.DeviceId!.Value, destination, input, size, digest, plan.ExpectedSha256, cancellationToken);
-                // A publish whose answer was lost with its connection: the device journals it, so this asks again once it is back
-                // (13.3). A transfer is never sent twice: it has one ID, and a new one finds the file and its precondition.
-                if (uploaded.Status == "unknown")
-                    uploaded = await Service.Calls.ReconcileAsync(plan.To.DeviceId!.Value, uploaded.CallId, uploaded, Service.Time.GetUtcNow() + Service.Options.ReconnectGrace, cancellationToken);
+                var uploaded = await UploadAsync(plan.To, destination, input, size, digest, plan.ExpectedSha256, cancellationToken);
                 if (!uploaded.IsOk) return NodeToolOutcome.Failed(UploadRefusal(plan, uploaded, ToReceipt(plan.To, uploaded, book, "node_copy")));
             }
             else
@@ -88,6 +84,18 @@ internal sealed partial class NodeRunSession
                 $"node_copy could not read or write on Harness: {TextBounds.BoundDiagnostic(exception.Message, 400)}. Nothing is at the destination unless a later check says so.", Available(book)));
         }
         finally { DeleteScratch(scratch); }
+    }
+
+    // A publish whose answer was lost with its connection: the device journals it, so this asks again once it is back
+    // (13.3). A transfer is never sent twice: it has one ID, and a new one finds the file and its precondition.
+    private async Task<CompanionCallOutcome> UploadAsync(
+        NodeTarget target, string devicePath, Stream content, long size, string digest, string? expectedSha256, CancellationToken cancellationToken)
+    {
+        var device = target.DeviceId!.Value;
+        var uploaded = await Router.UploadArtifactAsync(device, devicePath, content, size, digest, expectedSha256, cancellationToken);
+        return uploaded.Status == "unknown"
+            ? await Service.Calls.ReconcileAsync(device, uploaded.CallId, uploaded, Service.Time.GetUtcNow() + Service.Options.ReconnectGrace, cancellationToken)
+            : uploaded;
     }
 
     // A device refuses an existing destination without expected_sha256. Like the Harness-side refusal, this says how to

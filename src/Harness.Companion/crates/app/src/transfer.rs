@@ -13,7 +13,8 @@ const MAX_CONCURRENT_INBOUND: usize = 4;
 struct Inbound {
     target: PathBuf,
     temp: PathBuf,
-    file: std::fs::File,
+    /// Why the disk could not take it, once it has refused a chunk.
+    file: Result<std::fs::File, CallError>,
     size: u64,
     next_offset: u64,
     digest: ring::digest::Context,
@@ -33,7 +34,6 @@ pub enum ChunkError {
     UnknownTransfer,
     OutOfOrder,
     PastEnd,
-    Disk(String),
 }
 
 pub fn parse_transfer_id(text: &str) -> Result<[u8; 16], CallError> {
@@ -69,7 +69,7 @@ impl InboundTransfers {
         transfers.insert(id, Inbound {
             target,
             temp,
-            file,
+            file: Ok(file),
             size: params.size as u64,
             next_offset: 0,
             digest: ring::digest::Context::new(&ring::digest::SHA256),
@@ -80,7 +80,13 @@ impl InboundTransfers {
         Ok(())
     }
 
-    /// Validates a framed chunk against its transfer, writes it and returns the new contiguous end.
+    /// Whether any transfer is open. None of its calls is in flight while its chunks arrive.
+    pub fn any_open(&self) -> bool {
+        !self.transfers.lock().expect("transfers lock").is_empty()
+    }
+
+    /// Validates a framed chunk against its transfer, writes it and returns the new contiguous end. A chunk the disk
+    /// refuses has still arrived: its transfer fails when it ends, and the connection, with every job on it, carries on.
     pub fn accept_chunk(&self, header: &ArtifactChunkHeader, payload: &[u8]) -> Result<u64, ChunkError> {
         let mut transfers = self.transfers.lock().expect("transfers lock");
         let inbound = transfers.get_mut(&header.transfer_id).ok_or(ChunkError::UnknownTransfer)?;
@@ -90,8 +96,14 @@ impl InboundTransfers {
         if header.offset + u64::from(header.length) > inbound.size {
             return Err(ChunkError::PastEnd);
         }
-        inbound.file.write_all(payload).map_err(|e| ChunkError::Disk(e.to_string()))?;
-        inbound.digest.update(payload);
+        if let Ok(file) = &mut inbound.file {
+            if let Err(e) = file.write_all(payload) {
+                // Closed before it is removed, which Windows requires, and at once: a full disk needs the room.
+                inbound.file = Err(CallError::new(codes::FILE_IO_ERROR, format!("{}: {e}", inbound.target.display())));
+                let _ = std::fs::remove_file(&inbound.temp);
+            }
+            inbound.digest.update(payload);
+        }
         inbound.next_offset += u64::from(header.length);
         Ok(inbound.next_offset)
     }
@@ -102,6 +114,7 @@ impl InboundTransfers {
         let inbound = self.transfers.lock().expect("transfers lock").remove(&id).ok_or_else(|| CallError::new(codes::ARTIFACT_UNKNOWN, "No such open transfer."))?;
         let Inbound { target, temp, file, size, next_offset, digest, sha256, expected_current, .. } = inbound;
         let finish = (|| {
+            let file = file?;
             if next_offset != size {
                 return Err(CallError::new(codes::MEDIA_INCOMPLETE, format!("{next_offset} of {size} bytes arrived.")));
             }
@@ -229,6 +242,27 @@ mod tests {
         assert_eq!(inbound.end(&params.transfer_id).unwrap_err().code, codes::MEDIA_INCOMPLETE);
         assert!(!target.exists());
         assert_eq!(std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tmp")).count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_chunk_the_disk_refuses_fails_its_transfer_at_the_end_and_nothing_else() {
+        let (dir, artifacts, inbound) = setup();
+        let target = dir.join("out.bin");
+        let params = begin_params(&target, b"hello world");
+        inbound.begin(&params, &artifacts).unwrap();
+        // A handle that cannot be written, as a full disk cannot.
+        for transfer in inbound.transfers.lock().unwrap().values_mut() {
+            transfer.file = Ok(std::fs::File::open(&transfer.temp).unwrap());
+        }
+        assert_eq!(feed(&inbound, &frame(0, b"hello ")).unwrap(), 6);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().path().is_file()).count(), 0, "its space is free at once");
+        assert_eq!(feed(&inbound, &frame(6, b"world")).unwrap(), 11);
+        let error = inbound.end(&params.transfer_id).unwrap_err();
+        assert_eq!(error.code, codes::FILE_IO_ERROR);
+        assert!(error.message.contains("out.bin"), "{}", error.message);
+        assert!(!target.exists() && !inbound.any_open());
+        assert_eq!(artifacts.used_bytes(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

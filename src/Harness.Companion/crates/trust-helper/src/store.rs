@@ -182,7 +182,7 @@ mod linux {
             let removal = match std::fs::remove_file(&path) {
                 Ok(()) => Removal::Removed,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Removal::Absent,
-                Err(e) => return Err(format!("{entry}: {e}")),
+                Err(e) => return Err(format!("{}: {e}", path.display())),
             };
             self.dirty = true;
             self.removed = true;

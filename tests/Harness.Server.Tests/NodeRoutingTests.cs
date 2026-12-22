@@ -368,6 +368,22 @@ public sealed class NodeRoutingTests
         Assert.DoesNotContain('\u2028', frame);
     }
 
+    // The frame is stored in a column of 8,192 characters: a longer one would fail every run of the conversation.
+    [Theory]
+    [InlineData(3)]
+    [InlineData(200)]
+    public void TheNoticeFitsItsColumnWhateverTheNodesAre(int count)
+    {
+        var folders = Enumerable.Range(0, 20).Select(index => $"/data/{index}/{new string('x', 180)}").ToArray();
+        var shells = Enumerable.Range(0, 8).Select(index => new string('s', 30) + index).ToArray();
+        var nodes = Enumerable.Range(0, count).Select(index => new NodeFrames.NodeLine($"{new string('n', 60)}{index:000}", true, false, false, new string('p', 32), shells, true, null, folders)).ToArray();
+        var frame = NodeFrames.Content(true, nodes[0].Label, false, NodeScopes.AnyDevice, nodes, true, true)!;
+        Assert.InRange(frame.Length, 1, 8192);
+        Assert.EndsWith("[/Harness nodes]", frame.TrimEnd(), StringComparison.Ordinal);
+        Assert.Contains("; 20 approved folders", frame);
+        if (count > 3) Assert.Matches("- and [0-9]+ more\n", frame);
+    }
+
     [Fact]
     public void TheNoticeSaysWhatTheConversationCanDoAndIsAbsentWithoutNodeTools()
     {

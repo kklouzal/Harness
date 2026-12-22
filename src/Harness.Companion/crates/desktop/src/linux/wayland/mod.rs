@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const BACKEND: &str = "wayland";
-/// How long after a refusal a new use may ask the person again, so a looping caller cannot keep
+/// How long after a refusal or a failure a new use may ask again, so a looping caller cannot keep
 /// putting a dialog in front of them.
 const REQUEST_COOLDOWN: Duration = Duration::from_secs(60);
 /// Longest a capture waits for the first frame of a just-started stream.
@@ -43,8 +43,8 @@ pub(crate) enum Status {
     Pending,
     Granted(Vec<PortalStream>),
     Denied { at: Instant, reason: String },
-    /// The portal itself is missing or broken, which no approval can fix.
-    Unavailable(String),
+    /// The portal itself is missing or broken, which no approval can fix. It may still be starting, as at sign-in.
+    Unavailable { at: Instant, reason: String },
 }
 
 pub(crate) struct State {
@@ -148,8 +148,8 @@ impl Shared {
         let mut state = self.state.lock().unwrap();
         let start = match &state.status {
             Status::NotRequested => true,
-            Status::Denied { at, .. } => at.elapsed() >= REQUEST_COOLDOWN,
-            Status::Pending | Status::Granted(_) | Status::Unavailable(_) => false,
+            Status::Denied { at, .. } | Status::Unavailable { at, .. } => at.elapsed() >= REQUEST_COOLDOWN,
+            Status::Pending | Status::Granted(_) => false,
         };
         if start {
             state.status = Status::Pending;
@@ -208,7 +208,7 @@ fn readiness_of(state: &State) -> Readiness {
         Status::NotRequested => not_ready(errors::PERMISSION_REQUIRED, "Desktop access needs approval: the first desktop use shows the system's permission dialog.".into()),
         Status::Pending => not_ready(errors::PERMISSION_REQUIRED, "Waiting for approval in the system's desktop-sharing dialog.".into()),
         Status::Denied { reason, .. } => not_ready(errors::PERMISSION_REQUIRED, format!("Desktop access was not granted: {reason}")),
-        Status::Unavailable(reason) => not_ready(errors::NO_INTERACTIVE_DESKTOP, reason.clone()),
+        Status::Unavailable { reason, .. } => not_ready(errors::NO_INTERACTIVE_DESKTOP, reason.clone()),
     }
 }
 

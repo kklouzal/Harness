@@ -85,11 +85,23 @@ internal sealed partial class NodeRunSession
                 $"A command on a device runs for at most {MaxDeviceJobSeconds} seconds; nothing was run. Use a shorter timeout_seconds.", Available(book)));
         var (start, failure, cwd, _, _) = await BuildStartAsync(target, arguments, request.Command!, seconds * 1000L, null, null, book, cancellationToken);
         if (failure is not null) return NodeToolOutcome.Failed(failure);
-        var started = await CallAsync(target, CompanionProtocol.Methods.ProcessStart, start, request.ExecutionId, null, cancellationToken);
-        if (!started.IsOk) return NodeToolOutcome.Failed(ToReceipt(target, started, book, "exec"));
-        var job = started.ResultAs<CompanionStartResult>() ?? throw new ProviderProtocolException("The device returned no job handle.");
-        if (cwd is not null) await SaveWorkingDirectoryAsync(target, cwd, CancellationToken.None);
+        var (started, job) = await StartJobAsync(target, start!, request.ExecutionId, cancellationToken);
+        if (job is null) return NodeToolOutcome.Failed(ToReceipt(target, started, book, "exec"));
+        try
+        {
+            if (cwd is not null) await SaveWorkingDirectoryAsync(target, cwd, CancellationToken.None);
+            return await FollowForegroundAsync(target, job, seconds, request, book, cancellationToken);
+        }
+        catch
+        {
+            // Nothing else follows this job: left alone, it would run to its limit.
+            await CancelJobAsync(target, job.JobId);
+            throw;
+        }
+    }
 
+    private async Task<NodeToolOutcome> FollowForegroundAsync(NodeTarget target, CompanionStartResult job, int seconds, NodeToolRequest request, NodeBook book, CancellationToken cancellationToken)
+    {
         var outputDirectory = $".harness/exec-output/{request.ExecutionId:N}";
         using var stdout = new ExecTool.BoundedUtf8Capture(ExecTool.MaxOutputBytes, request.Workspace, outputDirectory, "stdout.log");
         using var stderr = new ExecTool.BoundedUtf8Capture(ExecTool.MaxOutputBytes, request.Workspace, outputDirectory, "stderr.log");
@@ -106,11 +118,6 @@ internal sealed partial class NodeRunSession
                 var pipe = isError ? stderrPipe : stdoutPipe;
                 await pipe.Writer.WriteAsync(chunk, token);
             }, TimeSpan.FromSeconds(seconds + 10), Service.Options.ReconnectGrace, cancellationToken);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            await CancelJobAsync(target, job.JobId);
-            throw;
         }
         finally
         {
@@ -186,35 +193,21 @@ internal sealed partial class NodeRunSession
         var supervisor = Service.Jobs ?? throw new InvalidOperationException("Device jobs are unavailable.");
         var row = await supervisor.ReserveAsync(Claim, request.AgentId, request.ExecutionId, command, target.DeviceId!.Value,
             timeoutPolicy, timeoutSeconds, steerOnComplete, terminal, cancellationToken);
-        var step = NextStep(request.ExecutionId);
         CompanionCallOutcome started;
+        CompanionStartResult? job;
         try
         {
-            started = await CallAtStepAsync(target, CompanionProtocol.Methods.ProcessStart, start, request.ExecutionId, step, null, cancellationToken);
+            (started, job) = await StartJobAsync(target, start, request.ExecutionId, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            await CancelUnattachedStartAsync(target, DeviceCallIdentity.For(request.ExecutionId, step));
             var notSent = new CompanionCallOutcome(request.ExecutionId, "cancelled", null,
                 new CompanionErrorBody(CompanionProtocol.Errors.Cancelled, "The run stopped before this command was sent.", false, false), false);
             await supervisor.AbandonAsync(Claim, row, notSent, notSent.Error!.Message, CancellationToken.None);
             throw;
         }
-        CompanionStartResult? job = null;
-        if (started.IsOk)
-        {
-            try { job = started.ResultAs<CompanionStartResult>(); }
-            catch (Exception exception) when (exception is System.Text.Json.JsonException or FormatException)
-            {
-                job = null;
-            }
-            if (job is null)
-                started = new CompanionCallOutcome(started.CallId, "unknown", null, new CompanionErrorBody(CompanionProtocol.Errors.OutcomeUnknown,
-                    "The device answered that it started this command, with no usable job handle.", true, false), true);
-        }
         if (job is null)
         {
-            if (started.Status == "unknown") await CancelUnattachedStartAsync(target, DeviceCallIdentity.For(request.ExecutionId, step));
             var receipt = ToReceipt(target, started, book, tool);
             await supervisor.AbandonAsync(Claim, row, started, receipt.Error, CancellationToken.None);
             return (row, null, receipt);
@@ -234,6 +227,35 @@ internal sealed partial class NodeRunSession
             return (row, null, receipt);
         }
         return (row, job, null);
+    }
+
+    // process.start with the job it answered. Without a usable answer there is no job to follow, and anything it may
+    // have started all the same is cancelled first.
+    private async Task<(CompanionCallOutcome Outcome, CompanionStartResult? Job)> StartJobAsync(NodeTarget target, CompanionStartParams start, Guid executionId, CancellationToken cancellationToken)
+    {
+        var step = NextStep(executionId);
+        CompanionCallOutcome started;
+        try
+        {
+            started = await CallAtStepAsync(target, CompanionProtocol.Methods.ProcessStart, start, executionId, step, null, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            await CancelUnattachedStartAsync(target, DeviceCallIdentity.For(executionId, step));
+            throw;
+        }
+        if (started.IsOk)
+        {
+            try
+            {
+                if (started.ResultAs<CompanionStartResult>() is { } job) return (started, job);
+            }
+            catch (Exception exception) when (exception is System.Text.Json.JsonException or FormatException) { }
+            started = new CompanionCallOutcome(started.CallId, "unknown", null, new CompanionErrorBody(CompanionProtocol.Errors.OutcomeUnknown,
+                "The device answered that it started this command, with no usable job handle.", true, false), true);
+        }
+        if (started.Status == "unknown") await CancelUnattachedStartAsync(target, DeviceCallIdentity.For(executionId, step));
+        return (started, null);
     }
 
     // A start with no answer can still have spawned, and a job nobody holds a handle to would run to its limit on a

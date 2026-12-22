@@ -107,7 +107,7 @@ internal sealed class CompanionDeviceSession
 
     private sealed record PendingCall(string Method, TaskCompletionSource<CompanionResultFrame?> Result);
 
-    private sealed record OutboundChunk(byte[] Message, int Length, TaskCompletionSource Sent);
+    private sealed record OutboundChunk(OutboundTransfer Transfer, byte[] Message, int Length, TaskCompletionSource Sent);
 
     private sealed class InboundTransfer(long offset, long end)
     {
@@ -121,6 +121,9 @@ internal sealed class CompanionDeviceSession
     {
         internal long Sent;
         internal long Acknowledged;
+        // Set before the transfer's abort is queued. Control frames go first, so a chunk still queued then would
+        // reach the device after it forgot the transfer, and it ends the connection over a chunk of none it knows.
+        internal volatile bool Abandoned;
     }
 
     internal CompanionDeviceSession(
@@ -296,6 +299,11 @@ internal sealed class CompanionDeviceSession
             }
             if (chunks.TryRead(out var chunk))
             {
+                if (chunk.Transfer.Abandoned)
+                {
+                    chunk.Sent.TrySetCanceled(CancellationToken.None);
+                    continue;
+                }
                 try
                 {
                     await SendAsync(chunk.Message, chunk.Length, WebSocketMessageType.Binary, token);
@@ -583,6 +591,10 @@ internal sealed class CompanionDeviceSession
     private static CompanionCallOutcome Unknown(Guid callId, bool mayHaveExecuted, string message) =>
         new(callId, "unknown", null, new CompanionErrorBody(CompanionProtocol.Errors.OutcomeUnknown, message, mayHaveExecuted, false), true);
 
+    // Only write_end publishes, so an upload that never reached it has a certain outcome: the file is as it was.
+    private static CompanionCallOutcome NotPublished(Guid transferId, string message) =>
+        Refused(transferId, CompanionProtocol.Errors.MediaIncomplete, $"{message} Nothing was written.", retryable: true);
+
     internal async Task<CompanionArtifactRead> ReadArtifactRangeAsync(
         string artifactId, long offset, int length, Stream destination, CancellationToken cancellationToken)
     {
@@ -685,7 +697,12 @@ internal sealed class CompanionDeviceSession
         var begin = await CallAsync(new CompanionCall(
             CompanionProtocol.Methods.ArtifactWriteBegin,
             new CompanionArtifactWriteBeginParams(key, path, size, sha256, expectedSha256)), cancellationToken);
-        if (!begin.IsOk) return begin;
+        if (!begin.IsOk)
+        {
+            // It may have opened all the same.
+            if (begin.Status is "unknown" or "cancelled") AbortUpload(key);
+            return begin.Status == "unknown" ? NotPublished(transferId, begin.Error!.Message) : begin;
+        }
 
         var transfer = new OutboundTransfer();
         _outbound[transferId] = transfer;
@@ -711,7 +728,7 @@ internal sealed class CompanionDeviceSession
                     transfer.Sent = offset + want;
                 }
                 var sent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                await _chunks.Writer.WriteAsync(new OutboundChunk(message, headerBytes + want, sent), cancellationToken);
+                await _chunks.Writer.WriteAsync(new OutboundChunk(transfer, message, headerBytes + want, sent), cancellationToken);
                 // Transport progress before the next chunk, so pending control always goes first.
                 await sent.Task.WaitAsync(cancellationToken);
                 offset += want;
@@ -722,16 +739,25 @@ internal sealed class CompanionDeviceSession
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested
             && exception is ChannelClosedException or WebSocketException or OperationCanceledException or TimeoutException or IOException)
         {
-            return Unknown(transferId, true, "The connection ended during the artifact transfer.");
+            return NotPublished(transferId, "The connection to the device ended during the transfer.");
         }
         finally
         {
             _outbound.TryRemove(transferId, out _);
-            lock (_creditLock) _outboundUnacknowledged -= transfer.Sent - transfer.Acknowledged;
+            lock (_creditLock)
+            {
+                _outboundUnacknowledged -= transfer.Sent - transfer.Acknowledged;
+                // An acknowledgment already past the lookup must not return this credit again.
+                transfer.Acknowledged = transfer.Sent;
+            }
             PulseCredit();
             // Otherwise the device holds the transfer's temporary file, quota and slot until this
             // connection ends, and enough of these refuse every later upload.
-            if (!completed) AbortUpload(key);
+            if (!completed)
+            {
+                transfer.Abandoned = true;
+                AbortUpload(key);
+            }
         }
         var endId = Guid.NewGuid();
         var ended = await CallAsync(new CompanionCall(
