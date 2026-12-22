@@ -75,7 +75,7 @@ fn root_of(shell: &Shell) -> Option<Kind> {
 /// Opens the wanted windows and returns when the root closes or the UI should end.
 pub(crate) fn run_windows(shell: &mut Shell) -> Result<(), String> {
     let Some(root) = root_of(shell) else { return Ok(()) };
-    run_root(root.title(), root.builder(), &mut WindowApp { shell, root })
+    run_root(root.title(), root.builder(), &mut WindowApp { shell, root, reopening: false })
 }
 
 /// One window until it closes, on OpenGL and then, where that is missing, on Direct3D.
@@ -108,6 +108,8 @@ impl eframe::App for Borrowed<'_> {
 struct WindowApp<'a> {
     shell: &'a mut Shell,
     root: Kind,
+    /// The open windows are to be opened anew, by the next loop.
+    reopening: bool,
 }
 
 impl eframe::App for WindowApp<'_> {
@@ -119,42 +121,48 @@ impl eframe::App for WindowApp<'_> {
         }
         collect_picker(&mut self.shell.form);
         collect_import(&mut self.shell.form);
-        // A tray's return closes the window that stood in for it, and a loss opens it. The root is
-        // fixed for this loop, so a change of root ends the loop and the shell starts the next.
-        if root_of(self.shell) != Some(self.root) {
+        // Only the root window's drawing shows the others, and it does not run while that one is minimized
+        // or covered. Not every desktop lets a program bring a window back either, so a window asked for
+        // then is opened anew, with the ones open beside it.
+        let hidden = ctx.input(|input| input.viewport().visible()) == Some(false);
+        for kind in [Kind::Settings, Kind::Activity] {
+            if self.ending() || !take_focus(self.shell, kind) {
+                continue;
+            }
+            if hidden {
+                self.reopening = true;
+            } else {
+                let id = if kind == self.root { egui::ViewportId::ROOT } else { kind.viewport_id() };
+                ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
+            }
+        }
+        if self.ending() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        // Here rather than in `ui` for the same reason: a taskbar can close a window that is not drawn.
+        if ctx.input(|input| input.viewport().close_requested()) {
+            if self.root == Kind::Fallback {
+                // With no tray this window is the only way to reach Stop and Exit, so it stays.
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            } else {
+                self.set_open(self.root, false);
+            }
         }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let root = self.root;
-        let closing = ctx.input(|input| input.viewport().close_requested());
-        if closing && root == Kind::Fallback && self.shell.open.fallback && !self.shell.host.should_exit() {
-            // With no tray this window is the only way to reach Stop and Exit, so it stays.
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        } else if closing {
-            self.set_open(root, false);
-        }
-        self.focus_requested(&ctx, root);
-        draw(ui, root, self.shell);
-        for kind in [Kind::Fallback, Kind::Settings, Kind::Activity] {
-            if kind == root || !is_open(self.shell, kind) {
+        draw(ui, self.root, self.shell);
+        for kind in [Kind::Settings, Kind::Activity] {
+            if self.ending() || kind == self.root || !is_open(self.shell, kind) {
                 continue;
             }
             let shell = &mut *self.shell;
             let closed = ctx.show_viewport_immediate(kind.viewport_id(), kind.builder(), |ui, _class| {
-                let child = ui.ctx().clone();
-                if focus_flag(shell, kind) {
-                    child.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
                 draw(ui, kind, shell);
-                let closing = child.input(|input| input.viewport().close_requested());
-                if closing && kind == Kind::Fallback {
-                    child.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                    return false;
-                }
-                closing
+                ui.ctx().input(|input| input.viewport().close_requested())
             });
             if closed {
                 self.set_open(kind, false);
@@ -164,17 +172,18 @@ impl eframe::App for WindowApp<'_> {
 }
 
 impl WindowApp<'_> {
+    /// This loop is over, and the shell starts the next with the windows still open. The root is fixed for a
+    /// loop, and a tray's return closes the window that stood in for it as its loss opens it. No person closed
+    /// the root then, so it stays open.
+    fn ending(&self) -> bool {
+        self.reopening || root_of(self.shell) != Some(self.root)
+    }
+
     fn set_open(&mut self, kind: Kind, open: bool) {
         match kind {
             Kind::Activity => self.shell.open.activity = open,
             Kind::Settings => self.shell.open.settings = open,
             Kind::Fallback => self.shell.open.fallback = open,
-        }
-    }
-
-    fn focus_requested(&mut self, ctx: &egui::Context, root: Kind) {
-        if focus_flag(self.shell, root) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
     }
 }
@@ -187,7 +196,7 @@ fn is_open(shell: &Shell, kind: Kind) -> bool {
     }
 }
 
-fn focus_flag(shell: &mut Shell, kind: Kind) -> bool {
+fn take_focus(shell: &mut Shell, kind: Kind) -> bool {
     match kind {
         Kind::Activity => std::mem::take(&mut shell.focus_activity),
         Kind::Settings => std::mem::take(&mut shell.focus_settings),

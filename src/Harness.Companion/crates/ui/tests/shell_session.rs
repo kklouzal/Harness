@@ -19,7 +19,7 @@ mod linux {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     use x11rb::connection::Connection;
-    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, InputFocus, Window};
+    use x11rb::protocol::xproto::{AtomEnum, ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask, InputFocus, Window, WindowClass};
     use x11rb::rust_connection::RustConnection;
     use zbus::zvariant::{OwnedValue, Value};
 
@@ -119,6 +119,26 @@ mod linux {
     fn focus(display: &str, window: Window) {
         let (conn, _) = RustConnection::connect(Some(display)).unwrap();
         conn.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME).unwrap().check().unwrap();
+    }
+
+    /// Asks a window to close, as a window manager or a taskbar does.
+    fn close(display: &str, title: &str) {
+        let (conn, _) = RustConnection::connect(Some(display)).unwrap();
+        let atom = |name: &str| conn.intern_atom(false, name.as_bytes()).unwrap().reply().unwrap().atom;
+        let message = ClientMessageEvent::new(32, windows_by_title(display)[title], atom("WM_PROTOCOLS"), [atom("WM_DELETE_WINDOW"), 0, 0, 0, 0]);
+        conn.send_event(false, message.window, EventMask::NO_EVENT, message).unwrap().check().unwrap();
+    }
+
+    /// A window over the whole screen, so the ones under it are not drawn until it goes with this connection.
+    fn cover(display: &str) -> RustConnection {
+        let (conn, screen) = RustConnection::connect(Some(display)).unwrap();
+        let (root, window) = (conn.setup().roots[screen].root, conn.generate_id().unwrap());
+        let look = CreateWindowAux::new().override_redirect(1).background_pixel(0);
+        conn.create_window(x11rb::COPY_DEPTH_FROM_PARENT, window, root, 0, 0, 1280, 800, 0, WindowClass::INPUT_OUTPUT, 0, &look).unwrap().check().unwrap();
+        conn.map_window(window).unwrap().check().unwrap();
+        // Time for the server's word on it to reach the windows underneath.
+        std::thread::sleep(Duration::from_secs(1));
+        conn
     }
 
     /// Presses Tab `tabs` times then Space through XTEST, which activates a focused egui button.
@@ -314,8 +334,27 @@ mod linux {
             // Menu entries open windows, and a window can be closed again.
             click_menu(&bus, &service, "Activity");
             wait_until("the Activity window", 30, || windows_by_title(&display).contains_key("Harness Companion Activity"));
+            let open = |title: &str| windows_by_title(&display).contains_key(title);
+            let (activity, settings) = ("Harness Companion Activity", "Harness Companion Settings");
             click_menu(&bus, &service, "Settings");
-            wait_until("the Settings window", 20, || windows_by_title(&display).contains_key("Harness Companion Settings"));
+            wait_until("the Settings window", 20, || open(settings));
+            std::thread::sleep(Duration::from_secs(1));
+            assert!(open(settings) && open(activity), "opening Settings must leave Activity open");
+            close(&display, activity);
+            wait_until("Activity to close and Settings to stay", 10, || !open(activity) && open(settings));
+
+            // A window nobody can see is not drawn, and neither is one opened from it: the menu must still open it…
+            let covered = cover(&display);
+            click_menu(&bus, &service, "Activity");
+            wait_until("Activity opened from under another window", 20, || open(activity) && open(settings));
+            // …and closing one from the taskbar must close it for good.
+            drop(covered);
+            let covered = cover(&display);
+            close(&display, settings);
+            wait_until("Settings to close under another window", 10, || !open(settings) && open(activity));
+            std::thread::sleep(Duration::from_secs(1));
+            assert!(!open(settings), "the closed window came back");
+            drop(covered);
 
             // Exit from the menu ends `run`, with the windows open.
             click_menu(&bus, &service, "Exit");
@@ -390,6 +429,12 @@ mod linux {
             let _ = std::fs::remove_file(done);
             return;
         }
+        // A driver's failed check would otherwise leave `run` waiting on the main thread for good.
+        let report = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |panic| {
+            report(panic);
+            std::process::exit(1);
+        }));
         let display = std::env::var("DISPLAY").unwrap();
         no_tray_scenario(display.clone());
         tray_scenario(display.clone());
