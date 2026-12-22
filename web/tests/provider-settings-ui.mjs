@@ -17,7 +17,7 @@ const field = (key, label, kind, extra = {}) => ({ key, label, kind, required: f
 const baseUrl = field('baseUrl', 'Base URL', 'httpUrl', { required: true, helpText: 'The server address.', maximumLength: 2000, projectionName: 'baseUrl' })
 const useFor = field('useFor', 'Use for', 'choice', { projectionName: 'useFor', options: [
   { value: 'conversations', label: 'Conversations' }, { value: 'embeddings', label: 'Embeddings' }, { value: 'both', label: 'Both' }] })
-const chatPurposes = ['chat', 'goalLedger', 'skillLearning', 'compaction', 'memoryCurator', 'feedbackCuration']
+const chatPurposes = ['chat', 'skillLearning', 'compaction', 'memoryCurator', 'feedbackCuration']
 const plugins = [
   { type: 'vllm', displayName: 'vLLM', capabilities: 1, capabilityNames: ['chat', 'health', 'modelCatalog'], supportedPurposes: [...chatPurposes, 'embedding'], configurationFields: [
     baseUrl,
@@ -37,7 +37,7 @@ const provider = (n, name, type, model, extra = {}) => ({ id: id(n), name, type,
   requestTimeoutSeconds: 900, enabled: true, displayOrder: n, embeddingDimensions: null, configuration: { baseUrl: `http://192.168.1.50:${8000 + n}` }, useFor: null,
   isDefaultChat: false, isDefaultCompaction: false, isDefaultMemoryCurator: false, isDefaultEmbedding: false, isDefaultSpeechToText: false,
   isDefaultTextToSpeech: false, isDefaultImageGeneration: false, isDefaultMusicGeneration: false, isDefaultSoundEffectGeneration: false,
-  isDefaultReranking: false, isDefaultFeedbackCuration: false, leavesNetwork: false, isDefaultGoalLedger: false, isDefaultSkillLearning: false,
+  isDefaultReranking: false, isDefaultFeedbackCuration: false, leavesNetwork: false, isDefaultSkillLearning: false,
   credential: { configured: false, kind: 'none', username: null }, ...extra })
 const vllm = (n, name, extra = {}) => provider(n, name, 'vllm', 'qwen', { useFor: 'conversations', ...extra,
   configuration: { baseUrl: `http://192.168.1.50:${8000 + n}`, useFor: 'conversations', thinkingTopLevel: false, ...extra.configuration } })
@@ -65,18 +65,18 @@ try {
         provider(4, 'Whisper', 'openai-speech-to-text', 'whisper'),
         provider(5, 'Kokoro', 'openai-text-to-speech', 'kokoro', { configuration: { baseUrl: 'http://192.168.1.50:8005', defaultVoice: 'af_heart' }, isDefaultTextToSpeech: true }),
       ],
-      unavailableDefaultRoles: ['goal_ledger'],
+      unavailableDefaultRoles: ['skill_learning'],
       status: { status: 'reachable', metadata: { capability: { status: 'available', contextMaximum: 131072 }, compatibility: { status: 'incompatible', detail: 'The chat template has no tool role.' } } },
       settings: { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 900, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 3,
-        archiveSummaryTargetCharacters: 4096, recentSummaryTargetCharacters: 8192, goalLedgerMaxTokens: 16384, goalLedgerMode: 'shadow', goalLedgerEnableThinking: false,
-        compactionEnableThinking: false, goalLedgerPromptCaching: true, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true,
+        archiveSummaryTargetCharacters: 4096, recentSummaryTargetCharacters: 8192,
+        compactionEnableThinking: false, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true,
         deviceCaptureRetentionDays: 7, revision: 7 },
       outages: [], windows: { [id(1)]: 131072, [id(2)]: 32768 },
       models: [{ id: 'gpt-codex', displayName: 'GPT Codex' }, { id: 'gpt-mini', displayName: null }],
       configurations: [{ id: id(21), name: 'Codex main', model: 'gpt-codex', requestTimeoutSeconds: 120, enabled: true, displayOrder: 0, isPersonalDefaultChat: false }],
     }
     page.on('pageerror', (error) => state.errors.push(error.message))
-    const flags = { 'feedback-curation': 'isDefaultFeedbackCuration', compaction: 'isDefaultCompaction', 'speech-to-text': 'isDefaultSpeechToText', 'text-to-speech': 'isDefaultTextToSpeech', 'goal-ledger': 'isDefaultGoalLedger', chat: 'isDefaultChat' }
+    const flags = { 'feedback-curation': 'isDefaultFeedbackCuration', compaction: 'isDefaultCompaction', 'speech-to-text': 'isDefaultSpeechToText', 'text-to-speech': 'isDefaultTextToSpeech', 'skill-learning': 'isDefaultSkillLearning', chat: 'isDefaultChat' }
     await page.route('**/*', async (route) => {
       const request = route.request(), url = new URL(request.url()), path = url.pathname, method = request.method()
       if (url.origin !== origin) { state.errors.push('External request: ' + url.origin); return route.abort() }
@@ -147,8 +147,6 @@ try {
       }
       if (path === '/api/settings/subagents') return json({ activeChildrenPerAgent: 4, creationsPerRun: 32, activationMinutes: 60, retirementMinutes: 60, waitTimeoutMinutes: 60,
         maxDepth: 1, activeMembersPerTeam: 8, messagesPerTurn: 200, messagesPerActivation: 20, teamTokenBudget: 0, revision: 3 })
-      if (path === '/api/goal-ledger/status') return json({ mode: state.settings.goalLedgerMode, observes: true, activeForAll: false, canaryConversationCount: 0, canaryOwnerCount: 0,
-        providerConfigured: false, providerEligible: false, providerId: null, providerName: null, providerModel: null })
       if (path === '/api/provider/status' && state.noChatProvider && !state.personalDefault)
         return json({ error: 'No provider is set up for new conversations yet.', code: 'no_chat_provider' }, 503)
       if (path === '/api/provider/status') return json({ provider: 'Main chat', model: 'qwen', status: 'reachable', contextMaximum: 131072, contextCapabilityStatus: 'available',
@@ -371,7 +369,7 @@ try {
     })
     await check('Default providers lists every role, offers only providers that can do it and changes a role in place', async () => {
       const card = page.getByRole('region', { name: 'Default providers' })
-      assert.equal(await card.locator('.provider-roles-list li').count(), 13)
+      assert.equal(await card.locator('.provider-roles-list li').count(), 12)
       const speech = card.getByLabel('Speech to text', { exact: true })
       assert.deepEqual(await speech.locator('option').allTextContents(), ['None', 'Parakeet · parakeet', 'Whisper · whisper'])
       assert.equal(await speech.inputValue(), id(3))
@@ -391,11 +389,11 @@ try {
     })
     await check('a role whose former provider is gone says so until one is chosen', async () => {
       const card = page.getByRole('region', { name: 'Default providers' })
-      const warning = card.locator('#provider-role-goal-ledger-note')
+      const warning = card.locator('#provider-role-skill-learning-note')
       assert.match(await warning.textContent(), /former provider is no longer available/)
-      await card.getByLabel('Goal observation', { exact: true }).selectOption(id(1))
-      await page.getByRole('status').filter({ hasText: 'Goal observation: Main chat.' }).waitFor()
-      assert.equal(await card.locator('#provider-role-goal-ledger-note').count(), 0)
+      await card.getByLabel('Skill learning', { exact: true }).selectOption(id(1))
+      await page.getByRole('status').filter({ hasText: 'Skill learning: Main chat.' }).waitFor()
+      assert.equal(await card.locator('#provider-role-skill-learning-note').count(), 0)
     })
     await check('optional fields stay under Advanced settings until one is set, and an invalid one opens them', async () => {
       await railCard(page, 'Main chat').locator('.provider-card-select').click()

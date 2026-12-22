@@ -297,7 +297,7 @@ try {
       await page.getByRole('button', { name: /^Providers/ }).waitFor()
       assert.equal(await page.getByRole('button', { name: 'Rules Guardrails for your agents', exact: true }).count(), 0)
     })
-    assert.deepEqual(state.errors.filter((error) => !/\/api\/(https|settings|admin|command-templates|channel|mcp|language-packs|goal-ledger|runtime|web-search)/.test(error)), [])
+    assert.deepEqual(state.errors.filter((error) => !/\/api\/(https|settings|admin|command-templates|channel|mcp|language-packs|runtime|web-search)/.test(error)), [])
     await context.close()
   }
 } catch (error) {

@@ -217,6 +217,14 @@ test('a wake turn input written by Harness is a notice, not the user’s message
   assert.equal(harnessNoticeLabel(opening('[Harness run interrupted]\nHarness stopped or restarted before this turn finished.'), wake),
     'Resumed after interruption')
   assert.equal(harnessNoticeLabel(opening('[Harness something this page has never heard of]\nDetails'), wake), 'Harness notice')
+  // Events delivered to an idle conversation come as a batch (ConversationWakes.BatchContent), named after the first of them.
+  const batch = (...events: string[]) => opening('[Harness events: 2 ready; oldest ready 2026-12-01T09:00:00Z; assembled 2026-12-01T09:00:01Z]\n'
+    + 'Events can arrive late while the conversation is busy; none is dropped.\n\n' + events.join('\n\n---\n\n')
+    + '\n\nHandle relevant events together; do not merely acknowledge them.')
+  assert.equal(harnessNoticeLabel(batch('[Harness task ledger]\nYour turn ended, but these parts can go on.'), wake), 'Task ledger')
+  assert.equal(harnessNoticeLabel(batch('[Harness subagent result]\nSubagent: scout1', '[Harness task ledger]\nParts'), wake), 'Subagent result')
+  assert.equal(harnessNoticeLabel(batch('Plain text\n\n[Harness task ledger]'), wake), 'Harness notice')
+  assert.equal(harnessNoticeLabel(batch('[Harness task ledger]\nParts'), {}), null)
   // A person who types a message that opens with such a header wrote it: their turn is no wake, so it stays theirs
   // (a USER bubble with Edit), as does any other text of theirs.
   for (const run of [{}, { wake: false }, null, undefined]) {

@@ -66,16 +66,16 @@ try {
     selectedModel, reasoningEffort: selectedReasoningEffort, projectId: null, parentConversationId: null })
   const settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600,
     interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000,
-    goalLedgerMaxTokens: 16384, goalLedgerMode: 'disabled', goalLedgerEnableThinking: false, compactionEnableThinking: false,
-    goalLedgerPromptCaching: true, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
+    compactionEnableThinking: false,
+    taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
   const provider = { id: 'provider-a', name: 'Fixture provider', type: 'tensorfold', baseUrl: 'http://fixture/v1', model: 'fixture-model',
     requestTimeoutSeconds: 60, enabled: true, displayOrder: 0, embeddingDimensions: null, configuration: { baseUrl: 'http://fixture/v1' },
     isDefaultChat: true, isDefaultCompaction: false, isDefaultMemoryCurator: false, isDefaultEmbedding: false,
-    isDefaultSpeechToText: false, isDefaultTextToSpeech: false, isDefaultImageGeneration: false, isDefaultGoalLedger: false, isDefaultSkillLearning: false, credential: { configured: false, kind: 'none', username: null } }
+    isDefaultSpeechToText: false, isDefaultTextToSpeech: false, isDefaultImageGeneration: false, isDefaultSkillLearning: false, credential: { configured: false, kind: 'none', username: null } }
   const coverage = complete => ({ messagesComplete: complete, reasoningComplete: true, runsComplete: true,
     toolsComplete: true, compactionsComplete: true, historyComplete: complete })
   const snapshot = complete => ({ conversationId, agentId, messages: complete ? messages : messages.slice(-2), runs: fixtureRuns,
-    reasoningMessages: [], toolExecutions: [], execJobs: fixtureExecJobs, interactiveSessions: fixtureSessions, compactions: complete ? fixtureCompactions : fixtureCompactions.slice(-1), goalLedger: null,
+    reasoningMessages: [], toolExecutions: [], execJobs: fixtureExecJobs, interactiveSessions: fixtureSessions, compactions: complete ? fixtureCompactions : fixtureCompactions.slice(-1), taskLedger: null,
     coverage: { ...coverage(complete), compactionsComplete: complete || fixtureCompactions.length <= 1 } })
   const emit = async (type, value) => {
     if (type === 'conversation-state') assert.equal(isConversationState(value, conversationId), true)
@@ -163,7 +163,7 @@ try {
         return { id, title: skill.title, origin: skill.origin }
       })
       const run = { id: 'accepted-local-run', ownerUserId: owner, conversationId, status: 'queued', createdAt: '2026-10-06T00:03:00Z',
-        startedAt: null, completedAt: null, error: null, goalLedgerError: null, promptTokens: null, completionTokens: null,
+        startedAt: null, completedAt: null, error: null, promptTokens: null, completionTokens: null,
         totalTokens: null, cachedPromptTokens: null, cacheWritePromptTokens: null, providerMetrics: null,
         providerId: 'provider-a', providerName: 'Fixture provider', providerModel: 'fixture-model', providerReasoningEffort: null }
       const message = { id: 'accepted-local-message', conversationId, runId: run.id, runSequence: 0,
@@ -512,7 +512,7 @@ try {
   await emit('conversation-state', snapshot(true)); await idle()
   // A runtime terminal heartbeat supersedes the running state in any buffered frame.
   fixtureRuns = [{ id: 'heartbeat-run', ownerUserId: owner, conversationId, status: 'running', createdAt: stamp,
-    startedAt: stamp, completedAt: null, error: null, goalLedgerError: null, promptTokens: null, completionTokens: null,
+    startedAt: stamp, completedAt: null, error: null, promptTokens: null, completionTokens: null,
     totalTokens: null, cachedPromptTokens: null, cacheWritePromptTokens: null, providerMetrics: null,
     providerId: 'provider-a', providerName: 'Fixture provider', providerModel: 'fixture-model', providerReasoningEffort: null }]
   const running = { sessionId: 'heartbeat-session', agentId, runId: 'heartbeat-run', command: 'bash', status: 'running',

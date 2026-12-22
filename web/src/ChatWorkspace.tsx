@@ -150,7 +150,6 @@ import type {
   Conversation,
   ConversationCompaction,
   MaintenanceFailure,
-  ConversationGoalLedger,
   ConversationState,
   ExecutionScopes,
   Message,
@@ -199,7 +198,9 @@ import { QUEUE_ENTRY_GONE, applyQueueEdit, composeQueueList, sameServerQueue, se
 import { ChatComposer, TranscriptViewToggles } from './ChatComposer.tsx'
 import { composerLimitsText, composerMediaLimits, stagedMediaNotice, uploadRefusal, type ComposerMediaLimits } from './mediaLimits.ts'
 import { ConversationNodeField, ConversationNodeNotes, useConversationNode } from './NodeControls.tsx'
-import { ChatLiveTail, GoalLedgerInspector } from './ChatLiveTail.tsx'
+import { ChatLiveTail } from './ChatLiveTail.tsx'
+import { TaskLedgerPanel } from './TaskLedger.tsx'
+import type { TaskLedger } from './taskLedger.ts'
 import { liveOrKeptPartial } from './providerWait.ts'
 import { ChatTranscript } from './ChatTranscript.tsx'
 import { ChatSetupNotice, ConversationManageControls, ConversationRail } from './ConversationRail.tsx'
@@ -437,7 +438,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setCompactionState(next)
   }
   const [maintenanceFailures, setMaintenanceFailures] = useState<MaintenanceFailure[]>([])
-  const [goalLedger, setGoalLedger] = useState<ConversationGoalLedger | null>(null)
+  const [taskLedger, setTaskLedger] = useState<TaskLedger | null>(null)
   const [toolCallStarts, setToolCallStarts] = useState<LiveToolCallStart[]>([])
   const [providerProgress, setProviderProgress] = useState<ProviderProgress | null>(null)
   // MCP tool progress (events), pending elicitations and device confirmations (snapshots) of the shown conversation; rows read them per tool.
@@ -454,6 +455,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const [showChatter, setShowChatter] = useViewSwitch(viewPreferences, 'chat.show-channel-chatter.v1')
   const [showUsage, setShowUsage] = useViewSwitch(viewPreferences, 'chat.show-usage.v1')
   const [showHeaderControls, setShowHeaderControls] = useViewSwitch(viewPreferences, 'chat.show-header-controls.v1')
+  const [showTaskLedger, setShowTaskLedger] = useViewSwitch(viewPreferences, 'chat.show-task-ledger.v1')
   const [chatterSignals] = useState(createChatterSignals)
   const editingTurn = composerSession.sentEdit ?? null
   const [sendingTurnEdit, setSendingTurnEdit] = useState(false)
@@ -705,8 +707,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     : null
   const activeToolExecution = activeRun && toolExecutions.some((tool) =>
     tool.runId === activeRun.id && (tool.status === 'pending' || tool.status === 'running'))
-  const goalAnalysisActive = activeRun?.status === 'running' && goalLedger?.status === 'pending'
-  const providerActivity = providerActivityText({ activeRun, goalAnalysisActive, providerProgress: visibleProviderProgress,
+  const providerActivity = providerActivityText({ activeRun, providerProgress: visibleProviderProgress,
     otherActivityVisible: visiblePartialReasoning !== null || visiblePartialAssistant !== null || visibleToolCallStarts.length > 0
       || Boolean(activeToolExecution) || Boolean(pendingCompaction) || pausedRun !== null })
   // What this tab still holds itself (composerQueue.ts): sent from here, and kept across a reload.
@@ -944,10 +945,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     () => captureContextEstimateSource({
       agent: selectedAgent, conversation: selectedConversation,
       provider: providers.find((provider) => provider.id === selectedConversation?.providerId) ?? null,
-      settings: contextSettings, messages, tools: toolExecutions, runs, compactions, goals: goalLedger,
+      settings: contextSettings, messages, tools: toolExecutions, runs, compactions,
       acknowledgedControlRevision: contextControlRevision,
     }),
-    [selectedAgent, selectedConversation, providers, contextSettings, messages, toolExecutions, runs, compactions, goalLedger, contextControlRevision],
+    [selectedAgent, selectedConversation, providers, contextSettings, messages, toolExecutions, runs, compactions, contextControlRevision],
   )
   const contextResumeRunId = selectedConversationId ? resumeRuns[selectedConversationId] || undefined : undefined
   const normalizedCandidateMessage = normalizeCandidateMessage(messageContent)
@@ -1303,10 +1304,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     // receipt, execution contexts and staged uploads wait for them).
     setSettledConversationId(null)
     setMaintenanceFailures([])
+    setTaskLedger(null)
     setListedPendingSteering(null)
     setServerQueue(EMPTY_SERVER_QUEUE)
     setHasEarlierCompactions(false)
-    setGoalLedger(null)
     setToolCallStarts([])
     setProviderProgress(null)
     mcpLive.clearProgress()
@@ -1427,12 +1428,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       if (membershipAuthoritative) compactionSnapshotRef.current = { items: snapshot.compactions, complete: compactionsComplete }
       setCompactions(nextCompactions)
       setMaintenanceFailures(snapshot.maintenanceFailures ?? [])
+      setTaskLedger(snapshot.taskLedger)
       setListedPendingSteering(snapshot.pendingSteering ?? null)
       setPendingSteering(null)
       setServerQueue((current) => current.conversationId === conversationId && current.hold === (snapshot.queueHold ?? null)
         && sameServerQueue(current.entries, snapshot.queuedTurns ?? [])
         ? current : { conversationId, entries: snapshot.queuedTurns ?? [], hold: snapshot.queueHold ?? null })
-      setGoalLedger(snapshot.goalLedger)
       setToolCallStarts((current) => reconcileToolCallStarts(
         current, snapshot.toolExecutions, snapshot.runs,
       ))
@@ -3862,6 +3863,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       },
     }
   }, [selectSubagent, selectedConversationId, selectedConversationIdRef, setTeamOpen, teamListShown])
+  // The task ledger is no team report: its handles open a subagent and offer nothing else.
+  const taskLedgerLinks = useMemo((): SubagentLinks | null => subagentLinks && { ...subagentLinks, showTeam: null }, [subagentLinks])
   const currentMcpSelection = mcpSelection?.conversationId === selectedConversationId && !shownSubagent ? mcpSelection.selection : null
   const stableStageMcpAttachments = useStableCallback(stageMcpAttachments)
   // The transcript's "Attach" on MCP resource links: servers still in this conversation's selection only.
@@ -4152,8 +4155,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         /></LazyView>}
         {!conversationSettingsOpen && selectionFeedback}
         {selectedConversation && <ConversationNodeNotes state={conversationNode} />}
-        {selectedConversation && !shownSubagent && goalLedger && <GoalLedgerInspector
-          conversationId={selectedConversation.id} goalLedger={goalLedger} />}
+        {selectedConversation && !shownSubagent && taskLedger && taskLedgerLinks && <TaskLedgerPanel key={selectedConversation.id}
+          ledger={taskLedger} links={taskLedgerLinks} open={showTaskLedger} setOpen={setShowTaskLedger} />}
         {selectedConversation && !shownSubagent && conciseLatestRunStatus && (
           <p
             className={`run-status ${latestRun?.status ?? ''}`}

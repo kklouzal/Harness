@@ -22,7 +22,7 @@ try {
   const origin = 'http://127.0.0.1:' + server.httpServer.address().port
   const errors = []
   page.on('pageerror', error => errors.push(error.message))
-  const settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, goalLedgerMaxTokens: 16384, goalLedgerMode: 'shadow', goalLedgerEnableThinking: false, compactionEnableThinking: false, revision: 7 }
+  const settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, compactionEnableThinking: false, revision: 7 }
   const agentId='11111111-1111-4111-8111-111111111111', pageA='22222222-2222-4222-8222-222222222222', pageB='33333333-3333-4333-8333-333333333333'
   const wikiBase='/api/agents/'+agentId+'/memory-wiki', stamp='2026-09-14T00:00:00Z'
   const wikiPages=[{id:pageA,path:'systems/database',title:'Database',createdAt:stamp,updatedAt:stamp},{id:pageB,path:'systems/operations',title:'Operations',createdAt:stamp,updatedAt:stamp}]
@@ -92,7 +92,6 @@ try {
       return route.fulfill({json:search})
     }
     if (pathname === '/api/settings') return route.fulfill({ json: settings })
-    if (pathname === '/api/goal-ledger/status') return route.fulfill({ json: { mode: settings.goalLedgerMode, observes: true, activeForAll: false, canaryConversationCount: 0, canaryOwnerCount: 0, providerConfigured: true, providerEligible: true, providerId: 'observer', providerName: 'Observer', providerModel: 'Fixture model' } })
     if (pathname === '/api/provider/status') return route.fulfill({ json: { provider: 'Fixture', model: 'Fixture model', status: 'reachable', contextMaximum: 131072, contextCapabilityStatus: 'available', compatibilityStatus: 'compatible', reservedCompletionTokens: settings.reservedCompletionTokens, exactPromptCountingStatus: 'not_probed' } })
     if (pathname === '/api/health/live') return route.fulfill({ json: { status: 'live' } })
     if (pathname === '/api/health/ready') return route.fulfill({ json: { status: 'ready', database: 'ready' } })

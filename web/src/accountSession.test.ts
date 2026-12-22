@@ -14,7 +14,7 @@ const signedIn = (name: string, context: string, role = 'User') => ({
 })
 const signedOut = (emailRecovery = false) => ({ authenticated: false, user: null, sessionContext: null, antiforgeryToken: 'anonymous-token', emailRecovery })
 const bootstrap = {
-  instanceId, contextSettings: { revision: 3, goalLedgerMode: 'disabled' }, languagePacks: [],
+  instanceId, contextSettings: { revision: 3 }, languagePacks: [],
   https: null, devices: { registered: 0, onTransitionRoot: 0 },
 }
 

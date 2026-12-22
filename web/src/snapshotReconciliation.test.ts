@@ -119,7 +119,7 @@ test('a full read cannot resurrect a baseline row removed while its older respon
 test('a complete old stream window requests a canonical read instead of proving a local acknowledgement deleted', () => {
   const snapshot: Parameters<typeof snapshotNeedsHistoryReconciliation>[1] = {
     conversationId: 'conversation', agentId: 'agent', messages: [], reasoningMessages: [], runs: [], toolExecutions: [],
-    execJobs: [], interactiveSessions: [], compactions: [], goalLedger: null,
+    execJobs: [], interactiveSessions: [], compactions: [], taskLedger: null,
     coverage: { messagesComplete: true, reasoningComplete: true, runsComplete: true,
       toolsComplete: true, compactionsComplete: true, historyComplete: true },
   }

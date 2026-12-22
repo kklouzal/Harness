@@ -26,7 +26,7 @@ export type ClientHttps = {
 
 export type ClientBootstrap = {
   instanceId: string
-  contextSettings: Pick<RuntimeSettings, 'revision' | 'goalLedgerMode'>
+  contextSettings: Pick<RuntimeSettings, 'revision'>
   languagePacks: Array<{ id: string; language: string }>
   https: ClientHttps | null
   devices: { registered: number; onTransitionRoot: number }
@@ -38,7 +38,6 @@ const nullableText = (value: unknown): value is string | null => value === null 
 const nullableDate = (value: unknown): value is string | null =>
   value === null || typeof value === 'string' && Number.isFinite(Date.parse(value))
 const phases = ['stable', 'staging', 'cutover', 'cleanup', 'blocked']
-const goalLedgerModes = ['disabled', 'shadow', 'activeCanary', 'active']
 
 function decodeTrust(value: unknown): ClientTrust | null {
   if (value === null) return null
@@ -67,7 +66,6 @@ function decodeHttps(value: unknown): ClientHttps | null {
 export function decodeClientBootstrap(value: unknown): ClientBootstrap {
   if (!isRecord(value) || !isUuid(value.instanceId)
       || !isRecord(value.contextSettings) || !count(value.contextSettings.revision)
-      || !goalLedgerModes.includes(value.contextSettings.goalLedgerMode as string)
       || !Array.isArray(value.languagePacks) || !isRecord(value.devices)
       || !count(value.devices.registered) || !count(value.devices.onTransitionRoot))
     throw new Error(invalid)
@@ -77,10 +75,7 @@ export function decodeClientBootstrap(value: unknown): ClientBootstrap {
   })
   return {
     instanceId: value.instanceId,
-    contextSettings: {
-      revision: value.contextSettings.revision,
-      goalLedgerMode: value.contextSettings.goalLedgerMode as RuntimeSettings['goalLedgerMode'],
-    },
+    contextSettings: { revision: value.contextSettings.revision },
     languagePacks,
     https: decodeHttps(value.https),
     devices: { registered: value.devices.registered, onTransitionRoot: value.devices.onTransitionRoot },

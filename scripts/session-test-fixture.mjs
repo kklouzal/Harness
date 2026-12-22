@@ -20,7 +20,7 @@ export const authState = (overrides = {}) => ({
 
 export const clientBootstrap = (overrides = {}) => ({
   instanceId: fixtureInstanceId,
-  contextSettings: { revision: 7, goalLedgerMode: 'disabled' },
+  contextSettings: { revision: 7 },
   languagePacks: [],
   https: null,
   devices: { registered: 0, onTransitionRoot: 0 },

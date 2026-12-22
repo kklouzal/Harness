@@ -11,7 +11,11 @@ test('a view switch is on until turned off, each on its own, and tolerates block
   assert.equal(readViewSwitch(storage, 'chat.show-header-controls.v1'), true)
   writeViewSwitch(storage, 'chat.show-usage.v1', true)
   assert.equal(readViewSwitch(storage, 'chat.show-usage.v1'), true)
+  assert.equal(readViewSwitch(storage, 'chat.show-task-ledger.v1'), false, 'the task ledger is one line until opened')
+  writeViewSwitch(storage, 'chat.show-task-ledger.v1', true)
+  assert.equal(readViewSwitch(storage, 'chat.show-task-ledger.v1'), true)
   const blocked = { getItem: () => { throw new Error('blocked') }, setItem: () => { throw new Error('blocked') } }
   assert.equal(readViewSwitch(blocked, 'chat.show-usage.v1'), true)
+  assert.equal(readViewSwitch(blocked, 'chat.show-task-ledger.v1'), false)
   assert.doesNotThrow(() => writeViewSwitch(blocked, 'chat.show-usage.v1', false))
 })

@@ -164,11 +164,6 @@ export const ChatTranscript = memo(function ChatTranscript({
           <strong>Step limit reached</strong>
           <p className="plain-message-body">This run used the agent’s maximum number of provider calls. Its last reply was asked to summarize the status and next steps; tools in that reply did not run. Send a message to continue.</p>
         </>}
-        {run.goalLedgerError && <>
-          <strong>Goal analysis unavailable</strong>
-          <p className="plain-message-body">{run.goalLedgerError}</p>
-          <p className="plain-message-body">Goal guidance was unavailable at this boundary; conversation work can continue.</p>
-        </>}
       </article>
     ),
     (compaction) => (

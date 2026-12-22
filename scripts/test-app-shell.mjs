@@ -98,13 +98,12 @@ const maintenance = {
     lastError: 'context_unavailable', completedAt: stamp(1), lastSucceededAt: null, nextDueAt: stamp(3600) },
   consolidation: null,
 }
-const goalLedger = { updateId: 'update', attemptRevision: 1, status: 'succeeded', isolated: false,
-  attemptSourceMessageId: 'message', attemptSourceCreatedAt: stamp(0), error: null, startedAt: stamp(1), completedAt: stamp(2),
-  providerName: null, providerModel: null, revision: 1, processedThroughMessageId: 'message', processedThroughCreatedAt: stamp(0),
-  catchUpPending: false, failureHeld: false, ledger: { version: 3, scopeId: uuid(400), focus: 'Ship the release', goals: [] } }
+const taskLedger = { revision: 2, goal: 'Ship the release', updatedAt: stamp(2), continuations: 0, maximumContinuations: 3, parts: [
+  { id: 'build', title: 'Build the packages', doneWhen: 'All packages are signed', after: [], note: null, state: 'done', agents: ['builder1'] },
+  { id: 'publish', title: 'Publish them', doneWhen: null, after: ['build'], note: 'Which date?', state: 'blocked', agents: [] }] }
 const snapshot = (conversationId, extra = {}) => ({ conversationId, agentId: agentA, messages: messages[conversationId],
   runs: runs[conversationId], reasoningMessages: [], toolExecutions: [], execJobs: [], interactiveSessions: [], compactions: [],
-  goalLedger: null, maintenanceFailures: [], ...extra })
+  taskLedger: null, maintenanceFailures: [], ...extra })
 
 // The server's message queue of one conversation (POST/PUT/DELETE /queue and the live state's `queuedTurns`), shared by
 // the pages of a section as one server is shared by tabs and devices: every change is published to all of them.
@@ -180,7 +179,7 @@ const authenticationPlugin = (type, displayName, interactive = true) => ({ type,
 const authenticationProvider = (id, name, type) => ({ id, name, type, baseUrl: null, model: 'fixture-model',
   requestTimeoutSeconds: 120, enabled: true, displayOrder: 0, configuration: {}, embeddingDimensions: null,
   isDefaultChat: false, isDefaultCompaction: false, isDefaultMemoryCurator: false, isDefaultEmbedding: false,
-  isDefaultSpeechToText: false, isDefaultTextToSpeech: false, isDefaultGoalLedger: false,
+  isDefaultSpeechToText: false, isDefaultTextToSpeech: false,
   isDefaultImageGeneration: false, isDefaultSkillLearning: false, credential: { configured: false, kind: 'none', username: null } })
 // After a cancelled sign-in the card offers to start again and says the provider stays unavailable (spec 9.2.3, AC82).
 const startAgain = (displayName) => `Start ${displayName} sign-in again`
@@ -416,11 +415,6 @@ try {
         if (tail === 'execution-scopes') return json({ selectionRequired: false, scopes: [] })
         if (tail === 'context-estimate') return json({ contextMaximum: 262144, promptTokens: 100, currentPromptTokens: 100,
           candidateMessageTokens: 0, availableTokens: 262044 })
-        if (tail === 'goals') return json({ goals: url.searchParams.get('state') === 'paused' ? [] : [{ id: uuid(401), goalRef: 'g1', outcome: 'Ship the release', state: 'satisfied', details: [] }], nextCursor: null, scopeId: uuid(400) })
-        if (tail === `goals/${uuid(401)}/history`) return json({ scopeId: uuid(400), goalId: uuid(401), nextCursor: null, revisions: [
-          { revision: '1', changedAt: stamp(1), observationId: null, goal: { outcome: 'Ship the release', state: 'active', details: [] } },
-          { revision: '2', changedAt: stamp(2), observationId: null, goal: { outcome: 'Ship the release', state: 'satisfied',
-            details: [{ id: uuid(402), kind: 'progress', text: 'Deployed', retracted: false }] } }] })
         if (tail === 'turns') return json({ error: 'Turn fixture rejects' }, 503)
         // The conversation's server-side queue: a section that tests it supplies one (queueFixture).
         const queueRoute = /^queue(?:\/([^/]+))?$/.exec(tail)
@@ -518,11 +512,9 @@ try {
       if (p === '/api/provider/status') return json({ provider: 'Fixture', model: 'fixture-model', status: state.catalogOffline ? 'unavailable' : 'reachable', contextMaximum: 262144,
         contextCapabilityStatus: 'available', compatibilityStatus: 'compatible', reservedCompletionTokens: 4096, exactPromptCountingStatus: 'not_probed' })
       if (p === '/api/settings') return json({ reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600,
-        interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, goalLedgerMaxTokens: 16384,
-        goalLedgerMode: 'disabled', goalLedgerEnableThinking: false, compactionEnableThinking: false, goalLedgerPromptCaching: true,
+        interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000,
+        compactionEnableThinking: false, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3,
         compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 })
-      if (p === '/api/goal-ledger/status') return json({ mode: 'disabled', observes: false, activeForAll: false, canaryConversationCount: 0,
-        canaryOwnerCount: 0, providerConfigured: true, providerEligible: true, providerId: 'observer', providerName: 'Observer', providerModel: 'fixture-model' })
       if (channels) {
         if (p === '/api/channel-plugins') return json(channels.plugins)
         if (p === '/api/projects') return json([])
@@ -835,6 +827,9 @@ try {
     })
 
     await check('streaming deltas re-render only the live tail; one markdown parse per delta', async () => {
+      await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha, data: snapshot(alpha, { taskLedger }) })
+      await page.getByRole('button', { name: /^Task ledger/ }).click()
+      await page.getByRole('region', { name: 'Task ledger' }).getByText('Which date?').waitFor()
       await page.waitForTimeout(800) // let the draft's debounced context estimate settle first
       const before = await counts()
       const deltas = 8
@@ -845,8 +840,11 @@ try {
       }
       const rendered = delta(before, await counts())
       assert.equal(rendered.Markdown, deltas, JSON.stringify(rendered))
-      for (const name of ['App', 'TranscriptMessage', 'ChatTranscript', 'ConversationRail', 'ChatComposer'])
+      assert.ok((before.TaskLedgerPanel ?? 0) > 0, JSON.stringify(before))
+      for (const name of ['App', 'TranscriptMessage', 'ChatTranscript', 'ConversationRail', 'ChatComposer', 'TaskLedgerPanel'])
         assert.equal(rendered[name] ?? 0, 0, `${name} rendered while streaming: ${JSON.stringify(rendered)}`)
+      await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha, data: snapshot(alpha) })
+      await page.locator('.task-ledger').waitFor({ state: 'detached' })
     })
 
     await check('a conversation switch reads execution scopes once; empty history disables context actions', async () => {
@@ -940,16 +938,8 @@ try {
       assert.equal(await page.getByRole('region', { name: 'Connections' }).count(), 1)
     })
 
-    await check('a disabled goal-ledger mode is not shown as a healthy chip', async () => {
-      await page.getByRole('button', { name: 'Runtime Context and command limits', exact: true }).click()
-      const chip = page.locator('.goal-ledger-deployment .status-chip')
-      await chip.waitFor()
-      assert.equal(await chip.textContent(), 'disabled')
-      assert.doesNotMatch(await chip.getAttribute('class'), /\b(reachable|unavailable)\b/)
-    })
-
     await check('provider draft controls are disabled while an admitted save is pending', async () => {
-      await page.getByRole('button', { name: /Add provider/ }).click()
+      await page.getByRole('button', { name: 'Add provider', exact: true }).click()
       await page.locator('#provider-name').fill('Pending provider')
       await page.locator('#provider-model').fill('pending-model')
       const release = gate(/^\/api\/providers$/)
@@ -1081,43 +1071,6 @@ try {
       assert.equal(requested(/reasoning-messages\/content/).length, 0)
     })
 
-    await check('goal history requests the snapshot scope without a run selector', async () => {
-      await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha, data: snapshot(alpha, { goalLedger }) })
-      await page.locator('.goal-ledger-inspector > summary').click()
-      const read = page.waitForRequest((request) => /\/goals\?/.test(request.url()))
-      await page.locator('.goal-history > summary').click()
-      await read
-      await page.waitForFunction(() => !document.querySelector('.goal-history [role="status"]'))
-      assert.equal(await page.locator('.goal-history [role="alert"]').count(), 0)
-      const goals = requested(/\/goals\?/)
-      assert.equal(goals.length, 1)
-      assert.equal(new URLSearchParams(goals[0].search).has('runId'), false)
-    })
-
-    await check('goal history filters by state from its first page and reads a goal\'s changes when opened', async () => {
-      const history = page.locator('.goal-history')
-      await history.getByText('g1: Ship the release', { exact: true }).waitFor()
-      assert.equal(await history.getByRole('button', { name: /Previous goals|Next goals/ }).count(), 0)
-      assert.equal(requested(/\/history\?/).length, 0)
-      await history.locator('.goal-changes > summary').click()
-      await history.getByText('State: active → satisfied', { exact: true }).waitFor()
-      assert.deepEqual(await history.locator('.goal-changes > ol > li li').allTextContents(),
-        ['active: Ship the release', 'State: active → satisfied', 'Added progress: Deployed'])
-      assert.equal(requested(/\/history\?/).length, 1)
-      await history.getByRole('combobox', { name: 'Show' }).selectOption('paused')
-      await history.getByText('No paused goals.', { exact: true }).waitFor()
-      const filtered = new URLSearchParams(requested(/\/goals\?/).at(-1).search)
-      assert.deepEqual([filtered.get('state'), filtered.has('after'), filtered.has('runId')], ['paused', false, false])
-      const resumeGoals = gate(new RegExp(`/api/conversations/${alpha}/goals$`))
-      try {
-        await history.getByRole('combobox', { name: 'Show' }).selectOption('active')
-        await history.getByText('Showing the previous list (Paused).', { exact: true }).waitFor()
-        assert.equal(await history.getByText('No paused goals.', { exact: true }).isVisible(), true)
-        assert.equal(await history.getByText('No active goals.', { exact: true }).count(), 0)
-      } finally { resumeGoals() }
-      await history.getByText('g1: Ship the release', { exact: true }).waitFor()
-    })
-
     await check('the interactive terminal library and stylesheet load only when a terminal is opened', async () => {
       const live = run(uuid(302), alpha, 'running', 8)
       const session = { sessionId: uuid(600), agentId: agentA, runId: live.id, command: 'bash', status: 'running', exitCode: null,
@@ -1131,10 +1084,10 @@ try {
       assert.ok(requested(/\/assets\/xterm-.*\.js$/).length >= 1)
       assert.ok(requested(/\/assets\/xterm-.*\.css$/).length >= 1)
       await page.getByRole('article', { name: 'Interactive terminal 1' }).getByRole('button', { name: 'Hide live terminal' }).click()
-      await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha, data: snapshot(alpha, { goalLedger }) })
+      await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha, data: snapshot(alpha) })
     })
 
-    await check('no page errors in the goal and terminal session', async () => assert.deepEqual(state.errors, []))
+    await check('no page errors in the terminal session', async () => assert.deepEqual(state.errors, []))
     await context.close()
   })
 
@@ -1421,7 +1374,7 @@ try {
     // Use for (providers.md#use-for): an embedding server of a type that also chats is offered only where it serves, and a
     // reranking server (Use for Reranking) only as the reranker.
     const useForPlugin = { type: 'llama.cpp', displayName: 'llama.cpp', capabilities: 0, capabilityNames: [],
-      supportedPurposes: ['chat', 'goalLedger', 'skillLearning', 'compaction', 'memoryCurator', 'embedding', 'reranking'],
+      supportedPurposes: ['chat', 'skillLearning', 'compaction', 'memoryCurator', 'embedding', 'reranking'],
       configurationFields: [
         { key: 'baseUrl', label: 'Base URL', kind: 'httpUrl', required: true, helpText: null, minimum: null, maximum: null,
           maximumLength: 2000, projectionName: 'baseUrl', options: null },
@@ -3843,12 +3796,12 @@ try {
     const release = gate(/\/execution-scopes$/)
     try {
       await page.goto(origin)
-      await check('a slow context read and collapsed goals keep space for typing, and More remains reversible', async () => {
+      await check('a slow context read and a closed task ledger keep space for typing, and More remains reversible', async () => {
         await page.getByText('Loading conversation contexts…').waitFor()
         await page.waitForFunction(id => window.__sources.some(source => source.url.includes(id)), alpha)
-        await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha, data: snapshot(alpha, { goalLedger }) })
-        const goals = page.locator('.goal-ledger-inspector')
-        await goals.waitFor()
+        await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha, data: snapshot(alpha, { taskLedger }) })
+        const ledger = page.locator('.task-ledger')
+        await ledger.waitFor()
         const message = page.locator('#message')
         await message.fill('Draft to keep')
         await page.setViewportSize({ width: 390, height: 323 })
@@ -3857,9 +3810,10 @@ try {
         assert.equal(await submit.isDisabled(), true)
         assert.equal(await submit.evaluate(button => document.getElementById(button.getAttribute('aria-describedby'))?.textContent), 'Loading conversation contexts…')
         assert.ok((await page.locator('.messages').boundingBox()).height >= 180)
+        assert.ok((await ledger.boundingBox()).height <= 2, 'the closed ledger steps aside while typing')
         const more = page.locator('.composer-more')
         await more.click()
-        assert.ok((await goals.boundingBox()).height > 20)
+        assert.ok((await ledger.boundingBox()).height > 20)
         const runtime = await page.locator('.jobs-inspector').boundingBox()
         for (const button of [more, submit]) {
           const box = await button.boundingBox()

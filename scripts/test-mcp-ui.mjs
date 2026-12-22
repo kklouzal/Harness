@@ -229,7 +229,7 @@ function snapshot(conversationId, { running = false, receipts = false, tool = nu
     cacheWritePromptTokens: null, providerId: 'provider-a', providerName: 'Fixture provider', providerModel: 'fixture-model',
     providerReasoningEffort: null }] : [],
   reasoningMessages: [], toolExecutions: receipts ? receipted.toolExecutions : tool ? [toolExecution(conversationId, tool)] : [], execJobs: [],
-  interactiveSessions: [], compactions: [], goalLedger: null, maintenanceFailures: [], ...(elicitations.length > 0 ? { mcpElicitations: elicitations } : {}) }
+  interactiveSessions: [], compactions: [], taskLedger: null, maintenanceFailures: [], ...(elicitations.length > 0 ? { mcpElicitations: elicitations } : {}) }
 }
 
 const elicitationField = (name, overrides = {}) => ({ name, type: 'string', title: null, description: null, required: false, format: null,
@@ -281,8 +281,8 @@ async function route(state, request) {
   if (p === '/api/provider/status') return json({ provider: 'Fixture', model: 'fixture-model', status: 'reachable', contextMaximum: 262144,
     contextCapabilityStatus: 'available', compatibilityStatus: 'compatible', reservedCompletionTokens: 4096, exactPromptCountingStatus: 'not_probed' })
   if (p === '/api/settings') return json({ reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600,
-    interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, goalLedgerMaxTokens: 16384,
-    goalLedgerMode: 'disabled', goalLedgerEnableThinking: false, compactionEnableThinking: false, goalLedgerPromptCaching: true,
+    interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000,
+    compactionEnableThinking: false, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3,
     compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 })
   if (p === '/api/agents') return json([{ id: agentA, ownerUserId: 'fixture-user', name: 'Coder', systemPrompt: '' }])
   if (p === '/api/provider-plugins') return json([{ type: 'fixture', displayName: 'Fixture', capabilities: 0, capabilityNames: ['chat'],
@@ -290,19 +290,17 @@ async function route(state, request) {
   if (p === '/api/providers') return json([{ scope: 'instance', id: providerId, name: 'Fixture provider', type: 'fixture', baseUrl: null, model: 'fixture-model',
     requestTimeoutSeconds: 60, enabled: true, displayOrder: 0, embeddingDimensions: null, configuration: {}, isDefaultChat: true,
     isDefaultCompaction: false, isDefaultMemoryCurator: false, isDefaultEmbedding: false, isDefaultSpeechToText: false,
-    isDefaultTextToSpeech: false, isDefaultImageGeneration: false, isDefaultGoalLedger: false, isDefaultSkillLearning: false }])
+    isDefaultTextToSpeech: false, isDefaultImageGeneration: false, isDefaultSkillLearning: false }])
   if (p === '/api/provider-outages') return json([])
   if (p === '/api/admin/providers') return json({ providers: [{ id: providerId, name: 'Fixture provider', type: 'fixture', baseUrl: null, model: 'fixture-model',
     requestTimeoutSeconds: 60, enabled: true, displayOrder: 0, embeddingDimensions: null, configuration: {}, isDefaultChat: true,
     isDefaultCompaction: false, isDefaultMemoryCurator: false, isDefaultEmbedding: false, isDefaultSpeechToText: false,
-    isDefaultTextToSpeech: false, isDefaultImageGeneration: false, isDefaultGoalLedger: false, isDefaultSkillLearning: false, credential: { configured: false, kind: 'none', username: null } }], unavailableDefaultRoles: [] })
+    isDefaultTextToSpeech: false, isDefaultImageGeneration: false, isDefaultSkillLearning: false, credential: { configured: false, kind: 'none', username: null } }], unavailableDefaultRoles: [] })
   if (/^\/api\/providers\/[^/]+\/models$/.test(p)) return json({ providerId: p.split('/')[3], providerType: 'fixture', availability: 'available',
     error: null, models: [{ id: 'fixture-model', name: null, displayName: 'Fixture model', description: null, contextMaximum: 262144,
       supportedReasoningEfforts: null, defaultReasoningEffort: null, inputModalities: ['text'], isDefault: true }] })
   if (p === '/api/notifications/state/v2') return json(attentionPage(url))
   if (p === '/api/push/configuration') return json({ available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true })
-  if (p === '/api/goal-ledger/status') return json({ mode: 'disabled', observes: false, activeForAll: false, canaryConversationCount: 0,
-    canaryOwnerCount: 0, providerConfigured: true, providerEligible: true, providerId: 'observer', providerName: 'Observer', providerModel: 'fixture-model' })
   if (p === '/api/storage') return json({ error: 'Outside this fixture.' }, 503)
   if (p === '/api/https') return json({ supported: false, configured: false, state: 'unavailable', hostname: null })
   if (p === `/api/agents/${agentA}/conversations`) return json([conversation(chat, 'Triage parser issues'), conversation(busy, 'Busy conversation')])
@@ -573,7 +571,6 @@ async function route(state, request) {
     if (tail === 'execution-scopes') return json({ selectionRequired: false, scopes: [] })
     if (tail === 'context-estimate') return json({ contextMaximum: 262144, promptTokens: 100, currentPromptTokens: 100,
       candidateMessageTokens: 0, availableTokens: 262044 })
-    if (tail === 'goals') return json({ goals: [], nextCursor: null, scopeId: uuid(400) })
   }
   return null
 }

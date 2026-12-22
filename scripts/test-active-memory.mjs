@@ -149,7 +149,7 @@ const channelPlugin = { type: 'fixture-chat', displayName: 'Fixture Chat', capab
 const provider = { id: providerId, name: 'Fixture provider', type: 'fixture', baseUrl: null, model: 'fixture-model', requestTimeoutSeconds: 60,
   enabled: true, displayOrder: 0, embeddingDimensions: null, configuration: {}, isDefaultChat: true, isDefaultCompaction: false,
   isDefaultMemoryCurator: false, isDefaultEmbedding: false, isDefaultSpeechToText: false, isDefaultTextToSpeech: false,
-  isDefaultImageGeneration: false, isDefaultGoalLedger: false, isDefaultSkillLearning: false }
+  isDefaultImageGeneration: false, isDefaultSkillLearning: false }
 const providerPlugin = { type: 'fixture', displayName: 'Fixture', capabilities: 0, capabilityNames: ['chat'], supportedPurposes: ['chat'], configurationFields: [] }
 const catalog = { providerId, providerType: 'fixture', availability: 'available', error: null, models: [{ id: 'fixture-model', name: null,
   displayName: 'Fixture model', description: null, contextMaximum: 8192, supportedReasoningEfforts: null, defaultReasoningEffort: null,
