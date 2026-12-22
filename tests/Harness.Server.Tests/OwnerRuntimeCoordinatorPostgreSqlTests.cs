@@ -30,6 +30,8 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests(PrivatePostgresSchema
         internal bool FailPolicy;
         // The API is down for this Pod, or its delete fails, or the delete is accepted and the Pod takes its time.
         internal string? UnreachablePod;
+        // The API accepts a request about this Pod and never answers, so the client's own request limit ends it.
+        internal string? UnansweredPod;
         internal int FailDeletes;
         // A delete accepted while this is set leaves the Pod terminating, as the API does, until this is cleared: then it is gone, with no second delete.
         internal bool DeletesLinger;
@@ -63,6 +65,7 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests(PrivatePostgresSchema
         public Task<OwnerPodObservation?> GetPodAsync(string name, CancellationToken cancellationToken)
         {
             if (name == UnreachablePod) throw new HttpRequestException("API unavailable");
+            if (name == UnansweredPod) throw new TaskCanceledException();
             lock (Pods)
             {
                 Settle();
@@ -1128,13 +1131,20 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests(PrivatePostgresSchema
         var firstGeneration = first.Generation;
         await first.DisposeAsync();
         fixture.Time.Advance(TimeSpan.FromMinutes(11));
+        fixture.Pods.DeletesLinger = true;
         await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
         Assert.Equal(OwnerRuntimeStates.Draining, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
         var next = fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None);
         await Task.Delay(200);
         Assert.False(next.IsCompleted);
-        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
-        await using var lease = await next;
+        // Gone from the API, its processes still ending: not yet the end of that generation.
+        fixture.Connector.ComponentsGone = false;
+        fixture.Pods.DeletesLinger = false;
+        await Task.Delay(700);
+        Assert.False(next.IsCompleted);
+        fixture.Connector.ComponentsGone = true;
+        // The waiting start settles it itself; the next pass is up to 30 s away.
+        await using var lease = await next.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.NotEqual(firstGeneration, lease.Generation);
         Assert.Equal(2, fixture.Pods.Creates);
     }
@@ -1177,6 +1187,25 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests(PrivatePostgresSchema
         var refused = await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() =>
             fixture.Coordinator.AcquireAsync(other, OwnerRuntimePurpose.Run, CancellationToken.None));
         Assert.Equal(OwnerRuntimeUnavailableException.Capacity, refused.Code);
+    }
+
+    // A run ends on a cancellation it did not ask for, and a person would read their request as cancelled: a wait that ran out is a refusal.
+    [PostgreSqlFact]
+    public async Task AWaitThatRunsOutIsARefusalNotTheCallersCancellation()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        fixture.Connector.FailConnect = true;
+        await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() =>
+            fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None));
+        fixture.Pods.UnansweredPod = (await fixture.Store.GetAsync(owner, CancellationToken.None))!.PodName;
+        Assert.Equal(OwnerRuntimeUnavailableException.StartFailed, (await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() =>
+            fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None))).Code);
+        Assert.Equal(OwnerRuntimeUnavailableException.StartFailed, (await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() =>
+            fixture.Coordinator.StartClaudeSignInAsync(owner, (_, _) => Task.CompletedTask, CancellationToken.None))).Code);
+        // The caller's own cancellation stays one.
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, new CancellationToken(canceled: true)));
     }
 
     [PostgreSqlFact]
