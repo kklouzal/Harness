@@ -546,7 +546,7 @@ export const ChatComposer = memo(function ChatComposer({
       <div className="composer-actions">
         {/* A press keeps the focus (and the on-screen keyboard) in the message box. */}
         <button aria-expanded={moreShown} className="composer-more" ref={moreButton} onClick={() => setLayout(moreShown ? 'typing' : 'more')}
-          onMouseDown={(event) => event.preventDefault()} title={moreShown ? 'Hide extra controls while typing' : 'Show navigation, skills, display options and runtime'} type="button">
+          onMouseDown={(event) => event.preventDefault()} title={moreShown ? 'Hide extra controls while typing' : 'Show navigation, skills, display options, the task ledger and runtime'} type="button">
           {moreShown ? 'Less' : 'More'}
         </button>
         {showChatter !== null && <div className="composer-view-toggles"><label className="reasoning-expand-toggle"

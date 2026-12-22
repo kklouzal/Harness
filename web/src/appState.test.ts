@@ -317,6 +317,7 @@ const representativeConversationState = () => ({
   }],
   interactiveSessions: [],
   compactions: [],
+  taskLedger: null,
 })
 
 test('REST run telemetry decoding preserves null, missing, and legacy metrics without changing DTOs', () => {

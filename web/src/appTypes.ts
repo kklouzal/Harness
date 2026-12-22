@@ -627,6 +627,8 @@ export type ConversationState = {
   queueHold?: import('./serverQueue.ts').QueueHold
   interactiveSessions: InteractiveSession[]
   compactions: ConversationCompaction[]
+  /** The lead's list of the task's parts (taskLedger.ts); null without one. */
+  taskLedger: import('./taskLedger.ts').TaskLedger | null
   coverage?: ConversationLiveCoverage
   /** The server explicitly invalidates history when a change is not covered by the live window. */
   targetedHistoryInvalidation?: true

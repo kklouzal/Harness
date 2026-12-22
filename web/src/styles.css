@@ -427,7 +427,7 @@ legend { padding-inline: var(--space-1); color: var(--color-heading); font-size:
 :focus-visible { outline: var(--focus-ring); outline-offset: 2px; }
 :is(.workspace-row, .job-list-row, .provider-card-select, .wiki-topic-page button, .wiki-topic-folder summary,
   .provider-row-actions button, .jobs-inspector-toggle, .workspace-pane-switch button,
-  .conversation-controls > summary,
+  .conversation-controls > summary, .task-ledger-toggle,
   .workspace-body, .workspace-list, .messages, .jobs-inspector-body, .error-list,
   .assistant-message-body pre, .assistant-message-table-scroll, .language-pack-table, .tool-bubble pre, .job-output pre, .help-content pre,
   .interactive-terminal-scroll, .unsent-work, .status-list, .workspace-pane, .wiki-topic-navigator,
@@ -435,7 +435,7 @@ legend { padding-inline: var(--space-1); color: var(--color-heading); font-size:
 
 .error-list, .workspace-frame, .workspace-pane, .workspace-list, .workspace-body, .primary-navigation,
 .messages, .tool-bubble pre, .assistant-message-body pre, .assistant-message-table-scroll, .language-pack-table, .topbar, .unsent-work,
-.provider-rail-list, .jobs-inspector-body, .memory-wiki-rail, .status-list {
+.provider-rail-list, .jobs-inspector-body, .memory-wiki-rail, .status-list, .task-ledger-body {
   scrollbar-color: var(--color-scrollbar) transparent;
   scrollbar-width: thin;
 }
@@ -1715,6 +1715,47 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .messages article.provider-activity.provider-wait:not(.resuming) .message-header strong::before { background: var(--color-warning); animation: none; }
 .messages article.compaction-bubble { margin-block: var(--space-4); padding: var(--space-3) var(--space-4); border-color: var(--color-info-border); background: var(--color-info-bg); font-size: var(--text-sm); }
 .compaction-bubble .message-header strong, .compaction-bubble details > summary strong { color: var(--color-info); font-size: var(--text-xs); font-weight: 600; letter-spacing: 0.02em; text-transform: none; }
+/* The task ledger above the transcript (TaskLedger.tsx): one line until opened. Open, it takes at most half the window and
+   gives way to the composer; what still does not fit is reached by scrolling the column. */
+.task-ledger { display: flex; flex: none; flex-direction: column; margin: var(--space-2) max(var(--space-4), (100% - var(--transcript-max-width)) / 2) 0; border: 1px solid var(--color-info-border); border-radius: var(--radius-control); background: var(--color-info-bg); font-size: var(--text-sm); }
+.task-ledger.open { flex: 0 1 auto; min-height: 16rem; }
+.workspace-content:has(> .task-ledger.open) { overflow-y: auto; }
+.task-ledger-toggle, .task-ledger-toggle:hover:not(:disabled) { display: flex; flex: none; align-items: center; justify-content: flex-start; gap: var(--space-3); width: 100%; min-height: 0; padding: var(--space-2) var(--space-3); border: 0; color: var(--color-text); background: transparent; box-shadow: none; font-size: var(--text-xs); font-weight: 400; line-height: 1.25rem; text-align: left; }
+.task-ledger-toggle > .icon { flex: none; color: var(--color-info); transition: transform var(--duration) var(--ease); }
+.task-ledger-toggle[aria-expanded="true"] > .icon { transform: rotate(90deg); }
+.task-ledger-toggle > strong { flex: none; font-weight: 600; }
+/* Items that do not fit wrap below the one visible line, so none is cut in the middle. */
+.task-ledger-line { display: flex; flex: 1; flex-wrap: wrap; gap: 0 var(--space-3); min-width: 0; height: 1.25rem; overflow: hidden; color: var(--color-muted-strong); }
+.task-ledger-line > span { position: relative; white-space: nowrap; }
+@container chat-content (max-width: 30rem) {
+  .task-ledger { margin-inline: var(--space-2); }
+  .task-ledger.open { min-height: 12rem; }
+  .task-ledger-toggle, .task-ledger-toggle:hover:not(:disabled) { gap: var(--space-2); }
+  .task-ledger-line { column-gap: var(--space-2); }
+}
+.task-ledger-state { display: inline-flex; align-items: center; gap: 0.375rem; color: var(--color-text-soft); font-size: var(--text-xs); font-weight: 550; }
+.task-ledger-state::before { content: ""; width: 0.4375rem; height: 0.4375rem; flex: none; border: 1.5px solid currentColor; border-radius: 50%; }
+.task-ledger-state:is([data-state="blocked"], [data-state="working"], [data-state="done"])::before { background: currentColor; }
+.task-ledger-state[data-state="blocked"] { color: var(--color-warning); font-weight: 650; }
+.task-ledger-state[data-state="working"] { color: var(--color-info); }
+.task-ledger-state[data-state="ready"] { color: var(--color-success); }
+.task-ledger-body { position: relative; display: grid; align-content: start; gap: var(--space-2); min-height: 0; max-height: 50dvh; padding: var(--space-3); overflow-y: auto; overscroll-behavior: contain; overflow-wrap: anywhere; border-top: 1px solid var(--color-info-border); }
+.task-ledger-body p { margin: 0; }
+.task-ledger-goal { color: var(--color-text); }
+.task-ledger-continued { color: var(--color-text-soft); font-size: var(--text-xs); }
+.task-ledger-body > small { color: var(--color-muted-strong); font-size: var(--text-xs); }
+.task-ledger-body > ol { margin: 0; padding: 0 0 0 2rem; }
+.task-ledger-body > ol > li { padding: var(--space-2) 0; border-top: 1px solid var(--color-divider); }
+.task-ledger-body > ol > li::marker { color: var(--color-muted-strong); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.task-ledger-title { color: var(--color-text); font-weight: 550; }
+.task-ledger-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem var(--space-2); margin-top: 0.125rem; }
+.task-ledger-meta .subagent-link button { min-height: 1.5rem; padding-inline: var(--space-2); font-family: var(--font-mono); }
+.task-ledger-body li > p:not(.task-ledger-title) { margin-top: 0.25rem; color: var(--color-text-soft); font-size: var(--text-xs); line-height: 1.5; }
+.task-ledger-label { color: var(--color-muted-strong); }
+.task-ledger-body li[data-state="blocked"] > .task-ledger-note { padding: var(--space-2) var(--space-3); border: 1px solid var(--color-attention-border); border-radius: var(--radius-xs); color: var(--color-warning); background: var(--color-attention-bg); font-size: var(--text-sm); }
+.task-ledger-body li:is([data-state="done"], [data-state="dropped"]) :is(.task-ledger-title, .task-ledger-state, p) { color: var(--color-muted-strong); font-weight: 400; }
+.task-ledger-body li:is([data-state="done"], [data-state="dropped"]) .subagent-link button { border-color: var(--color-border); color: var(--color-muted-strong); background: transparent; box-shadow: none; }
+.task-ledger-body li[data-state="dropped"] > .task-ledger-title { text-decoration: line-through; }
 .messages article.compaction-bubble.compaction-pending { border-style: dashed; }
 .messages article.compaction-bubble.compaction-failed { border-color: var(--color-failure-border); background: var(--color-failure-bg); }
 .compaction-failed .message-header strong { color: var(--color-error-text); }
@@ -3525,6 +3566,8 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   [data-view="chat"] .message-form > .queue-status { padding-block: var(--space-1); }
   [data-view="chat"] .message-form > .composer-actions, [data-view="chat"] .message-form > .attachment-controls { margin-block: var(--space-1); }
   [data-view="chat"] .message-form textarea { min-height: 2rem; }
+  [data-view="chat"] .task-ledger { margin-block-start: var(--space-1); }
+  [data-view="chat"] .task-ledger-toggle { padding-block: var(--space-1); }
   .messages { padding-block: var(--space-2); }
   .jobs-inspector.collapsed .jobs-inspector-header, .jobs-inspector.collapsed .jobs-inspector-toggle { min-height: 2rem; }
 }
@@ -3609,9 +3652,9 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   }
   :root[data-viewport-short] .message-form[data-composing] { column-gap: var(--space-1); grid-template-columns: auto minmax(0, 1fr) auto auto; }
   /* More restores secondary details while typing. A context read still
-     describes Send. Its errors stay visible. */
+     describes Send. Its errors and an open task ledger stay visible. */
   :root[data-viewport-short] .workspace-content:has(.message-form[data-composing]:not([data-composer-more]))
-    :is(#conversation-node-read-error, .conversation-context-loading) {
+    :is(#conversation-node-read-error, .conversation-context-loading, .task-ledger:not(.open)) {
     position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
   }
   /* The keyboard leaves a phone about 320-420 px: while typing the top bar steps aside as the pane switch does (out of

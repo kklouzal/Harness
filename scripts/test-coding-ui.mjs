@@ -109,6 +109,8 @@ function fixture() {
       { kind: 'smb', server: 'files.lan', export: null, share: 'projects', subdirectory: '' }],
     /** Conversation -> its snapshot's subagent list (addSubagents); every child, and each tool row's linked children. */
     subagents: {}, allSubagents: {}, subagentLinks: {},
+    /** Conversation -> its lead's task ledger (the snapshot's `taskLedger`). */
+    taskLedgers: {},
     /** Conversation -> its team's messages, oldest first (addTeam; GET .../team/messages in pages of TEAM_PAGE). */
     teamMessages: {},
     /** Conversation -> its isolated subagents' parked branches (GET .../coding `parkedBranches`); merges and deletes by member. */
@@ -299,6 +301,31 @@ function addTeam(state, conversationId, agentId) {
       { number: 3 })]
 }
 
+// A lead's task ledger with a part in every state. Its subagents are addSubagents' and one that retired long ago.
+const retired = 'schema-notes-1'
+const ledgerPart = (id, title, state, extra = {}) => ({ id, title, doneWhen: null, after: [], note: null, state, agents: [], ...extra })
+const taskLedger = (extra = {}) => ({ revision: 7, continuations: 0, maximumContinuations: 3, updatedAt: stamp(26),
+  goal: 'Move the config importer to the streaming parser. Done when the old parser is gone, all tests pass and the notes for users are written.',
+  parts: [
+    ledgerPart('schema', 'Write down the config format', 'done', { doneWhen: 'Every key has a type and a default', agents: [retired] }),
+    ledgerPart('lexer', 'Test the lexer', 'ended', { doneWhen: 'Comments and escapes are covered', agents: [handles.finished] }),
+    ledgerPart('parser', 'Audit the parser for places that need the whole file in memory', 'working', { after: ['schema'], agents: [handles.finished, handles.running],
+      doneWhen: 'Each place is listed with a way to stream it', note: 'The second subagent took over after the first one found the shared buffer.' }),
+    ledgerPart('importer', 'Switch the importer', 'waiting', { after: ['schema', 'lexer', 'parser'], doneWhen: 'The importer tests pass without the old parser' }),
+    ledgerPart('cache', 'Keep the parse cache', 'dropped', { note: 'Streaming is fast enough without it.' }),
+    ledgerPart('errors', 'Show the line of a broken value', 'unmerged', { agents: [handles.finished] }),
+    ledgerPart('limits', 'Decide how large a config file may be', 'blocked', { note: 'Which limit do you want: 10 MB as today, or none? Large customers asked for 50 MB.' }),
+    ledgerPart('notes', 'Write the notes for users', 'ready', { doneWhen: 'They say what changed and what to do' })],
+  ...extra })
+// As long as a ledger may be: 40 parts, titles of 100 characters and one word that never breaks by itself.
+const longLedger = () => taskLedger({ continuations: 2, goal: 'Rewrite every module. '.repeat(27).trim(),
+  parts: Array.from({ length: 40 }, (_, index) => ledgerPart(`part-${index + 1}`,
+    index === 5 ? 'x'.repeat(100) : `Move module ${index + 1} to the new storage layer, with its tests, its documentation and its settings page`.slice(0, 100),
+    index < 14 ? 'done' : index === 30 ? 'blocked' : index < 20 ? 'working' : index < 24 ? 'ready' : 'waiting',
+    { doneWhen: 'All tests of the module pass and the old code of the module is gone. '.repeat(3).slice(0, 200).trim(), after: index < 24 || index === 30 ? [] : ['part-22', 'part-23'],
+      note: index === 30 ? 'The module needs a paid licence key: buy one, or say that the module may go.' : null,
+      agents: index < 20 ? [handles.finished, handles.running, handles.queued] : [] })) })
+
 // Project terminals of the fixture: GET/POST .../terminals views (CodingTerminalView).
 const terminalView = (terminal) => ({ id: terminal.id, mode: terminal.mode, readOnly: terminal.mode === 'plan', state: 'open', createdAt: terminal.createdAt,
   cleanupError: null, session: { sessionId: terminal.sessionId, status: 'running', exitCode: null, outputBytes: 0, rows: terminal.rows,
@@ -336,7 +363,7 @@ const snapshot = (state, conversationId, agentId) => {
   return { conversationId, agentId, messages: transcript?.messages ?? [{ id: uuid(800), conversationId, runId: null, runSequence: null, role: 'user',
     content: 'Build the Coding mode UI.', createdAt: stamp(2) }], runs: transcript?.runs ?? [], reasoningMessages: [],
   toolExecutions: transcript?.toolExecutions ?? [], execJobs: state.execJobs?.[conversationId] ?? [],
-  interactiveSessions: [], compactions: [], taskLedger: null, maintenanceFailures: [], ...(coding ? { coding } : {}),
+  interactiveSessions: [], compactions: [], taskLedger: state.taskLedgers[conversationId] ?? null, maintenanceFailures: [], ...(coding ? { coding } : {}),
   ...(state.subagents[conversationId] ? { subagents: { ...state.subagents[conversationId],
     teamMessagesVersion: teamMessagesVersion(state.teamMessages[conversationId] ?? []) } } : {}) }
 }
@@ -841,7 +868,7 @@ async function check(name, action) {
   try { await action(); checks.push(name) } catch (error) { failures.push({ name, error: (error.stack ?? String(error)).split('\n').slice(0, 6).join(' | ') }) }
 }
 
-async function open({ viewport = { width: 1440, height: 900 }, navigation = null, colorScheme = 'dark', forcedColors = 'none', setup = null, search = '', auth = undefined } = {}) {
+async function open({ viewport = { width: 1440, height: 900 }, navigation = null, colorScheme = 'dark', theme = null, forcedColors = 'none', setup = null, search = '', auth = undefined } = {}) {
   const state = fixture()
   setup?.(state)
   const context = await browser.newContext({ viewport, locale: 'en-US', colorScheme, forcedColors, reducedMotion: 'reduce' })
@@ -853,6 +880,7 @@ async function open({ viewport = { width: 1440, height: 900 }, navigation = null
   })
   await page.addInitScript(installFetchEventStreams)
   await page.addInitScript(pageSetup)
+  if (theme) await page.addInitScript(value => localStorage.setItem('harness:theme', value), theme)
   if (navigation) await page.addInitScript(([key, value]) => sessionStorage.setItem(key, value), [WORKSPACE_NAVIGATION_KEY, JSON.stringify(navigation)])
   const origin = 'http://127.0.0.1:' + server.httpServer.address().port
   await page.route(fixtureRoutes(origin), async (handle) => {
@@ -3917,6 +3945,135 @@ try {
       assert.equal(state.bodies.filter(item => item.path === '/api/projects').length, 1)
       assert.deepEqual(state.errors, [])
     })
+    await context.close()
+  })
+  // The task ledger above the transcript: one line until opened, then the lead's parts; its choice is kept.
+  const partsOf = (page) => page.locator('.task-ledger-body > ol > li')
+  const visibleLine = (page) => page.locator('.task-ledger-line').evaluate(line => {
+    const box = line.getBoundingClientRect()
+    return [...line.children].filter(item => { const own = item.getBoundingClientRect(); return own.top < box.bottom - 1 && own.right <= box.right + 0.5 })
+      .map(item => item.textContent.replace(/^, /, ''))
+  })
+  sections.add(async () => {
+    const { context, page, state, emitState, shot } = await open({ navigation: coding, setup: s => {
+      addSubagents(s, c1, agentA)
+      s.allSubagents[c1].push({ ...listed('finished', 'Config format', 'finished', 20, null), id: uuid(618), conversationId: uuid(628), handle: retired })
+      s.taskLedgers[c1] = taskLedger()
+    } })
+    await emitState(c1, agentA)
+    const ledger = page.locator('.task-ledger'), summary = ledger.locator('.task-ledger-toggle'), isOpen = async () => await summary.getAttribute('aria-expanded') === 'true'
+    await check('task ledger: one line above the transcript says how much is done and what matters, most urgent first', async () => {
+      await summary.waitFor()
+      assert.equal(await isOpen(), false)
+      assert.match(await summary.textContent(), /^Task ledger/)
+      assert.deepEqual(await visibleLine(page), ['1 of 7 done', '1 needs you', '1 working', '1 not merged', '1 to check', '1 ready'])
+      assert.ok((await ledger.boundingBox()).height < 45)
+      assert.ok(await page.evaluate(() => document.querySelector('.task-ledger').getBoundingClientRect().bottom <= document.querySelector('.messages').getBoundingClientRect().top))
+      await shot('task-ledger-desktop-closed')
+    })
+    await check('task ledger: opened with the keyboard it shows the goal and each part in order, its state in words', async () => {
+      await summary.focus()
+      await page.keyboard.press('Enter')
+      const body = page.getByRole('region', { name: 'Task ledger' })
+      await body.getByText(/^Move the config importer to the streaming parser/).waitFor()
+      assert.deepEqual(await partsOf(page).evaluateAll(items => items.map(item => [item.querySelector('.task-ledger-title').textContent.slice(0, 20),
+        item.querySelector('.task-ledger-state').textContent])), [['Write down the confi', 'Done'], ['Test the lexer', 'Needs checking'],
+        ['Audit the parser for', 'Working'], ['Switch the importer', 'Waiting for parts 2 and 3'], ['Keep the parse cache', 'Dropped'],
+        ['Show the line of a b', 'Not merged'], ['Decide how large a c', 'Needs you'], ['Write the notes for ', 'Ready']])
+      assert.equal(await partsOf(page).nth(7).getByText('Done when: They say what changed and what to do').count(), 1)
+      assert.equal(await body.getByText(/Harness sent the agent/).count(), 0)
+      const note = body.getByText(/Which limit do you want/)
+      const seen = await note.evaluate(element => { const own = element.getBoundingClientRect(), list = element.closest('.task-ledger-body').getBoundingClientRect(); return own.top >= list.top && own.bottom <= list.bottom })
+      assert.equal(seen, true, 'opening shows what the user must decide')
+      await page.keyboard.press('Tab')
+      assert.equal(await page.evaluate(() => document.activeElement.className), 'task-ledger-body', 'the list scrolls with the keyboard')
+      await shot('task-ledger-desktop-open')
+    })
+    await check('task ledger: a follow-up of Harness is said in the ledger and named in the transcript', async () => {
+      state.taskLedgers[c1] = taskLedger({ continuations: 2 })
+      const run = { ...runOf(uuid(681), c1, 'succeeded', 27), wake: true }
+      state.transcripts[c1].runs.push(run)
+      state.transcripts[c1].messages.push({ id: uuid(682), conversationId: c1, runId: run.id, runSequence: 0, role: 'user', createdAt: stamp(27),
+        content: '[Harness events: 1 ready; oldest ready 2026-12-01T09:00:00Z; assembled 2026-12-01T09:00:01Z]\nEvents can arrive late while the conversation is busy; none is dropped.\n\n'
+          + '[Harness task ledger]\nYour turn ended, but these parts can go on and nobody is working on them: notes (ready to start).\n\nHandle relevant events together; do not merely acknowledge them.' })
+      await emitState(c1, agentA)
+      await ledger.getByText('Harness sent the agent back to work 2 times in a row, of at most 3.', { exact: true }).waitFor()
+      const notice = page.locator('article[data-origin="harness"]', { hasText: 'Your turn ended' })
+      await notice.waitFor()
+      assert.match(await notice.locator('.message-header').textContent(), /Harness\s*·\s*Task ledger/)
+      assert.equal(await notice.getByRole('button', { name: /Edit/ }).count(), 0)
+    })
+    await check('task ledger: a handle opens its subagent, whose view has no ledger, and a retired one is found too', async () => {
+      await partsOf(page).nth(2).getByRole('button', { name: handles.running, exact: true }).click()
+      await page.getByRole('region', { name: 'Subagent view' }).waitFor()
+      assert.match(await page.getByRole('region', { name: 'Subagent view' }).textContent(), /Parser audit/)
+      assert.equal(await ledger.count(), 0)
+      await page.getByRole('button', { name: 'Back to Main' }).click()
+      await ledger.waitFor()
+      assert.equal(await isOpen(), true, 'it is as it was left')
+      assert.equal(await ledger.getByRole('button', { name: 'Team messages' }).count(), 0)
+      await partsOf(page).nth(0).getByRole('button', { name: retired, exact: true }).click()
+      await page.waitForFunction(() => /Config format/.test(document.querySelector('[aria-label="Subagent view"]')?.textContent ?? ''))
+      assert.equal(state.requests.some(item => item.path === `/api/conversations/${c1}/subagents` && item.search === `?subagent=${retired}`), true)
+      await page.getByRole('button', { name: 'Back to Main' }).click()
+    })
+    await check('task ledger: a reload keeps it open; it goes with the ledger, and other conversations have none', async () => {
+      await page.reload()
+      await emitState(c1, agentA)
+      await partsOf(page).first().waitFor()
+      await summary.click()
+      await page.waitForFunction(() => document.querySelector('.task-ledger-toggle')?.getAttribute('aria-expanded') === 'false')
+      await page.reload()
+      await emitState(c1, agentA)
+      await summary.waitFor()
+      assert.equal(await isOpen(), false)
+      delete state.taskLedgers[c1]
+      await emitState(c1, agentA)
+      await ledger.waitFor({ state: 'detached' })
+    })
+    await check('task ledger: no unexpected requests or page errors', () => assert.deepEqual(state.errors.filter(error => !error.includes(uuid(628))), []))
+    await context.close()
+  })
+  for (const theme of ['dark', 'light']) for (const [size, viewport] of [['phone', { width: 390, height: 844 }], ['narrow', { width: 320, height: 640 }],
+    ['desktop', { width: 1440, height: 900 }]]) sections.add(async () => {
+    const { context, page, state, emitState, shot, overflow } = await open({ viewport, theme, navigation: coding, setup: s => {
+      addSubagents(s, c1, agentA)
+      s.taskLedgers[c1] = taskLedger()
+    } })
+    await emitState(c1, agentA)
+    const summary = page.locator('.task-ledger-toggle')
+    await check(`task ledger ${size} ${theme}: fits its width with every state, and with 40 parts and long titles`, async () => {
+      await summary.waitFor()
+      const line = await visibleLine(page)
+      assert.deepEqual(line.slice(0, 2), ['1 of 7 done', '1 needs you'], 'what the user must decide is never cut off')
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      await shot(`task-ledger-${size}-${theme}-closed`)
+      await summary.click()
+      await partsOf(page).first().waitFor()
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), theme)
+      const height = await page.locator('.task-ledger').evaluate(element => element.getBoundingClientRect().height)
+      assert.ok(height >= 190 && height <= viewport.height / 2 + 40, `the open ledger is ${height}px high`)
+      await shot(`task-ledger-${size}-${theme}-open`)
+      await page.locator('.task-ledger-body').evaluate(element => { element.scrollTop = 0 })
+      await shot(`task-ledger-${size}-${theme}-open-top`)
+      await summary.click()
+      state.taskLedgers[c1] = longLedger()
+      await emitState(c1, agentA)
+      await page.waitForFunction(() => document.querySelector('.task-ledger-line')?.textContent.startsWith('14 of 40 done'))
+      await shot(`task-ledger-${size}-${theme}-long-closed`)
+      await summary.click()
+      await page.waitForFunction(() => document.querySelectorAll('.task-ledger-body > ol > li').length === 40)
+      const note = page.getByText(/needs a paid licence key/)
+      await page.waitForFunction(() => document.querySelector('.task-ledger-body').scrollTop > 0)
+      assert.equal(await note.evaluate(element => { const own = element.getBoundingClientRect(), list = element.closest('.task-ledger-body').getBoundingClientRect()
+        return own.top >= list.top - 0.5 && own.bottom <= list.bottom + 0.5 }), true)
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      const sideways = await page.locator('.task-ledger-body').evaluate(element => element.scrollWidth - element.clientWidth)
+      assert.ok(sideways <= 0, `the list scrolls sideways by ${sideways}px`)
+      await shot(`task-ledger-${size}-${theme}-long-open`)
+    })
+    await check(`task ledger ${size} ${theme}: no unexpected requests or page errors`, () => assert.deepEqual(state.errors, []))
     await context.close()
   })
   await sections.settle()

@@ -190,7 +190,7 @@ test('an isolated member carries its branch and unmerged work; the list labels i
 
 test('conversation snapshots accept an optional valid subagents section only', () => {
   const state = { conversationId: parent, agentId: 'agent-a', messages: [], reasoningMessages: [], runs: [], toolExecutions: [],
-    execJobs: [], interactiveSessions: [], compactions: [] }
+    execJobs: [], interactiveSessions: [], compactions: [], taskLedger: null }
   assert.equal(isConversationState(state, parent), true)
   assert.equal(isConversationState({ ...state, subagents: { items: [subagent()], truncated: false, teamMessagesVersion } }, parent), true)
   assert.equal(isConversationState({ ...state, subagents: { items: [subagent({ conversationId: parent })], truncated: false, teamMessagesVersion } }, parent), false)

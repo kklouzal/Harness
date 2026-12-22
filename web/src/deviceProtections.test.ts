@@ -107,7 +107,7 @@ test('the snapshot section decodes 1–8 distinct cards and refuses anything els
 
 test('conversation snapshots accept an optional valid deviceConfirmations section only', () => {
   const state = { conversationId: id(9), agentId: 'agent-a', messages: [], reasoningMessages: [], runs: [], toolExecutions: [],
-    execJobs: [], interactiveSessions: [], compactions: [] }
+    execJobs: [], interactiveSessions: [], compactions: [], taskLedger: null }
   assert.equal(isConversationState(state, id(9)), true)
   assert.equal(isConversationState({ ...state, deviceConfirmations: [card()] }, id(9)), true)
   assert.equal(isConversationState({ ...state, deviceConfirmations: [card({ summary: '' })] }, id(9)), false)
@@ -181,7 +181,7 @@ test('the server’s pending card decodes field for field', () => {
   const [decoded] = readDeviceConfirmations([wire.pendingCard])
   assert.deepEqual(decoded, wire.pendingCard)
   assert.equal(isConversationState({ conversationId: id(5), agentId: id(6), messages: [], reasoningMessages: [], runs: [], toolExecutions: [],
-    execJobs: [], interactiveSessions: [], compactions: [], deviceConfirmations: [wire.pendingCard] }, id(5)), true)
+    execJobs: [], interactiveSessions: [], compactions: [], taskLedger: null, deviceConfirmations: [wire.pendingCard] }, id(5)), true)
 })
 
 test('the server’s approved-folders view decodes field for field', () => {
