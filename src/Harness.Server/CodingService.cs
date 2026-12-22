@@ -983,7 +983,7 @@ internal sealed partial class CodingService(
         var line = FirstLine(request);
         var prefix = GitEngine.IdentityName(agentName) + ": ";
         var subject = prefix + line;
-        if (subject.Length > 72) subject = subject[..72].TrimEnd();
+        if (subject.Length > 72) subject = TextBounds.Truncate(subject, 72).TrimEnd();
         var body = new StringBuilder(subject).Append("\n\n")
             .Append($"{stats.FilesChanged} file(s) changed, {stats.Insertions} insertion(s), {stats.Deletions} deletion(s).\n");
         if (omitted > 0) body.Append($"{omitted} untracked file(s) above 5 MiB were left out.\n");
