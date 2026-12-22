@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Text;
 using Xunit;
 
 namespace Harness.Server.Tests;
@@ -650,6 +652,43 @@ public sealed class TrackedFileExecutionRegistryTests
         });
         await Assert.ThrowsAsync<ArgumentException>(() => registry.CancelAndJoinAsync(fence, Guid.Empty, CancellationToken.None));
         Assert.Equal(0, registry.State().Retained);
+    }
+
+    // A start can throw before or after a child exists. Without one nothing ran and the slot is free at once; with one it is
+    // held until the child is stopped.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AStartThatThrowsHoldsItsSlotOnlyWhileAChildExists(bool childExists)
+    {
+        await using var registry = new TrackedFileExecutionRegistry(Guid.NewGuid(), 4, 1);
+        var fence = registry.State().Fence;
+        var id = Guid.NewGuid();
+        var result = await registry.DispatchAsync(fence, id, (owner, _) =>
+        {
+            var process = new Process
+            {
+                StartInfo = new(childExists ? "/usr/bin/sleep" : "/nonexistent/launcher")
+                {
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    StandardOutputEncoding = childExists ? new FailingDecoderEncoding() : null,
+                    ArgumentList = { "60" }
+                }
+            };
+            owner.Prepare(process, trusted: false);
+            owner.Start();
+            return Task.FromResult(Succeeded());
+        }, CancellationToken.None).WaitAsync(Deadline);
+        Assert.Equal(("execution_failed", !childExists), (result.Status, result.ProcessSettlementConfirmed));
+        Assert.Equal(childExists ? 1 : 0, registry.State().Occupied);
+        Assert.True((await registry.CancelAndJoinAsync(fence, id, CancellationToken.None)).SettlementConfirmed);
+        Assert.Equal(0, registry.State().Occupied);
+    }
+
+    private sealed class FailingDecoderEncoding : UTF8Encoding
+    {
+        public override Decoder GetDecoder() => throw new IOException("Synthetic failure after the child started.");
     }
 
     private static void AssertDispatchRejected(TrackedFileExecutionRegistry registry, ExecFileFence fence, Guid id)

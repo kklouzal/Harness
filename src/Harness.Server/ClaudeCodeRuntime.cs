@@ -166,7 +166,7 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
             throw new UnsupportedProviderCapabilityException(provider.Type, nameof(ProviderCapabilities.PromptCaching));
         if (request.Steering is not null)
             throw new UnsupportedProviderCapabilityException(provider.Type, nameof(ProviderCapabilities.RunSteering));
-        if (request.Tools is { Count: > 0 } && request.ToolCallback is null && request.OrderedToolCallback is null)
+        if (request.Tools is { Count: > 0 } && request.OrderedToolCallback is null)
             throw new ArgumentException("Claude tools require an execution callback.", nameof(request));
         if (request.Tools is { Count: > 1000 }) throw new ArgumentException("Claude tool catalog exceeded its boundary.");
         var names = new HashSet<string>(StringComparer.Ordinal);
@@ -679,9 +679,7 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
                 _deadline.Pause();
                 try
                 {
-                    output = run.OrderedToolCallback is { } ordered
-                        ? await ordered(new(call, _ordered.ToArray()), toolToken)
-                        : await run.ToolCallback!(call, toolToken);
+                    output = await run.OrderedToolCallback!(new(call, _ordered.ToArray()), toolToken);
                     _ordered.Clear();
                 }
                 finally

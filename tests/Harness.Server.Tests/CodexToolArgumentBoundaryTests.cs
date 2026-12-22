@@ -8,14 +8,10 @@ namespace Harness.Server.Tests;
 public sealed partial class CodexAppServerClientTests
 {
     [Theory]
-    [InlineData(false, 65_522, 'x')]
-    [InlineData(true, 65_522, 'x')]
-    [InlineData(false, 65_523, 'x')]
-    [InlineData(true, 65_523, 'x')]
-    [InlineData(false, 40_000, 'é')]
-    [InlineData(true, 40_000, 'é')]
-    public async Task NativeArgumentBoundaryPreservesReceiptsSiblingCallsAndReplay(
-        bool ordered, int contentLength, char character)
+    [InlineData(65_522, 'x')]
+    [InlineData(65_523, 'x')]
+    [InlineData(40_000, 'é')]
+    public async Task NativeArgumentBoundaryPreservesReceiptsSiblingCallsAndReplay(int contentLength, char character)
     {
         var jsonOptions = new JsonSerializerOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
         var arguments = JsonSerializer.Serialize(new { command = new string(character, contentLength) }, jsonOptions);
@@ -87,18 +83,16 @@ public sealed partial class CodexAppServerClientTests
         }
         var result = await adapter.ExecuteTurnAsync(provider, new HarnessTurnRequest(
             [HarnessMessage.User("test boundary")], provider.Model, Tools: [ExecTool.ToolDefinition],
-            ToolCallback: ordered ? null : (call, _) => Handle(call),
-            OrderedToolCallback: ordered ? (invocation, _) =>
+            OrderedToolCallback: (invocation, _) =>
             {
                 preceding.AddRange(invocation.PrecedingOutput);
                 return Handle(invocation.Call);
-            }
-        : null), TestContext.Current.CancellationToken);
+            }), TestContext.Current.CancellationToken);
 
         Assert.Equal(HarnessFinishReason.Completed, result.FinishReason);
         Assert.Equal(["call-bound", "call-small"], observed.Select(call => call.CallId));
         Assert.Null(observed[1].OversizedArgumentBytes);
-        if (ordered) Assert.Equal("Before the call.", Assert.Single(preceding).Content);
+        Assert.Equal("Before the call.", Assert.Single(preceding).Content);
         if (oversized)
         {
             Assert.Equal(argumentBytes, observed[0].OversizedArgumentBytes);

@@ -332,8 +332,11 @@ public sealed partial class ExecRuntimeClientFileExecutionTests
         Assert.Equal(8, body.RootElement.GetProperty("fileFence").GetProperty("generation").GetInt64());
     }
 
-    [Fact]
-    public async Task ExplicitClosedScopeRejectionConfirmsNoCommandWasDispatched()
+    [Theory]
+    [InlineData(ForegroundExecutionScope.ClosedCommandError)]
+    [InlineData(ForegroundExecutionScope.BusyCommandError)]
+    [InlineData(ForegroundExecutionScope.ExhaustedCommandError)]
+    public async Task AnExplicitRejectionConfirmsNoCommandWasDispatched(string error)
     {
         using var fixture = new RuntimeFixture(request => request.Path switch
         {
@@ -342,14 +345,14 @@ public sealed partial class ExecRuntimeClientFileExecutionTests
             "/health/live" => JsonResponse("{}"),
             "/v1/execute" => new(HttpStatusCode.Conflict)
             {
-                Content = new StringContent(JsonSerializer.Serialize(new { error = ForegroundExecutionScope.ClosedCommandError }))
+                Content = new StringContent(JsonSerializer.Serialize(new { error }))
             },
             _ => throw new Xunit.Sdk.XunitException("Unexpected runtime route")
         });
         await fixture.Client.RecoverFileExecutionsAsync(default);
         var failure = await Assert.ThrowsAsync<ForegroundDispatchRejectedException>(() => fixture.Client.ExecuteAsync(
             ExecRootDescriptor.Agent(TestWorkspaces.Owner, Guid.NewGuid()), Guid.NewGuid(), "true", TimeSpan.FromSeconds(1), Execution, default));
-        Assert.Equal(ForegroundExecutionScope.ClosedCommandError, failure.Message);
+        Assert.Equal(error, failure.Message);
         Assert.Single(fixture.Handler.Requests, request => request.Path == "/v1/execute");
     }
 

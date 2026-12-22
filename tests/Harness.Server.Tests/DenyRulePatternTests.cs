@@ -134,7 +134,7 @@ public sealed class DenyRulePatternTests
     [InlineData("\\*.txt", "*.txt", true)]
     [InlineData("\\*.txt", "a.txt", false)]
     public void PathPatternsFollowGitignoreGlobs(string pattern, string path, bool matches) =>
-        Assert.Equal(matches, PathPattern(pattern).Matches(path));
+        Assert.Equal(matches, PathPattern(pattern).Match(path) == PatternMatch.Definite);
 
     [Theory]
     [InlineData("!keep")]
@@ -164,11 +164,60 @@ public sealed class DenyRulePatternTests
     [InlineData("cat ../.env", "None")]
     [InlineData("cat '.e*'", "None")]
     [InlineData("cat ~/.env", "Definite")]
+    // Bracket expressions as bash reads them.
+    [InlineData("cat .en[[:lower:]]", "Possible")]
+    [InlineData("cat .en[]v]", "Possible")]
+    [InlineData("cat .en[!]x]", "Possible")]
+    [InlineData("cat .en[\"v\"]", "Possible")]
+    [InlineData("cat .en[$x", "Possible")]
+    [InlineData("cat .en[a/v]", "None")]
     public void ShellPathOperandsResolveAgainstTheRoot(string command, string expected)
     {
-        var access = Assert.Single(BashCommandAnalysisTests.Analyze(command).Paths);
-        var elements = DenyRuleEvaluator.ShellPathElements(access.Path, BashCommandAnalysisTests.Root);
-        var result = elements is null ? PatternMatch.None : PathPattern(".env*").Match(elements);
-        Assert.Equal(Enum.Parse<PatternMatch>(expected), result);
+        Assert.Equal(Enum.Parse<PatternMatch>(expected), MatchOperand(".env*", command));
+    }
+
+    // A pattern that starts at the root matches only what the dot segments and the root's own path leave of the operand.
+    [Theory]
+    [InlineData("cat src/../secrets/*", "Possible")]
+    [InlineData("cat a*/../secrets/key", "Definite")]
+    [InlineData("cat .//./secrets/*", "Possible")]
+    [InlineData("cat ~/../secrets/$x", "Definite")]
+    [InlineData("cat ~+/secrets/key", "Definite")]
+    [InlineData("cat \"src/$x/../../secrets/key\"", "Possible")]
+    [InlineData("cat ../agent-1/secrets/key", "Definite")]
+    [InlineData("cat ../agent-?/secrets/key", "Definite")]
+    [InlineData("cat //workspaces/agent-1/secrets/key", "Definite")]
+    [InlineData("cat /tmp/../workspaces/agent-1/secrets/key", "Definite")]
+    [InlineData("cat /workspaces/*/secrets/key", "Definite")]
+    [InlineData("cat \"/workspaces/$id/secrets/key\"", "Possible")]
+    [InlineData("cat \"/work$x/key\"", "Possible")]
+    [InlineData("cat /proc/self/cwd/secrets/key", "Definite")]
+    [InlineData("cat /proc/$$/root/workspaces/agent-1/secrets/key", "Definite")]
+    [InlineData("cat ~agent/../workspaces/agent-1/secrets/key", "Possible")]
+    [InlineData("sh -c 'cat .*/agent-1/secrets/key'", "Possible")]
+    [InlineData("cat < {secrets/key,}", "Definite")]
+    [InlineData("HOME=.; cat ~/secrets/key", "Possible")]
+    [InlineData("shopt -s nocaseglob; cat SECRET[S]/key", "Possible")]
+    [InlineData("shopt -s globstar; cat **/key", "Possible")]
+    [InlineData("cat SECRET[S]/key", "None")]
+    [InlineData("cat ~/secrets/key", "None")]
+    [InlineData("cat .a*/agent-1/secrets/key", "None")]
+    [InlineData("cat /proc/self/status", "None")]
+    [InlineData("cat src/*", "None")]
+    [InlineData("cat \"src/$x\"", "None")]
+    [InlineData("cat ../agent-2/secrets/key", "None")]
+    [InlineData("cat /workspaces/x*/secrets/key", "None")]
+    [InlineData("cat \"/etc/$x\"", "None")]
+    [InlineData("cat /workspaces", "None")]
+    [InlineData("cat ../../../secrets/key", "None")]
+    public void ShellPathOperandsAreResolvedAroundGlobsAndValues(string command, string expected) =>
+        Assert.Equal(Enum.Parse<PatternMatch>(expected), MatchOperand("secrets/**", command));
+
+    private static PatternMatch MatchOperand(string pattern, string command)
+    {
+        var analysis = BashCommandAnalysisTests.Analyze(command);
+        var path = Assert.Single(analysis.Paths).Path.WithRunTime(analysis.GlobsChanged, analysis.HomeAssigned);
+        var elements = DenyRuleEvaluator.ShellPathElements(path, BashCommandAnalysisTests.Root);
+        return elements is null ? PatternMatch.None : PathPattern(pattern).Match(elements);
     }
 }

@@ -152,8 +152,7 @@ internal sealed record CommandInterpolationDecision(bool Allowed, string? Reason
 
 // The policy seam for template shell interpolation. Every interpolated command is
 // evaluated here before any of a template's commands runs; one denial refuses the
-// whole command. Deny rules (Phase 2 rules slice) connect by replacing the DI
-// registration; until then the sandbox (same Landlock domain as `exec`) is the boundary.
+// whole command.
 internal interface ICommandInterpolationPolicy
 {
     ValueTask<CommandInterpolationDecision> EvaluateAsync(

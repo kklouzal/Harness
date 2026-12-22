@@ -30,7 +30,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     initialUsers = request.Messages.Count(message => message.Kind == HarnessMessageKind.User);
                     if (!inline) return new(null, null, null, null,
                         [new("fetch-call", WebFetchTool.Name, arguments)], new(null, null, null), HarnessFinishReason.ToolCalls);
-                    var result = await request.ToolCallback!(new("fetch-call", WebFetchTool.Name, arguments), token);
+                    var result = await request.OrderedToolCallback!(new(new("fetch-call", WebFetchTool.Name, arguments), []), token);
                     Assert.Equal(!blocked, result.Success);
                     AssertFetchPayload(result.Content, blocked);
                 }

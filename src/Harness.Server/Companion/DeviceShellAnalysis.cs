@@ -342,7 +342,8 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
             Unreadable(code, shell);
             return;
         }
-        var analysis = new BashCommandAnalyzer(parser, null, null, null).Analyze(code);
+        // BashArgument expands brace lists itself: the values of one word are the alternatives of one target.
+        var analysis = new BashCommandAnalyzer(parser, null, null, null, expandBraces: false).Analyze(code);
         var unparsed = false;
         foreach (var opaque in analysis.Opaque)
         {

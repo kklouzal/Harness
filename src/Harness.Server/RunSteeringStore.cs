@@ -200,7 +200,6 @@ internal static class RunSteeringStore
         $function$ LANGUAGE plpgsql;
         """;
 
-
     // Schema 21: the server-side message queue (ConversationTurnQueue.cs). A queued message is a pending row with
     // disposition 'queued': held until its run ends, never delivered at a boundary. The promotion function gains its
     // second mode: pending steering still forms the next turn first; otherwise the first queued row becomes the next

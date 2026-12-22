@@ -186,7 +186,7 @@ public sealed class ToolAdvertisingTests
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Codex", ProviderTypes.Codex,
             null, "test-model", TimeSpan.FromSeconds(30), true, 0);
         await adapter.ExecuteTurnAsync(provider, new HarnessTurnRequest([HarnessMessage.User("Task")], provider.Model,
-            Tools: tools, ToolCallback: (_, _) => throw new InvalidOperationException("No example tool executes in this test.")),
+            Tools: tools, OrderedToolCallback: (_, _) => throw new InvalidOperationException("No example tool executes in this test.")),
             TestContext.Current.CancellationToken);
         var execution = Assert.IsType<CodexAppServerExecution>(runtime.Execution);
         Assert.NotNull(execution.DynamicTools);

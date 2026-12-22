@@ -210,6 +210,9 @@ internal sealed class NativeLoginRegistry(
             get => Volatile.Read(ref _final);
             set => Volatile.Write(ref _final, value);
         }
+        /// <summary>For a sign-in whose outcome can no longer be read. One another request recorded meanwhile stands.</summary>
+        internal ProviderAuthenticationCompletion Lost(ProviderAuthenticationCompletion failed) =>
+            Interlocked.CompareExchange(ref _final, failed, null) ?? failed;
         internal SemaphoreSlim VerifyCompletion { get; } = new(1, 1);
         internal Guid OperationId { get; } = Guid.NewGuid();
         internal string? LoginId { get; set; }
@@ -621,7 +624,7 @@ internal abstract class NativeWorkerProviderAdapter(
         record.SignInPod is not null && runtimes.TryRunningClaudeSignIn(record.Owner) is null;
 
     private ProviderAuthenticationCompletion Lost(NativeLoginRegistry.Record record) =>
-        record.Final = new(ProviderAuthenticationCompletionState.Failed, timeProvider.GetUtcNow());
+        record.Lost(new(ProviderAuthenticationCompletionState.Failed, timeProvider.GetUtcNow()));
 
     public async Task<ProviderAuthenticationCompletion> PollAuthenticationAsync(ProviderAuthenticationActor actor, string loginId, TimeSpan wait, CancellationToken cancellationToken)
     {

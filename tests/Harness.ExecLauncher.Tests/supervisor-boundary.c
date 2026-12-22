@@ -36,7 +36,13 @@ static int attack_parent(pid_t owner)
     return errno == EACCES || errno == EPERM ? 0 : 1;
 }
 
-static int check_supervisor(const char *workspace, const char *executable, int interactive)
+/* A process whose parent exits is adopted by the supervisor, which reaps it while
+   the command still runs instead of keeping its zombie. */
+static const char *const adopted_child_command =
+    "p=$( (sleep 0.1 >/dev/null 2>&1 & echo $!) ); test -n \"$p\" || exit 1; "
+    "for i in 1 2 3 4 5 6 7 8 9 10; do test -e \"/proc/$p\" || exit 0; sleep 0.2; done; exit 1";
+
+static int check_supervisor(const char *workspace, const char *executable, const char *command, int interactive)
 {
     int input[2];
     if (pipe2(input, O_CLOEXEC) != 0) return 1;
@@ -47,7 +53,6 @@ static int check_supervisor(const char *workspace, const char *executable, int i
         if (dup2(input[0], STDIN_FILENO) < 0) _exit(90);
         close(input[0]);
         if (setenv("HARNESS_TEST_SUPERVISOR_EXECUTABLE", executable, 1) != 0) _exit(90);
-        const char *command = "\"$HARNESS_TEST_SUPERVISOR_EXECUTABLE\" --attack \"$PPID\"";
         if (interactive) _exit(run_interactive(workspace, "24", "80", command));
         apply_landlock(workspace);
         _exit(run_supervised_command(command));
@@ -72,7 +77,11 @@ int main(int argc, char **argv)
     char executable[4096];
     if (realpath(argv[0], executable) == NULL) return 1;
     alarm(30);
-    int foreground = check_supervisor(argv[1], executable, 0);
-    int interactive = check_supervisor(argv[1], executable, 1);
-    return foreground || interactive;
+    const char *attack = "\"$HARNESS_TEST_SUPERVISOR_EXECUTABLE\" --attack \"$PPID\"";
+    int failed = 0;
+    for (int interactive = 0; interactive <= 1; interactive++) {
+        failed |= check_supervisor(argv[1], executable, attack, interactive);
+        failed |= check_supervisor(argv[1], executable, adopted_child_command, interactive);
+    }
+    return failed;
 }

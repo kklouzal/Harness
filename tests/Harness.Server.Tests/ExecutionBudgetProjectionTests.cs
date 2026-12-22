@@ -118,6 +118,15 @@ public sealed class ExecutionBudgetProjectionTests
         Assert.DoesNotContain("Exec cgroup", result);
     }
 
+    // Closing a stopping environment's connection cancels its requests, which is not the run's cancellation.
+    [Fact]
+    public async Task AReadCancelledWithItsConnectionLeavesTheStatusWithoutABudget()
+    {
+        using var fixture = new RuntimeFixture((_, _) => Task.FromException<HttpResponseMessage>(new TaskCanceledException()));
+        var service = new RuntimeContextStatusService(ownerRuntimes: new TestOwnerRuntimes(fixture.Client));
+        Assert.DoesNotContain("Exec cgroup", await CreateAsync(service));
+    }
+
     private static Task<string> CreateAsync(RuntimeContextStatusService service, CancellationToken cancellationToken = default) =>
         service.CreateAsync(TestWorkspaces.Owner, 100, 1_000, cancellationToken);
 

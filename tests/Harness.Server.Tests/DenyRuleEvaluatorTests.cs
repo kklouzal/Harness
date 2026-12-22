@@ -76,6 +76,19 @@ public sealed class DenyRuleEvaluatorTests
     }
 
     [Fact]
+    public void AComparisonTooLongToFinishDeniesButNeverAllows()
+    {
+        // Thousands of characters against hundreds of wildcards exhaust the comparison before it can decide.
+        var word = new string('a', 20_000);
+        var wildcards = string.Concat(Enumerable.Repeat("a*", 400)) + "b";
+        Assert.True(Assert.Single(Evaluate([Shell(DenyRuleScope.Global, DenyRuleEffect.Deny, $"echo {wildcards}")],
+            $"echo {word}").Denials).Uncertain);
+        Assert.Single(Evaluate([
+            Shell(DenyRuleScope.Global, DenyRuleEffect.Deny, "echo *"),
+            Shell(DenyRuleScope.Global, DenyRuleEffect.Allow, $"echo {wildcards}")], $"echo {word}").Denials);
+    }
+
+    [Fact]
     public void TheMostSpecificDenyingScopeIsReportedOncePerSubject()
     {
         var evaluation = Evaluate([
@@ -172,6 +185,27 @@ public sealed class DenyRuleEvaluatorTests
         Assert.True(Assert.Single(Evaluate(rules, "f=.env; cat \"$dir/$f\"").Denials).Uncertain);
         // An unrelated literal operand is not a match.
         Assert.Empty(Evaluate(rules, "cat README.md").Denials);
+    }
+
+    [Fact]
+    public void BraceListsInArgumentsAreMatchedAsTheWordsTheyBecome()
+    {
+        DenyRule[] rules = [Shell(DenyRuleScope.Global, DenyRuleEffect.Deny, "git push * --force *"),
+            Rule(DenyRuleScope.Global, DenyRuleKind.Path, DenyRuleEffect.Deny, "config/prod.env", PathAccess.Read)];
+        Assert.Single(Evaluate(rules, "git push origin {main,--force}").Denials);
+        Assert.Single(Evaluate(rules, "sudo {git,push,--force}").Denials);
+        Assert.Single(Evaluate(rules, "cat config/{dev,prod}.env").Denials);
+        Assert.Single(Evaluate(rules, "cp config/{prod.env,x} /tmp").Denials);
+        // Globs match dot files here.
+        DenyRule[] hidden = [Rule(DenyRuleScope.Global, DenyRuleKind.Path, DenyRuleEffect.Deny, ".env", PathAccess.Read)];
+        Assert.Empty(Evaluate(hidden, "cat *").Denials);
+        foreach (var command in new[] { "shopt -s dotglob; cat *", "bash -O dotglob -c 'cat *'", "GLOBIGNORE=x; cat *", "env BASHOPTS=dotglob bash -c 'cat *'" })
+            Assert.Single(Evaluate(hidden, command).Denials);
+        Assert.Empty(Evaluate(rules, "cat config/'{dev,prod}'.env").Denials);
+        Assert.Empty(Evaluate(rules, "cat config/{dev,test}.env").Denials);
+        // 2 to the 40th words.
+        var endless = string.Concat(Enumerable.Repeat("{a,b}", 40));
+        Assert.Equal("brace list", Assert.Single(Evaluate(rules, $"echo {endless}; echo {endless}").Denials).Construct);
     }
 
     [Fact]

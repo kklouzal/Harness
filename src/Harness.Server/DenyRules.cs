@@ -1,4 +1,3 @@
-using System.Text;
 using System.Text.Json;
 
 internal enum DenyRuleScope
@@ -467,7 +466,9 @@ internal static class DenyRuleEvaluator
             }
             foreach (var access in analysis.Paths)
             {
-                if (ShellPathElements(access.Path, shellRoot) is not { } elements) continue;
+                // What a changed glob or home directory names is only known at run time.
+                var path = access.Path.WithRunTime(analysis.GlobsChanged, analysis.HomeAssigned);
+                if (ShellPathElements(path, shellRoot) is not { } elements) continue;
                 Decide(rules, DenyRuleKind.Path, access.Access, "path", access.Path.Source, $"{access.Construct} in {access.Origin}",
                     rule => rule.Path!.Match(elements), denials, matches,
                     "Choose a path the rules allow, or ask the user.");
@@ -480,7 +481,7 @@ internal static class DenyRuleEvaluator
 
         foreach (var (path, access) in request.Paths)
             Decide(rules, DenyRuleKind.Path, access, "path", path, "file tool",
-                rule => rule.Path!.Matches(path) ? PatternMatch.Definite : PatternMatch.None, denials, matches,
+                rule => rule.Path!.Match(path), denials, matches,
                 "Choose a path the rules allow, or ask the user.");
 
         return new(denials, matches, analysis);
@@ -537,59 +538,113 @@ internal static class DenyRuleEvaluator
         return BashCommandAnalyzer.NormalizeRelative(mapped.Replace('\\', '/'));
     }
 
-    /// <summary>Root-relative path elements for a shell word, or null when it names a path outside the root.</summary>
+    /// <summary>
+    /// Root-relative path elements for a shell word, or null when it names a path outside the root. The word is resolved
+    /// lexically from the root, also around its globs and run-time values.
+    /// </summary>
     internal static WordElement[]? ShellPathElements(ShellWord word, ShellPathRoot? root)
     {
-        if (word.Literal is { } literal)
+        var path = Components(word.PathElements());
+        if (path.Count == 1 && path[0].Length == 0) return null;
+        var absolute = path[0].Length == 0;
+        if (absolute && root is null) return null;
+        var first = word.HasQuotedTilde ? null : Text(path[0]);
+        if (first == "~") path[0] = Characters(".home");
+        // ~+, ~- and ~1 name directories the shell was in, and cd is not followed.
+        else if (first is { Length: > 1 } && first[0] == '~' && first.AsSpan(1).IndexOfAnyExcept("+-0123456789") < 0) path.RemoveAt(0);
+        // ~user/ is a directory of the system's account list.
+        else if (path.Count > 1 && first?.StartsWith('~') == true) path[0] = [new(WordElementKind.Hole)];
+
+        List<WordElement[]> top = root is null ? [] : Components(Characters(root.ExecVisibleRoot)).Where(name => name.Length > 0).ToList();
+        List<WordElement[]> resolved = absolute ? [] : [.. top];
+        var unknown = false;
+        for (var index = 0; index < path.Count; index++)
         {
-            var path = literal;
-            if (path.Length == 0) return null;
-            if (path == "~" || path.StartsWith("~/", StringComparison.Ordinal)) path = ".home" + path[1..];
-            if (path.StartsWith('/'))
+            var component = path[index];
+            var text = Text(component);
+            if (text is "" or ".") continue;
+            if (text is null && index < path.Count - 1 && component[0].Kind == WordElementKind.Char && CouldBe("..", component))
             {
-                if (root is null || BashCommandAnalyzer.WorkspaceRelative(path, root) is not { } relative) return null;
-                path = relative;
+                // sh (dash) matches .. with .* and .?, unlike bash.
+                resolved = [[new(WordElementKind.Hole)]];
+                unknown = true;
             }
-            if (BashCommandAnalyzer.NormalizeRelative(path) is not { } normalized) return null;
-            // Unquoted glob characters in literal text keep their glob meaning.
-            if (!word.HasUnquotedGlob)
-                return normalized.Select(character => new WordElement(WordElementKind.Char, character)).ToArray();
-        }
-        var elements = word.PathElements().ToList();
-        var prefix = new StringBuilder();
-        foreach (var element in elements)
-        {
-            if (element.Kind != WordElementKind.Char) break;
-            prefix.Append(element.Char);
-        }
-        var text = prefix.ToString();
-        var consumed = 0;
-        string replacement = "";
-        if (text == "~" || text.StartsWith("~/", StringComparison.Ordinal))
-        {
-            consumed = 1;
-            replacement = ".home";
-        }
-        else if (text.StartsWith('/'))
-        {
-            if (root is null) return null;
-            var matched = false;
-            foreach (var candidate in new[] { root.ExecVisibleRoot, root.ServerRoot })
+            else if (text != "..")
             {
-                if (candidate is null) continue;
-                var trimmed = candidate.TrimEnd('/') + "/";
-                if (!text.StartsWith(trimmed, StringComparison.Ordinal)) continue;
-                consumed = trimmed.Length;
-                matched = true;
-                break;
+                resolved.Add(component);
+                // Another name of the working directory, or of /.
+                if (resolved.Count == 3 && Text(resolved[0]) == "proc" && root is not null)
+                    resolved = text == "cwd" ? [.. top] : text == "root" ? [] : resolved;
             }
-            if (!matched) return null;
+            else if (resolved.Count == 0)
+            {
+                if (root is null) return null;
+            }
+            else if (resolved[^1].Any(element => element.Kind == WordElementKind.Hole))
+            {
+                // The value can be any number of directories, so its parent can be any directory.
+                resolved = [[new(WordElementKind.Hole)]];
+                unknown = true;
+            }
+            else resolved.RemoveAt(resolved.Count - 1);
         }
-        var rest = elements.Skip(consumed).ToList();
-        // Drop leading "./" and repeated separators from the literal start.
-        while (rest.Count >= 2 && rest[0] is { Kind: WordElementKind.Char, Char: '.' } && rest[1] is { Kind: WordElementKind.Char, Char: '/' })
-            rest.RemoveRange(0, 2);
-        while (rest.Count > 0 && rest[0] is { Kind: WordElementKind.Char, Char: '/' }) rest.RemoveAt(0);
-        return replacement.Select(character => new WordElement(WordElementKind.Char, character)).Concat(rest).ToArray();
+        if (unknown || root is null) return Join(resolved);
+        return Inside(resolved, root.ExecVisibleRoot) ?? (root.ServerRoot is { } server ? Inside(resolved, server) : null);
+    }
+
+    /// <summary>
+    /// The part of an absolute path below a root it is, or could be, inside; null outside. A run-time value in the root's
+    /// own part can hold more of the path, so then only what follows it is known.
+    /// </summary>
+    private static WordElement[]? Inside(List<WordElement[]> path, string root)
+    {
+        var names = root.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        for (var index = 0; index < names.Length; index++)
+        {
+            if (index == path.Count) return null;
+            if (path[index].Any(element => element.Kind == WordElementKind.Hole))
+                return CouldBe(names[index], path[index])
+                    || GlobMatcher.Match([.. Literal(names[index]), new(GlobElementKind.Char, '/'), new(GlobElementKind.AnyPath)], path[index],
+                        holesMayBeAnyText: true, globsMayExpand: true)
+                    ? Join([[new(WordElementKind.Hole)], .. path.Skip(index + 1)]) : null;
+            if (!CouldBe(names[index], path[index])) return null;
+        }
+        return Join(path.Skip(names.Length));
+    }
+
+    private static bool CouldBe(string name, WordElement[] component) =>
+        GlobMatcher.Match([.. Literal(name)], component, holesMayBeAnyText: true, globsMayExpand: true);
+
+    private static IEnumerable<GlobElement> Literal(string name) => name.Select(character => new GlobElement(GlobElementKind.Char, character));
+
+    private static WordElement[] Characters(string text) => [.. text.Select(character => new WordElement(WordElementKind.Char, character))];
+
+    /// <summary>The path's components; an absolute path starts with an empty one.</summary>
+    private static List<WordElement[]> Components(WordElement[] path)
+    {
+        var components = new List<WordElement[]>();
+        var start = 0;
+        for (var index = 0; index <= path.Length; index++)
+        {
+            if (index < path.Length && path[index] is not { Kind: WordElementKind.Char, Char: '/' }) continue;
+            components.Add(path[start..index]);
+            start = index + 1;
+        }
+        return components;
+    }
+
+    /// <summary>A component without globs or run-time values; null otherwise.</summary>
+    private static string? Text(WordElement[] component) => component.All(element => element.Kind == WordElementKind.Char)
+        ? string.Concat(component.Select(element => element.Char)) : null;
+
+    private static WordElement[] Join(IEnumerable<WordElement[]> components)
+    {
+        var joined = new List<WordElement>();
+        foreach (var component in components)
+        {
+            if (joined.Count > 0) joined.Add(new(WordElementKind.Char, '/'));
+            joined.AddRange(component);
+        }
+        return joined.Count == 0 ? Characters(".") : joined.ToArray();
     }
 }

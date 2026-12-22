@@ -425,6 +425,27 @@ public sealed class DenyRuleApiPostgreSqlTests
                 new { scope = "agent", agentId = adminAgent, kind = "tool", effect = "deny", pattern = "exec" }, token))
                 Assert.Equal(HttpStatusCode.Created, adminOwn.StatusCode);
 
+            // Moving a rule into a full registry is refused like adding one, and leaves the rule where it was.
+            await using (var connection = new NpgsqlConnection(cs))
+            {
+                await connection.OpenAsync(token);
+                await using var fill = new NpgsqlCommand("""
+                    INSERT INTO deny_rules (id, owner_user_id, scope, agent_id, kind, effect, pattern, note, position)
+                    SELECT gen_random_uuid(), @owner, 'agent', @agent, 'tool', 'deny', 'exec', 'limit fixture', n
+                    FROM generate_series(1, @maximum - (SELECT count(*) FROM deny_rules WHERE owner_user_id=@owner)) n;
+                    """, connection);
+                fill.Parameters.AddWithValue("owner", admin.Id);
+                fill.Parameters.AddWithValue("agent", adminAgent);
+                fill.Parameters.AddWithValue("maximum", DenyRuleStore.MaxRulesPerOwner);
+                await fill.ExecuteNonQueryAsync(token);
+            }
+            using (var fullMove = await adminClient.PutAsJsonAsync($"/api/rules/{adminGlobalId}",
+                new { scope = "agent", agentId = adminAgent, kind = "tool", effect = "deny", pattern = "exec_interactive", expectedRevision = 1 }, token))
+            {
+                Assert.Equal(HttpStatusCode.Conflict, fullMove.StatusCode);
+                Assert.Contains("At most", (await Json(fullMove)).GetProperty("error").GetString(), StringComparison.Ordinal);
+            }
+
             // The Administrator is unchanged: it edits and deletes Global rules, and the User sees the result.
             using (var adminEdit = await adminClient.PutAsJsonAsync($"/api/rules/{adminGlobalId}",
                 new { scope = "global", kind = "tool", effect = "deny", pattern = "exec_interactive", note = "No terminals.", expectedRevision = 1 }, token))

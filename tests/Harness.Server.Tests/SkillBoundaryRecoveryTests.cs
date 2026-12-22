@@ -171,12 +171,12 @@ public sealed partial class SkillEvidenceRegressionTests
             {
                 invocations++;
                 Assert.NotNull(request.GoalGuidance);
-                Assert.NotNull(request.ToolCallback);
+                Assert.NotNull(request.OrderedToolCallback);
                 Assert.Contains(request.Messages, message => message.Skill?.SkillId == old.Id);
                 await request.GoalGuidance.Started("thread-skills", token);
                 await request.GoalGuidance.Compacted(token);
                 fresh = await f.Publish(AlternateArchiveProcedure());
-                var result = await request.ToolCallback(new("inspect-new", FileTools.ReadName, "{\"path\":\"archive-note.txt\"}"), token);
+                var result = await request.OrderedToolCallback(new(new("inspect-new", FileTools.ReadName, "{\"path\":\"archive-note.txt\"}"), []), token);
                 Assert.True(result.Success);
                 request.UsageUpdatedCallback?.Invoke(new(1000, 10, 0, ContextTokens: 1000, ContextMaximumTokens: 65536));
                 var offer = await request.GoalGuidance.Prepare(token);
@@ -185,7 +185,7 @@ public sealed partial class SkillEvidenceRegressionTests
                 Assert.DoesNotContain(old.Body, offer.Content);
                 Assert.True(await offer.BeforeSend(token));
                 await offer.Settled(true, token);
-                result = await request.ToolCallback(new("lookup-new", SkillLookupTool.Name, "{\"query\":\"checksumzebra\"}"), token);
+                result = await request.OrderedToolCallback(new(new("lookup-new", SkillLookupTool.Name, "{\"query\":\"checksumzebra\"}"), []), token);
                 Assert.True(result.Success);
                 using (var lookup = JsonDocument.Parse(result.Content))
                 {
