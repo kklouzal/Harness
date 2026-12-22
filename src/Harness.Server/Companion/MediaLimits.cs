@@ -85,13 +85,13 @@ internal static class MediaLimits
             && value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out var bytes) && bytes > 0 ? bytes : null;
     }
 
+    // A data URL's prefix, as EncodedBudget allows for it at any larger limit.
+    internal const int DataUrlOverheadCharacters = 1024;
+
     /// <summary>
     /// Base64 needs <c>4 x ceil(raw / 3)</c> characters plus a data URL prefix. The default keeps today's
     /// exact allowance; a larger limit gets what one file at that limit needs.
     /// </summary>
-    // A data URL's prefix, as EncodedBudget allows for it at any larger limit.
-    internal const int DataUrlOverheadCharacters = 1024;
-
     internal static int EncodedBudget(long limitBytes)
     {
         if (limitBytes <= DefaultBytes) return HarnessProviderLimits.MaxMediaInputBytes;
@@ -221,7 +221,9 @@ internal static class MediaCompressionPlan
     private static MediaCompressionAttempt? NextWav(Guid jobId, MediaFacts source, int attempt, int timeout) => attempt switch
     {
         0 when source.Channels > 1 => new(jobId, "wav", "wav", "output.wav", timeout, SampleRate: Math.Min(source.SampleRate, MediaCompressionRunner.MaximumSampleRate), Mono: true),
-        0 or 1 when source.SampleRate > WavFloorRate || source.Channels > 1 => new(jobId, "wav", "wav", "output.wav", timeout, SampleRate: Math.Min(source.SampleRate, WavFloorRate), Mono: true),
+        // The floor, once: a mono source's first attempt and a stereo one's second.
+        0 or 1 when source.SampleRate > WavFloorRate && (attempt == 0 || source.Channels > 1) =>
+            new(jobId, "wav", "wav", "output.wav", timeout, SampleRate: WavFloorRate, Mono: true),
         _ => null
     };
 
