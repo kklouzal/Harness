@@ -86,7 +86,7 @@ internal static class PersistentGoalEndpoints
                 JsonSerializer.Deserialize<string[]>(reader.GetString(4), Json)!, reader.GetBoolean(5));
             var size = JsonSerializer.SerializeToUtf8Bytes(projected, Json).Length;
             if (size > MaxPageBytes)
-                return Results.Problem("A stored goal exceeds the history response limit.");
+                return TooLarge("A stored goal is larger than one page of goals can hold.");
             if (goals.Count == (limit ?? 25) || goals.Count > 0 && bytes + size > MaxPageBytes)
             {
                 more = true;
@@ -103,6 +103,8 @@ internal static class PersistentGoalEndpoints
             nextCursor = more ? Encode(new Cursor(scope.Value, last, null)) : null
         });
     }
+
+    private static IResult TooLarge(string error) => Results.Json(new { error }, statusCode: StatusCodes.Status500InternalServerError);
 
     private static async Task<IResult> HistoryAsync(Guid conversationId, Guid goalId, Guid? runId,
         string? after, int? limit, IConfiguration configuration, CurrentIdentity identity, CancellationToken token)
@@ -156,7 +158,7 @@ internal static class PersistentGoalEndpoints
             };
             var size = JsonSerializer.SerializeToUtf8Bytes(item, Json).Length;
             if (size > MaxPageBytes)
-                return Results.Problem("A stored goal revision exceeds the history response limit.");
+                return TooLarge("A stored revision of this goal is larger than one page of its history can hold.");
             if (revisions.Count == (limit ?? 10) || revisions.Count > 0 && bytes + size > MaxPageBytes)
             {
                 more = true;

@@ -86,6 +86,25 @@ public sealed class PersistentGoalEndpointsTests
             Assert.Equal(HttpStatusCode.NotFound, otherHistory.StatusCode);
             using var wrongGoal = await client.GetAsync(path + $"/{goals[1].Id}/history?after=" + historyCursor);
             Assert.Equal(HttpStatusCode.BadRequest, wrongGoal.StatusCode);
+
+            // Escaped, these no longer fit one response. The person is told why nothing is shown.
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var grow = new NpgsqlCommand("""
+                    UPDATE goal_history SET payload=payload || jsonb_build_object('outcome', repeat('<', 100000)) WHERE scope_id=@scope;
+                    UPDATE goal_nodes SET payload=payload || jsonb_build_object('outcome', repeat('<', 100000)) WHERE scope_id=@scope;
+                    """, connection);
+                grow.Parameters.AddWithValue("scope", scope);
+                await grow.ExecuteNonQueryAsync();
+            }
+            foreach (var (tooLarge, reason) in new[] { (path, "one page of goals"), (historyPath, "one page of its history") })
+            {
+                using var refused = await client.GetAsync(tooLarge);
+                Assert.Equal(HttpStatusCode.InternalServerError, refused.StatusCode);
+                Assert.Contains(reason, (await refused.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error").GetString(),
+                    StringComparison.Ordinal);
+            }
         }
         finally
         {
