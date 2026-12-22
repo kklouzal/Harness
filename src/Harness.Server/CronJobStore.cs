@@ -504,7 +504,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
                     cancellationToken, new(RunExecutionSettlement.DeletionAliasNamespace.CronJob, job));
                 return new(cursor, MutationStatus(result));
             }
-            catch (Exception exception) when (CronJobWorker.IsTransient(exception))
+            catch (Exception exception) when (DatabaseFailure.IsTransient(exception))
             {
                 return new(cursor, CronMutationStatus.Unavailable, exception);
             }

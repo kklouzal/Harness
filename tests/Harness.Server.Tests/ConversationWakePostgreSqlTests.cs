@@ -503,9 +503,13 @@ public sealed class ConversationWakePostgreSqlTests
             () => worker.ExecuteTask!));
     }
 
-    // A deadlock or a lost connection ended the worker, and with it the server and every active run.
-    [PostgreSqlFact]
-    public async Task WakeWorkerSurvivesATransientDatabaseFailure()
+    // A deadlock or a lost connection ended the worker, and with it the server and every active run. So did a restarting
+    // PostgreSQL server, whose own code for the connections it ends Npgsql does not call transient.
+    [PostgreSqlTheory]
+    [InlineData(PostgresErrorCodes.DeadlockDetected)]
+    [InlineData(PostgresErrorCodes.AdminShutdown)]
+    [InlineData(PostgresErrorCodes.CrashShutdown)]
+    public async Task WakeWorkerSurvivesATransientDatabaseFailure(string sqlState)
     {
         var token = TestContext.Current.CancellationToken;
         var cs = PostgreSqlFactAttribute.ConnectionString!;
@@ -523,7 +527,7 @@ public sealed class ConversationWakePostgreSqlTests
         try
         {
             await InsertRunningToolAsync(cs, owner.Id, agent, conversation, origin, tool);
-            // The first delivery of this conversation's wake is chosen as a deadlock's victim; a sequence survives the rollback.
+            // The first delivery of this conversation's wake fails; a sequence survives the rollback.
             await using (var setup = new NpgsqlCommand($"""
                 UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id='{origin}';
                 INSERT INTO conversation_wakes(id,owner_user_id,conversation_id,kind,source_id,content,wake_at)
@@ -531,7 +535,7 @@ public sealed class ConversationWakePostgreSqlTests
                 CREATE SEQUENCE wake_failure_{suffix};
                 GRANT USAGE ON SEQUENCE wake_failure_{suffix} TO PUBLIC;
                 CREATE FUNCTION wake_failure_{suffix}() RETURNS trigger LANGUAGE plpgsql AS $body$ BEGIN
-                    IF nextval('wake_failure_{suffix}')=1 THEN RAISE EXCEPTION 'deadlock detected' USING ERRCODE='40P01'; END IF;
+                    IF nextval('wake_failure_{suffix}')=1 THEN RAISE EXCEPTION 'Synthetic failure' USING ERRCODE='{sqlState}'; END IF;
                     RETURN NEW; END $body$;
                 CREATE TRIGGER wake_failure_{suffix} BEFORE UPDATE ON conversation_wakes FOR EACH ROW
                     WHEN (NEW.id='{wake}') EXECUTE FUNCTION wake_failure_{suffix}();
