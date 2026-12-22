@@ -1345,8 +1345,13 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
                 WHERE id=@id AND stage=@old AND (SELECT fits FROM admission)
                 RETURNING scope_id
             ), progress AS (
-                UPDATE skill_learning_scopes SET unresolved=@unresolved,open_sources=@open
-                WHERE scope_id=@scope AND scope_id IN (SELECT scope_id FROM updated)
+                -- A review or confirmation reads no window, so what the scope's last one left open stays. What a skill_save
+                -- request made meanwhile carries into the next window stays too.
+                UPDATE skill_learning_scopes cursor SET unresolved=@unresolved,open_sources=@open::jsonb || CASE WHEN cursor.requested_at IS NULL
+                    THEN '[]'::jsonb ELSE COALESCE((SELECT jsonb_agg(carried.item ORDER BY carried.position)
+                        FROM jsonb_array_elements(cursor.open_sources) WITH ORDINALITY AS carried(item,position)
+                        WHERE NOT EXISTS(SELECT 1 FROM jsonb_array_elements(@open::jsonb) kept WHERE kept->>'Id'=carried.item->>'Id')),'[]'::jsonb) END
+                WHERE @window AND scope_id=@scope AND scope_id IN (SELECT scope_id FROM updated)
                 RETURNING scope_id
             ) SELECT fits FROM admission;
             """, connection, transaction);
@@ -1355,6 +1360,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         command.Parameters.AddWithValue("mode", standing.RestartMode ?? job.Mode);
         command.Parameters.AddWithValue("scope", job.Scope); command.Parameters.AddWithValue("unresolved", NpgsqlDbType.Jsonb, JsonSerializer.Serialize(state.Unresolved));
         command.Parameters.AddWithValue("open", NpgsqlDbType.Jsonb, JsonSerializer.Serialize(retainedSources));
+        command.Parameters.AddWithValue("window", job.State.Usage is null && job.State.Confirm is null);
         if (await command.ExecuteScalarAsync(token) is not true)
             throw new SkillLearningCapacityException("durable_state_bytes", "Combined skill learning state exceeds its durable capacity; original work was preserved.");
         await transaction.CommitAsync(token);

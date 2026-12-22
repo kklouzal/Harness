@@ -224,8 +224,12 @@ public sealed class SkillLearningWorkerPostgreSqlTests
                 new(skill.Id, 1, [new("praise", [failed])]), ct).GetAwaiter().GetResult());
             Assert.NotNull(await context.Store.CreateUsageReviewJobAsync(context.Owner, scope, sources, new(skill.Id, 1, [new("failed_step", [failed])]), ct));
             Assert.Null(await context.Store.CreateUsageReviewJobAsync(context.Owner, scope, sources, new(skill.Id, 1, [new("failed_step", [failed])]), ct));
+            // What the conversation's last window left open is the next window's, not the review's.
+            await context.ExecuteAsync("UPDATE skill_learning_scopes SET unresolved='[{\"Id\":\"open\"}]' WHERE scope_id IN (SELECT id FROM execution_scopes WHERE conversation_id=@conversation)", ct);
             Assert.True(await context.Worker.ProcessOneAsync(ct));
             Assert.Equal(2, context.Plugin.Calls);
+            Assert.Equal(1L, await context.ScalarAsync<long>(
+                "SELECT count(*) FROM skill_learning_scopes c JOIN execution_scopes s ON s.id=c.scope_id WHERE s.conversation_id=@conversation AND jsonb_array_length(c.unresolved)=1", ct));
             if (rewording)
             {
                 Assert.Equal("done", (await context.JobAsync(ct)).Stage);
