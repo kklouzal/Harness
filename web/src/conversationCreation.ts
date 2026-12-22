@@ -67,7 +67,8 @@ export function autoConversationTitle(firstMessage: string): string | null {
   const line = firstMessage.split(/\r?\n/).map((part) => part.replace(/\s+/g, ' ').trim()).find((part) => part.length > 0)
   if (!line) return null
   if (line.length <= AUTO_TITLE_LENGTH) return line
-  const cut = line.slice(0, AUTO_TITLE_LENGTH)
+  // Never half of a surrogate pair (an emoji at the cut): the server refuses text it cannot store.
+  const cut = line.slice(0, AUTO_TITLE_LENGTH).replace(/[\uD800-\uDBFF]$/, '')
   const space = cut.lastIndexOf(' ')
   return `${(space >= AUTO_TITLE_LENGTH / 2 ? cut.slice(0, space) : cut).replace(/[\s.,;:!?-]+$/, '')}…`
 }
