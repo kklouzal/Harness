@@ -345,6 +345,8 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
             && !ValidTensorFoldEnvelope(provider, metadata.RootElement)) return ProviderThinkingProfile.Unknown;
         var profile = ProviderThinkingProfiles.FromMetadata(provider.Type, metadata.RootElement);
         if (provider.Type == ProviderTypes.LlamaCpp && (profile.SupportsImages == true || profile.SupportsVideos == true)
+            // A sleeping server answers /props but must load its model again to count; reading a catalog must not wake it.
+            && !(metadata.RootElement.TryGetProperty("is_sleeping", out var sleeping) && sleeping.ValueKind == JsonValueKind.True)
             && !await CountsChatInputAsync(provider, cancellationToken))
             profile = profile with { SupportsImages = false, SupportsVideos = false };
         // llama.cpp already rendered each level it lists, so only TensorFold's declarations need the render probes.
@@ -384,7 +386,9 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
     }
 
     // Media is admitted only where it can be counted: a llama.cpp server older than its chat token counter
-    // loads a vision model but cannot measure a prompt with an image in it.
+    // loads a vision model but cannot measure a prompt with an image in it. Only an answer decides: when none comes in
+    // time, the server's own statement stands (and the levels read beside it), since a media prompt is counted before
+    // it is generated anyway.
     private async Task<bool> CountsChatInputAsync(ProviderConfig provider, CancellationToken cancellationToken)
     {
         try
@@ -396,10 +400,15 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
             }, cancellationToken);
             return counted is not null && OpenAiCompatibleContextService.TryReadInputTokens(counted.RootElement, out _);
         }
+        catch (JsonException) { return false; }
         // llama.cpp reports a request its template refuses as HTTP 500; the server itself is up.
-        catch (HttpRequestException exception) when (exception.StatusCode == System.Net.HttpStatusCode.InternalServerError)
+        catch (HttpRequestException exception) when (exception.StatusCode is { } status)
         {
-            return false;
+            return (int)status is 429 or >= 502;
+        }
+        catch (Exception exception) when (exception is HttpRequestException or IOException or OperationCanceledException)
+        {
+            return true;
         }
     }
 

@@ -38,6 +38,36 @@ public sealed class LlamaCppMediaViewTests(ITestOutputHelper output)
         Assert.Equal(counter is null ? ["/prefix/props"] : new[] { "/prefix/props", CountPath }, paths.Distinct());
     }
 
+    // The counter check decides media only. Whatever it meets, what /props answered stays; no answer (0 is a timeout)
+    // leaves the stated modality to the count made before generation.
+    [Theory]
+    [InlineData(401, false)]
+    [InlineData(503, true)]
+    [InlineData(0, true)]
+    public async Task CounterCheckNeverDiscardsTheAnsweredProfile(int counter, bool images)
+    {
+        var adapter = Adapter(request => request.RequestUri!.AbsolutePath == "/prefix/props"
+            ? Json("""{"modalities":{"vision":true},"chat_template_caps":{"reasoning_effort_levels":["low","high"]}}""")
+            : counter == 0 ? throw new TaskCanceledException() : new((HttpStatusCode)counter));
+        var support = await adapter.TurnExecutor.GetModelSupportAsync(Provider(), Token);
+        Assert.Equal(images, support.Images);
+        Assert.Equal(["low", "high"], support.ReasoningEfforts);
+    }
+
+    // Counting loads a sleeping server's model again, so discovery (which a catalog read runs) must not ask for it.
+    [Fact]
+    public async Task SleepingServerIsNotWokenByDiscovery()
+    {
+        var adapter = Adapter(request =>
+        {
+            Assert.Equal("/prefix/props", request.RequestUri!.AbsolutePath);
+            return Json("""{"is_sleeping":true,"modalities":{"vision":true,"video":false}}""");
+        });
+        var support = await adapter.TurnExecutor.GetModelSupportAsync(Provider(), Token);
+        Assert.True(support.Images);
+        Assert.False(support.Videos);
+    }
+
     [Fact]
     public async Task RefusedMetadataAdmitsNoMedia()
     {
@@ -138,7 +168,7 @@ public sealed class LlamaCppMediaViewTests(ITestOutputHelper output)
                 new(ReasoningEffort: effort), Token);
             var turn = await adapter.TurnExecutor.ExecuteTurnAsync(provider, new HarnessTurnRequest(messages, model,
                 Tools: HarnessToolCatalog.All, MaxCompletionTokens: 2048, ReasoningEffort: effort), Token);
-            output.WriteLine("{0}: counted={1} generated={2}", name, counted, turn.Usage.PromptTokens);
+            output.WriteLine($"{name}: counted={counted} generated={turn.Usage.PromptTokens}");
             Assert.Equal(counted, turn.Usage.PromptTokens);
         }
     }
