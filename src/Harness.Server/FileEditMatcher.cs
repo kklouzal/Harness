@@ -62,7 +62,7 @@ internal static class FileEditMatcher
 
     internal static Match Find(string text, string oldText, CancellationToken cancellationToken = default)
     {
-        var exact = Candidates(text, oldText, null, false, cancellationToken);
+        var exact = Candidates(text, oldText, cancellationToken);
         if (exact.Count == 1)
             return new(Outcome.Unique, Tier.Exact, exact.First, exact.First + oldText.Length, 1, exact.Lines, 1);
         if (exact.Count > 1) return new(Outcome.Ambiguous, Tier.Exact, 0, 0, exact.Count, exact.Lines, exact.Listed);
@@ -80,7 +80,7 @@ internal static class FileEditMatcher
             // otherwise "foo  " could replace the "foo" in "foo bar".
             var endAtLineEnd = tier == Tier.TrailingWhitespace
                 && oldText.Length > 0 && IsHorizontalSpace(View.MapTypographic(oldText[^1]));
-            var found = Candidates(textView.Text, oldView.Text, textView, endAtLineEnd, cancellationToken);
+            var found = ViewCandidates(textView.Text, oldView.Text, textView, endAtLineEnd, cancellationToken);
             if (found.Count > 1) return new(Outcome.Ambiguous, tier, 0, 0, found.Count, found.Lines, found.Listed);
             if (found.Count == 0) continue;
             var (start, end) = textView.MapToOriginal(text, found.First, found.First + oldView.Text.Length);
@@ -149,13 +149,8 @@ internal static class FileEditMatcher
     private readonly record struct CandidateSet(int Count, int First, IReadOnlyList<int> Lines, int Listed);
 
     // Overlapping candidates, as an exact unique match requires: "aa" occurs twice in "aaa".
-    // A match that must end a line is searched with its line break (and once at the end of the
-    // text), so IndexOf never returns a candidate that is then rejected for its end: rejecting
-    // candidates one by one costs O(text × old_text) work that the match cap does not bound.
-    private static CandidateSet Candidates(string text, string needle, View? view, bool endAtLineEnd,
-        CancellationToken cancellationToken)
+    private static CandidateSet Candidates(string text, string needle, CancellationToken cancellationToken)
     {
-        if (view is not null) return ViewCandidates(text, needle, view, endAtLineEnd, cancellationToken);
         var count = 0;
         var listed = 0;
         var first = -1;
@@ -163,21 +158,12 @@ internal static class FileEditMatcher
         var line = 1;
         var lineOffset = 0;
         var offset = 0;
-        var search = endAtLineEnd ? needle + "\n" : needle;
-        var atEnd = endAtLineEnd && text.EndsWith(needle, StringComparison.Ordinal) ? text.Length - needle.Length : -1;
         while (count < MaxCountedMatches && offset <= text.Length - needle.Length)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var at = offset <= text.Length - search.Length ? text.IndexOf(search, offset, StringComparison.Ordinal) : -1;
-            if (at < 0)
-            {
-                // The only remaining candidate of a line-ending match is the one ending the text.
-                if (atEnd < offset) break;
-                at = atEnd;
-            }
+            var at = text.IndexOf(needle, offset, StringComparison.Ordinal);
+            if (at < 0) break;
             offset = at + 1;
-            var end = at + needle.Length;
-            if (view is not null && !view.IsBoundary(at, end)) continue;
             count++;
             if (first < 0) first = at;
             if (lines.Count < MaxListedLines)
@@ -191,10 +177,11 @@ internal static class FileEditMatcher
         return new(count, first, lines, listed);
     }
 
-    // A view match must start and end on group boundaries, so an occurrence of the needle can be
-    // rejected; when nearly every position is an occurrence (a run of "…" against a run of "."),
-    // re-searching after each rejection costs O(text × needle). Knuth-Morris-Pratt enumerates
-    // every occurrence, overlapping ones included, in O(text + needle) instead.
+    // A view match must start and end on group boundaries, and one that ignores old_text's trailing
+    // whitespace must end a line, so an occurrence of the needle can be rejected; when nearly every
+    // position is an occurrence (a run of "…" against a run of "."), re-searching after each
+    // rejection costs O(text × needle), which the match cap does not bound. Knuth-Morris-Pratt
+    // enumerates every occurrence, overlapping ones included, in O(text + needle) instead.
     private static CandidateSet ViewCandidates(string text, string needle, View view, bool endAtLineEnd,
         CancellationToken cancellationToken)
     {
