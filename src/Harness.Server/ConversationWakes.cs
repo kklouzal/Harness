@@ -43,6 +43,9 @@ internal sealed class ConversationWakeStore(
 {
     internal const int MaximumBatchSize = 16;
     internal const int MaximumContentCharacters = 2_000;
+    // Every kind there is: conversation_wakes_kind_check (SubagentSchema).
+    internal const string KindsSql =
+        "'exec_job','timer','runtime','subagent','agent_message','team_wait','team_notice','ledger'";
     internal const int MaximumSubagentContentCharacters = 10_000;
     internal const int MaximumMessageBytes = 1_048_576;
     internal static readonly TimeSpan ExecCompletionGracePeriod = TimeSpan.FromSeconds(1);

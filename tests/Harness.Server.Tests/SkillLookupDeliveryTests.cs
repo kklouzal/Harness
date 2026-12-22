@@ -103,9 +103,9 @@ public sealed class SkillLookupDeliveryTests
                 System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
             var persistInlineSuccess = nativeCompletion.CreateDelegate<Func<string, RunWorker.RunClaim,
                 string?, string?, int, string?, string, IReadOnlyList<HarnessOutputItem>?, string?, string,
-                Guid?, CancellationToken, ChannelVoiceOutboxWakeSignal?, Task>>();
+                Guid?, CancellationToken, ChannelVoiceOutboxWakeSignal?, bool, Task>>();
             var completionTask = persistInlineSuccess(cs, claim, "obsolete-native-thread", "obsolete-native-turn", 6,
-                null, "Stale completion", null, new string('a', 64), "", null, ct, null);
+                null, "Stale completion", null, new string('a', 64), "", null, ct, null, true);
             await Assert.ThrowsAsync<InvalidOperationException>(() => completionTask);
             await using (var verify = new NpgsqlCommand("""
                 SELECT r.status,s.provider_continuation_id,s.autonomous_epoch,t.status,t.provider_result_content

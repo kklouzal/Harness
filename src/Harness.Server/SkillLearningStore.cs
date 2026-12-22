@@ -417,7 +417,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         $"{m}.role IN ('user','assistant') AND {TranscriptVisibility.MessageSql(m)}";
     private static string ToolSourceSql(string t) =>
         $"{t}.completed_at IS NOT NULL AND {t}.raw_payload_retired_at IS NULL AND {TranscriptVisibility.ToolSql(t)} "
-        + $"AND COALESCE({t}.provider_tool_name,'exec') NOT IN ('skill_lookup','skill_save','goal_status','goal_update','timer_status','memory_search','memory_get','memory_list','memory_edit','context_status','context_compact','subagent','team','subagent_create','subagent_status','subagent_cancel','subagent_wait')";
+        + $"AND COALESCE({t}.provider_tool_name,'exec') NOT IN ('skill_lookup','skill_save','goal_status','goal_update','timer_status','memory_search','memory_get','memory_list','memory_edit','context_status','context_compact','ledger','subagent','team','subagent_create','subagent_status','subagent_cancel','subagent_wait')";
     private static string JobSourceSql(string j) =>
         $"{j}.learning_evidence IS NOT NULL AND {j}.learning_evidence_at IS NOT NULL AND {TranscriptVisibility.ExecJobSql(j)}";
 

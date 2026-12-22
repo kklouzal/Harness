@@ -292,6 +292,12 @@ changes, not on every snapshot. A member conversation's own routes (`messages`, 
 `tool-executions`, `reasoning-messages`, `events`) are owner-scoped like any conversation's and read its transcript, also
 after retirement; new turns are refused (`409 subagent_read_only`).
 
+#### The task ledger
+
+`taskLedger` in the `conversation-state` snapshot is the [task ledger](coding.md#the-task-ledger) of a coding conversation's lead, or `null` without one and while the setting is off:
+`{ revision, goal, updatedAt, continuations, maximumContinuations, parts: [{ id, title, doneWhen, after, note, state, agents }] }`.
+`parts` keep the lead's order (at most 40). `state` is `done`, `dropped` or `blocked` as the lead set it, and for an open part what Harness computes at the read: `working`, `unmerged`, `ended`, `ready` or `waiting`. `after` holds part ids and `agents` the handles of the subagents given the part, oldest first (a retired one stays). `continuations` counts the follow-ups that sent the lead on in a row without progress, of at most `maximumContinuations`. There is no write route: the lead keeps the ledger with its `ledger` tool.
+
 ### Coding projects
 
 Owner-scoped; see [Coding projects](coding.md). Service conflicts (active work, stale revisions, git refusals such as uncommitted changes) return `409` with an `error`; missing or foreign resources `404` with an `error` that says what was not found ("The project was not found.", "The coding conversation was not found.", a checkpoint, a terminal, a path); invalid input `400`. A request that needs the tree of a project whose [remote share](remote-storage.md) is offline returns `503 { error, code: "project_storage_offline" }` (any route, including conversation and attachment routes; the upstream routes report it in their own error shape as `503 storage_offline`); nothing falls back to local storage.

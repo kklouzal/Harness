@@ -33,9 +33,6 @@ internal static class TaskLedgerStore
         ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS task_ledger_enabled boolean NOT NULL DEFAULT TRUE;
         ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS task_ledger_maximum_continuations integer NOT NULL DEFAULT 3
             CONSTRAINT runtime_settings_task_ledger_continuations_check CHECK (task_ledger_maximum_continuations BETWEEN 0 AND 20);
-        ALTER TABLE conversation_wakes DROP CONSTRAINT IF EXISTS conversation_wakes_kind_check;
-        ALTER TABLE conversation_wakes ADD CONSTRAINT conversation_wakes_kind_check
-            CHECK (kind IN ('exec_job','timer','runtime','subagent','agent_message','team_wait','team_notice','ledger'));
 
         -- A run's switched-off tools, taken at its claim, include the ledger while its setting is off and without the subagent
         -- tool, whose lead keeps it. Wraps the function of MultiUserMemoryLookups under the name every claim calls.
@@ -203,7 +200,14 @@ internal static class TaskLedgerStore
         insert.Parameters.AddWithValue("owner", claim.OwnerUserId);
         insert.Parameters.AddWithValue("conversation", claim.ConversationId);
         insert.Parameters.AddWithValue("content", Notice(parts, sinceProgress + 1, maximum));
-        return await insert.ExecuteNonQueryAsync(token) == 1;
+        if (await insert.ExecuteNonQueryAsync(token) != 1) return false;
+        // The task goes on, so the user is not told that it is complete.
+        await using var notification = new NpgsqlCommand(
+            "DELETE FROM user_notification_events WHERE run_id=@run AND owner_user_id=@owner AND kind='turn_completed';", connection, transaction);
+        notification.Parameters.AddWithValue("run", claim.Id);
+        notification.Parameters.AddWithValue("owner", claim.OwnerUserId);
+        await notification.ExecuteNonQueryAsync(token);
+        return true;
     }
 
     internal static string Notice(IReadOnlyList<string> parts, long number, int maximum) =>

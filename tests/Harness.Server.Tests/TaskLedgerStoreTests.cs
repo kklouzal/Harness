@@ -42,6 +42,8 @@ public sealed partial class SubagentStoreTests
         await transaction.CommitAsync(f.Token);
         var content = (string?)await f.Scalar("SELECT content FROM conversation_wakes WHERE kind='ledger' AND source_id=@run");
         Assert.Equal(sent, content is not null);
+        // A turn that goes on is not announced as complete.
+        Assert.Equal(sent ? 0L : 1L, await f.Scalar("SELECT count(*) FROM user_notification_events WHERE run_id=@run AND kind='turn_completed'"));
         return content;
     }
 
@@ -192,6 +194,55 @@ public sealed partial class SubagentStoreTests
         Assert.Equal(1, await f.AutonomousWakes(f.Parent.ConversationId));
         await f.Execute("UPDATE execution_scopes SET autonomous_epoch=autonomous_epoch+1 WHERE conversation_id=@conversation");
         Assert.Equal(0, await f.AutonomousWakes(f.Parent.ConversationId));
+    });
+
+    // A status that exceeds its frame fails the run: everything a lead's can hold, at its longest.
+    [PostgreSqlFact]
+    public Task TheLargestLedgerAndTeamFitTheStatusFrame() => WithSettings("active_children_per_agent=16,active_members_per_team=64", async f =>
+    {
+        static string Id(int index) => $"{index:D2}-" + new string('p', TaskLedger.MaximumIdCharacters - 3);
+        var posts = new List<RunWorker.RunClaim>();
+        for (var index = 0; index < SubagentStore.MaximumListed; index++)
+        {
+            var child = await f.Create($"Part {index} " + new string('t', SubagentTools.MaxTitleCharacters - 10));
+            if (index < SubagentStore.MaximumListed - 16)
+            {
+                await f.Complete(child, "Done.");
+                continue;
+            }
+            var claim = await f.Running(child);
+            if (posts.Count < SubagentStore.MaximumDigestPosts) posts.Add(claim);
+            await f.Send(claim, "parent", "Which one?");
+            await f.Wait(claim);
+        }
+        foreach (var claim in posts) await Board(f, claim, "word" + string.Concat(Enumerable.Repeat(" word", 199)));
+        var handles = (string[])(await f.Scalar("SELECT array_agg(handle ORDER BY created_at) FROM team_members WHERE parent_conversation_id=@conversation"))!;
+        Assert.Equal(SubagentStore.MaximumListed, handles.Length);
+        var text = new string('x', TaskLedger.MaximumTextCharacters);
+        var ledger = TaskLedger.Apply(null, new string('g', TaskLedger.MaximumGoalCharacters), [.. Enumerable.Range(0, TaskLedger.MaximumParts).Select(index =>
+            new TaskLedger.Change(Id(index), new string('t', TaskLedger.MaximumTitleCharacters), text, null, null, text))], []);
+        for (var index = 0; index < handles.Length; index++) ledger = ledger.Assign(Id(index), null, [handles[index]], index + 2)!.Value.Ledger;
+        await f.Execute("INSERT INTO task_ledger_revisions(tool_execution_id,owner_user_id,conversation_id,revision,closed_parts,ledger) VALUES(@tool,@owner,@conversation,1,0,@ledger::jsonb)",
+            ("tool", await f.Tool(f.Parent, TaskLedgerTool.Name)), ("ledger", ledger.Serialize()));
+        var lines = (await LeadStatus(f))!;
+        Assert.Equal(SubagentStore.MaximumDigestPosts, lines.Split("\nBoard #").Length - 1);
+        Assert.Contains("Team: waiting for your reply: ", lines, StringComparison.Ordinal);
+        var status = RuntimeContextStatusService.WithTeam(new RuntimeContextStatusService().Create(1_000_000, 2_000_000, tools: HarnessToolCatalog.All), lines);
+        Assert.True(status.Length <= RuntimeStatusFrames.MaximumContentLength, $"The status has {status.Length} characters, {lines.Length} of them the team's.");
+    });
+
+    // Every upgrade runs all schema steps again, over the events there are.
+    [PostgreSqlFact]
+    public Task AnUpgradeAcceptsTheEventsThatExist() => WithSettings("max_depth=1", async f =>
+    {
+        foreach (var kind in new[] { TaskLedgerStore.WakeKind, "team_notice" })
+            await f.Execute("""
+                INSERT INTO conversation_wakes(id,owner_user_id,conversation_id,execution_scope_id,kind,source_id,content,wake_at,delivered_at,delivery_kind,delivered_run_id)
+                SELECT gen_random_uuid(),@owner,@conversation,execution_scope_id,@kind,gen_random_uuid(),'Go on.',clock_timestamp(),clock_timestamp()+interval '1 second','turn',id
+                FROM runs WHERE id=@run
+                """, ("kind", kind));
+        await DatabaseInitializer.MigrateAsync(f.Configuration, f.Token);
+        Assert.Equal(2L, await f.Scalar("SELECT count(*) FROM conversation_wakes WHERE conversation_id=@conversation"));
     });
 
     [PostgreSqlFact]
