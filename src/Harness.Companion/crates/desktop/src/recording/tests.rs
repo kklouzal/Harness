@@ -206,6 +206,27 @@ fn a_cap_smaller_than_one_frame_fails_and_leaves_no_file() {
     assert!(!path.exists());
 }
 
+/// Taken for encoded, it would be left out of the file for as long as the screen then stayed still.
+#[test]
+fn a_changed_frame_that_rate_control_skips_is_tried_again() {
+    let path = scratch("skipped.mp4");
+    let job = EncodeJob { width: 640, height: 480, byte_cap: 64 << 20, output: path.to_path_buf(), fps: 30 };
+    let mut encoder = VideoEncoder::new(50_000, 30).unwrap();
+    let mut state = EncodeState { job: &job, picture: I420::new(640, 480), writer: None, out: Some(File::create(&path).unwrap()), sps: None, pps: None, previous: Vec::new(), last_encoded_at: None, last_at: Duration::ZERO };
+    let source = FakeSource { noisy: true, ..FakeSource::new(640, 480) };
+    for index in 0..300 {
+        let at = Duration::from_millis(index * 33);
+        let frame = source.grab(&CaptureRegion::default()).unwrap();
+        let pixels = frame.rgba.clone();
+        state.encode_frame(&mut encoder, Timed { frame, at }).unwrap();
+        if state.last_encoded_at != Some(at) {
+            assert!(state.previous != pixels);
+            return;
+        }
+    }
+    panic!("rate control skipped nothing");
+}
+
 #[test]
 fn stop_ends_acquisition_at_once_and_finalizes_within_the_deadline() {
     let path = scratch("stop.mp4");
