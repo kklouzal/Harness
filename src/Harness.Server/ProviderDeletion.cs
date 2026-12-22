@@ -302,8 +302,10 @@ internal static class ProviderDeletion
             reader.IsDBNull(5) ? null : reader.GetString(5), blocker);
     }
 
-    /// <summary>The safe aggregate an Administrator sees: counts across owners, one bounded read per owner, no private name or identifier.</summary>
-    /// <summary>Null when the shared provider does not exist (any more).</summary>
+    /// <summary>
+    /// The safe aggregate an Administrator sees: counts across owners, one bounded read per owner, no private name or
+    /// identifier. Null when the shared provider does not exist (any more).
+    /// </summary>
     internal static async Task<ProviderDeletionPreview?> ReadSharedPreviewAsync(
         string connectionString, Guid providerId, ProviderPluginDescriptorCatalog plugins, CancellationToken cancellationToken)
     {
@@ -635,17 +637,18 @@ internal sealed class ProviderMaintenanceWorker(
     /// <summary>Takes up to <see cref="OwnersPerPass"/> active owners from each request; only their work starts anything.</summary>
     internal async Task RetryGoalsAsync(CancellationToken cancellationToken)
     {
-        var requests = new List<(Guid Id, Guid? Provider, Guid? Cursor)>();
+        var requests = new List<(Guid Id, Guid? Provider, Guid? Cursor, DateTime Requested)>();
         await using (var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken))
         {
-            await using var command = new NpgsqlCommand("SELECT id, provider_id, owner_cursor FROM provider_maintenance_requests ORDER BY requested_at, id", connection);
+            await using var command = new NpgsqlCommand("SELECT id, provider_id, owner_cursor, requested_at FROM provider_maintenance_requests ORDER BY requested_at, id", connection);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
-                requests.Add((reader.GetGuid(0), reader.IsDBNull(1) ? null : reader.GetGuid(1), reader.IsDBNull(2) ? null : reader.GetGuid(2)));
+                requests.Add((reader.GetGuid(0), reader.IsDBNull(1) ? null : reader.GetGuid(1), reader.IsDBNull(2) ? null : reader.GetGuid(2),
+                    reader.GetDateTime(3)));
         }
         if (requests.Count == 0) return;
         var owners = await AccountDirectory.ActiveOwnersAsync(_connectionString, cancellationToken);
-        foreach (var (id, provider, cursor) in requests)
+        foreach (var (id, provider, cursor, requested) in requests)
         {
             var page = owners.Where(owner => cursor is null || owner.CompareTo(cursor.Value) > 0).Take(OwnersPerPass).ToArray();
             foreach (var owner in page)
@@ -662,12 +665,12 @@ internal sealed class ProviderMaintenanceWorker(
                 if (retried) goalWake?.Signal();
             }
             await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
-            // A newer change resets the cursor, and that request's row must then survive this page.
+            // A newer change renews the request (its time, from the first owner again), which must then survive this page.
             await using var settle = new NpgsqlCommand(page.Length < OwnersPerPass
-                ? "DELETE FROM provider_maintenance_requests WHERE id=@id AND owner_cursor IS NOT DISTINCT FROM @cursor"
-                : "UPDATE provider_maintenance_requests SET owner_cursor=@next WHERE id=@id AND owner_cursor IS NOT DISTINCT FROM @cursor", connection);
+                ? "DELETE FROM provider_maintenance_requests WHERE id=@id AND requested_at=@requested"
+                : "UPDATE provider_maintenance_requests SET owner_cursor=@next WHERE id=@id AND requested_at=@requested", connection);
             settle.Parameters.AddWithValue("id", id);
-            settle.Parameters.Add(new NpgsqlParameter("cursor", NpgsqlTypes.NpgsqlDbType.Uuid) { Value = (object?)cursor ?? DBNull.Value });
+            settle.Parameters.AddWithValue("requested", requested);
             if (page.Length >= OwnersPerPass) settle.Parameters.AddWithValue("next", page[^1]);
             await settle.ExecuteNonQueryAsync(cancellationToken);
         }

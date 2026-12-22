@@ -154,6 +154,38 @@ public sealed partial class GoalLedgerDynamicWorkerTests
         finally { await worker.StopAsync(CancellationToken.None); }
     }
 
+    // A change made while a pass is visiting the owners renews the request: settling that pass keeps it, so the owners
+    // are visited again under the newer configuration.
+    [PostgreSqlFact]
+    public async Task AProviderChangeMadeDuringAMaintenancePassIsVisitedAgain()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var token = TestContext.Current.CancellationToken;
+        const string request = "SELECT harness_request_provider_maintenance(NULL)::text";
+        const string pending = "SELECT count(*) FROM provider_maintenance_requests";
+        await PostgresTestSupport.RunProviderMaintenanceAsync(fixture.Configuration, token);
+        await ScalarAsync(fixture.ConnectionString, HoldPendingEvidenceSql, token);
+        await ScalarAsync(fixture.ConnectionString, request, token);
+
+        // The pass waits for the owner's ledger row, which this transaction holds.
+        await using var holder = new NpgsqlConnection(fixture.ConnectionString);
+        await holder.OpenAsync(token);
+        await using var held = await holder.BeginTransactionAsync(token);
+        await using (var hold = new NpgsqlCommand("SELECT count(*) FROM (SELECT 1 FROM goal_ledgers FOR UPDATE) ledger", holder, held))
+            Assert.NotEqual(0L, await hold.ExecuteScalarAsync(token));
+        var pass = PostgresTestSupport.RunProviderMaintenanceAsync(fixture.Configuration, token);
+        await using (var blocked = new NpgsqlCommand(
+            "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid<>pg_backend_pid() AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))", holder, held))
+            await WorkerWake.UntilAsync(async () => await blocked.ExecuteScalarAsync(token) is true, "the pass to reach the ledger", token);
+        await ScalarAsync(fixture.ConnectionString, request, token);
+        await held.CommitAsync(token);
+        await pass;
+
+        Assert.Equal(1L, await ScalarAsync(fixture.ConnectionString, pending, token));
+        await PostgresTestSupport.RunProviderMaintenanceAsync(fixture.Configuration, token);
+        Assert.Equal(0L, await ScalarAsync(fixture.ConnectionString, pending, token));
+    }
+
     // A goal runtime-setting edit (the Settings store, the serving role in the instance context) re-arms held evidence
     // the same way: row-level security hides every ledger from its trigger, so the edit records the maintenance request,
     // whose owner-scoped retry then signals. Before, the trigger's own UPDATE matched no row and nothing woke.
