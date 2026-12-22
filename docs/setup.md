@@ -135,7 +135,7 @@ A database cannot detect wholesale rollback using only state rolled back with it
 2. Restore the database, with the rest of the backup set in section 20.2 of the [multi-user design](design/multi-user-implementation.md#202-backups-and-restore).
 3. Run the fence and the companion reset, in either order, with the **migration role**: row-level security would hide every other owner's rows from anything else, and both scripts refuse to run under it. Both are safe to repeat. `PGTZ` is the instance's time zone, in which the fence finds the next run of a schedule set to a time of day; without it that one run comes at the database's.
    ```
-   PGTZ=America/Denver psql "$MIGRATION_CONNECTION_STRING" -v ON_ERROR_STOP=1 -f scripts/restore-fence.sql
+   PGTZ="$INSTANCE_TIME_ZONE" psql "$MIGRATION_CONNECTION_STRING" -v ON_ERROR_STOP=1 -f scripts/restore-fence.sql
    psql "$MIGRATION_CONNECTION_STRING" -v ON_ERROR_STOP=1 -f scripts/companion-restore-reset.sql
    ```
 4. Reconcile accounts by hand against what happened after the backup: a role, a disablement, a recovery address or a deletion made since then is not in the restored state. Use `--recover-account` and the account routes once Harness is up; until then, keep any account in doubt disabled with `UPDATE users SET state='disabled' WHERE id=...`. A deletion made after the backup has to be requested again, since its rows are back while its files are gone. An account created after the backup is the reverse: its rows are gone and its files stay under `workspaces/users/<uuid>` and `native/<uuid>` for you to remove.

@@ -1491,8 +1491,9 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
             """, ("due", due), ("one", oneShot), ("future", future), ("bob_queued", bobWork.QueuedRun), ("bob", bob), ("alice", alice), ("bob_agent", bobWork.Agent),
             ("bob_conversation", bobWork.Conversation), ("alice_agent", aliceWork.Agent), ("alice_conversation", aliceWork.Conversation),
             ("generation", generation), ("device", device), ("enrollment", enrollment), ("binding", binding), ("event", wake), ("pending", Guid.NewGuid()));
-        // What came after the first fence: messages waiting behind a running turn or held by an open question, a schedule on chosen weekdays (here the day
-        // after tomorrow, three days overdue), an occurrence whose result had no delivery decision, and a question to a device's owner.
+        // What came after the first fence: messages waiting behind a running turn or held by an open question, a schedule on
+        // chosen weekdays (here the day after tomorrow, three days overdue), an occurrence whose result had no delivery
+        // decision, and a question to a device's owner.
         var calendar = Guid.NewGuid();
         await rig.ExecAsync("""
             INSERT INTO run_steering_requests (id, owner_user_id, conversation_id, run_id, request_id, content, disposition, delivery_status)
