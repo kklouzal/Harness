@@ -149,6 +149,8 @@ services:
     cap_add:
       - CHOWN
       - FOWNER
+      # The store belongs to the server's user, and root without this may not create anything in it.
+      - DAC_OVERRIDE
     security_opt:
       - no-new-privileges:true
 

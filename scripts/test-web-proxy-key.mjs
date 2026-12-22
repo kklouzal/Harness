@@ -70,11 +70,11 @@ let reservation;
 const deadline = AbortSignal.timeout(60_000);
 
 // A raw request, so duplicate and underscore header spellings reach NGINX unchanged.
-async function rawResponse(port, target, headerLines) {
+async function rawResponse(port, target, headerLines, host = 'harness.test') {
   const socket = net.connect(port, '127.0.0.1');
   await once(socket, 'connect', { signal: deadline });
   // Not end(): NGINX treats a half-closed client as an aborted request.
-  socket.write(`GET ${target} HTTP/1.1\r\nHost: harness.test\r\nConnection: close\r\n` +
+  socket.write(`GET ${target} HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n` +
     headerLines.map(line => `${line}\r\n`).join('') + '\r\n');
   const chunks = [];
   for await (const chunk of socket) chunks.push(chunk);
@@ -226,9 +226,19 @@ try {
     socket.once('secureConnect', () => { socket.destroy(); resolve(); });
     socket.once('error', reject);
   }), 'the TLS listener must reject handshakes before a certificate exists');
-  // Static paths are not proxied, so the key goes nowhere else. Pages exist only at the HTTPS origin.
+  // Static paths are not proxied, so the key goes nowhere else. Pages exist only at the HTTPS origin, or on a
+  // loopback name, where Compose serves plain HTTP (docs/setup.md).
   const before = seen.length;
-  assert.equal(await raw(port, '/index.html', []), 308);
+  for (const target of ['/', '/settings?tab=accounts', '/index.html', '/assets/app.js'])
+    for (const host of ['harness.test', '192.168.1.10', 'localhost.harness.test', '127.0.0.10']) {
+      const { status, head } = await rawResponse(port, target, [], host);
+      assert.equal(status, 308, `${host}${target}`);
+      assert.ok(head.includes(`\r\nLocation: https://${host}${target}\r\n`), head);
+    }
+  for (const host of ['localhost', `localhost:${port}`, `127.0.0.1:${port}`, `[::1]:${port}`]) {
+    const { status, head } = await rawResponse(port, '/favicon.svg', [], host);
+    assert.equal(status, 200, `${host}: ${head}`);
+  }
   assert.equal(seen.length, before, 'a non-API path reached the upstream');
   // Strict-Transport-Security is never sent over plain HTTP (RFC 6797 section 7.2), on any kind of response.
   // scripts/test-web-compression.mjs checks that the TLS listener sends it.

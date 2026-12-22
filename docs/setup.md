@@ -6,13 +6,13 @@ Use a LAN you control and a Linux container host with functioning Landlock suppo
 
 **Compose has no execution.** Commands, terminals, the browser, git and language servers need the Kubernetes deployment; under Compose those tools and coding projects report `execution_unsupported`, and nothing runs on the server instead. Compose remains for the web interface, chat with HTTP providers and development.
 
-Every API route but the probes and the sign-in routes needs a signed-in session ([Accounts](accounts.md)). Sessions exist only on `Accounts:PublicOrigin`, which is `https` except on a loopback address. Compose defaults to `http://localhost:<port>` and terminates no TLS, so to reach it from another machine put a TLS proxy in front and set `HARNESS_PUBLIC_ORIGIN`. The Compose database credentials are development defaults, and Compose's server logs in as the schema owner, so row-level security does not bind it there: use Kubernetes for more than one person. Compose publishes the web port on `127.0.0.1` unless `HARNESS_BIND_ADDRESS` names another address.
+Every API route but the probes and the sign-in routes needs a signed-in session ([Accounts](accounts.md)). Sessions exist only on `Accounts:PublicOrigin`, which is `https` except on a loopback address. Compose defaults to `http://localhost:<port>` and terminates no TLS. To reach it from another machine, give the web container a certificate and publish its TLS port 8443 ([an override that does](voice-devices.md#compose-development)), and set `HARNESS_PUBLIC_ORIGIN` to that `https` address. Its port 80 serves pages only to a loopback name and sends any other to HTTPS, so a TLS proxy of your own has to forward to port 8443 too. The Compose database credentials are development defaults, and Compose's server logs in as the schema owner, so row-level security does not bind it there: use Kubernetes for more than one person. Compose publishes the web port on `127.0.0.1` unless `HARNESS_BIND_ADDRESS` names another address.
 
 The server requires the web proxy key `HARNESS_PROXY_KEY` (Compose) or the `harness-proxy-key` Secret (Kubernetes); without it neither the server nor the web container starts. Generate it once with `openssl rand -hex 32` and keep it with your other deployment secrets; replacing it needs only a restart of both containers. See [Trust boundaries](architecture.md#trust-boundaries).
 
 ### Owner API hostnames
 
-The owner API refuses any `Host` it does not know ([Trust boundaries](architecture.md#trust-boundaries)), which stops DNS rebinding. Loopback names always work. Binding Compose to a LAN address needs that address or name in `HARNESS_ALLOWED_HOSTS`, for example `HARNESS_BIND_ADDRESS=192.168.1.10 HARNESS_ALLOWED_HOSTS=192.168.1.10`.
+The owner API refuses any `Host` it does not know ([Trust boundaries](architecture.md#trust-boundaries)), which stops DNS rebinding. Loopback names always work. Under Compose, any other name or address you open Harness at needs to be in `HARNESS_ALLOWED_HOSTS`, for example `HARNESS_PUBLIC_ORIGIN=https://192.168.1.10:8443 HARNESS_ALLOWED_HOSTS=192.168.1.10`.
 
 In Kubernetes, commands reach only DNS and the public Internet unless an Administrator allows more for an account. A model, repository, page, or document can contain untrusted instructions. Provider credentials and runtime-control state are not mounted into the command workspace, but credentials deliberately stored inside an agent’s workspace are accessible to that agent’s tools and browser.
 
@@ -29,7 +29,22 @@ Administrators invite everyone else from Settings → Accounts. If every recover
 
 ## Compose startup
 
-Follow the [root quick start](../README.md#start-with-docker-compose) and set the actual loaded model identifier and reachable base URL. Compose supplies `host.docker.internal:host-gateway`; the model service must listen where containers can reach it, not only on an unrelated loopback interface.
+From the repository root, on a Linux Docker host, with the model identifier your server has loaded and an address containers can reach:
+
+```bash
+export HARNESS_LLAMACPP_BASE_URL='http://host.docker.internal:8081/'
+export HARNESS_LLAMACPP_MODEL='replace-with-your-loaded-model'
+export HARNESS_COMPACTION_BASE_URL="$HARNESS_LLAMACPP_BASE_URL"
+export HARNESS_COMPACTION_MODEL="$HARNESS_LLAMACPP_MODEL"
+export HARNESS_GOAL_LEDGER_MODE='disabled'
+# Keep this key with your other deployment secrets.
+export HARNESS_PROXY_KEY="${HARNESS_PROXY_KEY:-$(openssl rand -hex 32)}"
+
+docker compose up --build -d
+docker compose run --rm server --bootstrap-admin --username admin
+```
+
+Open the printed link, choose a password and sign in at `http://localhost:8080` (`HARNESS_PORT` changes the port). Compose supplies `host.docker.internal:host-gateway`; the model service must listen where containers can reach it, not only on an unrelated loopback interface.
 
 Set chat and compaction import values together when they should use the same service. The Compose overrides are independent; changing only `HARNESS_LLAMACPP_BASE_URL` does not rewrite `HARNESS_COMPACTION_BASE_URL`. Goal observation can remain disabled during initial setup. Configure a real embedding provider before expecting semantic message indexing. Exact prompt metrics and proper tools are required for the corresponding provider paths; an arbitrary API-compatible text endpoint is not sufficient.
 
@@ -91,6 +106,8 @@ run or an unsettled background job.
 | `postgres-data` | Canonical conversations, configuration, attachments, queues, goals, skills and memory. Use PostgreSQL-aware backup/restore. |
 | `workspace-data` | Per-owner trees under `users/`, with a `.harness-backing` marker the server requires before creating one. Agent files, source, build output, private home/temp/tool directories and artifacts. May contain user-provisioned credentials. |
 | `channel-data` | Channel identity, credentials and encryption keys. Preserve account identity and key state together. |
+| `web-search-data` | Web search and eBay settings with their keys, readable by an administrator, not encrypted. |
+| `tools-data` | Installed language packs. Rebuilt by installing them again. |
 
 Preserve the persistent volumes and credential-bearing state according to the deployment’s backup policy; a copied transcript summary is not a backup of original files or keys.
 
