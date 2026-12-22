@@ -13,7 +13,7 @@ namespace Harness.Server.Tests;
 // duplicated text, tool execution or usage. Failures that are not outages still fail exactly as before.
 public sealed partial class RunWorkerPostgreSqlTests
 {
-    private sealed class PauseHarness : IAsyncDisposable
+    internal sealed class PauseHarness : IAsyncDisposable
     {
         internal PauseHarness(string connectionString)
         {
@@ -40,9 +40,9 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
     }
 
-    private sealed record PauseRow(string Status, bool Paused, bool Resumable, string? Error, RunResumeState? State);
+    internal sealed record PauseRow(string Status, bool Paused, bool Resumable, string? Error, RunResumeState? State);
 
-    private static async Task<PauseRow> ReadPauseAsync(string connectionString, Guid runId)
+    internal static async Task<PauseRow> ReadPauseAsync(string connectionString, Guid runId)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(TestContext.Current.CancellationToken);
@@ -69,7 +69,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         });
     }
 
-    private static ProviderConfig Live(RunWorker.RunClaim stored) => new(stored.ProviderId, null, stored.ProviderName, stored.ProviderType,
+    internal static ProviderConfig Live(RunWorker.RunClaim stored) => new(stored.ProviderId, null, stored.ProviderName, stored.ProviderType,
         stored.ProviderBaseUrl, stored.ProviderModel, stored.ProviderRequestTimeout, true, 0, ConfigurationJson: stored.ProviderConfigurationJson);
 
     private static async Task SetProviderTypeAsync(Fixture fixture, string providerType) =>
@@ -698,6 +698,98 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await harness.DisposeAsync();
                 await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
             }
+        }
+
+        // The reconciler wakes at every probe of the outage, so it can pass while another run's pause is being committed.
+        [PostgreSqlFact]
+        public async Task APauseBeingCommittedIsNotTakenForOneThatEnded()
+        {
+            var fixture = await CreateFixture();
+            await using var harness = new PauseHarness(fixture.ConnectionString);
+            try
+            {
+                var settled = new List<Guid>();
+                harness.Pauses.DetachedSettlement = (run, _) => { settled.Add(run.Id); return Task.CompletedTask; };
+                var (stored, claim) = await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.LlamaCpp);
+                await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+                await connection.OpenAsync(TestContext.Current.CancellationToken);
+                Task<ProviderOutageSnapshot> pausing;
+                await using (var held = await connection.BeginTransactionAsync(TestContext.Current.CancellationToken))
+                {
+                    await using (var hold = new NpgsqlCommand("SELECT id FROM runs WHERE id=@id FOR UPDATE", connection, held))
+                    {
+                        hold.Parameters.AddWithValue("id", fixture.RunId);
+                        await hold.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
+                    }
+                    pausing = harness.Pauses.PauseAsync(fixture.ConnectionString, claim, Live(stored) with { Type = ProviderTypes.LlamaCpp },
+                        new(ProviderTransientRetry.FailureKind.Connection, null, null),
+                        new RunResumeState(), TestContext.Current.CancellationToken);
+                    for (var attempt = 0; harness.Pauses.PausedCount == 0 && !pausing.IsCompleted && attempt < 500; attempt++)
+                        await Task.Delay(10, TestContext.Current.CancellationToken);
+                    if (pausing.IsCompleted) await pausing;
+                    await harness.Pauses.ReconcileAsync(TestContext.Current.CancellationToken);
+                    Assert.Equal(1, harness.Pauses.PausedCount);
+                    await held.RollbackAsync(TestContext.Current.CancellationToken);
+                }
+                await pausing;
+                Assert.True((await ReadPauseAsync(fixture.ConnectionString, fixture.RunId)).Paused);
+
+                await ExecuteAsync(fixture.ConnectionString,
+                    "UPDATE runs SET status='cancelled', completed_at=clock_timestamp() WHERE id=@id", fixture.RunId);
+                // An end that could not be settled is settled by the next pass.
+                var settle = harness.Pauses.DetachedSettlement;
+                harness.Pauses.DetachedSettlement = (_, _) => Task.FromException(new TimeoutException());
+                await Assert.ThrowsAsync<TimeoutException>(() => harness.Pauses.ReconcileAsync(TestContext.Current.CancellationToken));
+                harness.Pauses.DetachedSettlement = settle;
+                await harness.Pauses.ReconcileAsync(TestContext.Current.CancellationToken);
+                await harness.Pauses.ReconcileAsync(TestContext.Current.CancellationToken);
+                Assert.Equal([fixture.RunId], settled);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        // While one pass settles its runs, a run can be claimed and pause again. What the pass read before is not about that pause.
+        [PostgreSqlFact]
+        public async Task ARunThatPausesAgainDuringAPassStaysKnownAsPaused()
+        {
+            var fixture = await CreateFixture();
+            await using var harness = new PauseHarness(fixture.ConnectionString);
+            try
+            {
+                await CreateFixtureConversationRunAsync(fixture);
+                var claims = new[] { await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.LlamaCpp),
+                    await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.LlamaCpp) };
+                async Task PauseBothAsync()
+                {
+                    foreach (var (stored, claim) in claims)
+                        await harness.Pauses.PauseAsync(fixture.ConnectionString, claim, Live(stored) with { Type = ProviderTypes.LlamaCpp },
+                            new(ProviderTransientRetry.FailureKind.Connection, null, null),
+                            new RunResumeState(), TestContext.Current.CancellationToken);
+                }
+                await PauseBothAsync();
+                // Claimed again, as the claim itself leaves the rows.
+                foreach (var (stored, _) in claims)
+                    await ExecuteAsync(fixture.ConnectionString,
+                        "UPDATE runs SET provider_wait_since=NULL, provider_wait_resume_at=NULL, provider_wait_state=NULL WHERE id=@id", stored.Id);
+                harness.Pauses.AddNoticeListener(new FirstPauseEnd(PauseBothAsync));
+                await harness.Pauses.ReconcileAsync(TestContext.Current.CancellationToken);
+                Assert.Equal(2, harness.Pauses.PausedCount);
+                foreach (var (stored, _) in claims)
+                    Assert.True((await ReadPauseAsync(fixture.ConnectionString, stored.Id)).Paused);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        private sealed class FirstPauseEnd(Func<Task> action) : IProviderOutageListener, IProviderPauseEndListener
+        {
+            private int _ended;
+            public void PauseEnded()
+            {
+                if (Interlocked.Exchange(ref _ended, 1) == 0) Task.Run(action).GetAwaiter().GetResult();
+            }
+            public Task OutageChangedAsync(ProviderOutageSnapshot outage, CancellationToken cancellationToken) => Task.CompletedTask;
+            public Task ProviderRecoveredAsync(Guid providerId, ProviderConfig live, CancellationToken cancellationToken) => Task.CompletedTask;
+            public Task ProviderGoneAsync(Guid providerId, string reason, CancellationToken cancellationToken) => Task.CompletedTask;
         }
 
         [PostgreSqlFact]

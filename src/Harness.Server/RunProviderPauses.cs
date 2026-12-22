@@ -26,6 +26,9 @@ internal sealed class RunProviderPauses : IProviderOutageListener
     private readonly ILogger<RunProviderPauses> _logger;
     // Runs this process knows to be paused: the ones it paused and the ones a previous process left (RecoverAsync).
     private readonly ConcurrentDictionary<Guid, RunProviderPauseStore.PausedRun> _paused = new();
+    // The runs among them whose pause is still being committed. Their rows show no pause yet, which the reconciler would
+    // otherwise read as a pause that ended.
+    private readonly ConcurrentDictionary<Guid, byte> _committing = new();
     private readonly ReconcileSignal _reconcile = new();
     private readonly List<IProviderOutageListener> _notices = [];
 
@@ -60,14 +63,20 @@ internal sealed class RunProviderPauses : IProviderOutageListener
         // recovery resumes nothing.
         var outage = await Tracker.ReportAsync(provider, claim.OwnerUserId, failure, cancellationToken);
         // Known before the commit, so a pause that ends at once (claimed after a quick recovery) is never settled twice.
+        _committing[claim.Id] = 0;
         _paused[claim.Id] = new(claim.Id, claim.OwnerUserId, claim.ConversationId, claim.ProviderId, claim.ProviderName,
             claim.ProviderType, claim.ProviderModel, outage.Since, claim.ParentConversationId, null);
-        if (!await RunProviderPauseStore.PauseAsync(connectionString, claim, outage.Since, state, cancellationToken))
+        var paused = false;
+        try { paused = await RunProviderPauseStore.PauseAsync(connectionString, claim, outage.Since, state, cancellationToken); }
+        finally
         {
-            _paused.TryRemove(claim.Id, out _);
+            // Not paused: the caller's worker still owns the run's end.
+            if (!paused) _paused.TryRemove(claim.Id, out _);
+            _committing.TryRemove(claim.Id, out _);
+        }
+        if (!paused)
             throw new OperationCanceledException(
                 "Run was cancelled or its execution authority expired before it could pause.", cancellationToken);
-        }
         // The outage may have ended while this pause committed, after its recovery passed this owner: the run resumes
         // itself rather than wait for an outage that no longer exists.
         if (!Tracker.IsDown(provider.Id))
@@ -151,7 +160,7 @@ internal sealed class RunProviderPauses : IProviderOutageListener
 
     internal async Task ReconcileAsync(CancellationToken cancellationToken)
     {
-        foreach (var group in _paused.Values.GroupBy(run => run.OwnerUserId).ToArray())
+        foreach (var group in _paused.Values.Where(run => !_committing.ContainsKey(run.Id)).GroupBy(run => run.OwnerUserId).ToArray())
         {
             var ids = group.Select(run => run.Id).ToArray();
             var states = new Dictionary<Guid, (string Status, bool Paused)>();
@@ -178,12 +187,19 @@ internal sealed class RunProviderPauses : IProviderOutageListener
                     if (_paused.TryRemove(run.Id, out _)) PauseEnded();
                     continue;
                 }
-                if (state.Paused) continue;
-                if (!_paused.TryRemove(run.Id, out _)) continue;
+                // Settling the runs before it takes time, in which a run can be claimed and pause again: that pause is a new one.
+                if (state.Paused || !_paused.TryGetValue(run.Id, out var current) || !ReferenceEquals(current, run)
+                    || !_paused.TryRemove(run.Id, out _)) continue;
                 PauseEnded();
                 // Still running without a pause means a worker claimed it; it owns its end.
                 if (state.Status == "running") continue;
-                if (DetachedSettlement is { } settle) await settle(run, cancellationToken);
+                if (DetachedSettlement is not { } settle) continue;
+                try { await settle(run, cancellationToken); }
+                catch
+                {
+                    _paused.TryAdd(run.Id, run); // Kept, so the next pass settles it again.
+                    throw;
+                }
             }
         }
     }
