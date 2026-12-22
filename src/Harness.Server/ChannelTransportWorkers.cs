@@ -1764,11 +1764,10 @@ internal sealed class ChannelOutboxStore(
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
 
-    // The idle pass runs these and the claim each second for every channel owner, and planning each (1.5-6 ms) costs more
-    // than running it (0.1-0.5 ms), so they run prepared: after five executions on a pooled connection PostgreSQL keeps
-    // their generic plan.
+    // The idle pass runs this, ProjectResponsesSql and the claim each second for every channel owner, and planning each
+    // (1.5-6 ms) costs more than running it (0.1-0.5 ms), so they run prepared: after five executions on a pooled
+    // connection PostgreSQL keeps their generic plan.
     private readonly string _presentationSelectSql = BuildPresentationSelectSql(turnChanges);
-    private readonly string _projectResponsesSql = BuildProjectResponsesSql(turnChanges);
     private readonly OwnerRotation _rotation = new();
 
     internal async Task EnqueueResponseAsync(
@@ -1808,24 +1807,20 @@ internal sealed class ChannelOutboxStore(
 
     // Assistant-message rows are inserted atomically by the database trigger.
     // This reconciliation adds the response that has no source message (a
-    // terminal failure notice) and wakes presentation workers for atomically
-    // projected assistant rows.
+    // terminal failure notice). The claim that follows it prepares and sends both.
     internal async Task ProjectResponsesAsync(CancellationToken cancellationToken, IReadOnlyList<Guid>? owners = null)
     {
-        var due = false;
+        var inserted = 0;
         foreach (var owner in owners ?? await ActiveOwnersAsync(cancellationToken))
         {
             await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
-            await using var command = new NpgsqlCommand(_projectResponsesSql, ownerDb.Connection);
+            await using var command = new NpgsqlCommand(ProjectResponsesSql, ownerDb.Connection);
             command.Parameters.AddWithValue("owner", owner);
             await command.PrepareAsync(cancellationToken);
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            due |= await reader.ReadAsync(cancellationToken)
-                && (reader.GetBoolean(0) || reader.GetBoolean(1));
+            inserted += await command.ExecuteNonQueryAsync(cancellationToken);
         }
-        if (due)
+        if (inserted > 0)
         {
-            wakeSignal.Signal();
             typingWakeSignal.Signal();
             activityWakeSignal.Signal();
         }
@@ -1960,60 +1955,45 @@ internal sealed class ChannelOutboxStore(
         });
     }
 
-    private static string BuildProjectResponsesSql(IChannelTurnChangeSource? turnChanges) => $$"""
-            WITH checkpoint AS (
-                SELECT started_at
-                FROM channel_projection_checkpoints
-                WHERE projection='assistant_messages_v1'
-            ), inserted AS (
-                INSERT INTO channel_outbox (
-                    id, owner_user_id, account_id, source_event_id, source_run_id,
-                    source_message_id, source_run_sequence,
-                    conversation_kind,
-                    native_scope_id, native_conversation_id, native_thread_id,
-                    native_target_user_id, native_group_id, content,
-                    presentation_pending, available_at, created_at)
-                SELECT gen_random_uuid(), e.owner_user_id, e.account_id, e.id, r.id,
-                       NULL, NULL,
-                       e.conversation_kind, e.native_scope_id, e.native_conversation_id,
-                       e.native_thread_id,
-                       CASE WHEN e.conversation_kind='direct'
-                            THEN e.native_user_id ELSE NULL END,
-                       e.native_group_id, 'Harness could not complete that request. You can send it again; the error is shown in the Harness web app.',
-                       true, COALESCE(r.completed_at, r.created_at),
-                       COALESCE(r.completed_at, r.created_at)
-                FROM runs r
-                INNER JOIN channel_inbound_events e
-                  ON e.id=r.channel_origin_event_id
-                 AND e.owner_user_id=r.owner_user_id
-                CROSS JOIN checkpoint c
-                WHERE r.owner_user_id=@owner
-                  AND e.status='admitted' AND e.kind='message'
-                  AND e.channel_mode='text' AND r.status='failed'
-                  AND COALESCE(r.completed_at, r.created_at) >= c.started_at
-                  AND NOT EXISTS (
-                      SELECT 1
-                      FROM channel_outbox existing
-                      WHERE existing.source_run_id=r.id
-                        AND existing.source_run_sequence IS NULL
-                  )
-                ON CONFLICT DO NOTHING
-                RETURNING 1
-            )
-            SELECT EXISTS (SELECT 1 FROM inserted), EXISTS (
-                SELECT 1
-                FROM channel_outbox o
-                INNER JOIN channel_inbound_events e ON e.id=o.source_event_id
-                LEFT JOIN runs r
-                  ON r.id=o.source_run_id AND r.owner_user_id=e.owner_user_id
-                WHERE o.owner_user_id=@owner
-                  AND o.status='queued' AND o.presentation_pending
-                  AND o.available_at <= clock_timestamp()
-                  AND harness_channel_lineage_current(o.binding_id, o.route_generation, o.connection_generation)
-                  -- A held final reply wakes nothing until it is released (no busy loop).
-                  AND NOT {{HeldFinalReplySql(turnChanges)}}
-            );
-            """;
+    private const string ProjectResponsesSql = """
+        WITH checkpoint AS (
+            SELECT started_at
+            FROM channel_projection_checkpoints
+            WHERE projection='assistant_messages_v1'
+        )
+        INSERT INTO channel_outbox (
+            id, owner_user_id, account_id, source_event_id, source_run_id,
+            source_message_id, source_run_sequence,
+            conversation_kind,
+            native_scope_id, native_conversation_id, native_thread_id,
+            native_target_user_id, native_group_id, content,
+            presentation_pending, available_at, created_at)
+        SELECT gen_random_uuid(), e.owner_user_id, e.account_id, e.id, r.id,
+               NULL, NULL,
+               e.conversation_kind, e.native_scope_id, e.native_conversation_id,
+               e.native_thread_id,
+               CASE WHEN e.conversation_kind='direct'
+                    THEN e.native_user_id ELSE NULL END,
+               e.native_group_id, 'Harness could not complete that request. You can send it again; the error is shown in the Harness web app.',
+               true, COALESCE(r.completed_at, r.created_at),
+               COALESCE(r.completed_at, r.created_at)
+        FROM runs r
+        INNER JOIN channel_inbound_events e
+          ON e.id=r.channel_origin_event_id
+         AND e.owner_user_id=r.owner_user_id
+        CROSS JOIN checkpoint c
+        WHERE r.owner_user_id=@owner
+          AND e.status='admitted' AND e.kind='message'
+          AND e.channel_mode='text' AND r.status='failed'
+          AND COALESCE(r.completed_at, r.created_at) >= c.started_at
+          AND NOT EXISTS (
+              SELECT 1
+              FROM channel_outbox existing
+              WHERE existing.source_run_id=r.id
+                AND existing.source_run_sequence IS NULL
+          )
+        ON CONFLICT DO NOTHING;
+        """;
 
     // A queued reply (o, its event e, its run r) that is its run's final reply while the turn-change
     // source still awaits the run's settlement (bounded by that source).
@@ -2382,12 +2362,25 @@ internal sealed class ChannelOutboxStore(
     internal Task<IReadOnlyList<Guid>> ActiveOwnersAsync(CancellationToken cancellationToken) =>
         ChannelOwners.ActiveAsync(_connectionString, cancellationToken);
 
-    internal async Task<ChannelOutboxItem?> ClaimAsync(CancellationToken cancellationToken, IReadOnlyList<Guid>? owners = null) =>
-        await _rotation.ClaimAsync(owners ?? await ActiveOwnersAsync(cancellationToken), async owner =>
+    internal async Task<ChannelOutboxItem?> ClaimAsync(CancellationToken cancellationToken, IReadOnlyList<Guid>? owners = null)
+    {
+        var prepared = false;
+        var item = await _rotation.ClaimAsync(owners ?? await ActiveOwnersAsync(cancellationToken), async owner =>
         {
-            await PrepareNextPresentationAsync(owner, cancellationToken);
+            prepared |= await PrepareNextPresentationAsync(owner, cancellationToken);
             return await ClaimAsync(owner, cancellationToken);
         });
+        if (prepared)
+        {
+            typingWakeSignal.Signal();
+            activityWakeSignal.Signal();
+            // Only a pass that prepared a reply asks for the next one at once: each takes a reply out of the pending
+            // ones, so this ends. A reply waiting behind an earlier one of its address, however long that takes to be
+            // sent, asks for nothing (no busy loop).
+            if (item is null) wakeSignal.Signal();
+        }
+        return item;
+    }
 
     // Before each claim, in its transaction: a reply still queued an hour after it was written fails unsent
     // (MaximumReplyAge) and stops holding later replies of its address, and a send whose lease ran out becomes
