@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useDiscardConfirmation, useLeaveGuard } from './DiscardChangesDialog.tsx'
-import { AcknowledgedResponseError, api, jsonRequest } from './appApi.ts'
+import { AcknowledgedResponseError, ApiError, api, jsonRequest } from './appApi.ts'
 import { ConfirmButton, WorkspaceBody, WorkspaceContent, WorkspaceFrame, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
+import { isRecord } from './jsonValues.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { formatDate } from './dateTime.ts'
 import { SkillModeControl, type SkillMode } from './SkillModeSettings.tsx'
@@ -341,6 +342,13 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
           ? await send<unknown>(SKILL_LIBRARY_PATH, { ...jsonRequest({ document: written }), signal })
           : await send<unknown>(librarySkillPath(editing.id), { ...jsonRequest({ document: written, expectedRevision: editing.revision }, 'PUT'), signal })
       } catch (failure) {
+        const newer = failure instanceof ApiError && failure.code === 'skill_revision_conflict' && isRecord(failure.details) ? failure.details.revision : null
+        // The editor keeps the text and takes the revision it would replace: only a further Save replaces it. The
+        // same revision means that the skill was retired, which the server's own message covers.
+        if (typeof newer === 'number' && newer !== editing.revision) {
+          setEditor(open => open && { ...open, revision: newer })
+          throw new Error(`This skill was changed elsewhere after you opened it. Your text is kept here: save again to replace revision ${newer}, or choose Cancel to read it.`)
+        }
         if (!(failure instanceof AcknowledgedResponseError) || failure.status !== (editing.id === null ? 201 : 200)) throw failure
       }
       onContextChange?.()
