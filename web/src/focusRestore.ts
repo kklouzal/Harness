@@ -39,16 +39,23 @@ export function rememberFocus(fallback?: () => HTMLElement | null | undefined, o
 }
 
 /**
+ * The nearest section, card or dialog around the focused control that is still shown when asked, focusable by script.
+ * Null while something has the focus: a pane that caught it is nearer.
+ */
+function placeAroundFocus(): () => HTMLElement | null {
+  const around: HTMLElement[] = []
+  const place = 'section, article, dialog'
+  for (let next = document.activeElement?.closest<HTMLElement>(place); next; next = next.parentElement?.closest<HTMLElement>(place)) around.push(next)
+  return () => document.activeElement === null || document.activeElement === document.body ? focusableByScript(around.find(shown) ?? null) : null
+}
+
+/**
  * The same action, giving focus back when it ends. For a control that its own success removes, such as Retry in an
- * error banner: when the control is gone, focus goes to the nearest section or dialog around it that is still shown, so
- * the next Tab continues there.
+ * error banner: when the control is gone, focus goes to the nearest section, card or dialog around it that is still
+ * shown, so the next Tab continues there.
  */
 export const keepingFocus = <Given extends unknown[], Result>(work: (...given: Given) => Promise<Result>, options?: RestoreOptions) => (...given: Given): Promise<Result> => {
-  const sections: HTMLElement[] = []
-  const place = 'section, dialog'
-  for (let around = document.activeElement?.closest<HTMLElement>(place); around; around = around.parentElement?.closest<HTMLElement>(place))
-    sections.push(around)
-  const restoreFocus = rememberFocus(() => focusableByScript(sections.find(shown) ?? null), options)
+  const restoreFocus = rememberFocus(placeAroundFocus(), options)
   return work(...given).finally(restoreFocus)
 }
 
@@ -75,7 +82,8 @@ export function catchDroppedFocus(event: SyntheticEvent<HTMLElement>): void {
 
 /**
  * rememberFocus for work an effect owns, such as reading a further page: call the result in the press that starts it,
- * and focus comes back once `busy` has ended. What was read stays where it is; nothing scrolls.
+ * and focus comes back once `busy` has ended, to `fallback()` or the nearest place still shown when the control is gone.
+ * What was read stays where it is; nothing scrolls.
  */
 export function useFocusAfter(busy: boolean): (fallback?: () => HTMLElement | null | undefined) => void {
   const restore = useRef<(() => void) | null>(null)
@@ -84,7 +92,7 @@ export function useFocusAfter(busy: boolean): (fallback?: () => HTMLElement | nu
     restore.current?.()
     restore.current = null
   }, [busy])
-  return fallback => { restore.current = rememberFocus(fallback, { preventScroll: true }) }
+  return (fallback = placeAroundFocus()) => { restore.current = rememberFocus(fallback, { preventScroll: true, formField: false }) }
 }
 
 /** A section or pane as a place for focus to go: focusable by script, never a tab stop. */

@@ -10,6 +10,7 @@ import { ConfirmButton } from './AppPrimitives.tsx'
 import { FeedbackButton, useFeedbackShell } from './FeedbackDialog.tsx'
 import { formatDateTime, formatTime } from './dateTime.ts'
 import { providerStatusName } from './providerRegistry.ts'
+import { focusIfDropped, focusableByScript, keepFocusInSection } from './focusRestore.ts'
 
 /** An unsent-work entry; orphaned ones carry their inline removal warning. */
 type UnsentWorkItem = ReturnType<typeof summarizeUnsentWork>[number] & { removalWarning: string | null }
@@ -286,8 +287,16 @@ export const ShellErrors = memo(function ShellErrors({
   composerStorageWarning: string | null
   reloadConversation: () => void
 }) {
+  const list = useRef<HTMLDivElement>(null)
+  const pressed = useRef(false)
+  // A banner goes with the button that was pressed in it, when its read starts or once it has ended.
+  useEffect(() => {
+    if (!pressed.current) return
+    pressed.current = false
+    focusIfDropped(() => focusableByScript(list.current), { preventScroll: true })
+  }, [bootstrapError, directoryError, conversationError])
   return (
-    <div className="error-list">
+    <div className="error-list" onClick={(event) => { if (event.target instanceof Element && event.target.closest('button')) pressed.current = true }} ref={list}>
       {bootstrapError && (
         <div className="error" role="alert">
           <span>Harness could not load your agents: {bootstrapError}</span>
@@ -345,7 +354,7 @@ export const UnsentWorkNavigation = memo(function UnsentWorkNavigation({
               {loadingTarget ? ' · Check conversation' : !navigable ? ' · Conversation unavailable' : ''}
             </button>
             {removable && item.removalWarning !== null && <ConfirmButton className="danger" confirmLabel="Confirm remove" label={`Remove ${loadingTarget ? 'local' : 'orphaned'} unsent work for ${item.title}`}
-              message={item.removalWarning} onConfirm={() => removeOrphanedUnsentWork(item.conversationId)}>Remove</ConfirmButton>}
+              message={item.removalWarning} onConfirm={keepFocusInSection(async () => removeOrphanedUnsentWork(item.conversationId))}>Remove</ConfirmButton>}
           </span>
         })}
       </div>

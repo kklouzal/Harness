@@ -9,6 +9,7 @@ import type { CodingExecution, CodingProjects } from './codingHooks.ts'
 import { CountBadge, WorkspaceEmptyState, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
 import { Icon } from './icons.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
+import { catchDroppedFocus, focusIfDropped, focusableByScript } from './focusRestore.ts'
 
 type ProjectRailProps = {
   modeSwitch: ReactNode
@@ -116,7 +117,7 @@ export const ProjectRail = memo(function ProjectRail({
       {projects?.status === 'loading' && <p className="muted" role="status">Loading projects…</p>}
       {projects?.status === 'failed' && <div className="rail-error" role="alert">
         <p>{projects.error}</p>
-        <button className="secondary-button" onClick={reloadProjects} type="button">Retry</button>
+        <button className="secondary-button" onClick={() => { reloadProjects(); focusIfDropped(() => focusableByScript(document.getElementById('projects-title'))) }} type="button">Retry</button>
       </div>}
       {!execution.unsupported && !execution.checking && projects?.status === 'loaded' && count === 0 && <WorkspaceEmptyState headingLevel="h3" title="No projects yet"
         description="Choose New project to start from scratch, copy an agent folder or clone from GitHub. Each conversation gets its own Git branch." />}
@@ -131,7 +132,7 @@ export const ProjectRail = memo(function ProjectRail({
           // The selected conversation is never hidden; the count badge keeps the total.
           const finishedHidden = showFinished ? 0 : (listed ?? []).filter(conversation =>
             conversation.conversationId !== selectedConversationId && isFinishedConversation(conversation.status, conversation.pullRequest)).length
-          return <section aria-labelledby={`project-${project.id}`} className="project-group" data-open={open || undefined} key={project.id} role="listitem">
+          return <section aria-labelledby={`project-${project.id}`} className="project-group" data-open={open || undefined} key={project.id} onClick={catchDroppedFocus} role="listitem">
             <div className="project-row">
               <button aria-controls={open ? `project-${project.id}-conversations` : undefined} aria-expanded={open} className="project-toggle"
                 id={`project-${project.id}`} onClick={() => toggle(project.id)} type="button">

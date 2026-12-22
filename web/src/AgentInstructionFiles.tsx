@@ -7,6 +7,7 @@ import { api, failureText } from './appApi.ts'
 import { WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { decodeInstructionFiles, instructionAudience, instructionFilesPath, instructionSizeText, type InstructionFilesView } from './agentInstructionFiles.ts'
 import { formatDateTime } from './dateTime.ts'
+import { useFocusAfter } from './focusRestore.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 
 export function AgentInstructionFiles({ agentId }: { agentId: string }) {
@@ -31,7 +32,9 @@ export function AgentInstructionFiles({ agentId }: { agentId: string }) {
     return () => controller.abort()
   }, [agentId, attempt])
 
-  const reload = <button disabled={loading} onClick={() => setAttempt((value) => value + 1)} type="button">{loading && view ? 'Reading…' : 'Refresh'}</button>
+  const focusAfterRead = useFocusAfter(loading)
+  const readAgain = () => { focusAfterRead(); setAttempt((value) => value + 1) }
+  const reload = <button disabled={loading} onClick={readAgain} type="button">{loading && view ? 'Reading…' : 'Refresh'}</button>
   return <section aria-labelledby={`${id}-title`} className={`${workspaceClasses.surface} agent-instruction-files`}>
     <WorkspaceSurfaceHeader
       actions={view ? reload : undefined}
@@ -39,7 +42,7 @@ export function AgentInstructionFiles({ agentId }: { agentId: string }) {
       title="Instruction files"
       titleId={`${id}-title`}
     />
-    {error && <div className="error" role="alert"><span>{error}</span><button disabled={loading} onClick={() => setAttempt((value) => value + 1)} type="button">Retry</button></div>}
+    {error && <div className="error" role="alert"><span>{error}</span><button disabled={loading} onClick={readAgain} type="button">Retry</button></div>}
     {!view && !error && <p className="muted" role="status">Reading instruction files…</p>}
     {view && !view.available && <p className="muted" role="status">The workspace cannot be read right now, so its instruction files are not shown. Runs read them for themselves; try Refresh later.</p>}
     {view?.available && view.files.length === 0 && <p className="muted">No instruction file at the workspace root (<code>{view.workspacePath}</code>), so runs get the system prompt only.</p>}

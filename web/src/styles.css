@@ -432,7 +432,7 @@ legend { padding-inline: var(--space-1); color: var(--color-heading); font-size:
   .conversation-controls > summary,
   .goal-ledger-inspector > summary, .workspace-body, .workspace-list, .messages, .jobs-inspector-body, .error-list,
   .assistant-message-body pre, .assistant-message-table-scroll, .language-pack-table, .tool-bubble pre, .job-output pre, .help-content pre,
-  .interactive-terminal-scroll, .unsent-work, .status-list,
+  .interactive-terminal-scroll, .unsent-work, .status-list, .workspace-pane, .wiki-topic-navigator,
   [tabindex="0"]:not(a, button, input, select, textarea, summary)):focus-visible { outline-offset: -2px; }
 
 .error-list, .workspace-frame, .workspace-pane, .workspace-list, .workspace-body, .primary-navigation,

@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { describeRequeueRefusal, requeueFailedCuration } from './curationRecovery.ts'
+import { keepingFocus } from './focusRestore.ts'
 
 type Request = <T,>(path: string, init?: RequestInit) => Promise<T>
 
@@ -22,7 +23,7 @@ export function CurationRecoveryControl({ agentId, failed, request, onSettled }:
     setNotice(null)
   }, [agentId])
 
-  async function recover() {
+  const recover = keepingFocus(async () => {
     if (recovering || failed < 1) return
     const owner = agentId
     let accepted = false
@@ -43,7 +44,7 @@ export function CurationRecoveryControl({ agentId, failed, request, onSettled }:
       setRecovering(false)
       if (currentAgent.current === owner) onSettled()
     }
-  }
+  }, { preventScroll: true })
 
   return <div className="curation-recovery">
     {failed > 0 && <button disabled={recovering} onClick={() => void recover()} type="button">

@@ -14,6 +14,7 @@ import {
   upsertCommandTemplate,
   type CommandTemplate,
 } from './commandTemplates.ts'
+import { keepFocusInSection, keepingFocus } from './focusRestore.ts'
 import { useReportUnsavedChanges } from './settingsDirty.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 
@@ -119,9 +120,9 @@ export function CommandTemplateSettings({ request = api }: { request?: typeof ap
     {busy && <p role="status">{templates ? 'Processing template request…' : 'Loading command templates…'}</p>}
     <div className="settings-actions">
       <button className="primary-button" id={`${id}-new`} disabled={busy || editor !== null || templates === null} onClick={event => open(event.currentTarget, null)} type="button">New template</button>
-      <button disabled={busy} onClick={() => void load()} type="button">Reload templates</button>
+      <button disabled={busy} onClick={keepFocusInSection(load)} type="button">Reload templates</button>
     </div>
-    {editor && <form className="settings-form" onSubmit={(event) => { event.preventDefault(); if (!stale) void save(editor) }}>
+    {editor && <form className="settings-form" onSubmit={(event) => { event.preventDefault(); if (!stale) void keepingFocus(save)(editor) }}>
       <fieldset className="settings-timeouts" disabled={busy}>
         <legend>{editor.template ? `Edit /${editor.template.name}` : 'New template'}</legend>
         {stale && (latest ? <div className="warning-notice">
@@ -165,7 +166,7 @@ export function CommandTemplateSettings({ request = api }: { request?: typeof ap
           onClick={event => open(event.currentTarget, template)} type="button">Edit</button>
         <ConfirmButton className="danger" confirmLabel="Confirm delete" disabled={busy || editor?.template?.id === template.id} label={`Delete /${template.name}`}
           message={`Delete the /${template.name} template? Conversations can no longer run it.`}
-          onConfirm={() => void remove(template)}>Delete</ConfirmButton>
+          onConfirm={() => void keepingFocus(remove)(template)}>Delete</ConfirmButton>
       </div>
     </li>)}</ul>}
   </section>

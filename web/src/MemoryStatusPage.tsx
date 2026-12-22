@@ -2,6 +2,7 @@
 // conversation index are doing for one agent, when each runs next and what needs the owner.
 import { useReportUnsavedChanges } from './settingsDirty.ts'
 import { formatDateTime } from './dateTime.ts'
+import { rememberFocus } from './focusRestore.ts'
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { WorkspaceBody, WorkspaceEmptyState, WorkspaceHeader, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { CurationRecoveryControl } from './CurationRecoveryControl.tsx'
@@ -46,6 +47,8 @@ export function MemoryRequestForm({ agentId, request, prefix = '', initialAction
 
   async function send() {
     if (sendingRef.current || 'error' in checked) return
+    // Sent text leaves nothing to send: focus then goes back to the field, not to the kind of request above it.
+    const restoreFocus = rememberFocus(() => document.getElementById(`${id}-text`), { formField: false })
     sendingRef.current = true
     let accepted = false
     setSending(true); setError(null); setNotice(null)
@@ -63,6 +66,7 @@ export function MemoryRequestForm({ agentId, request, prefix = '', initialAction
     }
     // An accepted request is never offered for sending again, whatever its receipt looked like.
     if (accepted) { setText(''); onQueued?.() }
+    restoreFocus()
   }
 
   return <form className="memory-request-form" onSubmit={(event) => { event.preventDefault(); void send() }}>

@@ -116,8 +116,10 @@ try {
   await page.getByRole('button', {name:'Search',exact:true}).click()
   await page.getByRole('navigation', { name: 'Wiki topics' }).getByRole('button', { name: /Database.*systems\/database/ }).waitFor()
   checks.push('Search shows the full path of a matching page without requiring folder navigation')
+  const focused=(selector)=>page.waitForFunction(value=>document.activeElement?.matches(value),selector)
   await page.getByRole('button', {name:'Next topics',exact:true}).click()
   await page.locator('#wiki-page-title').filter({hasText:'Operations'}).waitFor()
+  await focused('.wiki-topic-navigator') // The last page has no further topics: its button stays disabled.
   assert.equal(await page.getByRole('button',{name:'Previous topics',exact:true}).isEnabled(),true)
   await page.getByRole('navigation',{name:'Wiki topic path'}).getByRole('button',{name:'systems',exact:true}).click()
   await page.locator('#wiki-page-title').filter({hasText:'Database'}).waitFor()
@@ -127,6 +129,7 @@ try {
   await page.getByRole('button',{name:'Related page',exact:true}).click()
   await page.locator('#wiki-page-title').filter({hasText:'Operations'}).waitFor()
   assert.ok(wikiRequests.some(url=>url.pathname.endsWith('/page')&&url.searchParams.get('path')==='systems/operations'))
+  await focused('.memory-wiki-content') // The link went with the page that held it.
   assert.equal(await page.getByRole('link',{name:'External docs',exact:true}).getAttribute('target'),'_blank')
   checks.push('Internal Wiki Markdown references use owned path requests while external links remain separate')
   repeatCursor=true
@@ -179,6 +182,7 @@ try {
   await recent.first().waitFor()
   assert.match((await recent.allInnerTexts())[0],/^Waiting for the curator\s*Forget\s*now\s*the old VPN hint$/)
   assert.equal(await requests.getByRole('textbox',{name:'Forget'}).inputValue(),'')
+  await focused('.memory-request-form textarea')
   checks.push('A memory request from Memory status is queued once, trimmed, and listed with its state')
 
   // Recent Wiki changes: a change opens as a line diff, and Restore asks first, then sends the revision it showed.
@@ -195,6 +199,7 @@ try {
   await change.getByRole('button',{name:'Confirm restoring systems/database',exact:true}).click()
   await changes.getByRole('list',{name:'Recent Wiki changes'}).getByRole('listitem').filter({hasText:'by a restore'}).waitFor()
   assert.deepEqual(historyWrites,[{expectedRevision:9,confirmWithdrawn:false}])
+  await focused('.wiki-history-list > li') // The opened change closed with its Restore button.
   checks.push('Recent Wiki changes shows a change as a line diff and restores the earlier version only after confirmation, with the shown revision')
 
   // A request about one page names the page; choosing a page leaves the status page.
