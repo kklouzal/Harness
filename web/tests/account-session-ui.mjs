@@ -237,7 +237,14 @@ async function handle(server, route, labels) {
   if (pathname === '/api/devices/ssh') return reply({ available: true, unavailableReason: null, keys: [], hosts: [] })
   // Administrator routes below.
   if (pathname === '/api/admin/accounts' && method === 'GET' && server.listDelay) await new Promise((resolve) => setTimeout(resolve, server.listDelay))
-  if (pathname === '/api/admin/accounts' && method === 'GET') return reply([{ ...managedRow({ id: accounts.alice.id, username: 'alice', displayName: 'Alice Example', role: 'Administrator', state: 'active', activatedAt: stamp }) }, ...server.managed, ...(server.removed ?? [])])
+  if (pathname === '/api/admin/accounts' && method === 'GET') {
+    const rows = [{ ...managedRow({ id: accounts.alice.id, username: 'alice', displayName: 'Alice Example', role: 'Administrator', state: 'active', activatedAt: stamp }) }, ...server.managed, ...(server.removed ?? [])]
+    // Read before the hold: a late answer says what was true when it was asked.
+    const held = server.holdList
+    server.holdList = null
+    if (held) await held
+    return reply(rows)
+  }
   if (pathname === '/api/admin/accounts' && method === 'POST') {
     if (server.freshRequired && !server.fresh) return reply({ error: 'Confirm your password to continue.', code: 'fresh_authentication_required' }, 403)
     const { username } = request.postDataJSON()
@@ -876,6 +883,23 @@ try {
     // Nothing is left settling, so the rereads stop.
     await first.waitForTimeout(6_000)
     assert.equal(listReads(), hiddenReads + 1, 'no list reads once nothing settles')
+    // A reread that was asked before an account was created answers after it: the new account stays listed.
+    let answer
+    const managed = server.managed
+    server.managed = []
+    server.holdList = new Promise((resolve) => { answer = resolve })
+    await visibility(true)
+    await Promise.all([first.waitForRequest((request) => new URL(request.url()).pathname === '/api/admin/accounts'), visibility(false)])
+    await first.getByRole('region', { name: 'Create an account' }).getByLabel('Username').fill('dora')
+    await first.getByRole('button', { name: 'Create account' }).click()
+    const created = first.locator('.accounts-row[data-username="dora"]')
+    await created.waitFor()
+    const late = first.waitForResponse((response) => new URL(response.url()).pathname === '/api/admin/accounts' && response.request().method() === 'GET')
+    answer()
+    await (await late).finished()
+    await first.waitForTimeout(300)
+    assert.equal(await created.count(), 1, 'a late list does not take the new account away')
+    server.managed = managed
     await first.evaluate(() => { delete document.hidden })
   })
 

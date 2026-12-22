@@ -26,6 +26,7 @@ import { decodeRemoteRoots, parseRemoteRootLines, remoteRootLine, remoteRootPath
 import { ConfirmButton, CountBadge, FormStatus, WorkspaceSurfaceHeader, type FormStatusValue } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
+import { latestRequestGuard } from './appState.ts'
 import { copyText } from './copyText.ts'
 import { keepFocusInSection, rememberFocus } from './focusRestore.ts'
 import { formatDateTime } from './dateTime.ts'
@@ -43,12 +44,15 @@ export function AccountsSettings({ request = api }: { request?: typeof api }) {
   const [accounts, setAccounts] = useState<AccountListEntry[] | null>(null)
   const [listError, setListError] = useState<string | null>(null)
   const [invitation, setInvitation] = useState<(IssuedInvitation & { username: string }) | null>(null)
+  const generation = useRef(0)
   const load = useCallback(async (signal?: AbortSignal) => {
+    // A poll that started before a change must not show the list from before it.
+    const isCurrent = latestRequestGuard(generation, signal)
     try {
       const value = decodeManagedAccounts(await request<unknown>('/api/admin/accounts', signal ? { signal } : {}))
-      if (!signal?.aborted) { setAccounts(value); setListError(null) }
+      if (isCurrent()) { setAccounts(value); setListError(null) }
     } catch (failure) {
-      if (!signal?.aborted) setListError(failureText(failure, 'The account list could not be read.'))
+      if (isCurrent()) setListError(failureText(failure, 'The account list could not be read.'))
     }
   }, [request])
   useEffect(() => {
