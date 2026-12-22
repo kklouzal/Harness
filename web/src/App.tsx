@@ -291,6 +291,7 @@ export function App({ session }: { session: AccountSession }) {
   const [attentionRevision, setAttentionRevision] = useState(0)
   const [pendingAttachmentWork, setPendingAttachmentWork] = useState<PendingAttachmentWork | null>(null)
   const [toasts, setToasts] = useState<HarnessNotification[]>([])
+  const [arrivedToastId, setArrivedToastId] = useState<number | null>(null)
   // The scheduled job whose run history Cron should show (showCronRunHistory).
   const [cronHistory, setCronHistory] = useState<{ jobId: string; token: number } | null>(null)
   const clearCronHistory = useCallback(() => setCronHistory(null), [])
@@ -422,8 +423,9 @@ export function App({ session }: { session: AccountSession }) {
   const cronAgent = agents.find((agent) => agent.id === cronAgentId) ?? selectedAgent
   const [cronCreateRequested, setCronCreateRequested] = useState(false)
   const clearCronCreateRequest = useCallback(() => setCronCreateRequested(false), [])
-  const latestToast = toasts.at(-1)
-  const latestToastCopy = latestToast ? notificationText(latestToast) : null
+  // Announced once, on arrival: dismissing it must not announce an older one that is still shown.
+  const arrivedToast = toasts.find((toast) => toast.id === arrivedToastId)
+  const arrivedToastCopy = arrivedToast ? notificationText(arrivedToast) : null
   const unsentWork = summarizeUnsentWork(
     composerSession,
     selectedConversationId,
@@ -732,6 +734,7 @@ export function App({ session }: { session: AccountSession }) {
         setToasts((current) => current.some((item) => item.id === parsed.id)
           ? current
           : [...current.slice(-3), parsed])
+        setArrivedToastId(parsed.id)
       } catch { /* Ignore an invalid transient event. */ }
     }
     // A conversation created, changed or deleted elsewhere (another tab or device, a command, a channel): the list
@@ -1348,7 +1351,7 @@ export function App({ session }: { session: AccountSession }) {
         <CommandPalette destinations={paletteDestinations} onClose={closePalette} searchConversations={searchPaletteConversations} shortcut={paletteShortcutLabel(applePlatform)} />
       </LazyView>}
       <div aria-atomic="true" aria-live="polite" className="visually-hidden">
-        {latestToastCopy ? `${latestToastCopy.title}. ${latestToastCopy.body}` : ''}
+        {arrivedToastCopy ? `${arrivedToastCopy.title}. ${arrivedToastCopy.body}` : ''}
       </div>
 
       <main id="workspace" tabIndex={-1}>
