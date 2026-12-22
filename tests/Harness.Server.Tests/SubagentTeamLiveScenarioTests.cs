@@ -18,6 +18,16 @@ public sealed class SubagentTeamLiveScenarioTests(ITestOutputHelper output)
         2. When both reports have arrived, reply with one line: the number and the verdict.
         """;
 
+    // Neither prompt names the other subagent's handle: they must know it from their status or the board.
+    private const string DirectRequest = """
+        Use subagents for this, exactly as follows, and do not do the work yourself.
+        1. Create these two subagents with the subagent tool (one create call each, never more):
+           - title "Checker", prompt: "Your sibling, the Finder, sends you a number: run team wait with timeout 2 until its message arrives. Then report whether that number is the largest prime below 100."
+           - title "Finder", prompt: "Find the largest prime number below 100 and send it directly to your sibling, the Checker, with the team tool. Then report the number only."
+           Once both exist, call subagent wait with for "all".
+        2. When both reports have arrived, reply with one line: the number and the verdict.
+        """;
+
     private const string NestingRequest = """
         Use a subagent for this, exactly as follows, and do not do the work yourself.
         1. Create one subagent with the subagent tool, title "Lead", prompt: "Delegate the multiplication to a subagent of your own: create one with the subagent tool, title "Leaf", prompt "Compute 12*13 and reply with the number only." Then team wait with for "all". When its report arrives, add 1 to its number and report the result only."
@@ -50,6 +60,15 @@ public sealed class SubagentTeamLiveScenarioTests(ITestOutputHelper output)
                 WHERE w.kind='exec_job' AND w.delivered_at IS NOT NULL
                 """, token) >= 1);
         });
+
+    [Fact]
+    public Task ASiblingIsReachedWithoutBeingToldItsHandle() => SubagentLiveScenarioTests.RunScenarioAsync(output, DirectRequest, null,
+        async (cs, token) => Assert.True(await SubagentLiveScenarioTests.ScalarAsync<long>(cs, """
+            SELECT count(*) FROM team_messages message JOIN team_message_deliveries d ON d.message_id=message.id
+            JOIN team_members sender ON sender.conversation_id=message.sender_conversation_id
+            JOIN team_members recipient ON recipient.conversation_id=d.recipient_conversation_id
+            WHERE message.kind='message' AND sender.title='Finder' AND recipient.title='Checker' AND message.body LIKE '%97%'
+            """, token) >= 1));
 
     [Fact]
     public Task SiblingsShareAFindingOnTheBoard() => SubagentLiveScenarioTests.RunScenarioAsync(output, BoardRequest, null,

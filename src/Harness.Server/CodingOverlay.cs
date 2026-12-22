@@ -103,7 +103,7 @@ internal static class CodingOverlay
     /// coding conversation up its subagent parent chain (the worktree owner whose worktree a shared
     /// member works in, as <see cref="ExecutionRootResolver"/> resolves it). Null for ordinary conversations.
     /// </summary>
-    // runId: the run whose prompt it is (its tool switches decide Lead), as for the run's tool catalogue; null: the next run's.
+    // runId: the run whose prompt it is (its tool switches decide Lead), as for the run's tool catalogue; null: the latest run's.
     internal static async Task<CodingOverlayContext?> LoadAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction,
         Guid conversationId, Guid? runId, CancellationToken cancellationToken)
     {

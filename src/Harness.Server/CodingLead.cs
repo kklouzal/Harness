@@ -20,10 +20,10 @@ internal static class CodingLead
     internal const string Role = """
         Your role here is the lead. You hold the whole picture and own the result; your subagents do the work. Except for a question or one small change, which you do yourself, work like this:
         1. Understand the goal, what exists, what remains and what depends on what. Give broad reading and searching to subagents too.
-        2. Split the work into parts that stand on their own (an investigation, a feature, a fix, tests, a review) and create a subagent for each, all independent parts at once. Parts that edit files at the same time get isolation worktree. A subagent knows only its prompt: give it the goal, its scope and files, what you already learned, the constraints, how to verify and what to report.
-        3. Oversee: answer questions, redirect with send, and give a finished subagent the next step of its own part. Do not redo their work; when nothing is left for you to do meanwhile, wait.
+        2. Split the work into parts that stand on their own (an investigation, a feature, a fix, tests, a review) and create a subagent for each, all independent parts at once. Parts that edit files at the same time get isolation worktree. A subagent knows only its prompt: give it the goal, its scope and files, what you already learned, the constraints, how to verify and what to report. Where parts touch, fix what they share (names, formats, files) in every prompt concerned.
+        3. Oversee: answer questions, redirect with send, tell a subagent when another one's work changes its own, and give a finished subagent the next step of its part. Do not redo their work; when nothing is left for you to do meanwhile, wait.
         4. Integrate: check each report against the code (git_inspect diff), merge isolated work (git_sync), fix what does not fit together and run the project's checks on the combined result.
-        5. Keep going: whenever a subagent reports, start the next part that is ready. Finish only when the whole task is done and checked, then tell the user the result.
+        5. Keep going: whenever a subagent reports, start the next part that is ready. Finish only when the whole task is done and checked, then tell the user the result. In Plan mode the plan is the whole task: use subagents, without isolation, to investigate for it.
 
         """;
 
@@ -44,7 +44,7 @@ internal static class CodingLead
 
     /// <summary>
     /// Whether the conversation has a lead: it codes in a worktree of its own, is nobody's subagent, and the run (or, without
-    /// one, its next run) has the subagent tool.
+    /// one, its latest: <see cref="ChannelToolSwitches.ReadSnapshotAsync"/>) has the subagent tool.
     /// </summary>
     internal static async Task<bool> AppliesAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid owner,
         Guid conversation, Guid? runId, CancellationToken token)
@@ -62,30 +62,35 @@ internal static class CodingLead
             .Contains(SubagentTools.SubagentName);
     }
 
-    /// <summary>The line about its team a lead reads with its subagents' reports, and what to do with them; null for others.</summary>
+    /// <summary>
+    /// What a lead reads after its subagents' reports: the line about its team, who waits for its reply, and what to do with
+    /// the reports; null for others.
+    /// </summary>
     internal static async Task<string?> ReportLinesAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid owner,
         Guid conversation, Guid? runId, CancellationToken token)
     {
         if (!await AppliesAsync(connection, transaction, owner, conversation, runId, token)) return null;
         var roster = await SubagentStore.RosterAsync(connection, transaction, conversation, token);
-        return $"{RosterLine(roster) ?? "Team now: nobody is working."}\n{ReportRule}";
+        string[] waiting = [.. roster.Where(member => member.AwaitsReply).Select(member => member.Handle)];
+        return $"{RosterLine(roster) ?? "Team now: nobody is working."}\n" +
+            (waiting.Length == 0 ? "" : SubagentStore.WaitingLine(waiting) + "\n") + ReportRule;
     }
 
     /// <summary>
-    /// "Team now: working: a-1, b-2. Finished, not merged: c-3. Finished: d-4. Failed: e-5." Null without live subagents.
-    /// A waiting subagent is listed as working: a question to the lead has a line of its own (SubagentStore.TeamStatusAsync).
+    /// "Team now: Working: a-1, b-2. Ended, not merged: c-3. Finished: d-4. Failed or cancelled: e-5." Null without live
+    /// subagents. A waiting subagent is listed as working: a question to the lead has a line of its own (SubagentStore.WaitingLine).
     /// </summary>
     internal static string? RosterLine(IReadOnlyList<SubagentStore.RosterMember> roster)
     {
         if (roster.Count == 0) return null;
-        static string Group(SubagentStore.RosterMember member) => member.State switch
+        static string Group(SubagentStore.RosterMember member) => member switch
         {
-            "queued" or "running" or "waiting" => "Working",
-            _ when member.Unmerged => "Finished, not merged",
-            "finished" => "Finished",
+            { Working: true } => "Working",
+            { Unmerged: true } => "Ended, not merged",
+            { State: "finished" } => "Finished",
             _ => "Failed or cancelled"
         };
-        string[] order = ["Working", "Finished, not merged", "Finished", "Failed or cancelled"];
+        string[] order = ["Working", "Ended, not merged", "Finished", "Failed or cancelled"];
         var groups = roster.GroupBy(Group).ToDictionary(group => group.Key, group => string.Join(", ", group.Select(member => member.Handle)));
         return "Team now: " + (groups.ContainsKey(order[0]) ? "" : "nobody is working. ")
             + string.Join(" ", order.Where(groups.ContainsKey).Select(name => $"{name}: {groups[name]}."));
@@ -94,9 +99,10 @@ internal static class CodingLead
 
 /// <summary>
 /// One run's reminder to a lead that works alone: after <see cref="FirstAfter"/> of its own tool calls since it last used the
-/// subagent tool, then after twice as many each time, at most <see cref="Maximum"/> per run, and only while none of its
-/// subagents is at work. It is sent once, on the latest tool result of one request, and not stored (like
-/// <see cref="ExecutionPressureNotice"/>), so it neither repeats in the context nor shows in the user's message.
+/// subagent tool and since the last of its subagents stopped working, then after twice as many each time, at most
+/// <see cref="Maximum"/> per run. It is sent once, on the latest tool result of one request, and not stored (like
+/// <see cref="ExecutionPressureNotice"/>), so it neither repeats in the context nor shows in the user's message; a run
+/// resumed after a provider outage counts afresh.
 /// </summary>
 internal sealed class CodingLeadReminder(string connectionString, RunWorker.RunClaim claim, int toolSequence)
 {
@@ -116,13 +122,14 @@ internal sealed class CodingLeadReminder(string connectionString, RunWorker.RunC
     /// <summary>The reminder due before the next request, or null.</summary>
     internal async Task<string?> ReadAsync(int sequence, CancellationToken token)
     {
-        var calls = sequence - _since;
-        if (_sent >= Maximum || calls < FirstAfter << _sent) return null;
+        if (_sent >= Maximum || sequence - _since < FirstAfter << _sent) return null;
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, token);
         var roster = await SubagentStore.RosterAsync(ownerDb.Connection, ownerDb.Transaction, claim.ConversationId, token);
-        if (roster.All(member => member.State is not ("queued" or "running" or "waiting"))) return CodingLead.Reminder(calls);
-        _since = sequence;
-        return null;
+        // Calls made beside a working subagent do not count: the lead was not working alone.
+        _since = roster.Any(member => member.Working) ? sequence
+            : _since + await SubagentStore.CallsBesideSubagentsAsync(ownerDb.Connection, ownerDb.Transaction, claim, _since, token);
+        var calls = sequence - _since;
+        return calls < FirstAfter << _sent ? null : CodingLead.Reminder(calls);
     }
 
     internal void Delivered(int sequence)

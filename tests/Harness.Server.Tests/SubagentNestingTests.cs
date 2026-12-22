@@ -106,7 +106,7 @@ public sealed partial class SubagentStoreTests
                 (await SubagentStore.TeamStatusAsync(f.ConnectionString, f.Parent, false, f.Token))!, f.Token);
             Assert.Null(await TeamLines(f, f.Parent));
             // The author's own post and the reply pushed to it are not digested again.
-            Assert.Null(await TeamLines(f, alphaClaim));
+            Assert.Equal($"You are {alpha.Handle}. Your siblings: {beta.Handle}: Beta part (working).", await TeamLines(f, alphaClaim));
 
             // Reading: new posts once (not one's own), then the latest; a thread by its first post.
             using (var read = JsonDocument.Parse(await Board(f, betaClaim)))

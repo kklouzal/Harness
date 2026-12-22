@@ -204,7 +204,7 @@ public sealed class CodingContractTests
         // The lead's role joins the main agent's block (which CodingOverlay.LoadAsync decides).
         Assert.Equal(CodingOverlay.Block(root).Replace(tail, CodingLead.Role.ReplaceLineEndings("\n") + tail, StringComparison.Ordinal),
             CodingOverlay.Block(root with { Lead = true }));
-        Assert.EndsWith("tell the user the result.\n", CodingLead.Role);
+        Assert.EndsWith("to investigate for it.\n", CodingLead.Role);
         Assert.Equal(open + "Project: Parser. Your workspace root is your parent's git worktree on branch harness/fix-1234abcd, based on main.\n" +
             "Use git_inspect to see status, diffs and history; your parent owns checkpoints and syncing.\nStay on this branch: do not switch " +
             "branches, rewrite or merge into main, or leave a rebase or merge in progress.\n" + tail, CodingOverlay.Block(root with { Child = true }));

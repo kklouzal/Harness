@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Xunit;
 
 namespace Harness.Server.Tests;
@@ -11,7 +12,7 @@ public sealed partial class SubagentStoreTests
     {
         static SubagentStore.RosterMember Member(string handle, string state, bool unmerged = false) => new(handle, state, unmerged);
         Assert.Null(CodingLead.RosterLine([]));
-        Assert.Equal("Team now: Working: a-1, b-2, c-3. Finished, not merged: d-4, g-7. Finished: e-5. Failed or cancelled: f-6.",
+        Assert.Equal("Team now: Working: a-1, b-2, c-3. Ended, not merged: d-4, g-7. Finished: e-5. Failed or cancelled: f-6.",
             CodingLead.RosterLine([Member("a-1", "running"), Member("b-2", "queued"), Member("c-3", "waiting", true), Member("d-4", "finished", true),
                 Member("e-5", "finished"), Member("f-6", "failed"), Member("g-7", "cancelled", true)]));
         Assert.Equal("Team now: nobody is working. Finished: e-5.", CodingLead.RosterLine([Member("e-5", "finished")]));
@@ -57,7 +58,7 @@ public sealed partial class SubagentStoreTests
         var input = (string)(await f.Scalar("SELECT content FROM messages WHERE run_id=@r AND role='user'", ("r", next.Id)))!;
         Assert.Contains("The parser is fixed.", input, StringComparison.Ordinal);
         Assert.EndsWith($"Handle relevant events together; do not merely acknowledge them.\nTeam now: Working: {shared.Handle}. " +
-            $"Finished, not merged: {isolated.Handle}.\n{CodingLead.ReportRule}", input, StringComparison.Ordinal);
+            $"Ended, not merged: {isolated.Handle}.\n{CodingLead.ReportRule}", input, StringComparison.Ordinal);
         // That run's status does not repeat them.
         f.Parent = f.Parent with { Id = next.Id };
         await f.Execute("UPDATE runs SET status='running',started_at=clock_timestamp() WHERE id=@run");
@@ -72,12 +73,48 @@ public sealed partial class SubagentStoreTests
         }
         var boundary = (string)(await f.Scalar(
             "SELECT content FROM messages WHERE run_id=@run AND content LIKE '%Surveyed.%' ORDER BY run_sequence DESC LIMIT 1"))!;
-        Assert.EndsWith($"\nTeam now: nobody is working. Finished, not merged: {isolated.Handle}. Finished: {shared.Handle}.\n{CodingLead.ReportRule}",
+        Assert.EndsWith($"\nTeam now: nobody is working. Ended, not merged: {isolated.Handle}. Finished: {shared.Handle}.\n{CodingLead.ReportRule}",
             boundary, StringComparison.Ordinal);
 
         // The user's next turn starts with the rule again.
         await f.NextParentRun();
         Assert.StartsWith($"{CodingLead.TurnRule}\nTeam now: nobody is working.", await Lines(), StringComparison.Ordinal);
+    });
+
+    // A subagent's status names its siblings, and reading the board or missing a handle lists them as they are then: siblings
+    // are created one after the other, so the first one's status is written before the others exist.
+    [PostgreSqlFact]
+    public Task ASubagentKnowsItsSiblings() => WithSettings("max_depth=2", async f =>
+    {
+        static string[]? Siblings(string receipt)
+        {
+            using var document = JsonDocument.Parse(receipt);
+            return document.RootElement.TryGetProperty("siblings", out var siblings) ? [.. siblings.EnumerateArray().Select(item => item.GetString()!)] : null;
+        }
+        var alpha = await f.Create("Alpha part");
+        var alphaClaim = await f.Running(alpha);
+        Assert.Null(await TeamLines(f, alphaClaim));
+        Assert.Null(Siblings(await Board(f, alphaClaim)));
+
+        var beta = await f.Create("Beta part");
+        var gamma = await f.Create("Gamma part");
+        await f.Complete(beta, "Done.");
+        // Those at work first; the parent, and a sibling's own subagents, are not siblings.
+        await f.Running(gamma);
+        var gammaClaim = Below(f.Parent, gamma, delegates: true);
+        var leaf = await SubagentTestSupport.CreateAndStartAsync(f.Store, f.Configuration, f.ConnectionString, gammaClaim, await f.Tool(gammaClaim),
+            "Leaf part", "Check one file.", f.Token);
+        string[] expected = [$"{gamma.Handle}: Gamma part (working)", $"{beta.Handle}: Beta part (finished)"];
+        Assert.Equal($"You are {alpha.Handle}. Your siblings: {string.Join("; ", expected)}.", await TeamLines(f, alphaClaim));
+        Assert.Equal(expected, Siblings(await Board(f, alphaClaim)));
+        Assert.Equal(expected, Siblings(await f.Send(alphaClaim, "gamma", "The schema moved.")));
+        Assert.Null(Siblings(await f.Send(alphaClaim, gamma.Handle, "The schema moved.")));
+        // The parent has its own list; a member without siblings has none.
+        Assert.Null(Siblings(await Board(f, f.Parent)));
+        Assert.Null(await TeamLines(f, Below(gammaClaim, new(leaf.RunId, leaf.ConversationId, leaf.Handle))));
+
+        await f.Execute("UPDATE team_members SET retired_at=clock_timestamp() WHERE handle=@h", ("h", beta.Handle));
+        Assert.Equal(expected[..1], Siblings(await Board(f, alphaClaim)));
     });
 
     [PostgreSqlFact]
@@ -118,5 +155,53 @@ public sealed partial class SubagentStoreTests
         await f.Complete(child, "Done.");
         Assert.Null(await reminder.ReadAsync(2 * first + 9, f.Token));
         Assert.NotNull(await reminder.ReadAsync(2 * first + 10, f.Token));
+
+        // The calls made beside a subagent that has ended by then do not count either.
+        async Task<int> Calls(int count)
+        {
+            for (var index = 0; index < count; index++) await f.Tool(f.Parent, ExecTool.Name);
+            return (int)(await f.Scalar("SELECT max(sequence) FROM tool_executions WHERE run_id=@run"))!;
+        }
+        child = await f.Create("Second part");
+        reminder = new(f.ConnectionString, f.Parent, await Calls(0));
+        await Calls(10);
+        await f.Complete(child, "Done.");
+        Assert.Null(await reminder.ReadAsync(await Calls(first - 1), f.Token));
+        Assert.Equal(CodingLead.Reminder(first), await reminder.ReadAsync(await Calls(1), f.Token));
+    });
+
+    [PostgreSqlFact]
+    public Task ReportsNameASubagentThatWaitsForTheLeadsReply() => WithWorktrees(async (f, rig) =>
+    {
+        var asking = await f.Create("Schema");
+        var member = await f.Running(asking);
+        await f.Send(member, "parent", "Which schema?");
+        await f.Wait(member);
+        await f.Complete(asking, "Waiting.");
+        var other = await f.Create("Survey");
+        await f.Complete(other, "Surveyed.");
+        await f.Execute("UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id=@run");
+        var next = (await f.Activate(f.Parent.ConversationId))!;
+        Assert.EndsWith($"\nTeam now: Working: {asking.Handle}. Finished: {other.Handle}.\n" +
+            $"Team: waiting for your reply: {asking.Handle} (answer with subagent send).\n{CodingLead.ReportRule}",
+            (string)(await f.Scalar("SELECT content FROM messages WHERE run_id=@r AND role='user'", ("r", next.Id)))!, StringComparison.Ordinal);
+    });
+
+    [PostgreSqlFact]
+    public Task ALongTeamLineKeepsTheSubagentsAtWork() => WithStore(async f =>
+    {
+        var ended = new List<string>();
+        for (var index = 0; index < SubagentStore.MaximumListed; index++)
+        {
+            var child = await f.Create($"Part {index}");
+            await f.Complete(child, "Done.");
+            ended.Add(child.Handle);
+        }
+        await f.NextParentRun(); // A run creates at most 32.
+        var working = await f.Create("Last part");
+        await using var connection = await f.Open();
+        var roster = await SubagentStore.RosterAsync(connection, null, f.Parent.ConversationId, f.Token);
+        Assert.Equal([.. ended.Skip(1), working.Handle], roster.Select(member => member.Handle));
+        Assert.True(roster[^1].Working);
     });
 }

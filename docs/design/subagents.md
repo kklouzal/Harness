@@ -103,9 +103,14 @@ handles) and siblings (handles; authority: the run that authorized the sender's 
 parent's conversation). Anyone else is refused per recipient (`not_sent`) and pointed at the board. `team board` posts to
 the whole team (numbered); a reply (`to: "#n"`) is also delivered to the post's author as an agent message, without a wake
 unless `wake: true`. Posts are never pushed otherwise: an agent's next status frame carries one line per new post (at most
-8, then a count), the children waiting for its reply, a coding lead's rule and team line ([below](#the-lead-of-a-coding-conversation)), and the team's token use when a budget is set
-(`SubagentStore.TeamStatusAsync`, appended to the frame that is recorded with the run's input; the read position advances
+8, then a count), the children waiting for its reply, a coding lead's rule and team line
+([below](#the-lead-of-a-coding-conversation)), a member's own handle and its siblings, and the team's token use when a budget
+is set (`SubagentStore.TeamStatusAsync`, appended to the frame that is recorded with the run's input; the read position advances
 only once the frame is recorded). Several pending items reach an agent in one delivery (the scheduler's batch).
+
+**Siblings.** A member cannot learn its siblings from its prompt, because a handle exists only once its member does. Its status
+names them, and `team board` without a message and a `team send` that missed a handle return them as they are then
+(`SiblingsAsync`), which covers those created after the status was written.
 
 **Budgets.** Messages and posts per root turn (team-wide) and per member run are checked under the team lock before
 anything is written. The token budget sums the input and output tokens of the team's member runs created since the root's

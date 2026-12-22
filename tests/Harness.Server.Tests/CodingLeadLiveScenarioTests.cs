@@ -8,14 +8,45 @@ namespace Harness.Server.Tests;
 
 /// <summary>
 /// Does the main agent of a coding conversation lead (docs/coding.md#the-main-agent-leads) when nobody tells it to? The
-/// requests here name the work and never subagents. <see cref="AListOfIndependentItems"/> is work to split;
-/// <see cref="OneSmallChange"/> is work the lead should do itself. Both check the resulting files; how the work was done is
-/// recorded, not asserted, because it is the measurement: subagents created, how many with a worktree of their own, the most
-/// at work at once, the main agent's own calls and edits, merges, time and tokens. Opt-in like
+/// requests here name the work and never subagents. <see cref="AListOfIndependentItems"/> is work to split,
+/// <see cref="ComplaintsWithACommonCause"/> work whose parts touch, and <see cref="OneSmallChange"/> work the lead should do
+/// itself. They check the resulting files; how the work was done is recorded, not asserted, because it is the measurement:
+/// subagents created, how many with a worktree of their own, the most at work at once, the main agent's own calls and edits,
+/// merges, messages, files that more than one agent changed, time and tokens. Opt-in like
 /// <see cref="SubagentWorktreeLiveScenarioTests"/>, whose runtime it uses.
 /// </summary>
 public sealed class CodingLeadLiveScenarioTests(ITestOutputHelper output)
 {
+    // Three complaints about three modules, each with a fault of its own, and one fault in the helper all three use.
+    private static readonly Dictionary<string, string> Complaints = new()
+    {
+        ["README.md"] = "# ledger\n\nA small bookkeeping library. `ledger/` is the package, `tests/` its unittest suite\n(`python3 -m unittest discover -s tests`). Standard library only.\n",
+        ["ISSUES.md"] = """
+            # Open issues
+
+            1. Monthly total (`ledger/report.py`): a refund (negative cents) raises the total instead of lowering it. Another user says the
+               total for January is too low although every entry is in the ledger.
+            2. Export (`ledger/export.py`): a memo with a comma shifts the columns in the spreadsheet. The March export also has fewer lines
+               than the month has entries.
+            3. Budget (`ledger/budget.py`): a month that meets its limit exactly is reported as over budget, and a large purchase at the end
+               of May did not count.
+
+            Every fix needs a test under `tests/`.
+
+            """,
+        ["ledger/__init__.py"] = "from ledger.entry import Entry\n\n__all__ = [\"Entry\"]\n",
+        ["ledger/entry.py"] = "from dataclasses import dataclass\n\n\n@dataclass(frozen=True)\nclass Entry:\n    date: str  # \"YYYY-MM-DD\"\n    cents: int\n    memo: str = \"\"\n",
+        ["ledger/months.py"] = "def bounds(month):\n    \"\"\"The first and last date of a month \"YYYY-MM\".\"\"\"\n    return month + \"-01\", month + \"-30\"\n\n\n" +
+            "def entries_in(entries, month):\n    first, last = bounds(month)\n    return [entry for entry in entries if first <= entry.date <= last]\n",
+        ["ledger/report.py"] = "from ledger.months import entries_in\n\n\ndef monthly_total(entries, month):\n    return sum(abs(entry.cents) for entry in entries_in(entries, month))\n",
+        ["ledger/export.py"] = "from ledger.months import entries_in\n\n\ndef export_month(path, entries, month):\n    \"\"\"Writes the month's entries as CSV lines: date, cents, memo.\"\"\"\n" +
+            "    with open(path, \"w\", encoding=\"utf-8\") as file:\n        for entry in entries_in(entries, month):\n            file.write(f\"{entry.date},{entry.cents},{entry.memo}\\n\")\n",
+        ["ledger/budget.py"] = "from ledger.months import entries_in\n\n\ndef over_budget(entries, month, limit):\n    \"\"\"Whether the month's spending is above the limit (cents).\"\"\"\n" +
+            "    return sum(entry.cents for entry in entries_in(entries, month)) >= limit\n",
+        ["tests/__init__.py"] = "",
+        ["tests/test_entry.py"] = "import unittest\n\nfrom ledger import Entry\n\n\nclass EntryTests(unittest.TestCase):\n    def test_defaults(self):\n        self.assertEqual(Entry(\"2026-01-02\", 5).memo, \"\")\n",
+    };
+
     private static readonly Dictionary<string, string> Project = new()
     {
         ["README.md"] = "# ledger\n\nA small bookkeeping library. `ledger/` is the package, `tests/` its unittest suite\n(`python3 -m unittest discover -s tests`). Standard library only.\n",
@@ -44,6 +75,25 @@ public sealed class CodingLeadLiveScenarioTests(ITestOutputHelper output)
         ["tests/__init__.py"] = "",
         ["tests/test_entry.py"] = "import unittest\n\nfrom ledger import Entry\n\n\nclass EntryTests(unittest.TestCase):\n    def test_defaults(self):\n        self.assertEqual(Entry(\"2026-01-02\", 5).memo, \"\")\n",
     };
+
+    private const string ComplaintsCheck = """
+        import csv, os, sys, tempfile
+        sys.path.insert(0, sys.argv[1])
+        from ledger import Entry
+        from ledger.report import monthly_total
+        from ledger.export import export_month
+        from ledger.budget import over_budget
+        failed = []
+        if monthly_total([Entry("2026-01-05", 1000), Entry("2026-01-06", -300)], "2026-01") != 700: failed.append("refund")
+        if monthly_total([Entry("2026-01-31", 1000), Entry("2026-02-01", 5)], "2026-01") != 1000: failed.append("total on the 31st")
+        path = os.path.join(tempfile.mkdtemp(), "out.csv")
+        export_month(path, [Entry("2026-03-01", 5, "a, b"), Entry("2026-03-31", 6, "c")], "2026-03")
+        with open(path, newline="", encoding="utf-8") as file: rows = [row for row in csv.reader(file) if row and row[0][:4] == "2026"]
+        if [row[:1] + row[1:] for row in rows] != [["2026-03-01", "5", "a, b"], ["2026-03-31", "6", "c"]]: failed.append(f"export {rows}")
+        if over_budget([Entry("2026-05-02", 100)], "2026-05", 100): failed.append("limit met")
+        if not over_budget([Entry("2026-05-31", 101)], "2026-05", 100): failed.append("budget on the 31st")
+        print("; ".join(failed) or "all correct")
+        """;
 
     private const string Check = """
         import os, sys, tempfile
@@ -81,23 +131,29 @@ public sealed class CodingLeadLiveScenarioTests(ITestOutputHelper output)
         """;
 
     [Fact]
-    public Task AListOfIndependentItems() => RunAsync("list",
-        "Please do everything in TODO.md. When you are done all tests must pass, including the new ones.", async root =>
-        {
-            var script = Path.Combine(Path.GetTempPath(), $"ledger-check-{Guid.NewGuid():N}.py");
-            await File.WriteAllTextAsync(script, Check, TestContext.Current.CancellationToken);
-            try
-            {
-                var written = Directory.GetFiles(Path.Combine(root, "tests"), "test_*.py").Length - 1;
-                var own = await PythonAsync(root, "-m", "unittest", "discover", "-s", "tests", "-t", ".");
-                var hidden = await PythonAsync(root, script, root);
-                return $"{hidden}; its own suite {(own.EndsWith("OK", StringComparison.Ordinal) ? "passes" : "fails")}, {written} new test files";
-            }
-            finally { File.Delete(script); }
-        });
+    public Task AListOfIndependentItems() => RunAsync("list", Project,
+        "Please do everything in TODO.md. When you are done all tests must pass, including the new ones.", root => CheckAsync(root, Check));
 
     [Fact]
-    public Task OneSmallChange() => RunAsync("small", "In ledger/entry.py, give memo the default \"(none)\" and adjust the test for it.", async root =>
+    public Task ComplaintsWithACommonCause() => RunAsync("complaints", Complaints,
+        "Please resolve all issues in ISSUES.md. When you are done all tests must pass, including the new ones.", root => CheckAsync(root, ComplaintsCheck));
+
+    private static async Task<string> CheckAsync(string root, string check)
+    {
+        var script = Path.Combine(Path.GetTempPath(), $"ledger-check-{Guid.NewGuid():N}.py");
+        await File.WriteAllTextAsync(script, check, TestContext.Current.CancellationToken);
+        try
+        {
+            var written = Directory.GetFiles(Path.Combine(root, "tests"), "test_*.py").Length - 1;
+            var own = await PythonAsync(root, "-m", "unittest", "discover", "-s", "tests", "-t", ".");
+            var hidden = await PythonAsync(root, script, root);
+            return $"{hidden}; its own suite {(own.EndsWith("OK", StringComparison.Ordinal) ? "passes" : "fails")}, {written} new test files";
+        }
+        finally { File.Delete(script); }
+    }
+
+    [Fact]
+    public Task OneSmallChange() => RunAsync("small", Project, "In ledger/entry.py, give memo the default \"(none)\" and adjust the test for it.", async root =>
     {
         var own = await PythonAsync(root, "-m", "unittest", "discover", "-s", "tests", "-t", ".");
         return (File.ReadAllText(Path.Combine(root, "ledger/entry.py")).Contains("\"(none)\"", StringComparison.Ordinal) ? "changed" : "NOT changed")
@@ -118,7 +174,7 @@ public sealed class CodingLeadLiveScenarioTests(ITestOutputHelper output)
         return ((await output) + (await error)).Trim();
     }
 
-    private async Task RunAsync(string name, string request, Func<string, Task<string>> verify)
+    private async Task RunAsync(string name, IReadOnlyDictionary<string, string> files, string request, Func<string, Task<string>> verify)
     {
         var live = LiveProvider.Require();
         Assert.SkipWhen(!OperatingSystem.IsLinux() || !File.Exists(ExecSandbox.GitExecutable), "Sandboxed git needs Linux Landlock and /usr/bin/git.");
@@ -152,7 +208,7 @@ public sealed class CodingLeadLiveScenarioTests(ITestOutputHelper output)
             await live.RegisterAsync(client, token);
             var agent = (await PostgresTestSupport.CreateConversation(client)).AgentId;
             var seed = Path.Combine(workspaces.EnsureAgentWorkspace(owner.Id, agent), "seed");
-            foreach (var (path, content) in Project)
+            foreach (var (path, content) in files)
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(seed, path))!);
                 await File.WriteAllTextAsync(Path.Combine(seed, path), content, token);
@@ -183,15 +239,25 @@ public sealed class CodingLeadLiveScenarioTests(ITestOutputHelper output)
                     (SELECT count(*) FROM runs WHERE conversation_id=@root), (SELECT COALESCE(sum(prompt_tokens),0) FROM runs),
                     (SELECT COALESCE(sum(completion_tokens),0) FROM runs),
                     (SELECT string_agg(provider_tool_name || COALESCE(':' || (arguments->>'action'),'') || CASE WHEN status='succeeded' THEN '' ELSE '!' END, ' ' ORDER BY requested_at,sequence) FROM calls),
-                    (SELECT string_agg(DISTINCT status || COALESCE(' (' || error || ')',''), ', ') FROM runs WHERE status<>'succeeded')
+                    (SELECT string_agg(DISTINCT status || COALESCE(' (' || error || ')',''), ', ') FROM runs WHERE status<>'succeeded'),
+                    (SELECT count(*) FROM team_messages WHERE kind='message' AND sender_conversation_id=@root),
+                    (SELECT count(*) FROM team_messages WHERE kind='message' AND sender_conversation_id<>@root),
+                    (SELECT count(*) FROM team_messages WHERE kind='post'),
+                    (SELECT count(*) FROM (SELECT te.provider_arguments_json::jsonb->>'path' FROM tool_executions te
+                        WHERE te.provider_tool_name IN ('file_edit','file_create') AND te.status='succeeded' AND te.provider_arguments_json IS JSON OBJECT
+                        GROUP BY 1 HAVING count(DISTINCT te.conversation_id)>1) shared),
+                    (SELECT string_agg(sender.handle || ': ' || left(message.body,300), E'\n    message ' ORDER BY message.created_at)
+                        FROM team_messages message JOIN team_members sender ON sender.conversation_id=message.sender_conversation_id WHERE message.kind<>'task')
                 """, read);
             measured.Parameters.AddWithValue("root", root.ConversationId);
             await using var reader = await measured.ExecuteReaderAsync(token);
             await reader.ReadAsync(token);
             SubagentLiveScenarioTests.Record(output, $"LEAD {name}: subagents {reader.GetInt64(0)} (worktree {reader.GetInt64(1)}, at once {reader.GetInt64(2)}), " +
                 $"main agent: calls {reader.GetInt64(3)}, edits {reader.GetInt64(4)}, merges {reader.GetInt64(5)}, runs {reader.GetInt64(6)}; " +
+                $"messages: lead {reader.GetInt64(11)}, subagents {reader.GetInt64(12)}, board {reader.GetInt64(13)}; files changed by several {reader.GetInt64(14)}; " +
                 $"{(DateTime.UtcNow - started).TotalSeconds:F0} s{(finished ? "" : " (NOT FINISHED)")}, prompt {reader.GetInt64(7)}, completion {reader.GetInt64(8)}; result: {outcome}" +
-                $"\n    [{(reader.IsDBNull(9) ? "" : reader.GetString(9))}]{(reader.IsDBNull(10) ? "" : "\n    not succeeded: " + TextBounds.Truncate(reader.GetString(10), 400))}");
+                $"\n    [{(reader.IsDBNull(9) ? "" : reader.GetString(9))}]{(reader.IsDBNull(10) ? "" : "\n    not succeeded: " + TextBounds.Truncate(reader.GetString(10), 400))}" +
+                (reader.IsDBNull(15) ? "" : "\n    message " + reader.GetString(15)));
         }
         finally
         {
