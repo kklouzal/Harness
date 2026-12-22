@@ -325,8 +325,10 @@ internal sealed class ExecJobWorker(
         {
             status = "cancelled"; error = "Background command was cancelled.";
         }
-        catch (HttpRequestException)
+        catch (Exception exception) when (dispatched && exception is HttpRequestException or IOException
+            or OperationCanceledException or ObjectDisposedException)
         {
+            // The connection broke, or this server dropped it because the environment is ending.
             status = "interrupted";
             error = $"Execution runtime connection lost at {DateTimeOffset.UtcNow:O}; command completion is unknown. " +
                 "No automatic replay. Inspect the process and logs before explicitly restarting it.";

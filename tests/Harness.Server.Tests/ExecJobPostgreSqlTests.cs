@@ -413,6 +413,35 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
         finally { await DeleteSchedulingFixtures(fixture); }
     }
 
+    // Only a job that was handed to the environment can have been running when its connection broke.
+    [PostgreSqlTheory]
+    [InlineData(true, "interrupted", "command completion is unknown")]
+    [InlineData(false, "execution_failed", "Kubernetes")]
+    public async Task ABrokenConnectionLeavesTheOutcomeUnknownOnlyOnceTheJobWasDispatched(bool dispatched, string status, string error)
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var workspace = Workspace(fixture);
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            using var cancellations = new ExecJobCancellationCoordinator();
+            using var wake = new ExecJobWakeSignal();
+            // A stopping environment closes its connection, which cancels the request on it.
+            var runtime = new TestExecRuntime(workspace, connectionFailure: new TaskCanceledException());
+            using var worker = Worker(fixture, workspace, wake, cancellations, broadcaster, runtime: runtime,
+                owners: new TestOwnerRuntimes(runtime)
+                {
+                    AcquireFailure = dispatched ? null : new HttpRequestException("The Kubernetes API is unreachable.")
+                });
+            var job = await InsertJob(fixture, "printf unused");
+            await worker.RunAsync((await worker.ClaimAsync())!, TestContext.Current.CancellationToken);
+
+            Assert.Equal(status, (await ReadJob(fixture.ConnectionString, job)).Status);
+            Assert.Contains(error, await Scalar<string>(fixture.ConnectionString, "SELECT error FROM exec_jobs WHERE id=@id", job), StringComparison.Ordinal);
+        }
+        finally { await DeleteSchedulingFixtures(fixture); }
+    }
+
     private static async Task PersistFixtureFence(Fixture fixture, Guid job, ExecFileFence fence)
     {
         await using var connection = new NpgsqlConnection(fixture.ConnectionString);
@@ -1608,7 +1637,8 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
     private sealed class TestExecRuntime(
         WorkspaceSettings workspaces,
         Func<Task<RuntimeLifecycleSnapshot?>>? lifecycle = null,
-        Func<CancellationToken, Task<ExecFileResult>>? fileExecution = null) : IExecRuntime
+        Func<CancellationToken, Task<ExecFileResult>>? fileExecution = null,
+        Exception? connectionFailure = null) : IExecRuntime
     {
         private readonly TrackedFileExecutionRegistry _files = new(Guid.NewGuid());
         internal ExecFileRuntimeState FileState => _files.State();
@@ -1619,7 +1649,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
             _files.CancelAndJoinAsync(fence, id, token);
         public Task<ExecFileResult> ExecuteBackgroundAsync(ExecRootDescriptor root, Guid id, ExecFileFence fence, string command,
             string stdoutPath, string stderrPath, TimeSpan? timeout, CancellationToken token) =>
-            _files.DispatchAsync(fence, id, (owner, lifetime) => fileExecution?.Invoke(lifetime)
+            connectionFailure is not null ? Task.FromException<ExecFileResult>(connectionFailure) : _files.DispatchAsync(fence, id, (owner, lifetime) => fileExecution?.Invoke(lifetime)
                 ?? ExecFileExecution.ExecuteAsync(command, workspaces.EnsureAgentWorkspace(root.OwnerUserId, root.AgentId), stdoutPath, stderrPath,
                     timeout, lifetime, false, owner), CancellationToken.None).WaitAsync(token);
         public Task<RuntimeLifecycleSnapshot?> GetLifecycleAsync(CancellationToken cancellationToken) =>
