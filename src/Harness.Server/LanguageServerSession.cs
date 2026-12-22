@@ -177,10 +177,12 @@ internal sealed class LanguageSession
             survivors = _instances.Where(item => item != instance).ToList();
             _instances = [];
         }
+        // Read first: the stop below replaces what ended the server with its own signal, and disposes the process.
+        var description = instance.ExitDescription();
         // The ended instance is stopped too: a protocol violation leaves its process running
         // (and unread), and an exited one still owns its pipes and process group.
         var stops = Task.WhenAll(StopInstancesAsync(survivors), instance.ShutdownAsync(TimeSpan.Zero));
-        RecordCrash($"{instance.Spec.Id} exited ({instance.ExitDescription()})");
+        RecordCrash($"{instance.Spec.Id} exited ({description})");
         _ = RecordStopOutcomeAsync(stops);
     }
 
@@ -330,16 +332,16 @@ internal sealed class LanguageSession
     internal async Task<(IReadOnlyList<LanguageDiagnostic> Diagnostics, bool Complete)> UpdateAndWaitAsync(
         string path, string text, DateTimeOffset deadline, CancellationToken cancellationToken)
     {
-        var synchronized = await SynchronizeAsync(path, text, closeLeastRecentlyUsed: true, cancellationToken);
+        var synchronized = await SynchronizeAsync(path, text, cancellationToken);
         var key = LanguageUri.Key(synchronized.Uri);
         var results = await Task.WhenAll(synchronized.Instances.Select(instance =>
             instance.WaitForDiagnosticsAsync(synchronized.Uri, key, synchronized.Version, text, deadline, cancellationToken)));
         return (Merge(results.Select(result => result.Diagnostics)), results.All(result => result.Complete));
     }
 
-    // Brings every server's copy of the document to this text (a new version when it changed).
-    private async Task<Synchronized> SynchronizeAsync(string path, string text, bool closeLeastRecentlyUsed,
-        CancellationToken cancellationToken)
+    // Brings every server's copy of the document to this text (a new version when it changed), and closes the
+    // least recently used documents above the bound.
+    private async Task<Synchronized> SynchronizeAsync(string path, string text, CancellationToken cancellationToken)
     {
         var languageId = Pack.Manifest.LanguageIdFor(Path.GetFileName(path))
             ?? throw new LanguageOperationException(LanguageStatus.Unsupported, $"Language pack {Pack.Id} does not handle {path}.");
@@ -362,7 +364,7 @@ internal sealed class LanguageSession
             }
             foreach (var instance in synchronized.Instances)
                 await instance.SynchronizeAsync(synchronized.Uri, languageId, synchronized.Version, text, cancellationToken);
-            if (closeLeastRecentlyUsed) await CloseLeastRecentlyUsedAsync(synchronized.Instances, cancellationToken);
+            await CloseLeastRecentlyUsedAsync(synchronized.Instances, cancellationToken);
             return synchronized;
         }
         finally
@@ -429,7 +431,7 @@ internal sealed class LanguageSession
         CancellationToken cancellationToken)
     {
         if (request.Action != "symbols" || request.Query is null)
-            await SynchronizeAsync(request.Path, text, closeLeastRecentlyUsed: false, cancellationToken);
+            await SynchronizeAsync(request.Path, text, cancellationToken);
         LanguageServerInstance primary;
         lock (_gate)
             primary = _instances.FirstOrDefault(instance => instance.Primary)
@@ -761,11 +763,12 @@ internal sealed class LanguageServerInstance
         lock (_gate) return Analysed(key, version);
     }
 
-    // Push servers: a publication for this version, or (when they publish no versions) any
-    // publication after the change was sent. Pull servers are asked on every wait instead.
+    // Push servers: a publication after the change was sent, for this version when they publish versions (a
+    // reopened document starts again at 1, so a late one of its earlier life can name a higher version).
+    // Pull servers are asked on every wait instead.
     private bool Analysed(string key, int version) =>
         _published.TryGetValue(key, out var published) && _sent.TryGetValue(key, out var sent) && sent.Version == version
-        && (published.Version is { } publishedVersion ? publishedVersion >= version : published.Sequence > sent.Sequence);
+        && published.Sequence > sent.Sequence && !(published.Version < version);
 
     internal async Task<(IReadOnlyList<LanguageDiagnostic> Diagnostics, bool Complete)> WaitForDiagnosticsAsync(
         string uri, string key, int version, string text, DateTimeOffset deadline, CancellationToken cancellationToken)

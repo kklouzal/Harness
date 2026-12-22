@@ -92,6 +92,8 @@ public sealed class RemoteStorageValidationTests
     [InlineData("255.255.255.255")]
     [InlineData("224.0.0.1")]
     [InlineData("12345")]
+    [InlineData("0xc0a80105")]
+    [InlineData("192.168.1.0x5")]
     [InlineData("::")]
     [InlineData("ff02::1")]
     [InlineData("fe80::1%eth0")]

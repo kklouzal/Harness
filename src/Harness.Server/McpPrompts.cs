@@ -20,7 +20,7 @@ internal static partial class McpPromptDefinitions
     private const int HashCharacters = 6;
 
     // key=value needs a token-like key; MCP leaves argument names free-form.
-    [GeneratedRegex("^[A-Za-z0-9_.-]{1,64}$", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("^[A-Za-z0-9_.-]{1,64}\\z", RegexOptions.CultureInvariant)]
     private static partial Regex ArgumentNamePattern();
 
     internal static bool ValidName(string? name) => McpText.IsName(name, MaxNameLength);

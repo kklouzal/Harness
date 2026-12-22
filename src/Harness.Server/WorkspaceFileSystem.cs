@@ -1,5 +1,7 @@
+using System.Buffers;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Text;
 using Harness.Storage;
 using Microsoft.Win32.SafeHandles;
 
@@ -182,8 +184,44 @@ internal static class WorkspaceFileSystem
     private static void ValidateEntryName(string name)
     {
         if (name is "" or "." or ".." || name.Contains(Path.DirectorySeparatorChar)
-            || !TextBounds.IsPersistable(name))
+            || name.Contains('\0'))
             throw new IOException("Workspace entry name is invalid.");
+    }
+
+    // A Linux file name is bytes, and one that is not UTF-8 is legal (an archive with legacy names, or a name chosen to be
+    // awkward). .NET turns such bytes into U+FFFD, which names nothing, so a walk would take the entry for a removed one: a
+    // tree would never be empty enough to delete, an import would lose the file, and a planted hard link would be passed
+    // over. EnumerateEntryNames therefore keeps each byte that does not decode as one unpaired surrogate (U+DC80-U+DCFF for
+    // 0x80-0xFF, which UTF-8 never decodes to), and NativeName turns it back. A path from outside never holds one
+    // (NormalizeRelativePath), and a name shown or stored goes through TextBounds. GitEngine keeps the paths it hands back
+    // to git the same way.
+    internal static string EntryName(ReadOnlySpan<byte> name)
+    {
+        var text = new StringBuilder(name.Length);
+        while (!name.IsEmpty)
+        {
+            if (Rune.DecodeFromUtf8(name, out var rune, out var consumed) == OperationStatus.Done) text.Append(rune);
+            else foreach (var value in name[..consumed]) text.Append((char)(0xDC00 | value));
+            name = name[consumed..];
+        }
+        return text.ToString();
+    }
+
+    // The bytes of an entry name or relative path, with at least one NUL after them.
+    internal static byte[] NativeName(string name)
+    {
+        // An escaped byte counts as U+FFFD's three here, so the array is never too short; what is left over stays NUL.
+        var bytes = new byte[Encoding.UTF8.GetByteCount(name) + 1];
+        var length = 0;
+        for (var index = 0; index < name.Length;)
+        {
+            if (Rune.DecodeFromUtf16(name.AsSpan(index), out var rune, out var consumed) == OperationStatus.Done && rune.Value != 0)
+                length += rune.EncodeToUtf8(bytes.AsSpan(length));
+            else if (name[index] is >= '\uDC80' and <= '\uDCFF') bytes[length++] = (byte)name[index];
+            else throw new IOException("Workspace entry name is invalid.");
+            index += consumed;
+        }
+        return bytes;
     }
 
     internal static DirectoryHandle OpenParent(
@@ -640,10 +678,42 @@ internal static class WorkspaceFileSystem
 
         // The caller keeps this descriptor alive through lazy enumeration. The
         // kernel fd link names the pinned directory even if its public path moves.
+        // Names that are not UTF-8 keep their bytes (EntryName).
         internal IEnumerable<string> EnumerateEntryNames()
         {
-            foreach (var entry in Directory.EnumerateFileSystemEntries(DescriptorPath(_handle)))
-                yield return Path.GetFileName(entry);
+            var stream = OpenDirectoryStream(DescriptorPath(_handle));
+            if (stream == 0)
+            {
+                var error = Marshal.GetLastPInvokeError();
+                throw error == ErrorPermissionDenied
+                    ? new UnauthorizedAccessException("A workspace directory cannot be listed: its mode refuses reading.")
+                    : NativeIOException("Could not list a workspace directory", error);
+            }
+            try
+            {
+                while (true)
+                {
+                    var entry = ReadDirectoryStream(stream);
+                    if (entry == 0)
+                    {
+                        var error = Marshal.GetLastPInvokeError();
+                        if (error != 0) throw NativeIOException("Could not list a workspace directory", error);
+                        yield break;
+                    }
+                    if (ListedName(entry) is { } name) yield return name;
+                }
+            }
+            finally { _ = CloseDirectoryStream(stream); }
+        }
+
+        // struct dirent on every 64-bit Linux: d_reclen (u16) at 16, d_name (NUL-terminated) at 19. Null for "." and "..".
+        private static string? ListedName(nint entry)
+        {
+            const int recordLengthOffset = 16, nameOffset = 19;
+            var bytes = new byte[(ushort)Marshal.ReadInt16(entry, recordLengthOffset) - nameOffset];
+            Marshal.Copy(entry + nameOffset, bytes, 0, bytes.Length);
+            var name = bytes.AsSpan(0, bytes.AsSpan().IndexOf((byte)0));
+            return name.SequenceEqual("."u8) || name.SequenceEqual(".."u8) ? null : EntryName(name);
         }
 
         // statx relative to this descriptor with AT_SYMLINK_NOFOLLOW: a link reports itself.
@@ -687,11 +757,12 @@ internal static class WorkspaceFileSystem
             if (depth > MaximumTreeDepth) throw new IOException("Directory tree exceeds the supported depth.");
             using (var child = OpenExistingDirectory(name))
             {
-                var names = child.EnumerateEntryNames().ToArray();
-                // Unlinking an entry requires write+execute on its directory, not on the entry, so a
-                // read-only directory (0555, or 0500) refuses its own children. Grant ourselves write
-                // on the pinned directory before deleting its contents. The fd is already pinned to
-                // this real directory (opened O_NOFOLLOW), so this never follows a symlink.
+                // Listing a directory requires read on it, and unlinking an entry write+execute on its
+                // directory, not on the entry, so an unreadable directory (0000, 0311) hides its children
+                // and a read-only one (0555, 0500) refuses to lose them. Grant ourselves both on the pinned
+                // directory before deleting its contents. The fd is already pinned to this real directory
+                // (opened O_NOFOLLOW), so this never follows a symlink.
+                var names = child.OwnedEntryNames();
                 if (names.Length > 0) child.EnsureOwnerTraversable();
                 foreach (var entry in names)
                     child.DeleteTree(entry, depth + 1);
@@ -729,14 +800,23 @@ internal static class WorkspaceFileSystem
             }
         }
 
-        // Adds owner read/write/execute to this pinned directory (via its /proc/self/fd entry, so the
-        // pinned inode is changed, never a path that could be swapped for a symlink). Used only while
-        // deleting the directory, where its resulting mode has no observable effect.
+        // Every entry of a directory of this user's, one its owner closed to reading (a test's leftovers) included.
+        private string[] OwnedEntryNames()
+        {
+            try { return EnumerateEntryNames().ToArray(); }
+            catch (UnauthorizedAccessException)
+            {
+                EnsureOwnerTraversable();
+                return EnumerateEntryNames().ToArray();
+            }
+        }
+
+        // Gives this pinned directory mode 0700 (via its /proc/self/fd entry, so the pinned inode is changed, never a
+        // path that could be swapped for a symlink): enough to list and traverse it and to unlink its entries.
         private void EnsureOwnerTraversable()
         {
-            // 0700: owner rwx is enough to list, traverse and unlink the doomed directory's entries.
             if (Chmod(DescriptorPath(_handle), 0x1c0) != 0)
-                throw NativeIOException("Could not make workspace directory writable for deletion");
+                throw NativeIOException("Could not open a closed workspace directory");
         }
 
         // Allocated bytes beneath an entry (itself included), without following links.
@@ -774,7 +854,10 @@ internal static class WorkspaceFileSystem
             {
                 if (depth > MaximumTreeDepth) throw new IOException("Plan-writable tree exceeds the supported depth.");
                 using var child = OpenExistingDirectory(name);
-                foreach (var nested in child.EnumerateEntryNames().ToArray())
+                // A directory closed to its owner is opened and walked too: a plan-mode command, which runs as that
+                // owner, could open it and reach a link inside.
+                if (!info.Executable) child.EnsureOwnerTraversable();
+                foreach (var nested in child.OwnedEntryNames())
                     child.BreakSharedHardLinks(nested, maximumEntries, maximumFileBytes, depth + 1);
                 return;
             }
@@ -782,12 +865,16 @@ internal static class WorkspaceFileSystem
             if (info.Size > maximumFileBytes)
                 throw new IOException(
                     $"A plan-writable file is a hard link larger than {maximumFileBytes} bytes and cannot be made private; no command was run.");
-            var temporaryName = $".{name}.harness-unlink-{Guid.NewGuid():N}";
+            var temporaryName = $".harness-unlink-{Guid.NewGuid():N}";
             try
             {
                 using (var source = OpenFileForRead(name))
                 using (var copy = CreateNewFile(temporaryName))
+                {
                     source.CopyTo(copy);
+                    // Installed tools are often hard links (rustup's proxies, cargo's outputs) and must stay executable.
+                    PreserveMode(source, copy);
+                }
                 Replace(temporaryName, name);
             }
             catch
@@ -808,7 +895,7 @@ internal static class WorkspaceFileSystem
         internal void ReplaceSymbolicLink(string name, string relativeTarget)
         {
             ValidateEntryName(name);
-            var temporaryName = $".{name}.harness-{Guid.NewGuid():N}";
+            var temporaryName = $".harness-link-{Guid.NewGuid():N}";
             var created = false;
             try
             {
@@ -843,10 +930,11 @@ internal static class WorkspaceFileSystem
         internal FileStream OpenFileForRead(string name) =>
             OpenFile(name, flags: ONonBlock | OCloexec, FileAccess.Read);
 
-        // The confined log append of device jobs: opens or creates, positioned at the end to resume.
+        // The confined log append of device jobs: opens or creates, positioned at the end to resume. Nonblocking, because
+        // opening a FIFO a command put at the log's path would otherwise wait for a reader forever; it is refused instead.
         internal FileStream OpenOrAppendFile(string name, int bufferSize = 8192)
         {
-            var stream = OpenFile(name, OWriteOnly | OCreate | OCloexec, FileAccess.Write, mode: Convert.ToUInt32("666", 8), bufferSize);
+            var stream = OpenFile(name, OWriteOnly | OCreate | ONonBlock | OCloexec, FileAccess.Write, mode: Convert.ToUInt32("666", 8), bufferSize);
             stream.Seek(0, SeekOrigin.End);
             return stream;
         }
@@ -1100,7 +1188,7 @@ internal static class WorkspaceFileSystem
         var descriptor = OpenAt2(
             OpenAt2SystemCall,
             directory,
-            path,
+            NativeName(path),
             ref how,
             (nuint)Marshal.SizeOf<OpenHow>());
         if (descriptor < 0)
@@ -1156,8 +1244,8 @@ internal static class WorkspaceFileSystem
         string toName, uint flags)
     {
         if (RenameForTesting.Value is { } intercept)
-            return intercept(flags, () => RenameAt2(fromDirectory, fromName, toDirectory, toName, flags) == 0 ? 0 : Marshal.GetLastPInvokeError());
-        return RenameAt2(fromDirectory, fromName, toDirectory, toName, flags) == 0 ? 0 : Marshal.GetLastPInvokeError();
+            return intercept(flags, () => RenameAt2(fromDirectory, NativeName(fromName), toDirectory, NativeName(toName), flags) == 0 ? 0 : Marshal.GetLastPInvokeError());
+        return RenameAt2(fromDirectory, NativeName(fromName), toDirectory, NativeName(toName), flags) == 0 ? 0 : Marshal.GetLastPInvokeError();
     }
 
     // Create-only publication of a file or symbolic link the service just wrote; 0 or the errno. RENAME_NOREPLACE, or
@@ -1172,7 +1260,7 @@ internal static class WorkspaceFileSystem
     {
         var error = Rename(fromDirectory, fromName, toDirectory, toName, RenameNoReplace);
         if (error != ErrorInvalidArgument) return error;
-        if (LinkAt(fromDirectory, fromName, toDirectory, toName, 0) != 0) return Marshal.GetLastPInvokeError();
+        if (LinkAt(fromDirectory, NativeName(fromName), toDirectory, NativeName(toName), 0) != 0) return Marshal.GetLastPInvokeError();
         if (UnlinkAt(fromDirectory, fromName, 0) == 0) return 0;
         error = Marshal.GetLastPInvokeError();
         if (error == ErrorNotFound) return 0; // The name we created is gone already; nothing of ours remains there.
@@ -1201,6 +1289,13 @@ internal static class WorkspaceFileSystem
         internal ulong Resolve;
     }
 
+    private static int Statx(SafeFileHandle descriptor, string path, int flags, uint mask, out FileTypeMetadata metadata) =>
+        Statx(descriptor, NativeName(path), flags, mask, out metadata);
+
+    private static int MkdirAt(SafeFileHandle directory, string name, uint mode) => MkdirAt(directory, NativeName(name), mode);
+
+    private static int UnlinkAt(SafeFileHandle directory, string name, int flags) => UnlinkAt(directory, NativeName(name), flags);
+
     // Linux UAPI struct statx is 256 bytes. Only these explicitly requested
     // fields are observed; fixed offsets avoid libc's platform-specific stat.
     [StructLayout(LayoutKind.Explicit, Size = 256)]
@@ -1225,7 +1320,7 @@ internal static class WorkspaceFileSystem
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
     [DllImport("libc", EntryPoint = "statx", SetLastError = true, CharSet = CharSet.Ansi,
         BestFitMapping = false, ThrowOnUnmappableChar = true)]
-    private static extern int Statx(SafeFileHandle descriptor, string path, int flags,
+    private static extern int Statx(SafeFileHandle descriptor, byte[] path, int flags,
         uint mask, out FileTypeMetadata metadata);
 
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
@@ -1238,12 +1333,26 @@ internal static class WorkspaceFileSystem
     private static extern int Open(string path, int flags);
 
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    [DllImport("libc", EntryPoint = "opendir", SetLastError = true, CharSet = CharSet.Ansi,
+        BestFitMapping = false, ThrowOnUnmappableChar = true)]
+    private static extern nint OpenDirectoryStream(string path);
+
+    // SetLastError clears errno first, so zero after a null result is the end of the directory.
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    [DllImport("libc", EntryPoint = "readdir", SetLastError = true)]
+    private static extern nint ReadDirectoryStream(nint stream);
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    [DllImport("libc", EntryPoint = "closedir", SetLastError = true)]
+    private static extern int CloseDirectoryStream(nint stream);
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
     [DllImport("libc", EntryPoint = "syscall", SetLastError = true, CharSet = CharSet.Ansi,
         BestFitMapping = false, ThrowOnUnmappableChar = true)]
     private static extern int OpenAt2(
         long number,
         SafeFileHandle directoryFileDescriptor,
-        string path,
+        byte[] path,
         ref OpenHow how,
         nuint size);
 
@@ -1257,7 +1366,7 @@ internal static class WorkspaceFileSystem
         BestFitMapping = false, ThrowOnUnmappableChar = true)]
     private static extern int MkdirAt(
         SafeFileHandle directoryFileDescriptor,
-        string path,
+        byte[] path,
         uint mode);
 
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
@@ -1265,9 +1374,9 @@ internal static class WorkspaceFileSystem
         BestFitMapping = false, ThrowOnUnmappableChar = true)]
     private static extern int RenameAt2(
         SafeFileHandle oldDirectoryFileDescriptor,
-        string oldPath,
+        byte[] oldPath,
         SafeFileHandle newDirectoryFileDescriptor,
-        string newPath,
+        byte[] newPath,
         uint flags);
 
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
@@ -1275,9 +1384,9 @@ internal static class WorkspaceFileSystem
         BestFitMapping = false, ThrowOnUnmappableChar = true)]
     private static extern int LinkAt(
         SafeFileHandle oldDirectoryFileDescriptor,
-        string oldPath,
+        byte[] oldPath,
         SafeFileHandle newDirectoryFileDescriptor,
-        string newPath,
+        byte[] newPath,
         int flags);
 
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
@@ -1290,6 +1399,6 @@ internal static class WorkspaceFileSystem
         BestFitMapping = false, ThrowOnUnmappableChar = true)]
     private static extern int UnlinkAt(
         SafeFileHandle directoryFileDescriptor,
-        string path,
+        byte[] path,
         int flags);
 }

@@ -108,17 +108,36 @@ public sealed class McpPromptResourceIntegrationTests
         Assert.Equal(McpServerFeatures.None, session.Features);
     }
 
+    // tools/list is asked of every server, and a server may declare a capability without each of its methods.
     [Fact]
-    public async Task ListChangesOfPromptsReachTheAdapter()
+    public async Task AMethodTheServerDoesNotKnowListsNothing()
     {
-        await using var server = await McpReferenceServer.StartAsync(McpEra.November2025, prompts: true);
-        var changed = 0;
-        await using var session = await ConnectAsync(ReferenceConfig(server.Url),
-            changed: () => { Interlocked.Increment(ref changed); return ValueTask.CompletedTask; });
-        await session.ListPromptsAsync(null, TestContext.Current.CancellationToken);
-        foreach (var connected in server.Sessions.Distinct())
-            await connected.SendNotificationAsync(NotificationMethods.PromptListChangedNotification,
-                cancellationToken: TestContext.Current.CancellationToken);
-        await TestWait.UntilAsync(() => Volatile.Read(ref changed) > 0);
+        var token = TestContext.Current.CancellationToken;
+        await using var promptsOnly = await McpReferenceServer.StartAsync(McpEra.November2025, prompts: true, tools: false);
+        promptsOnly.Prompts = [McpReferenceServer.Prompt("greet")];
+        await using (var session = await ConnectAsync(ReferenceConfig(promptsOnly.Url)))
+        {
+            Assert.Empty(await session.ListToolsAsync(token));
+            Assert.Equal("greet", Assert.Single((await session.ListPromptsAsync(null, token)).Items).Name);
+        }
+
+        const string unknown = """
+            "error":{"code":-32601,"message":"Method not found"}
+            """;
+        await using var withoutTemplates = await McpReferenceServer.StartAsync(McpEra.November2025, resources: true,
+            configure: McpReferenceServer.Answering("resources/templates/list", unknown));
+        withoutTemplates.Resources = [new() { Uri = "file:///a.txt", Name = "a" }];
+        await using (var session = await ConnectAsync(ReferenceConfig(withoutTemplates.Url)))
+        {
+            Assert.Equal("file:///a.txt", Assert.Single((await session.ListResourcesAsync(null, token)).Items).Uri);
+            var templates = await session.ListResourceTemplatesAsync(null, token);
+            Assert.Empty(templates.Items);
+            Assert.Null(templates.NextCursor);
+        }
+
+        // A server that declares tools and cannot list them is a failure, not a server without tools.
+        await using var failing = await McpReferenceServer.StartAsync(McpEra.November2025, configure: McpReferenceServer.Answering("tools/list", unknown));
+        await using (var session = await ConnectAsync(ReferenceConfig(failing.Url)))
+            Assert.True(McpFailure.IsProtocolError(await Assert.ThrowsAnyAsync<Exception>(() => session.ListToolsAsync(token))));
     }
 }

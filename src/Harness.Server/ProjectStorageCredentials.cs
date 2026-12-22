@@ -93,6 +93,7 @@ internal sealed class ProjectStorageCredentialStore
         try
         {
             EnsureRoot();
+            RemoveUnpublished(projectId);
             var bytes = JsonSerializer.SerializeToUtf8Bytes(new StoredCredential(1, credential!.Username, credential.Password, credential.Domain), Json);
             var temporary = Path.Combine(_root, $".{projectId:N}.{Guid.NewGuid():N}.tmp");
             var published = false;
@@ -138,12 +139,26 @@ internal sealed class ProjectStorageCredentialStore
         await _gate.WaitAsync(cancellationToken);
         try
         {
+            if (!Directory.Exists(_root)) return;
             var path = FilePath(projectId);
-            if (!File.Exists(path)) return;
+            if (!RemoveUnpublished(projectId) && !File.Exists(path)) return;
             File.Delete(path);
             LinuxDirectoryDurability.Synchronize(_root, "Project storage credential directory");
         }
         finally { _gate.Release(); }
+    }
+
+    // A process that ended between writing a credential and publishing it leaves the password in its temporary file.
+    // Writers hold the gate, so any such file is left over.
+    private bool RemoveUnpublished(Guid projectId)
+    {
+        var found = false;
+        foreach (var path in Directory.EnumerateFiles(_root, $".{projectId:N}.*.tmp"))
+        {
+            File.Delete(path);
+            found = true;
+        }
+        return found;
     }
 
     /// <summary>The projects that have a stored credential file (temporary files are not listed).</summary>

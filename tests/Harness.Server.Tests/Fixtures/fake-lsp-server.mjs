@@ -7,7 +7,7 @@
 // --marker=PATH (append one line per start, for restart counting), --allocate=MB (hold that
 // much resident memory), --exit-after=MS (exit that long after initialized), --null-version
 // (publish "version": null), --watch-parent (exit unless initialize names no parent processId), --reencode-uris (publish URIs re-encoded with encodeURI), --many=N
-// (N extra error diagnostics per document).
+// (N extra error diagnostics per document), --publish-on-close (publish a closed document's last diagnostics once more).
 import { appendFileSync } from 'node:fs'
 import { randomFillSync } from 'node:crypto'
 
@@ -124,6 +124,7 @@ function handle(message) {
     case 'textDocument/didSave':
       return
     case 'textDocument/didClose':
+      if (flags.has('--publish-on-close')) publish(params.textDocument.uri)
       documents.delete(params.textDocument.uri)
       return
     case 'textDocument/diagnostic':

@@ -135,13 +135,14 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
                 return Outcome(Unavailable, $"Language pack {pack.Id} requires {requirement.Name} at {requirement.Path}, which this execution image does not provide.");
         var rootNames = RootEntryNames(root.Worktree);
         if (check.WhenFiles.Count > 0 && !HasMarker(rootNames, check.WhenFiles))
-            return Outcome(Skipped, $"No {string.Join(" or ", check.WhenFiles)} at the root of the worktree.");
+            return Outcome(Skipped, $"No {string.Join(" or ", check.WhenFiles)} at the root of the worktree.") with { AnalyzedFiles = 0 };
         LanguagePackCompileDatabase? database = null;
         if (check.CompileDatabase)
         {
             try { database = LanguagePackCompileDatabase.Read(root.Worktree); }
             catch (InvalidDataException exception) { return Outcome(Failed, TextBounds.BoundDiagnostic(exception.Message, 1_000)); }
-            if (database is null) return Outcome(Skipped, $"No {LanguagePackCompileDatabase.FileName} at the root of the worktree.");
+            if (database is null)
+                return Outcome(Skipped, $"No {LanguagePackCompileDatabase.FileName} at the root of the worktree.") with { AnalyzedFiles = 0 };
         }
         using var databaseScope = database;
 
@@ -553,13 +554,19 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
             var explained = run.ExitCode == 0
                             || LanguagePackCheckOutputs.FindingsExitCodes(check.Output).Contains(run.ExitCode) && own.Items.Count + own.OutsideRoot > 0;
             if (!explained || own.Malformed && run.OutputComplete && run.ErrorsComplete)
+            {
+                var reason = run.StderrTail.Trim();
+                // tsc prints what stopped it (no input files, a bad tsconfig) on standard output.
+                if (reason.Length == 0 && check.Output is LanguagePackCheckOutputs.Gcc or LanguagePackCheckOutputs.Tsc)
+                    reason = Encoding.UTF8.GetString(run.Output, 0, Math.Min(run.Output.Length, 4_096)).Trim();
                 return baseline with
                 {
                     Status = Failed,
                     Message = TextBounds.BoundDiagnostic(
                         (own.Malformed ? $"{check.Name} output could not be read as {check.Output}" : $"{check.Name} exited with {run.ExitCode}")
-                        + (run.StderrTail.Trim().Length > 0 ? ": " + run.StderrTail.Trim() : "."), 1_000)
+                        + (reason.Length > 0 ? ": " + reason : "."), 1_000)
                 };
+            }
         }
         var ordered = Ordered(parsed.Items);
         var notes = new List<string>();

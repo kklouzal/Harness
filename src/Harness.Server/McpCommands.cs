@@ -128,7 +128,7 @@ internal sealed class McpCommands(IServiceProvider services) : ICommandModule
 
     private async Task<CommandResult> ReconnectAsync(CommandRoute route, string serverName, CancellationToken token)
     {
-        var config = await Store.FindConfigByNameAsync(serverName, token)
+        var config = await Store.FindConfigByNameAsync(serverName.ToLowerInvariant(), token)
             ?? throw new McpException("server_not_found", $"No MCP server is named '{TextBounds.BoundDiagnostic(serverName, 40)}'. Use /mcp to list them.");
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(ReconnectDeadline);

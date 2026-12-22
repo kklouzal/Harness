@@ -78,11 +78,17 @@ internal static partial class LanguagePackCheckOutputs
     /// of standard error; <c>complete</c> is false when the capture bound cut the stream.
     /// <paramref name="relativeBase"/> is the root-relative directory the tool's relative paths are
     /// relative to (a compile-database entry's directory; see <see cref="RootRelative"/>), null for the root.
+    /// The captures are this call's own: <see cref="JsonEscapes"/> repairs JSON ones in place.
     /// </summary>
     internal static Parsed Parse(string output, byte[] data, bool complete, string root, string source,
         byte[]? standardError = null, bool standardErrorComplete = true, string? relativeBase = null)
     {
         var context = new Context(root, source, relativeBase);
+        if (output is not (Gcc or Tsc))
+        {
+            JsonEscapes.RepairSurrogates(data);
+            JsonEscapes.RepairSurrogates(standardError);
+        }
         try
         {
             switch (output)
@@ -464,8 +470,9 @@ internal static partial class LanguagePackCheckOutputs
         }
     }
 
-    // tsc --pretty false: "path(line,col): error TS2345: message", continuation lines indented.
-    [GeneratedRegex(@"^(?<path>[^(\s][^(]*)\((?<line>\d+),(?<column>\d+)\): (?<severity>error|warning|message) TS(?<code>\d+): (?<message>.*)$",
+    // tsc --pretty false: "path(line,col): error TS2345: message", continuation lines indented. The path may hold
+    // parentheses itself (Next.js route groups: "app/(shop)/page.tsx").
+    [GeneratedRegex(@"^(?<path>\S.*?)\((?<line>\d+),(?<column>\d+)\): (?<severity>error|warning|message) TS(?<code>\d+): (?<message>.*)$",
         RegexOptions.CultureInvariant)]
     private static partial Regex TscLine();
 

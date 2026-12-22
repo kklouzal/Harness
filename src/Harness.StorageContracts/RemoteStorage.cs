@@ -246,7 +246,9 @@ public static class RemoteStorageValidation
         }
         var labels = server.ToLowerInvariant().Split('.');
         if (labels.Any(label => label.Length is < 1 or > 63 || label[0] == '-' || label[^1] == '-')
-            || labels[^1].All(char.IsAsciiDigit))
+            || labels[^1].All(char.IsAsciiDigit)
+            // Address parsers and resolvers also read hexadecimal ("0xc0a80105", "192.168.1.0x5") as an address.
+            || IPAddress.TryParse(server, out _))
             throw new RemoteStorageValidationException("server", message);
         return string.Join('.', labels);
     }

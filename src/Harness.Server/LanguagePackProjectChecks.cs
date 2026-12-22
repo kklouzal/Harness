@@ -19,7 +19,9 @@ internal sealed record ProjectCheckTotals(int Error, int Warning, int Info, int 
 /// <c>Scope</c> is <c>project</c> (the whole root was analysed) or <c>files</c>; a scoped run of a
 /// <c>files</c> check lists the changed paths it covered in <c>ScopedPaths</c> (deleted ones too):
 /// its items replace earlier items of exactly those paths. A <c>files</c> result without
-/// <c>ScopedPaths</c> covered every file. <c>Totals</c> count every finding even when <c>Items</c>
+/// <c>ScopedPaths</c> covered every file. A <c>skipped</c> result with <c>AnalyzedFiles</c> 0 says the
+/// check does not apply to the root (no marker file); without it, that no changed path concerns the check.
+/// <c>Totals</c> count every finding even when <c>Items</c>
 /// was truncated. <c>CpuMs</c> and <c>PeakRssBytes</c> are sampled from /proc while the check ran.
 /// </summary>
 internal sealed record ProjectCheckResult(

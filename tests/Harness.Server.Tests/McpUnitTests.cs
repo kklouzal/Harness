@@ -120,6 +120,7 @@ public sealed class McpUnitTests
             ("""{"properties":{"x":{"type":"string"}},"required":["y"]}""", "declared parameter names"),
             ("""{"properties":{"x":{"$dynamicRef":"#a","type":"string"}}}""", "$dynamicRef"),
             ("""{"properties":{"x":{"type":"object","dependencies":{"a":{"$ref":"#/$defs/A"}}}},"$defs":{"A":{"type":"string"}}}""", "outside supported"),
+            ("""{"properties":{"x":{"type":"string"},"x":{"type":"integer"}}}""", "repeats a property name"),
         })
         {
             var result = McpSchemaNormalizer.Normalize(Json(unsafeSchema));
@@ -153,6 +154,21 @@ public sealed class McpUnitTests
             + $"}},\"$defs\":{{\"S\":{shared}}}}}";
         Assert.True(Encoding.UTF8.GetByteCount(expanded) < McpSchemaNormalizer.MaxRawSchemaBytes);
         Assert.Contains("normalized inputSchema exceeds", McpSchemaNormalizer.Normalize(Json(expanded)).Error, StringComparison.Ordinal);
+        // Eight levels of definitions that each use the next one twenty times: a few kilobytes that would inline to billions of copies.
+        var fan = string.Join(",", Enumerable.Range(0, 8).Select(level => $"\"L{level}\":{{\"type\":\"object\",\"properties\":{{"
+            + string.Join(",", Enumerable.Range(0, 20).Select(index => $"\"f{index}\":{{\"$ref\":\"#/$defs/L{level + 1}\"}}")) + "}}"));
+        Assert.Contains("expands to more than", McpSchemaNormalizer.Normalize(Json(
+            "{\"properties\":{\"x\":{\"$ref\":\"#/$defs/L1\"}},\"$defs\":{" + fan + ",\"L8\":{\"type\":\"string\"}}}")).Error, StringComparison.Ordinal);
+        // Keywords beside a reference are read by what they are: schemas are inlined, values are kept as written.
+        var beside = McpSchemaNormalizer.Normalize(Json("""
+            {"properties":{"x":{"$ref":"#/$defs/A","default":{"$id":"kept"},"properties":{"definitions":{"$ref":"#/$defs/B"}},
+              "anyOf":[{"$ref":"#/$defs/A"}]}},
+             "$defs":{"A":{"type":"object"},"B":{"type":"string"}}}
+            """));
+        Assert.Null(beside.Error);
+        var x = beside.Schema!.Value.GetProperty("properties").GetProperty("x");
+        Assert.Equal(("kept", "string", "object"), (x.GetProperty("default").GetProperty("$id").GetString(),
+            x.GetProperty("properties").GetProperty("definitions").GetProperty("type").GetString(), x.GetProperty("anyOf")[0].GetProperty("type").GetString()));
         Assert.Contains("'properties' must be an object", McpSchemaNormalizer.Normalize(Json("""{"properties":[]}""")).Error, StringComparison.Ordinal);
         Assert.Contains("parameter 'x' must be an object schema", McpSchemaNormalizer.Normalize(Json("""{"properties":{"x":true}}""")).Error,
             StringComparison.Ordinal);
@@ -166,6 +182,9 @@ public sealed class McpUnitTests
         var changed = first with { Description = "different" };
         Assert.Equal(McpCanonicalJson.Sha256(first.Definition()), McpCanonicalJson.Sha256(reordered.Definition()));
         Assert.NotEqual(McpCanonicalJson.Sha256(first.Definition()), McpCanonicalJson.Sha256(changed.Definition()));
+        // A repeated name reads as its last value; it must not fail the listing the tool is part of.
+        Assert.Equal(McpCanonicalJson.Sha256((first with { InputSchema = Json("""{"a":2}""") }).Definition()),
+            McpCanonicalJson.Sha256((first with { InputSchema = Json("""{"a":1,"a":2}""") }).Definition()));
         var roundTrip = McpAdvertisedTool.FromDefinition(JsonSerializer.SerializeToElement(first.Definition()));
         Assert.Equal(McpCanonicalJson.Sha256(first.Definition()), McpCanonicalJson.Sha256(roundTrip.Definition()));
 
@@ -199,7 +218,8 @@ public sealed class McpUnitTests
             ("""{"query":3}""", "must be a string"),
             ("""{"query":"x","limit":1.5}""", "must be an integer"),
             ("""{"query":"x","mode":"slow"}""", "must be one of"),
-            ("""{"query":"x","other":1}""", "other")
+            ("""{"query":"x","other":1}""", "other"),
+            ("""{"query":"cut \ud83d"}""", "valid Unicode")
         })
         {
             var rejected = RunWorker.AdmitToolCall(new("c3", "srv__search", arguments), "test", advertised);
@@ -278,6 +298,8 @@ public sealed class McpUnitTests
             Assert.Null(DenyRuleValidation.Validate("tool", "deny", null, pattern, "", out var error));
             Assert.Contains("'<server>__<tool>'", error, StringComparison.Ordinal);
         }
+        Assert.False(McpToolNaming.ValidRulePattern("github__x\n"));
+        Assert.False(McpToolNaming.ValidServerName("github\n"));
         Assert.NotNull(DenyRuleValidation.Validate("tool", "deny", null, "exec", "", out _));
         Assert.True(McpToolNaming.RuleMatches("github__*", "github__create_issue"));
         Assert.True(McpToolNaming.RuleMatches("*__delete_*", "files__delete_file"));
@@ -458,6 +480,37 @@ public sealed class McpUnitTests
                      await SendAsync("https://auth.example/token", request => request.Headers.Authorization = new("Basic", "Y2xpZW50OnNlY3JldA==")),
                      await SendAsync("https://other.example/messages", _ => { }) })
             Assert.IsNotType<McpHttp.RefusedException>(passed);
+    }
+
+    // The bytes of a response as a socket may deliver them: an escape can be cut at any byte.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ResponsesAreRepairedAcrossReadsOfAnySize(bool streaming)
+    {
+        const string cut = "\n\n\\ud83"; // An escape the stream ends in stays as it came.
+        var sent = """data: {"a":"\ud83d","b":"\ud83d\ude00","c":"\\ud83d","d":"\ude00\n"}""" + cut;
+        var expected = """data: {"a":"\ufffd","b":"\ud83d\ude00","c":"\\ud83d","d":"\ufffd\n"}""" + cut;
+        foreach (var piece in Enumerable.Range(1, 14))
+            foreach (var destination in new[] { 1, 7, 4096 })
+            {
+                await using var stream = new McpHttp.MessageBoundStream(new Pieces(Encoding.ASCII.GetBytes(sent), piece), streaming);
+                var received = new List<byte>();
+                var buffer = new byte[destination];
+                while (await stream.ReadAsync(buffer, TestContext.Current.CancellationToken) is > 0 and var read) received.AddRange(buffer[..read]);
+                Assert.Equal(expected, Encoding.ASCII.GetString([.. received]));
+            }
+
+        // A complete event is handed on without waiting for the next one.
+        await using var live = new McpHttp.MessageBoundStream(new Pieces("data: {}\n\n"u8.ToArray(), 64, endless: true), streaming);
+        Assert.Equal(10, await live.ReadAsync(new byte[64], TestContext.Current.CancellationToken));
+    }
+
+    private sealed class Pieces(byte[] content, int size, bool endless = false) : MemoryStream(content, writable: false)
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default) =>
+            endless && Position == Length ? throw new InvalidOperationException("Read past the event.")
+                : base.ReadAsync(buffer[..Math.Min(size, buffer.Length)], token);
     }
 
     [Fact]

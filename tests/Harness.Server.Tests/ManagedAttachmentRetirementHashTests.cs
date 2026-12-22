@@ -33,6 +33,15 @@ public sealed class ManagedAttachmentRetirementHashTests
     }
 
     [Fact]
+    public void TheCleanupDeadlineLeavesTimeToReadTheLargestCopy()
+    {
+        Assert.Equal(TimeSpan.FromSeconds(5), ManagedAttachmentRetirements.CleanupDeadline(1_000));
+        // 256 MiB from a share on a 100 Mbit/s link (at most 12.5 MB/s) takes over 21 seconds.
+        Assert.InRange(ManagedAttachmentRetirements.CleanupDeadline(AttachmentLimits.MediaCeilingBytes),
+            TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(60));
+    }
+
+    [Fact]
     public async Task AContinuouslyGrowingSourceCannotExceedExpectedPlusOneBytes()
     {
         using var stream = new CountedStream(new byte[7], growsForever: true);

@@ -96,6 +96,8 @@ internal sealed class ProjectDiagnosticsScheduler(IProjectAnalysisExecutor execu
         internal DateTimeOffset DueAt;
         internal long Sequence;
         internal CancellationTokenSource? Running;
+        internal bool RunningRequested;
+        internal bool RunningRerun;
         internal bool Superseded;
     }
 
@@ -151,6 +153,10 @@ internal sealed class ProjectDiagnosticsScheduler(IProjectAnalysisExecutor execu
             if (trigger == ProjectAnalysisTrigger.Changed && entry.Running is { } running && !entry.Superseded)
             {
                 entry.Superseded = true;
+                // A person's request it was answering is still owed: the next analysis answers it.
+                entry.Requested |= entry.RunningRequested;
+                entry.Rerun |= entry.RunningRerun;
+                entry.Urgent |= entry.RunningRequested;
                 running.Cancel();
             }
             activity = entry.Running is null ? ProjectAnalysisActivity.Queued : ProjectAnalysisActivity.Running;
@@ -224,7 +230,7 @@ internal sealed class ProjectDiagnosticsScheduler(IProjectAnalysisExecutor execu
                         (var worktree, var entry, wait) = Next(now);
                         if (entry is not null)
                         {
-                            var (requested, rerun) = (entry.Requested, entry.Rerun);
+                            var (requested, rerun) = (entry.RunningRequested, entry.RunningRerun) = (entry.Requested, entry.Rerun);
                             entry.Pending = false;
                             entry.Requested = false;
                             entry.Rerun = false;
@@ -453,7 +459,9 @@ internal sealed class ProjectAnalysisExecutor(CodingService coding, LanguageTool
         try
         {
             var paths = await coding.Engine.ChangedPathsAsync(worktree.Root, previous.Tree, identity.Tree, null, cancellationToken);
-            return paths.Count is > 0 and <= ProjectDiagnostics.MaximumScopedPaths ? paths : null;
+            // The runtime takes only safe root-relative paths; a name that is not one (a backslash or control character
+            // in it) would have the whole request refused.
+            return paths.Count is > 0 and <= ProjectDiagnostics.MaximumScopedPaths && paths.All(ProjectDiagnostics.IsRootRelativePath) ? paths : null;
         }
         catch (GitOperationException) { return null; }
     }

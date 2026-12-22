@@ -160,7 +160,7 @@ internal static class SshTool
                 var tag = target[4..].Trim().ToLowerInvariant();
                 var tagged = hosts.Where(host => host.Tags.Contains(tag, StringComparer.Ordinal)).ToArray();
                 if (tagged.Length == 0)
-                    return new([], [], $"No host has tag '{Bounded(tag, 32)}'. Tags: {TagSummary(hosts)}.");
+                    return new([], [], $"No host has tag '{TextBounds.BoundDiagnostic(tag, 32)}'. Tags: {TagSummary(hosts)}.");
                 foreach (var host in tagged) Add(host);
                 continue;
             }
@@ -174,14 +174,14 @@ internal static class SshTool
             if (byAddress.Length == 1)
             {
                 Add(byAddress[0]);
-                notes.Add($"'{Bounded(target, 64)}' is host {byAddress[0].Name}.");
+                notes.Add($"'{TextBounds.BoundDiagnostic(target, 64)}' is host {byAddress[0].Name}.");
                 continue;
             }
             if (byAddress.Length > 1)
-                return new([], [], $"'{Bounded(target, 64)}' is the address of several hosts ({string.Join(", ", byAddress.Select(host => host.Name))}); name one.");
+                return new([], [], $"'{TextBounds.BoundDiagnostic(target, 64)}' is the address of several hosts ({string.Join(", ", byAddress.Select(host => host.Name))}); name one.");
             var suggestions = hosts.Where(host => host.Name.Contains(target, StringComparison.OrdinalIgnoreCase)
                     || target.Contains(host.Name, StringComparison.OrdinalIgnoreCase)).Select(host => host.Name).Take(5).ToArray();
-            return new([], [], $"No SSH host is named or addressed '{Bounded(target, 64)}'." +
+            return new([], [], $"No SSH host is named or addressed '{TextBounds.BoundDiagnostic(target, 64)}'." +
                 (suggestions.Length > 0 ? $" Did you mean {string.Join(", ", suggestions)}?" : " Use action list to see the hosts."));
         }
         if (chosen.Count > MaximumTargets)
@@ -196,8 +196,6 @@ internal static class SshTool
             ? a.Equals(b)
             : string.Equals(registered.TrimEnd('.'), trimmed.TrimEnd('.'), StringComparison.OrdinalIgnoreCase);
     }
-
-    private static string Bounded(string text, int length) => text.Length <= length ? text : text[..length];
 
     private static string TagSummary(IReadOnlyList<SshHostRecord> hosts)
     {
@@ -229,7 +227,7 @@ internal static class SshTool
                 target = host.Target,
                 platform = host.Platform,
                 tags = host.Tags,
-                notes = host.Notes.Length <= ListedNotesCharacters ? host.Notes : host.Notes[..ListedNotesCharacters] + "…",
+                notes = host.Notes.Length <= ListedNotesCharacters ? host.Notes : TextBounds.Truncate(host.Notes, ListedNotesCharacters) + "…",
                 state = host.State,
                 last_status = host.LastStatus,
                 last_checked_at = host.LastCheckedAt

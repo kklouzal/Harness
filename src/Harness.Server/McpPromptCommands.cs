@@ -161,19 +161,19 @@ internal static class McpPromptRenderer
         ref long mediaBytes)
     {
         var what = item.Type == "resource" ? $"resource {TextBounds.BoundDiagnostic(item.Uri ?? "(no URI)", 2_048)}" : item.Type;
-        var mime = item.MimeType is null ? "" : TextBounds.BoundDiagnostic(item.MimeType, 200);
+        var size = string.Create(CultureInfo.InvariantCulture, $"{data.Length:N0} bytes");
+        if (!string.IsNullOrEmpty(item.MimeType)) size = $"{TextBounds.BoundDiagnostic(item.MimeType, 200)}, {size}";
         string? refusal = data.Length == 0 ? "it is empty"
             : !AttachmentLimits.FitsFileLimit(data) ? "it exceeds the per-file limit (256 MiB for an image, video or WAV file, 25 MiB for any other file)"
             : media.Count >= AttachmentLimits.MaxFilesPerTurn ? $"a turn carries at most {AttachmentLimits.MaxFilesPerTurn} files"
             : mediaBytes + data.LongLength > AttachmentLimits.MaxTurnBytes ? "a turn carries at most 512 MiB"
             : null;
         if (refusal is not null)
-            return Neutralize(string.Create(CultureInfo.InvariantCulture,
-                $"[Not attached: the {what} ({mime}, {data.Length:N0} bytes), because {refusal}.]"));
+            return Neutralize($"[Not attached: the {what} ({size}), because {refusal}.]");
         var fileName = $"{commandName}-{index}{McpToolExecutor.Extension(item.MimeType, item.Type)}";
         media.Add(new(fileName, item.MimeType, data));
         mediaBytes += data.LongLength;
-        return Neutralize(string.Create(CultureInfo.InvariantCulture, $"[Attached the {what} as {fileName} ({mime}, {data.Length:N0} bytes).]"));
+        return Neutralize($"[Attached the {what} as {fileName} ({size}).]");
     }
 
     // Server text cannot close its message or the frame.

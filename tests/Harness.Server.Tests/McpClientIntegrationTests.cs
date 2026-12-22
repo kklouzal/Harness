@@ -37,6 +37,19 @@ public sealed class McpClientIntegrationTests
         Assert.Equal("tool_3", Assert.Single(server.CalledTools));
     }
 
+    // A Node server that cuts text inside an emoji escapes half of a surrogate pair, which System.Text.Json refuses.
+    [Fact]
+    public async Task TextCutInsideASurrogatePairReadsAsAReplacementCharacter()
+    {
+        await using var server = await McpReferenceServer.StartAsync(McpEra.November2025, configure: McpReferenceServer.Answering("tools/call", """
+            "result":{"content":[{"type":"text","text":"cut \ud83d"},{"type":"text","text":"whole \ud83d\ude00"}]}
+            """));
+        server.Tools = [McpReferenceServer.Tool("echo")];
+        await using var session = await ConnectAsync(ReferenceConfig(server.Url));
+        var result = await session.CallToolAsync("echo", Arguments(new { text = "x" }), null, null, TestContext.Current.CancellationToken);
+        Assert.Equal(["cut \ufffd", "whole \ud83d\ude00"], result.Content.Select(item => item.Text));
+    }
+
     [Theory]
     [InlineData(McpEra.July2026)]
     [InlineData(McpEra.November2025)]

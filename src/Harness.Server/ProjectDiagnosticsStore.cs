@@ -86,7 +86,8 @@ internal sealed record ProjectDiagnosticsPage(ProjectSummaryState Summary, IRead
     /// <summary>Not current for the files on disk: files changed since the analysis, or a check's results are older than it.</summary>
     internal bool Stale => Summary.FilesChangedSince || Checks.Any(check => !IsCurrent(check));
 
-    internal bool IsCurrent(StoredCheck check) => check.Tree == Summary.Summary.Tree;
+    /// <summary>The check's results are the analysed tree's; a skipped check without any does not apply to it.</summary>
+    internal bool IsCurrent(StoredCheck check) => check.Tree == Summary.Summary.Tree || check is { Tree: null, Status: "skipped" };
 }
 
 /// <summary>
@@ -362,7 +363,8 @@ internal sealed class ProjectDiagnosticsStore(string connectionString)
     private static async Task PersistCheckAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid conversationId,
         ProjectSourceIdentity identity, string? previousTree, CheckOutcome outcome, DateTime attemptedAt, CancellationToken cancellationToken)
     {
-        // The attempt itself: status, message, time and duration; the stored results stay as they are.
+        // The attempt itself: status, message, time and duration. The stored results stay as they are, or go
+        // when the check does not apply to the root any more.
         await using (var attempt = new NpgsqlCommand("""
             INSERT INTO project_diagnostic_checks(conversation_id, pack_id, check_id, status, message, attempted_at, duration_ms)
             VALUES (@c, @pack, @check, @status, @message, @at, @duration)
@@ -370,6 +372,10 @@ internal sealed class ProjectDiagnosticsStore(string connectionString)
                 attempted_at = EXCLUDED.attempted_at, duration_ms = EXCLUDED.duration_ms;
             UPDATE project_diagnostic_checks SET commit_sha = @commit, tree_sha = @tree, analyzed_at = @at
             WHERE @advance AND conversation_id = @c AND pack_id = @pack AND check_id = @check AND tree_sha IS NOT NULL;
+            DELETE FROM project_diagnostic_items WHERE @clear AND conversation_id = @c AND pack_id = @pack AND check_id = @check;
+            UPDATE project_diagnostic_checks SET commit_sha = NULL, tree_sha = NULL, analyzed_at = NULL, coverage = NULL,
+                analyzed_files = NULL, truncated = false, error_count = 0, warning_count = 0, information_count = 0, hint_count = 0
+            WHERE @clear AND conversation_id = @c AND pack_id = @pack AND check_id = @check;
             """, connection, transaction))
         {
             attempt.Parameters.AddWithValue("c", conversationId);
@@ -382,6 +388,7 @@ internal sealed class ProjectDiagnosticsStore(string connectionString)
             attempt.Parameters.AddWithValue("commit", identity.Commit);
             attempt.Parameters.AddWithValue("tree", identity.Tree);
             attempt.Parameters.AddWithValue("advance", outcome.AdvanceIdentity && outcome.Results is null);
+            attempt.Parameters.AddWithValue("clear", outcome.NotApplicable);
             await attempt.ExecuteNonQueryAsync(cancellationToken);
         }
         if (outcome.Results is not { } results) return;
@@ -498,7 +505,7 @@ internal sealed class ProjectDiagnosticsStore(string connectionString)
             ORDER BY 2 DESC, 3 DESC, count(*) DESC, path LIMIT {MaximumTopFiles};
             SELECT path, line, column_number, severity, message, source, code FROM project_diagnostic_items WHERE conversation_id = @c
             ORDER BY severity, path, line, column_number, id LIMIT {MaximumSamples};
-            SELECT pack_id, check_id, status, coverage, tree_sha = @tree, truncated FROM project_diagnostic_checks
+            SELECT pack_id, check_id, status, coverage, coalesce(tree_sha = @tree, status = 'skipped'), truncated FROM project_diagnostic_checks
             WHERE conversation_id = @c ORDER BY pack_id, check_id;
             """, connection, transaction);
         command.Parameters.AddWithValue("c", conversationId);
@@ -525,7 +532,7 @@ internal sealed class ProjectDiagnosticsStore(string connectionString)
         var checks = new List<SummaryCheck>();
         while (await reader.ReadAsync(cancellationToken))
             checks.Add(new(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.IsDBNull(3) ? null : reader.GetString(3),
-                !reader.IsDBNull(4) && reader.GetBoolean(4), reader.GetBoolean(5)));
+                reader.GetBoolean(4), reader.GetBoolean(5)));
         return new(identity.Commit, identity.Tree, identity.Dirty, analyzedAt, totals, files, top, samples, checks);
     }
 

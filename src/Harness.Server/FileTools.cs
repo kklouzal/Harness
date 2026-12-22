@@ -83,7 +83,9 @@ internal static class FileTools
     private static readonly ConcurrentDictionary<string, PathLock> PathLocks =
         new(StringComparer.Ordinal);
 
-    internal static int PathLockCount => PathLocks.Count;
+    // The locks of one workspace: other workspaces' writes share the table.
+    internal static int PathLockCount(string workspace) =>
+        PathLocks.Keys.Count(path => path.StartsWith(workspace + "/", StringComparison.Ordinal));
 
     internal static readonly HarnessToolDefinition ListToolDefinition = new(
         ListName,
@@ -794,25 +796,35 @@ internal static class FileTools
                         truncated = true;
                         break;
                     }
-                    using var reader = new StringReader(text);
+                    // Lines end at LF, as file_read numbers them; a CR before it is left out, and one elsewhere
+                    // (progress output in a log) is inside a line, not the end of one.
                     var lineNumber = 0;
-                    while (reader.ReadLine() is { } line)
+                    for (var next = 0; next < text.Length;)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
                         lineNumber++;
+                        var newline = text.IndexOf('\n', next);
+                        var end = newline < 0 ? text.Length : newline;
+                        var line = text.AsSpan(next, end - next);
+                        if (line.EndsWith('\r')) line = line[..^1];
+                        next = newline < 0 ? text.Length : newline + 1;
                         int matchIndex;
                         if (expression is null)
                         {
                             matchIndex = line.IndexOf(
-                                arguments.Query,
+                                arguments.Query.AsSpan(),
                                 arguments.CaseSensitive
                                     ? StringComparison.Ordinal
                                     : StringComparison.OrdinalIgnoreCase);
                         }
                         else
                         {
-                            var match = expression.Match(line);
-                            matchIndex = match.Success ? match.Index : -1;
+                            matchIndex = -1;
+                            foreach (var match in expression.EnumerateMatches(line))
+                            {
+                                matchIndex = match.Index;
+                                break;
+                            }
                         }
                         if (matchIndex < 0) continue;
                         if (matches.Count == arguments.Limit)
@@ -822,7 +834,7 @@ internal static class FileTools
                         }
                         matches.Add(new SearchFileMatch(
                             entry.WorkspaceRelativePath, lineNumber,
-                            SearchLine(line, matchIndex)));
+                            SearchLine(line.ToString(), matchIndex)));
                     }
                     if (truncated) break;
                 }

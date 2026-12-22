@@ -143,7 +143,7 @@ public sealed class LanguageServerRuntimeTests
         Assert.True(started.Elapsed < TimeSpan.FromSeconds(8));
         Assert.True(result is null || !result.Complete);
         var state = await WaitForStateAsync(fixture, "restarting");
-        Assert.NotNull(state.Error);
+        Assert.Contains("protocol failure: Language server ", state.Error); // Not how the stop below ended the process.
         // The violating server would otherwise keep running unread (it exits only on stdin EOF).
         var pid = int.Parse(Assert.Single(File.ReadAllLines(marker)).Split(' ')[1], System.Globalization.CultureInfo.InvariantCulture);
         var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
@@ -387,6 +387,36 @@ public sealed class LanguageServerRuntimeTests
         var result = await fixture.Manager.SyncAsync(other, pack, "b.fake", "ERROR: y\n", null, Wait, token);
         Assert.Single(result.Current);
         Assert.Equal("agent:other", Assert.Single(fixture.Manager.Status()).RootKey);
+    }
+
+    [Fact]
+    public async Task NavigationClosesTheLeastRecentlyUsedDocumentsToo()
+    {
+        await using var fixture = new LanguageRuntimeFixture(new LanguageRuntimeOptions { MaximumOpenDocuments = 2 });
+        var pack = fixture.Publish(LanguagePackTestKit.Manifest());
+        foreach (var name in new[] { "a", "b", "c", "d" })
+        {
+            fixture.Write(name + ".fake", "def alpha\n");
+            await fixture.Manager.NavigateAsync(fixture.Root, pack, new LanguageNavigation("hover", name + ".fake", 1, 5, null, null),
+                TestContext.Current.CancellationToken);
+        }
+        Assert.Equal(2, Assert.Single(fixture.Manager.Status()).OpenDocuments);
+    }
+
+    [Fact]
+    public async Task ALatePublicationOfAClosedDocumentDoesNotAnswerForItsNextText()
+    {
+        await using var fixture = new LanguageRuntimeFixture(new LanguageRuntimeOptions { MaximumOpenDocuments = 1 });
+        var pack = fixture.Publish(LanguagePackTestKit.Manifest(serverArgs: ["--publish-on-close"]));
+        async Task<LanguageSyncResult> Sync(string path, string text) =>
+            await fixture.Manager.SyncAsync(fixture.Root, pack, path, text, null, Wait, TestContext.Current.CancellationToken);
+        await Sync("a.fake", "one\n");
+        Assert.Single((await Sync("a.fake", "ERROR: two\n")).Current); // Version 2.
+        await Sync("b.fake", "x\n"); // Closes a.fake, whose version 2 the server then publishes once more.
+        await Sync("b.fake", "y\n"); // Answered after that publication.
+        var reopened = await Sync("a.fake", "three\n"); // Version 1 again.
+        Assert.True(reopened.Complete);
+        Assert.Empty(reopened.Current);
     }
 
     [Fact]

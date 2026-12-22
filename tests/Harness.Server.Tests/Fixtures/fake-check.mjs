@@ -3,7 +3,8 @@
 // Modes: files (one warning per file, the message names HOME), probe (tries to write into the
 // working directory and into HOME, counts runs in a HOME file, reports each outcome), many N
 // (N distinct findings), flood MB (MB mebibytes of findings), sleep MS (one finding, the wait, another),
-// span (prints its start and end time, waiting ARG ms between), fail (stderr only, exit 3),
+// span (prints its start and end time, waiting ARG ms between), fail (stderr only, exit 3), fail-on-stdout
+// (like tsc with a bad configuration: the reason on standard output, exit 2),
 // allocate MB (holds that much resident memory for 10 s), cdb DIR (like clang-tidy -p DIR: one warning per
 // compile command of each file, printed with the entry's own file spelling, relative to its directory,
 // plus one for each -I directory's common.fake).
@@ -61,6 +62,10 @@ switch (mode) {
   case 'fail':
     process.stderr.write('fake check could not run\n')
     process.exit(3)
+    break
+  case 'fail-on-stdout':
+    out('error: no input files')
+    process.exitCode = 2
     break
   case 'allocate': {
     globalThis.held = Array.from({ length: Number(argument) }, () => randomFillSync(Buffer.allocUnsafeSlow(1048576)))

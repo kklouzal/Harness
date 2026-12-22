@@ -152,6 +152,18 @@ internal static class GitTools
 
     internal static bool TryParseArguments(string name, string json, out Arguments? arguments, out string? error)
     {
+        try { return TryParse(name, json, out arguments, out error); }
+        catch (InvalidOperationException)
+        {
+            // JsonDocument decodes names and strings only when they are read, and refuses an unpaired surrogate there.
+            arguments = null;
+            error = $"{name} arguments must contain valid Unicode.";
+            return false;
+        }
+    }
+
+    private static bool TryParse(string name, string json, out Arguments? arguments, out string? error)
+    {
         arguments = null;
         error = null;
         JsonDocument document;
