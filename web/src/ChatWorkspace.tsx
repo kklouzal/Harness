@@ -24,7 +24,7 @@ import {
 } from './assistantDelta.ts'
 import { useChatHistory } from './useChatHistory.ts'
 import {
-  compactionAnchorHeld, historyFloorAfterRead, historyFloorOfSnapshot, historyListPath, historyRelease, readHistoryWindowStart, releasedHistoryFloor, withinHistoryWindow,
+  compactionAnchorHeld, historyFloorAfterRead, historyFloorOfSnapshot, historyHoldsRun, historyListPath, historyRelease, readHistoryWindowStart, releasedHistoryFloor, withinHistoryWindow,
   type HistoryFloor, type HistoryList,
 } from './historyWindow.ts'
 import { compareTimestamps } from './timestampOrder.ts'
@@ -593,7 +593,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const historyFloorRef = useRef<HistoryFloor | undefined>(undefined)
   const [hasOlderHistory, setHasOlderHistory] = useState(false)
   // Reads the next older window, or with a run every window back to that run's start (a search hit's position).
-  const olderHistoryRef = useRef<((signal: AbortSignal, toRunId?: string) => Promise<void>) | null>(null)
+  // False: another older read moved the window first, so nothing was merged.
+  const olderHistoryRef = useRef<((signal: AbortSignal, toRunId?: string) => Promise<boolean>) | null>(null)
   // A message-search hit being shown (openMessageHit): its conversation is opened, the history is read back to its run
   // when the held window starts after it, and the transcript then shows the message (useChatHistory reveal).
   const foundMessageRef = useRef<{ conversationId: string; messageId: string; runId: string | null; requestedAt: number
@@ -1126,19 +1127,32 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     }
     if (loadingMessages || settledConversationId !== selectedConversationId || target.phase === 'extending') return
     if (chatHistory.reveal(`message:${target.messageId}`)) { foundMessageRef.current = null; return }
-    const gone = () => {
-      foundMessageRef.current = null
-      setFoundMessageNotice({ conversationId: target.conversationId, text: 'The message found is no longer in this conversation.' })
-    }
     const extend = olderHistoryRef.current
-    if (target.phase !== 'waiting' || target.runId === null || !historyFloorRef.current || !extend) { gone(); return }
-    target.phase = 'extending'
-    const controller = new AbortController()
-    void extend(controller.signal, target.runId).then(() => {
-      if (foundMessageRef.current !== target) return
-      target.phase = 'extended'
+    // Its history could not be read (the page says so): the message is shown once a reload or the live state has it.
+    const floor = historyFloorRef.current
+    if (floor === undefined || !extend) return
+    const end = (text: string) => {
+      foundMessageRef.current = null
+      setFoundMessageNotice({ conversationId: target.conversationId, text })
+    }
+    const gone = 'The message found is no longer in this conversation.'
+    const heldRun = runs.find((run) => run.id === target.runId)
+    if (target.phase === 'extended' || floor === null || heldRun && historyHoldsRun(floor, heldRun)) { end(gone); return }
+    const look = (phase: 'waiting' | 'extended') => {
+      target.phase = phase
       setFoundMessageRequests((count) => count + 1)
-    }, () => { if (foundMessageRef.current === target) gone() })
+    }
+    target.phase = 'extending'
+    // A message without a run has no position to read from: older windows are read until one holds it.
+    void extend(new AbortController().signal, target.runId ?? undefined).then((merged) => {
+      if (foundMessageRef.current === target) look(merged && target.runId !== null ? 'extended' : 'waiting')
+    }, (reason: unknown) => {
+      if (foundMessageRef.current !== target) return
+      // The conversation is read again (a reload) or was left: a new read answers.
+      if (olderHistoryRef.current !== extend) look('waiting')
+      else end(reason instanceof ApiError && reason.status === 404 ? gone
+        : `The message found could not be loaded. ${reason instanceof Error ? reason.message : 'Search for it again.'}`)
+    })
   }, [foundMessageRequests, selectedConversationId, loadingMessages, settledConversationId, transcriptRows])
   const shownPendingCards = pendingCards !== null && pendingCards.conversationId === selectedConversationId && shownSubagent === null
     ? pendingCards : EMPTY_PENDING_CARDS
@@ -1682,7 +1696,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         ] as const
         reads.push(...requests)
         const [olderMessages, olderReasoning, olderRuns, olderTools] = await Promise.all(requests)
-        if (!isCurrentLifecycle() || historyFloorRef.current !== floor) return
+        if (!isCurrentLifecycle() || historyFloorRef.current !== floor) return false
         const next = historyFloorAfterRead(from, [...olderRuns, { id: floor.runId, createdAt: floor.createdAt }])
         setMessages((current) => mergeOrdered(current, olderMessages))
         setReasoningMessages((current) => mergeReasoningMessages(current, olderReasoning))
@@ -1690,6 +1704,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         setToolExecutions((current) => reconcileToolExecutions(current, olderTools))
         historyFloorRef.current = next
         setHasOlderHistory(next !== null)
+        return true
       } catch (reason) {
         cancellation.controller.abort()
         throw reason
