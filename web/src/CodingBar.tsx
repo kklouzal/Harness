@@ -13,6 +13,7 @@ import { Dialog, SegmentedControl } from './AppPrimitives.tsx'
 import { KeyboardScrollable, MessageBody } from './messageBody.ts'
 import { Icon } from './icons.tsx'
 import { formatDateTime, formatTime } from './dateTime.ts'
+import { catchDroppedFocus, useFocusAfter } from './focusRestore.ts'
 
 export type ProjectSettingsTab = 'general' | 'github' | 'storage' | 'project'
 
@@ -78,8 +79,9 @@ export const CodingBar = memo(function CodingBar({
   const syncHint = syncShown && !offline && !runActive ? syncBlocked : null
   const pending = modeSwitch.status === 'pending'
   const modeLabel = mode.mode === 'plan' ? 'Plan' : 'Build'
+  const focusAfterSwitch = useFocusAfter(pending)
   return (
-    <section aria-label="Coding controls" className="coding-bar" data-mode={mode.mode}>
+    <section aria-label="Coding controls" className="coding-bar" data-mode={mode.mode} onClick={catchDroppedFocus}>
       <div className="coding-bar-main">
         <span className="branch-chip" title={`Branch ${snapshot.branch}, based on ${snapshot.base}`}>
           <Icon name="branch" />
@@ -91,7 +93,7 @@ export const CodingBar = memo(function CodingBar({
           className="mode-toggle"
           disabled={pending || runActive}
           label={`Mode: ${modeLabel}`}
-          onChange={target => setMode(target)}
+          onChange={target => { focusAfterSwitch(); setMode(target) }}
           options={[
             { value: 'plan', label: <><Icon name="book" />Plan</>, title: 'Read-only: the agent plans and may write only its plan file' },
             { value: 'build', label: <><Icon name="code" />Build</>, title: 'The agent can change files and run commands with write access' },
