@@ -638,10 +638,18 @@ public sealed class CronDeliveryPostgreSqlTests
             var weekend = (await f.Store.UpdateAsync(f.Owner, job.Id, kept.Revision,
                 f.Input(kept.Prompt) with { LocalTime = new TimeOnly(18, 30), Weekdays = 96, CalendarSet = true }, monday, token)).Job!;
             Assert.Equal(new DateTime(2026, 11, 14, 23, 30, 0, DateTimeKind.Utc), weekend.NextRunAt);
+            // A calendar sets its own next run, also when the edit names no schedule and so keeps it.
+            var chosen = await f.Store.UpdateAsync(f.Owner, job.Id, weekend.Revision, f.Input(kept.Prompt) with { NextRunAt = monday.AddDays(1) }, monday, token);
+            Assert.Equal((CronMutationStatus.Invalid, CronJobStore.CalendarNextRunError), (chosen.Status, chosen.Error));
             var interval = (await f.Store.UpdateAsync(f.Owner, job.Id, weekend.Revision, f.Input(kept.Prompt) with { CalendarSet = true }, monday, token)).Job!;
             Assert.Null(interval.LocalTime);
             Assert.Null(interval.Weekdays);
             Assert.Equal(monday.AddSeconds(3_600), interval.NextRunAt);
+
+            // An interval job keeps its anchor across a pause: resumed off its cadence, it runs at the next time on it.
+            Assert.Equal(CronMutationStatus.Succeeded, await f.Store.SetPausedAsync(f.Owner, job.Id, true, monday, token));
+            Assert.Equal(CronMutationStatus.Succeeded, await f.Store.SetPausedAsync(f.Owner, job.Id, false, monday.AddSeconds(3_600 * 5 + 900), token));
+            Assert.Equal(monday.AddSeconds(3_600 * 6), (await f.Store.GetAsync(f.Owner, job.Id, token))!.NextRunAt);
         }
         finally
         {

@@ -306,6 +306,8 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
             : new(CronMutationStatus.Succeeded, created);
     }
 
+    internal const string CalendarNextRunError = "A calendar schedule sets its own next run; leave Next run out.";
+
     internal async Task<CronMutationResult> UpdateAsync(
         Guid ownerUserId,
         Guid jobId,
@@ -318,6 +320,9 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
+        // Before the job row: a scheduler pass admitting this job's occurrence holds it until the run is committed, so the
+        // active-run check below reads a snapshot that has that run.
+        await LockScheduleAsync(connection, transaction, ownerDb.OwnerUserId, cancellationToken);
         await using var lockJob = new NpgsqlCommand("""
             SELECT agent_id, conversation_id, interval_seconds, isolated,
                    next_run_at, revision, local_time, weekdays, delivery_binding_id,
@@ -361,6 +366,9 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
             return new(CronMutationStatus.NotFound);
         if (active) return new(CronMutationStatus.Active);
         if (revision != expectedRevision) return new(CronMutationStatus.Conflict);
+        // Also when the edit named no schedule and the job keeps its calendar.
+        if (input.LocalTime is not null && input.NextRunAt is not null)
+            return new(CronMutationStatus.Invalid, Error: CalendarNextRunError);
         if (!await LockProviderSnapshotAsync(
                 connection, transaction, ownerUserId, input.Provider, cancellationToken))
             return new(CronMutationStatus.Conflict);
@@ -783,9 +791,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
             localTime = reader.IsDBNull(4) ? null : TimeOnly.FromTimeSpan(reader.GetTimeSpan(4));
             weekdays = reader.IsDBNull(5) ? null : (int)reader.GetInt16(5);
         }
-        if (!paused && nextRunAt <= utcNow)
-            nextRunAt = localTime is { } time && weekdays is { } days
-                ? CronSchedule.NextCalendarOccurrence(utcNow, time, days, _zone) : utcNow.AddSeconds(interval);
+        if (!paused) nextRunAt = CronSchedule.Next(nextRunAt, utcNow, interval, localTime, weekdays, _zone);
         await using (var command = new NpgsqlCommand("""
             UPDATE cron_jobs SET paused_at=CASE WHEN @paused THEN clock_timestamp() END, pending_due_at=NULL,
                 next_run_at=@next_run_at, updated_at=clock_timestamp()
