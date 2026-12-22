@@ -1065,6 +1065,21 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         Assert.Equal(target, await f.Wiki.GetByIdAsync(f.Owner, f.Agent, target.Id, f.Token));
     }
 
+    [PostgreSqlFact]
+    public async Task AMissingLinkAnOlderPageAlreadyHadBeyondTheLinkLimitDoesNotBlockItsCorrection()
+    {
+        await using var f = await Fixture.Create();
+        var index = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "facts/index", "Index",
+            string.Join('\n', Enumerable.Range(0, 65).Select(topic => $"<wiki:topics/{topic}>")), f.Token);
+        var batch = await f.Claim(MemoryEditAction.Revise, "Only the last topic of the index is still planned.");
+        const string corrected = "Planned: <wiki:topics/64>.";
+        Assert.True(await f.Queue.ApplyAndCompleteAsync(batch,
+            [new(CuratorPageAction.Upsert, index.Path, index.Title, corrected, index.Id, index.UpdatedAt)],
+            [new(index.Path, index.Id, index.UpdatedAt)], [], [], f.Token,
+            [new(batch[0].Id, "applied", "Reduced the index to the planned topic.", [index.Path])]));
+        Assert.Equal(corrected, (await f.Wiki.GetByIdAsync(f.Owner, f.Agent, index.Id, f.Token))!.Markdown);
+    }
+
     private static MemoryEditQueue.CuratorPageOperation New(string path, string title, string body) =>
         new(CuratorPageAction.Upsert, path, title, body, null, null);
     private static object Decision(JsonElement source, IReadOnlyList<MemoryEditQueue.CuratorPageOperation> operations, bool append = false) => new
