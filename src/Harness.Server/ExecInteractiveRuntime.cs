@@ -426,7 +426,6 @@ internal sealed class InteractiveSession : IAsyncDisposable
     private Task? _expiry;
     private Task? _terminationFallback;
     private int _terminationFrameSent;
-    private int _disposed;
     private int _forcedTermination;
     internal const string CleanupConfirmedMarker = "Harness interactive cleanup confirmed all owned descendants stopped.";
     private int _cleanupMarkerOffset;
@@ -718,7 +717,6 @@ internal sealed class InteractiveSession : IAsyncDisposable
 
     private async Task DisposeCoreAsync()
     {
-        Interlocked.Exchange(ref _disposed, 1);
         _lifetimeCancellation.Cancel();
         await RequestTerminationAsync("terminated", null);
         await EnsureTerminationStarted();
