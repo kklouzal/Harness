@@ -137,6 +137,8 @@ public sealed class FeedbackContractTests
             """{"viewport":{"width":-1,"height":1}}""", """{"devicePixelRatio":0}""", """{"timestamp":"yesterday"}""",
             """{"harnessVersion":"forged"}""", "{\"userAgent\":\"" + new string('u', 513) + "\"}",
             "{\"route\":\"" + new string('r', 5000) + "\"}",
+            // Valid JSON a database text or a JSON object cannot hold.
+            """{"route":"a","route":"b"}""", """{"viewport":{"width":1,"width":1}}""", """{"route":"\ud800"}""", """{"\ud800":"a"}""",
         })
             Assert.Equal("invalid_context", Refused(() => FeedbackContract.Context(invalid, null)).Code);
     }

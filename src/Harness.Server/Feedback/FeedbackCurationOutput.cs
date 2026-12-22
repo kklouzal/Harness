@@ -224,7 +224,7 @@ internal static class FeedbackCurationOutput
 
         internal string Text(JsonObject source, string name, int maximum, int minimum = 1)
         {
-            if (source[name] is not JsonValue value || !value.TryGetValue<string>(out var text))
+            if (FeedbackContract.JsonText(source[name]) is not { } text)
             {
                 Problems.Add($"{name} must be a string.");
                 return "";
@@ -237,7 +237,7 @@ internal static class FeedbackCurationOutput
 
         internal string Choice(JsonObject source, string name, string[] values)
         {
-            var text = source[name] is JsonValue value && value.TryGetValue<string>(out var raw) ? raw : null;
+            var text = FeedbackContract.JsonText(source[name]);
             if (text is null || !values.Contains(text, StringComparer.Ordinal))
             {
                 Problems.Add($"{name} must be one of: {string.Join(", ", values)}.");
@@ -282,10 +282,11 @@ internal static class FeedbackCurationOutput
     {
         try
         {
-            return JsonNode.Parse(json, documentOptions: new JsonDocumentOptions { MaxDepth = 8 }) as JsonObject
+            return JsonNode.Parse(json, documentOptions: new JsonDocumentOptions { MaxDepth = 8, AllowDuplicateProperties = false }) as JsonObject
                 ?? throw new Rejected(["The arguments must be one JSON object."]);
         }
-        catch (JsonException) { throw new Rejected(["The arguments are not valid JSON."]); }
+        // InvalidOperationException: a name that escapes half a surrogate pair.
+        catch (Exception exception) when (exception is JsonException or InvalidOperationException) { throw new Rejected(["The arguments are not valid JSON."]); }
     }
 
     private static JsonArray Sources(Reader reader, JsonObject source, Knowledge knowledge)
@@ -331,7 +332,7 @@ internal static class FeedbackCurationOutput
         var result = new JsonArray();
         foreach (var node in reader.Array(source, "areas", MaximumAreas))
         {
-            var area = node is JsonValue value && value.TryGetValue<string>(out var text) ? text.Trim() : null;
+            var area = FeedbackContract.JsonText(node)?.Trim();
             if (area is null || area.Length is < 1 or > 60 || !TextBounds.IsPersistable(area)) reader.Problems.Add("Each area must be 1–60 characters.");
             else if (!result.Any(existing => string.Equals(existing!.GetValue<string>(), area, StringComparison.OrdinalIgnoreCase))) result.Add(area);
         }
@@ -397,7 +398,7 @@ internal static class FeedbackCurationOutput
             var ids = new JsonArray();
             foreach (var idNode in reader.Array(item, "feedbackIds", 50, 1))
             {
-                var text = idNode is JsonValue value && value.TryGetValue<string>(out var raw) ? raw : "";
+                var text = FeedbackContract.JsonText(idNode) ?? "";
                 if (reader.Id(text, "A finding's feedbackId") is not { } id) continue;
                 if (!members.Contains(id)) reader.Problems.Add($"Finding cites {id}, which is not a submission of this topic.");
                 else if (!ids.Any(existing => existing!.GetValue<string>() == id.ToString("D"))) ids.Add(id.ToString("D"));
