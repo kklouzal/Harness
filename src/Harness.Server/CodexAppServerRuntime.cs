@@ -780,7 +780,12 @@ internal sealed class CodexAppServerRuntime(
                                             // Ownership transfers only after durable acknowledgement.
                                             // A failed callback leaves this prefix available to the
                                             // existing partial-output recovery path.
-                                            await onOutputCompleted(OutputItems(pendingOutput), cancellationToken);
+                                            // Blank output is not a message: as at a turn's end and before a
+                                            // tool call, it is not saved.
+                                            var completedOutput = OutputItems(pendingOutput)
+                                                .Where(completed => !string.IsNullOrWhiteSpace(completed.Text)).ToArray();
+                                            if (completedOutput.Length != 0)
+                                                await onOutputCompleted(completedOutput, cancellationToken);
                                             pendingOutput.Clear();
                                         }
                                     }

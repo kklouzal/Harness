@@ -3066,6 +3066,33 @@ public sealed partial class CodexAppServerClientTests
             acknowledged.Select(item => item.Text));
     }
 
+    // An agent message without text is not saved as a message, as at a turn's end: the database refuses an empty one,
+    // which would fail the run.
+    [Fact]
+    public async Task RuntimeAcknowledgesNoBlankAgentMessage()
+    {
+        var acknowledged = new List<CodexAppServerOutputItem>();
+        var factory = RuntimeFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new { thread = new { id = "thread-blank" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new { turn = new { id = "turn-blank", status = "inProgress", items = Array.Empty<object>() } });
+            foreach (var text in new[] { "", "answer" })
+                await process.WriteServerMessageAsync(new { method = "item/completed", @params = new { threadId = "thread-blank", turnId = "turn-blank", item = new { id = "message-" + text, type = "agentMessage", text } } });
+            await process.WriteServerMessageAsync(new { method = "turn/completed", @params = new { threadId = "thread-blank", turn = new { id = "turn-blank", status = "completed", items = Array.Empty<object>() } } });
+            await process.ServerLifetime;
+        });
+        await using var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+
+        var result = await runtime.ExecuteAsync(CodexAppServerLaunchOptions.Default, ClientInfo,
+            new CodexAppServerExecution("hello", OutputCompletedCallback: (output, _) => { acknowledged.AddRange(output); return Task.CompletedTask; }),
+            timeout: TimeSpan.FromSeconds(5));
+
+        Assert.Equal("answer", Assert.Single(acknowledged).Text);
+        Assert.Empty(result.OrderedOutput!);
+    }
+
     [Fact]
     public async Task RuntimeRetainsCompletedOutputWhenDurableAcknowledgementFails()
     {

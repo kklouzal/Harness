@@ -316,6 +316,21 @@ public sealed class ClaudeCodeRuntimeBoundaryTests
         Assert.Equal("last", failure.PartialTurn.Content);
     }
 
+    // Thinking whose text the API omits is a block with only a signature; blank text can precede the answer. Neither is a
+    // message: saving one would break the run (reasoning content is at least one byte) or show an empty reply.
+    [Fact]
+    public async Task ABlockWithoutTextCompletesTheTurnWithoutADurableOutput()
+    {
+        await using var fixture = new Fixture("blank_blocks");
+        var accepted = new List<HarnessOutputItem>();
+        var request = new HarnessTurnRequest([HarnessMessage.User("Synthetic omitted thinking.")], fixture.Provider.Model,
+            OutputCompletedCallback: (output, _) => { accepted.AddRange(output); return Task.CompletedTask; });
+        var result = await fixture.Runtime.ExecuteAsync(fixture.Provider, request, CancellationToken.None);
+        Assert.Equal(new HarnessOutputItem(false, "answer"), Assert.Single(accepted));
+        Assert.Equal(HarnessFinishReason.Completed, result.FinishReason);
+        Assert.Empty(result.OrderedOutput!);
+    }
+
     [Fact]
     public async Task AReportedSuccessCannotDiscardAnActiveUncommittedContentBlock()
     {
@@ -468,6 +483,14 @@ for line in sys.stdin:
      if mode in ['durable_partial','durable_partial_success'] and index==0:out({'type':'assistant','uuid':str(uuid.uuid4()),'parent_tool_use_id':None,'message':{'model':'probe-model','content':[{'type':'text','text':text}]}})
    if mode in ['partial_success','durable_partial_success','active_partial_success']:result()
    os._exit(0)
+  elif mode=='blank_blocks':
+   for index,(kind,text) in enumerate([('thinking',''),('text','\n\n'),('text','answer')]):
+    out({'type':'stream_event','event':{'type':'content_block_start','index':index,'content_block':{'type':kind}}})
+    if text:out({'type':'stream_event','event':{'type':'content_block_delta','index':index,'delta':{'type':'text_delta','text':text}}})
+    else:out({'type':'stream_event','event':{'type':'content_block_delta','index':index,'delta':{'type':'signature_delta','signature':'synthetic'}}})
+    out({'type':'stream_event','event':{'type':'content_block_stop','index':index}})
+    out({'type':'assistant','uuid':str(uuid.uuid4()),'parent_tool_use_id':None,'message':{'model':'probe-model','content':[{'type':kind,kind:text}]}})
+   result()
   elif mode=='false_success':result(True)
   elif mode in ['trailing_malformed','trailing_information','open_pipe','cancel_open_pipe','normal']:
    if mode in ['open_pipe','cancel_open_pipe']:
