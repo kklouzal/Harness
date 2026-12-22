@@ -1289,6 +1289,10 @@ internal sealed class RunWorker(
         Guid? pressureReceipt = null;
         bool pressureReadPending = false;
         ExecutionPressureNotice.Candidate? pressureCandidate = null;
+        // A coding conversation's main agent that works alone for long is reminded to delegate (CodingLeadReminder), on the same
+        // tool result and terms as the pressure notice, which goes first when both are due.
+        var leadReminder = context.Lead ? new CodingLeadReminder(connectionString, claim, toolSequence) : null;
+        string? reminderCandidate = null;
 
         while (true)
         {
@@ -1359,6 +1363,7 @@ internal sealed class RunWorker(
             var toolCallStarted = false;
             var providerCallStarted = false;
             ExecutionPressureNotice.Candidate? sentPressure = null;
+            var reminderSent = false;
             HarnessTurnResult? attemptTurn = null;
             ProviderTransientRetry.Decision? transientRetry = null;
             IHarnessCompletionLimitFailure? outputLimitCut = null;
@@ -1379,10 +1384,11 @@ internal sealed class RunWorker(
                 {
                     pressureReadPending = false;
                     pressureCandidate = await pressureNotices.ReadAsync(cancellationToken);
+                    if (leadReminder is not null) reminderCandidate = await leadReminder.ReadAsync(toolSequence, cancellationToken);
                 }
                 if (pressureReceipt is { } pressureSource && !stepLimitNoticeSent
                     && pressureCandidate is { } pressure
-                    && await TryProjectExecutionPressureAsync(outbound, pressureSource, pressure.Text,
+                    && await TryProjectToolNoteAsync(outbound, pressureSource, pressure.Text, ExecutionPressureNotice.NoteKey,
                         provider, promptMetrics, toolCatalog.Tools, runtimeSettingsAccessor, claim.ProviderReasoningEffort,
                         replayPolicy, maxCompletionTokens, cancellationToken) is { } projected
                     && pressureNotices.IsCurrent(pressure))
@@ -1391,8 +1397,17 @@ internal sealed class RunWorker(
                     outboundCompletionTokens = projected.MaxCompletionTokens;
                     sentPressure = pressure;
                 }
+                else if (pressureReceipt is { } reminderSource && !stepLimitNoticeSent && reminderCandidate is { } reminder
+                    && await TryProjectToolNoteAsync(outbound, reminderSource, reminder, CodingLead.ReminderKey,
+                        provider, promptMetrics, toolCatalog.Tools, runtimeSettingsAccessor, claim.ProviderReasoningEffort,
+                        replayPolicy, maxCompletionTokens, cancellationToken) is { } reminded)
+                {
+                    outbound = reminded.Messages;
+                    outboundCompletionTokens = reminded.MaxCompletionTokens;
+                    reminderSent = true;
+                }
                 // Before the provider's timeout and foreground activity start, which describe its call alone.
-                contextInjections.CaptureRequest(sentPressure is null ? messages
+                contextInjections.CaptureRequest(sentPressure is null && !reminderSent ? messages
                     : continuationMessage is null ? outbound : outbound.Take(messages.Count).ToArray(), toolCatalog.Tools);
                 providerDeadline.CancelAfter(provider.RequestTimeout);
                 using var foregroundActivity = skillActivity?.BeginForeground(provider);
@@ -1675,6 +1690,8 @@ internal sealed class RunWorker(
             pressureReceipt = null;
             pressureCandidate = null;
             if (sentPressure is not null) pressureNotices.Delivered(sentPressure);
+            reminderCandidate = null;
+            if (reminderSent) leadReminder?.Delivered(toolSequence);
             providerSteps++;
             // Pixels served this continuation. Keep receipts/observations, not a
             // growing visual transcript that must be reprocessed on every call.
@@ -1822,6 +1839,7 @@ internal sealed class RunWorker(
                 firstToolSequence, firstToolRunSequence, acceptedCalls,
                 cancellationToken, reasoningId: acceptedReasoning?.Id);
             toolSequence += acceptedCalls.Length;
+            foreach (var acceptedCall in acceptedCalls) leadReminder?.Observe(acceptedCall.Call.Name, toolSequence);
             runSequence += acceptedCalls.Length;
             if (deltaBroadcaster is not null)
             {
@@ -2198,6 +2216,7 @@ internal sealed class RunWorker(
         string? pendingTerminalContent = null;
         Guid? pendingQuestionExecutionId = null;
         var pressureNotices = new ExecutionPressureNotice(ownerRuntimes, claim.OwnerUserId);
+        var leadReminder = context.Lead ? new CodingLeadReminder(connectionString, claim, toolSequence) : null;
         var toolContext = new ToolExecutionContext(
             connectionString,
             claim,
@@ -2531,6 +2550,7 @@ internal sealed class RunWorker(
                         throw;
                     }
                     toolSequence++;
+                    leadReminder?.Observe(parsedCall.Call.Name, toolSequence);
                     runSequence += precedingOutput.Length + 1;
                     deltaBroadcaster?.AcknowledgeToolCallStarted(
                         claim.OwnerUserId, claim.ConversationId, claim.Id,
@@ -2578,12 +2598,21 @@ internal sealed class RunWorker(
                     // retain it for the next supported request/compaction boundary.
                     await ObserveCompletedToolAsync();
                     var modelFacing = ModelFacingResult(parsedCall, toolResult.Content);
-                    if (toolResult.TerminalContent is null && contextTools.Pending?.ExecutionId != parsedCall.ExecutionId
-                        && await pressureNotices.ReadAsync(callbackCancellationToken) is { } pressure)
+                    if (toolResult.TerminalContent is null && contextTools.Pending?.ExecutionId != parsedCall.ExecutionId)
                     {
-                        var decorated = ExecutionPressureNotice.Decorate(modelFacing, pressure.Text, MaxProviderResponseBytes);
-                        if (!ReferenceEquals(decorated, modelFacing)) pressureNotices.Delivered(pressure);
-                        modelFacing = decorated;
+                        if (await pressureNotices.ReadAsync(callbackCancellationToken) is { } pressure)
+                        {
+                            var decorated = ExecutionPressureNotice.Decorate(modelFacing, pressure.Text, MaxProviderResponseBytes);
+                            if (!ReferenceEquals(decorated, modelFacing)) pressureNotices.Delivered(pressure);
+                            modelFacing = decorated;
+                        }
+                        else if (leadReminder is not null
+                            && await leadReminder.ReadAsync(toolSequence, callbackCancellationToken) is { } reminder)
+                        {
+                            var decorated = ExecutionPressureNotice.Decorate(modelFacing, reminder, MaxProviderResponseBytes, CodingLead.ReminderKey);
+                            if (!ReferenceEquals(decorated, modelFacing)) leadReminder.Delivered(toolSequence);
+                            modelFacing = decorated;
+                        }
                     }
                     contextInjections.CaptureNativeToolResult(parsedCall.ExecutionId, parsedCall.Call.ProviderCallId, modelFacing);
                     return new HarnessToolResult(
@@ -5772,8 +5801,8 @@ internal sealed class RunWorker(
         return new PreparedPrompt(messages, maxCompletionTokens);
     }
 
-    private static async Task<(IReadOnlyList<HarnessMessage> Messages, int MaxCompletionTokens)?> TryProjectExecutionPressureAsync(
-        IReadOnlyList<HarnessMessage> messages, Guid toolExecutionId, string notice, ProviderConfig provider,
+    private static async Task<(IReadOnlyList<HarnessMessage> Messages, int MaxCompletionTokens)?> TryProjectToolNoteAsync(
+        IReadOnlyList<HarnessMessage> messages, Guid toolExecutionId, string notice, string noteKey, ProviderConfig provider,
         IProviderPromptMetricsCapability metrics, IReadOnlyList<HarnessToolDefinition> tools,
         IRuntimeSettingsAccessor? settings, string? reasoningEffort,
         ProviderReasoningReplayPolicy replayPolicy, int admittedCompletionTokens, CancellationToken cancellationToken)
@@ -5787,7 +5816,7 @@ internal sealed class RunWorker(
                 break;
             }
         if (index < 0 || messages[index].Content is not { } original) return null;
-        var decorated = ExecutionPressureNotice.Decorate(original, notice, MaxProviderResponseBytes);
+        var decorated = ExecutionPressureNotice.Decorate(original, notice, MaxProviderResponseBytes, noteKey);
         if (ReferenceEquals(original, decorated)) return null;
         var projected = messages.ToArray();
         projected[index] = messages[index].WithContent(decorated);
@@ -6207,7 +6236,7 @@ internal sealed class RunWorker(
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken,
             payloadOmit ? System.Data.IsolationLevel.RepeatableRead : System.Data.IsolationLevel.ReadCommitted);
         var connection = ownerDb.Connection;
-        var codingOverlay = await CodingOverlay.LoadAsync(connection, ownerDb.Transaction, claim.ConversationId, cancellationToken);
+        var codingOverlay = await CodingOverlay.LoadAsync(connection, ownerDb.Transaction, claim.ConversationId, claim.Id, cancellationToken);
         var mcpInstructions = await McpRunCatalog.LoadInstructionsAsync(connection, ownerDb.Transaction, claim.OwnerUserId, claim.ConversationId,
             claim.Id, cancellationToken);
         var multiUserChannel = await MultiUserChannel.LoadAsync(connection, ownerDb.Transaction, claim.OwnerUserId, claim.ConversationId,
@@ -6293,7 +6322,7 @@ internal sealed class RunWorker(
             compaction, projected.Messages, projected.Tools, replayPolicy, scopeId,
             statusWindow, statusAnchor, statusFrames.Any(frame =>
                 frame.AnchorMessageId == statusAnchor && frame.Kind == RuntimeFrameKind.Status), statusFrames,
-            agentSystemPrompt, omitNext, multiUserChannel);
+            agentSystemPrompt, omitNext, multiUserChannel, codingOverlay is { Lead: true });
     }
 
     // Root project instructions are decided once per run and context window, before
@@ -7709,13 +7738,15 @@ internal sealed class RunWorker(
         // CompactedHistoryPayload.OmitSql for this scope as of this load: the next load's form.
         bool OmitCompactedPayloads = false,
         // The run's multi-user channel decision (MultiUserChannel.LoadAsync), made once at claim.
-        bool MultiUserChannel = false)
+        bool MultiUserChannel = false,
+        // The run is a coding conversation's main agent (CodingLead).
+        bool Lead = false)
     {
         // The team lines (SubagentStore.TeamStatusAsync) join the status when it is first created for the run.
         internal RuntimeStatusSink StatusSink(string connectionString, RunClaim claim) =>
             new(claim.OwnerUserId, StatusAnchor, StatusRecorded, (systemRole, content, token) => RuntimeStatusFrames.RecordAsync(
                 connectionString, claim, ScopeId, StatusWindow, StatusAnchor, systemRole, content, token),
-                token => SubagentStore.TeamStatusAsync(connectionString, claim, token),
+                token => SubagentStore.TeamStatusAsync(connectionString, claim, Lead, token),
                 (team, token) => SubagentStore.RecordDigestAsync(connectionString, claim, team, token), MultiUserChannel,
                 claim.CronDeadline is { } deadline && claim.CronMaxRunSeconds is { } seconds
                     ? ScheduledRunTimeLimit.StatusLine(deadline, seconds, InstanceTimeZone.Current) : null);

@@ -1,0 +1,122 @@
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+// The lead role of a coding conversation's main agent (docs/coding.md#the-main-agent-leads): who has it, and what it reads at
+// the start of a turn, with its subagents' reports and while it works alone.
+public sealed partial class SubagentStoreTests
+{
+    [Fact]
+    public void ALeadsTeamLineNamesItsSubagentsByState()
+    {
+        static SubagentStore.RosterMember Member(string handle, string state, bool unmerged = false) => new(handle, state, unmerged);
+        Assert.Null(CodingLead.RosterLine([]));
+        Assert.Equal("Team now: Working: a-1, b-2, c-3. Finished, not merged: d-4, g-7. Finished: e-5. Failed or cancelled: f-6.",
+            CodingLead.RosterLine([Member("a-1", "running"), Member("b-2", "queued"), Member("c-3", "waiting", true), Member("d-4", "finished", true),
+                Member("e-5", "finished"), Member("f-6", "failed"), Member("g-7", "cancelled", true)]));
+        Assert.Equal("Team now: nobody is working. Finished: e-5.", CodingLead.RosterLine([Member("e-5", "finished")]));
+    }
+
+    [PostgreSqlFact]
+    public Task OnlyACodingConversationsOwnAgentWithTheSubagentToolLeads() => WithWorktrees(async (f, rig) =>
+    {
+        async Task<bool> Leads(Guid conversation, Guid? run = null)
+        {
+            await using var connection = await f.Open();
+            var overlay = await CodingOverlay.LoadAsync(connection, null, conversation, run, f.Token);
+            Assert.Equal(overlay!.Lead, CodingOverlay.Block(overlay).Contains(CodingLead.Role, StringComparison.Ordinal));
+            Assert.Equal(overlay.Lead, await CodingLead.AppliesAsync(connection, null, f.Parent.OwnerUserId, conversation, run, f.Token));
+            return overlay.Lead;
+        }
+        Assert.True(await Leads(f.Parent.ConversationId, f.Parent.Id));
+        Assert.True(await Leads(f.Parent.ConversationId));
+        Assert.False(await Leads((await f.Create("Shared part")).Conversation));
+        Assert.False(await Leads((await rig.CreateIsolated("Isolated part")).Child.Conversation));
+        // The run's own tool switches decide, as for its catalogue.
+        await f.Execute("UPDATE runs SET disabled_tools='{subagent}' WHERE id=@run");
+        Assert.False(await Leads(f.Parent.ConversationId, f.Parent.Id));
+        await f.Execute("UPDATE runs SET disabled_tools='{exec}' WHERE id=@run");
+        Assert.True(await Leads(f.Parent.ConversationId, f.Parent.Id));
+    });
+
+    [PostgreSqlFact]
+    public Task ALeadsTurnStartsWithItsRuleAndItsTeamAndReportsEndWithBoth() => WithWorktrees(async (f, rig) =>
+    {
+        async Task<string?> Lines(bool lead = true) => (await SubagentStore.TeamStatusAsync(f.ConnectionString, f.Parent, lead, f.Token))?.Lines;
+        Assert.Equal(CodingLead.TurnRule, await Lines());
+        Assert.Null(await Lines(lead: false));
+
+        var shared = await f.Create("Survey");
+        var (isolated, _) = await rig.CreateIsolated("Parser fix");
+        Assert.Equal($"{CodingLead.TurnRule}\nTeam now: Working: {shared.Handle}, {isolated.Handle}.", await Lines());
+
+        // One reports while the other works: the report starts the lead's next run, whose input ends with the team and the rule.
+        await rig.Work(isolated, "The parser is fixed.", ("parser.txt", "fixed\n"));
+        await f.Execute("UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id=@run");
+        var next = (await f.Activate(f.Parent.ConversationId))!;
+        var input = (string)(await f.Scalar("SELECT content FROM messages WHERE run_id=@r AND role='user'", ("r", next.Id)))!;
+        Assert.Contains("The parser is fixed.", input, StringComparison.Ordinal);
+        Assert.EndsWith($"Handle relevant events together; do not merely acknowledge them.\nTeam now: Working: {shared.Handle}. " +
+            $"Finished, not merged: {isolated.Handle}.\n{CodingLead.ReportRule}", input, StringComparison.Ordinal);
+        // That run's status does not repeat them.
+        f.Parent = f.Parent with { Id = next.Id };
+        await f.Execute("UPDATE runs SET status='running',started_at=clock_timestamp() WHERE id=@run");
+        Assert.Null(await Lines());
+
+        // A report that arrives while the lead works says the same.
+        await f.Complete(shared, "Surveyed.");
+        using (var signal = new ConversationWakeSignal())
+        {
+            var delivered = await new ConversationWakeStore(f.Configuration, signal).TryDeliverAtProviderBoundaryAsync(f.Parent, DateTime.UtcNow.AddSeconds(1), f.Token);
+            Assert.NotNull(delivered);
+        }
+        var boundary = (string)(await f.Scalar(
+            "SELECT content FROM messages WHERE run_id=@run AND content LIKE '%Surveyed.%' ORDER BY run_sequence DESC LIMIT 1"))!;
+        Assert.EndsWith($"\nTeam now: nobody is working. Finished, not merged: {isolated.Handle}. Finished: {shared.Handle}.\n{CodingLead.ReportRule}",
+            boundary, StringComparison.Ordinal);
+
+        // The user's next turn starts with the rule again.
+        await f.NextParentRun();
+        Assert.StartsWith($"{CodingLead.TurnRule}\nTeam now: nobody is working.", await Lines(), StringComparison.Ordinal);
+    });
+
+    [PostgreSqlFact]
+    public Task ReportsOutsideCodingCarryNoLeadLines() => WithStore(async f =>
+    {
+        var child = await f.Create();
+        await f.Complete(child, "Audited.");
+        await f.Execute("UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id=@run");
+        var next = (await f.Activate(f.Parent.ConversationId))!;
+        Assert.EndsWith("Handle relevant events together; do not merely acknowledge them.",
+            (string)(await f.Scalar("SELECT content FROM messages WHERE run_id=@r AND role='user'", ("r", next.Id)))!, StringComparison.Ordinal);
+    });
+
+    [PostgreSqlFact]
+    public Task ALeadWorkingAloneIsRemindedAtGrowingIntervalsAndNotWhileASubagentWorks() => WithStore(async f =>
+    {
+        const int first = CodingLeadReminder.FirstAfter;
+        var reminder = new CodingLeadReminder(f.ConnectionString, f.Parent, 0);
+        Assert.Null(await reminder.ReadAsync(first - 1, f.Token));
+        Assert.Equal(CodingLead.Reminder(first), await reminder.ReadAsync(first, f.Token));
+        // Due until it was delivered; then after twice as many calls, then four times, then no more in this run.
+        Assert.NotNull(await reminder.ReadAsync(first + 1, f.Token));
+        reminder.Delivered(first);
+        Assert.Null(await reminder.ReadAsync(3 * first - 1, f.Token));
+        Assert.NotNull(await reminder.ReadAsync(3 * first, f.Token));
+        reminder.Delivered(3 * first);
+        Assert.NotNull(await reminder.ReadAsync(7 * first, f.Token));
+        reminder.Delivered(7 * first);
+        Assert.Null(await reminder.ReadAsync(1000 * first, f.Token));
+
+        // Using the subagent tool, or a subagent at work when it falls due, starts the count again.
+        reminder = new(f.ConnectionString, f.Parent, 0);
+        reminder.Observe(ExecTool.Name, 5);
+        reminder.Observe(SubagentTools.SubagentName, 10);
+        Assert.Null(await reminder.ReadAsync(first + 9, f.Token));
+        var child = await f.Create();
+        Assert.Null(await reminder.ReadAsync(first + 10, f.Token));
+        await f.Complete(child, "Done.");
+        Assert.Null(await reminder.ReadAsync(2 * first + 9, f.Token));
+        Assert.NotNull(await reminder.ReadAsync(2 * first + 10, f.Token));
+    });
+}

@@ -1710,12 +1710,21 @@ internal sealed class SubagentStore(
     /// waiting for its reply, one digest line per new board post (not its own, not one pushed to it; at most
     /// <see cref="MaximumDigestPosts"/>, then a count), and the team's token use when a budget is set. Appended to a frame
     /// that is recorded with the run's input and replayed unchanged, so provider prefix caches keep hitting and no call is
-    /// added. Null when there is nothing to say. Read-only: the caller advances the read position
+    /// added. A coding conversation's main agent (<paramref name="lead"/>, <see cref="CodingLead"/>) also gets its turn's rule
+    /// and its subagents by state, with or without a team; not in a run its subagents' reports started, whose input ends with
+    /// both already. Null when there is nothing to say. Read-only: the caller advances the read position
     /// (<see cref="RecordDigestAsync"/>) once the frame is recorded.
     /// </summary>
-    internal static async Task<TeamStatus?> TeamStatusAsync(string connectionString, RunWorker.RunClaim claim, CancellationToken token)
+    internal static async Task<TeamStatus?> TeamStatusAsync(string connectionString, RunWorker.RunClaim claim, bool lead, CancellationToken token)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, token);
+        var lines = new List<string>();
+        if (lead && !await StartedByReportsAsync(ownerDb.Connection, ownerDb.Transaction, claim.Id, token))
+        {
+            lines.Add(CodingLead.TurnRule);
+            if (CodingLead.RosterLine(await RosterAsync(ownerDb.Connection, ownerDb.Transaction, claim.ConversationId, token)) is { } roster)
+                lines.Add(roster);
+        }
         Guid team;
         string[] waiting;
         long used, budget;
@@ -1731,7 +1740,7 @@ internal sealed class SubagentStore(
         {
             AddParent(command, claim);
             await using var reader = await command.ExecuteReaderAsync(token);
-            if (!await reader.ReadAsync(token)) return null;
+            if (!await reader.ReadAsync(token)) return lines.Count == 0 ? null : new(string.Join('\n', lines), null);
             (team, waiting, used, budget) = (reader.GetGuid(0), reader.GetFieldValue<string[]>(1), reader.GetInt64(2), reader.GetInt64(3));
         }
         var posts = new List<BoardPost>();
@@ -1758,7 +1767,6 @@ internal sealed class SubagentStore(
                 fresh = reader.GetInt64(4);
             }
         }
-        var lines = new List<string>();
         // Those waiting are the caller's children, and every parent has subagent; a member also has team (its board tool).
         if (waiting.Length > 0) lines.Add($"Team: waiting for your reply: {string.Join(", ", waiting)} (answer with subagent send).");
         foreach (var post in posts)
@@ -1771,6 +1779,35 @@ internal sealed class SubagentStore(
             $"({(claim.IsSubagent ? SubagentTools.TeamName : SubagentTools.SubagentName)} board reads them).");
         if (budget > 0) lines.Add($"Team tokens this turn: {Compact(used)} of the {Compact(budget)} budget.");
         return lines.Count == 0 ? null : new(string.Join('\n', lines), posts.Count == 0 ? null : posts[^1].Number);
+    }
+
+    private static async Task<bool> StartedByReportsAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid run, CancellationToken token)
+    {
+        await using var command = new NpgsqlCommand(
+            "SELECT EXISTS (SELECT 1 FROM conversation_wakes WHERE delivered_run_id=@run AND kind='subagent' AND delivery_kind='turn')",
+            connection, transaction);
+        command.Parameters.AddWithValue("run", run);
+        return await command.ExecuteScalarAsync(token) is true;
+    }
+
+    /// <summary>A live subagent of a conversation: its state (as the team list gives it) and whether its branch has unmerged work.</summary>
+    internal sealed record RosterMember(string Handle, string State, bool Unmerged);
+
+    /// <summary>The conversation's own subagents that are not retired, oldest first, at most <see cref="MaximumListed"/>.</summary>
+    internal static async Task<IReadOnlyList<RosterMember>> RosterAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction,
+        Guid conversation, CancellationToken token)
+    {
+        await using var command = new NpgsqlCommand($"""
+            SELECT m.handle,{StateSql("m")},member_branch.status='active' AND member_branch.unmerged IS NOT NULL
+            FROM team_members m {LatestActivationSql("m")} {SubagentWorktrees.BranchJoinSql("m")}
+            WHERE m.parent_conversation_id=@conversation AND m.retired_at IS NULL AND {VisibleSql("m")}
+            ORDER BY m.created_at,m.id LIMIT {MaximumListed};
+            """, connection, transaction);
+        command.Parameters.AddWithValue("conversation", conversation);
+        var roster = new List<RosterMember>();
+        await using var reader = await command.ExecuteReaderAsync(token);
+        while (await reader.ReadAsync(token)) roster.Add(new(reader.GetString(0), reader.GetString(1), !reader.IsDBNull(2) && reader.GetBoolean(2)));
+        return roster;
     }
 
     /// <summary>The digest of <paramref name="status"/> was recorded: its posts are read.</summary>

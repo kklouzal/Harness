@@ -1,0 +1,133 @@
+using Npgsql;
+
+/// <summary>
+/// The lead role of a coding conversation (docs/coding.md#the-main-agent-leads): its main agent keeps the whole picture and
+/// gives the work to subagents. The subagent tool says what it can do; this says whose job it is to use it, at the four
+/// moments the main agent decides how to work:
+/// <list type="bullet">
+/// <item><see cref="Role"/>, in the coding block of the system prompt: the standing role and its working cycle.</item>
+/// <item><see cref="TurnRule"/>, in the status at a turn's input, beside the line that asks for tools first.</item>
+/// <item><see cref="ReportRule"/>, after the reports of its subagents: integrate, then start what comes next.</item>
+/// <item><see cref="CodingLeadReminder"/>, during a long stretch of its own tool calls with no subagent at work.</item>
+/// </list>
+/// Only the coding conversation itself leads: a subagent works on its own task, and ordinary chat has no lead. A channel
+/// binding that switches the subagent tool off has none either (<see cref="AppliesAsync"/>).
+/// </summary>
+internal static class CodingLead
+{
+    // Fixed text, so the prompt prefix stays cached. It names the cycle and the one exception (small work), not the tool's
+    // options, which its definition has.
+    internal const string Role = """
+        Your role here is the lead. You hold the whole picture and own the result; your subagents do the work. Except for a question or one small change, which you do yourself, work like this:
+        1. Understand the goal, what exists, what remains and what depends on what. Give broad reading and searching to subagents too.
+        2. Split the work into parts that stand on their own (an investigation, a feature, a fix, tests, a review) and create a subagent for each, all independent parts at once. Parts that edit files at the same time get isolation worktree. A subagent knows only its prompt: give it the goal, its scope and files, what you already learned, the constraints, how to verify and what to report.
+        3. Oversee: answer questions, redirect with send, and give a finished subagent the next step of its own part. Do not redo their work; when nothing is left for you to do meanwhile, wait.
+        4. Integrate: check each report against the code (git_inspect diff), merge isolated work (git_sync), fix what does not fit together and run the project's checks on the combined result.
+        5. Keep going: whenever a subagent reports, start the next part that is ready. Finish only when the whole task is done and checked, then tell the user the result.
+
+        """;
+
+    internal const string TurnRule =
+        "You are the lead: for more than a question or one small change, give the independent parts to subagents, all at once, " +
+        "then check and combine their work.";
+
+    internal const string ReportRule =
+        "As the lead: check the reported work against the code, merge what is ready, then start the next part or give a subagent " +
+        "more to do. Finish only when the whole task is done and checked.";
+
+    internal static string Reminder(int calls) =>
+        $"You have made {calls} tool calls with no subagent at work. You are the lead: give the independent parts that remain to " +
+        "subagents now, with what you have learned in their prompts. If only one small piece is left, finish it yourself.";
+
+    // The key of the note on a tool result (ToolCallNormalizer.WithNote).
+    internal const string ReminderKey = "harness_lead_reminder";
+
+    /// <summary>
+    /// Whether the conversation has a lead: it codes in a worktree of its own, is nobody's subagent, and the run (or, without
+    /// one, its next run) has the subagent tool.
+    /// </summary>
+    internal static async Task<bool> AppliesAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid owner,
+        Guid conversation, Guid? runId, CancellationToken token)
+    {
+        await using (var command = new NpgsqlCommand("""
+            SELECT EXISTS (SELECT 1 FROM coding_conversations WHERE conversation_id=@conversation AND owner_user_id=@owner)
+                AND NOT EXISTS (SELECT 1 FROM team_members WHERE conversation_id=@conversation);
+            """, connection, transaction))
+        {
+            command.Parameters.AddWithValue("conversation", conversation);
+            command.Parameters.AddWithValue("owner", owner);
+            if (await command.ExecuteScalarAsync(token) is not true) return false;
+        }
+        return !(await ChannelToolSwitches.ReadSnapshotAsync(connection, transaction, owner, conversation, runId, token))
+            .Contains(SubagentTools.SubagentName);
+    }
+
+    /// <summary>The line about its team a lead reads with its subagents' reports, and what to do with them; null for others.</summary>
+    internal static async Task<string?> ReportLinesAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid owner,
+        Guid conversation, Guid? runId, CancellationToken token)
+    {
+        if (!await AppliesAsync(connection, transaction, owner, conversation, runId, token)) return null;
+        var roster = await SubagentStore.RosterAsync(connection, transaction, conversation, token);
+        return $"{RosterLine(roster) ?? "Team now: nobody is working."}\n{ReportRule}";
+    }
+
+    /// <summary>
+    /// "Team now: working: a-1, b-2. Finished, not merged: c-3. Finished: d-4. Failed: e-5." Null without live subagents.
+    /// A waiting subagent is listed as working: a question to the lead has a line of its own (SubagentStore.TeamStatusAsync).
+    /// </summary>
+    internal static string? RosterLine(IReadOnlyList<SubagentStore.RosterMember> roster)
+    {
+        if (roster.Count == 0) return null;
+        static string Group(SubagentStore.RosterMember member) => member.State switch
+        {
+            "queued" or "running" or "waiting" => "Working",
+            _ when member.Unmerged => "Finished, not merged",
+            "finished" => "Finished",
+            _ => "Failed or cancelled"
+        };
+        string[] order = ["Working", "Finished, not merged", "Finished", "Failed or cancelled"];
+        var groups = roster.GroupBy(Group).ToDictionary(group => group.Key, group => string.Join(", ", group.Select(member => member.Handle)));
+        return "Team now: " + (groups.ContainsKey(order[0]) ? "" : "nobody is working. ")
+            + string.Join(" ", order.Where(groups.ContainsKey).Select(name => $"{name}: {groups[name]}."));
+    }
+}
+
+/// <summary>
+/// One run's reminder to a lead that works alone: after <see cref="FirstAfter"/> of its own tool calls since it last used the
+/// subagent tool, then after twice as many each time, at most <see cref="Maximum"/> per run, and only while none of its
+/// subagents is at work. It is sent once, on the latest tool result of one request, and not stored (like
+/// <see cref="ExecutionPressureNotice"/>), so it neither repeats in the context nor shows in the user's message.
+/// </summary>
+internal sealed class CodingLeadReminder(string connectionString, RunWorker.RunClaim claim, int toolSequence)
+{
+    // A small change is done before this; a turn that explores, edits and tests on its own passes it.
+    internal const int FirstAfter = 25;
+    internal const int Maximum = 3;
+
+    private int _since = toolSequence;
+    private int _sent;
+
+    /// <summary>Counts from here again: the lead used the subagent tool.</summary>
+    internal void Observe(string toolName, int sequence)
+    {
+        if (toolName == SubagentTools.SubagentName) _since = sequence;
+    }
+
+    /// <summary>The reminder due before the next request, or null.</summary>
+    internal async Task<string?> ReadAsync(int sequence, CancellationToken token)
+    {
+        var calls = sequence - _since;
+        if (_sent >= Maximum || calls < FirstAfter << _sent) return null;
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, token);
+        var roster = await SubagentStore.RosterAsync(ownerDb.Connection, ownerDb.Transaction, claim.ConversationId, token);
+        if (roster.All(member => member.State is not ("queued" or "running" or "waiting"))) return CodingLead.Reminder(calls);
+        _since = sequence;
+        return null;
+    }
+
+    internal void Delivered(int sequence)
+    {
+        _since = sequence;
+        _sent++;
+    }
+}

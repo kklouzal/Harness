@@ -19,14 +19,18 @@ namespace Harness.Server.Tests;
 /// credential (<c>HARNESS_TEST_VLLM_BASE_URL</c>, <c>HARNESS_TEST_VLLM_MODEL</c>, <c>HARNESS_TEST_VLLM_KEY</c>). The key is
 /// read from the environment only and is never written to a file or a record. Nothing on the scenario path needs the
 /// server's <c>/tokenize</c> (a LiteLLM route in front of vLLM has none).</item>
+/// <item><c>HARNESS_TEST_LIVE_PROVIDER=llama.cpp</c>: the same way, a llama.cpp provider without a credential
+/// (<c>HARNESS_TEST_LLAMACPP_BASE_URL</c>, <c>HARNESS_TEST_LLAMACPP_MODEL</c>).</item>
 /// <item>Otherwise TensorFold (<c>HARNESS_TEST_TENSORFOLD_BASE_URL</c>, <c>HARNESS_TEST_TENSORFOLD_MODEL</c>), as before.</item>
 /// </list>
 /// </summary>
 internal sealed class LiveProvider
 {
-    private LiveProvider(bool vllm, string baseUrl, string model, string? key) => (Vllm, BaseUrl, Model, Key) = (vllm, baseUrl, model, key);
+    private LiveProvider(string type, string baseUrl, string model, string? key) => (Type, BaseUrl, Model, Key) = (type, baseUrl, model, key);
 
-    private bool Vllm { get; }
+    private string Type { get; }
+    // Created through the API after the server started, rather than by the instance configuration.
+    private bool Registered => Type != ProviderTypes.TensorFold;
     private string BaseUrl { get; }
     internal string Model { get; }
     private string? Key { get; }
@@ -34,7 +38,7 @@ internal sealed class LiveProvider
     // The credential key of this test host's server; a fresh one per scenario.
     private readonly CredentialProtector _protector = new(RandomNumberGenerator.GetBytes(32));
 
-    internal string Label => Vllm ? $"vllm {Model}" : $"tensorfold {Model}";
+    internal string Label => $"{Type} {Model}";
 
     /// <summary>The configured provider, or a skip naming the variables to set.</summary>
     internal static LiveProvider Require()
@@ -45,29 +49,36 @@ internal sealed class LiveProvider
             var (baseUrl, model, key) = (Environment.GetEnvironmentVariable("HARNESS_TEST_VLLM_BASE_URL"),
                 Environment.GetEnvironmentVariable("HARNESS_TEST_VLLM_MODEL"), Environment.GetEnvironmentVariable("HARNESS_TEST_VLLM_KEY"));
             if (!string.IsNullOrWhiteSpace(baseUrl) && !string.IsNullOrWhiteSpace(model))
-                provider = new(true, baseUrl, model, string.IsNullOrWhiteSpace(key) ? null : key);
+                provider = new(ProviderTypes.Vllm, baseUrl, model, string.IsNullOrWhiteSpace(key) ? null : key);
+        }
+        else if (string.Equals(Environment.GetEnvironmentVariable("HARNESS_TEST_LIVE_PROVIDER"), "llama.cpp", StringComparison.OrdinalIgnoreCase))
+        {
+            var (baseUrl, model) = (Environment.GetEnvironmentVariable("HARNESS_TEST_LLAMACPP_BASE_URL"),
+                Environment.GetEnvironmentVariable("HARNESS_TEST_LLAMACPP_MODEL"));
+            if (!string.IsNullOrWhiteSpace(baseUrl) && !string.IsNullOrWhiteSpace(model)) provider = new(ProviderTypes.LlamaCpp, baseUrl, model, null);
         }
         else
         {
             var (baseUrl, model) = (Environment.GetEnvironmentVariable("HARNESS_TEST_TENSORFOLD_BASE_URL"),
                 Environment.GetEnvironmentVariable("HARNESS_TEST_TENSORFOLD_MODEL"));
-            if (!string.IsNullOrWhiteSpace(baseUrl) && !string.IsNullOrWhiteSpace(model)) provider = new(false, baseUrl, model, null);
+            if (!string.IsNullOrWhiteSpace(baseUrl) && !string.IsNullOrWhiteSpace(model)) provider = new(ProviderTypes.TensorFold, baseUrl, model, null);
         }
         Assert.SkipWhen(provider is null || PostgreSqlFactAttribute.ConnectionString is null,
             "Set HARNESS_TEST_TENSORFOLD_BASE_URL and HARNESS_TEST_TENSORFOLD_MODEL, or HARNESS_TEST_LIVE_PROVIDER=vllm with " +
-            "HARNESS_TEST_VLLM_BASE_URL, HARNESS_TEST_VLLM_MODEL and HARNESS_TEST_VLLM_KEY, and the test database, to run the live scenario.");
+            "HARNESS_TEST_VLLM_BASE_URL, HARNESS_TEST_VLLM_MODEL and HARNESS_TEST_VLLM_KEY, or =llama.cpp with HARNESS_TEST_LLAMACPP_BASE_URL " +
+            "and HARNESS_TEST_LLAMACPP_MODEL, and the test database, to run the live scenario.");
         return provider!;
     }
 
-    /// <summary>The instance configuration: TensorFold's provider, or an unreachable placeholder the vLLM provider replaces.</summary>
-    internal IConfiguration Configuration(string cs, string username) => Vllm
+    /// <summary>The instance configuration: TensorFold's provider, or an unreachable placeholder the created provider replaces.</summary>
+    internal IConfiguration Configuration(string cs, string username) => Registered
         ? PostgresTestSupport.Configuration(cs, username, "Live", "http://provider.invalid/", "unused")
         : PostgresTestSupport.Configuration(cs, username, "Live", BaseUrl, Model);
 
     /// <summary>Before the server starts: TensorFold's type and timeout on the configured provider row.</summary>
     internal async Task PrepareDatabaseAsync(NpgsqlConnection connection, CancellationToken token)
     {
-        if (Vllm) return;
+        if (Registered) return;
         await using var provider = new NpgsqlCommand("UPDATE providers SET type='tensorfold', request_timeout_seconds=600 WHERE model=@model", connection);
         provider.Parameters.AddWithValue("model", Model);
         Assert.True(await provider.ExecuteNonQueryAsync(token) >= 1);
@@ -81,16 +92,16 @@ internal sealed class LiveProvider
     }
 
     /// <summary>
-    /// After the server started: the vLLM provider, created as an Administrator does, and made the owner's chat
+    /// After the server started: the vLLM or llama.cpp provider, created as an Administrator does, and made the owner's chat
     /// preference. A conversation created before this call is pointed at it with <see cref="UseAsync"/>.
     /// </summary>
     internal async Task RegisterAsync(HttpClient client, CancellationToken token)
     {
-        if (!Vllm) return;
+        if (!Registered) return;
         using (var created = await client.PostAsJsonAsync("/api/providers", new
         {
-            name = "Wizards vLLM",
-            type = ProviderTypes.Vllm,
+            name = "Live scenario",
+            type = Type,
             model = Model,
             requestTimeoutSeconds = 600,
             enabled = true,
@@ -99,15 +110,15 @@ internal sealed class LiveProvider
             credential = Key is null ? null : (object)new { action = "replace", kind = "bearer", token = Key }
         }, token))
         {
-            Assert.True(created.IsSuccessStatusCode, $"The vLLM provider was not created: {(int)created.StatusCode}.");
+            Assert.True(created.IsSuccessStatusCode, $"The {Type} provider was not created: {(int)created.StatusCode} {await created.Content.ReadAsStringAsync(token)}");
             using var body = JsonDocument.Parse(await created.Content.ReadAsStringAsync(token));
             _providerId = body.RootElement.GetProperty("id").GetGuid();
         }
         using var preferred = await client.PutAsync($"/api/providers/default-chat/{_providerId}", null, token);
-        Assert.True(preferred.IsSuccessStatusCode, $"The vLLM provider was not made the chat preference: {(int)preferred.StatusCode}.");
+        Assert.True(preferred.IsSuccessStatusCode, $"The {Type} provider was not made the chat preference: {(int)preferred.StatusCode}.");
     }
 
-    /// <summary>Points a conversation at the vLLM provider (its members inherit it from the runs that create them).</summary>
+    /// <summary>Points a conversation at the created provider (its members inherit it from the runs that create them).</summary>
     internal async Task UseAsync(string cs, Guid conversation, CancellationToken token)
     {
         if (_providerId is not { } provider) return;

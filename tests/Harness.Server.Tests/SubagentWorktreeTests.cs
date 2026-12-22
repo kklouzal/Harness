@@ -222,7 +222,7 @@ public sealed partial class SubagentStoreTests
                 Assert.Equal((await rig.Worktree(owner)).ServerPath, root.ServerPath);
                 await using var connection = new Npgsql.NpgsqlConnection(f.ConnectionString);
                 await connection.OpenAsync(f.Token);
-                var overlay = await CodingOverlay.LoadAsync(connection, null, member, f.Token);
+                var overlay = await CodingOverlay.LoadAsync(connection, null, member, null, f.Token);
                 Assert.NotNull(overlay);
                 Assert.Equal(root.CodingConversationId, overlay.CodingConversationId);
                 Assert.Equal(member != owner, overlay.Child);

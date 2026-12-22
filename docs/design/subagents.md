@@ -103,7 +103,7 @@ handles) and siblings (handles; authority: the run that authorized the sender's 
 parent's conversation). Anyone else is refused per recipient (`not_sent`) and pointed at the board. `team board` posts to
 the whole team (numbered); a reply (`to: "#n"`) is also delivered to the post's author as an agent message, without a wake
 unless `wake: true`. Posts are never pushed otherwise: an agent's next status frame carries one line per new post (at most
-8, then a count), the children waiting for its reply, and the team's token use when a budget is set
+8, then a count), the children waiting for its reply, a coding lead's rule and team line ([below](#the-lead-of-a-coding-conversation)), and the team's token use when a budget is set
 (`SubagentStore.TeamStatusAsync`, appended to the frame that is recorded with the run's input; the read position advances
 only once the frame is recorded). Several pending items reach an agent in one delivery (the scheduler's batch).
 
@@ -118,6 +118,20 @@ active-children limit and the team's active-members limit. Cancel and retire act
 retire refuses while anything below is running); the sweep retires a member only after its children. A member woken by its
 children's reports is admitted like a message. The team's root lists the whole tree (`ParentHandle`, relative `Depth`,
 `WaitingFor`); the Team tab reads `GET /api/conversations/{id}/team/messages`.
+
+## The lead of a coding conversation
+
+Offering the `subagent` tool did not make agents delegate: most long coding turns created no subagent, and none used isolation.
+A coding conversation's main agent is therefore given the job, in `CodingLead.cs` ([what it reads and when](../coding.md#the-main-agent-leads)).
+Design rules:
+
+- **Who.** `CodingLead.AppliesAsync`: the conversation codes in a worktree of its own, is no member, and the run's tool switches
+  leave `subagent` on. The prompt's assemblies ask with the same run id as the tool catalogue, so the block and the tools agree.
+- **Cost.** The role is fixed text in the cached prefix. The rule and team line join the status frame, and the report lines join the
+  report batch: both are appended at the input, once per run or batch. The reminder is a projection on one request.
+- **The team line** (`SubagentStore.RosterAsync`) has the states of `StateSql`, so it agrees with `subagent status` and the
+  Subagents list; unmerged work is the record the branch list uses.
+- **Not enforced.** Nothing refuses a lead that works alone: the size of a task is its judgement.
 
 ## Isolated worktree members (release 4, schema 14)
 

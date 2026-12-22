@@ -3,8 +3,10 @@ using Npgsql;
 
 /// <summary>The project/branch a coding conversation (or a subagent child of one) works in.</summary>
 // Member: an isolated subagent's own worktree; its BaseBranch is its parent's branch (docs/design/subagents.md#isolated-worktree-members).
+// Lead: the main agent, which works through subagents (CodingLead); false when its channel binding switches the subagent tool off.
 internal sealed record CodingOverlayContext(string ProjectName, string Branch, string BaseBranch, Guid CodingConversationId,
-    bool Child, IReadOnlyList<LanguagePackNote>? LanguagePacks = null, bool HasUpstream = false, bool Member = false);
+    bool Child, IReadOnlyList<LanguagePackNote>? LanguagePacks = null, bool HasUpstream = false, bool Member = false,
+    bool Lead = false);
 
 /// <summary>An installed language pack that applies to the project, with its toolchain notes.</summary>
 internal sealed record LanguagePackNote(string Language, string Notes);
@@ -75,6 +77,7 @@ internal static class CodingOverlay
                 .Append(coding.HasUpstream
                     ? " only through a GitHub pull request from this branch, which the user opens or updates with /pr; never merge into it yourself.\n"
                     : " only through pull requests, which this local project does not have (it has no GitHub upstream); never merge into it yourself.\n");
+        if (coding.Lead) builder.Append(CodingLead.Role);
         builder.Append("Plan and Build modes: you are in Build mode unless a Harness coding notice at a turn's input says Plan mode.\n");
         builder.Append("The Playwright tools run in the agent workspace; files they save are copied here under .playwright-cli/ (worktree_path in their result).\n");
         // Toolchain notes live here, not in a frame: they are standing instructions that change only
@@ -100,15 +103,17 @@ internal static class CodingOverlay
     /// coding conversation up its subagent parent chain (the worktree owner whose worktree a shared
     /// member works in, as <see cref="ExecutionRootResolver"/> resolves it). Null for ordinary conversations.
     /// </summary>
+    // runId: the run whose prompt it is (its tool switches decide Lead), as for the run's tool catalogue; null: the next run's.
     internal static async Task<CodingOverlayContext?> LoadAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction,
-        Guid conversationId, CancellationToken cancellationToken)
+        Guid conversationId, Guid? runId, CancellationToken cancellationToken)
     {
         CodingOverlayContext? context;
-        Guid project;
+        Guid project, owner;
         await using (var command = new NpgsqlCommand($"""
             WITH RECURSIVE {CodingStore.ParentChainSql("@conversation")}
             SELECT p.name, b.branch_name, COALESCE(source.branch_name, p.default_branch), b.conversation_id, b.conversation_id <> @conversation,
-                   p.id, EXISTS (SELECT 1 FROM project_upstreams u WHERE u.project_id = p.id), b.source_conversation_id IS NOT NULL
+                   p.id, EXISTS (SELECT 1 FROM project_upstreams u WHERE u.project_id = p.id), b.source_conversation_id IS NOT NULL,
+                   b.owner_user_id
             FROM parent_chain chain
             JOIN project_branches b ON b.conversation_id = chain.conversation_id
             JOIN projects p ON p.id = b.project_id
@@ -123,8 +128,10 @@ internal static class CodingOverlay
             if (!await reader.ReadAsync(cancellationToken)) return null;
             context = new(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetGuid(3), reader.GetBoolean(4),
                 HasUpstream: reader.GetBoolean(6), Member: reader.GetBoolean(7) && !reader.GetBoolean(4));
-            project = reader.GetGuid(5);
+            (project, owner) = (reader.GetGuid(5), reader.GetGuid(8));
         }
+        if (context is { Child: false, Member: false })
+            context = context with { Lead = await CodingLead.AppliesAsync(connection, transaction, owner, conversationId, runId, cancellationToken) };
         // Installed packs the project's selection admits (all of them when it has none).
         await using var packs = new NpgsqlCommand("""
             SELECT i.active_language, i.active_notes FROM language_pack_installations i JOIN projects p ON p.id = @project
