@@ -26,6 +26,8 @@ public sealed class LanguageToolsTests
     [InlineData("{\"paths\":\"a\"}", "accepted fields: path, severity, limit")]
     [InlineData("[]", "JSON object")]
     [InlineData("{", "not valid JSON")]
+    [InlineData("{\"path\":\"\\ud800\"}", "valid Unicode")]
+    [InlineData("{\"\\ud800\":1}", "valid Unicode")]
     public void InvalidDiagnosticsArgumentsAreRefusedWithoutRunning(string json, string problem)
     {
         Assert.False(LanguageTools.TryParseDiagnosticsArguments(json, out _, out var error));
@@ -85,6 +87,7 @@ public sealed class LanguageToolsTests
     [InlineData("{\"format_on_edit\":\"yes\"}", false, true)]
     [InlineData("{\"format_on_edit\":true,\"x\":1}", false, true)]
     [InlineData("nope", false, true)]
+    [InlineData("{\"format_on_edit\":[\"\\ud800\"]}", false, true)]
     public void FormatSwitchIsStrict(string json, bool enabled, bool error)
     {
         var (on, failure) = LanguageToolService.ParseFormatSetting(json, "fake");

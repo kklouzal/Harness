@@ -70,9 +70,11 @@ public sealed class LanguageServerProtocolTests
             ServerReader = new LspMessageReader(_fromClient, 4096);
         }
 
-        internal async Task SendAsync(object message)
+        internal Task SendAsync(object message) => SendRawAsync(JsonSerializer.SerializeToUtf8Bytes(message));
+
+        internal async Task SendRawAsync(byte[] body)
         {
-            await _toClient.WriteAsync(LspMessageReader.Frame(JsonSerializer.SerializeToUtf8Bytes(message)));
+            await _toClient.WriteAsync(LspMessageReader.Frame(body));
             await _toClient.FlushAsync();
         }
 
@@ -154,6 +156,51 @@ public sealed class LanguageServerProtocolTests
         var request = await wire.ReceiveAsync();
         await wire.SendAsync(new { jsonrpc = "2.0", id = request.GetProperty("id").GetInt64(), result = 1 });
         Assert.Equal(1, (await pending).GetInt32());
+    }
+
+    [Fact]
+    public async Task TextCutInsideASurrogatePairReadsAsAReplacementCharacter()
+    {
+        await using var wire = new Wire((_, _) => null);
+        var pending = wire.Connection.RequestAsync("textDocument/hover", null, TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        var id = (await wire.ReceiveAsync()).GetProperty("id").GetInt64();
+        await wire.SendRawAsync(Encoding.UTF8.GetBytes($$$"""{"jsonrpc":"2.0","id":{{{id}}},"result":"\\ud83d \ud83d\ude00 cut \ud83d"}"""));
+        Assert.Equal("\\ud83d 😀 cut \uFFFD", (await pending).GetString());
+    }
+
+    [Theory]
+    [InlineData("plain \\n", "plain \\n")]
+    [InlineData("\\ud83d\\ude00", "\\ud83d\\ude00")]
+    [InlineData("\\uD83D\\uDE00", "\\uD83D\\uDE00")]
+    [InlineData("\\ud83d", "\\ufffd")]
+    [InlineData("\\ude00", "\\ufffd")]
+    [InlineData("\\ude00\\ud83d", "\\ufffd\\ufffd")]
+    [InlineData("\\ud83d\\ud83d\\ude00", "\\ufffd\\ud83d\\ude00")]
+    [InlineData("\\ud83d\\n", "\\ufffd\\n")]
+    [InlineData("\\ud83dx", "\\ufffdx")]
+    [InlineData("\\\\ud83d", "\\\\ud83d")]
+    [InlineData("\\\\\\ud83d", "\\\\\\ufffd")]
+    [InlineData("\\u00e9\\uzzzz\\ud8", "\\u00e9\\uzzzz\\ud8")]
+    public void EscapesOfUnpairedSurrogatesAreRepairedInPlaceAlsoInPieces(string json, string expected)
+    {
+        var whole = Encoding.ASCII.GetBytes(json);
+        Assert.Equal(whole.Length, JsonEscapes.RepairSurrogates(whole));
+        Assert.Equal(expected, Encoding.ASCII.GetString(whole));
+        // Byte by byte, as a stream may deliver it: settled bytes never change afterwards.
+        var pending = new List<byte>();
+        var settled = new List<byte>();
+        foreach (var value in Encoding.ASCII.GetBytes(json))
+        {
+            pending.Add(value);
+            var bytes = pending.ToArray();
+            var count = JsonEscapes.RepairSurrogates(bytes, final: false);
+            Assert.InRange(bytes.Length - count, 0, JsonEscapes.MaximumUnsettledBytes);
+            settled.AddRange(bytes[..count]);
+            pending = [.. bytes[count..]];
+        }
+        var rest = pending.ToArray();
+        JsonEscapes.RepairSurrogates(rest);
+        Assert.Equal(expected, Encoding.ASCII.GetString([.. settled, .. rest]));
     }
 
     [Fact]

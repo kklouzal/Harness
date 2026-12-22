@@ -260,6 +260,7 @@ internal sealed class LspConnection : IAsyncDisposable
         {
             while (await _reader.ReadAsync(_closed.Token) is { } body)
             {
+                JsonEscapes.RepairSurrogates(body);
                 JsonDocument document;
                 try { document = JsonDocument.Parse(body, new JsonDocumentOptions { MaxDepth = 128 }); }
                 catch (JsonException exception)
