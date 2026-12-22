@@ -252,7 +252,7 @@ try {
       await page.waitForFunction(() => [...document.querySelectorAll('details')].some((element) => element.querySelector('summary > span')?.textContent === 'db' && !element.open))
       await page.getByRole('button', { name: 'Open p2', exact: true }).click()
       await page.waitForFunction(() => [...document.querySelectorAll('details')].some((element) => element.querySelector('summary > span')?.textContent === 'db' && element.open))
-      assert.equal(await page.getByRole('button', { name: /^Replica/ }).getAttribute('aria-current'), 'page')
+      assert.equal(await page.getByRole('button', { name: /^Replica/ }).getAttribute('aria-current'), 'true')
     })
     await check('rapid user toggles keep folder state consistent', async () => {
       const net = summary('net')
