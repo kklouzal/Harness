@@ -533,7 +533,7 @@ internal sealed partial class BashCommandAnalyzer
                 $"The command and the scripts it runs exceed the {MaxTotalBytes / 1024} KiB analysis limit. Split the work into smaller scripts or commands.", origin));
             return;
         }
-        source = SeparateEscapedLines(source);
+        source = SeparateLines(source);
         var outcome = _parser!.Parse(source);
         if (outcome.Status != BashParseStatus.Ok || outcome.Tree is null)
         {
@@ -596,19 +596,23 @@ internal sealed partial class BashCommandAnalyzer
     }
 
     /// <summary>
-    /// tree-sitter-bash 0.25.1 takes a line that starts with a backslash (<c>\rm x</c>) for a part of the line before it;
-    /// with a blank in front it is read as the command it is. A line that continues the one before stays as it is.
+    /// Changes the blanks at line starts that tree-sitter-bash 0.25.1 misreads. It takes a line that starts with a backslash
+    /// (<c>\rm x</c>) for a part of the line before it; with a blank in front it is read as the command it is. In a
+    /// here-document it takes <c>$(…)</c> after leading blanks for text; without them it is read. A line that continues the one
+    /// before stays as it is, unless a blank already ends the word there: that backslash can also be the end of a comment.
     /// </summary>
-    private static byte[] SeparateEscapedLines(byte[] source)
+    private static byte[] SeparateLines(byte[] source)
     {
-        if (source.AsSpan().IndexOf("\n\\"u8) < 0) return source;
         var separated = new List<byte>(source.Length + 16);
         for (var index = 0; index < source.Length; index++)
         {
+            var continues = source[index] == '\\' && index + 1 < source.Length;
+            if (continues) separated.Add(source[index++]);
             separated.Add(source[index]);
-            if (index + 1 == source.Length) break;
-            if (source[index] == '\\') separated.Add(source[++index]);
-            else if (source[index] == '\n' && source[index + 1] == '\\') separated.Add((byte)' ');
+            if (source[index] != '\n' || continues && !(index > 1 && source[index - 2] is (byte)' ' or (byte)'\t')) continue;
+            var line = source.AsSpan(index + 1);
+            if (line.StartsWith("\\"u8)) separated.Add((byte)' ');
+            else if (line.TrimStart(" \t\r\v\f"u8).StartsWith("$("u8)) index += line.Length - line.TrimStart(" \t\r\v\f"u8).Length;
         }
         return [.. separated];
     }
@@ -692,8 +696,8 @@ internal sealed partial class BashCommandAnalyzer
     }
 
     /// <summary>
-    /// The substitutions of an unquoted here-document that the grammar leaves unread: all in backquotes, and
-    /// <c>$(…)</c> after leading blanks or another <c>$</c>.
+    /// The substitutions of an unquoted here-document that the grammar leaves unread: all in backquotes, and the
+    /// <c>$(…)</c> that <see cref="SeparateLines"/> cannot help, such as one behind <c>\\</c> at a line start.
     /// </summary>
     private void ProcessHereDocument(Scope scope, int node)
     {
@@ -702,28 +706,27 @@ internal sealed partial class BashCommandAnalyzer
             || tree.Children(node).FirstOrDefault(child => tree.Kind(child) == "heredoc_start") is not (> 0 and var start)
             || IsQuotedDelimiter(tree, start)) return;
         var source = tree.Source;
-        var unread = new StringBuilder();
+        var unread = new List<byte>();
         var read = tree.StartByte(body);
         foreach (var child in tree.Children(body).Where(child => tree.Kind(child) != "heredoc_content").Append(-1))
         {
-            var text = Encoding.UTF8.GetString(source.AsSpan(read..(child < 0 ? tree.EndByte(body) : tree.StartByte(child))));
-            for (var index = 0; index < text.Length; index++)
+            var end = child < 0 ? tree.EndByte(body) : tree.StartByte(child);
+            for (; read < end; read++)
             {
-                if (text[index] == '\\') index++;
-                else if (text[index] == '$' && index + 1 < text.Length && text[index + 1] == '(')
+                if (source.AsSpan(read..end).StartsWith("$("u8))
                 {
                     // At the start of a here-document it is read, with everything after it.
-                    var rest = source.AsSpan((read + Encoding.UTF8.GetByteCount(text.AsSpan(0, index)))..tree.EndByte(body));
                     var delimiter = tree.Text(start);
-                    AnalyzeBackquoted(scope, unread.Append(text.AsSpan(0, index)).ToString());
-                    AnalyzeNested(scope, $": <<{delimiter}\n{Encoding.UTF8.GetString(rest)}\n{delimiter}\n", "here-document");
+                    AnalyzeBackquoted(scope, Encoding.UTF8.GetString([.. unread]));
+                    AnalyzeNested(scope, $": <<{delimiter}\n{Encoding.UTF8.GetString(source.AsSpan(read..tree.EndByte(body)))}\n{delimiter}\n", "here-document");
                     return;
                 }
+                unread.Add(source[read]);
+                if (source[read] == '\\' && read + 1 < end) unread.Add(source[++read]);
             }
-            unread.Append(text);
             if (child >= 0) read = tree.EndByte(child);
         }
-        AnalyzeBackquoted(scope, unread.ToString());
+        AnalyzeBackquoted(scope, Encoding.UTF8.GetString([.. unread]));
     }
 
     /// <summary>The commands in the backquotes of a text that the grammar read as plain text.</summary>

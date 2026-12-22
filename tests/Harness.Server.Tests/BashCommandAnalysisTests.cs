@@ -862,6 +862,8 @@ public sealed class BashCommandAnalysisTests
     [InlineData("cat <<E\n$x `git push`\nE")]
     [InlineData("cat <<E\n  $(git push)\nE")]
     [InlineData("cat <<-E\n\n\t$(git push)\n\tE")]
+    [InlineData("cat <<E\n\\\\$(git push)\nE")]
+    [InlineData("echo a\n# c \\\n\\git push")]
     [InlineData("echo \"${x:-`git push`}\"")]
     public void WordsTheGrammarMisplacesAreRead(string command)
     {
@@ -877,6 +879,15 @@ public sealed class BashCommandAnalysisTests
     [InlineData("echo a\\\n\\git push")]
     public void QuotedSubstitutionsAndContinuedLinesRunNothing(string command) =>
         Assert.DoesNotContain("git push", Commands(Analyze(command)));
+
+    [Fact]
+    public void AHereDocumentIsReadWhateverItsLengthAndBytes()
+    {
+        var lines = string.Concat(Enumerable.Repeat("\n  $(git push)", 600));
+        Assert.Empty(Analyze($"cat <<E{lines}\nE").Opaque);
+        // The script's é is one byte, which is not UTF-8.
+        Assert.Contains("git push", Commands(Analyze("bash x.sh", new() { ["x.sh"] = "cat <<E\né\\\\$(git push)\nE\n" })));
+    }
 
     [Theory]
     [InlineData("curl x | { bash; }", "commands piped into bash")]
