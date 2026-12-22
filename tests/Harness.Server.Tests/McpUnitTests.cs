@@ -120,6 +120,7 @@ public sealed class McpUnitTests
             ("""{"properties":{"x":{"type":"string"}},"required":["y"]}""", "declared parameter names"),
             ("""{"properties":{"x":{"$dynamicRef":"#a","type":"string"}}}""", "$dynamicRef"),
             ("""{"properties":{"x":{"type":"object","dependencies":{"a":{"$ref":"#/$defs/A"}}}},"$defs":{"A":{"type":"string"}}}""", "outside supported"),
+            ("""{"properties":{"x":{"type":"string"},"x":{"type":"integer"}}}""", "repeats a property name"),
         })
         {
             var result = McpSchemaNormalizer.Normalize(Json(unsafeSchema));
@@ -153,6 +154,21 @@ public sealed class McpUnitTests
             + $"}},\"$defs\":{{\"S\":{shared}}}}}";
         Assert.True(Encoding.UTF8.GetByteCount(expanded) < McpSchemaNormalizer.MaxRawSchemaBytes);
         Assert.Contains("normalized inputSchema exceeds", McpSchemaNormalizer.Normalize(Json(expanded)).Error, StringComparison.Ordinal);
+        // Eight levels of definitions that each use the next one twenty times: a few kilobytes that would inline to billions of copies.
+        var fan = string.Join(",", Enumerable.Range(0, 8).Select(level => $"\"L{level}\":{{\"type\":\"object\",\"properties\":{{"
+            + string.Join(",", Enumerable.Range(0, 20).Select(index => $"\"f{index}\":{{\"$ref\":\"#/$defs/L{level + 1}\"}}")) + "}}"));
+        Assert.Contains("expands to more than", McpSchemaNormalizer.Normalize(Json(
+            "{\"properties\":{\"x\":{\"$ref\":\"#/$defs/L1\"}},\"$defs\":{" + fan + ",\"L8\":{\"type\":\"string\"}}}")).Error, StringComparison.Ordinal);
+        // Keywords beside a reference are read by what they are: schemas are inlined, values are kept as written.
+        var beside = McpSchemaNormalizer.Normalize(Json("""
+            {"properties":{"x":{"$ref":"#/$defs/A","default":{"$id":"kept"},"properties":{"definitions":{"$ref":"#/$defs/B"}},
+              "anyOf":[{"$ref":"#/$defs/A"}]}},
+             "$defs":{"A":{"type":"object"},"B":{"type":"string"}}}
+            """));
+        Assert.Null(beside.Error);
+        var x = beside.Schema!.Value.GetProperty("properties").GetProperty("x");
+        Assert.Equal(("kept", "string", "object"), (x.GetProperty("default").GetProperty("$id").GetString(),
+            x.GetProperty("properties").GetProperty("definitions").GetProperty("type").GetString(), x.GetProperty("anyOf")[0].GetProperty("type").GetString()));
         Assert.Contains("'properties' must be an object", McpSchemaNormalizer.Normalize(Json("""{"properties":[]}""")).Error, StringComparison.Ordinal);
         Assert.Contains("parameter 'x' must be an object schema", McpSchemaNormalizer.Normalize(Json("""{"properties":{"x":true}}""")).Error,
             StringComparison.Ordinal);
@@ -166,6 +182,9 @@ public sealed class McpUnitTests
         var changed = first with { Description = "different" };
         Assert.Equal(McpCanonicalJson.Sha256(first.Definition()), McpCanonicalJson.Sha256(reordered.Definition()));
         Assert.NotEqual(McpCanonicalJson.Sha256(first.Definition()), McpCanonicalJson.Sha256(changed.Definition()));
+        // A repeated name reads as its last value; it must not fail the listing the tool is part of.
+        Assert.Equal(McpCanonicalJson.Sha256((first with { InputSchema = Json("""{"a":2}""") }).Definition()),
+            McpCanonicalJson.Sha256((first with { InputSchema = Json("""{"a":1,"a":2}""") }).Definition()));
         var roundTrip = McpAdvertisedTool.FromDefinition(JsonSerializer.SerializeToElement(first.Definition()));
         Assert.Equal(McpCanonicalJson.Sha256(first.Definition()), McpCanonicalJson.Sha256(roundTrip.Definition()));
 

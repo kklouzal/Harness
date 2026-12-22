@@ -360,11 +360,19 @@ internal static class McpCanonicalJson
 
     internal static JsonNode? Canonical(JsonElement value) => value.ValueKind switch
     {
-        JsonValueKind.Object => new JsonObject(value.EnumerateObject().OrderBy(property => property.Name, StringComparer.Ordinal)
-            .Select(property => KeyValuePair.Create(property.Name, Canonical(property.Value)))),
+        JsonValueKind.Object => CanonicalObject(value),
         JsonValueKind.Array => new JsonArray(value.EnumerateArray().Select(Canonical).ToArray()),
         _ => JsonNode.Parse(value.GetRawText())
     };
+
+    // A repeated name keeps its last value, as JSON readers do; the sort is stable.
+    private static JsonObject CanonicalObject(JsonElement value)
+    {
+        var canonical = new JsonObject();
+        foreach (var property in value.EnumerateObject().OrderBy(property => property.Name, StringComparer.Ordinal))
+            canonical[property.Name] = Canonical(property.Value);
+        return canonical;
+    }
 
     internal static string Sha256(JsonNode definition) =>
         Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(definition.ToJsonString())));
