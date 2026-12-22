@@ -170,6 +170,30 @@ public sealed class AssistantDeltaBroadcasterTests
         Assert.False(subscription.Reader.TryRead(out _));
     }
 
+    // The reset that clears a turn's reasoning waits in the queue a slow subscriber then overflows with the next turn's
+    // reply. Without it the browser kept the old reasoning beside the new reply, and the event stream, which counts both
+    // resets of the turn boundary, sent no saved state until the next turn.
+    [Fact]
+    public async Task ADropAfterATurnWithReasoningStillClearsThatReasoning()
+    {
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        var owner = Guid.NewGuid(); var conversation = Guid.NewGuid(); var run = Guid.NewGuid();
+        broadcaster.Start(owner, conversation, run);
+        using var subscription = broadcaster.Subscribe(owner, conversation)!;
+        broadcaster.PublishReasoning(owner, conversation, run, "first turn's reasoning");
+        broadcaster.ResetProviderTurn(owner, conversation, run, kept: true);
+
+        for (var index = 0; index <= AssistantDeltaBroadcaster.SubscriberCapacity; index++)
+            broadcaster.Publish(owner, conversation, run, "x");
+
+        var reply = await subscription.Reader.ReadAsync();
+        Assert.True(subscription.Reader.TryRead(out var reasoning));
+        Assert.Equal((true, false), (reply.Reset, reply.Reasoning));
+        Assert.Equal((true, true, 0L, ""), (reasoning.Reset, reasoning.Reasoning, reasoning.Sequence, reasoning.Text));
+        Assert.True(subscription.ProviderProgress.TryRead(out var progress));
+        Assert.Equal(2, progress.PrecedingDeltaResetCount);
+    }
+
     [Fact]
     public async Task FullSlowSubscriberStillReceivesCompletionReset()
     {
@@ -219,7 +243,7 @@ public sealed class AssistantDeltaBroadcasterTests
     }
 
     [Fact]
-    public void BoundsSubscribersAndPerDeltaBytes()
+    public void BoundsSubscribers()
     {
         using var broadcaster = new AssistantDeltaBroadcaster();
         var owner = Guid.NewGuid();
@@ -230,9 +254,33 @@ public sealed class AssistantDeltaBroadcasterTests
             .Select(_ => broadcaster.Subscribe(owner, conversation)).ToArray();
         Assert.All(subscriptions, Assert.NotNull);
         Assert.Null(broadcaster.Subscribe(owner, conversation));
-        Assert.Throws<InvalidOperationException>(() => broadcaster.Publish(
-            owner, conversation, run, new string('x', AssistantDeltaBroadcaster.MaxDeltaBytes + 1)));
         foreach (var subscription in subscriptions) subscription!.Dispose();
+    }
+
+    // The partial of a run resumed after a provider outage can hold the whole reply so far. It used to be refused as one
+    // oversized delta, which failed the run instead of resuming it.
+    [Fact]
+    public async Task ATextOverTheDeltaLimitArrivesAsTheSnapshot()
+    {
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        var owner = Guid.NewGuid(); var conversation = Guid.NewGuid(); var run = Guid.NewGuid();
+        broadcaster.Start(owner, conversation, run);
+        using var subscription = broadcaster.Subscribe(owner, conversation)!;
+        var reasoning = new string('r', AssistantDeltaBroadcaster.MaxDeltaBytes + 1);
+        var reply = new string('x', AssistantDeltaBroadcaster.MaxDeltaBytes + 1);
+
+        broadcaster.PublishReasoning(owner, conversation, run, reasoning);
+        broadcaster.Publish(owner, conversation, run, reply);
+        broadcaster.Publish(owner, conversation, run, "!");
+
+        var shownReply = await subscription.Reader.ReadAsync();
+        var shownReasoning = await subscription.Reader.ReadAsync();
+        var next = await subscription.Reader.ReadAsync();
+        Assert.Equal((true, false, 1L), (shownReply.Reset, shownReply.Reasoning, shownReply.Sequence));
+        Assert.Equal(reply, shownReply.Text);
+        Assert.Equal((true, true, 1L), (shownReasoning.Reset, shownReasoning.Reasoning, shownReasoning.Sequence));
+        Assert.Equal(reasoning, shownReasoning.Text);
+        Assert.Equal((false, false, 2L, "!"), (next.Reset, next.Reasoning, next.Sequence, next.Text));
     }
 
     [Fact]
