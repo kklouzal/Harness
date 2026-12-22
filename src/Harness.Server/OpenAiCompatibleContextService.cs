@@ -1106,8 +1106,8 @@ internal sealed class OpenAiCompatibleContextService
 
 internal sealed record HttpProviderModel(string Id, int? ContextMaximum);
 
-// Only project-owned context diagnostic text belongs in this exception. HTTP bodies,
-// model output and transport exception messages must never become its message.
+// Its message is project-owned diagnostic text, with at most the provider's own bounded refusal reason
+// (RejectionDetailAsync). Other HTTP body text, model output and transport exception messages never become part of it.
 internal sealed class ProviderContextDiagnosticException(string message, Exception? inner = null)
     : ProviderContextUnavailableException(message, inner)
 {
