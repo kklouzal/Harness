@@ -597,6 +597,20 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             Assert.NotNull(use);
             Assert.True(await context.Outcomes.RecordProcedureAsync(context.Owner, skill.Id, 1, SkillWindow.ForRun(later, context.Conversation, DateTimeOffset.UtcNow),
                 0.8, false, 2, 1, ct));
+            // The oldest one's run was rewound: with nothing to read, it holds back none of the others.
+            var rewound = Guid.NewGuid();
+            await using (var gone = new NpgsqlCommand("""
+                INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@rewound,@owner,@agent,'Rewound');
+                INSERT INTO runs(id,owner_user_id,conversation_id,status,created_at,started_at,completed_at)
+                    VALUES(@rewound,@owner,@rewound,'succeeded',clock_timestamp()-interval '1 day',clock_timestamp()-interval '1 day',clock_timestamp()-interval '1 day');
+                """, context.Connection))
+            {
+                gone.Parameters.AddWithValue("rewound", rewound); gone.Parameters.AddWithValue("owner", context.Owner); gone.Parameters.AddWithValue("agent", context.Agent);
+                await gone.ExecuteNonQueryAsync(ct);
+            }
+            Assert.NotNull(await context.Outcomes.RecordUsageAsync(context.Owner,
+                learnable with { Window = SkillWindow.ForRun(rewound, rewound, DateTimeOffset.UtcNow.AddDays(-1)) }, ct));
+            await context.ExecuteAsync($"UPDATE skill_usage_reviews SET enqueued_at=clock_timestamp()-interval '1 day' WHERE use_id<>'{use}'", ct);
             var queue = new SkillCurationQueue(context.ConnectionString, context.Outcomes, context.Store);
             Assert.Equal(1, await queue.RunOwnerAsync(context.Owner, ct));
             var state = JsonSerializer.Deserialize<SkillLearningState>(await context.ScalarAsync<string>(
@@ -608,6 +622,13 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             Assert.Equal(new[] { run, later }.Order(), usage.Runs!.Order());
             Assert.All(usage.Uses.SelectMany(item => item.EvidenceRefs), reference => Assert.Contains(state.Sources, source => source.Id.ToString("D") == reference));
             Assert.Equal("reviewed", await context.ScalarAsync<string>($"SELECT status FROM skill_usage_reviews WHERE use_id='{use}'", ct));
+            // A mode change ends the review before its call: the same items wait again, and the next pass asks about them.
+            await context.Catalog.SetModeAsync(context.Owner, SkillMode.Shadow, ct);
+            var ended = Assert.IsType<SkillLearningJob>(await context.Store.NextAsync(ct));
+            await context.Store.SaveAsync(ended, "stale", ended.State, ct);
+            Assert.Equal("queued", await context.ScalarAsync<string>($"SELECT status FROM skill_usage_reviews WHERE use_id='{use}'", ct));
+            Assert.Equal(1, await queue.RunOwnerAsync(context.Owner, ct));
+            Assert.Equal(1L, await context.ScalarAsync<long>("SELECT count(*) FROM skill_learning_jobs WHERE stage='distill' AND jsonb_array_length(state->'Usage'->'Uses')=2", ct));
             // Done or not, neither the use nor the occurrence is queued again.
             await context.ExecuteAsync("UPDATE skill_learning_jobs SET stage='done' WHERE scope_id IN (SELECT id FROM execution_scopes WHERE conversation_id=@conversation)", ct);
             Assert.Equal(0, await queue.RunOwnerAsync(context.Owner, ct));

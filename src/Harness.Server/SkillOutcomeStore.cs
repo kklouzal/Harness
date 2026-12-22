@@ -557,8 +557,8 @@ internal sealed class SkillOutcomeStore(string connectionString, TimeProvider? t
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    /// <summary>Marks uses reviewed once a usage review job holding them was queued (SkillCurationQueue); they are not queued
-    /// again, whatever becomes of that job.</summary>
+    /// <summary>Marks uses reviewed once a usage review job holding them was queued (SkillCurationQueue). They are queued again
+    /// only when that job ends unasked: a mode change or changed evidence (SkillLearningStore.RequeueUsesAsync).</summary>
     internal async Task CompleteReviewsAsync(Guid owner, IReadOnlyList<Guid> useIds, CancellationToken cancellationToken = default)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken);

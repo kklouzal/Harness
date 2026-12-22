@@ -117,7 +117,8 @@ internal sealed class SkillCurationQueue(string connectionString, SkillOutcomeSt
     }
 
     // Queued learnable uses and unassisted occurrences with failures not yet in a review, of current learned skills, at
-    // their current revision, oldest first.
+    // their current revision, oldest first. A run with nothing left to read (rewound, or its evidence retired) is passed
+    // over: as the oldest item it would choose a scope with no evidence and hold back every later one of its skill.
     private async Task<IReadOnlyList<Learnable>> LearnableAsync(Guid owner, CancellationToken cancellationToken)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken);
@@ -136,6 +137,7 @@ internal sealed class SkillCurationQueue(string connectionString, SkillOutcomeSt
             FROM items i JOIN skills s ON s.id=i.skill_id AND s.owner_user_id=@owner AND s.origin='learned' AND s.status IN ('active','shadow')
                 AND s.active_revision IS NOT NULL
             JOIN runs r ON r.id=i.run_id AND r.owner_user_id=@owner
+            WHERE {SkillLearningStore.RunReadableSql("r")}
             ORDER BY i.at,i.run_id LIMIT 400;
             """, ownerDb.Connection);
         command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("days", OccurrenceDays);
