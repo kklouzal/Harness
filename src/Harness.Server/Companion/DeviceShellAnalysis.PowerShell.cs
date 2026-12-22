@@ -989,7 +989,8 @@ internal sealed partial class DeviceShellAnalysis
         {
             // pwsh's Set-Location with no path goes home; Windows PowerShell stays.
             cwd.Widen();
-            if (paths.Home is { } home) cwd.Change(directory => directory is null ? home : directory);
+            if (paths.Home is { } home) cwd.Change(_ => home);
+            else cwd.Lose();
             return;
         }
         if (target.Text is not { } text || PowerShellProvider(text, out _) != PsProvider.FileSystem) cwd.Lose();
@@ -1321,7 +1322,7 @@ internal sealed partial class DeviceShellAnalysis
         ["argumentlist"] = PsParameter.LiteralPath,
         ["args"] = PsParameter.LiteralPath,
         ["verb"] = PsParameter.Recurse,
-        ["workingdirectory"] = PsParameter.Value,
+        ["workingdirectory"] = PsParameter.Destination,
         ["credential"] = PsParameter.Value,
         ["windowstyle"] = PsParameter.Value,
         ["redirectstandarderror"] = PsParameter.Value,
@@ -1341,6 +1342,7 @@ internal sealed partial class DeviceShellAnalysis
     private void StartProcess(List<PsToken> tokens, string display, DeviceCwd cwd, int depth)
     {
         PsToken? program = null;
+        var directory = cwd;
         var programArguments = new List<PsToken>();
         var positional = 0;
         for (var index = 0; index < tokens.Count; index++)
@@ -1350,7 +1352,8 @@ internal sealed partial class DeviceShellAnalysis
             if (token.IsParameter)
             {
                 var (written, attached) = ParameterName(token);
-                // Path stands for FilePath, LiteralPath for ArgumentList and Recurse for Verb in this table.
+                // Path stands for FilePath, LiteralPath for ArgumentList, Recurse for Verb and Destination for WorkingDirectory
+                // in this table.
                 switch (BindParameter(written, StartProcessParameters))
                 {
                     case PsParameter.Path:
@@ -1358,6 +1361,10 @@ internal sealed partial class DeviceShellAnalysis
                         break;
                     case PsParameter.LiteralPath:
                         programArguments.AddRange(ParameterValues(tokens, ref index, attached, token));
+                        break;
+                    case PsParameter.Destination:
+                        directory = StartedIn(ParameterValues(tokens, ref index, attached, token) is [var folder, ..]
+                            ? PowerShellPath(folder.Argument with { Glob = -1 }, cwd.Current) : null);
                         break;
                     case PsParameter.Recurse:
                         var verb = ParameterValues(tokens, ref index, attached, token).FirstOrDefault();
@@ -1398,7 +1405,7 @@ internal sealed partial class DeviceShellAnalysis
             Catastrophe($"Nests shells more than {MaxDepth} levels deep, too deep to check before it runs.", display);
             return;
         }
-        Native(DeviceShellFamily.PowerShell, NativeName(file, windows: true), arguments, display, display, cwd, depth + 1, null);
+        Native(DeviceShellFamily.PowerShell, NativeName(file, windows: true), arguments, display, display, directory, depth + 1, null);
     }
 
     /// <summary>Splits a Windows command line into arguments (spaces separate; double quotes group).</summary>
@@ -1444,7 +1451,7 @@ internal sealed partial class DeviceShellAnalysis
     private static readonly string[] PowerShellValueOptions =
     [
         "executionpolicy", "ep", "ex", "windowstyle", "w", "outputformat", "o", "of", "inputformat", "if", "in", "version", "v",
-        "psconsolefile", "configurationname", "configurationfile", "workingdirectory", "wd", "settingsfile", "custompipename",
+        "psconsolefile", "configurationname", "configurationfile", "settingsfile", "custompipename",
     ];
 
     /// <summary>
@@ -1474,6 +1481,12 @@ internal sealed partial class DeviceShellAnalysis
                 var option = text[1..].ToLowerInvariant();
                 var colon = option.IndexOf(':');
                 if (colon >= 0) option = option[..colon];
+                if (option == "wd" || (option.Length >= 2 && "workingdirectory".StartsWith(option, StringComparison.Ordinal)))
+                {
+                    DeviceArg? folder = colon >= 0 ? DeviceArg.Literal(text[(colon + 2)..]) : ++index < arguments.Count ? arguments[index] : null;
+                    cwd = StartedIn(folder is { } written ? Target(written with { Glob = -1 }, cwd.Current) : null);
+                    continue;
+                }
                 if (option is "c" or "commandwithargs" or "cwa" || (option.Length >= 2 && "command".StartsWith(option, StringComparison.Ordinal)))
                 {
                     RunCommandArguments(arguments.Skip(index + 1).ToArray());
