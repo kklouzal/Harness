@@ -247,7 +247,8 @@ export function DevicesView({ openHttpsSettings, openConversation, request = api
         {pane.kind === 'device' && (shownDevice
           ? <DeviceDetails key={shownDevice.id} device={shownDevice} now={now} openConversation={openConversation} remove={(id) => void remove(id)} removing={removing} request={request} support={support} />
           : list && <WorkspaceEmptyState description="It was removed. Choose another from the list." title="Device not found" />)}
-        {pane.kind === 'add' && <AddDevice
+        {/* The banner above says why, with Retry, when it was never read. */}
+        {pane.kind === 'add' && (support || !supportError) && <AddDevice
           now={now}
           openHttpsSettings={openHttpsSettings}
           list={list}
