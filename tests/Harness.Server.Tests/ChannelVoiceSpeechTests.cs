@@ -208,6 +208,54 @@ public sealed class ChannelVoiceSpeechTests
         Assert.Equal(["The capital of France is Paris.", "Harness could not complete that request."], Drain(reply));
     }
 
+    [Theory]
+    [InlineData("<tool_call>{\"name\": \"web_search\", \"arguments\": {\"query\": \"weather\"}}</tool_call>", null)]
+    [InlineData("I will look that up for you now. <tool_call>{\"name\": \"web_search\"}</tool_call>", "I will look that up for you now.")]
+    public void ADiscardedAttemptIsNotSpokenWhenTheNextOneOnlyCallsATool(string discarded, string? spoken)
+    {
+        // A tool call written as text is corrected, and the next attempt makes the real call without writing anything.
+        var reply = Reply();
+        reply.Append(discarded);
+        reply.EndTurn(kept: false);
+        reply.ToolCall("call-1");
+        reply.EndTurn(kept: true);
+        Assert.Equal(spoken is null ? [null] : [spoken, null], Drain(reply));
+        reply.Append("It is sunny in Berlin right now. Enjoy the day");
+        reply.EndStream();
+        reply.Finish();
+        Assert.Equal(["It is sunny in Berlin right now.", "Enjoy the day"], Drain(reply));
+    }
+
+    [Fact]
+    public void OnlyWhatTheLastAttemptWroteIsTheReply()
+    {
+        // The kept attempt repeated the start of the discarded one and ended there.
+        var reply = Reply();
+        reply.Append("The capital of France is Paris. It is a lar");
+        reply.EndTurn(kept: false);
+        reply.Append("The capital of France is Paris. It is");
+        reply.EndTurn(kept: true);
+        Assert.Equal(["The capital of France is Paris.", "It is"], Drain(reply));
+
+        // The same when the run ends with that attempt; its stream is ended twice (a run's end and its recovery).
+        reply = Reply();
+        reply.Append("The capital of France is Paris. It is a lar");
+        reply.EndTurn(kept: false);
+        reply.Append("The capital of France is Paris. It is");
+        reply.EndStream();
+        reply.EndStream();
+        reply.Finish();
+        Assert.Equal(["The capital of France is Paris.", "It is"], Drain(reply));
+
+        // A discarded attempt that nothing followed is not the reply either.
+        reply = Reply();
+        reply.Append("The capital of France is Paris. It is a lar");
+        reply.EndTurn(kept: false);
+        reply.EndStream();
+        reply.Finish();
+        Assert.Equal(["The capital of France is Paris."], Drain(reply));
+    }
+
     [Fact]
     public void AnAttemptIsComparedFromItsFirstVisibleCharacter()
     {
