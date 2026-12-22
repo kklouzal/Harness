@@ -562,9 +562,10 @@ llama.cpp's `/props` lists the efforts its loaded template renders distinctly in
 they are, sent as top-level `reasoning_effort`, and `none` as `off`. The server has rendered each
 one itself, so Harness does not probe them again; an unknown or repeated entry voids the whole list.
 A model whose list has no `none` cannot stop thinking: it gets no `off` choice, and background work
-that asks for thinking on or off fails unless the overrides below say what to send. An older server
-without the list, and vLLM, advertise no thinking controls, so their choices come only from the
-overrides. Neither server's reasoning is replayed.
+that asks for thinking off fails unless the overrides below say what to send. The list names no plain
+"on" either, so background work that asks for thinking on always needs the overrides. With them, the
+override's `on` and `off` are offered beside the listed efforts. An older server without the list, and
+vLLM, advertise no thinking controls, so their choices come only from the overrides. Neither server's reasoning is replayed.
 
 A supported binary toggle advertises `off` and `on`. Graded models advertise only their
 verified canonical efforts, with `off` only when disabling reasoning is supported.

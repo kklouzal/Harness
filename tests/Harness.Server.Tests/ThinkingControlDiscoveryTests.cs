@@ -99,6 +99,24 @@ public sealed class ThinkingControlDiscoveryTests
         Assert.Equal(1, requests);
     }
 
+    // An override's "on" may be saved in conversations from before the server listed efforts: it stays selectable.
+    [Fact]
+    public async Task LlamaCppOverrideKeepsItsOnChoiceBesideAdvertisedEfforts()
+    {
+        var discovery = new ThinkingControlDiscovery(new Factory(_ =>
+            """{"chat_template_caps":{"reasoning_effort_levels":["low","high"]}}"""));
+        var provider = Provider(ProviderTypes.LlamaCpp) with { ConfigurationJson = ThinkingTestConfiguration.Boolean };
+        Assert.Equal(["off", "on", "low", "high"], await discovery.ResolveReasoningEffortsAsync(provider, CancellationToken.None));
+        foreach (var (selection, enabled, effort) in new[] { ("on", true, null), ("off", false, null), ("low", true, "low") })
+        {
+            var payload = new Dictionary<string, object?>();
+            (await discovery.ResolveSelectionAsync(provider, selection, CancellationToken.None)).Apply(payload, true);
+            var kwargs = Assert.IsType<Dictionary<string, object?>>(payload["chat_template_kwargs"]);
+            Assert.Equal(enabled, ((JsonElement)kwargs["enable_thinking"]!).GetBoolean());
+            Assert.Equal(effort, payload.TryGetValue("reasoning_effort", out var sent) ? ((JsonElement)sent!).GetString() : null);
+        }
+    }
+
     [Fact]
     public async Task DistinctArbitraryInterpolationDoesNotEstablishModelSupport()
     {
