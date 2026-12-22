@@ -2955,7 +2955,7 @@ try {
         return Boolean(form && section && form.compareDocumentPosition(section) & Node.DOCUMENT_POSITION_FOLLOWING)
       }), true, 'the list follows the composer')
       const rows = await list.locator('.subagent-entry').evaluateAll(items => items.map(item => [item.querySelector('.subagent-entry-title').textContent,
-        item.querySelector('.subagent-status').textContent.replace(/ · retires \d\d:\d\d.*$/, ' · retires'),
+        item.querySelector('.subagent-status').textContent.replace(/ · retires \d{1,2}:\d\d.*$/, ' · retires'),
         item.querySelector('.subagent-usage').textContent, item.querySelector('.subagent-rate').textContent, item.classList.contains('finished'),
         item.getAttribute('aria-current')]))
       // The team list: handle, state, retirement time of an ended member, and its provider tokens.
@@ -3161,7 +3161,7 @@ try {
       await list.locator('.subagent-entry').nth(6).waitFor()
       const rows = await list.locator('.subagent-entry').evaluateAll(items => items.map(item => [
         item.querySelector('.subagent-handle')?.textContent ?? 'Main', item.dataset.level ?? null,
-        item.querySelector('.subagent-status').textContent.replace(/ · retires \d\d:\d\d.*$/, ''),
+        item.querySelector('.subagent-status').textContent.replace(/ · retires \d{1,2}:\d\d.*$/, ''),
         Math.round(parseFloat(getComputedStyle(item).paddingInlineStart))]))
       assert.deepEqual(rows.map(row => row.slice(0, 3)), [['Main', null, 'Running'], ['fuzz-run-6', '1', 'Running'], ['docs-sweep-3', '1', 'Queued'],
         ['parser-audit-1', '1', 'Running'], ['grammar-check-4', '2', 'Waiting · its subagents'], ['token-probe-5', '3', 'Waiting · reply'],

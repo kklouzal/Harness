@@ -2,6 +2,7 @@
 // read-only messages (TeamMessages.tsx), and the read-only transcript of a selected child conversation. The child's transcript has its own live state, read from the
 // child conversation's own SSE stream and REST history, so the parent conversation's live state, queued turns and
 // composer stay untouched while a child is shown.
+import { formatTime } from './dateTime.ts'
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { applyAssistantDelta, isAssistantDelta, visiblePartialText, type PartialAssistant } from './assistantDelta.ts'
 import { latestFailedCompaction as findLatestFailedCompaction } from './compactionHistory.ts'
@@ -50,8 +51,6 @@ type ListEntry = {
   /** An isolated member's branch and its merge state (subagentBranchLabel). */
   branch: { name: string; label: string; unmerged: boolean } | null
 }
-
-const retirementTime = (value: string) => new Date(value).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
 
 const TEAM_TABS = [{ value: 'members', label: 'Members' }, { value: 'messages', label: 'Team messages' }] as const
 
@@ -157,7 +156,7 @@ export const SubagentList = memo(function SubagentList({ main, subagents, trunca
             <span className={`subagent-status ${entry.status}`} title={description}>{subagentStatusLabel(entry.status)}
               {member?.subagent.waitingFor && <span className="subagent-waiting-for"> · {waitingForLabel(member.subagent.waitingFor)}</span>}
               {endReason && <span className="subagent-waiting-for"> · {endReason}</span>}
-              {entry.retiresAt && <span className="subagent-retires"> · retires {retirementTime(entry.retiresAt)}</span>}
+              {entry.retiresAt && <span className="subagent-retires"> · retires {formatTime(entry.retiresAt)}</span>}
               {entry.branch && <span className={`subagent-branch${entry.branch.unmerged ? ' unmerged' : ''}`}
                 title={`Own worktree on branch ${entry.branch.name}${entry.branch.unmerged ? '; not merged into the main branch yet' : ''}`}>
                 {' · '}{entry.branch.label}</span>}</span>
