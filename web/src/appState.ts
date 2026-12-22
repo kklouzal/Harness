@@ -91,6 +91,9 @@ export const emptyErrors = (): ErrorChannels => ({
   mutation: null,
 })
 
+/** A server status (`timed_out`) as words. */
+export const statusWords = (status: string): string => status.replaceAll('_', ' ')
+
 export const toolBubblePresentation = (tool: {
   status: string
   exitCode: number | null
@@ -108,9 +111,9 @@ export const toolBubblePresentation = (tool: {
     ? 'queued'
     : tool.status === 'running'
       ? 'executing'
-      : tool.status
+      : statusWords(tool.status)
   return {
-    ariaLabel: `${displayName} tool ${tool.status}`,
+    ariaLabel: `${displayName} tool ${statusWords(tool.status)}`,
     open: tool.status !== 'succeeded',
     phaseNote: tool.status === 'pending'
       ? 'Arguments received; waiting for Harness to start this tool.'

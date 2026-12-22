@@ -746,10 +746,10 @@ test('tool bubble presentation retains provider-neutral names across durable lif
   assert.deepEqual(toolBubblePresentation({
     status: 'timed_out', exitCode: null, providerToolName: 'exec_interactive', command: 'exec_interactive',
   }), {
-    ariaLabel: 'interactive terminal tool timed_out',
+    ariaLabel: 'interactive terminal tool timed out',
     open: true,
     phaseNote: null,
-    summary: 'interactive terminal · timed_out',
+    summary: 'interactive terminal · timed out',
   })
 })
 
