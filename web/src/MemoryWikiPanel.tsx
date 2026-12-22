@@ -104,7 +104,7 @@ export function MemoryWikiPanel({
             titleId="memory-wiki-title"
           />
           <AgentSelector agents={agents} id="wiki-agent" loading={loadingAgents} onSelect={id => changePage(() => selectAgent(id))} selectedAgentId={selectedAgent?.id ?? null} />
-          {selectedAgent && <button aria-current={statusShown ? 'page' : undefined} className={`rail-action memory-status-row${statusShown ? ' selected' : ''}`}
+          {selectedAgent && <button aria-current={statusShown ? 'true' : undefined} className={`rail-action memory-status-row${statusShown ? ' selected' : ''}`}
             onClick={() => { if (!statusShown) changePage(() => setStatusShown(true)) }} type="button">
             <span><strong>Memory status</strong><small>{memoryStatusSummary(wikiMaintenance, wikiMaintenanceUnavailable, Date.now())}</small></span>
             {attention > 0 && <CountBadge count={attention} label={`${attention} ${attention === 1 ? 'item needs' : 'items need'} attention`} />}

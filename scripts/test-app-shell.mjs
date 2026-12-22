@@ -911,7 +911,7 @@ try {
       await status.getByRole('heading', { name: 'Memory status' }).waitFor()
       await status.getByText('The latest run failed: provider could not measure or admit the context.', { exact: false }).waitFor()
       assert.equal(await status.getByText('context_unavailable', { exact: false }).count(), 0)
-      assert.equal(await statusRow.getAttribute('aria-current'), 'page')
+      assert.equal(await statusRow.getAttribute('aria-current'), 'true')
     })
 
     await check('a curation requeue acknowledgement survives a failing status refresh', async () => {
@@ -3210,11 +3210,22 @@ try {
       assert.equal(requested(new RegExp(`/api/agents/${agentC}/memory-wiki/directory`)).length, gammaReads)
       assert.equal(requested(new RegExp(`/api/agents/${agentB}/memory-wiki/directory`)).length, betaReads + 1, 'returning refreshes the listing')
     })
+    await check('on a phone the back control goes to the open Wiki page in the list', async () => {
+      await page.setViewportSize({ width: 360, height: 800 })
+      const frame = page.locator('.workspace-frame[data-view="memory-wiki"]')
+      const switcher = frame.locator(':scope > .workspace-pane-switch > button')
+      if (await frame.getAttribute('data-pane') === 'rail') await switcher.click()
+      await switcher.click()
+      await page.waitForFunction(() => document.activeElement?.textContent?.startsWith('Beta second'))
+      await page.keyboard.press('Enter')
+      await article('Beta second').waitFor()
+      await page.setViewportSize({ width: 1400, height: 1000 })
+    })
     await check('the open Wiki page survives Refresh, and each agent returns to its own page, also after a reload', async () => {
       await page.getByRole('button', { name: 'Refresh pages', exact: true }).click()
       await page.waitForFunction(() => !document.querySelector('.wiki-topic-navigator[aria-busy="true"]'))
       await article('Beta second').waitFor()
-      assert.match(await page.locator('.wiki-topic-page button[aria-current="page"]').textContent(), /^Beta second/)
+      assert.match(await page.locator('.wiki-topic-page button[aria-current="true"]').textContent(), /^Beta second/)
       await page.locator('#wiki-agent').selectOption(agentA)
       await article('Alpha second').waitFor()
       await page.reload()
