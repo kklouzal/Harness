@@ -613,6 +613,7 @@ public sealed class BashCommandAnalysisTests
     [InlineData("x=echo; x=git; $x log", "git log")]
     [InlineData("x=git; f() { $x status; }; f", "git status")]
     [InlineData("x=git; y=$x; $y diff", "git diff")]
+    [InlineData("x=git; export x=echo y=$x; $y diff", "git diff")]
     [InlineData("x=git; sudo \"$x\" push -f", "git push -f")]
     [InlineData("script='git push -f'; bash -c \"$script\"", "git push -f")]
     [InlineData("x=git; read -r -p \"Name for $USER: \" line; printf '%s\\n' \"$line\"; $x log", "git log")]

@@ -33,7 +33,8 @@ internal sealed partial class ShellBindings
     // Commands whose builtin is named by a run-time value, until SettleComputedNames resolves them.
     private readonly List<int> _computed = [];
     private readonly HashSet<string> _invalid = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, List<(int Offset, int Value)>> _definitions = new(StringComparer.Ordinal);
+    // Each assignment's end, where its value starts to apply, in text order.
+    private readonly Dictionary<string, List<(int End, int Value)>> _definitions = new(StringComparer.Ordinal);
     private readonly Dictionary<string, List<int>> _functions = new(StringComparer.Ordinal);
     private readonly Dictionary<int, List<int>> _deferred = [];
     private readonly HashSet<int> _positionalChangers = [];
@@ -120,7 +121,7 @@ internal sealed partial class ShellBindings
         var value = tree.ChildByField(node, "value");
         var appending = tree.Children(node).Any(child => !tree.IsNamed(child) && tree.Text(child) == "+=");
         if (parent == tree.Root && !appending && (value is null || tree.Kind(value.Value) != "array"))
-            (_definitions.TryGetValue(name, out var list) ? list : _definitions[name] = []).Add((tree.StartByte(node), value ?? -1));
+            (_definitions.TryGetValue(name, out var list) ? list : _definitions[name] = []).Add((tree.EndByte(node), value ?? -1));
         else if (tree.Kind(parent) == "declaration_command" && tree.Parent(parent) == tree.Root && !appending
                  && (value is null || tree.Kind(value.Value) != "array"))
             return; // Recorded by Declaration once its attributes are known.
@@ -163,7 +164,8 @@ internal sealed partial class ShellBindings
             var valid = topLevel && attributesAllowed && tree.Kind(name) == "variable_name"
                 && (value is null || tree.Kind(value.Value) != "array" && !ListsBraces(value.Value))
                 && !tree.Children(child).Any(token => !tree.IsNamed(token) && tree.Text(token) == "+=");
-            if (valid) (_definitions.TryGetValue(text, out var list) ? list : _definitions[text] = []).Add((tree.StartByte(child), value ?? -1));
+            // export x=a y=$x: the shell expands every word before the builtin sets a variable.
+            if (valid) (_definitions.TryGetValue(text, out var list) ? list : _definitions[text] = []).Add((tree.EndByte(node), value ?? -1));
             else _invalid.Add(text);
         }
     }
@@ -405,11 +407,11 @@ internal sealed partial class ShellBindings
         if (_disabled || depth >= MaxResolutionDepth || _invalid.Contains(name)
             || !_definitions.TryGetValue(name, out var definitions)) return null;
         var function = _function[use];
-        (int Offset, int Value) definition;
+        (int End, int Value) definition;
         if (function < 0)
         {
             var offset = _tree.StartByte(use);
-            var preceding = definitions.Where(item => item.Offset < offset).ToArray();
+            var preceding = definitions.Where(item => item.End <= offset).ToArray();
             if (preceding.Length == 0) return null;
             definition = preceding[^1];
         }
@@ -417,7 +419,7 @@ internal sealed partial class ShellBindings
         {
             // A function may run whenever it is called: only one agreed value, assigned before it is defined.
             var values = definitions.Select(item => item.Value < 0 ? "" : _tree.Text(item.Value)).Distinct(StringComparer.Ordinal).Count();
-            if (values != 1 || _tree.StartByte(function) < definitions[0].Offset) return null;
+            if (values != 1 || _tree.StartByte(function) < definitions[0].End) return null;
             definition = definitions[0];
         }
         if (definition.Value < 0) return ShellWord.FromLiteral("");
