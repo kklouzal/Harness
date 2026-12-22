@@ -6,7 +6,7 @@ import { latestRequestGuard } from './appState.ts'
 import { ApiError, api, failureText, jsonRequest } from './appApi.ts'
 import { ConfirmButton, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { CredentialHeaderRows } from './CredentialFields.tsx'
-import { formatDateTime } from './dateTime.ts'
+import { formatDateTime, formatTime } from './dateTime.ts'
 import { emptyCredentialHeaders, MAX_CREDENTIAL_TOKEN, type CredentialHeaderDraft } from './httpCredential.ts'
 import { mcpPaths, openMcpBrowserPage } from './mcp.ts'
 import {
@@ -225,7 +225,7 @@ function McpAccountServerRow({ server, request, onChanged, onReload }: {
     {server.oauth?.stepUpScope && <p className="mcp-panel-warning">The service asked for more permission (<code>{server.oauth.stepUpScope}</code>). Sign in again to grant it.</p>}
     {server.oauth?.unavailableReason && <p className="mcp-panel-warning">Sign-in is unavailable: {server.oauth.unavailableReason}</p>}
     {pending && <div className="mcp-signin-waiting">
-      <p role="status"><strong>Waiting for sign-in in the other tab.</strong> It expires at <time dateTime={pending.expiresAt}>{new Date(pending.expiresAt).toLocaleTimeString()}</time>;
+      <p role="status"><strong>Waiting for sign-in in the other tab.</strong> It expires at <time dateTime={pending.expiresAt}>{formatTime(pending.expiresAt)}</time>;
         this page updates when it finishes.</p>
       <div className="settings-actions">
         {authorizationUrl && <button className="secondary-button" disabled={busy} type="button" onClick={() => openMcpBrowserPage(authorizationUrl)}>Open the sign-in page again</button>}

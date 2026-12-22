@@ -1,6 +1,7 @@
 // Active memory settings, report and binding availability (docs/design/active-memory.md sections 2 and 10).
 // GET/PUT /api/agents/{id}/active-memory and its override/revert routes return one view, decoded here.
 import { isOneOf, isRecord } from './jsonValues.ts'
+import { formatDate } from './dateTime.ts'
 
 export type GateThresholds = { minScore: number; minMargin: number; semanticBypass: number }
 export type ActiveMemoryThresholds = { strict: GateThresholds; summarize: GateThresholds }
@@ -174,7 +175,7 @@ export function nextCalibrationText(view: Pick<ActiveMemoryView, 'enabled' | 'bi
   const due = Date.parse(view.nextCalibrationAt)
   return due <= now + 3_600_000
     ? 'The next calibration is due: it starts within the hour, once the compaction model is idle.'
-    : `Next calibration: ${new Date(due).toLocaleDateString(undefined, { dateStyle: 'medium' })}, when the compaction model is idle.`
+    : `Next calibration: ${formatDate(due)}, when the compaction model is idle.`
 }
 
 // ---- Try a message (POST …/active-memory/preview): a dry run with the saved settings; nothing is recorded.

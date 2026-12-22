@@ -12,11 +12,10 @@ import {
   type McpServer,
 } from './mcpRegistry.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
+import { formatTime } from './dateTime.ts'
 
 /** A sign-in this page started and whose authorization page it opened; the server's `oauth.pendingFlow` tracks it. */
 export type McpSignInFlow = { serverId: string; flowId: string; authorizationUrl: string; expiresAt: string }
-
-const time = (timestamp: string) => new Date(timestamp).toLocaleTimeString()
 
 /**
  * `POST .../oauth/start` with the server's revision, then the authorization page in a new tab (no opener,
@@ -51,7 +50,7 @@ export function McpSignInWaiting({ server, flow, disabled, onPaste }: {
   if (!pending) return null
   const reopen = flow?.serverId === server.id && flow.flowId === pending.flowId ? flow.authorizationUrl : null
   return <div className="mcp-signin-waiting">
-    <p role="status"><strong>Waiting for sign-in in the other tab.</strong> The sign-in expires at <time dateTime={pending.expiresAt}>{time(pending.expiresAt)}</time>;
+    <p role="status"><strong>Waiting for sign-in in the other tab.</strong> The sign-in expires at <time dateTime={pending.expiresAt}>{formatTime(pending.expiresAt)}</time>;
       this page updates when it finishes.</p>
     <div className="settings-actions">
       {reopen && <button className="primary-button" disabled={disabled} type="button" onClick={() => openMcpBrowserPage(reopen)}>Open the sign-in page again</button>}

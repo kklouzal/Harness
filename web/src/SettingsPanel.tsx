@@ -67,7 +67,7 @@ import { sessionResourceUrl } from './sessionTransport.ts'
 import { filterPaletteItems } from './commandPalette.ts'
 import { settingsPaletteSections, settingsRailSections } from './settingsSections.ts'
 import type { SettingsController } from './SettingsWorkspace.tsx'
-import { formatDateTime } from './dateTime.ts'
+import { formatDateTime, formatTime } from './dateTime.ts'
 
 /** Lazily loaded configuration surfaces share exactly one channel owner. */
 export function SettingsPanel({ active, bindingsActive, settings }: {
@@ -551,7 +551,7 @@ function ProviderDetailCard({ settings, provider }: { settings: SettingsControll
       <strong>Not responding since {formatDateTime(outage.since)}.</strong> {outage.failure ? `${outage.failure}. ` : ''}Work that needs
       this provider is paused and resumes by itself when it answers{outage.pausedConversationIds.length > 0
         ? `; ${outage.pausedConversationIds.length} of your conversations ${outage.pausedConversationIds.length === 1 ? 'is' : 'are'} waiting` : ''}. Harness
-      tries again at {new Date(outage.nextAttemptAt).toLocaleTimeString()}; Refresh status checks now.
+      tries again at {formatTime(outage.nextAttemptAt)}; Refresh status checks now.
     </p>}
     <div className="provider-live-status" aria-live="polite">
       <strong>Live status</strong>
@@ -900,8 +900,6 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
   )
 }
 
-const storageTime = (time: number) => formatDateTime(time)
-
 function StorageGovernanceCard({ settings }: { settings: SettingsController }) {
   const { storageError, storageLoading, storageStatus, loadStorageStatus } = settings
   // Measured when the section is shown (and on Refresh), not with every visit to Settings.
@@ -910,7 +908,7 @@ function StorageGovernanceCard({ settings }: { settings: SettingsController }) {
     // `loadStorageStatus` is a fresh closure per render of its owner; each mount reads once.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
-  const housekeeping = storageStatus?.housekeeping ? describeHousekeeping(storageStatus.housekeeping, storageTime) : null
+  const housekeeping = storageStatus?.housekeeping ? describeHousekeeping(storageStatus.housekeeping, formatDateTime) : null
   const due = (count: number, what: string) => count > 0 ? <small className="storage-due">{count.toLocaleString()} {what}</small> : null
   return (
     <section aria-busy={storageLoading} aria-labelledby="storage-governance-title" className={`${workspaceClasses.surface} storage-governance`}>

@@ -12,7 +12,7 @@ import { STORAGE_RECOVERY_POLL_MS, type Loadable } from './codingHooks.ts'
 import { Dialog, SegmentedControl } from './AppPrimitives.tsx'
 import { KeyboardScrollable, MessageBody } from './messageBody.ts'
 import { Icon } from './icons.tsx'
-import { formatDateTime } from './dateTime.ts'
+import { formatDateTime, formatTime } from './dateTime.ts'
 
 export type ProjectSettingsTab = 'general' | 'github' | 'storage' | 'project'
 
@@ -234,7 +234,7 @@ export function StorageOfflineNotice({ storage, check, compact = false }: { stor
       {!compact && <NoticeDetails label="Storage check details">
         <p className="storage-offline-detail">Runs, rewinds, file views, diffs and pull requests wait until the share answers again.
           Harness never falls back to local storage. It checks every {STORAGE_RECOVERY_POLL_MS / 1000} seconds{storage.checkedAt
-          ? <>, last at <time dateTime={storage.checkedAt}>{new Date(storage.checkedAt).toLocaleTimeString()}</time></> : null}.</p>
+          ? <>, last at <time dateTime={storage.checkedAt}>{formatTime(storage.checkedAt)}</time></> : null}.</p>
       </NoticeDetails>}
       {storage.error && <p className="storage-offline-detail">The last check failed: {storage.error}</p>}
     </div>

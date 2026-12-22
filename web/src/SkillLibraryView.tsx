@@ -3,6 +3,7 @@ import { useDiscardConfirmation, useLeaveGuard } from './DiscardChangesDialog.ts
 import { AcknowledgedResponseError, api, jsonRequest } from './appApi.ts'
 import { ConfirmButton, WorkspaceBody, WorkspaceContent, WorkspaceFrame, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
+import { formatDate } from './dateTime.ts'
 import { SkillModeControl, type SkillMode } from './SkillModeSettings.tsx'
 import {
   canActivateSkill, decodeMiningStatus, decodeSkillDetail, decodeSkillMode, decodeSkillPage, describeMiningFailure, describeMiningRetry, describeSkillRetention,
@@ -48,7 +49,6 @@ function rememberTab(tab: SkillOrigin) {
 const MINING_POLL_MS = 20_000
 const SEARCH_DELAY_MS = 300
 
-const formatDate = (time: number) => new Date(time).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })
 const plural = (count: number, one: string, many = `${one}s`) => `${count.toLocaleString()} ${count === 1 ? one : many}`
 
 function MiningFailure({ code }: { code: string }) {
@@ -519,8 +519,8 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
               {skill.summary && <p className="skill-library-summary">{skill.summary}</p>}
               <p className="skill-library-note">
                 {skill.origin === 'user' ? 'Written by you' : `Learned by ${skill.originAgentName ?? 'a removed agent'}`} · revision {skill.revision}
-                {skill.revisedAt !== undefined && <> · updated {formatDate(Date.parse(skill.revisedAt))}</>}
-                {skill.lastUsedAt !== undefined && skill.status !== 'shadow' && <> · {skill.lastUsedAt === null ? 'never used' : `last used ${formatDate(Date.parse(skill.lastUsedAt))}`}</>}
+                {skill.revisedAt !== undefined && <> · updated {formatDate(skill.revisedAt)}</>}
+                {skill.lastUsedAt !== undefined && skill.status !== 'shadow' && <> · {skill.lastUsedAt === null ? 'never used' : `last used ${formatDate(skill.lastUsedAt)}`}</>}
               </p>
               {skill.retirementReason && <p className="skill-library-note">{retirementLabels[skill.retirementReason] ?? `Retired: ${skill.retirementReason.replaceAll('_', ' ')}.`}</p>}
               {retention && <p className={`skill-library-note${retention.soon ? ' skill-library-expiring' : ''}`}>{retention.text}.</p>}

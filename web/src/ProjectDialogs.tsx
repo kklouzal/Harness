@@ -26,7 +26,7 @@ import { compactByteCount } from './byteCount.ts'
 import { CLIENT_BOOTSTRAP_PATH, decodeClientBootstrap, type ClientBootstrap } from './clientBootstrap.ts'
 import { decodeRemoteRoots, remoteRootLine, remoteRootPaths, type RemoteRoot } from './remoteRoots.ts'
 import { Icon } from './icons.tsx'
-import { formatDateTime } from './dateTime.ts'
+import { formatDate, formatDateTime } from './dateTime.ts'
 import { openAccountPanel } from './accountPanelLink.ts'
 
 function PausedCreation({ execution, message }: { execution: CodingExecution; message: string }) {
@@ -907,9 +907,9 @@ function UpstreamForm({ project, view, changed }: { project: CodingProject; view
     : !view.credentialConfigured ? <span className="tone-badge tone-neutral">No token</span>
       : !view.credentialUsable ? <span className="tone-badge tone-danger">Saved token unusable: enter it again</span>
         : tokenExpired(view.credentialExpiresAt, Date.now())
-          ? <span className="tone-badge tone-danger">Token expired {new Date(view.credentialExpiresAt!).toLocaleDateString()}: replace it</span>
+          ? <span className="tone-badge tone-danger">Token expired {formatDate(view.credentialExpiresAt!)}: replace it</span>
           : <span className="tone-badge tone-positive">Token saved{view.credentialExpiresAt
-            ? ` · expires ${new Date(view.credentialExpiresAt).toLocaleDateString()}` : ''}</span>
+            ? ` · expires ${formatDate(view.credentialExpiresAt)}` : ''}</span>
   return <form className="dialog-form plain" id={formId} onSubmit={save}>
     <p className="muted">{view.configured
       ? <>Pull requests from this project go to <a href={view.url ?? undefined} rel="noopener noreferrer" target="_blank">

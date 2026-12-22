@@ -8,7 +8,7 @@ import type { summarizeUnsentWork } from './unsentWork.ts'
 import { workspaceViews, type WorkspaceViewId } from './viewArchitecture.ts'
 import { ConfirmButton } from './AppPrimitives.tsx'
 import { FeedbackButton, useFeedbackShell } from './FeedbackDialog.tsx'
-import { formatDateTime } from './dateTime.ts'
+import { formatDateTime, formatTime } from './dateTime.ts'
 import { providerStatusName } from './providerRegistry.ts'
 
 /** An unsent-work entry; orphaned ones carry their inline removal warning. */
@@ -47,7 +47,7 @@ type ShellHeaderProps = {
 function providerOutageSummary(outage: ProviderOutage): string {
   const paused = outage.pausedConversationIds.length
   return `${outage.failure ? `${outage.failure} · ` : ''}down since ${formatDateTime(outage.since)} · next attempt ${
-    new Date(outage.nextAttemptAt).toLocaleTimeString()} · ${paused} of your conversations paused`
+    formatTime(outage.nextAttemptAt)} · ${paused} of your conversations paused`
 }
 
 /** Escape closes the open status disclosure and returns focus to its summary. */

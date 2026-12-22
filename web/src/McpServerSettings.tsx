@@ -61,7 +61,7 @@ import { McpOAuthCallbackDialog, McpSignInWaiting, mcpSignInFailureText, startMc
 import { FileDiffView } from './ToolCallDetails.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
-import { formatDateTime } from './dateTime.ts'
+import { formatDate, formatDateTime } from './dateTime.ts'
 
 export type McpRegistryView = { count: number; rail: ReactNode; detail: ReactNode; title: string; description: string }
 type Selection = { kind: 'none' } | { kind: 'add' } | { kind: 'server'; id: string }
@@ -681,7 +681,7 @@ function McpPromptRow({ prompt }: { prompt: McpPrompt }) {
       <span className="mcp-tool-name" id={`${id}-name`}><code>{prompt.commandName ? `/${prompt.commandName}` : prompt.name}</code>
         {prompt.title && <span>{prompt.title}</span>}</span>
       <span className="mcp-tool-badges">
-        {removed && <span className="tone-badge">Removed {new Date(prompt.removedAt!).toLocaleDateString()}</span>}
+        {removed && <span className="tone-badge">Removed {formatDate(prompt.removedAt!)}</span>}
         {!removed && prompt.commandError && <span className="tone-badge tone-danger">Not offered</span>}
       </span>
     </div>
