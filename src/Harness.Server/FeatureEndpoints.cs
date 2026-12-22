@@ -2700,9 +2700,10 @@ internal static class FeatureEndpoints
         error = "Cannot delete until the project terminals are confirmed closed. Data was retained; their cleanup is retried."
     }, statusCode: StatusCodes.Status503ServiceUnavailable);
 
-    private static IResult BrowserDeletionUnavailable() => Results.Problem(
-        "Cannot delete until browser cleanup is confirmed. Data was retained; recover the execution runtime before retrying.",
-        statusCode: StatusCodes.Status503ServiceUnavailable);
+    private static IResult BrowserDeletionUnavailable() => Results.Json(new
+    {
+        error = "Cannot delete until browser cleanup is confirmed. Data was retained; recover the execution runtime before retrying."
+    }, statusCode: StatusCodes.Status503ServiceUnavailable);
 
     private static async Task<IResult> CreateMessageAsync(
         Guid conversationId,

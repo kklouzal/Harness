@@ -61,7 +61,9 @@ public sealed class ManagedBrowserDeletionPostgreSqlTests
             using (var failed = await deletion.WaitAsync(TimeSpan.FromSeconds(5)))
             {
                 Assert.Equal(HttpStatusCode.ServiceUnavailable, failed.StatusCode);
-                Assert.DoesNotContain("private runtime diagnostics", await failed.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+                var answer = await failed.Content.ReadAsStringAsync();
+                Assert.DoesNotContain("private runtime diagnostics", answer, StringComparison.Ordinal);
+                Assert.Contains("Cannot delete until browser cleanup is confirmed.", answer, StringComparison.Ordinal);
             }
             Assert.True(await ConversationExists(cs, conversation.Id));
             Assert.False(Directory.Exists(Path.Combine(workspace, conversation.AgentId.ToString("D"))));
