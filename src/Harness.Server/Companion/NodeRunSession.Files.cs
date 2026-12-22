@@ -144,7 +144,7 @@ internal sealed partial class NodeRunSession
         }
         using var stream = new MemoryStream(content, writable: false);
         var digest = Convert.ToHexString(SHA256.HashData(content)).ToLowerInvariant();
-        var uploaded = await Router.UploadArtifactAsync(target.DeviceId!.Value, devicePath, stream, content.Length, digest, expectedSha256, cancellationToken);
+        var uploaded = await UploadAsync(target, devicePath, stream, content.Length, digest, expectedSha256, cancellationToken);
         return uploaded.IsOk ? null : ToReceipt(target, uploaded, book, "file_write");
     }
 

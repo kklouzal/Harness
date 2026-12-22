@@ -1287,11 +1287,14 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
 
         // A publish's answer can be lost with its connection. Asked again when the device is back: nothing is sent twice.
+        // An edited file too large for one call is published the same way as a copy.
         [PostgreSqlFact]
-        public async Task ACopyWhosePublishAnswerWasLostAsksTheDeviceInsteadOfSendingAgain()
+        public async Task AnUploadWhosePublishAnswerWasLostAsksTheDeviceInsteadOfSendingAgain()
         {
             await using var rig = await NodeRigAsync();
             await File.WriteAllTextAsync(Path.Combine(rig.WorkspaceOf, "lost.txt"), "lost answer", rig.Token);
+            var large = Encoding.UTF8.GetBytes("old" + new string('n', NodeRunSession.DirectWriteBytes));
+            var digest = Convert.ToHexString(SHA256.HashData(large)).ToLowerInvariant();
             var end = Guid.NewGuid();
             var uploads = 0;
             rig.Router.OnUpload = (_, _, _, _, _) =>
@@ -1299,13 +1302,25 @@ public sealed partial class RunWorkerPostgreSqlTests
                 uploads++;
                 return Task.FromResult(new CompanionCallOutcome(end, "unknown", null, new CompanionErrorBody(CompanionProtocol.Errors.OutcomeUnknown, "The connection ended.", true, false), true));
             };
-            rig.Router.OnCall = (call, _) => call.Method == "call.inspect"
-                ? FakeDeviceRouter.Ok(call, new CompanionCallInspectResult("completed", "ok", JsonSerializer.SerializeToElement(new { path = "/home/me/lost.txt" }), null, null))
-                : FakeDeviceRouter.Ok(call, new { });
+            rig.Router.OnDownload = async (_, destination) =>
+            {
+                await destination.WriteAsync(large);
+                return new(new(Guid.NewGuid(), "ok", null, null, true), null, large.Length);
+            };
+            rig.Router.OnCall = (call, _) => call.Method switch
+            {
+                "call.inspect" => FakeDeviceRouter.Ok(call, new CompanionCallInspectResult("completed", "ok", JsonSerializer.SerializeToElement(new { path = "/home/me/lost.txt" }), null, null)),
+                CompanionProtocol.Methods.FileStat => FakeDeviceRouter.Ok(call, new CompanionStatResult("/home/me/large.txt", "file", large.Length, null, digest)),
+                CompanionProtocol.Methods.ArtifactFromPath => FakeDeviceRouter.Ok(call, new CompanionArtifactInfo("artifact-1", large.Length, digest, "text/plain", "2026-11-03T00:00:00Z")),
+                _ => FakeDeviceRouter.Ok(call, new { })
+            };
             var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
-            var results = await NodeTurnAsync(rig, claim, [(NodeTools.CopyName, new { from_node = "harness", from_path = "lost.txt", to_node = "dev-01", to_path = "/home/me/lost.txt" })]);
+            var results = await NodeTurnAsync(rig, claim, [
+                (NodeTools.CopyName, new { from_node = "harness", from_path = "lost.txt", to_node = "dev-01", to_path = "/home/me/lost.txt" }),
+                (FileTools.EditName, new { path = "large.txt", old_text = "old", new_text = "new", node = "dev-01" })]);
             Assert.Equal("copied", (string)JsonNode.Parse(results[0].Content)!["status"]!);
-            Assert.Equal(1, uploads);
+            Assert.True(results[1].Success, results[1].Content);
+            Assert.Equal(2, uploads);
         }
 
         // Spec 4.2 and 17.4: the same pair as a job, listed with its run's sessions, read by exec_status, and it ends with its run.

@@ -1117,7 +1117,7 @@ After restart, cancel an `accepted` operation that never reached `started` witho
 
 Define the digest over method, normalized JSON arguments, run/desktop ownership, and execution settings using a deterministic serializer. Session routing metadata is handled separately; this digest is for conflict detection, not a cryptographic authentication substitute.
 
-An artifact upload's `write_begin` and `write_end` are effectful, and the device journals them, but Harness keeps no row for them. A row exists to stop a retry becoming a second effect, and these cannot be retried into one: a transfer has one UUID, the device forgets it at `write_end`, and a repeat of the tool call starts a new transfer that a file already there refuses, or its expected digest does. An unanswered `write_end` is asked about by `call.inspect`, on the same connection or after a reconnect, and otherwise is `outcome_unknown` like any other call. The publish itself is atomic, so a file is either whole or absent.
+An artifact upload's `write_begin` and `write_end` are effectful, and the device journals them, but Harness keeps no row for them. A row exists to stop a retry becoming a second effect, and these cannot be retried into one: a transfer has one UUID, the device forgets it at `write_end`, and a repeat of the tool call starts a new transfer that a file already there refuses, or its expected digest does. An unanswered `write_end` is asked about by `call.inspect`, on the same connection or after a reconnect, and otherwise is `outcome_unknown` like any other call. An upload that ended before its `write_end` was sent wrote nothing, and its error says so. The publish itself is atomic, so a file is either whole or absent.
 
 There is a crash window between an external effect and recording its result. This design provides duplicate suppression with explicit uncertainty, not exactly-once side effects, which matches `docs/architecture.md`.
 
@@ -1324,6 +1324,8 @@ Binary offsets and acknowledgment `next_offset` values are absolute offsets with
 Abandon transfer instances on disconnect. Retained immutable artifacts can be read again by offset through a newly authenticated connection. A connection too slow to satisfy liveness fails through the ordinary reconnect policy.
 
 Do not base64-wrap a whole video in a control message. Do not allocate memory based on an unbounded declared length. Streaming must tolerate a slow consumer and disk exhaustion without hanging the control plane. A chunk the device's disk refuses is acknowledged like any other, its temporary file goes at once, and `write_end` answers `file_io_error`: one full disk fails one upload, not the connection and every job on it.
+
+An upload cancelled part-way is aborted with `artifact.write_abort`, and none of its chunks still queued on Harness is sent after that.
 
 Clean up expired artifacts and enforce the total quota. Artifact read failures after expiry must not restart the operation that created the artifact.
 

@@ -94,12 +94,14 @@ public sealed class CompanionDeviceRouterTests
     private sealed class FakeDevice : IAsyncDisposable
     {
         private readonly Pipe _toServer = new(new PipeOptions(pauseWriterThreshold: 0));
-        private readonly Pipe _toDevice = new(new PipeOptions(pauseWriterThreshold: 0));
+        private readonly Pipe _toDevice;
         internal readonly WebSocket Client;
         internal readonly WebSocket Server;
 
-        internal FakeDevice()
+        // A slow link holds the server's send until the device reads; the other takes everything at once.
+        internal FakeDevice(bool slowLink = false)
         {
+            _toDevice = new(slowLink ? new PipeOptions(pauseWriterThreshold: 64 * 1024, resumeWriterThreshold: 1) : new PipeOptions(pauseWriterThreshold: 0));
             Client = WebSocket.CreateFromStream(new Duplex(_toDevice.Reader.AsStream(), _toServer.Writer.AsStream()), new WebSocketCreationOptions { IsServer = false, KeepAliveInterval = TimeSpan.Zero });
             Server = WebSocket.CreateFromStream(new Duplex(_toServer.Reader.AsStream(), _toDevice.Writer.AsStream()), new WebSocketCreationOptions { IsServer = true, KeepAliveInterval = TimeSpan.Zero });
         }
@@ -189,9 +191,9 @@ public sealed class CompanionDeviceRouterTests
     private static AuthenticatedDevice Authenticated(Guid id, DateTimeOffset? notAfter = null) =>
         new(DeviceRow(id), "aabb", notAfter ?? DateTimeOffset.UtcNow.AddDays(30), 1, WorkFenced: false);
 
-    private static async Task<(FakeDevice Device, Task Connection, Guid Session)> ConnectAsync(CompanionDeviceRouter router, Guid id, DateTimeOffset? notAfter = null)
+    private static async Task<(FakeDevice Device, Task Connection, Guid Session)> ConnectAsync(CompanionDeviceRouter router, Guid id, DateTimeOffset? notAfter = null, bool slowLink = false)
     {
-        var device = new FakeDevice();
+        var device = new FakeDevice(slowLink);
         var connection = router.RunConnectionAsync(device.Server, Authenticated(id, notAfter), CancellationToken.None);
         await device.SendHelloAsync();
         using var welcome = await device.ReceiveAsync("welcome");
@@ -928,6 +930,77 @@ public sealed class CompanionDeviceRouterTests
             await connection.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
             var outcome = await upload.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
             Assert.False(outcome.IsOk);
+        }
+    }
+
+    // Control frames go before chunks, so a chunk still queued when its upload is cancelled would follow the abort,
+    // and a device ends the connection over a chunk of a transfer it does not know.
+    [Fact]
+    public async Task ACancelledUploadsQueuedChunkIsNotSentAfterItsAbort()
+    {
+        var (router, _) = NewRouter();
+        var id = Guid.NewGuid();
+        var (device, _, _) = await ConnectAsync(router, id, slowLink: true);
+        await using (device)
+        {
+            var content = new byte[(int)CompanionProtocol.ArtifactChunkBytes];
+            using var cancel = new CancellationTokenSource();
+            async Task<(Task<CompanionCallOutcome> Upload, string Transfer, string Call)> BeginAsync(string path, CancellationToken token)
+            {
+                var upload = router.UploadArtifactAsync(id, path, new MemoryStream(content), content.Length, new string('0', 64), null, token);
+                using var begin = await device.ReceiveAsync("call");
+                return (upload, begin.RootElement.GetProperty("params").GetProperty("transfer_id").GetString()!, begin.RootElement.GetProperty("call_id").GetString()!);
+            }
+            var (first, firstTransfer, firstCall) = await BeginAsync("/tmp/first", CancellationToken.None);
+            var (second, secondTransfer, secondCall) = await BeginAsync("/tmp/second", cancel.Token);
+            // The first one's chunk holds the link, so the second one's waits behind it.
+            foreach (var call in new[] { firstCall, secondCall })
+            {
+                await device.SendAsync("result", new CompanionResultFrame(call, "ok", null, null));
+                await Task.Delay(200, TestContext.Current.CancellationToken);
+            }
+            cancel.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => second);
+
+            using var abort = await device.ReceiveAsync("call");
+            Assert.Equal(CompanionProtocol.Methods.ArtifactWriteAbort, abort.RootElement.GetProperty("method").GetString());
+            Assert.Equal(secondTransfer, abort.RootElement.GetProperty("params").GetProperty("transfer_id").GetString());
+            await device.SendAsync("artifact_ack", new CompanionArtifactAckFrame(firstTransfer, content.Length));
+            using var end = await device.ReceiveAsync("call");
+            Assert.Equal(CompanionProtocol.Methods.ArtifactWriteEnd, end.RootElement.GetProperty("method").GetString());
+            await device.SendAsync("result", new CompanionResultFrame(end.RootElement.GetProperty("call_id").GetString()!, "ok", null, null));
+            Assert.True((await first.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken)).IsOk);
+            Assert.Equal(Guid.Parse(firstTransfer), new Guid(Assert.Single(device.Chunks).AsSpan(1, 16), bigEndian: true));
+        }
+    }
+
+    // Only write_end publishes. An upload that ends before it has a certain outcome, and the device is told to drop
+    // whatever its unanswered write_begin may have opened.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AnUploadThatNeverReachedItsEndWroteNothing(bool connectionLost)
+    {
+        var (router, _) = NewRouter();
+        var id = Guid.NewGuid();
+        var (device, _, _) = await ConnectAsync(router, id);
+        await using (device)
+        {
+            using var cancel = new CancellationTokenSource();
+            var upload = router.UploadArtifactAsync(id, "/tmp/file", new MemoryStream(new byte[10]), 10, new string('0', 64), null, cancel.Token);
+            using var begin = await device.ReceiveAsync("call");
+            if (connectionLost) device.Client.Abort();
+            else
+            {
+                cancel.Cancel();
+                using var abort = await device.ReceiveAsync("call");
+                Assert.Equal(CompanionProtocol.Methods.ArtifactWriteAbort, abort.RootElement.GetProperty("method").GetString());
+                Assert.Equal(begin.RootElement.GetProperty("params").GetProperty("transfer_id").GetString(), abort.RootElement.GetProperty("params").GetProperty("transfer_id").GetString());
+            }
+            var outcome = await upload.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            Assert.Equal("error", outcome.Status);
+            Assert.False(outcome.Error!.MayHaveExecuted);
+            Assert.EndsWith("Nothing was written.", outcome.Error.Message);
         }
     }
 
