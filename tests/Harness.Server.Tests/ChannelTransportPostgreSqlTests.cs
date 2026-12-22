@@ -2278,6 +2278,12 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 await activityWorker.ReconcileOnceAsync(CancellationToken.None);
                 Assert.Equal(ChannelTurnActivity.None, recorder.Updates[^1].Activity);
 
+                // Finished turns without a reply, on a message that shows nothing, get no reaction: nothing would clear it.
+                await ExecuteAsync(connectionString, "DELETE FROM channel_outbox WHERE source_event_id=@id;", receipt.Id);
+                var updates = recorder.Updates.Count;
+                await activityWorker.ReconcileOnceAsync(CancellationToken.None);
+                Assert.Equal(updates, recorder.Updates.Count);
+
                 await inbox.ReceiveAsync(account,
                     Envelope("orphaned-activity", "allowed", "work"),
                     CancellationToken.None);
