@@ -901,6 +901,10 @@ public sealed class BashCommandAnalysisTests
     [InlineData("wget 'http://h/a/x.sh' && bash x.sh", "bash script created by the same command")]
     [InlineData("sed -i s/a/b/ x.sh && bash x.sh", "bash script created by the same command")]
     [InlineData("echo 'git push' > x.sh && bash x.sh", "bash script created by the same command")]
+    [InlineData("cd . && bash gone.sh", "bash script not found")]
+    [InlineData("cd /workspaces/agent-1 && bash gone.sh", "bash script not found")]
+    [InlineData("bash /*/agent-1/p.sh", "bash script path computed at run time")]
+    [InlineData("source ../*/p.sh", "sourced script path computed at run time")]
     public void InputsAndScriptsOnlyKnownAtRunTimeAreOpaque(string command, string construct) =>
         Assert.Equal(construct, Assert.Single(Analyze(command, PushScripts).Opaque).Construct);
 
@@ -933,6 +937,22 @@ public sealed class BashCommandAnalysisTests
     [InlineData("find -L .git -delete", "write:.git|read:.git")]
     public void ClusteredAndReplacedOperandsReportTheirFiles(string command, string paths) =>
         Assert.Equal(paths.Split('|', StringSplitOptions.RemoveEmptyEntries), Paths(Analyze(command)));
+
+    [Fact]
+    public void AGlobPassedToAFunctionIsAFileOnlyKnownAtRunTime()
+    {
+        Assert.Equal(["read:<\"$1\">"], Paths(Analyze("f() { cat \"$1\"; }; f .en*")));
+        Assert.Equal("git <{}>", Commands(Analyze("parallel git {1} ::: push"))[1]);
+    }
+
+    // Each word below would keep the whole 40 KiB list, and each cd the whole path before it.
+    [Fact]
+    public void ExpandedWordsAndNestedDirectoriesStayBounded()
+    {
+        Assert.Equal("brace list", Assert.Single(Analyze("git $x{" + string.Concat(Enumerable.Repeat("a,", 20_000)) + "b}").Opaque).Construct);
+        var nested = string.Concat(Enumerable.Repeat($"cd {new string('d', 200)}; ", 100)) + "./x.sh";
+        Assert.Equal("script run by path after a change to a run-time directory", Assert.Single(Analyze(nested, PushScripts).Opaque).Construct);
+    }
 
     [Fact]
     public void ParserUnavailableMakesEveryCommandOpaque()

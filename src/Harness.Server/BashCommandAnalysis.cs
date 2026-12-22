@@ -216,7 +216,10 @@ internal sealed partial class ShellWord
             {
                 // {$,a}x makes $x and ax: what follows a $ that braces moved is only known at run time.
                 if (word.FindIndex(character => character.Is('$')) is >= 0 and var dollar) word = [.. word[..dollar], new('\0', false, true)];
-                if (word.Count > 0) words.Add(FromCharacters(word)); // Bash drops an empty one.
+                if (word.Count == 0) continue; // Bash drops an empty one.
+                words.Add(FromCharacters(word));
+                // A word with a run-time part keeps the whole text it was written in for display.
+                if (!words[^1].IsLiteral && (budget -= Source.Length) < 0) return null;
                 continue;
             }
             List<ShellWordCharacter>[] alternatives = list.Commas.Count == 0
@@ -472,6 +475,7 @@ internal sealed partial class BashCommandAnalyzer
         /// <summary>Scripts already analysed: the calls seen of one that uses its parameters, otherwise null.</summary>
         internal readonly Dictionary<string, HashSet<string>?> ScriptsSeen = new(StringComparer.Ordinal);
         internal readonly HashSet<string> ActiveScripts = new(StringComparer.Ordinal);
+        internal readonly HashSet<string> MissingScripts = new(StringComparer.Ordinal);
         /// <summary>
         /// Files run by path that did not exist yet, or were read here before the command ran: opaque only if this
         /// command writes them, since what runs is then not what was inspected.
@@ -1176,6 +1180,8 @@ internal sealed partial class BashCommandAnalyzer
         }
     }
 
+    private const int MaxDirectoryLength = 8192; // Twice PATH_MAX, beyond which a cd fails.
+
     // cd/pushd change the directory later relative paths resolve from; the analysis resolves
     // scripts from the root and from every literal directory the text may have changed to.
     private void RecordDirectoryChange(Scope scope, string command, IReadOnlyList<ShellWord> arguments)
@@ -1190,7 +1196,7 @@ internal sealed partial class BashCommandAnalyzer
         if (target == "~" || target.StartsWith("~/", StringComparison.Ordinal)) relative = state.HomeAssigned ? null : ".home" + target[1..];
         else if (target.StartsWith('/')) relative = _root is null ? null : WorkspaceRelative(target, _root);
         else relative = state.DirectoryChanges.Count > 0 ? state.DirectoryChanges[^1] + "/" + target : target;
-        if (relative is null || NormalizeRelative(relative) is not { } normalized) { state.ComputedDirectoryChange = true; return; }
+        if (relative is not { Length: <= MaxDirectoryLength } || NormalizeRelative(relative) is not { } normalized) { state.ComputedDirectoryChange = true; return; }
         if (!state.DirectoryChanges.Contains(normalized)) state.DirectoryChanges.Add(normalized);
     }
 
@@ -1892,6 +1898,9 @@ internal sealed partial class BashCommandAnalyzer
                 // working directory), so what would run cannot be inspected.
                 Opaque(scope, construct + " through a /dev or /proc path", source,
                     $"'{literal}' names a /dev or /proc path, which aliases runtime input or another location and cannot be inspected. Run a literal workspace script instead.");
+            else if (path.HasUnquotedGlob) // /*/agent-1/x.sh can match a workspace file.
+                Opaque(scope, construct + " path computed at run time", source,
+                    $"'{literal}' names whatever file its pattern matches. Name the script by a literal path so it can be inspected.");
             return true; // System files (for example /usr/bin tools) are part of the image, not agent-written code.
         }
         resolved = file;
@@ -1905,6 +1914,7 @@ internal sealed partial class BashCommandAnalyzer
         // Another call of a script that uses its parameters runs other commands; a script that runs itself does not get
         // that far (the first call's analysis covers its text).
         var call = arguments is null ? "" : string.Join('\0', arguments.Select(word => word.Literal ?? "$" + word.Source).Prepend(""));
+        if (state.MissingScripts.Contains(file)) return false; // After cd, two candidates can be the same file.
         if (state.ScriptsSeen.TryGetValue(file, out var calls))
         {
             if (calls is null || state.ActiveScripts.Contains(file) || !calls.Add(call)) return true;
@@ -1928,6 +1938,7 @@ internal sealed partial class BashCommandAnalyzer
         switch (read.Status)
         {
             case ShellScriptReadStatus.NotFound:
+                state.MissingScripts.Add(file);
                 return false;
             case ShellScriptReadStatus.OutsideRoot:
                 if (IsBelow(read.Target!, WritableTemporaryRoots))
@@ -2283,12 +2294,13 @@ internal sealed partial class BashCommandAnalyzer
                 "#" => ShellWord.FromLiteral(positional.Count.ToString(System.Globalization.CultureInfo.InvariantCulture)),
                 "@" when positional.Count > 1 => null, // Several words inside a larger word.
                 "@" or "*" => positional.Count == 0 ? ShellWord.FromLiteral("")
-                    : positional.All(word => word.IsLiteral) ? ShellWord.FromLiteral(string.Join(' ', positional.Select(word => word.Literal)))
+                    : positional.All(word => word.IsLiteral && !word.HasUnquotedGlob) ? ShellWord.FromLiteral(string.Join(' ', positional.Select(word => word.Literal)))
                     : positional.Count == 1 ? positional[0] : null,
                 _ when !parameter.Special && int.TryParse(parameter.Name, out var index) && index >= 1 =>
                     index <= positional.Count ? positional[index - 1] : ShellWord.FromLiteral(""),
                 _ => null
             };
+            if (value?.HasUnquotedGlob == true) return null; // The call passes the file it matches.
         }
         else value = resolver.Variable(parameter.Name, node);
         if (value is null || value.UnknownWordCount) return null;
