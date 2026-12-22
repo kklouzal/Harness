@@ -54,9 +54,14 @@ fi
 repository=$(git rev-parse --show-toplevel)
 commit=$(git -C "$repository" rev-parse --verify "${1:-HEAD}^{commit}")
 release=${commit:0:12}
-build=$(mktemp -d); trap 'rm -rf "$build"' EXIT
+build=$(mktemp -d)
+# BuildKit pushes the images itself from this builder: GHCR answered the Docker engine's own push with "unknown blob"
+# in every release from 2026-12-21, three attempts in a row included, and a new attempt sent the layers again.
+builder=harness-release-$$
+trap 'docker buildx rm --force "$builder" >/dev/null 2>&1 || :; rm -rf "$build"' EXIT
 git -C "$repository" archive --format=tar "$commit" | tar -x -C "$build"
 grep -qx "$commit" "$build/src/Harness.Server/Feedback/source-commit" || { echo "the archive lacks its source commit" >&2; exit 70; }
+docker buildx create --name "$builder" --driver docker-container >/dev/null
 
 for role in "${ROLES[@]}"; do
   case $role in
@@ -66,10 +71,10 @@ for role in "${ROLES[@]}"; do
     web) args=(-f web/Dockerfile) ;;
   esac
   echo "building harness-$role:$release"
-  # GHCR intermittently answers a push with "unknown blob", for a different image each time. Only that error is
-  # tried again, twice at most: the build is cached, so another attempt just repeats the push.
+  # Only "unknown blob" is tried again, twice at most: the build is cached and the layers that arrived are kept, so
+  # another attempt just finishes the push.
   for attempt in 1 2 3; do
-    (cd "$build" && docker buildx build --builder default --platform linux/amd64 --push --progress plain \
+    (cd "$build" && docker buildx build --builder "$builder" --platform linux/amd64 --push --provenance=false --progress plain \
       --label "org.opencontainers.image.revision=$commit" --label "org.opencontainers.image.source=https://github.com/kklouzal/Harness" \
       "${args[@]}" -t "$REGISTRY/harness-$role:$release" .) >"$build/build-$role.log" 2>&1 && break
     if (( attempt == 3 )) || ! grep -q '^ERROR: .*unknown blob' "$build/build-$role.log"; then
