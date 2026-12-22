@@ -8,12 +8,14 @@ namespace Harness.StorageHelper;
 /// environment or the option string (where a comma would split it). Each file is created
 /// exclusively with mode 0600 in a private root-owned 0700 tmpfs directory, lives only for one
 /// mount attempt, and is removed afterwards whatever the outcome; a removal failure is reported,
-/// never ignored.
+/// never ignored. The directory outlives the container, so a file that a killed helper left is removed
+/// at the next start.
 /// </summary>
 internal sealed class CredentialFiles
 {
     private const UnixFileMode PrivateDirectoryMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
     private const UnixFileMode PrivateFileMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+    private const string Extension = ".credentials";
 
     internal CredentialFiles(string directory, bool requireRootOwnedTmpfs)
     {
@@ -28,6 +30,7 @@ internal sealed class CredentialFiles
             throw new InvalidOperationException($"Credential directory {Directory} must be a root-owned memory-backed (tmpfs) directory.");
         if (Native.TryGetMetadata(Directory) is not { Permissions: 0x1c0 })
             throw new InvalidOperationException($"Credential directory {Directory} must have mode 0700.");
+        foreach (var left in System.IO.Directory.EnumerateFiles(Directory, "*" + Extension)) Remove(left);
     }
 
     internal string Directory { get; }
@@ -47,7 +50,7 @@ internal sealed class CredentialFiles
     /// </summary>
     internal string Write(SmbCredential credential)
     {
-        var path = Path.Combine(Directory, $"{Guid.NewGuid():N}.credentials");
+        var path = Path.Combine(Directory, $"{Guid.NewGuid():N}{Extension}");
         var options = new FileStreamOptions
         {
             Mode = FileMode.CreateNew,

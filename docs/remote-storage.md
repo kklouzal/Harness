@@ -143,8 +143,8 @@ before releasing its project gate and reports any rollback failure.
   removing it) list the entry through a no-follow descriptor, never by path.
 - **SMB credentials** go only through a `credentials=` file: created exclusively with mode 0600 in
   a root-owned 0700 tmpfs directory, removed after the attempt whatever the outcome (removal
-  failures are reported). The password never appears in argv, the environment, the option string
-  or the mount table.
+  failures are reported), or at the next start when the helper was killed during it. The password
+  never appears in argv, the environment, the option string or the mount table.
 
 ## Settings and validation
 
