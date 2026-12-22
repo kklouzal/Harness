@@ -392,8 +392,9 @@ internal sealed record HarnessTextUsage(
     int PromptTokens,
     int CompletionTokens,
     int TotalTokens,
-    // Within PromptTokens, when the provider reported its cache hits (usage details or native timings).
-    long? CachedPromptTokens = null);
+    // Within PromptTokens, when the provider reported its cache hits (usage details or native timings) and writes.
+    long? CachedPromptTokens = null,
+    long? CacheWritePromptTokens = null);
 
 internal sealed record HarnessTextCompletion(
     string Content,

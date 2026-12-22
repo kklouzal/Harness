@@ -44,7 +44,7 @@ internal sealed record ProviderCallTokens(long Input, long Output, long? CachedI
             : null;
 
     internal static ProviderCallTokens? From(HarnessTextUsage? usage) =>
-        usage is null ? null : new(usage.PromptTokens, usage.CompletionTokens, usage.CachedPromptTokens, null);
+        usage is null ? null : new(usage.PromptTokens, usage.CompletionTokens, usage.CachedPromptTokens, usage.CacheWritePromptTokens);
 }
 
 internal sealed record ProviderCallObservation(

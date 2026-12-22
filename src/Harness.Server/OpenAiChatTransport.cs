@@ -230,8 +230,8 @@ internal static class OpenAiNonStreamingCompletionParser
             usage = ReadUsage(root, providerLabel);
             if (usage is not null)
             {
-                (var cached, _, metrics) = OpenAiChatStreamParser.ReadCompletionTelemetry(root, telemetryDialect, providerLabel);
-                usage = usage with { CachedPromptTokens = cached };
+                (var cached, var written, metrics) = OpenAiChatStreamParser.ReadCompletionTelemetry(root, telemetryDialect, providerLabel);
+                usage = usage with { CachedPromptTokens = cached, CacheWritePromptTokens = written };
             }
             if (!TryGetUnique(root, "choices", out var choices)
                 || choices.ValueKind != JsonValueKind.Array

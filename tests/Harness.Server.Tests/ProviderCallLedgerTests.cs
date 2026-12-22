@@ -61,6 +61,14 @@ public sealed class ProviderCallLedgerTests
         Assert.Equal(40L, completion.Usage!.CachedPromptTokens);
         Assert.Equal(500d, completion.ProviderMetrics!.InputTokensPerSecond);
 
+        // vLLM's cache-write count reaches the call's usage, as from a stream: it has its own price (docs/usage.md).
+        using var vllm = JsonDocument.Parse("""
+            {"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],
+             "usage":{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15,"prompt_tokens_details":{"cached_tokens":7,"created_cache_tokens":5}}}
+            """);
+        completion = OpenAiNonStreamingCompletionParser.Parse(vllm.RootElement, "vLLM", telemetryDialect: OpenAiChatTelemetryDialect.Vllm);
+        Assert.Equal(new ProviderCallTokens(12, 3, 7, 5), ProviderCallTokens.From(completion.Usage));
+
         // A standard reply keeps its usage details and has no timings; a malformed timing block is refused as in a stream.
         completion = OpenAiNonStreamingCompletionParser.Parse(llamaCpp.RootElement, "provider");
         Assert.Null(completion.Usage!.CachedPromptTokens);
