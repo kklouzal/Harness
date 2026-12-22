@@ -225,6 +225,9 @@ public sealed partial class SubagentStoreTests
                 await f.Tool(leadClaim), "Leaf part", "Check one file.", f.Token);
             var leaf = new Child(started.RunId, started.ConversationId, started.Handle);
             Assert.Equal((2, false, f.Parent.ConversationId), await ReadMember(f, leaf.Conversation));
+            var claimed = await RunWorker.ClaimAsync(f.ConnectionString, f.Token);
+            Assert.Equal((leaf.Id, lead.Conversation, f.Parent.ConversationId),
+                (claimed?.Id, claimed?.ParentConversationId, claimed?.TeamConversationId));
             // At the limit: no further level, and the leaf is no sibling or child of the lead's sibling.
             var leafClaim = Below(leadClaim, leaf);
             await f.Running(leaf);

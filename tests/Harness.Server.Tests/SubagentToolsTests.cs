@@ -27,7 +27,7 @@ public sealed class SubagentToolsTests
     }
 
     [Fact]
-    public void ChildRunChangesNotifyOnlyTheParentConversationStream()
+    public void ChildRunChangesNotifyTheStreamsOfTheParentAndTheTeamRoot()
     {
         using var broadcaster = new AssistantDeltaBroadcaster();
         var owner = Guid.NewGuid();
@@ -47,6 +47,14 @@ public sealed class SubagentToolsTests
         Assert.True(parentStream.DurableStateChanges.TryRead(out _));
         Assert.False(otherOwnerStream.DurableStateChanges.TryRead(out _));
         RunWorker.NotifySubagentParent(null, childClaim);
+
+        // A child of a child: the root lists it too.
+        var root = Guid.NewGuid();
+        using var rootStream = broadcaster.Subscribe(owner, root)!;
+        RunWorker.NotifySubagentParent(broadcaster, childClaim with { TeamConversationId = root });
+        Assert.True(parentStream.DurableStateChanges.TryRead(out _));
+        Assert.True(rootStream.DurableStateChanges.TryRead(out _));
+        Assert.False(otherOwnerStream.DurableStateChanges.TryRead(out _));
     }
 
     [Fact]

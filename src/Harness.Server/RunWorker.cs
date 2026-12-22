@@ -475,12 +475,13 @@ internal sealed class RunWorker(
         }
     }
 
-    // A child's status, timing and latest provider rate are part of its parent conversation's
-    // snapshot (SubagentStore.ReadListAsync), so their changes notify the parent's stream too.
+    // A child's status, timing and latest provider rate are part of the snapshots of its parent conversation and of its
+    // team's root (SubagentStore.ReadListAsync), so their changes notify both streams too.
     internal static void NotifySubagentParent(AssistantDeltaBroadcaster? broadcaster, RunClaim claim)
     {
-        if (claim.ParentConversationId is { } parent)
-            broadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, parent);
+        if (claim.ParentConversationId is not { } parent) return;
+        broadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, parent);
+        if (claim.TeamConversationId is { } team && team != parent) broadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, team);
     }
 
     internal const string ForegroundCleanupHistory = "Harness could not confirm foreground session cleanup at the time.";
@@ -797,7 +798,8 @@ internal sealed class RunWorker(
                       (SELECT job.max_run_duration_seconds FROM cron_job_runs cr
                           JOIN cron_jobs job ON job.id=cr.cron_job_id AND job.owner_user_id=cr.owner_user_id
                           WHERE cr.run_id=r.id AND cr.owner_user_id=r.owner_user_id),
-                      r.started_at;
+                      r.started_at,
+                      (SELECT team_conversation_id FROM team_members WHERE conversation_id=r.conversation_id);
             """;
 
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, ownerUserId, cancellationToken);
@@ -824,7 +826,7 @@ internal sealed class RunWorker(
                 reader.IsDBNull(18) ? null : ChannelToolSwitches.Set(reader.GetFieldValue<string[]>(18)),
                 reader.GetBoolean(19), reader.IsDBNull(20) ? null : reader.GetString(20), reader.GetBoolean(21),
                 reader.IsDBNull(22) ? null : reader.GetDateTime(23).AddSeconds(reader.GetInt32(22)),
-                reader.IsDBNull(22) ? null : reader.GetInt32(22))
+                reader.IsDBNull(22) ? null : reader.GetInt32(22), reader.IsDBNull(24) ? null : reader.GetGuid(24))
             : null;
         await reader.DisposeAsync();
         if (claim is not null)
@@ -7586,7 +7588,9 @@ internal sealed class RunWorker(
         bool MemberDelegates = false,
         // A cron job's run: when the scheduler cancels it (started_at + max_run_duration_seconds) and that duration
         // (ScheduledRunTimeLimit).
-        DateTime? CronDeadline = null, int? CronMaxRunSeconds = null)
+        DateTime? CronDeadline = null, int? CronMaxRunSeconds = null,
+        // A subagent child's team: the conversation at its root (team_members.team_conversation_id).
+        Guid? TeamConversationId = null)
     {
         internal DateTime? CronWrapUpAt => ScheduledRunTimeLimit.WrapUpAt(CronDeadline, CronMaxRunSeconds);
         // The run's provider calls in usage statistics: a subagent member's, a cron job's or ordinary chat.
