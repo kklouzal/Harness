@@ -146,7 +146,7 @@ internal static partial class PlaywrightPageRunner
         {
             try
             {
-                using var document = JsonDocument.Parse(RepairUnpairedSurrogates(stdout), new JsonDocumentOptions
+                using var document = JsonDocument.Parse(JsonEscapes.RepairSurrogates(stdout), new JsonDocumentOptions
                 {
                     MaxDepth = 64
                 });
@@ -210,7 +210,7 @@ internal static partial class PlaywrightPageRunner
                 try
                 {
                     using var nested = JsonDocument.Parse(
-                        RepairUnpairedSurrogates(result.GetString()!),
+                        JsonEscapes.RepairSurrogates(result.GetString()!),
                         new JsonDocumentOptions { MaxDepth = 64 });
                     return nested.RootElement.Clone();
                 }
@@ -225,37 +225,6 @@ internal static partial class PlaywrightPageRunner
             && root.TryGetProperty("snapshot", out var snapshot))
             return snapshot.Clone();
         return root.Clone();
-    }
-
-    // Page text cut between the two halves of an emoji (innerText.slice(0, n)) reaches the CLI's JSON as half a
-    // surrogate pair, escaped. Such a string parses but can be neither read nor written, so the whole result of an
-    // action that ran would be lost: each half becomes U+FFFD, as in fetched pages.
-    internal static string RepairUnpairedSurrogates(string json)
-    {
-        StringBuilder? repaired = null;
-        var copied = 0;
-        for (var index = json.IndexOf('\\'); index >= 0 && index + 1 < json.Length; index = json.IndexOf('\\', index))
-        {
-            if (Escape(json, index) is not { } unit || !char.IsSurrogate(unit))
-            {
-                index += 2; // this backslash and what it escapes, which can be another backslash
-                continue;
-            }
-            if (char.IsHighSurrogate(unit) && Escape(json, index + 6) is { } next && char.IsLowSurrogate(next))
-            {
-                index += 12;
-                continue;
-            }
-            (repaired ??= new(json.Length)).Append(json, copied, index - copied).Append("\\uFFFD");
-            index += 6;
-            copied = index;
-        }
-        return repaired is null ? json : repaired.Append(json, copied, json.Length - copied).ToString();
-
-        static char? Escape(string json, int at) =>
-            at + 6 <= json.Length && json[at] == '\\' && json[at + 1] == 'u'
-            && ushort.TryParse(json.AsSpan(at + 2, 4), System.Globalization.NumberStyles.AllowHexSpecifier,
-                System.Globalization.CultureInfo.InvariantCulture, out var unit) ? (char)unit : null;
     }
 
     // Model-facing diagnostics: drop terminal color escapes from Playwright call logs
