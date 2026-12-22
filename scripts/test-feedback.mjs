@@ -645,6 +645,14 @@ try {
       .catch(() => assert.fail('focus stays in the topic card'))
     assert.equal(admin.server.topics[0].status, 'planned')
     await page.getByRole('article', { name: 'Composer hidden on phones' }).getByText('Planned', { exact: true }).first().waitFor()
+    // Refresh, like a change in the review panel, reads the topics again behind the chosen order and filters.
+    await page.getByRole('combobox', { name: 'Category', exact: true }).selectOption('bug')
+    const reread = page.waitForResponse(response => new URL(response.url()).pathname === '/api/admin/feedback/topics')
+    await page.getByRole('region', { name: 'Review submissions' }).getByRole('button', { name: 'Refresh', exact: true }).click()
+    await reread
+    await card.waitFor()
+    assert.equal(await page.getByLabel('Sort by').inputValue(), 'reports')
+    assert.equal(await page.getByRole('combobox', { name: 'Category', exact: true }).inputValue(), 'bug')
     // The submitter sees Planned in Account → Feedback.
     await page.getByRole('navigation', { name: 'Primary navigation' }).getByRole('button', { name: /^Account/ }).click()
     await page.getByRole('button', { name: /^Feedback What you sent/ }).click()

@@ -222,7 +222,7 @@ export function FeedbackAdmin() {
       </div>
       <div aria-labelledby={`${baseId}-${tab}`} id={`${baseId}-panel`} role="tabpanel">
         {tab === 'overview'
-          ? <FeedbackOverview configured={summary?.curation.configured ?? false} key={generation} onChanged={counted} onOpen={open} />
+          ? <FeedbackOverview configured={summary?.curation.configured ?? false} onChanged={counted} onOpen={open} revision={generation} />
           : <ReviewList category={category} categoryId={categoryId} key={`${tab}:${generation}`} onCategory={setCategory} onOpen={open}
             selected={selected} state={tab} />}
       </div>
