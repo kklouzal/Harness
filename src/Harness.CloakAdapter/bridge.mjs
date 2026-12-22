@@ -394,6 +394,7 @@ const OUTPUT_LIMIT_FATAL_BYTES = Buffer.byteLength(OUTPUT_LIMIT_FATAL_LINE, 'utf
 export class VoicePlaybackInterlock {
   #generation = 0
   #stops = 0
+  #departures = 0
   #waiting = null
 
   // The play queue admits one command at a time. The scope ends before any player or mixer handoff.
@@ -428,6 +429,18 @@ export class VoicePlaybackInterlock {
   stopMark() { return this.#stops }
 
   stoppedSince(mark) { return mark !== this.#stops }
+
+  // The bot is leaving the room (a leave or join elsewhere, its followed person left, it was removed, shutdown). A
+  // reconnect or a key update interrupts only what is playing; this also ends a reply that has not started, which
+  // would otherwise hold the leave back until the room fell quiet and the whole reply had been spoken.
+  depart(session) {
+    this.#departures++
+    this.interrupt(session)
+  }
+
+  departureMark() { return this.#departures }
+
+  departedSince(mark) { return mark !== this.#departures }
 
   interrupted(generation) { return generation !== this.#generation }
 }
@@ -2253,17 +2266,19 @@ export function stopVoiceOutput({ music, interlock, media, decoder, nativeOwner 
   return { music: stoppedMusic, speech: playing, droppedMs }
 }
 
-// Voice media work runs in order behind the serialized voice queue. A voice_play takes its stop mark when the bridge
-// receives it, not when the queue reaches it: a voice_stop that arrives after it (handled at once, ahead of the queue)
-// stops it even while it is still waiting behind other voice work.
+// Voice media work runs in order behind the serialized voice queue. A voice_play takes its stop and departure marks when
+// the bridge receives it, not when the queue reaches it: a voice_stop (handled at once, ahead of the queue) or a departure
+// that arrives after it ends it even while it is still waiting behind other voice work.
 export function enqueueVoiceMedia(queue, interlock, command, handle) {
-  const received = command?.type === 'voice_play' ? { stopMark: interlock.stopMark() } : {}
+  const received = command?.type === 'voice_play'
+    ? { stopMark: interlock.stopMark(), departureMark: interlock.departureMark() } : {}
   return queue.run(() => handle(command, received))
 }
 
-function interruptVoicePlayback() {
+function interruptVoicePlayback({ departing = false } = {}) {
   voiceMusic?.interrupted()
-  voicePlaybackInterlock.interrupt(voiceMedia)
+  if (departing) voicePlaybackInterlock.depart(voiceMedia)
+  else voicePlaybackInterlock.interrupt(voiceMedia)
   voiceDecoder?.stop()
 }
 
@@ -5215,7 +5230,8 @@ export function createVoiceRuntime(activeClient, {
   join = (target) => ensureVoiceSession(activeClient, target),
   leave = () => leaveVoiceSession(activeClient),
   repair = (target) => repairVoiceMedia(activeClient, target),
-  interrupt = () => interruptVoicePlayback(),
+  // departing: the bot leaves its room. A gateway disconnect alone is not a departure.
+  interrupt = departing => interruptVoicePlayback({ departing }),
   onError = (reason) => emit({ type: 'error', error: safeError(reason) }),
   onContextChanged = () => {},
   // An unreadable roster or access decision: the bridge invalidates live context and reports it.
@@ -5329,7 +5345,7 @@ export function createVoiceRuntime(activeClient, {
           && targetIsPresent(target)
           && voiceFollowTargetKey(target) !== suppressedTargetKey
         if (!keep) {
-          interrupt()
+          interrupt(true)
           await leave()
           if (!isCurrent()) return
           ownsSession = false
@@ -5361,7 +5377,7 @@ export function createVoiceRuntime(activeClient, {
       const joined = activeClient.voiceConnection()
       if (targetForConnection(joined) === null || !targetIsPresent(target)
           || voiceFollowTargetKey(target) === suppressedTargetKey) {
-        interrupt()
+        interrupt(true)
         await leave()
         if (!isCurrent()) return
         ownsSession = false
@@ -5496,7 +5512,7 @@ export function createVoiceRuntime(activeClient, {
       if (timer !== null) clearTimer(timer)
       timer = null
       if (ownsSession && (!sameUser
-          || targetForConnection(activeClient.voiceConnection()) === null)) interrupt()
+          || targetForConnection(activeClient.voiceConnection()) === null)) interrupt(true)
       refreshContextRoster()
       queuePoll()
       return true
@@ -5553,7 +5569,7 @@ export function createVoiceRuntime(activeClient, {
           suppressedTargetKey = null
       }
       if (matching.length === 1
-          && ownsSession && sessionTarget?.conversationId === event.channelId) interrupt()
+          && ownsSession && sessionTarget?.conversationId === event.channelId) interrupt(true)
       if (matching.length === 1) queueReconcile()
       else queuePoll()
       return matching.length > 0
@@ -5592,7 +5608,7 @@ export function createVoiceRuntime(activeClient, {
       connected = false
       transportGeneration++
       refreshContextRoster()
-      interrupt()
+      interrupt(false)
       pollRequested = false
       if (timer !== null) clearTimer(timer)
       timer = null
@@ -5897,6 +5913,13 @@ async function handleVoice(command, received = {}) {
       return
     } else if (command.type === 'voice_play') {
       const stopMark = received.stopMark ?? voicePlaybackInterlock.stopMark()
+      const departureMark = received.departureMark ?? voicePlaybackInterlock.departureMark()
+      const requireWanted = () => {
+        if (voicePlaybackInterlock.stoppedSince(stopMark))
+          throw new Error('Cloak voice playback was stopped by the voice stop word.')
+        if (voicePlaybackInterlock.departedSince(departureMark))
+          throw new Error('Cloak voice playback was interrupted by a session change.')
+      }
       if (!voiceMediaReadiness(voiceMedia, voiceReceiveError, voiceCaptureRoom).mediaReady)
         throw new Error('Cloak voice media is unavailable, disconnected or its receive stream failed.')
       const audioPath = await validateVoiceAudioPath(command.audioPath)
@@ -5906,12 +5929,12 @@ async function handleVoice(command, received = {}) {
         const media = voiceMedia
         waitOutcome = await voicePlaybackInterlock.waitBeforeFirstAudio(command, media, () =>
           waitForVoiceDeadAir({ isCurrent: () => voiceMedia === media && media?.isClosed !== true
-            && !voicePlaybackInterlock.stoppedSince(stopMark) }))
+            && !voicePlaybackInterlock.stoppedSince(stopMark)
+            && !voicePlaybackInterlock.departedSince(departureMark) }))
         countVoiceDiagnostic(`dead-air-${waitOutcome}`)
       }
       const waitedMs = Math.round(performance.now() - waitStartedAt)
-      if (voicePlaybackInterlock.stoppedSince(stopMark))
-        throw new Error('Cloak voice playback was stopped by the voice stop word.')
+      requireWanted()
       // A reply is mixed into a playing track; otherwise it holds the player so no track starts
       // under it (voice-music.mjs). No await between this check and speak() below.
       const music = voiceMusic
@@ -5920,6 +5943,8 @@ async function handleVoice(command, received = {}) {
       // Set once this piece has played and more of its reply may follow (voice-music.mjs REPLY_CONTINUES_MS).
       let continues = false
       try {
+        // The stop word or a departure can also arrive while a playing track gives up the player.
+        requireWanted()
         // Synthesis, spool validation and the dead-air wait can outlive a manual move or auto-follow.
         // Bind playback to its source room with no await before starting the player.
         validateVoicePlaybackTarget(command, client.voiceConnection())
@@ -6376,7 +6401,7 @@ function quiesce() {
   voiceMusic = null
   musicSearchController.abort(new Error('Cloak account is shutting down.'))
   const musicClosed = music?.close()
-  interruptVoicePlayback()
+  interruptVoicePlayback({ departing: true })
   quiescing = (async () => {
     const failures = []
     // Admission is closed first. Existing native work retains its client and
@@ -6675,7 +6700,7 @@ async function start(raw) {
     emitTopology('subconversation_unavailable', event))
   const releaseDisconnectedVoiceMedia = () => {
     invalidateVoiceContext()
-    interruptVoicePlayback()
+    interruptVoicePlayback({ departing: true })
     void voiceQueue.runInternal(() =>
       releaseVoiceMediaAfterDisconnect(activeClient, detachVoiceMedia))
       .catch((reason) => emit({ type: 'error', error: safeError(reason) }))
@@ -7185,7 +7210,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
       // a potentially minutes-long track; Client still serializes its own cursor.
       if (voiceCommandChangesRoom(client?.voiceConnection?.(), value)) {
         invalidateMediaCaptures('Cloak voice room is changing.')
-        interruptVoicePlayback()
+        interruptVoicePlayback({ departing: true })
       }
       void enqueueVoiceMedia(voiceQueue, voicePlaybackInterlock, value, handleVoice).catch((reason) => emit({
         type: 'voice_result', operationId: safeCorrelationId(value?.operationId),

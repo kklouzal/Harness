@@ -2479,7 +2479,7 @@ test('voice follower stays inert before ready and resumes one poll after reconne
   const firstGate = new Promise((resolve) => { releaseFirst = resolve })
   let refreshes = 0
   let joins = 0
-  let interrupts = 0
+  const departures = []
   const activeClient = {
     voiceConnection: () => null,
     voiceRoster: () => [{ userId: 'target-id' }],
@@ -2490,7 +2490,8 @@ test('voice follower stays inert before ready and resumes one poll after reconne
   }
   const runtime = createVoiceRuntime(activeClient, {
     join: async () => { joins++ }, repair: async () => {},
-    interrupt: () => { interrupts++ },
+    // A lost gateway is not a departure: a reply still waiting to start is kept.
+    interrupt: (departing) => { departures.push(departing) },
     setTimer: clock.setTimer, clearTimer: clock.clearTimer,
     onError: (reason) => { throw reason },
   })
@@ -2506,7 +2507,7 @@ test('voice follower stays inert before ready and resumes one poll after reconne
   await new Promise((resolve) => setImmediate(resolve))
   assert.equal(refreshes, 1)
   runtime.disconnected()
-  assert.equal(interrupts, 1)
+  assert.deepEqual(departures, [false])
   assert.equal(runtime.voiceLeave({ userId: 'target-id', channelId: 'voice' }), false)
   runtime.reconnected()
   releaseFirst()
@@ -2847,7 +2848,7 @@ test('voice follower joins and leaves only configured rooms occupied by its targ
     },
     leave: async () => { leaves++; connection = null },
     repair: async (target) => { repairs.push(target) },
-    interrupt: () => { interrupts++ },
+    interrupt: (departing) => { assert.equal(departing, true); interrupts++ },
     onError: (reason) => { throw reason },
     setTimer: () => ({ unref() {} }),
     clearTimer: () => {},
@@ -5838,6 +5839,39 @@ test('a voice play received before a stop is stopped by it, even while it waits 
   const join = enqueueVoiceMedia(queue, interlock, { type: 'voice_join' }, handle)
   await Promise.all([before, after, join])
   assert.deepEqual(seen, [['voice_play', true], ['voice_play', false], ['voice_join', false]])
+})
+
+test('leaving the room ends a reply that is still waiting for dead air or behind other voice work', async () => {
+  const { waitForVoiceDeadAir } = await import('./bridge.mjs')
+  const interlock = new VoicePlaybackInterlock()
+  const queue = createBoundedSerialQueue(4)
+  const seen = []
+  let entered
+  const waiting = new Promise(resolve => { entered = resolve })
+  // The room never falls quiet and the time limit never comes: only the departure can end the wait.
+  const handle = async (command, received) => {
+    if (command.type !== 'voice_play') { seen.push(command.type); return }
+    seen.push(await waitForVoiceDeadAir({ now: () => 0, speaking: () => true, sleep: () => new Promise(resolve => setImmediate(resolve)),
+      isCurrent: () => { entered(); return !interlock.departedSince(received.departureMark) } }))
+  }
+  const plays = [enqueueVoiceMedia(queue, interlock, { type: 'voice_play' }, handle),
+    enqueueVoiceMedia(queue, interlock, { type: 'voice_play' }, handle)]
+  await waiting
+  // A reconnect or a key update keeps the reply that has not started.
+  const mark = interlock.departureMark()
+  interlock.interrupt(null)
+  assert.equal(interlock.departedSince(mark), false)
+  assert.deepEqual(seen, [])
+  const generation = interlock.begin()
+  let stops = 0
+  interlock.depart({ player: { stop: () => stops++ } })
+  const leave = enqueueVoiceMedia(queue, interlock, { type: 'voice_leave' }, handle)
+  await Promise.all([...plays, leave])
+  assert.deepEqual(seen, ['interrupted', 'interrupted', 'voice_leave'])
+  // What is playing is interrupted as before, and a reply received after the departure is a new one.
+  assert.equal(stops, 1)
+  assert.equal(interlock.interrupted(generation), true)
+  assert.equal(interlock.departedSince(interlock.departureMark()), false)
 })
 
 test('the voice stop word stops music, the playing reply or clip, its decoder and queued audio at once', (t) => {
