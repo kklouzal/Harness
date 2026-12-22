@@ -3,7 +3,7 @@ export const guideTopics = [
   { id: 'help-start', keywords: 'navigate search magnifier menu find dashboard setup', title: 'Getting around', summary: 'Views, search and status' },
   { id: 'help-chat', keywords: 'messages conversations files attachments upload paste queue queued answer edit resend clear compact skills gear reasoning injections tools', title: 'Chat', summary: 'Messages, files and context' },
   { id: 'help-commands', keywords: 'slash command templates autocomplete custom shortcuts', title: 'Slash commands', summary: 'Typed in the message box' },
-  { id: 'help-coding', keywords: 'code git repository branch files terminal plan build rewind review pull request checkpoint', title: 'Coding', summary: 'Projects, changes and rewinds' },
+  { id: 'help-coding', keywords: 'code git repository branch files terminal plan build rewind review pull request checkpoint task ledger parts', title: 'Coding', summary: 'Projects, changes and rewinds' },
   { id: 'help-teams', keywords: 'teammates tasks child messages delegation', title: 'Subagents', summary: 'Teams an agent starts' },
   { id: 'help-agents', keywords: 'system prompts memory wiki dreaming active remember forget calibration restore', title: 'Agents and memory', summary: 'Prompts, memory and Wiki history' },
   { id: 'help-skills', keywords: 'skill library procedures write learn learned mine keep attach restore active shadow disable retire', title: 'Skill Library', summary: 'Write, attach and manage skills' },

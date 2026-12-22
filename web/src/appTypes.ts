@@ -62,6 +62,10 @@ export type RuntimeSettings = {
   recentSummaryTargetCharacters: number
   /** Days device captures are kept; absent from a server that predates the setting. */
   deviceCaptureRetentionDays?: number
+  /** Whether a coding conversation's main agent keeps a task ledger (taskLedger.ts). */
+  taskLedgerEnabled: boolean
+  /** How often in a row, without progress, Harness sends that agent back to work; 0 never does. */
+  taskLedgerMaximumContinuations: number
   revision: number
 }
 

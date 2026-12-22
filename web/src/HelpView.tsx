@@ -192,7 +192,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
               <li><strong>Expand Reasoning</strong> shows the model’s thinking.</li>
               <li><strong>Show Injections</strong> shows remembered facts, status and instructions Harness added to the prompt.</li>
             </ul>
-            <p>Open <strong>Runtime</strong> to inspect and stop commands and terminals. While the phone keyboard is up, <strong>More</strong> brings back navigation, display controls and Runtime. Leaving the message box also restores them.</p>
+            <p>Open <strong>Runtime</strong> to inspect and stop commands and terminals. While the phone keyboard is up, <strong>More</strong> brings back navigation, the task ledger, display controls and Runtime. Leaving the message box also restores them.</p>
           </section>
 
           <section className={workspaceClasses.surface} id="help-commands">
@@ -222,6 +222,9 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <h4>Choose a project and branch</h4>
             <p>Create an empty project, copy an agent’s workspace or clone a GitHub repository. Store it on the server or a network share. Each coding conversation has its own branch and working folder.</p>
             <p>The bar above the messages shows the branch and its state. Use <strong>Plan</strong> to read and propose changes without editing files. Switch to <strong>Build</strong> to carry them out. Harness commits file changes to the conversation’s branch when a turn finishes.</p>
+            <h4>Follow a long task</h4>
+            <p>For a longer task, the main agent keeps a <strong>Task ledger</strong> above the messages: the goal, its parts, and which subagents work on them. Open it to read each part, or choose a subagent’s name to see its work. A part marked <strong>Needs you</strong> says what you must decide or provide. Answer in a message.</p>
+            <p>When the agent stops with parts it could go on with and nobody is working, Harness sends it back to work, at most three times in a row without progress. This uses tokens without a new message from you. Administrators change the number or turn the ledger off in Settings → Runtime → Task ledger.</p>
             <h4>Review or restore changes</h4>
             <ul>
               <li><strong>Changes</strong> compares the branch with its base.</li>
@@ -390,7 +393,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <p>Use the search field in <strong>Settings</strong> to search by section, provider or model. Try “timeouts” for Runtime. At the foot of the list, switch between Providers, Channels and MCP servers.</p>
             <ul>
               <li><strong>Providers</strong> shows outages and the next connection attempt. Waiting conversations resume when the provider returns.</li>
-              <li><strong>Runtime</strong> sets limits for context, commands, terminals and subagents. <strong>Rules</strong> restricts tool calls and commands. <strong>Storage</strong> explains what Harness retains and for how long.</li>
+              <li><strong>Runtime</strong> sets limits for context, commands, terminals and subagents, and turns the task ledger on or off. <strong>Rules</strong> restricts tool calls and commands. <strong>Storage</strong> explains what Harness retains and for how long.</li>
               <li><strong>MCP servers</strong> connects tools using either one shared credential or each person’s credentials from Account → MCP servers.
                 For a shared sign-in, reopen the waiting page to continue. Restart replaces the pending attempt. Cancel sign-in keeps existing access.
                 Sign out removes the shared tokens and closes every account’s connections to that server.</li>

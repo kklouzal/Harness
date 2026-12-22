@@ -1,5 +1,6 @@
 import type { RuntimeSettings } from './appTypes.ts'
 import { isRecord } from './jsonValues.ts'
+import { MAXIMUM_TASK_LEDGER_CONTINUATIONS } from './taskLedger.ts'
 
 const MIN_RESERVED_COMPLETION_TOKENS = 1
 const MAX_RESERVED_COMPLETION_TOKENS = 131_072
@@ -70,6 +71,13 @@ export function validateDeviceCaptureRetentionDays(days: number): string | null 
   return null
 }
 
+export function validateTaskLedgerContinuations(times: number): string | null {
+  if (!Number.isInteger(times) || times < 0 || times > MAXIMUM_TASK_LEDGER_CONTINUATIONS) {
+    return `Enter how many times in a row to send the lead on, from 0 to ${MAXIMUM_TASK_LEDGER_CONTINUATIONS}.`
+  }
+  return null
+}
+
 const integerIn = (value: unknown, minimum: number, maximum: number): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= minimum && value <= maximum
 
@@ -83,10 +91,12 @@ export function decodeRuntimeSettings(value: unknown): RuntimeSettings {
       || !integerIn(value.interactiveSessionLimit, MIN_INTERACTIVE_SESSION_LIMIT, MAX_INTERACTIVE_SESSION_LIMIT)
       || !integerIn(value.archiveSummaryTargetCharacters, MIN_SUMMARY_TARGET_CHARACTERS, MAX_SUMMARY_TARGET_CHARACTERS)
       || !integerIn(value.recentSummaryTargetCharacters, MIN_SUMMARY_TARGET_CHARACTERS, MAX_SUMMARY_TARGET_CHARACTERS)
+      || !integerIn(value.taskLedgerMaximumContinuations, 0, MAXIMUM_TASK_LEDGER_CONTINUATIONS)
       || !integerIn(value.revision, 0, Number.MAX_SAFE_INTEGER)
       || value.deviceCaptureRetentionDays !== undefined
         && !integerIn(value.deviceCaptureRetentionDays, MIN_DEVICE_CAPTURE_RETENTION_DAYS, MAX_DEVICE_CAPTURE_RETENTION_DAYS)
-      || ![value.compactionEnableThinking, value.compactionPromptCaching, value.memoryPromptCaching, value.skillLearningPromptCaching]
+      || ![value.compactionEnableThinking, value.compactionPromptCaching, value.memoryPromptCaching, value.skillLearningPromptCaching,
+        value.taskLedgerEnabled]
         .every((flag) => typeof flag === 'boolean'))
     throw new Error('Runtime settings returned an invalid response.')
   return {
@@ -99,6 +109,8 @@ export function decodeRuntimeSettings(value: unknown): RuntimeSettings {
     memoryPromptCaching: value.memoryPromptCaching as boolean,
     skillLearningPromptCaching: value.skillLearningPromptCaching as boolean,
     ...(value.deviceCaptureRetentionDays === undefined ? {} : { deviceCaptureRetentionDays: value.deviceCaptureRetentionDays }),
+    taskLedgerEnabled: value.taskLedgerEnabled as boolean,
+    taskLedgerMaximumContinuations: value.taskLedgerMaximumContinuations,
     revision: value.revision,
   }
 }

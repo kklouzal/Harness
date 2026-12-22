@@ -4002,6 +4002,8 @@ try {
       await notice.waitFor()
       assert.match(await notice.locator('.message-header').textContent(), /Harness\s*·\s*Task ledger/)
       assert.equal(await notice.getByRole('button', { name: /Edit/ }).count(), 0)
+      await page.locator('.task-ledger-body').evaluate(element => { element.scrollTop = 0 })
+      await shot('task-ledger-desktop-follow-up')
     })
     await check('task ledger: a handle opens its subagent, whose view has no ledger, and a retired one is found too', async () => {
       await partsOf(page).nth(2).getByRole('button', { name: handles.running, exact: true }).click()

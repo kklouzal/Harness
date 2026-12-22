@@ -564,6 +564,8 @@ export type RuntimeSettingsEnvironment = Pick<SettingsDom, 'window' | 'document'
   settingsArchiveSummaryCharacters: string
   settingsRecentSummaryCharacters: string
   settingsDeviceCaptureRetentionDays: string
+  settingsTaskLedgerEnabled: boolean
+  settingsTaskLedgerContinuations: string
   settingsCompactionEnableThinking: boolean
   settingsCompactionPromptCaching: boolean
   settingsMemoryPromptCaching: boolean
@@ -591,6 +593,8 @@ export type RuntimeSettingsEnvironment = Pick<SettingsDom, 'window' | 'document'
   setSettingsArchiveSummaryCharacters: Setter<string>
   setSettingsRecentSummaryCharacters: Setter<string>
   setSettingsDeviceCaptureRetentionDays: Setter<string>
+  setSettingsTaskLedgerEnabled: Setter<boolean>
+  setSettingsTaskLedgerContinuations: Setter<string>
   setSettingsCompactionEnableThinking: Setter<boolean>
   setSettingsCompactionPromptCaching: Setter<boolean>
   setSettingsMemoryPromptCaching: Setter<boolean>
@@ -604,6 +608,7 @@ export function createRuntimeSettingsActions(environment: RuntimeSettingsEnviron
     runtimeSettings, providerStatus, settingsSaving, settingsValidation, settingsValidationTarget, settingsTokens,
     settingsForegroundExecSeconds, settingsBackgroundExecSeconds, settingsInteractiveSessionLimit,
     settingsArchiveSummaryCharacters, settingsRecentSummaryCharacters, settingsDeviceCaptureRetentionDays,
+    settingsTaskLedgerEnabled, settingsTaskLedgerContinuations,
     settingsCompactionEnableThinking, settingsCompactionPromptCaching, settingsMemoryPromptCaching,
     settingsSkillLearningPromptCaching, settingsRequestGenerationRef, settingsWritePendingRef, settingsDraftGenerationRef,
     settingsDraftPopulatedGenerationRef, setRuntimeSettings,
@@ -611,6 +616,7 @@ export function createRuntimeSettingsActions(environment: RuntimeSettingsEnviron
     setSettingsStatus, setSettingsPercentage, setSettingsTokens, setSettingsForegroundExecSeconds,
     setSettingsBackgroundExecSeconds, setSettingsInteractiveSessionLimit, setSettingsArchiveSummaryCharacters,
     setSettingsRecentSummaryCharacters, setSettingsDeviceCaptureRetentionDays,
+    setSettingsTaskLedgerEnabled, setSettingsTaskLedgerContinuations,
     setSettingsCompactionEnableThinking, setSettingsCompactionPromptCaching, setSettingsMemoryPromptCaching, setSettingsSkillLearningPromptCaching,
     acknowledgeContextControlChange, api, window, document,
   } = environment
@@ -638,6 +644,8 @@ export function createRuntimeSettingsActions(environment: RuntimeSettingsEnviron
       setSettingsArchiveSummaryCharacters(String(loaded.archiveSummaryTargetCharacters))
       setSettingsRecentSummaryCharacters(String(loaded.recentSummaryTargetCharacters))
       setSettingsDeviceCaptureRetentionDays(loaded.deviceCaptureRetentionDays === undefined ? '' : String(loaded.deviceCaptureRetentionDays))
+      setSettingsTaskLedgerEnabled(loaded.taskLedgerEnabled)
+      setSettingsTaskLedgerContinuations(String(loaded.taskLedgerMaximumContinuations))
       setSettingsCompactionEnableThinking(loaded.compactionEnableThinking)
       setSettingsCompactionPromptCaching(loaded.compactionPromptCaching)
       setSettingsMemoryPromptCaching(loaded.memoryPromptCaching)
@@ -681,6 +689,8 @@ export function createRuntimeSettingsActions(environment: RuntimeSettingsEnviron
         recentSummaryTargetCharacters: Number(settingsRecentSummaryCharacters),
         // Sent only by a form that shows it: omitted, the server keeps the stored value.
         ...(runtimeSettings.deviceCaptureRetentionDays === undefined ? {} : { deviceCaptureRetentionDays: Number(settingsDeviceCaptureRetentionDays) }),
+        taskLedgerEnabled: settingsTaskLedgerEnabled,
+        taskLedgerMaximumContinuations: Number(settingsTaskLedgerContinuations),
         compactionEnableThinking: settingsCompactionEnableThinking,
         compactionPromptCaching: settingsCompactionPromptCaching,
         memoryPromptCaching: settingsMemoryPromptCaching,
@@ -698,6 +708,8 @@ export function createRuntimeSettingsActions(environment: RuntimeSettingsEnviron
         setSettingsArchiveSummaryCharacters(String(saved.archiveSummaryTargetCharacters))
         setSettingsRecentSummaryCharacters(String(saved.recentSummaryTargetCharacters))
         setSettingsDeviceCaptureRetentionDays(saved.deviceCaptureRetentionDays === undefined ? '' : String(saved.deviceCaptureRetentionDays))
+        setSettingsTaskLedgerEnabled(saved.taskLedgerEnabled)
+        setSettingsTaskLedgerContinuations(String(saved.taskLedgerMaximumContinuations))
         setSettingsCompactionEnableThinking(saved.compactionEnableThinking)
         setSettingsCompactionPromptCaching(saved.compactionPromptCaching)
         setSettingsMemoryPromptCaching(saved.memoryPromptCaching)

@@ -9,6 +9,7 @@ import {
   validateInteractiveSessionLimit,
   validateReservedCompletionTokens,
   validateDeviceCaptureRetentionDays,
+  validateTaskLedgerContinuations,
   validateSummaryTargetCharacters,
 } from './runtimeSettings.ts'
 import {
@@ -237,6 +238,8 @@ function useSettingsController({
   const [settingsArchiveSummaryCharacters, setSettingsArchiveSummaryCharacters] = useState('')
   const [settingsRecentSummaryCharacters, setSettingsRecentSummaryCharacters] = useState('')
   const [settingsDeviceCaptureRetentionDays, setSettingsDeviceCaptureRetentionDays] = useState('')
+  const [settingsTaskLedgerEnabled, setSettingsTaskLedgerEnabled] = useState(false)
+  const [settingsTaskLedgerContinuations, setSettingsTaskLedgerContinuations] = useState('')
   const [settingsCompactionEnableThinking, setSettingsCompactionEnableThinking] = useState(false)
   const [settingsCompactionPromptCaching, setSettingsCompactionPromptCaching] = useState(false)
   const [settingsMemoryPromptCaching, setSettingsMemoryPromptCaching] = useState(false)
@@ -331,6 +334,8 @@ function useSettingsController({
       : null)
   const settingsDeviceCaptureError = runtimeSettings?.deviceCaptureRetentionDays === undefined ? null
     : validateDeviceCaptureRetentionDays(settingsDeviceCaptureRetentionDays.trim() === '' ? Number.NaN : Number(settingsDeviceCaptureRetentionDays))
+  const settingsTaskLedgerError = validateTaskLedgerContinuations(
+    settingsTaskLedgerContinuations.trim() === '' ? Number.NaN : Number(settingsTaskLedgerContinuations))
   /** Whether the runtime form differs from the saved settings it was filled from. */
   const settingsDirty = runtimeSettings !== null && (
     settingsTokens !== String(runtimeSettings.reservedCompletionTokens)
@@ -340,6 +345,8 @@ function useSettingsController({
     || settingsArchiveSummaryCharacters !== String(runtimeSettings.archiveSummaryTargetCharacters)
     || settingsRecentSummaryCharacters !== String(runtimeSettings.recentSummaryTargetCharacters)
     || runtimeSettings.deviceCaptureRetentionDays !== undefined && settingsDeviceCaptureRetentionDays !== String(runtimeSettings.deviceCaptureRetentionDays)
+    || settingsTaskLedgerEnabled !== runtimeSettings.taskLedgerEnabled
+    || settingsTaskLedgerContinuations !== String(runtimeSettings.taskLedgerMaximumContinuations)
     || settingsCompactionEnableThinking !== runtimeSettings.compactionEnableThinking
     || settingsCompactionPromptCaching !== runtimeSettings.compactionPromptCaching
     || settingsMemoryPromptCaching !== runtimeSettings.memoryPromptCaching
@@ -351,6 +358,7 @@ function useSettingsController({
     ?? settingsArchiveError
     ?? settingsRecentError
     ?? settingsDeviceCaptureError
+    ?? settingsTaskLedgerError
   const settingsValidationTarget = settingsTokenError
     ? 'settings-reserve-tokens'
     : settingsForegroundError
@@ -365,7 +373,9 @@ function useSettingsController({
               ? 'settings-recent-summary-characters'
               : settingsDeviceCaptureError
                 ? 'settings-device-capture-retention-days'
-                : null
+                : settingsTaskLedgerError
+                  ? 'settings-task-ledger-continuations'
+                  : null
 
   useLayoutEffect(() => {
     providerFormRef.current = providerForm
@@ -605,6 +615,7 @@ function useSettingsController({
     runtimeSettings, providerStatus, settingsSaving, settingsValidation, settingsValidationTarget, settingsTokens,
     settingsForegroundExecSeconds, settingsBackgroundExecSeconds, settingsInteractiveSessionLimit,
     settingsArchiveSummaryCharacters, settingsRecentSummaryCharacters, settingsDeviceCaptureRetentionDays,
+    settingsTaskLedgerEnabled, settingsTaskLedgerContinuations,
     settingsCompactionEnableThinking, settingsCompactionPromptCaching, settingsMemoryPromptCaching,
     settingsSkillLearningPromptCaching, settingsRequestGenerationRef, settingsWritePendingRef, settingsDraftGenerationRef,
     settingsDraftPopulatedGenerationRef, setRuntimeSettings,
@@ -612,6 +623,7 @@ function useSettingsController({
     setSettingsStatus, setSettingsPercentage, setSettingsTokens, setSettingsForegroundExecSeconds,
     setSettingsBackgroundExecSeconds, setSettingsInteractiveSessionLimit, setSettingsArchiveSummaryCharacters,
     setSettingsRecentSummaryCharacters, setSettingsDeviceCaptureRetentionDays,
+    setSettingsTaskLedgerEnabled, setSettingsTaskLedgerContinuations,
     setSettingsCompactionEnableThinking, setSettingsCompactionPromptCaching, setSettingsMemoryPromptCaching, setSettingsSkillLearningPromptCaching,
     acknowledgeContextControlChange, api, window, document,
   })
@@ -863,6 +875,11 @@ function useSettingsController({
     setSettingsDeviceCaptureRetentionDays,
     settingsDeviceCaptureRetentionDays,
     settingsDeviceCaptureError,
+    settingsTaskLedgerEnabled,
+    setSettingsTaskLedgerEnabled,
+    settingsTaskLedgerContinuations,
+    setSettingsTaskLedgerContinuations,
+    settingsTaskLedgerError,
     setSettingsInteractiveSessionLimit,
     setSettingsMemoryPromptCaching,
     setSettingsPercentage,

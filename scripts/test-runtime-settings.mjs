@@ -125,7 +125,7 @@ try {
   checks.push('Actual App initializes the runtime controls from the saved settings')
   await compactionThinking.check(); await save.click()
   await page.getByRole('status').filter({ hasText: 'Saved. New provider calls' }).waitFor()
-  assert.deepEqual(puts[0], { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, compactionEnableThinking: true, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, expectedRevision: 7 })
+  assert.deepEqual(puts[0], { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, compactionEnableThinking: true, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, expectedRevision: 7 })
   checks.push('Save sends the changed flag with the existing settings and the revision they were read at')
   const reopen = async () => { await page.reload(); await page.getByRole('button', { name: 'Settings', exact: true }).click(); await page.getByRole('button', { name: 'Runtime Context and command limits', exact: true }).click(); await tokens.waitFor() }
   await reopen()
@@ -148,6 +148,27 @@ try {
   assert.equal(await page.getByRole('alert').count(), 0)
   failStatus = false
   checks.push('Successful persistence followed by status failure remains saved with accurate refresh notice')
+  const ledger = page.getByRole('group', { name: 'Task ledger' }), keeps = ledger.getByRole('checkbox', { name: 'Task ledger', exact: true })
+  const times = ledger.getByLabel('Send the lead on, times in a row', { exact: true })
+  assert.deepEqual([await keeps.isChecked(), await times.inputValue()], [true, '3'])
+  const described = await times.getAttribute('aria-describedby').then(id => page.locator(`#${id}`).textContent())
+  assert.match(described, /uses tokens without a new message from you\. 0 never does it/)
+  const refused = puts.length
+  for (const value of ['21', '-1', '1.5', '']) {
+    await times.fill(value); await save.click()
+    await ledger.locator('#settings-task-ledger-continuations-error').waitFor()
+    await page.waitForFunction(() => document.activeElement?.id === 'settings-task-ledger-continuations')
+  }
+  assert.equal(puts.length, refused, 'an invalid number is not sent')
+  await times.fill('0'); await keeps.uncheck(); await save.click()
+  await page.getByRole('status').filter({ hasText: 'Saved. New provider calls' }).waitFor()
+  assert.deepEqual([puts.at(-1).taskLedgerEnabled, puts.at(-1).taskLedgerMaximumContinuations], [false, 0])
+  await reopen()
+  assert.deepEqual([await keeps.isChecked(), await times.inputValue()], [false, '0'])
+  await keeps.check(); await times.fill('5'); await save.click()
+  await page.getByRole('status').filter({ hasText: 'Saved. New provider calls' }).waitFor()
+  assert.deepEqual([settings.taskLedgerEnabled, settings.taskLedgerMaximumContinuations], [true, 5])
+  checks.push('The task ledger switch and its number load, refuse anything but 0 to 20, save and survive a reload')
   const savesBefore = puts.length
   await tokens.fill('5000')
   await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()

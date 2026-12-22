@@ -785,7 +785,9 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
     settingsPercentage, settingsRecentError, settingsRecentSummaryCharacters, settingsSaving,
     settingsSkillLearningPromptCaching, settingsStatus, settingsTokenError, settingsTokens,
     updateSettingsPercentage, markRuntimeSettingsDraftChanged, settingsDirty, discardRuntimeSettingsDraft,
-    settingsDeviceCaptureRetentionDays, setSettingsDeviceCaptureRetentionDays, settingsDeviceCaptureError } = settings
+    settingsDeviceCaptureRetentionDays, setSettingsDeviceCaptureRetentionDays, settingsDeviceCaptureError,
+    settingsTaskLedgerEnabled, setSettingsTaskLedgerEnabled, settingsTaskLedgerContinuations, setSettingsTaskLedgerContinuations,
+    settingsTaskLedgerError } = settings
   return (
     <form aria-busy={settingsLoading} aria-labelledby="runtime-settings-title" className={`${workspaceClasses.surface} ${workspaceClasses.form} settings-form`} noValidate onSubmit={saveRuntimeSettings}>
       <WorkspaceSurfaceHeader description="For every account. Saved values apply to new model calls, summaries, commands and terminals." meta="Instance-wide" title="Runtime settings" titleId="runtime-settings-title" />
@@ -796,7 +798,7 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
       <SettingsShortcuts targets={{
         'runtime-summary': 'Summaries', 'runtime-command': 'Commands and terminals',
         ...(runtimeSettings.deviceCaptureRetentionDays !== undefined && { 'runtime-devices': 'Device captures' }),
-        'runtime-cache': 'Prompt cache', 'runtime-actions': 'Save or discard',
+        'runtime-task-ledger': 'Task ledger', 'runtime-cache': 'Prompt cache', 'runtime-actions': 'Save or discard',
         'runtime-skills': 'Dynamic skills', 'subagent-settings-title': 'Subagent limits',
       }} />
       <div onChangeCapture={markRuntimeSettingsDraftChanged} style={{ display: 'contents' }}>
@@ -846,6 +848,15 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
         {settingsDeviceCaptureError && <small className="field-error" id="settings-device-capture-retention-days-error">{settingsDeviceCaptureError}</small>}
         <small id="settings-device-capture-retention-days-help">Screenshots and recordings an agent takes of a registered computer, and their previews, are deleted after this long. 1–365 days. Default: 7.</small>
       </fieldset>}
+      <fieldset className="settings-timeouts">
+        <legend id="runtime-task-ledger">Task ledger</legend>
+        <label><input aria-describedby="settings-task-ledger-help" checked={settingsTaskLedgerEnabled} disabled={settingsSaving} onChange={(event) => { setSettingsTaskLedgerEnabled(event.target.checked); setSettingsError(null); setSettingsStatus(null) }} type="checkbox" /> Task ledger</label>
+        <small id="settings-task-ledger-help">In coding conversations, the main agent keeps a list of the task’s parts: what is done, who works on what and what comes next. You see it above the messages.</small>
+        <label htmlFor="settings-task-ledger-continuations">Send the lead on, times in a row</label>
+        <input aria-describedby={settingsTaskLedgerError ? 'settings-task-ledger-continuations-help settings-task-ledger-continuations-error' : 'settings-task-ledger-continuations-help'} aria-invalid={Boolean(settingsTaskLedgerError)} id="settings-task-ledger-continuations" min="0" max="20" step="1" type="number" value={settingsTaskLedgerContinuations} onChange={(event) => { setSettingsTaskLedgerContinuations(event.target.value); setSettingsError(null); setSettingsStatus(null) }} />
+        {settingsTaskLedgerError && <small className="field-error" id="settings-task-ledger-continuations-error">{settingsTaskLedgerError}</small>}
+        <small id="settings-task-ledger-continuations-help">The lead is that main agent. When it stops with parts it could go on with and nobody is working, Harness sends it back to work, at most this many times in a row without progress. This uses tokens without a new message from you. 0 never does it. 0–20. Default: 3.</small>
+      </fieldset>
       <fieldset className="settings-timeouts">
         <legend id="runtime-cache">Background prompt-prefix reuse</legend>
         <p className="muted">Main conversation requests always request prefix reuse. On a llama.cpp server with at least two advertised slots, Harness pins main conversations to slot 0 and background generation to slot 1. These controls affect reuse within the background lane; disabling one does not reserve or protect a server slot. Providers with engine-wide automatic prefix caching, such as vLLM and TensorFold, may not support a per-request opt-out.</p>
