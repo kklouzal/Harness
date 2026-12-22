@@ -702,6 +702,33 @@ public sealed class FeedbackCurationPostgreSqlTests
         Assert.Equal(1L, await ScalarAsync<long>(scene.Cs, "SELECT count(*) FROM account_audit_events WHERE action='feedback.topic_split'"));
     }
 
+    // A rewrite drops what comes from no current submission, so those it cannot show in full are still named as current.
+    [PostgreSqlFact]
+    public async Task ARewriteNamesTheCurrentSubmissionsPastTheOnesItShows()
+    {
+        await using var scene = await Scene.CreateAsync();
+        var ids = Enumerable.Range(0, FeedbackCurator.MaximumRefreshMembers + 2).Select(_ => Guid.NewGuid()).ToArray();
+        var topic = Guid.NewGuid();
+        await ExecuteAsync(scene.Cs, """
+            INSERT INTO feedback (id, owner_user_id, category, body, review_state, admin_direction, created_at)
+            SELECT id, @owner, 'bug', 'Report ' || position, 'ready', 'Go', clock_timestamp() + position * interval '1 second'
+            FROM unnest(@ids) WITH ORDINALITY AS wanted(id, position);
+            INSERT INTO feedback_topics (id) VALUES (@topic);
+            INSERT INTO feedback_topic_versions (topic_id, version, content, member_ids, origin) VALUES (@topic, 1, @content::jsonb, @ids, 'created');
+            INSERT INTO feedback_topic_members (feedback_id, topic_id) SELECT unnest(@ids), @topic;
+            INSERT INTO feedback_curation_jobs (id, kind, topic_id) VALUES (gen_random_uuid(), 'refresh', @topic);
+            """, ("owner", scene.Alice.Id), ("ids", ids), ("topic", topic), ("content", Topic("Many reports", ids[^1]).ToJsonString()));
+        scene.Model.Script.Enqueue(request =>
+        {
+            Assert.Contains($"feedback {ids[^3]}", Prompt(request), StringComparison.Ordinal);
+            Assert.DoesNotContain($"feedback {ids[^2]}", Prompt(request), StringComparison.Ordinal);
+            Assert.Contains($"{ids[^2]}, {ids[^1]}.", Prompt(request), StringComparison.Ordinal);
+            return Calls((FeedbackCurationOutput.TopicTool, new JsonObject { ["topic"] = Topic("Many reports", ids[0], ids[^1]) }));
+        });
+        Assert.Equal(1, await scene.PassAsync());
+        Assert.Equal(2, (await scene.Store.OpenTopicAsync(scene.Admin.Id, topic, TestContext.Current.CancellationToken))!.Version);
+    }
+
     [PostgreSqlFact]
     public async Task OnlyAnActiveAdministratorReadsOrWritesCurationData()
     {

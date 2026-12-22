@@ -53,6 +53,8 @@ internal sealed class FeedbackCurator(
     internal const int SimilarCandidates = 8;
     internal const int TopicCandidates = 6;
     internal const int EmbeddedCharacters = 2_000;
+    /// <summary>The submissions of a topic a rewrite is shown in full, oldest first.</summary>
+    internal const int MaximumRefreshMembers = 60;
     /// <summary>A screenshot larger than this is not sent (the image bound media_view uses for every model).</summary>
     internal const int MaximumViewedSide = 8_192;
     internal const long MaximumViewedPixels = 16L * 1024 * 1024;
@@ -407,7 +409,7 @@ internal sealed class FeedbackCurator(
         var text = new StringBuilder($"Topic {topic.Id} (status {topic.Status}), current content:\n");
         text.Append(Fence(call.Nonce, "topic", topic.Content.ToJsonString())).Append('\n');
         text.Append($"Its {topic.Members.Count} current submissions:\n");
-        foreach (var member in topic.Members.Take(60))
+        foreach (var member in topic.Members.Take(MaximumRefreshMembers))
         {
             var detail = await store.FeedbackAsync(call.Administrator, member.FeedbackId, cancellationToken);
             text.Append(Fence(call.Nonce, $"feedback {member.FeedbackId}",
@@ -415,6 +417,10 @@ internal sealed class FeedbackCurator(
                 (detail?.Brief.Summary is { } summary ? $"\nAgreed analysis summary: {summary}" : "") +
                 (member.Contribution is { } contribution ? $"\nContributed: {contribution}" : ""))).Append('\n');
         }
+        // The task drops what comes from no listed submission, so those past the bound have to be named as current.
+        if (topic.Members.Count > MaximumRefreshMembers)
+            text.Append("Also current, but not shown here; keep what the topic says from them: ")
+                .AppendJoin(", ", topic.Members.Skip(MaximumRefreshMembers).Select(member => member.FeedbackId)).Append(".\n");
         return text.ToString();
     }
 
