@@ -330,10 +330,11 @@ internal sealed partial class MemoryStore
         }
         var passages = WikiPassages.Split(title, markdown);
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, job.OwnerUserId, cancellationToken);
+        // The page before its job, as everything that writes a page locks them (its trigger re-arms the job).
         await using (var lease = new NpgsqlCommand("""
             SELECT 1 FROM memory_wiki_passage_jobs job JOIN agent_memory_wiki_pages page ON page.id=job.page_id
             WHERE job.page_id=@page AND job.lease_id=@lease AND page.revision=@revision
-            FOR UPDATE OF job, page;
+            FOR UPDATE OF page, job;
             """, ownerDb.Connection, ownerDb.Transaction))
         {
             lease.Parameters.AddWithValue("page", job.PageId);
@@ -404,8 +405,12 @@ internal sealed partial class MemoryStore
         IReadOnlyList<PendingPassage> passages, IReadOnlyList<float[]> vectors, CancellationToken cancellationToken)
     {
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, job.OwnerUserId, cancellationToken);
-        await using (var lease = new NpgsqlCommand(
-            "SELECT 1 FROM memory_wiki_passage_jobs WHERE page_id=@page AND lease_id=@lease FOR UPDATE", ownerDb.Connection, ownerDb.Transaction))
+        // The page before its job here too: a page's deletion holds the page while its cascade takes the passages, then the job.
+        await using (var lease = new NpgsqlCommand("""
+            SELECT 1 FROM memory_wiki_passage_jobs job JOIN agent_memory_wiki_pages page ON page.id=job.page_id
+            WHERE job.page_id=@page AND job.lease_id=@lease
+            FOR KEY SHARE OF page FOR UPDATE OF job;
+            """, ownerDb.Connection, ownerDb.Transaction))
         {
             lease.Parameters.AddWithValue("page", job.PageId);
             lease.Parameters.AddWithValue("lease", job.LeaseId);

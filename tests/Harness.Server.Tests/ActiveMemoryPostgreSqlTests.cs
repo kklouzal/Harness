@@ -119,6 +119,45 @@ public sealed class ActiveMemoryPostgreSqlTests
         Assert.Equal(0L, await Scalar<long>(scene.Cs, "SELECT count(*) FROM memory_wiki_passages"));
     }
 
+    // Everything that writes or deletes a page holds the page, then takes its passage job (the trigger re-arms it, the
+    // cascade deletes it). The indexer locks in that order too: holding the job while it waited for the page, it and the
+    // page's writer waited for each other, and the write that lost failed.
+    [PostgreSqlFact]
+    public async Task TheIndexerLocksAPageBeforeItsJobSoAPageWriteNeverDeadlocks()
+    {
+        await using var scene = await Scene.CreateAsync();
+        var token = TestContext.Current.CancellationToken;
+        await using var writer = new NpgsqlConnection(scene.Cs);
+        await writer.OpenAsync(token);
+        Task indexing;
+
+        // The passages of a page being edited.
+        var page = await scene.Wiki.UpsertAsync(scene.Owner, scene.Agent, "pets", "Pets", "Neo is a beagle.");
+        await using (var edit = await writer.BeginTransactionAsync(token))
+        {
+            await LockOrderAssertions.ScalarAsync(writer, $"SELECT id FROM agent_memory_wiki_pages WHERE id='{page.Id}' FOR UPDATE");
+            indexing = await LockOrderAssertions.StartBlockedAsync(scene.Cs, writer.ProcessID, () => IndexPassagesAsync(scene.Services.Store));
+            await LockOrderAssertions.ScalarAsync(writer, $"UPDATE agent_memory_wiki_pages SET markdown='Neo is a corgi.' WHERE id='{page.Id}'");
+            await edit.CommitAsync(token);
+        }
+        await indexing.WaitAsync(TimeSpan.FromSeconds(30), token);
+        await IndexPassagesAsync(scene.Services.Store);
+        Assert.Equal(["Neo is a corgi."], await Rows(scene.Cs, "SELECT content FROM memory_wiki_passages WHERE embedding IS NOT NULL"));
+
+        // The vectors of a page being deleted.
+        await scene.Wiki.UpsertAsync(scene.Owner, scene.Agent, "pets", "Pets", "Neo is a poodle.");
+        await using (var deletion = await writer.BeginTransactionAsync(token))
+        {
+            scene.Services.Embedding.Before = () =>
+                LockOrderAssertions.ScalarAsync(writer, $"SELECT id FROM agent_memory_wiki_pages WHERE id='{page.Id}' FOR UPDATE");
+            indexing = await LockOrderAssertions.StartBlockedAsync(scene.Cs, writer.ProcessID, () => IndexPassagesAsync(scene.Services.Store));
+            await LockOrderAssertions.ScalarAsync(writer, $"DELETE FROM agent_memory_wiki_pages WHERE id='{page.Id}'");
+            await deletion.CommitAsync(token);
+        }
+        await indexing.WaitAsync(TimeSpan.FromSeconds(30), token);
+        Assert.Equal(0L, await Scalar<long>(scene.Cs, "SELECT count(*) FROM memory_wiki_passage_jobs"));
+    }
+
     [PostgreSqlFact]
     public async Task AChangedTaskFormatRebuildsEveryVectorWithoutMixingProfiles()
     {
