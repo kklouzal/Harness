@@ -609,9 +609,6 @@ internal sealed class ProviderAdapterCatalog
             ? descriptor
             : throw new UnsupportedProviderTypeException(providerType);
 
-    internal bool TryResolvePlugin(string providerType, out IProviderPlugin? plugin) =>
-        _plugins.TryGetValue(providerType, out plugin);
-
     internal IProviderPlugin ResolvePlugin(string providerType)
     {
         if (!_plugins.TryGetValue(providerType, out var plugin))
