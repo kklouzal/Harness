@@ -37,8 +37,9 @@ public sealed partial class ChannelTransportPostgreSqlTests
     }
 
     // A settled, reported subagent of the parent conversation's finished run: its own conversation and run, which a deletion
-    // of the parent (or of their agent) deletes with it.
-    private static async Task<(Guid Conversation, Guid Run)> InsertSubagentAsync(string cs, Guid owner, Guid agent, Guid parent)
+    // of the parent (or of their agent) deletes with it. The parent of a nested one is itself a subagent of the team's root.
+    private static async Task<(Guid Conversation, Guid Run)> InsertSubagentAsync(string cs, Guid owner, Guid agent, Guid parent,
+        (Guid Root, Guid Member)? nestedIn = null)
     {
         Guid parentRun = Guid.NewGuid(), tool = Guid.NewGuid(), child = Guid.NewGuid(), childRun = Guid.NewGuid();
         await LockOrderExecuteAsync(cs, """
@@ -51,14 +52,16 @@ public sealed partial class ChannelTransportPostgreSqlTests
             INSERT INTO conversations (id, owner_user_id, agent_id, title) VALUES (@child, @owner, @agent, '[Subagent] Child');
             INSERT INTO runs (id, owner_user_id, conversation_id, status, completed_at)
                 VALUES (@child_run, @owner, @child, 'succeeded', clock_timestamp());
-            INSERT INTO team_members(id,owner_user_id,team_conversation_id,parent_conversation_id,conversation_id,handle,title,creation_tool_id) VALUES(@child_run,@owner,@parent,@parent,@child,'task-1','Child',@tool);
+            INSERT INTO team_members(id,owner_user_id,team_conversation_id,parent_conversation_id,parent_member_id,depth,conversation_id,handle,title,creation_tool_id)
+                VALUES(@child_run,@owner,@root,@parent,NULLIF(@member,@child_run),@depth,@child,'task-' || @depth,'Child',@tool);
             INSERT INTO subagent_tasks (id, owner_user_id, parent_conversation_id, parent_run_id, parent_execution_scope_id,
                     child_conversation_id, member_id, settled_at, summary, reported_at)
                 SELECT @child_run, @owner, @parent, @parent_run, execution_scope_id, @child, @child_run,
                     clock_timestamp(), 'Done.', clock_timestamp()
                 FROM runs WHERE id = @parent_run;
             """, ("parent_run", parentRun), ("owner", owner), ("parent", parent), ("tool", tool), ("agent", agent),
-            ("child", child), ("child_run", childRun));
+            ("child", child), ("child_run", childRun), ("root", nestedIn?.Root ?? parent),
+            ("member", nestedIn?.Member ?? childRun), ("depth", nestedIn is null ? 1 : 2));
         return (child, childRun);
     }
 
@@ -181,8 +184,9 @@ public sealed partial class ChannelTransportPostgreSqlTests
             }
         }
 
-        // The deletion locks its subagents' wakes too, in the same order: the middle wake is the subagent conversation's. Without
-        // them it locked the parent's two, the later included, and met the subagent's only in the cascade.
+        // The deletion locks its subagents' wakes too, in the same order: the middle wake is the subagent conversation's, or that of
+        // a subagent the subagent made. Without them it locked the parent's two, the later included, and met the subagent's only in
+        // the cascade.
         [PostgreSqlFact]
         public async Task ConversationAndAgentDeletionLockTheirSubagentsWakesInTheWakeLockOrder()
         {
@@ -199,13 +203,16 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 using var client = factory.CreateClient();
 
                 var (agent, conversation) = await InsertDeletableConversationAsync(cs, owner);
-                await AssertDeletionLockedInWakeOrderAsync(agent, conversation, $"/api/conversations/{conversation}");
+                await AssertDeletionLockedInWakeOrderAsync(agent, conversation, $"/api/conversations/{conversation}", nested: false);
                 (agent, conversation) = await InsertDeletableConversationAsync(cs, owner);
-                await AssertDeletionLockedInWakeOrderAsync(agent, conversation, $"/api/agents/{agent}");
+                await AssertDeletionLockedInWakeOrderAsync(agent, conversation, $"/api/conversations/{conversation}", nested: true);
+                (agent, conversation) = await InsertDeletableConversationAsync(cs, owner);
+                await AssertDeletionLockedInWakeOrderAsync(agent, conversation, $"/api/agents/{agent}", nested: false);
 
-                async Task AssertDeletionLockedInWakeOrderAsync(Guid agent, Guid conversation, string path)
+                async Task AssertDeletionLockedInWakeOrderAsync(Guid agent, Guid conversation, string path, bool nested)
                 {
-                    var (child, _) = await InsertSubagentAsync(cs, owner, agent, conversation);
+                    var (child, member) = await InsertSubagentAsync(cs, owner, agent, conversation);
+                    if (nested) (child, _) = await InsertSubagentAsync(cs, owner, agent, child, (conversation, member));
                     await LockOrderAssertions.WaitsInLockOrderAsync(cs, "conversation_wakes",
                         await InsertWakesInDeliveryOrderAsync(cs, owner, account, binding, conversation, child), settled: null,
                         async () =>
@@ -282,6 +289,54 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     foreach (var wake in wakes)
                         Assert.Null(await LockOrderAssertions.ScalarAsync(blocker, $"SELECT id FROM conversation_wakes WHERE id = '{wake}'"));
                 }
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(cs, owner);
+            }
+        }
+
+        // The receipt of a steered wake locks its run before the wake, as every other path does: the wake's delivered_run_id takes
+        // the run's key lock. Before, it held the wake while waiting for a run that a deletion had locked before asking for that
+        // wake, so each waited for the other.
+        [PostgreSqlFact]
+        public async Task SteeredWakeReceiptLocksItsRunBeforeTheWake()
+        {
+            var token = TestContext.Current.CancellationToken;
+            var cs = PostgreSqlFactAttribute.ConnectionString!;
+            var configuration = PostgresTestSupport.Configuration(cs, $"wake-receipt-order-{Guid.NewGuid():N}", "Wake receipt order");
+            var owner = (await TestDatabase.InitializeAsync(configuration)).Id;
+            Guid run = Guid.NewGuid(), wake = Guid.NewGuid();
+            using var signal = new ConversationWakeSignal();
+            var store = new ConversationWakeStore(configuration, signal);
+            try
+            {
+                var (_, conversation) = await InsertDeletableConversationAsync(cs, owner);
+                await LockOrderExecuteAsync(cs, """
+                    INSERT INTO runs (id, owner_user_id, conversation_id, status, started_at)
+                        VALUES (@run, @owner, @conversation, 'running', clock_timestamp());
+                    INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
+                        VALUES (gen_random_uuid(), @owner, @conversation, @run, 0, 'user', 'Work');
+                    INSERT INTO conversation_wakes (id, owner_user_id, conversation_id, kind, source_id, content, wake_at, steering_run_id)
+                        VALUES (@wake, @owner, @conversation, 'runtime', @wake, 'Wake', clock_timestamp(), @run);
+                    """, ("run", run), ("owner", owner), ("conversation", conversation), ("wake", wake));
+                await using var blocker = new NpgsqlConnection(cs);
+                await blocker.OpenAsync(token);
+                await using (var hold = await blocker.BeginTransactionAsync(token))
+                {
+                    await LockOrderAssertions.ScalarAsync(blocker, $"SELECT id FROM runs WHERE id = '{run}' FOR UPDATE");
+                    var receipt = await LockOrderAssertions.StartBlockedAsync(cs, blocker.ProcessID,
+                        () => store.MarkSteeredAsync(owner, wake, run, token));
+                    await using (var probe = new NpgsqlConnection(cs))
+                    {
+                        await probe.OpenAsync(token);
+                        // Waiting for the run, the receipt does not hold the wake.
+                        await LockOrderAssertions.AssertFreeAsync(probe, "conversation_wakes", wake);
+                    }
+                    await hold.RollbackAsync(token);
+                    await receipt.WaitAsync(TimeSpan.FromSeconds(30), token);
+                }
+                Assert.Equal("steer", await LockOrderAssertions.ScalarAsync(blocker, $"SELECT delivery_kind FROM conversation_wakes WHERE id = '{wake}'"));
             }
             finally
             {
