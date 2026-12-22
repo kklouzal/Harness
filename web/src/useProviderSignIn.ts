@@ -127,31 +127,21 @@ export function useProviderSignIn({ active, authenticationPlugin, loadProviders,
     }
     const controller = new AbortController()
     setProviderAccountError(null)
-    // Opening the page reads nothing: only an explicit action may wake the native client (spec 9.2.4).
-    if (!authenticationPlugin || providerAccountRevision === 0) {
-      return
-    }
+    // Opening the page or returning to it reads nothing: only an explicit action may wake the native client (spec 9.2.4).
+    const registryRefreshOwner = providerAccountRegistryRefreshRef.current
+    if (!authenticationPlugin || registryRefreshOwner?.providerType !== authenticationPlugin.type) return
     // A settled interaction can still have changed native credentials. Refresh
     // registry and account independently; the same controller scopes both reads.
-    const registryRefreshOwner = providerAccountRegistryRefreshRef.current
-    const refreshRegistry = registryRefreshOwner?.providerType === authenticationPlugin.type
-    if (refreshRegistry) {
-      void loadProviders(controller.signal).then((published) => {
-        if (published && !controller.signal.aborted && providerAuthenticationRequestIsCurrent(generation, providerAccountGenerationRef.current)
-          && providerAccountRegistryRefreshRef.current === registryRefreshOwner) providerAccountRegistryRefreshRef.current = null
-      }, () => {
-        if (!controller.signal.aborted && providerAuthenticationRequestIsCurrent(generation, providerAccountGenerationRef.current)) {
-          setProviderError('The provider registry could not be refreshed after sign-in. Refresh account status to retry.')
-        }
-      })
-    }
+    void loadProviders(controller.signal).then((published) => {
+      if (published && !controller.signal.aborted && providerAuthenticationRequestIsCurrent(generation, providerAccountGenerationRef.current)
+        && providerAccountRegistryRefreshRef.current === registryRefreshOwner) providerAccountRegistryRefreshRef.current = null
+    }, () => {
+      if (!controller.signal.aborted && providerAuthenticationRequestIsCurrent(generation, providerAccountGenerationRef.current)) {
+        setProviderError('The provider registry could not be refreshed after sign-in. Refresh account status to retry.')
+      }
+    })
     void api<unknown>(`/api/provider-plugins/${encodeURIComponent(authenticationPlugin.type)}/authentication`, { signal: controller.signal })
-      .then((response) => {
-        if (!controller.signal.aborted && providerAuthenticationRequestIsCurrent(generation, providerAccountGenerationRef.current)) {
-          const account = decodeProviderAccount(response)
-          if (account.authenticated && !refreshRegistry) void loadProviders(controller.signal)
-        }
-      })
+      .then(decodeProviderAccount)
       .catch(() => {
         if (!controller.signal.aborted && providerAuthenticationRequestIsCurrent(generation, providerAccountGenerationRef.current)) {
           setProviderAccountError(`${authenticationPlugin.displayName} account status is temporarily unavailable. Please retry.`)
@@ -389,7 +379,6 @@ export function useProviderSignIn({ active, authenticationPlugin, loadProviders,
     }
   }
 
-  // The owner asked for a live check, which may start their environment. Reading the account afterward stays passive.
   return {
     providerAccountError, providerLogin, providerLoginCancelled, providerLoginCancelling, providerLoginError, providerLoginStarting,
     cancelProviderLogin, providerAuthorizationCode, providerAuthorizationCodeError, providerAuthorizationCodeInputRef, providerCodeSubmission,

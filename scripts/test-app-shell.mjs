@@ -2272,6 +2272,14 @@ try {
       assert.equal(await authCard.getByText('ABCD-1234', { exact: true }).count(), 0)
       assert.deepEqual(state.errors, [])
     })
+    await check(`returning to the providers after a ${outcome.status} sign-in reads them without waking the native client`, async () => {
+      const refreshes = requested(/^\/api\/account\/providers\/codex\/refresh$/).length, reads = requested(/^\/api\/account\/providers$/).length
+      await page.getByRole('button', { name: /^Profile and security/ }).click()
+      await page.getByRole('button', { name: /^Providers/ }).click()
+      while (requested(/^\/api\/account\/providers$/).length === reads) await page.waitForTimeout(20)
+      await page.waitForTimeout(200)
+      assert.equal(requested(/^\/api\/account\/providers\/codex\/refresh$/).length, refreshes)
+    })
     await context.close()
   })
 
