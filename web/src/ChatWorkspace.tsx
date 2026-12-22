@@ -1276,8 +1276,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     }
   }, [selectedConversationId, selectedConversation?.providerId, selectedConversation?.selectedModel, conversationLoadEnabled, catalogRevision])
 
-  useEffect(() => {
-    conversationReloadingRef.current = false
+  /** Drops everything held of the shown conversation: before it is read (again), and at once when it is left or deleted. */
+  function clearConversationState() {
     if (attachmentUploadRef.current) {
       attachmentUploadRef.current.batch.paused = true
       attachmentUploadRef.current.controller.abort()
@@ -1326,6 +1326,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setToolOutput(null)
     setCodingSnapshot(null)
     setSubagentSnapshot(null)
+  }
+
+  useEffect(() => {
+    conversationReloadingRef.current = false
+    clearConversationState()
     if (!selectedConversationId || !conversationLoadEnabled) return
 
     const conversationId = selectedConversationId
@@ -2259,8 +2264,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   /** The shown conversation was deleted: `next` is selected (null: none) and the deleted one's transcript is dropped. */
   function showAfterDeletedConversation(next: string | null) {
     setSelectedConversationId(next)
-    setMessages([]); setReasoningMessages([]); setRuns([]); setToolExecutions([]); setCompactions([]); setToolCallStarts([]); setInteractiveSessions([])
-    setPartialAssistant(null); setPartialReasoning(null); setProviderProgress(null); mcpLive.clearProgress(); setPendingCards(null)
+    clearConversationState()
   }
 
   /** Project settings deleted these conversations with their project (ProjectDialogs DeleteProject). */
@@ -3562,54 +3566,13 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     void persistConversationProviderSelection(selection)
   }
 
-  // The shell clears the selected conversation's state in the same commit that
-  // changes or removes the agent selection, before the new list loads.
-  const resetConversationState = () => {
-    if (attachmentUploadRef.current) {
-      attachmentUploadRef.current.batch.paused = true
-      attachmentUploadRef.current.controller.abort()
-    }
-    setMessages([])
-    setStagedAttachments([])
-    setAttachmentError(null)
-    setUploadingAttachments(false)
-    setReasoningMessages([])
-    setRuns([])
-    setToolExecutions([])
-    setCompactions([])
-    compactionPagingRef.current = null
-    setCompactionAttemptPage(null)
-    compactionSnapshotRef.current = null
-    historyFloorRef.current = undefined
-    setHasOlderHistory(false)
-    olderHistoryRef.current = null
-    setMaintenanceFailures([])
-    setListedPendingSteering(null)
-    setServerQueue(EMPTY_SERVER_QUEUE)
-    setHasEarlierCompactions(false)
-    setGoalLedger(null)
-    setToolCallStarts([])
-    setProviderProgress(null)
-    mcpLive.clearProgress()
-    setPendingCards(null)
-    setExecJobs([])
-    setInteractiveSessions([])
-    setExecJobsConversationId(null)
-    setSelectedExecJobId(null)
-    setExecJobDetail(null)
-    setExecJobError(null)
-    setExecJobNotice(null)
-    execJobActionRef.current = null
-    setCancellingExecJobId(null)
-    setPartialAssistant(null)
-    setPartialReasoning(null)
-    setCodingSnapshot(null)
-  }
   const stableReloadConversation = useStableCallback(reloadConversation)
   const providerEdited = useStableCallback((providerId: string) => {
     if (selectedConversation?.providerId === providerId) setCatalogRevision(value => value + 1)
   })
-  const stableResetConversationState = useStableCallback(resetConversationState)
+  // The shell clears the selected conversation's state in the same commit that
+  // changes or removes the agent selection, before the new list loads.
+  const stableResetConversationState = useStableCallback(clearConversationState)
   const stableConfirmConversationDirectory = useStableCallback((agentId: string, items: readonly { id: string }[]) => {
     const batch = pendingAttachmentBatchRef.current
     if (batch?.agentId === agentId && !items.some(item => item.id === batch.conversationId)) discardAttachmentBatch()

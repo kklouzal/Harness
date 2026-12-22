@@ -32,10 +32,10 @@ export function SubagentSettingsForm() {
     }).finally(() => { if (!controller.signal.aborted) setBusy(false) })
     return () => controller.abort()
   }, [attempt])
-  useReportUnsavedChanges('subagents', draft !== null && saved !== null && JSON.stringify(draft) !== JSON.stringify(draftOf(saved)))
-  const invalid = draft ? subagentSettingsError(draft) : null
   // As the runtime form above it: nothing to save or discard until a limit differs from the saved one.
   const dirty = Boolean(draft && saved && subagentLimits.some(limit => draft[limit.key] !== String(saved[limit.key])))
+  useReportUnsavedChanges('subagents', dirty)
+  const invalid = draft ? subagentSettingsError(draft) : null
   const save = async (event: FormEvent) => {
     event.preventDefault()
     if (!draft || !saved || invalid) return
