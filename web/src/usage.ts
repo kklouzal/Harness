@@ -468,10 +468,12 @@ export function formatRate(value: number, locale?: string): string {
 
 /** A duration: milliseconds under a second, seconds under a minute, then minutes and seconds. */
 export function formatDuration(ms: number, locale?: string): string {
-  if (ms < 1000) return `${Math.round(ms).toLocaleString(locale)} ms`
-  if (ms < 60_000) return `${(ms / 1000).toLocaleString(locale, { maximumFractionDigits: 1 })} s`
-  const minutes = Math.floor(ms / 60_000)
-  return `${minutes} min ${Math.round((ms % 60_000) / 1000)} s`
+  // Rounded before the unit is chosen, so a value just under a whole unit reads "1 s" or "2 min 0 s", never "1,000 ms" or "1 min 60 s".
+  const milliseconds = Math.round(ms)
+  if (milliseconds < 1000) return `${milliseconds.toLocaleString(locale)} ms`
+  if (milliseconds < 59_950) return `${(milliseconds / 1000).toLocaleString(locale, { maximumFractionDigits: 1 })} s`
+  const seconds = Math.round(milliseconds / 1000)
+  return `${Math.floor(seconds / 60)} min ${seconds % 60} s`
 }
 
 export const formatShare = (share: number | null, locale?: string): string =>
