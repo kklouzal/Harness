@@ -202,7 +202,8 @@ internal static partial class CommandTemplateParser
             error = "the single-quoted value is not closed on its line.";
             return false;
         }
-        var comment = trimmed.IndexOf(" #", StringComparison.Ordinal);
+        // The blank before a value that is only a comment went with the key.
+        var comment = trimmed.StartsWith('#') ? 0 : trimmed.IndexOf(" #", StringComparison.Ordinal);
         if (comment >= 0) trimmed = trimmed[..comment].TrimEnd();
         if (trimmed.Length == 0)
         {

@@ -224,6 +224,7 @@ public sealed class CommandRegistryTests : IDisposable
         Assert.Contains("not closed", Errors("---\ndescription: \"open\n---\nbody")[0], StringComparison.Ordinal);
         Assert.Contains("escapes", Errors("---\ndescription: \"a\\nb\"\n---\nbody")[0], StringComparison.Ordinal);
         Assert.Contains("empty", Errors("---\ndescription:\n---\nbody")[0], StringComparison.Ordinal);
+        Assert.Contains("'agent': the value is empty", Errors("---\nagent: # the usual one\n---\nbody")[0], StringComparison.Ordinal);
         Assert.Contains("'key: value'", Errors("---\ndescription:missing space\n---\nbody")[0], StringComparison.Ordinal);
         Assert.Contains("1 to 100", Errors($"---\ndescription: {new string('d', 101)}\n---\nbody")[0], StringComparison.Ordinal);
         Assert.Contains("exceeds 32768 bytes", Errors(new string('x', 32_769))[0], StringComparison.Ordinal);
