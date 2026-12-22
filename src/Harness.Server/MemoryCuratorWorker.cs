@@ -94,10 +94,11 @@ internal sealed class MemoryCuratorWorker(
                 maintenanceClaimed = result.Claimed;
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
-            catch (Exception)
+            catch (Exception exception)
             {
                 if (logger.IsEnabled(LogLevel.Warning))
-                    logger.LogWarning("Memory work selector failed; eligible work will be rechecked.");
+                    logger.LogWarning("Memory work selector failed; eligible work will be rechecked: {FailureDiagnostic}",
+                        MaintenanceFailureDiagnostics.Describe(exception));
             }
             if (attempted > 0 || maintenanceClaimed)
             {
@@ -1338,7 +1339,6 @@ internal sealed class MemoryCuratorWorker(
         }
     }
 
-    // An object with exactly these property names, each once. Shared by every memory decision parser.
     // A reason is the model's explanation of its outcome, stored and shown with the request, never Wiki knowledge. gemma4
     // at temperature 0 repeats the same over-long reason on every retry, so rejecting it failed an otherwise valid
     // decision for good (production 2026-11-16: a correct change review lost to a 262-character reason). Core keeps the
@@ -1350,6 +1350,7 @@ internal sealed class MemoryCuratorWorker(
         return runes.Length <= Maximum ? reason : string.Concat(runes.Take(Maximum - 1).Select(rune => rune.ToString())) + "…";
     }
 
+    // An object with exactly these property names, each once. Shared by every memory decision parser.
     internal static bool HasExactProperties(JsonElement element, IReadOnlyList<string> names)
     {
         if (element.ValueKind != JsonValueKind.Object) return false;
