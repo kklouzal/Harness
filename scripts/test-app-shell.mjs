@@ -470,8 +470,13 @@ try {
         agents = agents.filter((agent) => agent.id !== agentMatch[1])
         return route.fulfill({ status: 204 })
       }
-      if (p === `/api/agents/${agentA}/conversations`) return json((state.agentAConversations ?? [conversation(alpha, agentA, 'Alpha conversation'), conversation(empty, agentA, 'Empty conversation')])
-        .map(value => channels?.chatModels[value.id] ? { ...value, selectedModel: channels.chatModels[value.id] } : value))
+      if (p === `/api/agents/${agentA}/conversations`) {
+        const listed = (state.agentAConversations ?? [conversation(alpha, agentA, 'Alpha conversation'), conversation(empty, agentA, 'Empty conversation')])
+          .map(value => channels?.chatModels[value.id] ? { ...value, selectedModel: channels.chatModels[value.id] } : value)
+        // A read answered late still carries what the list was when it was asked.
+        await state.listGate
+        return json(listed)
+      }
       if (p === `/api/agents/${agentB}/conversations`) return json([conversation(beta, agentB, 'Beta conversation')])
       if (p === `/api/agents/${agentC}/conversations`) return json([])
       if (/\/memory-wiki\/maintenance$/.test(p)) return state.maintenanceFails ? json({ error: 'Controlled status failure' }, 503) : json(maintenance)
@@ -4861,6 +4866,65 @@ try {
       assert.equal(await page.getByRole('button', { name: 'Renamed again elsewhere' }).count(), 0)
       assert.deepEqual(state.errors, [])
     })
+    await context.close()
+  })
+
+  // A change announced while the list is read, or made before the change stream first opens, is not lost.
+  sections.add(async () => {
+    const { context, page, state } = await open()
+    const notifications = '/api/notifications/events/v2'
+    const row = (name) => page.getByRole('button', { name, exact: true })
+    await check('a conversation deleted while the list is being read does not stay in it', async () => {
+      const gate = Promise.withResolvers()
+      state.listGate = gate.promise
+      const listed = page.waitForRequest((request) => new URL(request.url()).pathname === `/api/agents/${agentA}/conversations`)
+      await page.goto(origin)
+      await listed
+      await page.waitForFunction((match) => { try { window.__emit(match, 'fixture-probe', {}); return true } catch { return false } }, notifications)
+      state.agentAConversations = [conversation(alpha, agentA, 'Alpha conversation')]
+      await page.evaluate(([match, data]) => window.__emit(match, 'conversations-changed', data),
+        [notifications, { agentId: agentA, conversationId: empty, change: 'deleted' }])
+      gate.resolve()
+      state.listGate = null
+      await row('Alpha conversation').first().waitFor()
+      await row('Empty conversation').waitFor({ state: 'detached' })
+      assert.equal(await row('Empty conversation').count(), 0)
+    })
+    await check('a change made before the change stream first opened is read once it opens', async () => {
+      await page.addInitScript((match) => {
+        const fetch = window.fetch
+        let refused = false
+        const opens = new Promise((resolve) => { window.__openChangeStream = resolve })
+        window.fetch = (input, init) => {
+          if (!String(input).includes(match)) return fetch(input, init)
+          if (refused) return opens.then(() => fetch(input, init))
+          refused = true
+          return Promise.reject(new TypeError('Fixture stream refused'))
+        }
+      }, notifications)
+      await page.reload()
+      await row('Alpha conversation').first().waitFor()
+      state.agentAConversations = [conversation(alpha, agentA, 'Alpha conversation'), conversation(uuid(14), agentA, 'Made on the phone')]
+      await page.evaluate(() => window.__openChangeStream())
+      await row('Made on the phone').waitFor()
+    })
+    await check('a notification is announced when it arrives, and dismissing it does not announce an older one again', async () => {
+      const spoken = () => page.evaluate(() => document.querySelector('[aria-live="polite"][aria-atomic="true"].visually-hidden').textContent)
+      const notify = (id, conversationTitle) => page.evaluate(([match, data]) => window.__emit(match, 'notification', data), [notifications, { id,
+        kind: 'needs_input', conversationId: beta, agentId: agentB, runId: null, questionExecutionId: uuid(15), conversationTitle, agentName: 'Beta agent', createdAt: stamp(3) }])
+      const toasts = page.getByRole('complementary', { name: 'Notifications' })
+      await notify(50, 'The older one')
+      await toasts.getByText('The older one').waitFor()
+      assert.match(await spoken(), /The older one/)
+      await notify(51, 'The newer one')
+      await toasts.getByText('The newer one').waitFor()
+      assert.match(await spoken(), /The newer one/)
+      await toasts.getByRole('button', { name: 'Dismiss notification for The newer one' }).click()
+      await toasts.getByText('The newer one').waitFor({ state: 'detached' })
+      assert.equal(await toasts.getByText('The older one').count(), 1)
+      assert.equal(await spoken(), '')
+    })
+    await check('no unexpected requests or page errors (list changes)', () => assert.deepEqual(state.errors, []))
     await context.close()
   })
 
