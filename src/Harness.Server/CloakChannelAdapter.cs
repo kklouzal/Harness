@@ -2309,28 +2309,45 @@ internal sealed partial class CloakBridgeProcess(
 
     internal async Task WriteAsync(object value, CancellationToken cancellationToken, Action? beforeWrite = null)
     {
-        using var operation = EnterOperation(cancellationToken);
-        cancellationToken = operation.Token;
-        var json = JsonSerializer.Serialize(value);
-        if (Encoding.UTF8.GetByteCount(json) > MaxLineCharacters)
-            throw new ChannelProtocolException("Cloak bridge command exceeded its size limit.");
-        await _writeLock.WaitAsync(cancellationToken);
+        var operation = EnterOperation(cancellationToken);
+        Task? line = null;
         try
         {
-            lock (_gate)
+            var json = JsonSerializer.Serialize(value);
+            if (Encoding.UTF8.GetByteCount(json) > MaxLineCharacters)
+                throw new ChannelProtocolException("Cloak bridge command exceeded its size limit.");
+            await _writeLock.WaitAsync(operation.Token);
+            try
             {
-                if (_disposed || process.HasExited)
-                    throw new ChannelAuthenticationUnavailableException(
-                        "The Cloak adapter bridge is not running.");
-                cancellationToken.ThrowIfCancellationRequested();
-                beforeWrite?.Invoke();
+                lock (_gate)
+                {
+                    if (_disposed || process.HasExited)
+                        throw new ChannelAuthenticationUnavailableException(
+                            "The Cloak adapter bridge is not running.");
+                    operation.Token.ThrowIfCancellationRequested();
+                    beforeWrite?.Invoke();
+                }
+                line = FinishLineAsync(json, operation);
             }
-            await process.StandardInput.WriteLineAsync(json.AsMemory(), cancellationToken);
-            await process.StandardInput.FlushAsync(cancellationToken);
+            finally { if (line is null) _writeLock.Release(); }
+        }
+        finally { if (line is null) operation.Dispose(); }
+        await line.WaitAsync(cancellationToken);
+    }
+
+    // Owns the write lock and the operation until the line is out or the process has ended. A caller that is cancelled
+    // stops waiting, never the line: half a line would run into the next command, and the bridge ends on malformed JSON.
+    private async Task FinishLineAsync(string json, Operation operation)
+    {
+        try
+        {
+            await process.StandardInput.WriteLineAsync(json.AsMemory(), CancellationToken.None);
+            await process.StandardInput.FlushAsync(CancellationToken.None);
         }
         finally
         {
             _writeLock.Release();
+            operation.Dispose();
         }
     }
 
