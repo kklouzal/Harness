@@ -136,14 +136,14 @@ function sourceInput(): Parameters<typeof captureContextEstimateSource>[0] {
     provider: { id: 'provider', name: 'provider name', type: 'tensorfold', baseUrl: 'http://example/v1', model: 'default-model', requestTimeoutSeconds: 60,
       enabled: true, displayOrder: 0, embeddingDimensions: null, configuration: { baseUrl: 'http://example/v1', nativeFlag: false },
       isDefaultChat: true, isDefaultCompaction: false, isDefaultMemoryCurator: false, isDefaultEmbedding: false,
-      isDefaultSpeechToText: false, isDefaultTextToSpeech: false, isDefaultImageGeneration: false, isDefaultGoalLedger: false, isDefaultSkillLearning: false },
+      isDefaultSpeechToText: false, isDefaultTextToSpeech: false, isDefaultImageGeneration: false, isDefaultSkillLearning: false },
     settings: null,
     messages: [{ id: 'message', conversationId: 'conversation-a', runId: null, runSequence: null, role: 'user', content: 'same ID original text', createdAt: '2026-10-06T12:00:00Z' }],
     tools: [{ id: 'tool', ownerUserId: 'owner', agentId: 'agent', conversationId: 'conversation-a', runId: 'run', sequence: 0,
       runSequence: 0, providerCallId: 'call', providerTurnId: 'turn', providerToolName: 'exec', command: 'echo fixture', status: 'succeeded',
       stdout: 'original output', stderr: '', error: null, exitCode: 0, requestedAt: '2026-10-06T12:00:00Z', startedAt: null,
       completedAt: '2026-10-06T12:00:01Z', question: null }],
-    runs: [], compactions: [], goals: null,
+    runs: [], compactions: [],
   }
 }
 

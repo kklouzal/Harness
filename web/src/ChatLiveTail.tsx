@@ -1,17 +1,12 @@
-import { memo, useState } from 'react'
-import type { ConversationCompaction, ConversationGoalLedger, MaintenanceFailure, Run } from './appTypes.ts'
+import { memo } from 'react'
+import type { ConversationCompaction, MaintenanceFailure, Run } from './appTypes.ts'
 import type { LiveToolCallStart } from './appState.ts'
-import { goalDeliveryLabel, goalDeliveryUsage } from './goalGuidance.ts'
-import { GoalHistory } from './GoalHistoryPanel.ts'
-import { goalLedgerCounts, goalLedgerFailureConsequence, goalLedgerNotices, goalLedgerStatusLabel } from './goalLedgerStatus.ts'
-import { GoalLedgerTree } from './GoalLedgerTree.ts'
 import { MaintenanceFailureNotices } from './MaintenanceFailureNotices.tsx'
 import { MessageBody, StreamingAssistantBody } from './messageBody.ts'
 import { ConversationCompactionBubble, ToolCallStartedGroupBubble, assistantInitial } from './AppPrimitives.tsx'
 import { McpUnhostedElicitations } from './McpElicitations.tsx'
 import { DeviceUnhostedConfirmations } from './DeviceConfirmations.tsx'
 import { ProviderWaitNotice } from './ProviderWaitNotice.tsx'
-import { formatDateTime } from './dateTime.ts'
 
 // Live-tail neighbours of the partial bubbles: their props change only with
 // durable snapshots, so streamed deltas skip them.
@@ -95,47 +90,5 @@ const PartialAssistant = memo(function PartialAssistant({ content, assistantName
       </div>
       <StreamingAssistantBody content={content} />
     </article>
-  )
-})
-
-/** The selected conversation's goal-ledger inspector; changes only with durable
- * snapshots, so live deltas never rebuild its goal tree or history panel. Goal
- * history requests no run selector: the server then resolves the same scope as
- * the snapshot (a running run first), whereas the newest run can belong to
- * another execution scope and fail the scope check. */
-export const GoalLedgerInspector = memo(function GoalLedgerInspector({ goalLedger, conversationId }: {
-  goalLedger: ConversationGoalLedger; conversationId: string
-}) {
-  const counts = goalLedger.ledger ? goalLedgerCounts(goalLedger.ledger.goals) : null
-  const label = goalLedgerStatusLabel(goalLedger)
-  const retryOnActivity = goalLedger.failureHeld && goalLedger.status === 'failed'
-  const summary = retryOnActivity ? 'Retries after new activity' : goalLedger.ledger?.focus
-  // Closed, the summary shows the current focus; open, the body shows it (on its goal, and as a sentence when that
-  // says more), so the summary shows the counts instead of the same text a third time.
-  const [open, setOpen] = useState(false)
-  return (
-    <details className={`goal-ledger-inspector ${goalLedger.status}`} onToggle={(event) => setOpen(event.currentTarget.open)} open={open}>
-      <summary>
-        <span><strong>Goal ledger</strong><small>{(open ? counts : summary) ?? (goalLedger.ledger ? 'No goals recorded yet' : 'No saved goals yet')}</small></span>
-        <span>{label}</span>
-      </summary>
-      <div className="goal-ledger-inspector-body">
-        <div className="goal-ledger-meta">
-          <span>{goalLedger.isolated ? 'This scheduled occurrence only' : 'Whole conversation'}</span>
-          {/* The summary's status already reads "saved revision N" unless something else is going on. */}
-          {goalLedger.revision !== null && label !== `saved revision ${goalLedger.revision}` && <span>Saved revision {goalLedger.revision}</span>}
-          {goalLedger.processedThroughCreatedAt && <span>Covers messages through {formatDateTime(goalLedger.processedThroughCreatedAt)}</span>}
-          {goalLedger.providerName && <span>Observed by {goalLedger.providerName}{goalLedger.providerModel ? ` · ${goalLedger.providerModel}` : ''}</span>}
-        </div>
-        {goalLedgerNotices(goalLedger).map((notice) => <p key={notice} role="status">{notice}</p>)}
-        {goalLedger.error && <p className="error" role="status">{goalLedger.error} {goalLedgerFailureConsequence(goalLedger)}</p>}
-        {goalLedger.delivery && <p className="goal-ledger-meta" role="status">
-          {goalDeliveryLabel(goalLedger.delivery)} {goalDeliveryUsage(goalLedger.delivery)}
-        </p>}
-        {goalLedger.ledger && <GoalLedgerTree ledger={goalLedger.ledger} />}
-        {goalLedger.ledger?.scopeId && <GoalHistory key={goalLedger.ledger.scopeId}
-          conversationId={conversationId} scopeId={goalLedger.ledger.scopeId} />}
-      </div>
-    </details>
   )
 })

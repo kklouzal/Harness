@@ -190,7 +190,7 @@ test('an isolated member carries its branch and unmerged work; the list labels i
 
 test('conversation snapshots accept an optional valid subagents section only', () => {
   const state = { conversationId: parent, agentId: 'agent-a', messages: [], reasoningMessages: [], runs: [], toolExecutions: [],
-    execJobs: [], interactiveSessions: [], compactions: [], goalLedger: null }
+    execJobs: [], interactiveSessions: [], compactions: [] }
   assert.equal(isConversationState(state, parent), true)
   assert.equal(isConversationState({ ...state, subagents: { items: [subagent()], truncated: false, teamMessagesVersion } }, parent), true)
   assert.equal(isConversationState({ ...state, subagents: { items: [subagent({ conversationId: parent })], truncated: false, teamMessagesVersion } }, parent), false)
@@ -237,15 +237,13 @@ test('the live tail activity text is shown only when nothing more specific is', 
   const progress: ProviderProgress = { conversationId: parent, runId: 'run-1', sequence: 1, reset: false, phase: 'input_processing',
     totalInputTokens: 100, cachedInputTokens: 0, processedInputTokens: 50, elapsedMilliseconds: 0 }
   const running = { id: 'run-1', status: 'running' as const }
-  assert.equal(providerActivityText({ activeRun: null, goalAnalysisActive: false, otherActivityVisible: false, providerProgress: null }), null)
-  assert.equal(providerActivityText({ activeRun: { ...running, status: 'queued' }, goalAnalysisActive: false, otherActivityVisible: false,
+  assert.equal(providerActivityText({ activeRun: null, otherActivityVisible: false, providerProgress: null }), null)
+  assert.equal(providerActivityText({ activeRun: { ...running, status: 'queued' }, otherActivityVisible: false,
     providerProgress: null }), 'Waiting to start…')
-  assert.equal(providerActivityText({ activeRun: running, goalAnalysisActive: false, otherActivityVisible: true, providerProgress: null }), null)
-  assert.equal(providerActivityText({ activeRun: running, goalAnalysisActive: true, otherActivityVisible: true, providerProgress: null }),
-    'Processing goal ledger…')
-  assert.match(providerActivityText({ activeRun: running, goalAnalysisActive: false, otherActivityVisible: false, providerProgress: progress })!,
+  assert.equal(providerActivityText({ activeRun: running, otherActivityVisible: true, providerProgress: null }), null)
+  assert.match(providerActivityText({ activeRun: running, otherActivityVisible: false, providerProgress: progress })!,
     /^Processing input · 50 \/ 100 tokens/)
-  assert.equal(providerActivityText({ activeRun: running, goalAnalysisActive: false, otherActivityVisible: false,
+  assert.equal(providerActivityText({ activeRun: running, otherActivityVisible: false,
     providerProgress: { ...progress, runId: 'run-0' } }), 'Waiting for provider output…')
 })
 

@@ -51,13 +51,13 @@ const plugins = decodeProviderPlugins([
   {
     type: 'llama.cpp', displayName: 'llama.cpp', capabilities: 0,
     capabilityNames: ['health'],
-    supportedPurposes: ['chat', 'goalLedger', 'skillLearning', 'compaction', 'memoryCurator', 'embedding'],
+    supportedPurposes: ['chat', 'skillLearning', 'compaction', 'memoryCurator', 'embedding'],
     configurationFields: httpConfigurationFields,
   },
   {
     type: 'vllm', displayName: 'vLLM', capabilities: 0,
     capabilityNames: ['health'],
-    supportedPurposes: ['chat', 'goalLedger', 'skillLearning', 'compaction', 'memoryCurator', 'embedding'],
+    supportedPurposes: ['chat', 'skillLearning', 'compaction', 'memoryCurator', 'embedding'],
     configurationFields: httpConfigurationFields,
   },
   {
@@ -68,7 +68,7 @@ const plugins = decodeProviderPlugins([
   {
     type: 'tensorfold', displayName: 'TensorFold', capabilities: 0,
     capabilityNames: ['health'],
-    supportedPurposes: ['chat', 'goalLedger', 'skillLearning', 'compaction', 'memoryCurator'],
+    supportedPurposes: ['chat', 'skillLearning', 'compaction', 'memoryCurator'],
     configurationFields: [
       httpConfigurationFields[0],
       ...['thinkingKeyword', 'thinkingOnValue', 'thinkingOffValue'].map((key) => ({
@@ -228,7 +228,7 @@ test('TensorFold records round-trip through descriptor-driven configuration and 
   const [provider] = decodeProviders([rawProvider({
     type: 'tensorfold', name: 'TensorFold', model: 'Qwen3.8-Flash-Next',
     baseUrl, configuration,
-    isDefaultGoalLedger: true, isDefaultSkillLearning: true,
+    isDefaultSkillLearning: true,
     isDefaultCompaction: true, isDefaultMemoryCurator: true,
   })])
   const draft = providerDraft(provider)
@@ -238,13 +238,12 @@ test('TensorFold records round-trip through descriptor-driven configuration and 
     requestTimeoutSeconds: 120, enabled: true, displayOrder: 0,
     configuration,
   })
-  assert.equal(provider.isDefaultGoalLedger, true)
   assert.equal(provider.isDefaultSkillLearning, true)
   assert.equal(provider.isDefaultCompaction, true)
   assert.equal(provider.isDefaultMemoryCurator, true)
   const plugin = plugins.find((item) => item.type === 'tensorfold')
   assert.equal(plugin?.displayName, 'TensorFold')
-  for (const purpose of ['chat', 'goalLedger', 'skillLearning', 'compaction', 'memoryCurator'] as const) {
+  for (const purpose of ['chat', 'skillLearning', 'compaction', 'memoryCurator'] as const) {
     assert.equal(providerSupportsPurpose(plugin, purpose), true)
   }
   for (const purpose of ['embedding', 'speechToText', 'textToSpeech', 'imageGeneration'] as const) {
@@ -316,22 +315,9 @@ test('provider decoding retains the memory-curator default flag', () => {
   assert.equal(provider.isDefaultMemoryCurator, true)
 })
 
-test('goal-ledger role and default actions remain provider driven', () => {
-  const [provider] = decodeProviders([rawProvider({ isDefaultGoalLedger: true })])
-  assert.equal(provider.isDefaultGoalLedger, true)
-  assert.equal(providerSupportsPurpose(plugins[0], 'goalLedger', null), true)
-  assert.equal(providerSupportsPurpose(plugins[2], 'goalLedger', null), false)
-  assert.equal(defaultProviderPath('goal-ledger', 'provider-1'),
-    '/api/providers/default-goal-ledger/provider-1')
-  assert.equal(defaultProviderPath('goal-ledger', '../provider/1'),
-    '/api/providers/default-goal-ledger/..%2Fprovider%2F1')
-  assert.equal(defaultProviderPath('goal-ledger'), '/api/providers/default-goal-ledger')
-})
-
-test('skill-learning selection is independent of the goal-ledger selection', () => {
-  const [provider] = decodeProviders([rawProvider({ isDefaultSkillLearning: true, isDefaultGoalLedger: false })])
+test('the skill-learning selection is read with its provider', () => {
+  const [provider] = decodeProviders([rawProvider({ isDefaultSkillLearning: true })])
   assert.equal(provider.isDefaultSkillLearning, true)
-  assert.equal(provider.isDefaultGoalLedger, false)
   assert.equal(decodeProviders([rawProvider()])[0].isDefaultSkillLearning, false)
   assert.throws(() => decodeProviders([rawProvider({ isDefaultSkillLearning: 'true' })]), /state is invalid/)
   assert.equal(providerSupportsPurpose(plugins[0], 'skillLearning', null), true)
@@ -529,7 +515,7 @@ test('default-role routes come from one builder for every registered role', asyn
   // The instance's Chat default has an administrative route; a person's preference is Account's.
   assert.equal(defaultProviderPath('chat'), '/api/admin/providers/default-chat')
   assert.equal(defaultProviderPath('chat', 'a/b?c'), '/api/admin/providers/default-chat/a%2Fb%3Fc')
-  for (const role of ['compaction', 'embedding', 'goal-ledger', 'image-generation', 'memory-curator',
+  for (const role of ['compaction', 'embedding', 'image-generation', 'memory-curator',
     'skill-learning', 'speech-to-text', 'text-to-speech'] as const) {
     assert.equal(defaultProviderPath(role), `/api/providers/default-${role}`)
     assert.equal(defaultProviderPath(role, 'a/b?c'), `/api/providers/default-${role}/a%2Fb%3Fc`)
@@ -593,7 +579,7 @@ test('the visible union decodes without any shared endpoint or configuration', a
     id: 'p1', scope: 'instance', name: 'Shared', type: 'vllm', model: 'm', requestTimeoutSeconds: 120, enabled: true, displayOrder: 0,
     embeddingDimensions: null, configuration: null, isDefaultChat: true, isDefaultCompaction: false, isDefaultMemoryCurator: false,
     isDefaultEmbedding: false, isDefaultSpeechToText: false, isDefaultTextToSpeech: false, isDefaultImageGeneration: false,
-    isDefaultGoalLedger: false, isDefaultSkillLearning: false, isPersonalDefaultChat: false, ...overrides,
+    isDefaultSkillLearning: false, isPersonalDefaultChat: false, ...overrides,
   })
   const [shared, native] = decodeVisibleProviders([visible({}), visible({ id: 'p2', scope: 'personal', type: 'codex', configuration: {} })], plugins)
   assert.equal(shared!.scope, 'instance')
@@ -645,7 +631,7 @@ function decodeVisibleProvidersForTest() {
   return decodeVisibleProviders([{ id: 'p1', scope: 'instance', name: 'Shared', type: 'vllm', model: 'm', requestTimeoutSeconds: 120, enabled: true,
     displayOrder: 0, embeddingDimensions: null, configuration: null, isDefaultChat: true, isDefaultCompaction: false, isDefaultMemoryCurator: false,
     isDefaultEmbedding: false, isDefaultSpeechToText: false, isDefaultTextToSpeech: false, isDefaultImageGeneration: false,
-    isDefaultGoalLedger: false, isDefaultSkillLearning: false }], plugins)
+    isDefaultSkillLearning: false }], plugins)
 }
 
 test('an edit form shows a stored credential as configured, never with its values', () => {
@@ -760,7 +746,7 @@ const useForField = {
 }
 const useForPlugins = decodeProviderPlugins([{
   type: 'llama.cpp', displayName: 'llama.cpp', capabilities: 0, capabilityNames: ['health'],
-  supportedPurposes: ['chat', 'goalLedger', 'skillLearning', 'compaction', 'memoryCurator', 'embedding'],
+  supportedPurposes: ['chat', 'skillLearning', 'compaction', 'memoryCurator', 'embedding'],
   configurationFields: [...httpConfigurationFields.map((field) => ({ ...field, options: null })), useForField],
 }, {
   type: 'tensorfold', displayName: 'TensorFold', capabilities: 0, capabilityNames: ['health'],
@@ -769,7 +755,7 @@ const useForPlugins = decodeProviderPlugins([{
 
 test('Use for narrows a provider to its family; a type without the setting is unrestricted', () => {
   const [llama, tensorFold] = useForPlugins
-  const conversation = ['chat', 'compaction', 'memoryCurator', 'goalLedger', 'skillLearning'] as const
+  const conversation = ['chat', 'compaction', 'memoryCurator', 'skillLearning'] as const
   for (const purpose of conversation) {
     assert.equal(providerSupportsPurpose(llama, purpose, 'conversations'), true)
     assert.equal(providerSupportsPurpose(llama, purpose, 'both'), true)
@@ -806,7 +792,7 @@ test('choice descriptors decode with their options, and the Use for field must o
 
 test('provider records carry Use for, consistent with configuration, for shared rows in the consumer view too', () => {
   const withUseFor = (useFor: unknown, configuration: unknown = { baseUrl: 'http://local.invalid/root/', useFor }) =>
-    rawProvider({ useFor, configuration, isDefaultGoalLedger: false, isDefaultImageGeneration: false, isDefaultSkillLearning: false })
+    rawProvider({ useFor, configuration, isDefaultImageGeneration: false, isDefaultSkillLearning: false })
   const [record] = decodeProviderRecords([withUseFor('embeddings')], useForPlugins)
   assert.equal(record.useFor, 'embeddings')
   assert.equal(record.configuration.useFor, 'embeddings')
@@ -815,7 +801,7 @@ test('provider records carry Use for, consistent with configuration, for shared 
     /Use for setting is invalid/)
   assert.throws(() => decodeProviderRecords([withUseFor(undefined, { baseUrl: 'http://local.invalid/root/' })], useForPlugins), /Use for setting is invalid/)
   // A type without the setting reports null and may not claim one.
-  const tensorFold = rawProvider({ type: 'tensorfold', isDefaultGoalLedger: false, isDefaultImageGeneration: false, isDefaultSkillLearning: false })
+  const tensorFold = rawProvider({ type: 'tensorfold', isDefaultImageGeneration: false, isDefaultSkillLearning: false })
   assert.equal(decodeProviderRecords([tensorFold], useForPlugins)[0].useFor, null)
   assert.throws(() => decodeProviderRecords([{ ...tensorFold, useFor: 'both' }], useForPlugins), /Use for setting is invalid/)
 
@@ -823,7 +809,7 @@ test('provider records carry Use for, consistent with configuration, for shared 
     id: 'shared', scope: 'instance', name: 'Embeddings', type: 'llama.cpp', model: 'embed', requestTimeoutSeconds: 30, enabled: true,
     displayOrder: 0, embeddingDimensions: 768, configuration: null, isDefaultChat: false, isPersonalDefaultChat: false,
     isDefaultCompaction: false, isDefaultMemoryCurator: false, isDefaultEmbedding: true, isDefaultSpeechToText: false,
-    isDefaultTextToSpeech: false, isDefaultGoalLedger: false, isDefaultImageGeneration: false, isDefaultSkillLearning: false, useFor: 'embeddings',
+    isDefaultTextToSpeech: false, isDefaultImageGeneration: false, isDefaultSkillLearning: false, useFor: 'embeddings',
   }
   const [shared] = decodeVisibleProviders([visible], useForPlugins)
   assert.equal(shared.useFor, 'embeddings')
@@ -843,7 +829,7 @@ test('the provider form starts Use for on Conversations, validates it, and sends
   assert.deepEqual(makeProviderRequest(complete, 0, useForPlugins).configuration, { baseUrl: 'http://embed.invalid/', useFor: 'embeddings' })
   // Editing keeps the saved choice.
   const [saved] = decodeProviderRecords([rawProvider({ useFor: 'both', configuration: { baseUrl: 'http://local.invalid/root/', useFor: 'both' },
-    isDefaultGoalLedger: false, isDefaultImageGeneration: false, isDefaultSkillLearning: false })], useForPlugins)
+    isDefaultImageGeneration: false, isDefaultSkillLearning: false })], useForPlugins)
   assert.equal(makeProviderDraft(saved, useForPlugins).configuration.useFor, 'both')
 })
 
@@ -881,13 +867,13 @@ test('reranking is its own default role, served by a llama.cpp provider whose Us
   const rerankingUseFor = { ...useForField, options: [...useForField.options, { value: 'reranking', label: 'Reranking' }] }
   const rerankPlugins = decodeProviderPlugins([{
     type: 'llama.cpp', displayName: 'llama.cpp', capabilities: 0, capabilityNames: ['reranking', 'modelCatalog', 'health'],
-    supportedPurposes: ['chat', 'goalLedger', 'skillLearning', 'compaction', 'memoryCurator', 'embedding', 'reranking'],
+    supportedPurposes: ['chat', 'skillLearning', 'compaction', 'memoryCurator', 'embedding', 'reranking'],
     configurationFields: [...httpConfigurationFields.map((field) => ({ ...field, options: null })), rerankingUseFor],
   }])
   const [llama] = rerankPlugins
   // Reranking serves only reranking, and no other setting includes it.
   assert.equal(providerSupportsPurpose(llama, 'reranking', 'reranking'), true)
-  for (const purpose of ['chat', 'compaction', 'memoryCurator', 'goalLedger', 'skillLearning', 'embedding'] as const)
+  for (const purpose of ['chat', 'compaction', 'memoryCurator', 'skillLearning', 'embedding'] as const)
     assert.equal(providerSupportsPurpose(llama, purpose, 'reranking'), false, purpose)
   for (const useFor of ['conversations', 'embeddings', 'both'] as const)
     assert.equal(providerSupportsPurpose(llama, 'reranking', useFor), false, useFor)
@@ -899,9 +885,9 @@ test('reranking is its own default role, served by a llama.cpp provider whose Us
   assert.equal(reranker.useFor, 'reranking')
   // A type that does not rerank cannot report or offer Reranking.
   assert.throws(() => decodeProviderRecords([rawProvider({ useFor: 'reranking', configuration: { baseUrl: 'http://local.invalid/root/', useFor: 'reranking' },
-    isDefaultGoalLedger: false, isDefaultImageGeneration: false, isDefaultSkillLearning: false })], useForPlugins), /Use for (setting )?is invalid/)
+    isDefaultImageGeneration: false, isDefaultSkillLearning: false })], useForPlugins), /Use for (setting )?is invalid/)
   assert.throws(() => decodeProviderRecords([rawProvider({ useFor: 'reranking', configuration: { baseUrl: 'http://local.invalid/root/', useFor: 'both' },
-    isDefaultGoalLedger: false, isDefaultImageGeneration: false, isDefaultSkillLearning: false })], useForPlugins), /Use for setting is invalid/)
+    isDefaultImageGeneration: false, isDefaultSkillLearning: false })], useForPlugins), /Use for setting is invalid/)
   assert.throws(() => decodeProviderPlugins([{ type: 'vllm', displayName: 'vLLM', capabilities: 0, capabilityNames: [],
     supportedPurposes: ['chat', 'embedding'], configurationFields: [rerankingUseFor] }]), /bounds are invalid/)
   assert.throws(() => decodeProviderPlugins([{ type: 'llama.cpp', displayName: 'llama.cpp', capabilities: 0, capabilityNames: [],
@@ -958,8 +944,8 @@ test('default-role badges name every role a provider holds with one wording, spe
     ['Chat default', 'Memory curator default', 'Skill learning'])
   assert.deepEqual(providerDefaultRoleBadges(record({})), [])
   // Every default flag of a record has exactly one role, and every role a distinct route and server name.
-  assert.equal(new Set(providerDefaultRoles.map((role) => role.flag)).size, 13)
-  assert.equal(new Set(providerDefaultRoles.map((role) => defaultProviderPath(role.role))).size, 13)
+  assert.equal(new Set(providerDefaultRoles.map((role) => role.flag)).size, 12)
+  assert.equal(new Set(providerDefaultRoles.map((role) => defaultProviderPath(role.role))).size, 12)
   assert.equal(providerDefaultRoleServerName('sound-effect-generation'), 'sound_effect_generation')
   assert.equal(providerDefaultRoleServerName('chat'), 'chat')
   // Embedding is the one role the server cannot clear.

@@ -41,14 +41,14 @@ const plugin = { type: 'tensorfold', displayName: 'TensorFold', capabilities: 1,
 const provider = { id: providerId, name: 'Fixture provider', type: 'tensorfold', baseUrl: 'https://fixture.example/v1', model: 'fixture-model', requestTimeoutSeconds: 60,
   enabled: true, displayOrder: 0, embeddingDimensions: null, configuration: { baseUrl: 'https://fixture.example/v1' }, isDefaultChat: true, isDefaultCompaction: false,
   isDefaultMemoryCurator: false, isDefaultEmbedding: false, isDefaultSpeechToText: false, isDefaultTextToSpeech: false, isDefaultImageGeneration: false,
-  isDefaultGoalLedger: false, isDefaultSkillLearning: false, isDefaultFeedbackCuration: false, leavesNetwork: true,
+  isDefaultSkillLearning: false, isDefaultFeedbackCuration: false, leavesNetwork: true,
   credential: { configured: false, kind: 'none', username: null } }
 /** The Feedback curation role's selections, in order (PUT selects, DELETE clears). */
 export const curationRoleRequests = []
 export { providerId }
 const settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4,
-  archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, goalLedgerMaxTokens: 16384, goalLedgerMode: 'disabled', goalLedgerEnableThinking: false,
-  compactionEnableThinking: false, goalLedgerPromptCaching: true, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
+  archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000,
+  compactionEnableThinking: false, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
 const storage = { minimumAgeDays: 120, eligibleBefore: stamp, databaseBytes: 1024, messageCount: 2, messageBytes: 20,
   attachedFileCount: 0, attachedFileBytes: 0, stagedFileCount: 0, stagedFileBytes: 0, eligibleStagedFileCount: 0, eligibleStagedFileBytes: 0,
   semanticIndexCount: 0, semanticIndexBytes: 0, eligibleSemanticIndexCount: 0, retiredSemanticIndexCount: 0,
@@ -105,8 +105,6 @@ export async function installAppFixture(page, { origin, errors, feedback, role =
       case '/api/notifications/state/v2': return json(attentionPage(url))
       case '/api/push/configuration': return json({ available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true })
       case '/api/settings': return json(settings)
-      case '/api/goal-ledger/status': return json({ mode: 'disabled', observes: false, activeForAll: false, canaryOwnerCount: 0, canaryConversationCount: 0,
-        providerConfigured: false, providerEligible: false, providerId: null, providerName: null, providerModel: null })
       case '/api/https': return json({ supported: false, configured: false, hostname: null, state: 'unsupported', message: null, httpsUrl: null, externalAddress: null,
         notBefore: null, notAfter: null, renewAt: null, caCertificateAvailable: false, caNotAfter: null, certificateDurationDays: 825, certificateRenewBeforeDays: 95 })
       case '/api/storage': return json(storage)
@@ -132,7 +130,7 @@ export async function installAppFixture(page, { origin, errors, feedback, role =
       case `/api/providers/${providerId}/status`: return json({ providerId, status: 'reachable', metadata: null })
     }
     if (['runs', 'tool-executions', 'reasoning-messages', 'exec-jobs', 'compactions', 'attachments', 'subagents', 'terminals', 'context-injections',
-      'maintenance-failures', 'goals'].some((tail) => pathname === `/api/conversations/${conversationId}/${tail}`)
+      'maintenance-failures'].some((tail) => pathname === `/api/conversations/${conversationId}/${tail}`)
       || ['/api/channel-plugins', '/api/channel-accounts', '/api/channel-bindings', '/api/command-templates', '/api/rules', '/api/language-packs',
         '/api/mcp/servers', '/api/skills'].includes(pathname)) return json([])
     if (pathname === `/api/conversations/${conversationId}/pending-wake`) return json({ wake: null })

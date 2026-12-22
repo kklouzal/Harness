@@ -68,8 +68,7 @@ try {
     reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120,
     backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4,
     archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000,
-    goalLedgerMaxTokens: 16384, goalLedgerMode: 'disabled', goalLedgerEnableThinking: false,
-    compactionEnableThinking: false, goalLedgerPromptCaching: true,
+    compactionEnableThinking: false, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3,
     compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true,
     revision: 7,
   }
@@ -87,7 +86,7 @@ try {
     if (pathname === `/api/conversations/${conversationId}/events`) return route.fulfill({ contentType: 'text/event-stream', body:
       'event: conversation-state\ndata: ' + JSON.stringify({ conversationId, agentId, messages,
         runs: currentRuns(), reasoningMessages: [], toolExecutions: [], execJobs,
-        interactiveSessions: [], compactions: [], goalLedger: null, maintenanceFailures }) + '\n\n' })
+        interactiveSessions: [], compactions: [], taskLedger: null, maintenanceFailures }) + '\n\n' })
     if (pathname === `/api/conversations/${conversationId}/exec-jobs`) return route.fulfill({ json: execJobs })
     if (pathname === `/api/conversations/${conversationId}/exec-jobs/job-fixture/cancel`) {
       assert.equal(request.method(), 'POST')
@@ -174,11 +173,6 @@ try {
     if (pathname === `/api/conversations/${conversationId}/compactions`) return route.fulfill({ json: [] })
     if (['reasoning-messages', 'tool-executions', 'exec-jobs', 'attachments'].some(endpoint => pathname === `/api/conversations/${conversationId}/${endpoint}`)) return route.fulfill({ json: [] })
     if (pathname === '/api/settings') return route.fulfill({ json: settings })
-    if (pathname === '/api/goal-ledger/status') return route.fulfill({ json: {
-      mode: 'disabled', observes: false, activeForAll: false,
-      canaryConversationCount: 0, canaryOwnerCount: 0, providerConfigured: false,
-      providerEligible: false, providerId: null, providerName: null, providerModel: null,
-    } })
     if (pathname === '/api/provider/status') return route.fulfill({ json: {
       provider: 'Fixture', model: 'fixture-model', status: 'reachable', contextMaximum: 262144,
       contextCapabilityStatus: 'available', compatibilityStatus: 'compatible',

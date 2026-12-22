@@ -317,7 +317,6 @@ const representativeConversationState = () => ({
   }],
   interactiveSessions: [],
   compactions: [],
-  goalLedger: null,
 })
 
 test('REST run telemetry decoding preserves null, missing, and legacy metrics without changing DTOs', () => {
@@ -380,115 +379,6 @@ const withExecJob = (field: string, value: unknown) => {
 
 test('conversation-state validation accepts a complete representative payload', () => {
   assert.equal(isConversationState(representativeConversationState(), 'conversation-a'), true)
-})
-
-test('persistent goal projection accepts empty state and rejects duplicate identities or cycles', () => {
-  const id = (n: number) => `10000000-0000-0000-0000-${n.toString().padStart(12, '0')}`
-  const base = {
-    updateId: 'update', attemptRevision: 1, status: 'succeeded', isolated: false,
-    attemptSourceMessageId: 'message', attemptSourceCreatedAt: '2026-01-01T00:00:00Z',
-    error: null, startedAt: '2026-01-01T00:00:01Z', completedAt: '2026-01-01T00:00:02Z',
-    providerName: null, providerModel: null, revision: 1,
-    processedThroughMessageId: 'message', processedThroughCreatedAt: '2026-01-01T00:00:00Z',
-    catchUpPending: false, failureHeld: false,
-  }
-  const accepts = (ledger: unknown) => isConversationState({ ...representativeConversationState(),
-    goalLedger: { ...base, ledger } }, 'conversation-a')
-  const empty = { version: 3, scopeId: id(1), focus: 'No pending goals', goals: [] }
-  assert.equal(accepts(empty), true)
-  const goals = Array.from({ length: 128 }, (_, i) => ({
-    id: id(i + 2), outcome: `Goal ${i}`, state: 'paused', details: [],
-  }))
-  assert.equal(accepts({ ...empty, goals }), true)
-  // Token-admitted projections can exceed the old 48 KiB JSON bound.
-  assert.equal(accepts({ ...empty, goals: goals.map(goal => ({ ...goal, outcome: 'x'.repeat(500) })) }), true)
-  assert.equal(accepts({ ...empty, goals: goals.map(goal => ({ ...goal, outcome: 'x'.repeat(9000) })) }), false)
-  assert.equal(accepts({ ...empty, goals: [...goals, { ...goals[0], id: id(999) }] }), false)
-  assert.equal(accepts({ ...empty, goals: [goals[0], goals[0]] }), false)
-  assert.equal(accepts({ ...empty, goals: [
-    { ...goals[0], parentId: goals[1]!.id }, { ...goals[1], parentId: goals[0]!.id },
-  ] }), false)
-  assert.equal(accepts({ ...empty, scopeId: 'unvalidated-scope' }), false)
-  assert.equal(accepts({ ...empty, version: 99 }), false)
-})
-
-test('conversation-state validation accepts a complete sparse goal ledger', () => {
-  const state = { ...representativeConversationState(), goalLedger: {
-    updateId: 'ledger-update-a',
-    attemptRevision: 4,
-    status: 'succeeded',
-    isolated: false,
-    attemptSourceMessageId: 'message-a',
-    attemptSourceCreatedAt: '2026-01-01T00:00:00Z',
-    error: null,
-    startedAt: '2026-01-01T00:00:01Z',
-    completedAt: '2026-01-01T00:00:02Z',
-    providerName: 'Observer',
-    providerModel: 'gemma',
-    revision: 4,
-    processedThroughMessageId: 'message-a',
-    processedThroughCreatedAt: '2026-01-01T00:00:00Z',
-    catchUpPending: false,
-    failureHeld: false,
-    ledger: {
-      focus: 'Finish the feature',
-      goals: [{
-        outcome: 'Ship it', state: 'active',
-        details: [{ kind: 'constraint', text: 'Keep it simple' }],
-      }],
-    },
-  } }
-  assert.equal(isConversationState(state, 'conversation-a'), true)
-  for (const field of ['focus', 'outcome', 'detail'] as const) {
-    const withText = (text: string) => ({
-      ...state,
-      goalLedger: { ...state.goalLedger, ledger: {
-        focus: field === 'focus' ? text : 'Continue work',
-        goals: [{
-          outcome: field === 'outcome' ? text : 'Complete task', state: 'active',
-          details: [{ kind: 'constraint', text: field === 'detail' ? text : 'Keep it simple' }],
-        }],
-      } },
-    })
-    assert.equal(isConversationState(withText('🚀'.repeat(251)), 'conversation-a'), true, field)
-    assert.equal(isConversationState(withText('a'.repeat(501)), 'conversation-a'), false, field)
-  }
-  const expandedGoals = Array.from({ length: 32 }, (_, index) => ({
-    outcome: `Goal ${index + 1}`, state: 'paused', details: [],
-  }))
-  const expanded = {
-    ...state,
-    goalLedger: { ...state.goalLedger, ledger: { focus: 'Keep pending work', goals: expandedGoals } },
-  }
-  assert.equal(isConversationState(expanded, 'conversation-a'), true)
-  assert.equal(isConversationState({
-    ...expanded,
-    goalLedger: { ...expanded.goalLedger, ledger: {
-      ...expanded.goalLedger.ledger,
-      goals: [...expandedGoals, { outcome: 'One too many', state: 'paused', details: [] }],
-    } },
-  }, 'conversation-a'), false)
-})
-
-test('conversation-state validation rejects empty or contradictory goal ledgers', () => {
-  const state = representativeConversationState()
-  const goalLedger = {
-    updateId: 'ledger-update-a', attemptRevision: 1, status: 'succeeded', isolated: false,
-    attemptSourceMessageId: 'message-a',
-    attemptSourceCreatedAt: '2026-01-01T00:00:00Z', error: null,
-    startedAt: '2026-01-01T00:00:01Z', completedAt: '2026-01-01T00:00:02Z',
-    providerName: 'Observer', providerModel: 'gemma', revision: 1,
-    processedThroughMessageId: 'message-a',
-    processedThroughCreatedAt: '2026-01-01T00:00:00Z',
-    catchUpPending: false,
-    failureHeld: false,
-    ledger: { focus: 'Focus', goals: [] },
-  }
-  assert.equal(isConversationState({ ...state, goalLedger }, 'conversation-a'), false)
-  assert.equal(isConversationState({
-    ...state,
-    goalLedger: { ...goalLedger, status: 'failed', error: 'failed' },
-  }, 'conversation-a'), false)
 })
 
 test('conversation-state validation accepts a bounded run-scoped interactive session', () => {
@@ -979,7 +869,7 @@ test('conversation-state validates persisted assistant interval token counts', (
 })
 
 test('server-trimmed text keeps the server whitespace definition (U+FEFF kept, U+0085 trimmed)', () => {
-  // AskUserTool normalizes and GoalLedger validates with .NET Trim(), which keeps U+FEFF.
+  // AskUserTool normalizes with .NET Trim(), which keeps U+FEFF.
   const question = {
     id: 'question-a', prompt: '﻿Choose.',
     choices: [
@@ -994,18 +884,6 @@ test('server-trimmed text keeps the server whitespace definition (U+FEFF kept, U
   assert.equal(isConversationState(asked, 'conversation-a'), true)
   asked.toolExecutions[0].question = { ...question, prompt: 'Choose.\u0085' }
   assert.equal(isConversationState(asked, 'conversation-a'), false)
-
-  const ledgerState = (text: string) => ({ ...representativeConversationState(), goalLedger: {
-    updateId: 'ledger-update-a', attemptRevision: 1, status: 'succeeded', isolated: false,
-    attemptSourceMessageId: 'message-a', attemptSourceCreatedAt: '2026-01-01T00:00:00Z', error: null,
-    startedAt: '2026-01-01T00:00:01Z', completedAt: '2026-01-01T00:00:02Z', providerName: 'Observer',
-    providerModel: 'gemma', revision: 1, processedThroughMessageId: 'message-a',
-    processedThroughCreatedAt: '2026-01-01T00:00:00Z', catchUpPending: false, failureHeld: false,
-    ledger: { focus: text, goals: [{ outcome: text, state: 'active', details: [{ kind: 'progress', text }] }] },
-  } })
-  assert.equal(isConversationState(ledgerState('﻿Ship it'), 'conversation-a'), true)
-  assert.equal(isConversationState(ledgerState('Ship it '), 'conversation-a'), false)
-  assert.equal(isConversationState(ledgerState(' '), 'conversation-a'), false)
 })
 
 test('interactive sessions may outlive their run in a reused listing but must reference a snapshot run', () => {

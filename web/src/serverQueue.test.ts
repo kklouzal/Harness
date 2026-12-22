@@ -57,7 +57,7 @@ test('only plain messages are queueable', () => {
 
 test('the live state\'s queue and the queue routes\' answers are validated', () => {
   const state = (queuedTurns: unknown) => ({ conversationId: 'conversation-1', agentId: 'agent-1', messages: [], runs: [], reasoningMessages: [],
-    toolExecutions: [], execJobs: [], interactiveSessions: [], compactions: [], goalLedger: null, queuedTurns })
+    toolExecutions: [], execJobs: [], interactiveSessions: [], compactions: [], queuedTurns })
   const waiting = entry('entry-1', 'request-1', 1, [file('file-1')])
   assert.equal(isConversationState(state([waiting]), 'conversation-1'), true)
   // Absent when nothing waits; never an empty list, a duplicate, an empty text or more files than a turn takes.

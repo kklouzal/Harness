@@ -37,10 +37,10 @@ export function hasTerminalRunError<T extends { status: string; error: string | 
 export function terminalRunErrorTitle(status: SequencedRunError['status']): string {
   return status === 'failed' ? 'Run failed' : status === 'cancelled' ? 'Run cancelled' : 'Run cleanup issue'
 }
-export function hasRunDiagnostic<T extends { status: string; error: string | null; goalLedgerError?: string | null; stopReason?: string | null }>(
+export function hasRunDiagnostic<T extends { status: string; error: string | null; stopReason?: string | null }>(
   run: T,
 ): run is T & { status: SequencedRunError['status'] } {
-  return hasTerminalRunError(run) || Boolean(run.goalLedgerError) || isStepLimitedRun(run)
+  return hasTerminalRunError(run) || isStepLimitedRun(run)
 }
 export type SequencedCompaction = {
   id: string

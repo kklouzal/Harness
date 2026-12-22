@@ -30,7 +30,7 @@ const provider = (id: string, order = 0) => ({
   configuration: {}, embeddingDimensions: null,
   isDefaultChat: false, isDefaultCompaction: false, isDefaultMemoryCurator: false,
   isDefaultEmbedding: false, isDefaultSpeechToText: false, isDefaultTextToSpeech: false,
-  isDefaultGoalLedger: false, isDefaultImageGeneration: false, isDefaultSkillLearning: false,
+  isDefaultImageGeneration: false, isDefaultSkillLearning: false,
   credential: { configured: false, kind: 'none', username: null },
 })
 const flush = () => new Promise<void>(resolve => setImmediate(resolve))
@@ -58,17 +58,15 @@ function fixture(editing: string | null = idA) {
     registryProviderStatus: null, registryStatusLoading: false,
     providerFormErrors: {}, providerNotice: null, providerStatus: null,
     providerModelCatalog: null, providerModelCatalogLoading: false, providerDiscoveryConnectionStatus: null,
-    goalLedgerDeployment: { mode: 'active', observes: true, activeForAll: true, canaryOwnerCount: 0 },
     conversations: [], contextEstimate: null, contextControlRevision: 0,
     settingsSaving: false, settingsError: null, settingsStatus: null, settingsLoading: false, settingsPercentage: '',
     settingsTokens: '4096', settingsValidation: null, settingsValidationTarget: null,
     settingsForegroundExecSeconds: '900', settingsBackgroundExecSeconds: '3600', settingsInteractiveSessionLimit: '3',
-    settingsArchiveSummaryCharacters: '4096', settingsRecentSummaryCharacters: '8192', settingsGoalLedgerMaxTokens: '16384',
+    settingsArchiveSummaryCharacters: '4096', settingsRecentSummaryCharacters: '8192',
     settingsDeviceCaptureRetentionDays: '',
-    settingsGoalLedgerMode: null, settingsGoalLedgerEnableThinking: false, settingsCompactionEnableThinking: false,
-    settingsGoalLedgerPromptCaching: false, settingsCompactionPromptCaching: false,
+    settingsCompactionEnableThinking: false, settingsCompactionPromptCaching: false,
     settingsMemoryPromptCaching: false, settingsSkillLearningPromptCaching: false,
-    runtimeSettings: { revision: 1 }, providerRemovalReview: null, goalLedgerDeploymentError: null,
+    runtimeSettings: { revision: 1 }, providerRemovalReview: null,
   }
   if (editing === null) state.providerForm = { ...state.providerForm, name: 'New provider', model: 'test-model' }
   const shared: Record<string, any> = {
@@ -96,7 +94,7 @@ function fixture(editing: string | null = idA) {
   const finishReads = async (failure = false) => {
     for (const call of pending.filter(call => !call.done && !call.init?.method)) {
       if (failure) call.reject(new Error('Registry read failed'))
-      else call.resolve(call.path === '/api/providers' ? state.providers : deployment())
+      else call.resolve(call.path === '/api/providers' ? state.providers : {})
     }
     await flush()
   }
@@ -309,18 +307,11 @@ test('rejected provider update leaves its form available and does not claim save
 
 // Draft controls disabled during an admitted mutation: scripts/test-app-shell.mjs.
 
-// GET /api/goal-ledger/status as the server shapes it.
-const deployment = (overrides: Record<string, unknown> = {}) => ({ mode: 'shadow', observes: true, activeForAll: false,
-  canaryOwnerCount: 0, canaryConversationCount: 0, providerConfigured: false, providerEligible: false,
-  providerId: null, providerName: null, providerModel: null, ...overrides })
-// PUT/GET /api/settings return the resolved wire mode for any saved override (null: deployment default).
-const wireMode = (mode: string | null) => mode === null ? 'shadow' : mode === 'active-canary' ? 'activeCanary' : mode
-const savedRuntime = (mode: string | null) => ({ revision: 2, reservedCompletionTokens: 4096,
+// PUT/GET /api/settings as the server shapes them.
+const savedRuntime = (overrides: Record<string, unknown> = {}) => ({ revision: 2, reservedCompletionTokens: 4096,
   foregroundExecTimeoutSeconds: 900, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 3,
-  archiveSummaryTargetCharacters: 4096, recentSummaryTargetCharacters: 8192, goalLedgerMaxTokens: 16384,
-  goalLedgerMode: wireMode(mode), goalLedgerEnableThinking: false, compactionEnableThinking: false,
-  goalLedgerPromptCaching: false, compactionPromptCaching: false,
-  memoryPromptCaching: false, skillLearningPromptCaching: false })
+  archiveSummaryTargetCharacters: 4096, recentSummaryTargetCharacters: 8192, compactionEnableThinking: false,
+  compactionPromptCaching: false, memoryPromptCaching: false, skillLearningPromptCaching: false, ...overrides })
 
 test('accepted runtime revisions advance without replacing edits made while the write was pending', async () => {
   const f = fixture()
@@ -328,117 +319,84 @@ test('accepted runtime revisions advance without replacing edits made while the 
   f.refs.settingsDraftGenerationRef.current += 1
   f.state.settingsTokens = '7000'
   f.state.settingsForegroundExecSeconds = '250'
-  f.pending[0].resolve(savedRuntime('shadow'))
+  f.pending[0].resolve(savedRuntime())
   await flush()
   assert.equal(f.state.runtimeSettings.revision, 2)
   assert.equal(f.state.settingsTokens, '7000')
   assert.equal(f.state.settingsForegroundExecSeconds, '250')
   assert.match(f.state.settingsStatus, /Newer edits remain unsaved/)
   f.pending[1].reject(new Error('Provider status unavailable'))
-  f.pending[2].resolve(deployment())
   await work
   assert.match(f.state.settingsStatus, /Newer edits remain unsaved/)
   assert.match(f.state.settingsStatus, /status could not be refreshed/)
 
   const next = f.render().saveRuntimeSettings(event)
-  const body = JSON.parse(f.pending[3].init!.body as string)
+  const body = JSON.parse(f.pending[2].init!.body as string)
   assert.equal(body.expectedRevision, 2)
   assert.equal(body.reservedCompletionTokens, 7000)
   assert.equal(body.foregroundExecTimeoutSeconds, 250)
-  f.pending[3].resolve({ ...savedRuntime('shadow'), revision: 3, reservedCompletionTokens: 7000, foregroundExecTimeoutSeconds: 250 })
+  f.pending[2].resolve(savedRuntime({ revision: 3, reservedCompletionTokens: 7000, foregroundExecTimeoutSeconds: 250 }))
   await flush()
-  f.pending[4].reject(new Error('Provider status unavailable'))
-  f.pending[5].resolve(deployment())
+  f.pending[3].reject(new Error('Provider status unavailable'))
   await next
   assert.equal(f.state.runtimeSettings.revision, 3)
 })
-for (const mode of [null, 'disabled', 'shadow', 'active-canary', 'active']) {
-  test(`saved goal override ${String(mode)} does not fabricate effective deployment status on read failure`, async () => {
-    const f = fixture()
-    f.state.settingsGoalLedgerMode = mode
-    const work = f.render().saveRuntimeSettings(event)
-    const saved = savedRuntime(mode)
-    f.pending[0].resolve(saved)
-    await flush()
-    assert.deepEqual(f.state.runtimeSettings, saved)
-    assert.equal(f.state.contextControlRevision, 1)
-    assert.equal(f.state.goalLedgerDeployment, null)
-    f.pending[1].resolve({ available: true })
-    f.pending[2].reject(new Error('status unavailable'))
-    await work
-    assert.equal(f.state.goalLedgerDeployment, null)
-    assert.equal(f.state.settingsError, null)
-    assert.match(f.state.settingsStatus, /Settings saved/)
-    assert.match(f.state.settingsStatus, /goal-ledger status/)
-  })
-}
 
-test('successful status read, not the nullable override, supplies the effective canary state', async () => {
+test('a saved write whose provider status read fails is reported as saved', async () => {
   const f = fixture()
   const work = f.render().saveRuntimeSettings(event)
-  f.pending[0].resolve(savedRuntime(null))
+  const saved = savedRuntime()
+  f.pending[0].resolve(saved)
   await flush()
-  const effective = deployment({ mode: 'activeCanary', canaryOwnerCount: 2 })
-  f.pending[1].reject(new Error('chat status unavailable'))
-  f.pending[2].resolve(effective)
+  assert.deepEqual(f.state.runtimeSettings, saved)
+  assert.equal(f.state.contextControlRevision, 1)
+  f.pending[1].reject(new Error('status unavailable'))
   await work
-  assert.deepEqual(f.state.goalLedgerDeployment, effective)
-  // The settings response carries the resolved wire mode, never the null override.
-  assert.equal(f.state.settingsGoalLedgerMode, 'shadow')
   assert.equal(f.state.settingsError, null)
+  assert.match(f.state.settingsStatus, /^Settings saved\. Live provider status could not be refreshed/)
 })
 
-test('rejected runtime write keeps existing configuration and does not clear effective status', async () => {
+test('rejected runtime write keeps existing configuration', async () => {
   const f = fixture()
-  const effective = f.state.goalLedgerDeployment
   const work = f.render().saveRuntimeSettings(event)
   f.pending[0].reject(new Error('Revision conflict'))
   await work
-  assert.equal(f.state.goalLedgerDeployment, effective)
   assert.deepEqual(f.state.runtimeSettings, { revision: 1 })
   assert.equal(f.state.settingsError, 'Revision conflict')
 })
-
 
 test('an older runtime load cannot replace a confirmed newer settings write', async () => {
   const f = fixture()
   const h = f.render()
   const oldRead = h.loadRuntimeSettings()
   const save = h.saveRuntimeSettings(event)
-  assert.equal(f.pending[2].init?.method, 'PUT')
-  const accepted = savedRuntime('shadow')
-  f.pending[2].resolve(accepted)
+  assert.equal(f.pending[1].init?.method, 'PUT')
+  const accepted = savedRuntime({ interactiveSessionLimit: 5 })
+  f.pending[1].resolve(accepted)
   await flush()
-  f.pending[3].resolve({ available: true })
-  const latestStatus = deployment()
-  f.pending[4].resolve(latestStatus)
+  f.pending[2].resolve({ available: true })
   await save
-  f.pending[0].resolve({ ...savedRuntime('active'), revision: 1 })
-  f.pending[1].resolve(deployment({ mode: 'active', activeForAll: true }))
+  f.pending[0].resolve(savedRuntime({ revision: 1 }))
   await oldRead
   assert.deepEqual(f.state.runtimeSettings, accepted)
-  assert.deepEqual(f.state.goalLedgerDeployment, latestStatus)
   assert.equal(f.state.settingsLoading, false)
   assert.equal(f.refs.settingsWritePendingRef.current, false)
 })
 
 for (const rejectOld of [true, false]) {
-  test(`superseded runtime ${rejectOld ? 'failure' : 'success'} cannot replace newer status`, async () => {
+  test(`superseded runtime ${rejectOld ? 'failure' : 'success'} cannot replace newer settings`, async () => {
     const f = fixture()
     const h = f.render()
     const old = h.loadRuntimeSettings()
     const fresh = h.loadRuntimeSettings()
-    const newer = { ...savedRuntime('disabled'), revision: 9 }
-    f.pending[2].resolve(newer)
-    f.pending[3].resolve(deployment({ mode: 'disabled', observes: false }))
+    const newer = savedRuntime({ revision: 9 })
+    f.pending[1].resolve(newer)
     await fresh
     if (rejectOld) f.pending[0].reject(new Error('stale failure'))
-    else f.pending[0].resolve(savedRuntime('active'))
-    f.pending[1].reject(new Error('stale ledger status failure'))
+    else f.pending[0].resolve(savedRuntime())
     await old
     assert.deepEqual(f.state.runtimeSettings, newer)
     assert.equal(f.state.settingsError, null)
-    assert.deepEqual(f.state.goalLedgerDeployment, deployment({ mode: 'disabled', observes: false }))
     assert.equal(f.state.settingsLoading, false)
   })
 }
@@ -457,9 +415,8 @@ test('runtime save serializes writes and prevents a reload from superseding its 
   assert.equal(f.refs.settingsWritePendingRef.current, false)
   assert.equal(f.state.settingsSaving, false)
   const fresh = f.render().loadRuntimeSettings()
-  assert.equal(f.pending.length, 3)
-  f.pending[1].resolve(savedRuntime(null))
-  f.pending[2].resolve(deployment())
+  assert.equal(f.pending.length, 2)
+  f.pending[1].resolve(savedRuntime())
   await fresh
   assert.equal(f.state.settingsError, null)
 })
@@ -543,7 +500,7 @@ test('a blocked, foreign or deselected removal review never deletes', async () =
 test('an accepted settings write with an invalid body is reported as saved, never as unsaved', async () => {
   const f = fixture()
   const work = f.render().saveRuntimeSettings(event)
-  f.pending[0].resolve({ ...savedRuntime('shadow'), interactiveSessionLimit: 99 })
+  f.pending[0].resolve(savedRuntime({ interactiveSessionLimit: 99 }))
   await work
   assert.equal(f.state.contextControlRevision, 1)
   assert.match(f.state.settingsError, /were saved, but the server returned invalid values/)
@@ -553,31 +510,20 @@ test('an accepted settings write with an invalid body is reported as saved, neve
 
 test('a runtime save sends device capture retention only when the server reported the setting', async () => {
   const without = fixture()
-  without.state.runtimeSettings = savedRuntime('shadow')
+  without.state.runtimeSettings = savedRuntime()
   void without.render().saveRuntimeSettings(event)
   assert.equal('deviceCaptureRetentionDays' in JSON.parse(without.pending[0].init!.body as string), false)
   const reported = fixture()
-  reported.state.runtimeSettings = { ...savedRuntime('shadow'), deviceCaptureRetentionDays: 7 }
+  reported.state.runtimeSettings = savedRuntime({ deviceCaptureRetentionDays: 7 })
   reported.state.settingsDeviceCaptureRetentionDays = '30'
   const work = reported.render().saveRuntimeSettings(event)
   assert.equal(JSON.parse(reported.pending[0].init!.body as string).deviceCaptureRetentionDays, 30)
-  reported.pending[0].resolve({ ...savedRuntime('shadow'), revision: 3, deviceCaptureRetentionDays: 30 })
+  reported.pending[0].resolve(savedRuntime({ revision: 3, deviceCaptureRetentionDays: 30 }))
   await flush()
   assert.equal(reported.state.settingsDeviceCaptureRetentionDays, '30')
   assert.equal(reported.state.runtimeSettings.deviceCaptureRetentionDays, 30)
-  for (const call of reported.pending.filter((call) => !call.done)) call.resolve(call.path === '/api/goal-ledger/status' ? deployment() : {})
+  for (const call of reported.pending.filter((call) => !call.done)) call.resolve({})
   await work
-})
-
-test('a malformed goal-ledger status read is visible and never shown as a deployment', async () => {
-  const f = fixture()
-  const load = f.render().loadRuntimeSettings()
-  f.pending[0].resolve(savedRuntime('shadow'))
-  f.pending[1].resolve({ mode: 'shadow', observes: true, activeForAll: false })
-  await load
-  assert.equal(f.state.goalLedgerDeployment, null)
-  assert.match(f.state.goalLedgerDeploymentError, /Goal-ledger status returned an invalid response/)
-  assert.equal(f.state.settingsError, null)
 })
 
 test('reopening Settings keeps unsaved runtime edits while their saved revision is current', async () => {
@@ -585,27 +531,23 @@ test('reopening Settings keeps unsaved runtime edits while their saved revision 
   f.refs.settingsDraftGenerationRef.current += 1
   f.state.settingsTokens = '7000'
   const load = f.render().loadRuntimeSettings()
-  f.pending[0].resolve({ ...savedRuntime('shadow'), revision: 1 })
-  f.pending[1].resolve(deployment())
+  f.pending[0].resolve(savedRuntime({ revision: 1 }))
   await load
   assert.equal(f.state.settingsTokens, '7000')
   assert.equal(f.state.runtimeSettings.revision, 1)
   assert.equal(f.state.settingsLoading, false)
-  assert.deepEqual(f.state.goalLedgerDeployment, deployment())
 
   const save = f.render().saveRuntimeSettings(event)
-  const body = JSON.parse(f.pending[2].init!.body as string)
+  const body = JSON.parse(f.pending[1].init!.body as string)
   assert.equal(body.reservedCompletionTokens, 7000)
   assert.equal(body.expectedRevision, 1)
-  f.pending[2].resolve({ ...savedRuntime('shadow'), revision: 2, reservedCompletionTokens: 7000 })
+  f.pending[1].resolve(savedRuntime({ revision: 2, reservedCompletionTokens: 7000 }))
   await flush()
-  f.pending[3].resolve({ available: true })
-  f.pending[4].resolve(deployment())
+  f.pending[2].resolve({ available: true })
   await save
   // The save consumed the draft, so the next reopen shows the server's values.
   const reload = f.render().loadRuntimeSettings()
-  f.pending[5].resolve({ ...savedRuntime('shadow'), revision: 3, reservedCompletionTokens: 5000 })
-  f.pending[6].resolve(deployment())
+  f.pending[3].resolve(savedRuntime({ revision: 3, reservedCompletionTokens: 5000 }))
   await reload
   assert.equal(f.state.settingsTokens, '5000')
   assert.doesNotMatch(f.state.settingsStatus ?? '', /changed elsewhere/)
@@ -616,16 +558,14 @@ test('reopening Settings replaces unsaved runtime edits made against an outdated
   f.refs.settingsDraftGenerationRef.current += 1
   f.state.settingsTokens = '7000'
   const load = f.render().loadRuntimeSettings()
-  f.pending[0].resolve({ ...savedRuntime('shadow'), revision: 4 })
-  f.pending[1].resolve(deployment())
+  f.pending[0].resolve(savedRuntime({ revision: 4 }))
   await load
   assert.equal(f.state.settingsTokens, '4096')
   assert.equal(f.state.runtimeSettings.revision, 4)
   assert.match(f.state.settingsStatus, /changed elsewhere since your unsaved edits/)
   // Those values are now the clean baseline for the next reopen.
   const again = f.render().loadRuntimeSettings()
-  f.pending[2].resolve({ ...savedRuntime('shadow'), revision: 5, reservedCompletionTokens: 6000 })
-  f.pending[3].resolve(deployment())
+  f.pending[1].resolve(savedRuntime({ revision: 5, reservedCompletionTokens: 6000 }))
   await again
   assert.equal(f.state.settingsTokens, '6000')
 })

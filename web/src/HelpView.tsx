@@ -192,7 +192,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
               <li><strong>Expand Reasoning</strong> shows the model’s thinking.</li>
               <li><strong>Show Injections</strong> shows remembered facts, status and instructions Harness added to the prompt.</li>
             </ul>
-            <p>Open <strong>Runtime</strong> to inspect and stop commands and terminals. While the phone keyboard is up, <strong>More</strong> brings back navigation, goals, display controls and Runtime. Leaving the message box also restores them.</p>
+            <p>Open <strong>Runtime</strong> to inspect and stop commands and terminals. While the phone keyboard is up, <strong>More</strong> brings back navigation, display controls and Runtime. Leaving the message box also restores them.</p>
           </section>
 
           <section className={workspaceClasses.surface} id="help-commands">
@@ -442,7 +442,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <dl className="help-flag-list">
               <div><dt><code>--jinja</code></dt><dd>Required for tool-aware model chat templates and template arguments.</dd></div>
               <div><dt><code>--ctx-size</code></dt><dd>Total runtime context across slots. With two isolated slots, reserve enough KV capacity for both.</dd></div>
-              <div><dt><code>--parallel 2</code>, <code>--kv-unified-per-slot</code>, and <code>--no-kv-unified</code></dt><dd>Provide one fixed slot for main conversations and one for goal, compaction, memory, skill, and subagent work. Harness discovers <code>total_slots</code> from <code>/props</code> and assigns <code>id_slot</code>.</dd></div>
+              <div><dt><code>--parallel 2</code>, <code>--kv-unified-per-slot</code>, and <code>--no-kv-unified</code></dt><dd>Provide one fixed slot for main conversations and one for compaction, memory, skill, and subagent work. Harness discovers <code>total_slots</code> from <code>/props</code> and assigns <code>id_slot</code>.</dd></div>
               <div><dt><code>--reasoning-format deepseek</code></dt><dd>Separates parsed reasoning into <code>reasoning_content</code>. Use the format supported by the model/build if it differs.</dd></div>
             </dl>
             <p>Harness sends <code>cache_prompt</code> per request. <code>--cache-ram 0</code> and <code>--no-cache-idle-slots</code> are appropriate when fixed live slots are the cache authority; they are not required for every deployment.</p>
@@ -463,13 +463,13 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <p>Harness needs exact prompt counting and the loaded model's thinking facts from <code>/v1/tokenize</code>, which the launcher in the TensorFold fork (<code>deploy/gb10/tensorfold_harness.py</code>) adds using native model, tool, template, and image/video preparation. TensorFold finds the chat template and other metadata stored with the model; <code>--chat-template</code> is only an override.</p>
             <p>JSON-schema output, including Memory Wiki curation, requires the optional grammar dependency in the server image. No launch flag enables the tokenizer or installs grammar support. Tool calling and required private-function submissions use the native API.</p>
             <p>TensorFold reports cached input tokens and native prefill/decode timings after each call; servers with stats v2 also report time to first token, queue time and request preparation. Those final metrics are separate from live progress, which foreground turns request with <code>return_progress</code> and which a server without it ignores. Its prompt cache is controlled by the engine; Harness's background reuse switches do not disable it per request. vLLM's auto-tool-choice, parser, and token-metrics launch flags do not apply.</p>
-            <p>Harness marks goal, compaction, memory, skill-learning, private-submission and subagent requests <code>priority: "background"</code>, so TensorFold serves foreground conversation turns first. Background replies stay identical, but can take longer while foreground work runs. When TensorFold reports statistics, skill learning, idle goal observation and memory work also wait while it is busy, for at most ten minutes per job type before one job is sent anyway.</p>
+            <p>Harness marks compaction, memory, skill-learning, private-submission and subagent requests <code>priority: "background"</code>, so TensorFold serves foreground conversation turns first. Background replies stay identical, but can take longer while foreground work runs. When TensorFold reports statistics, skill learning and memory work also wait while it is busy, for at most ten minutes per job type before one job is sent anyway.</p>
           </section>
 
           <section className={workspaceClasses.surface} id="reasoning-controls">
             <WorkspaceSurfaceHeader title="Reasoning controls" description="Harness keeps prompt measurement and generation on the same request contract." />
             <p>llama.cpp lists the effort values its loaded chat template renders distinctly, and Harness offers those for the selected model, with <code>off</code> only when the template has a <code>none</code> level. vLLM advertises none, so its choices come from the provider's thinking override. A selected value is sent as <code>reasoning_effort</code> during exact counting and generation.</p>
-            <p>Normal conversations use <code>-1</code> for an unrestricted reasoning token budget. Goal, compaction, memory, and skill requests use their bounded runtime policy. Harness translates the shared budget to <code>thinking_token_budget</code> for vLLM and <code>thinking_budget_tokens</code> for llama.cpp.</p>
+            <p>Normal conversations use <code>-1</code> for an unrestricted reasoning token budget. Compaction, memory, and skill requests use their bounded runtime policy. Harness translates the shared budget to <code>thinking_token_budget</code> for vLLM and <code>thinking_budget_tokens</code> for llama.cpp.</p>
             <p>TensorFold uses the launcher's exact tokenizer to render each value it advertises and sends <code>reasoning_effort</code> with both counting and generation. Only stable, distinct renderings are offered; protocol names that the model maps to the same effort do not create extra choices. Its request budget field is <code>thinking_budget</code>.</p>
           </section>
 

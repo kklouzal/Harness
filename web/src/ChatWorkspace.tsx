@@ -150,7 +150,6 @@ import type {
   Conversation,
   ConversationCompaction,
   MaintenanceFailure,
-  ConversationGoalLedger,
   ConversationState,
   ExecutionScopes,
   Message,
@@ -199,7 +198,7 @@ import { QUEUE_ENTRY_GONE, applyQueueEdit, composeQueueList, sameServerQueue, se
 import { ChatComposer, TranscriptViewToggles } from './ChatComposer.tsx'
 import { composerLimitsText, composerMediaLimits, stagedMediaNotice, uploadRefusal, type ComposerMediaLimits } from './mediaLimits.ts'
 import { ConversationNodeField, ConversationNodeNotes, useConversationNode } from './NodeControls.tsx'
-import { ChatLiveTail, GoalLedgerInspector } from './ChatLiveTail.tsx'
+import { ChatLiveTail } from './ChatLiveTail.tsx'
 import { liveOrKeptPartial } from './providerWait.ts'
 import { ChatTranscript } from './ChatTranscript.tsx'
 import { ChatSetupNotice, ConversationManageControls, ConversationRail } from './ConversationRail.tsx'
@@ -437,7 +436,6 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setCompactionState(next)
   }
   const [maintenanceFailures, setMaintenanceFailures] = useState<MaintenanceFailure[]>([])
-  const [goalLedger, setGoalLedger] = useState<ConversationGoalLedger | null>(null)
   const [toolCallStarts, setToolCallStarts] = useState<LiveToolCallStart[]>([])
   const [providerProgress, setProviderProgress] = useState<ProviderProgress | null>(null)
   // MCP tool progress (events), pending elicitations and device confirmations (snapshots) of the shown conversation; rows read them per tool.
@@ -705,8 +703,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     : null
   const activeToolExecution = activeRun && toolExecutions.some((tool) =>
     tool.runId === activeRun.id && (tool.status === 'pending' || tool.status === 'running'))
-  const goalAnalysisActive = activeRun?.status === 'running' && goalLedger?.status === 'pending'
-  const providerActivity = providerActivityText({ activeRun, goalAnalysisActive, providerProgress: visibleProviderProgress,
+  const providerActivity = providerActivityText({ activeRun, providerProgress: visibleProviderProgress,
     otherActivityVisible: visiblePartialReasoning !== null || visiblePartialAssistant !== null || visibleToolCallStarts.length > 0
       || Boolean(activeToolExecution) || Boolean(pendingCompaction) || pausedRun !== null })
   // What this tab still holds itself (composerQueue.ts): sent from here, and kept across a reload.
@@ -944,10 +941,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     () => captureContextEstimateSource({
       agent: selectedAgent, conversation: selectedConversation,
       provider: providers.find((provider) => provider.id === selectedConversation?.providerId) ?? null,
-      settings: contextSettings, messages, tools: toolExecutions, runs, compactions, goals: goalLedger,
+      settings: contextSettings, messages, tools: toolExecutions, runs, compactions,
       acknowledgedControlRevision: contextControlRevision,
     }),
-    [selectedAgent, selectedConversation, providers, contextSettings, messages, toolExecutions, runs, compactions, goalLedger, contextControlRevision],
+    [selectedAgent, selectedConversation, providers, contextSettings, messages, toolExecutions, runs, compactions, contextControlRevision],
   )
   const contextResumeRunId = selectedConversationId ? resumeRuns[selectedConversationId] || undefined : undefined
   const normalizedCandidateMessage = normalizeCandidateMessage(messageContent)
@@ -1306,7 +1303,6 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setListedPendingSteering(null)
     setServerQueue(EMPTY_SERVER_QUEUE)
     setHasEarlierCompactions(false)
-    setGoalLedger(null)
     setToolCallStarts([])
     setProviderProgress(null)
     mcpLive.clearProgress()
@@ -1432,7 +1428,6 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       setServerQueue((current) => current.conversationId === conversationId && current.hold === (snapshot.queueHold ?? null)
         && sameServerQueue(current.entries, snapshot.queuedTurns ?? [])
         ? current : { conversationId, entries: snapshot.queuedTurns ?? [], hold: snapshot.queueHold ?? null })
-      setGoalLedger(snapshot.goalLedger)
       setToolCallStarts((current) => reconcileToolCallStarts(
         current, snapshot.toolExecutions, snapshot.runs,
       ))
@@ -4152,8 +4147,6 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         /></LazyView>}
         {!conversationSettingsOpen && selectionFeedback}
         {selectedConversation && <ConversationNodeNotes state={conversationNode} />}
-        {selectedConversation && !shownSubagent && goalLedger && <GoalLedgerInspector
-          conversationId={selectedConversation.id} goalLedger={goalLedger} />}
         {selectedConversation && !shownSubagent && conciseLatestRunStatus && (
           <p
             className={`run-status ${latestRun?.status ?? ''}`}

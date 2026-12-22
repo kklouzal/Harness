@@ -1,9 +1,9 @@
-import type { Agent, Conversation, ConversationCompaction, ConversationGoalLedger, Message, Run, RuntimeSettings, ToolExecution } from './appTypes.ts'
+import type { Agent, Conversation, ConversationCompaction, Message, Run, RuntimeSettings, ToolExecution } from './appTypes.ts'
 import type { ProviderRecord } from './providerRegistry.ts'
 import { toolOutputBytes } from './toolOutput.ts'
 
 /** The settings a context estimate depends on; the safe bootstrap carries them for every account. */
-export type ContextSettings = Pick<RuntimeSettings, 'revision' | 'goalLedgerMode'>
+export type ContextSettings = Pick<RuntimeSettings, 'revision'>
 
 type SourceValue = string | number | boolean | null | readonly SourceValue[]
 type ContextEstimateSource = readonly SourceValue[]
@@ -20,17 +20,16 @@ export function captureContextEstimateSource(input: {
   tools: readonly ToolExecution[]
   runs: readonly Run[]
   compactions: readonly ConversationCompaction[]
-  goals: ConversationGoalLedger | null
   acknowledgedControlRevision?: number
 }): ContextEstimateSource {
-  const { agent, conversation, provider, settings, messages, tools, runs, compactions, goals } = input
+  const { agent, conversation, provider, settings, messages, tools, runs, compactions } = input
   return [
     input.acknowledgedControlRevision ?? 0,
     agent ? [agent.id, agent.systemPrompt] : null,
     conversation ? [conversation.id, conversation.agentId, conversation.providerId, conversation.selectedModel, conversation.reasoningEffort] : null,
     provider ? [provider.id, provider.type, provider.baseUrl, provider.model, provider.enabled, provider.requestTimeoutSeconds,
       Object.entries(provider.configuration).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([key, value]) => [key, value])] : null,
-    settings ? [settings.revision, settings.goalLedgerMode] : null,
+    settings ? [settings.revision] : null,
     messages.map((message) => [message.id, message.runId, message.runSequence, message.role, message.content, message.createdAt,
       (message.attachments ?? []).map((attachment) => [attachment.id, attachment.fileName, attachment.kind, attachment.mediaType,
         attachment.byteLength, attachment.sha256, attachment.workspacePath])]),
@@ -45,15 +44,6 @@ export function captureContextEstimateSource(input: {
     compactions.map((compaction) => [compaction.id, compaction.status, compaction.active, compaction.activeKnown ?? true,
       compaction.parentCompactionId, compaction.cutoffKind, compaction.cutoffSourceId,
       compaction.archiveContent, compaction.recentContent, compaction.completedAt]),
-    goals?.delivery && goals.delivery.retainedBytes > 0
-      ? [goals.delivery.windowId, goals.delivery.deliveredRevision, goals.delivery.retainedBytes, goals.delivery.retentionUnknown]
-      : goals?.ledger ? [goals.ledger.scopeId ?? null, goals.ledger.version ?? null,
-      goals.ledger.primaryGoalId ?? null, goals.ledger.focus, goals.ledger.goals.map((goal) => [
-        goal.id ?? null, goal.goalRef ?? null, goal.parentId ?? null, goal.parentRef ?? null,
-        goal.constraintRefs?.slice() ?? [], goal.outcome, goal.state, goal.supportPending ?? false,
-        goal.details.map((detail) => [detail.id ?? null, detail.detailRef ?? null, detail.relatedGoalRef ?? null,
-          detail.kind, detail.text, detail.supportPending ?? false]),
-      ])] : null,
   ]
 }
 

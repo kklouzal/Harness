@@ -55,11 +55,7 @@ export type RuntimeSettings = {
   backgroundExecTimeoutSeconds: number
   interactiveSessionLimit: number
   archiveSummaryTargetCharacters: number
-  goalLedgerMaxTokens: number
-  goalLedgerMode: GoalLedgerDeploymentStatus['mode']
-  goalLedgerEnableThinking: boolean
   compactionEnableThinking: boolean
-  goalLedgerPromptCaching: boolean
   compactionPromptCaching: boolean
   memoryPromptCaching: boolean
   skillLearningPromptCaching: boolean
@@ -367,7 +363,6 @@ export type Run = {
   startedAt: string | null
   completedAt: string | null
   error: string | null
-  goalLedgerError?: string | null
   /** Why Harness ended the run early beyond its status; absent from older servers. */
   stopReason?: 'step_limit' | null
   promptTokens: number | null
@@ -604,80 +599,6 @@ export type MaintenanceFailure = {
   resolvedAt: string | null
 }
 
-type GoalLedgerDetail = {
-  supportPending?: boolean
-  detailRef?: string
-  relatedGoalRef?: string
-  id?: string
-  kind: 'constraint' | 'acceptance' | 'progress' | 'blocker' | 'question' | 'dependency'
-  text: string
-}
-
-export type GoalLedgerGoal = {
-  goalRef?: string
-  parentRef?: string
-  constraintRefs?: string[]
-  id?: string
-  parentId?: string | null
-  supportPending?: boolean
-  outcome: string
-  state: 'active' | 'paused' | 'satisfied' | 'cancelled'
-  details: GoalLedgerDetail[]
-}
-
-export type GoalGuidanceDelivery = {
-  status: string
-  windowId: string
-  observedRevision: string | null
-  deliveredRevision: string | null
-  deliveredAt: string | null
-  retainedBytes: number
-  routineUsed: number
-  unit: 'tokens' | 'utf8_bytes'
-  retentionUnknown: boolean
-}
-
-export type ConversationGoalLedger = {
-  delivery?: GoalGuidanceDelivery | null
-  updateId: string
-  attemptRevision: number
-  status: 'pending' | 'succeeded' | 'failed'
-  isolated: boolean
-  attemptSourceMessageId: string
-  attemptSourceCreatedAt: string
-  error: string | null
-  startedAt: string
-  completedAt: string | null
-  providerName: string | null
-  providerModel: string | null
-  revision: number | null
-  processedThroughMessageId: string | null
-  processedThroughCreatedAt: string | null
-  catchUpPending: boolean
-  failureHeld: boolean
-  ledger: {
-    version?: number
-    scopeId?: string
-    primaryGoalId?: string | null
-    historyAvailable?: boolean
-    focus: string
-    goals: GoalLedgerGoal[]
-  } | null
-}
-
-export type GoalLedgerDeploymentStatus = {
-  mode: 'disabled' | 'shadow' | 'activeCanary' | 'active'
-  observes: boolean
-  activeForAll: boolean
-  canaryOwnerCount: number
-  canaryConversationCount: number
-  providerConfigured: boolean
-  providerEligible: boolean
-  providerId: string | null
-  providerName: string | null
-  providerModel: string | null
-}
-
 /** Every listed collection is a complete conversation or an explicitly bounded suffix.
  * Partial history is reconciled through REST after durable invalidation. */
 export type ConversationLiveCoverage = {
@@ -706,7 +627,6 @@ export type ConversationState = {
   queueHold?: import('./serverQueue.ts').QueueHold
   interactiveSessions: InteractiveSession[]
   compactions: ConversationCompaction[]
-  goalLedger: ConversationGoalLedger | null
   coverage?: ConversationLiveCoverage
   /** The server explicitly invalidates history when a change is not covered by the live window. */
   targetedHistoryInvalidation?: true

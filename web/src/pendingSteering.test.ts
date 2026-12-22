@@ -33,7 +33,7 @@ test('the tab that sent a request shows it until the live state lists it, and no
 test('the live state accepts an absent or valid pendingSteering and rejects a malformed one', () => {
   const state = (pendingSteering?: unknown) => ({
     conversationId: 'c', agentId: 'agent', messages: [], reasoningMessages: [], runs: [], toolExecutions: [], execJobs: [],
-    interactiveSessions: [], compactions: [], goalLedger: null, ...(pendingSteering === undefined ? {} : { pendingSteering }),
+    interactiveSessions: [], compactions: [], ...(pendingSteering === undefined ? {} : { pendingSteering }),
   })
   assert.equal(isConversationState(state(), 'c'), true, 'an older server or fixture sends none')
   assert.equal(isConversationState(state({ runId: 'run', count: 1, requests: [request('a', 'Text')] }), 'c'), true)

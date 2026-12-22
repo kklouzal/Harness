@@ -55,7 +55,7 @@ const toolExecution = { id: toolRunning, ownerUserId: fixtureUserId, agentId: ag
   stdout: '', stderr: '', error: null, exitCode: null, requestedAt: stamp(3), startedAt: stamp(3), completedAt: null, question: null }
 const snapshot = (confirmations) => ({ conversationId: chat, agentId: agentA,
   messages: [{ id: uuid(800), conversationId: chat, runId: null, runSequence: null, role: 'user', content: 'Clean the old build logs.', createdAt: stamp(2) }],
-  runs: [run], reasoningMessages: [], toolExecutions: [toolExecution], execJobs: [], interactiveSessions: [], compactions: [], goalLedger: null,
+  runs: [run], reasoningMessages: [], toolExecutions: [toolExecution], execJobs: [], interactiveSessions: [], compactions: [], taskLedger: null,
   maintenanceFailures: [], ...(confirmations.length > 0 ? { deviceConfirmations: confirmations } : {}) })
 
 const device = (id, name, platform, overrides = {}) => ({ id, state: 'active', name, nodeLabel: name, platform, osVersion: null, architecture: 'x86_64',
@@ -119,8 +119,8 @@ async function route(state, request) {
   if (p === '/api/provider/status') return json({ provider: 'Fixture', model: 'fixture-model', status: 'reachable', contextMaximum: 262144,
     contextCapabilityStatus: 'available', compatibilityStatus: 'compatible', reservedCompletionTokens: 4096, exactPromptCountingStatus: 'not_probed' })
   if (p === '/api/settings') return json({ reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600,
-    interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, goalLedgerMaxTokens: 16384,
-    goalLedgerMode: 'disabled', goalLedgerEnableThinking: false, compactionEnableThinking: false, goalLedgerPromptCaching: true,
+    interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000,
+    compactionEnableThinking: false, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3,
     compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 })
   if (p === '/api/agents') return json([{ id: agentA, ownerUserId: fixtureUserId, name: 'Coder', systemPrompt: '' }])
   if (p === '/api/provider-plugins') return json([{ type: 'fixture', displayName: 'Fixture', capabilities: 0, capabilityNames: ['chat'],
@@ -128,7 +128,7 @@ async function route(state, request) {
   const provider = { id: 'provider-a', name: 'Fixture provider', type: 'fixture', baseUrl: null, model: 'fixture-model', requestTimeoutSeconds: 60,
     enabled: true, displayOrder: 0, embeddingDimensions: null, configuration: {}, isDefaultChat: true, isDefaultCompaction: false,
     isDefaultMemoryCurator: false, isDefaultEmbedding: false, isDefaultSpeechToText: false, isDefaultTextToSpeech: false,
-    isDefaultImageGeneration: false, isDefaultGoalLedger: false, isDefaultSkillLearning: false, credential: { configured: false, kind: 'none', username: null } }
+    isDefaultImageGeneration: false, isDefaultSkillLearning: false, credential: { configured: false, kind: 'none', username: null } }
   if (p === '/api/providers') return json([{ scope: 'instance', ...provider }])
   if (p === '/api/admin/providers') return json({ providers: [provider], unavailableDefaultRoles: [] })
   if (/^\/api\/providers\/[^/]+\/models$/.test(p)) return json({ providerId: p.split('/')[3], providerType: 'fixture', availability: 'available',
@@ -138,8 +138,6 @@ async function route(state, request) {
   // Memory Wiki is opened only to check where a failed memory request leads; its contents are outside this fixture.
   if (p.startsWith(`/api/agents/${agentA}/memory-`)) return json({ error: 'Outside the fixture' }, 503)
   if (p === '/api/push/configuration') return json({ available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true })
-  if (p === '/api/goal-ledger/status') return json({ mode: 'disabled', observes: false, activeForAll: false, canaryConversationCount: 0,
-    canaryOwnerCount: 0, providerConfigured: true, providerEligible: true, providerId: 'observer', providerName: 'Observer', providerModel: 'fixture-model' })
   if (p === '/api/storage') return json({ error: 'Outside this fixture.' }, 503)
   if (p === `/api/agents/${agentA}/conversations`) return json([conversation])
   if (p === '/api/commands') return json({ commands: [], diagnostics: [] })
@@ -192,7 +190,6 @@ async function route(state, request) {
     if (tail === 'mcp') return json({ readOnly: false, servers: [], totals: { enabledTools: 0, tokenEstimate: 0 } })
     if (tail === 'execution-scopes') return json({ selectionRequired: false, scopes: [] })
     if (tail === 'context-estimate') return json({ contextMaximum: 262144, promptTokens: 100, currentPromptTokens: 100, candidateMessageTokens: 0, availableTokens: 262044 })
-    if (tail === 'goals') return json({ goals: [], nextCursor: null, scopeId: uuid(400) })
   }
   return null
 }

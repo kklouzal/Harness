@@ -1,7 +1,7 @@
 import type { Dispatch, FormEvent, SetStateAction } from 'react'
 import { AcknowledgedResponseError, ApiError, api as defaultApi, jsonRequest } from './appApi.ts'
 import { latestRequestGuard } from './appState.ts'
-import type { Conversation, GoalLedgerDeploymentStatus, ProviderStatus, RegistryProviderStatus, RuntimeSettings } from './appTypes.ts'
+import type { Conversation, ProviderStatus, RegistryProviderStatus, RuntimeSettings } from './appTypes.ts'
 import { isRecord } from './jsonValues.ts'
 import { decodeProviderDeletionPreview, providerDeletionBlocker, providerDeletionPath, type ProviderDeletionPreview } from './providerDeletion.ts'
 import { captureProviderDiscoverySource, providerDiscoveryRequestIsCurrent, providerDiscoverySourceMatches, type ProviderDiscoverySource } from './providerDiscovery.ts'
@@ -24,7 +24,6 @@ import {
 } from './providerRegistry.ts'
 import { decodeProviderModelCatalog, type ProviderModelCatalog } from './providerSelection.ts'
 import { decodeRuntimeSettings, reservePercentage } from './runtimeSettings.ts'
-import { decodeGoalLedgerDeploymentStatus } from './goalLedgerStatus.ts'
 import { decodeConversations } from './workspaceContracts.ts'
 import type { SettingsRegistryId } from './workspaceNavigation.ts'
 
@@ -138,8 +137,6 @@ export type ProviderRegistryEnvironment = SettingsDom & {
   setSettingsRegistry: Setter<SettingsRegistryId>
   setRegistryProviderStatus: Setter<RegistryProviderStatus | null>
   setRegistryStatusLoading: Setter<boolean>
-  setGoalLedgerDeployment: Setter<GoalLedgerDeploymentStatus | null>
-  setGoalLedgerDeploymentError: Setter<string | null>
   setProviderStatus: Setter<ProviderStatus | null>
   setProviderRemovalReview: Setter<ProviderDeletionPreview | null>
   setConversations: Setter<Conversation[]>
@@ -159,7 +156,7 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
     setProviderMutation, setProviderForm, setProviderFormErrors, setProviderFormMode, setEditingProviderId,
     setProviderModelCatalog, setProviderModelCatalogLoading, setProviderDiscoveryConnectionStatus,
     setSelectedSettingsProviderId, setSettingsRegistry, setRegistryProviderStatus,
-    setRegistryStatusLoading, setGoalLedgerDeployment, setGoalLedgerDeploymentError, setProviderStatus, setProviderRemovalReview, setConversations, setContextEstimate,
+    setRegistryStatusLoading, setProviderStatus, setProviderRemovalReview, setConversations, setContextEstimate,
     acknowledgeContextControlChange, refreshRegistryProviderStatus, loadProviders, api,
     window, document, HTMLElement,
   } = environment
@@ -340,7 +337,7 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
           : madeChatDefault ? 'Provider added. New conversations use it: it is the first provider that can chat. Connections → Default providers changes that.'
             : firstChatProvider && createdId ? 'Provider added. Choose it for new conversations with Set chat default below.'
               : 'Provider added.')
-      const refreshed = await Promise.allSettled([loadProviders(), refreshGoalLedgerDeployment()])
+      await loadProviders()
       if (madeChatDefault) {
         try {
           setProviderStatus(decodeProviderStatus(await api<unknown>('/api/provider/status')))
@@ -348,8 +345,6 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
           // Informational: the shell rereads it with the provider list.
         }
       }
-      if (refreshed.some((result) => result.status === 'rejected'))
-        setProviderError('The provider was saved, but its status could not be refreshed. Refresh the registry; do not repeat the creation.')
     } catch (error) {
       if (editing && error instanceof ApiError && error.status === 409 && error.code === 'feedback_destination_changed') {
         const refreshed = await loadProviders()
@@ -430,7 +425,7 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
     try {
       await api<void>(path, destination ? jsonRequest(destination, method) : { method })
       acknowledgeContextControlChange()
-      await Promise.all([loadProviders(), refreshGoalLedgerDeployment()])
+      await loadProviders()
       if (method === 'PUT' && operation.startsWith('default-chat:')) {
         try {
           setProviderStatus(decodeProviderStatus(await api<unknown>('/api/provider/status')))
@@ -452,16 +447,6 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
     } finally {
       providerMutationPendingRef.current = false
       setProviderMutation(null)
-    }
-  }
-
-  async function refreshGoalLedgerDeployment() {
-    try {
-      setGoalLedgerDeployment(decodeGoalLedgerDeploymentStatus(await api<unknown>('/api/goal-ledger/status')))
-      setGoalLedgerDeploymentError(null)
-    } catch (error) {
-      setGoalLedgerDeployment(null)
-      setGoalLedgerDeploymentError(error instanceof Error ? error.message : 'Goal-ledger status is unavailable.')
     }
   }
 
@@ -514,7 +499,7 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
       removed = true
       setProviderRemovalReview(null)
       if (selectedSettingsProviderIdRef.current === provider.id) closeProviderForm()
-      await Promise.all([loadProviders(), refreshGoalLedgerDeployment()])
+      await loadProviders()
       const agentId = selectedAgentIdRef.current
       if (agentId) {
         const updated = decodeConversations(await api<unknown>(`/api/agents/${encodeURIComponent(agentId)}/conversations`), agentId)
@@ -561,7 +546,7 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
   }
   return {
     openProviderForm, closeProviderForm, saveProvider, discoverProviderModels, mutateProvider,
-    refreshGoalLedgerDeployment, reviewProviderRemoval, removeReviewedProvider, reorderProvider,
+    reviewProviderRemoval, removeReviewedProvider, reorderProvider,
   }
 }
 
@@ -578,12 +563,8 @@ export type RuntimeSettingsEnvironment = Pick<SettingsDom, 'window' | 'document'
   settingsInteractiveSessionLimit: string
   settingsArchiveSummaryCharacters: string
   settingsRecentSummaryCharacters: string
-  settingsGoalLedgerMaxTokens: string
   settingsDeviceCaptureRetentionDays: string
-  settingsGoalLedgerMode: GoalLedgerDeploymentStatus['mode']
-  settingsGoalLedgerEnableThinking: boolean
   settingsCompactionEnableThinking: boolean
-  settingsGoalLedgerPromptCaching: boolean
   settingsCompactionPromptCaching: boolean
   settingsMemoryPromptCaching: boolean
   settingsSkillLearningPromptCaching: boolean
@@ -597,9 +578,6 @@ export type RuntimeSettingsEnvironment = Pick<SettingsDom, 'window' | 'document'
    * different current generation means the fields hold unsaved edits. */
   settingsDraftPopulatedGenerationRef: Ref<number>
   setRuntimeSettings: Setter<RuntimeSettings | null>
-  setGoalLedgerDeployment: Setter<GoalLedgerDeploymentStatus | null>
-  /** Why the effective goal-ledger status is unknown (shown with the form). */
-  setGoalLedgerDeploymentError: Setter<string | null>
   setProviderStatus: Setter<ProviderStatus | null>
   setSettingsLoading: Setter<boolean>
   setSettingsSaving: Setter<boolean>
@@ -612,12 +590,8 @@ export type RuntimeSettingsEnvironment = Pick<SettingsDom, 'window' | 'document'
   setSettingsInteractiveSessionLimit: Setter<string>
   setSettingsArchiveSummaryCharacters: Setter<string>
   setSettingsRecentSummaryCharacters: Setter<string>
-  setSettingsGoalLedgerMaxTokens: Setter<string>
   setSettingsDeviceCaptureRetentionDays: Setter<string>
-  setSettingsGoalLedgerMode: Setter<GoalLedgerDeploymentStatus['mode']>
-  setSettingsGoalLedgerEnableThinking: Setter<boolean>
   setSettingsCompactionEnableThinking: Setter<boolean>
-  setSettingsGoalLedgerPromptCaching: Setter<boolean>
   setSettingsCompactionPromptCaching: Setter<boolean>
   setSettingsMemoryPromptCaching: Setter<boolean>
   setSettingsSkillLearningPromptCaching: Setter<boolean>
@@ -629,17 +603,15 @@ export function createRuntimeSettingsActions(environment: RuntimeSettingsEnviron
   const {
     runtimeSettings, providerStatus, settingsSaving, settingsValidation, settingsValidationTarget, settingsTokens,
     settingsForegroundExecSeconds, settingsBackgroundExecSeconds, settingsInteractiveSessionLimit,
-    settingsArchiveSummaryCharacters, settingsRecentSummaryCharacters, settingsGoalLedgerMaxTokens, settingsDeviceCaptureRetentionDays,
-    settingsGoalLedgerMode, settingsGoalLedgerEnableThinking, settingsCompactionEnableThinking,
-    settingsGoalLedgerPromptCaching, settingsCompactionPromptCaching, settingsMemoryPromptCaching,
+    settingsArchiveSummaryCharacters, settingsRecentSummaryCharacters, settingsDeviceCaptureRetentionDays,
+    settingsCompactionEnableThinking, settingsCompactionPromptCaching, settingsMemoryPromptCaching,
     settingsSkillLearningPromptCaching, settingsRequestGenerationRef, settingsWritePendingRef, settingsDraftGenerationRef,
     settingsDraftPopulatedGenerationRef, setRuntimeSettings,
-    setGoalLedgerDeployment, setGoalLedgerDeploymentError, setProviderStatus, setSettingsLoading, setSettingsSaving, setSettingsError,
+    setProviderStatus, setSettingsLoading, setSettingsSaving, setSettingsError,
     setSettingsStatus, setSettingsPercentage, setSettingsTokens, setSettingsForegroundExecSeconds,
     setSettingsBackgroundExecSeconds, setSettingsInteractiveSessionLimit, setSettingsArchiveSummaryCharacters,
-    setSettingsRecentSummaryCharacters, setSettingsGoalLedgerMaxTokens, setSettingsDeviceCaptureRetentionDays, setSettingsGoalLedgerMode,
-    setSettingsGoalLedgerEnableThinking, setSettingsCompactionEnableThinking, setSettingsGoalLedgerPromptCaching,
-    setSettingsCompactionPromptCaching, setSettingsMemoryPromptCaching, setSettingsSkillLearningPromptCaching,
+    setSettingsRecentSummaryCharacters, setSettingsDeviceCaptureRetentionDays,
+    setSettingsCompactionEnableThinking, setSettingsCompactionPromptCaching, setSettingsMemoryPromptCaching, setSettingsSkillLearningPromptCaching,
     acknowledgeContextControlChange, api, window, document,
   } = environment
   async function loadRuntimeSettings() {
@@ -648,17 +620,9 @@ export function createRuntimeSettingsActions(environment: RuntimeSettingsEnviron
     setSettingsLoading(true)
     setSettingsError(null)
     try {
-      const [settingsResult, ledgerResult] = await Promise.allSettled([
-        api<unknown>('/api/settings').then(decodeRuntimeSettings),
-        api<unknown>('/api/goal-ledger/status').then(decodeGoalLedgerDeploymentStatus),
-      ])
+      const loaded = decodeRuntimeSettings(await api<unknown>('/api/settings'))
       if (generation !== settingsRequestGenerationRef.current) return
-      if (settingsResult.status === 'rejected') throw settingsResult.reason
-      const loaded = settingsResult.value
       setRuntimeSettings(loaded)
-      setGoalLedgerDeployment(ledgerResult.status === 'fulfilled' ? ledgerResult.value : null)
-      setGoalLedgerDeploymentError(ledgerResult.status === 'fulfilled' ? null : ledgerResult.reason instanceof Error
-        ? ledgerResult.reason.message : 'Goal-ledger status is unavailable.')
       // Reopening Settings reloads it. Unsaved edits survive while the saved
       // revision they were made against is still current; a newer revision
       // replaces them, as a save would be refused with a conflict anyway.
@@ -673,12 +637,8 @@ export function createRuntimeSettingsActions(environment: RuntimeSettingsEnviron
       setSettingsInteractiveSessionLimit(String(loaded.interactiveSessionLimit))
       setSettingsArchiveSummaryCharacters(String(loaded.archiveSummaryTargetCharacters))
       setSettingsRecentSummaryCharacters(String(loaded.recentSummaryTargetCharacters))
-      setSettingsGoalLedgerMaxTokens(String(loaded.goalLedgerMaxTokens))
       setSettingsDeviceCaptureRetentionDays(loaded.deviceCaptureRetentionDays === undefined ? '' : String(loaded.deviceCaptureRetentionDays))
-      setSettingsGoalLedgerMode(loaded.goalLedgerMode)
-      setSettingsGoalLedgerEnableThinking(loaded.goalLedgerEnableThinking)
       setSettingsCompactionEnableThinking(loaded.compactionEnableThinking)
-      setSettingsGoalLedgerPromptCaching(loaded.goalLedgerPromptCaching)
       setSettingsCompactionPromptCaching(loaded.compactionPromptCaching)
       setSettingsMemoryPromptCaching(loaded.memoryPromptCaching)
       setSettingsSkillLearningPromptCaching(loaded.skillLearningPromptCaching)
@@ -719,13 +679,9 @@ export function createRuntimeSettingsActions(environment: RuntimeSettingsEnviron
         interactiveSessionLimit: Number(settingsInteractiveSessionLimit),
         archiveSummaryTargetCharacters: Number(settingsArchiveSummaryCharacters),
         recentSummaryTargetCharacters: Number(settingsRecentSummaryCharacters),
-        goalLedgerMaxTokens: Number(settingsGoalLedgerMaxTokens),
         // Sent only by a form that shows it: omitted, the server keeps the stored value.
         ...(runtimeSettings.deviceCaptureRetentionDays === undefined ? {} : { deviceCaptureRetentionDays: Number(settingsDeviceCaptureRetentionDays) }),
-        goalLedgerMode: settingsGoalLedgerMode,
-        goalLedgerEnableThinking: settingsGoalLedgerEnableThinking,
         compactionEnableThinking: settingsCompactionEnableThinking,
-        goalLedgerPromptCaching: settingsGoalLedgerPromptCaching,
         compactionPromptCaching: settingsCompactionPromptCaching,
         memoryPromptCaching: settingsMemoryPromptCaching,
         skillLearningPromptCaching: settingsSkillLearningPromptCaching,
@@ -741,12 +697,8 @@ export function createRuntimeSettingsActions(environment: RuntimeSettingsEnviron
         setSettingsInteractiveSessionLimit(String(saved.interactiveSessionLimit))
         setSettingsArchiveSummaryCharacters(String(saved.archiveSummaryTargetCharacters))
         setSettingsRecentSummaryCharacters(String(saved.recentSummaryTargetCharacters))
-        setSettingsGoalLedgerMaxTokens(String(saved.goalLedgerMaxTokens))
         setSettingsDeviceCaptureRetentionDays(saved.deviceCaptureRetentionDays === undefined ? '' : String(saved.deviceCaptureRetentionDays))
-        setSettingsGoalLedgerMode(saved.goalLedgerMode)
-        setSettingsGoalLedgerEnableThinking(saved.goalLedgerEnableThinking)
         setSettingsCompactionEnableThinking(saved.compactionEnableThinking)
-        setSettingsGoalLedgerPromptCaching(saved.goalLedgerPromptCaching)
         setSettingsCompactionPromptCaching(saved.compactionPromptCaching)
         setSettingsMemoryPromptCaching(saved.memoryPromptCaching)
         setSettingsSkillLearningPromptCaching(saved.skillLearningPromptCaching)
@@ -754,21 +706,13 @@ export function createRuntimeSettingsActions(environment: RuntimeSettingsEnviron
       } else {
         setSettingsStatus('Submitted runtime settings saved. Newer edits remain unsaved.')
       }
-      // The saved override may be null (deployment fallback). Only the status
-      // endpoint resolves the effective mode, canary policy and provider state.
-      setGoalLedgerDeployment(null)
-      const refreshed = await Promise.allSettled([
-        api<unknown>('/api/provider/status').then(decodeProviderStatus),
-        api<unknown>('/api/goal-ledger/status').then(decodeGoalLedgerDeploymentStatus),
-      ])
-      if (refreshed[0].status === 'fulfilled') setProviderStatus(refreshed[0].value)
-      if (refreshed[1].status === 'fulfilled') setGoalLedgerDeployment(refreshed[1].value)
-      setGoalLedgerDeploymentError(refreshed[1].status === 'fulfilled' ? null : refreshed[1].reason instanceof Error
-        ? refreshed[1].reason.message : 'Goal-ledger status is unavailable.')
-      if (refreshed.some((result) => result.status === 'rejected'))
+      try {
+        setProviderStatus(decodeProviderStatus(await api<unknown>('/api/provider/status')))
+      } catch {
         setSettingsStatus(settingsDraftGenerationRef.current === draftGeneration
-          ? 'Settings saved. Live provider or goal-ledger status could not be refreshed; reopen Settings to retry.'
-          : 'Submitted runtime settings saved. Newer edits remain unsaved. Live provider or goal-ledger status could not be refreshed.')
+          ? 'Settings saved. Live provider status could not be refreshed; reopen Settings to retry.'
+          : 'Submitted runtime settings saved. Newer edits remain unsaved. Live provider status could not be refreshed.')
+      }
     } catch (error) {
       // A 2xx whose body is invalid was still saved: never report it as unsaved.
       if (acknowledged) acknowledgeContextControlChange()

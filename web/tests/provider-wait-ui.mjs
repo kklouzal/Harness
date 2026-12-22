@@ -47,25 +47,25 @@ try {
   const provider = { id: 'provider-a', name: 'Fixture provider', type: 'tensorfold', baseUrl: 'http://fixture/v1', model: 'fixture-model',
     requestTimeoutSeconds: 60, enabled: true, displayOrder: 0, embeddingDimensions: null, configuration: { baseUrl: 'http://fixture/v1' },
     isDefaultChat: true, isDefaultCompaction: false, isDefaultMemoryCurator: false, isDefaultEmbedding: false,
-    isDefaultSpeechToText: false, isDefaultTextToSpeech: false, isDefaultImageGeneration: false, isDefaultGoalLedger: false,
+    isDefaultSpeechToText: false, isDefaultTextToSpeech: false, isDefaultImageGeneration: false,
     isDefaultSkillLearning: false, credential: { configured: false, kind: 'none', username: null } }
   const settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600,
     interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000,
-    goalLedgerMaxTokens: 16384, goalLedgerMode: 'disabled', goalLedgerEnableThinking: false, compactionEnableThinking: false,
-    goalLedgerPromptCaching: true, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
+    compactionEnableThinking: false,
+    taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
   const messages = [{ id: 'message-0', conversationId, runId: 'paused-run', runSequence: 0, role: 'user',
     content: 'Question before the outage', createdAt: '2026-11-08T10:00:00Z' }]
   const outageStart = new Date(Date.now() - 135_000).toISOString()
   const nextAttemptAt = new Date(Date.now() + 60_000).toISOString()
   const pausedRun = { id: 'paused-run', ownerUserId: owner, conversationId, status: 'running', createdAt: '2026-11-08T10:00:00Z',
-    startedAt: '2026-11-08T10:00:00Z', completedAt: null, error: null, goalLedgerError: null, promptTokens: null, completionTokens: null,
+    startedAt: '2026-11-08T10:00:00Z', completedAt: null, error: null, promptTokens: null, completionTokens: null,
     totalTokens: null, cachedPromptTokens: null, cacheWritePromptTokens: null, providerMetrics: null,
     providerId: 'provider-a', providerName: 'Fixture provider', providerModel: 'fixture-model', providerReasoningEffort: null,
     providerWait: { since: outageStart, resuming: false, outageSince: outageStart, nextAttemptAt, failure: 'HTTP 503',
       partialContent: 'Kept partial reply before the outage', partialReasoning: 'Kept reasoning before the outage' } }
   let fixtureRuns = [pausedRun], fixtureOutages = [], outageReads = 0
   const snapshot = () => ({ conversationId, agentId, messages, runs: fixtureRuns, reasoningMessages: [], toolExecutions: [],
-    execJobs: [], interactiveSessions: [], compactions: [], goalLedger: null,
+    execJobs: [], interactiveSessions: [], compactions: [], taskLedger: null,
     coverage: { messagesComplete: true, reasoningComplete: true, runsComplete: true, toolsComplete: true,
       compactionsComplete: true, historyComplete: true } })
   const emit = async (type, value) => {

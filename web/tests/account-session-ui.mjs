@@ -27,7 +27,7 @@ const attachmentId = '55555555-5555-4555-8555-555555555555'
 const pushSubscriptionId = '12121212-1212-4121-8121-121212121212'
 const pushPublicKey = 'BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksh8U'
 // Routes a User has no business calling (spec 7.1, 18), whichever view or controller would be the caller.
-const administrative = /^\/api\/(settings|https(?!\/ca-certificate)|goal-ledger|channel-|command-templates|rules|language-packs|web-search|mcp\/servers|admin\/)/
+const administrative = /^\/api\/(settings|https(?!\/ca-certificate)|channel-|command-templates|rules|language-packs|web-search|mcp\/servers|admin\/)/
 
 const results = []
 const failures = []
@@ -166,7 +166,7 @@ async function handle(server, route, labels) {
   if (server.nativeSignIn && pathname === '/api/provider-plugins/codex/authentication/login/login-1')
     return reply(method === 'DELETE' ? { status: 'cancelled' } : { status: 'pending', expiresAt: '2099-01-01T00:00:00Z', error: null })
   if (pathname === '/api/client/bootstrap') return reply({
-    instanceId, contextSettings: { revision: 7, goalLedgerMode: 'disabled' }, languagePacks: [{ id: 'rust', language: 'Rust' }],
+    instanceId, contextSettings: { revision: 7 }, languagePacks: [{ id: 'rust', language: 'Rust' }],
     https: server.bootstrapHttps, devices: { registered: 2, onTransitionRoot: 1 },
   })
   if (pathname === '/api/agents') return reply([{ id: agentOf(server.account), ownerUserId: server.account.id, name: server.account.secret, systemPrompt: '' }])
@@ -304,8 +304,7 @@ async function handle(server, route, labels) {
     }
     return reply(server.mail)
   }
-  if (pathname === '/api/settings') return reply({ reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, goalLedgerMaxTokens: 16384, goalLedgerMode: 'disabled', goalLedgerEnableThinking: false, compactionEnableThinking: false, goalLedgerPromptCaching: true, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 })
-  if (pathname === '/api/goal-ledger/status') return reply({ mode: 'disabled', observes: false, activeForAll: false, canaryOwnerCount: 0, canaryConversationCount: 0, providerConfigured: false, providerEligible: false, providerId: null, providerName: null, providerModel: null, providerReason: null, fallback: null })
+  if (pathname === '/api/settings') return reply({ reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, compactionEnableThinking: false, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 })
   if (pathname === '/api/https') return reply({ supported: true, configured: false, hostname: null, state: 'disabled', message: null, httpsUrl: null, externalAddress: null, notBefore: null, notAfter: null, renewAt: null, caCertificateAvailable: false, caNotAfter: null, certificateDurationDays: 825, certificateRenewBeforeDays: 95 })
   if (pathname === '/api/skills/settings') return reply({ mode: 'disabled' })
   return reply([])

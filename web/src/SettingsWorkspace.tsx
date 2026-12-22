@@ -8,7 +8,6 @@ import {
   validateExecTimeoutSeconds,
   validateInteractiveSessionLimit,
   validateReservedCompletionTokens,
-  validateGoalLedgerMaxTokens,
   validateDeviceCaptureRetentionDays,
   validateSummaryTargetCharacters,
 } from './runtimeSettings.ts'
@@ -34,7 +33,6 @@ import { api, jsonRequest } from './appApi.ts'
 import { latestRequestGuard } from './appState.ts'
 import type {
   Agent,
-  GoalLedgerDeploymentStatus,
   HttpsAutomationStatus,
   ProviderOutage,
   ProviderStatus,
@@ -238,12 +236,8 @@ function useSettingsController({
   const [settingsInteractiveSessionLimit, setSettingsInteractiveSessionLimit] = useState('')
   const [settingsArchiveSummaryCharacters, setSettingsArchiveSummaryCharacters] = useState('')
   const [settingsRecentSummaryCharacters, setSettingsRecentSummaryCharacters] = useState('')
-  const [settingsGoalLedgerMaxTokens, setSettingsGoalLedgerMaxTokens] = useState('')
   const [settingsDeviceCaptureRetentionDays, setSettingsDeviceCaptureRetentionDays] = useState('')
-  const [settingsGoalLedgerMode, setSettingsGoalLedgerMode] = useState<GoalLedgerDeploymentStatus['mode']>('disabled')
-  const [settingsGoalLedgerEnableThinking, setSettingsGoalLedgerEnableThinking] = useState(false)
   const [settingsCompactionEnableThinking, setSettingsCompactionEnableThinking] = useState(false)
-  const [settingsGoalLedgerPromptCaching, setSettingsGoalLedgerPromptCaching] = useState(false)
   const [settingsCompactionPromptCaching, setSettingsCompactionPromptCaching] = useState(false)
   const [settingsMemoryPromptCaching, setSettingsMemoryPromptCaching] = useState(false)
   const [settingsSkillLearningPromptCaching, setSettingsSkillLearningPromptCaching] = useState(false)
@@ -282,7 +276,6 @@ function useSettingsController({
   const activeRef = useRef(active)
   const [providerMutation, setProviderMutation] = useState<string | null>(null)
   const [providerRemovalReview, setProviderRemovalReview] = useState<ProviderDeletionPreview | null>(null)
-  const [goalLedgerDeploymentError, setGoalLedgerDeploymentError] = useState<string | null>(null)
   const providerMutationPendingRef = useRef(false)
   const providerEditorGenerationRef = useRef(0)
   const [providerNotice, setProviderNotice] = useState<string | null>(null)
@@ -297,7 +290,6 @@ function useSettingsController({
   const [providerModelCatalogLoading, setProviderModelCatalogLoading] = useState(false)
   const [providerDiscoveryConnectionStatus, setProviderDiscoveryConnectionStatus] = useState<string | null>(null)
   const providerFormReturnFocusRef = useRef<HTMLElement | null>(null)
-  const [goalLedgerDeployment, setGoalLedgerDeployment] = useState<GoalLedgerDeploymentStatus | null>(null)
   const [registryProviderStatus, setRegistryProviderStatus] = useState<RegistryProviderStatus | null>(null)
   const [registryStatusLoading, setRegistryStatusLoading] = useState(false)
   const [registryStatusRefreshRevision, setRegistryStatusRefreshRevision] = useState(0)
@@ -337,7 +329,6 @@ function useSettingsController({
     ?? (Number(settingsRecentSummaryCharacters) < Number(settingsArchiveSummaryCharacters)
       ? 'The recent summary target must be greater than or equal to the archive target.'
       : null)
-  const settingsGoalLedgerError = validateGoalLedgerMaxTokens(Number(settingsGoalLedgerMaxTokens))
   const settingsDeviceCaptureError = runtimeSettings?.deviceCaptureRetentionDays === undefined ? null
     : validateDeviceCaptureRetentionDays(settingsDeviceCaptureRetentionDays.trim() === '' ? Number.NaN : Number(settingsDeviceCaptureRetentionDays))
   /** Whether the runtime form differs from the saved settings it was filled from. */
@@ -348,12 +339,8 @@ function useSettingsController({
     || settingsInteractiveSessionLimit !== String(runtimeSettings.interactiveSessionLimit)
     || settingsArchiveSummaryCharacters !== String(runtimeSettings.archiveSummaryTargetCharacters)
     || settingsRecentSummaryCharacters !== String(runtimeSettings.recentSummaryTargetCharacters)
-    || settingsGoalLedgerMaxTokens !== String(runtimeSettings.goalLedgerMaxTokens)
     || runtimeSettings.deviceCaptureRetentionDays !== undefined && settingsDeviceCaptureRetentionDays !== String(runtimeSettings.deviceCaptureRetentionDays)
-    || settingsGoalLedgerMode !== runtimeSettings.goalLedgerMode
-    || settingsGoalLedgerEnableThinking !== runtimeSettings.goalLedgerEnableThinking
     || settingsCompactionEnableThinking !== runtimeSettings.compactionEnableThinking
-    || settingsGoalLedgerPromptCaching !== runtimeSettings.goalLedgerPromptCaching
     || settingsCompactionPromptCaching !== runtimeSettings.compactionPromptCaching
     || settingsMemoryPromptCaching !== runtimeSettings.memoryPromptCaching
     || settingsSkillLearningPromptCaching !== runtimeSettings.skillLearningPromptCaching)
@@ -363,7 +350,6 @@ function useSettingsController({
     ?? settingsInteractiveError
     ?? settingsArchiveError
     ?? settingsRecentError
-    ?? settingsGoalLedgerError
     ?? settingsDeviceCaptureError
   const settingsValidationTarget = settingsTokenError
     ? 'settings-reserve-tokens'
@@ -377,11 +363,9 @@ function useSettingsController({
             ? 'settings-archive-summary-characters'
             : settingsRecentError
               ? 'settings-recent-summary-characters'
-              : settingsGoalLedgerError
-                ? 'settings-goal-ledger-max-tokens'
-                : settingsDeviceCaptureError
-                  ? 'settings-device-capture-retention-days'
-                  : null
+              : settingsDeviceCaptureError
+                ? 'settings-device-capture-retention-days'
+                : null
 
   useLayoutEffect(() => {
     providerFormRef.current = providerForm
@@ -620,18 +604,16 @@ function useSettingsController({
   const { loadRuntimeSettings, saveRuntimeSettings } = createRuntimeSettingsActions({
     runtimeSettings, providerStatus, settingsSaving, settingsValidation, settingsValidationTarget, settingsTokens,
     settingsForegroundExecSeconds, settingsBackgroundExecSeconds, settingsInteractiveSessionLimit,
-    settingsArchiveSummaryCharacters, settingsRecentSummaryCharacters, settingsGoalLedgerMaxTokens, settingsDeviceCaptureRetentionDays,
-    settingsGoalLedgerMode, settingsGoalLedgerEnableThinking, settingsCompactionEnableThinking,
-    settingsGoalLedgerPromptCaching, settingsCompactionPromptCaching, settingsMemoryPromptCaching,
+    settingsArchiveSummaryCharacters, settingsRecentSummaryCharacters, settingsDeviceCaptureRetentionDays,
+    settingsCompactionEnableThinking, settingsCompactionPromptCaching, settingsMemoryPromptCaching,
     settingsSkillLearningPromptCaching, settingsRequestGenerationRef, settingsWritePendingRef, settingsDraftGenerationRef,
     settingsDraftPopulatedGenerationRef, setRuntimeSettings,
-    setGoalLedgerDeployment, setProviderStatus, setSettingsLoading, setSettingsSaving, setSettingsError,
+    setProviderStatus, setSettingsLoading, setSettingsSaving, setSettingsError,
     setSettingsStatus, setSettingsPercentage, setSettingsTokens, setSettingsForegroundExecSeconds,
     setSettingsBackgroundExecSeconds, setSettingsInteractiveSessionLimit, setSettingsArchiveSummaryCharacters,
-    setSettingsRecentSummaryCharacters, setSettingsGoalLedgerMaxTokens, setSettingsDeviceCaptureRetentionDays, setSettingsGoalLedgerMode,
-    setSettingsGoalLedgerEnableThinking, setSettingsCompactionEnableThinking, setSettingsGoalLedgerPromptCaching,
-    setSettingsCompactionPromptCaching, setSettingsMemoryPromptCaching, setSettingsSkillLearningPromptCaching,
-    setGoalLedgerDeploymentError, acknowledgeContextControlChange, api, window, document,
+    setSettingsRecentSummaryCharacters, setSettingsDeviceCaptureRetentionDays,
+    setSettingsCompactionEnableThinking, setSettingsCompactionPromptCaching, setSettingsMemoryPromptCaching, setSettingsSkillLearningPromptCaching,
+    acknowledgeContextControlChange, api, window, document,
   })
   const {
     openProviderForm, closeProviderForm, saveProvider, discoverProviderModels, mutateProvider,
@@ -644,7 +626,7 @@ function useSettingsController({
     setProviderMutation, setProviderForm, setProviderFormErrors, setProviderFormMode, setEditingProviderId,
     setProviderModelCatalog, setProviderModelCatalogLoading, setProviderDiscoveryConnectionStatus,
     setSelectedSettingsProviderId, setSettingsRegistry, setRegistryProviderStatus,
-    setRegistryStatusLoading, setGoalLedgerDeployment, setGoalLedgerDeploymentError, setProviderStatus,
+    setRegistryStatusLoading, setProviderStatus,
     setProviderRemovalReview, setConversations,
     setContextEstimate, acknowledgeContextControlChange, refreshRegistryProviderStatus, loadProviders, api,
     window, document, HTMLElement,
@@ -791,11 +773,9 @@ function useSettingsController({
     reviewProviderRemoval,
     cancelProviderRemoval: () => setProviderRemovalReview(null),
     providerRemovalReview,
-    goalLedgerDeploymentError,
     disableHttps: keepingFocus(disableHttps),
     discoverProviderModels,
     editingProvider,
-    goalLedgerDeployment,
     httpsAutomation,
     discardHttpsDraft,
     httpsDirty: hostnameEdited || companionEdited,
@@ -880,13 +860,9 @@ function useSettingsController({
     setSettingsCompactionPromptCaching,
     setSettingsError,
     setSettingsForegroundExecSeconds,
-    setSettingsGoalLedgerEnableThinking,
-    setSettingsGoalLedgerMaxTokens,
     setSettingsDeviceCaptureRetentionDays,
     settingsDeviceCaptureRetentionDays,
     settingsDeviceCaptureError,
-    setSettingsGoalLedgerMode,
-    setSettingsGoalLedgerPromptCaching,
     setSettingsInteractiveSessionLimit,
     setSettingsMemoryPromptCaching,
     setSettingsPercentage,
@@ -903,11 +879,6 @@ function useSettingsController({
     settingsError,
     settingsForegroundError,
     settingsForegroundExecSeconds,
-    settingsGoalLedgerEnableThinking,
-    settingsGoalLedgerError,
-    settingsGoalLedgerMaxTokens,
-    settingsGoalLedgerMode,
-    settingsGoalLedgerPromptCaching,
     settingsInteractiveError,
     settingsInteractiveSessionLimit,
     settingsLoading,

@@ -167,17 +167,15 @@ export function providerMetricsLabel(metrics: ProviderMetrics): string {
 
 /**
  * The live tail's "Assistant working" text while a run is active and nothing more specific is shown (no streamed
- * text, started tool call, executing tool or pending compaction); goal analysis shows even then. Null hides it.
+ * text, started tool call, executing tool or pending compaction). Null hides it.
  */
 export function providerActivityText(activity: {
   activeRun: { id: string; status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' } | null
-  goalAnalysisActive: boolean
   otherActivityVisible: boolean
   providerProgress: ProviderProgress | null
 }): string | null {
-  const { activeRun, goalAnalysisActive, otherActivityVisible, providerProgress } = activity
-  if (!activeRun || (!goalAnalysisActive && otherActivityVisible)) return null
+  const { activeRun, otherActivityVisible, providerProgress } = activity
+  if (!activeRun || otherActivityVisible) return null
   if (activeRun.status === 'queued') return 'Waiting to start…'
-  if (goalAnalysisActive) return 'Processing goal ledger…'
   return providerProgress?.runId === activeRun.id ? providerProgressLabel(providerProgress) : 'Waiting for provider output…'
 }
