@@ -40,14 +40,15 @@ export function rememberFocus(fallback?: () => HTMLElement | null | undefined, o
 
 /**
  * The same action, giving focus back when it ends. For a control that its own success removes, such as Retry in an
- * error banner: when the control is gone, focus goes to the nearest section around it that is still shown, so the next
- * Tab continues there.
+ * error banner: when the control is gone, focus goes to the nearest section or dialog around it that is still shown, so
+ * the next Tab continues there.
  */
 export const keepingFocus = <Given extends unknown[], Result>(work: (...given: Given) => Promise<Result>, options?: RestoreOptions) => (...given: Given): Promise<Result> => {
   const sections: HTMLElement[] = []
-  for (let around = document.activeElement?.closest<HTMLElement>('section'); around; around = around.parentElement?.closest<HTMLElement>('section'))
+  const place = 'section, dialog'
+  for (let around = document.activeElement?.closest<HTMLElement>(place); around; around = around.parentElement?.closest<HTMLElement>(place))
     sections.push(around)
-  const restoreFocus = rememberFocus(() => focusableByScript(sections.find((section) => section.isConnected) ?? null), options)
+  const restoreFocus = rememberFocus(() => focusableByScript(sections.find(shown) ?? null), options)
   return work(...given).finally(restoreFocus)
 }
 

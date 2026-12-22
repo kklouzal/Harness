@@ -13,9 +13,21 @@ import {
 } from './mcpRegistry.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
 import { formatTime } from './dateTime.ts'
+import { keepingFocus } from './focusRestore.ts'
 
-/** A sign-in this page started and whose authorization page it opened; the server's `oauth.pendingFlow` tracks it. */
-export type McpSignInFlow = { serverId: string; flowId: string; authorizationUrl: string; expiresAt: string }
+/**
+ * A sign-in this page started and whose authorization page it opened; the server's `oauth.pendingFlow` tracks it.
+ * `revision` and `updatedAt` are the server's as it started: storing the new tokens advances `updatedAt`.
+ */
+export type McpSignInFlow = { serverId: string; flowId: string; authorizationUrl: string; expiresAt: string; revision: number; updatedAt: string }
+
+/**
+ * Whether the sign-in that is no longer pending stored its tokens. A server that was signed in before keeps its
+ * earlier tokens when the new attempt is denied or expires, so being signed in does not tell. Tokens are stored only
+ * for the settings the sign-in started with.
+ */
+export const mcpSignInStored = (flow: McpSignInFlow, server: McpServer): boolean =>
+  server.updatedAt !== flow.updatedAt && server.revision === flow.revision
 
 /**
  * `POST .../oauth/start` with the server's revision, then the authorization page in a new tab (no opener,
@@ -28,7 +40,8 @@ export async function startMcpOAuthSignIn(request: typeof api, server: McpServer
     { ...jsonRequest({ expectedRevision: server.revision }), signal }), server.id)
   if (signal.aborted || result.authorizationUrl === null) return { result, flow: null }
   openMcpBrowserPage(result.authorizationUrl)
-  return { result, flow: { serverId: server.id, flowId: result.flowId!, authorizationUrl: result.authorizationUrl, expiresAt: result.expiresAt! } }
+  return { result, flow: { serverId: server.id, flowId: result.flowId!, authorizationUrl: result.authorizationUrl, expiresAt: result.expiresAt!,
+    revision: result.server.revision, updatedAt: result.server.updatedAt } }
 }
 
 /** Why a sign-in could not start: a refused start names what to do next. */
@@ -81,7 +94,7 @@ export function McpOAuthCallbackDialog({ server, request, onClose, onCompleted }
     return () => controller.abort()
   }, [])
 
-  async function submit() {
+  const submit = keepingFocus(async () => {
     const signal = lifetime.current?.signal
     const callbackUrl = value.trim()
     if (!signal || busy) return
@@ -101,7 +114,7 @@ export function McpOAuthCallbackDialog({ server, request, onClose, onCompleted }
     } finally {
       if (!signal.aborted) setBusy(false)
     }
-  }
+  })
 
   const redirect = server.oauth?.redirectUri
   return <Dialog busy={busy} className="mcp-callback-dialog" description={`Finish signing in to ${server.name} when the browser could not return to Harness.`}

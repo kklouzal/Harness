@@ -35,6 +35,7 @@ import { useIsAdministrator } from './AccountSessionContext.ts'
 import { McpOAuthCallbackDialog, McpSignInWaiting, useMcpHeaderSignIn } from './McpOAuthSignIn.tsx'
 import { openAccountMcpServers } from './accountPanelLink.ts'
 import { viewRouteHash } from './viewRoute.ts'
+import { focusableByScript, keepingFocus, useFocusAfter } from './focusRestore.ts'
 
 /** The header control's latest read of the conversation's selection. */
 export type McpSelectionLoad = { conversationId: string; selection: McpConversationSelection | null; loading: boolean; error: string | null }
@@ -79,7 +80,8 @@ export function McpSelectionDialog({ conversationId, loaded, locked, subagent, r
   const signIn = useMcpHeaderSignIn(request, onRefresh)
   const waiting = signIn.state?.phase === 'waiting' ? signIn.state : null
 
-  async function save() {
+  const focusAfterRead = useFocusAfter(loaded.loading)
+  const save = keepingFocus(async () => {
     const signal = lifetime.current?.signal
     if (!view || !changes || !editable || !signal) return
     setSaving(true); setError(null)
@@ -99,7 +101,7 @@ export function McpSelectionDialog({ conversationId, loaded, locked, subagent, r
     } finally {
       if (!signal.aborted) setSaving(false)
     }
-  }
+  })
 
   const toggleExpanded = (serverId: string) => setExpanded(current => {
     const next = new Set(current)
@@ -119,7 +121,11 @@ export function McpSelectionDialog({ conversationId, loaded, locked, subagent, r
     {!readOnly && locked && <p className="provider-switch-note mcp-dialog-note" role="status">{conversationSelectionLockedNote}</p>}
     {error && <p className="error" role="alert">{error}</p>}
     {loaded.error && <p className="error" role="alert">{view ? `The selection could not be refreshed: ${loaded.error}` : loaded.error}{' '}
-      <button className="link-button" disabled={loaded.loading} onClick={onRefresh} type="button">Retry</button></p>}
+      <button className="link-button" disabled={loaded.loading} onClick={event => {
+        const panel = event.currentTarget.closest('dialog')
+        focusAfterRead(() => focusableByScript(panel))
+        onRefresh()
+      }} type="button">Retry</button></p>}
     {!view && loaded.loading && <p className="muted" role="status">Loading MCP servers…</p>}
     {view && view.servers.length === 0 && <p className="muted">No MCP servers are configured.{' '}
       {administrator ? <a href={viewRouteHash('settings', 'mcp')}>Open Settings → MCP servers</a>

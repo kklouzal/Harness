@@ -4,6 +4,7 @@ import type { Attachment } from './appTypes.ts'
 import { latestRequestGuard } from './appState.ts'
 import { useDialogDraft } from './useDialogDraft.ts'
 import { Dialog } from './AppPrimitives.tsx'
+import { keepingFocus } from './focusRestore.ts'
 import { compactByteCount } from './byteCount.ts'
 import { keyOf, McpSuggestionList, useMcpCompletion, useSuggestionCursor } from './McpCompletion.tsx'
 import {
@@ -60,7 +61,7 @@ export function McpResourcePicker({ conversationId, servers, request = api, onAt
     return () => controller.abort()
   }, [])
 
-  async function load(target: string, cursor: string | null) {
+  const load = keepingFocus(async (target: string, cursor: string | null) => {
     const signal = lifetime.current?.signal
     if (!signal) return
     const isCurrent = latestRequestGuard(generation, signal)
@@ -77,7 +78,7 @@ export function McpResourcePicker({ conversationId, servers, request = api, onAt
       if (isCurrent()) setListing(current => ({ ...(current?.serverId === target ? current : { serverId: target, resources: [], templates: [], nextCursor: cursor }),
         loading: false, error: failureText(failure, 'The resources could not be listed.') }))
     }
-  }
+  }, { preventScroll: true })
 
   useEffect(() => {
     dismiss(); setTemplate(null); setError(null)
@@ -86,7 +87,7 @@ export function McpResourcePicker({ conversationId, servers, request = api, onAt
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [shownId])
 
-  async function attach(body: McpAttachRequest, key: string) {
+  const attach = keepingFocus(async (body: McpAttachRequest, key: string) => {
     const signal = lifetime.current?.signal
     if (!signal || attaching !== null) return
     setAttaching(key); setError(null)
@@ -100,7 +101,7 @@ export function McpResourcePicker({ conversationId, servers, request = api, onAt
     } finally {
       if (!signal.aborted) setAttaching(null)
     }
-  }
+  }, { preventScroll: true })
 
   const current = listing?.serverId === shownId ? listing : null
   const busy = attaching !== null
