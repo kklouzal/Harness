@@ -82,6 +82,7 @@ internal sealed class BashSyntaxTree
     internal string? Field(int node) => _field[node];
     internal int StartByte(int node) => _start[node];
     internal int EndByte(int node) => _end[node];
+    internal bool IsLastChild(int node) => _nextSibling[node] < 0;
     internal bool IsNamed(int node) => (_flags[node] & NamedFlag) != 0;
 
     internal IEnumerable<int> Children(int node)

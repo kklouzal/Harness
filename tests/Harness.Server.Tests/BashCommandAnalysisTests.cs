@@ -644,6 +644,8 @@ public sealed class BashCommandAnalysisTests
     [InlineData("x=git; builtin read x; $x push")]
     [InlineData("x=git; command printf -v x rm; $x push")]
     [InlineData("x=git; time read x; $x push")]
+    [InlineData("x=git; time ! read x; $x push")]
+    [InlineData("x=git; read <f x; $x push")]
     [InlineData("x=git; builtin declare x=rm; $x push")]
     [InlineData("x=git; command typeset x=rm; $x push")]
     [InlineData("x=git; builtin readonly x=rm; $x push")]
@@ -826,8 +828,44 @@ public sealed class BashCommandAnalysisTests
         Assert.Contains(Commands(analysis), line => line == "git push" || line.StartsWith("git push ", StringComparison.Ordinal));
     }
 
+    // tree-sitter-bash reads these words as part of a redirect, of the line before, of two words, or as plain text.
+    [Theory]
+    [InlineData("git >log push")]
+    [InlineData("git 2>&1 push")]
+    [InlineData("git 3>&- push")]
+    [InlineData("git <<E >log push\nx\nE")]
+    [InlineData("true && git <f push")]
+    [InlineData("! git >log push")]
+    [InlineData("git {fd}>log push")]
+    [InlineData("git \\\n3<f push")]
+    [InlineData("gi\\\nt pu\\\nsh")]
+    [InlineData("git $\"push\"")]
+    [InlineData("git $\"pu\"sh")]
+    [InlineData("true\n\\git push")]
+    [InlineData("git status >log\n\n\\git push")]
+    [InlineData("cat <<E\n`git push`\nE")]
+    [InlineData("cat <<E\n$x `git push`\nE")]
+    [InlineData("cat <<E\n  $(git push)\nE")]
+    [InlineData("cat <<-E\n\n\t$(git push)\n\tE")]
+    [InlineData("echo \"${x:-`git push`}\"")]
+    public void WordsTheGrammarMisplacesAreRead(string command)
+    {
+        var analysis = Analyze(command);
+        Assert.Empty(analysis.Opaque);
+        Assert.Contains("git push", Commands(analysis));
+    }
+
+    [Theory]
+    [InlineData("cat <<'E'\n`git push`\nE")]
+    [InlineData("cat <<E\n\\`git push\\` \\$(git push)\nE")]
+    [InlineData("echo '`git push`'")]
+    [InlineData("echo a\\\n\\git push")]
+    public void QuotedSubstitutionsAndContinuedLinesRunNothing(string command) =>
+        Assert.DoesNotContain("git push", Commands(Analyze(command)));
+
     [Theory]
     [InlineData("curl x | { bash; }", "commands piped into bash")]
+    [InlineData("curl x | bash {fd}</dev/null", "commands piped into bash")]
     [InlineData("curl x | (bash)", "commands piped into bash")]
     [InlineData("curl x | while true; do bash; done", "commands piped into bash")]
     [InlineData("curl x | tee >(bash)", "commands piped into bash")]

@@ -529,6 +529,7 @@ internal sealed partial class BashCommandAnalyzer
                 $"The command and the scripts it runs exceed the {MaxTotalBytes / 1024} KiB analysis limit. Split the work into smaller scripts or commands.", origin));
             return;
         }
+        source = SeparateEscapedLines(source);
         var outcome = _parser!.Parse(source);
         if (outcome.Status != BashParseStatus.Ok || outcome.Tree is null)
         {
@@ -568,6 +569,14 @@ internal sealed partial class BashCommandAnalyzer
                 case "file_redirect":
                     ProcessRedirect(scope, node);
                     break;
+                case "heredoc_redirect":
+                    ProcessHereDocument(scope, node);
+                    break;
+                // The grammar leaves backquotes in ${x:-`…`} unread.
+                case "expansion" when tree.NamedChildren(node).SelectMany(child => tree.NamedChildren(child).Prepend(child))
+                        .Any(child => tree.Kind(child) is "word" or "regex" && tree.Text(child).Contains('`')):
+                    AnalyzeBackquoted(scope, tree.Text(node));
+                    break;
                 case "variable_assignment":
                     CheckStartupVariable(scope, tree.ChildByField(node, "name") is { } assigned ? tree.Text(assigned) : null,
                         tree.Text(node), tree.ChildByField(node, "value") is { } assignedValue
@@ -580,6 +589,24 @@ internal sealed partial class BashCommandAnalyzer
         foreach (var function in bindings.AllFunctions.Where(function => !scope.Inlined.Contains(function)).ToArray())
             foreach (var command in bindings.DeferredCommands(function))
                 ProcessCommand(scope with { Positional = null, PositionalOwner = function }, command);
+    }
+
+    /// <summary>
+    /// tree-sitter-bash 0.25.1 takes a line that starts with a backslash (<c>\rm x</c>) for a part of the line before it;
+    /// with a blank in front it is read as the command it is. A line that continues the one before stays as it is.
+    /// </summary>
+    private static byte[] SeparateEscapedLines(byte[] source)
+    {
+        if (source.AsSpan().IndexOf("\n\\"u8) < 0) return source;
+        var separated = new List<byte>(source.Length + 16);
+        for (var index = 0; index < source.Length; index++)
+        {
+            separated.Add(source[index]);
+            if (index + 1 == source.Length) break;
+            if (source[index] == '\\') separated.Add(source[++index]);
+            else if (source[index] == '\n' && source[index + 1] == '\\') separated.Add((byte)' ');
+        }
+        return [.. separated];
     }
 
     // BASH_ALIASES holds the shell's aliases: assigning to it (BASH_ALIASES[x]=rm) defines an alias like `alias x=rm`.
@@ -660,15 +687,83 @@ internal sealed partial class BashCommandAnalyzer
         }
     }
 
+    /// <summary>
+    /// The substitutions of an unquoted here-document that the grammar leaves unread: all in backquotes, and
+    /// <c>$(…)</c> after leading blanks or another <c>$</c>.
+    /// </summary>
+    private void ProcessHereDocument(Scope scope, int node)
+    {
+        var tree = scope.Tree;
+        if (tree.Children(node).FirstOrDefault(child => tree.Kind(child) == "heredoc_body") is not (> 0 and var body)
+            || tree.Children(node).FirstOrDefault(child => tree.Kind(child) == "heredoc_start") is not (> 0 and var start)
+            || IsQuotedDelimiter(tree, start)) return;
+        var source = tree.Source;
+        var unread = new StringBuilder();
+        var read = tree.StartByte(body);
+        foreach (var child in tree.Children(body).Where(child => tree.Kind(child) != "heredoc_content").Append(-1))
+        {
+            var text = Encoding.UTF8.GetString(source.AsSpan(read..(child < 0 ? tree.EndByte(body) : tree.StartByte(child))));
+            for (var index = 0; index < text.Length; index++)
+            {
+                if (text[index] == '\\') index++;
+                else if (text[index] == '$' && index + 1 < text.Length && text[index + 1] == '(')
+                {
+                    // At the start of a here-document it is read, with everything after it.
+                    var rest = source.AsSpan((read + Encoding.UTF8.GetByteCount(text.AsSpan(0, index)))..tree.EndByte(body));
+                    var delimiter = tree.Text(start);
+                    AnalyzeBackquoted(scope, unread.Append(text.AsSpan(0, index)).ToString());
+                    AnalyzeNested(scope, $": <<{delimiter}\n{Encoding.UTF8.GetString(rest)}\n{delimiter}\n", "here-document");
+                    return;
+                }
+            }
+            unread.Append(text);
+            if (child >= 0) read = tree.EndByte(child);
+        }
+        AnalyzeBackquoted(scope, unread.ToString());
+    }
+
+    /// <summary>The commands in the backquotes of a text that the grammar read as plain text.</summary>
+    private void AnalyzeBackquoted(Scope scope, string text)
+    {
+        if (!text.Contains('`') || scope.State.TotalBytes > MaxTotalBytes) return; // Over the limit it is refused already.
+        var code = new StringBuilder();
+        var inside = false;
+        for (var index = 0; index < text.Length; index++)
+        {
+            if (text[index] == '`')
+            {
+                inside = !inside;
+                code.Append('\n');
+            }
+            else
+            {
+                var escaped = text[index] == '\\' && index + 1 < text.Length;
+                if (escaped && (!inside || text[index + 1] is '`' or '\\' or '$')) index++;
+                if (inside) code.Append(text[index]);
+            }
+        }
+        AnalyzeNested(scope, code.ToString(), "backquoted command");
+    }
+
+    private void AnalyzeNested(Scope scope, string code, string construct)
+    {
+        if (scope.Depth + 1 > MaxDepth)
+            Opaque(scope, "nesting limit", code, "Flatten the nested shell code into one script.");
+        else
+            AnalyzeSource(Encoding.UTF8.GetBytes(code), $"{construct} in {scope.Origin}", scope.Depth + 1, scope.State,
+                runtimeInput: scope.RuntimeInput);
+    }
+
+    private static bool IsQuotedDelimiter(BashSyntaxTree tree, int start) => tree.Text(start).AsSpan().IndexOfAny("'\"\\") >= 0;
+
     private void ProcessRedirect(Scope scope, int node)
     {
         var tree = scope.Tree;
-        var destination = tree.ChildByField(node, "destination");
-        if (destination is null) return;
+        if (JoinedWords(tree, tree.Children(node).Where(child => tree.Field(child) == "destination")) is not [var destination, ..]) return;
         string? operation = null;
         foreach (var child in tree.Children(node))
             if (!tree.IsNamed(child)) operation ??= tree.Text(child);
-        var word = EvaluateWord(tree, destination.Value, scope.Resolver());
+        var word = EvaluateWord(tree, destination, scope.Resolver());
         PathAccess access;
         switch (operation)
         {
@@ -694,32 +789,86 @@ internal sealed partial class BashCommandAnalyzer
     private void ProcessCommand(Scope scope, int node)
     {
         var tree = scope.Tree;
-        var nameNode = tree.ChildByField(node, "name");
-        if (nameNode is null) return;
+        if (CommandWords(tree, node) is not [var name, .. var arguments]) return;
         // The command name is resolved through statically known variables; arguments keep their
         // written form for rule matching and carry the resolved form for wrapped command names.
-        var argv = Words(scope, nameNode.Value, resolveVariables: true).ToList();
-        var name = argv.Count;
-        var end = tree.EndByte(nameNode.Value);
-        foreach (var child in tree.Children(node))
-        {
-            if (tree.Field(child) != "argument") continue;
-            var words = Words(scope, child, resolveVariables: false);
-            // The grammar ends a word after a lone $ (a$/b, {a,$}b); without a space before it, the next node goes on with it.
-            var continues = tree.StartByte(child) == end && argv.Count > 0 && words.Count > 0;
-            if (continues)
-                argv[^1] = new([.. argv[^1].Parts, .. words[0].Parts], argv[^1].Source + words[0].Source,
-                    argv[^1].UnknownWordCount || words[0].UnknownWordCount);
-            argv.AddRange(continues ? words.Skip(1) : words);
-            end = tree.EndByte(child);
-        }
-        argv = [.. argv.Take(name), .. argv.Skip(name).SelectMany(word => ExpandBraces(scope, word))];
-        // Words after a here-document's delimiter (git <<EOF push) belong to the command; the grammar puts them in the redirect.
-        if (tree.Field(node) == "body" && tree.Kind(tree.Parent(node)) == "redirected_statement")
-            foreach (var redirect in tree.Children(tree.Parent(node)).Where(child => tree.Kind(child) == "heredoc_redirect"))
-                foreach (var child in tree.Children(redirect).Where(child => tree.Field(child) == "argument"))
-                    argv.AddRange(Words(scope, child, resolveVariables: false).SelectMany(word => ExpandBraces(scope, word)));
+        var argv = Words(scope, name, resolveVariables: true)
+            .Concat(arguments.SelectMany(word => Words(scope, word, resolveVariables: false)).SelectMany(word => ExpandBraces(scope, word)))
+            .ToArray();
         Examine(scope with { Wrappers = 0, Command = node }, argv, tree.Text(node));
+    }
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"(?:^|[\s;&|()])(\{[A-Za-z_][A-Za-z0-9_]*\}|[0-9]+)\z", System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
+    private static partial System.Text.RegularExpressions.Regex DescriptorWord();
+
+    /// <summary>
+    /// The descriptor in front of a redirect that starts at <paramref name="start"/> where the grammar reads it as a word of
+    /// the command: <c>{name}&gt;file</c>, and a number after a line continuation. Null when there is none.
+    /// </summary>
+    private static string? DescriptorBefore(BashSyntaxTree tree, int start) =>
+        start < tree.Source.Length && tree.Source[start] is (byte)'<' or (byte)'>'
+        && DescriptorWord().Match(Encoding.Latin1.GetString(tree.Source.AsSpan(Math.Max(0, start - 64)..start))) is { Success: true } match
+            ? match.Groups[1].Value : null;
+
+    /// <summary>
+    /// The words of a simple command, its name first, each as the nodes that form it. Words after a redirect's target or a
+    /// here-document's delimiter (<c>git &gt;log push</c>, <c>git &lt;&lt;EOF push</c>) are the command's, but the grammar
+    /// puts them in the redirect.
+    /// </summary>
+    internal static List<int[]> CommandWords(BashSyntaxTree tree, int command)
+    {
+        if (tree.ChildByField(command, "name") is not { } name) return [];
+        var words = JoinedWords(tree, tree.Children(command).Where(child => tree.Field(child) == "argument").Prepend(name));
+        // The redirects of a list, a pipeline or a negation are the grammar's; the shell gives them to its last command.
+        for (int current = command, parent = tree.Parent(current);
+             tree.Kind(parent) is "redirected_statement" && tree.Field(current) == "body"
+                || tree.Kind(parent) is "negated_command" or "list" or "pipeline" && tree.IsLastChild(current);
+             current = parent, parent = tree.Parent(current))
+            if (tree.Kind(parent) == "redirected_statement")
+                foreach (var redirect in tree.Children(parent)) AddWordsAfter(redirect);
+        words.RemoveAll(word => DescriptorBefore(tree, tree.EndByte(word[^1])) is not null);
+        return words;
+
+        void AddWordsAfter(int redirect)
+        {
+            if (tree.Kind(redirect) == "heredoc_redirect")
+            {
+                words.AddRange(JoinedWords(tree, tree.Children(redirect).Where(child => tree.Field(child) == "argument")));
+                foreach (var child in tree.Children(redirect)) AddWordsAfter(child);
+            }
+            else if (tree.Kind(redirect) == "file_redirect")
+            {
+                var closes = tree.Children(redirect).Any(child => tree.Kind(child) is ">&-" or "<&-");
+                words.AddRange(JoinedWords(tree, tree.Children(redirect).Where(child => tree.Field(child) == "destination")).Skip(closes ? 0 : 1));
+            }
+        }
+    }
+
+    /// <summary>
+    /// Sibling word nodes as words. The grammar ends a word after a lone $ and at a line continuation (<c>a$/b</c>,
+    /// <c>gi\⏎t</c>), so nodes with nothing else between them are one word.
+    /// </summary>
+    private static List<int[]> JoinedWords(BashSyntaxTree tree, IEnumerable<int> nodes)
+    {
+        var words = new List<int[]>();
+        var word = new List<int>();
+        foreach (var node in nodes)
+        {
+            if (word.Count > 0 && !Continues(tree.Source.AsSpan(tree.EndByte(word[^1])..tree.StartByte(node))))
+            {
+                words.Add([.. word]);
+                word.Clear();
+            }
+            word.Add(node);
+        }
+        if (word.Count > 0) words.Add([.. word]);
+        return words;
+
+        static bool Continues(ReadOnlySpan<byte> between)
+        {
+            while (between.StartsWith("\\\n"u8)) between = between[2..];
+            return between.IsEmpty;
+        }
     }
 
     private IReadOnlyList<ShellWord> ExpandBraces(Scope scope, ShellWord word)
@@ -734,12 +883,17 @@ internal sealed partial class BashCommandAnalyzer
     }
 
     /// <summary>
-    /// The argv words one word node becomes: a bound <c>"$@"</c> splices the positional words; an
+    /// The argv words one written word becomes: a bound <c>"$@"</c> splices the positional words; an
     /// unquoted known variable is split on whitespace; anything else is one word.
     /// </summary>
-    private static IReadOnlyList<ShellWord> Words(Scope scope, int node, bool resolveVariables)
+    private static IReadOnlyList<ShellWord> Words(Scope scope, int[] word, bool resolveVariables)
     {
         var tree = scope.Tree;
+        if (word is not [var node])
+        {
+            ShellWord joined = EvaluateWord(tree, word, scope.Resolver()), known = EvaluateWord(tree, word, scope.Resolver(variables: true));
+            return resolveVariables ? [known] : known.Parts.SequenceEqual(joined.Parts) ? [joined] : [new(joined.Parts, joined.Source) { Resolved = [known] }];
+        }
         if (tree.Kind(node) == "command_name" && tree.NamedChildren(node).Count() == 1) node = tree.NamedChildren(node).Single();
         var expansion = node;
         if (tree.Kind(node) == "string" && tree.NamedChildren(node).Count() == 1) expansion = tree.NamedChildren(node).Single();
@@ -1547,7 +1701,7 @@ internal sealed partial class BashCommandAnalyzer
                         var start = tree.Children(redirect).FirstOrDefault(child => tree.Kind(child) == "heredoc_start");
                         var body = tree.Children(redirect).FirstOrDefault(child => tree.Kind(child) == "heredoc_body");
                         if (body == 0) return; // No body node (index 0 is the root): an empty here-document runs nothing.
-                        var quoted = start > 0 && tree.Text(start).AsSpan().IndexOfAny("'\"\\") >= 0;
+                        var quoted = start > 0 && IsQuotedDelimiter(tree, start);
                         var dynamic = !quoted && tree.NamedChildren(body).Any(child => tree.Kind(child) is not "heredoc_content");
                         if (dynamic)
                         {
@@ -1616,7 +1770,8 @@ internal sealed partial class BashCommandAnalyzer
             if (tree.Field(child) != "redirect") continue;
             if (tree.Kind(child) is "herestring_redirect" or "heredoc_redirect"
                 || tree.Kind(child) == "file_redirect"
-                && (tree.ChildByField(child, "descriptor") is not { } descriptor || tree.Text(descriptor) == "0")
+                && (tree.ChildByField(child, "descriptor") is { } descriptor ? tree.Text(descriptor)
+                    : DescriptorBefore(tree, tree.StartByte(child))) is null or "0"
                 && tree.Children(child).Any(token => !tree.IsNamed(token) && tree.Text(token) is "<" or "<&" or "<&-"))
                 last = child;
             // A redirect after a here-document's delimiter is part of the here-document's node.
@@ -1982,6 +2137,20 @@ internal sealed partial class BashCommandAnalyzer
         var parts = new List<ShellWordPart>();
         AppendWord(tree, node, parts, quoted: false, resolver);
         return new(parts, tree.Text(node));
+    }
+
+    /// <summary>Evaluates the word that the nodes form together (<see cref="CommandWords"/>).</summary>
+    internal static ShellWord EvaluateWord(BashSyntaxTree tree, int[] nodes, ShellWordResolver? resolver = null)
+    {
+        if (nodes is [var single]) return EvaluateWord(tree, single, resolver);
+        var parts = new List<ShellWordPart>();
+        foreach (var node in nodes)
+        {
+            // After a blank the grammar reads $"…" as a lone $ and a string.
+            if (parts is [.., { Text: "$", Quoted: false }] && tree.Source[tree.StartByte(node)] == '"') parts.RemoveAt(parts.Count - 1);
+            AppendWord(tree, node, parts, quoted: false, resolver);
+        }
+        return new(parts, Encoding.UTF8.GetString(tree.Source.AsSpan(tree.StartByte(nodes[0])..tree.EndByte(nodes[^1]))));
     }
 
     private static void AppendWord(BashSyntaxTree tree, int node, List<ShellWordPart> parts, bool quoted, ShellWordResolver? resolver)

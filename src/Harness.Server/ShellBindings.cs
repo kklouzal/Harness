@@ -192,10 +192,10 @@ internal sealed partial class ShellBindings
     private void Command(int node, ref bool disabled)
     {
         var tree = _tree;
-        if (tree.ChildByField(node, "name") is not { } nameNode) return;
         // Quotes and escapes removed, as bash and the analyser read them: "eval" and \eval are eval.
-        var words = new[] { nameNode }.Concat(tree.Children(node).Where(child => tree.Field(child) == "argument"))
+        var words = BashCommandAnalyzer.CommandWords(tree, node)
             .Select(word => CommandWord.Of(BashCommandAnalyzer.EvaluateWord(tree, word))).ToList();
+        if (words.Count == 0) return;
         if (!Effects(node, words, ref disabled)) _computed.Add(node);
         if (_function[node] >= 0 && UsesPositional(node))
             (_deferred.TryGetValue(_function[node], out var list) ? list : _deferred[_function[node]] = []).Add(node);
@@ -210,7 +210,7 @@ internal sealed partial class ShellBindings
         var index = 0;
         // `command`, `builtin` and `time` run the builtin they name in this shell, with its effects on variables.
         // Their own options are skipped; `command -v eval` only looks a name up, and disabling for it is conservative.
-        while (words[index].Text is "command" or "builtin" or "time")
+        while (words[index].Text is "command" or "builtin" or "time" or "!")
         {
             var next = index + 1;
             while (next < words.Count && words[next] is { Literal: true, Prefix: { Length: > 1 } option } && option[0] == '-') next++;
@@ -359,8 +359,7 @@ internal sealed partial class ShellBindings
             foreach (var node in _computed.ToArray())
             {
                 var words = new List<CommandWord>();
-                foreach (var word in new[] { tree.ChildByField(node, "name")!.Value }
-                             .Concat(tree.Children(node).Where(child => tree.Field(child) == "argument")))
+                foreach (var word in BashCommandAnalyzer.CommandWords(tree, node))
                 {
                     var written = BashCommandAnalyzer.EvaluateWord(tree, word);
                     var resolved = written.IsLiteral ? written : BashCommandAnalyzer.EvaluateWord(tree, word, resolver);
