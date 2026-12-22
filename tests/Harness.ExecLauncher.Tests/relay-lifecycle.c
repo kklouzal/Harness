@@ -31,10 +31,10 @@ static pid_t review_waitpid(pid_t pid, int *status, int options)
 }
 static int review_waitid(idtype_t type, id_t id, siginfo_t *state, int options)
 {
-    (void)type; (void)options;
+    (void)type; (void)id; (void)options;
     wait_calls++;
     memset(state, 0, sizeof(*state));
-    state->si_pid = (pid_t)id;
+    state->si_pid = 42;
     state->si_code = CLD_EXITED;
     return 0;
 }
