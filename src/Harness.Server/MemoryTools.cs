@@ -844,6 +844,12 @@ internal sealed partial class MemoryStore
         Guid memoryId,
         CancellationToken cancellationToken)
     {
+        // The one message the id names, by the unique indexes: the outer joins alone would visit every message of the agent.
+        const string SourceMessageSql = """
+            SELECT source_message_id FROM agent_memories WHERE memory_id = @memory_id
+            UNION ALL
+            SELECT source_message_id FROM memory_index_retirements WHERE memory_id = @memory_id
+            """;
         var sql = $"""
             SELECT COALESCE(am.memory_id, retirement.memory_id), m.conversation_id,
                    m.id, m.role, COALESCE(am.content, m.content), m.created_at,
@@ -863,7 +869,8 @@ internal sealed partial class MemoryStore
              AND retirement.owner_user_id = @owner_user_id
              AND retirement.agent_id = @agent_id
              AND retirement.memory_id = @memory_id
-            WHERE m.owner_user_id = @owner_user_id
+            WHERE m.id IN ({SourceMessageSql})
+              AND m.owner_user_id = @owner_user_id
               AND m.role IN ('user', 'assistant')
               AND {TranscriptVisibility.MessageSql("m")}
               AND (am.memory_id IS NOT NULL OR retirement.memory_id IS NOT NULL)
@@ -905,7 +912,8 @@ internal sealed partial class MemoryStore
              AND retirement.owner_user_id=@owner_user_id
              AND retirement.agent_id=@agent_id
              AND retirement.memory_id=@memory_id
-            WHERE message.owner_user_id=@owner_user_id
+            WHERE message.id IN ({SourceMessageSql})
+              AND message.owner_user_id=@owner_user_id
               AND {TranscriptVisibility.MessageSql("message")}
               AND (memory.memory_id IS NOT NULL OR retirement.memory_id IS NOT NULL)
             ORDER BY attachment.ordinal, attachment.id;
