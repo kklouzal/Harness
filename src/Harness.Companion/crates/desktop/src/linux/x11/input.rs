@@ -9,9 +9,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
-use x11rb::protocol::Event;
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
-use x11rb::protocol::xproto::{BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ConnectionExt as _, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT, Mapping, ModMask, Window};
+use x11rb::protocol::xproto::{BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ConnectionExt as _, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT, ModMask, Window};
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
@@ -51,6 +50,8 @@ pub(crate) struct X11Input {
     index: HashMap<u32, KeySlot>,
     spares: Vec<SpareKey>,
     held_keys: Vec<u8>,
+    /// The named keys among them, by keysym: a keymap changed meanwhile may have the name on another keycode.
+    held_names: Vec<(u32, u8)>,
     held_buttons: Vec<u8>,
     typing_interval: Duration,
 }
@@ -78,21 +79,38 @@ impl X11Input {
             index: HashMap::new(),
             spares: Vec::new(),
             held_keys: Vec::new(),
+            held_names: Vec::new(),
             held_buttons: Vec::new(),
             typing_interval: Duration::from_secs_f64(1.0 / f64::from(rate.max(1))),
         };
-        input.read_mapping()?;
-        input.spares = input.free_keycodes().into_iter().map(|keycode| SpareKey { keycode, keysym: 0, last_used: None }).collect();
+        input.refresh()?;
         Ok(input)
     }
 
-    fn read_mapping(&mut self) -> Result<(), DesktopError> {
-        let count = self.max_keycode - self.min_keycode + 1;
-        let reply = self.conn.get_keyboard_mapping(self.min_keycode, count).map_err(unavailable)?.reply().map_err(unavailable)?;
-        self.keysyms_per_keycode = reply.keysyms_per_keycode;
-        self.symbols = reply.keysyms;
-        self.rebuild_index();
-        Ok(())
+    /// A keymap someone changed (another layout or keyboard, a tool that maps keys as this does) may have forgotten
+    /// what was mapped here, or use a keycode that was free.
+    fn update_spares(&mut self) {
+        let per = usize::from(self.keysyms_per_keycode).max(1);
+        let (symbols, first) = (&self.symbols, self.min_keycode);
+        self.spares.retain_mut(|spare| {
+            let start = usize::from(spare.keycode - first) * per;
+            match symbols[start..start + per].iter().find(|&&keysym| keysym != 0) {
+                Some(&keysym) => keysym == spare.keysym,
+                None => {
+                    spare.keysym = 0;
+                    true
+                }
+            }
+        });
+        for keycode in self.free_keycodes() {
+            if !self.is_spare(keycode) {
+                self.spares.push(SpareKey { keycode, keysym: 0, last_used: None });
+            }
+        }
+    }
+
+    fn is_spare(&self, keycode: u8) -> bool {
+        self.spares.iter().any(|spare| spare.keycode == keycode)
     }
 
     fn free_keycodes(&self) -> Vec<u8> {
@@ -109,10 +127,14 @@ impl X11Input {
     fn rebuild_index(&mut self) {
         let per = usize::from(self.keysyms_per_keycode).max(1);
         let first = usize::from(self.group) * 2;
-        let index = &mut self.index;
+        let mut index = std::mem::take(&mut self.index);
         index.clear();
         for (key, keysyms) in self.symbols.chunks(per).enumerate() {
             let keycode = self.min_keycode + key as u8;
+            // What a spare key holds changes without this index: `spare_slot` finds it.
+            if self.is_spare(keycode) {
+                continue;
+            }
             // Only the plain and shifted levels: higher levels need modifiers this cannot assume, and
             // the spare-key path produces those characters reliably.
             let plain = keysyms.get(first).copied().unwrap_or(0);
@@ -125,28 +147,26 @@ impl X11Input {
                 index.entry(shifted).or_insert(KeySlot { keycode, shifted: true });
             }
         }
+        self.index = index;
     }
 
-    /// Applies keymap and group changes made by anyone since the last call.
+    /// Takes up keymap and group changes made by anyone since the last call. Both are read each time, in one round
+    /// trip: a client that uses XKB, as this one does for the group, is sent no `MappingNotify`.
     fn refresh(&mut self) -> Result<(), DesktopError> {
-        let mut changed = false;
-        while let Some(event) = self.conn.poll_for_event().map_err(unavailable)? {
-            if let Event::MappingNotify(notify) = event
-                && notify.request == Mapping::KEYBOARD
-            {
-                let own = notify.count == 1 && self.spares.iter().any(|spare| spare.keycode == notify.first_keycode);
-                changed |= !own;
-            }
+        // Without XKB it is sent them, and they would pile up unread.
+        while self.conn.poll_for_event().map_err(unavailable)?.is_some() {}
+        let mapping = self.conn.get_keyboard_mapping(self.min_keycode, self.max_keycode - self.min_keycode + 1).map_err(unavailable)?;
+        let state = self.conn.xkb_get_state(xkb::ID::USE_CORE_KBD.into()).ok();
+        let mapping = mapping.reply().map_err(unavailable)?;
+        let group = state.and_then(|cookie| cookie.reply().ok()).map_or(self.group, |state| u8::from(state.group));
+        if (group, mapping.keysyms_per_keycode) == (self.group, self.keysyms_per_keycode) && mapping.keysyms == self.symbols {
+            return Ok(());
         }
-        if let Ok(state) = self.conn.xkb_get_state(xkb::ID::USE_CORE_KBD.into()).map_err(unavailable)?.reply()
-            && u8::from(state.group) != self.group
-        {
-            self.group = u8::from(state.group);
-            changed = true;
-        }
-        if changed {
-            self.read_mapping()?;
-        }
+        self.group = group;
+        self.keysyms_per_keycode = mapping.keysyms_per_keycode;
+        self.symbols = mapping.keysyms;
+        self.update_spares();
+        self.rebuild_index();
         Ok(())
     }
 
@@ -192,11 +212,11 @@ impl X11Input {
     fn map_keycode(&mut self, keycode: u8, keysym: u32) -> Result<(), DesktopError> {
         let per = usize::from(self.keysyms_per_keycode).max(1);
         let keysyms = vec![keysym; per];
-        self.conn.change_keyboard_mapping(1, keycode, per as u8, &keysyms).map_err(unavailable)?;
+        self.conn.change_keyboard_mapping(1, keycode, per as u8, &keysyms).map_err(unavailable)?.check().map_err(unavailable)?;
         // Update the local view so symbols stay correct if the index is rebuilt.
         let start = usize::from(keycode - self.min_keycode) * per;
         self.symbols[start..start + per].copy_from_slice(&keysyms);
-        self.sync()
+        Ok(())
     }
 
     fn slot_for(&mut self, keysym: u32, any_level: bool) -> Result<KeySlot, DesktopError> {
@@ -243,12 +263,7 @@ impl X11Input {
     }
 
     fn tracked_modifiers(&self) -> Vec<u8> {
-        let modifiers: Vec<KeySlot> = keys::KEYS
-            .iter()
-            .filter(|key| matches!(key.keysym, 0xffe1..=0xffec))
-            .filter_map(|key| self.index.get(&key.keysym).copied())
-            .collect();
-        self.held_keys.iter().copied().filter(|keycode| modifiers.iter().any(|slot| slot.keycode == *keycode)).collect()
+        self.held_names.iter().filter(|(keysym, _)| matches!(keysym, 0xffe1..=0xffec)).map(|&(_, keycode)| keycode).collect()
     }
 
     fn tap_character(&mut self, keysym: u32, caps_lock: bool, character: char) -> Result<(), DesktopError> {
@@ -280,6 +295,8 @@ impl X11Input {
     }
 
     fn restore_spares(&mut self) {
+        // A keymap replaced since the last key may use one of these keycodes, and freeing it would take a key from it.
+        let _ = self.refresh();
         let used: Vec<(u8, Option<Instant>)> = self.spares.iter().filter(|spare| spare.keysym != 0).map(|spare| (spare.keycode, spare.last_used)).collect();
         if used.is_empty() {
             return;
@@ -344,8 +361,16 @@ impl Input for X11Input {
         self.refresh()?;
         // Named keys never press Shift implicitly: "Ctrl+A" stays Ctrl+A. A layout that has the
         // keysym only on a shifted level gets a spare key, so the same name still works.
-        let slot = self.slot_for(definition.keysym, false)?;
-        self.press(slot.keycode, down)?;
+        let held = self.held_names.iter().find(|(keysym, _)| *keysym == definition.keysym).map(|&(_, keycode)| keycode);
+        let keycode = match held {
+            Some(keycode) => keycode,
+            None => self.slot_for(definition.keysym, false)?.keycode,
+        };
+        self.press(keycode, down)?;
+        self.held_names.retain(|(keysym, _)| *keysym != definition.keysym);
+        if down {
+            self.held_names.push((definition.keysym, keycode));
+        }
         self.sync()
     }
 
