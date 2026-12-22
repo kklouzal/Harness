@@ -5988,6 +5988,9 @@ async function handleVoice(command, received = {}) {
       ...(command.type === 'voice_leave' ? { leave: leaveOutcome } : {}) })
     voiceRuntime?.refreshContextRoster()
   } catch (reason) {
+    // The room did not change after all (an unknown room, a server the bot is not in): with no other invalidation since,
+    // the media there can be captured as before.
+    if (received.capture != null && received.capture === voiceCaptureGeneration && voiceMedia !== null) voiceCaptureReady = true
     emit({ type: 'voice_result', operationId: safeCorrelationId(command?.operationId),
       succeeded: false, error: safeError(reason) })
   }
@@ -7159,8 +7162,10 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
     } else if (value?.type === 'voice_configuration') {
       try {
         if (voiceRuntime?.configure(value)) {
+          // The attached media is as ready as it was: an attach or a key change under way still decides that.
+          const ready = voiceCaptureReady
           invalidateMediaCaptures('Cloak voice binding configuration changed.')
-          voiceCaptureReady = voiceMedia !== null && voiceReceiveError === null
+          voiceCaptureReady = ready
         }
       }
       catch (reason) { emit({ type: 'fatal', error: safeError(reason) }); void shutdown(1) }
@@ -7211,11 +7216,15 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
       // Playback resolves only after the audio ends. Keep media operations ordered
       // with one another without holding text delivery, typing, or reactions behind
       // a potentially minutes-long track; Client still serializes its own cursor.
+      let capture = null
       if (voiceCommandChangesRoom(client?.voiceConnection?.(), value)) {
+        const ready = voiceCaptureReady
         invalidateMediaCaptures('Cloak voice room is changing.')
         interruptVoicePlayback({ departing: true })
+        if (ready) capture = voiceCaptureGeneration
       }
-      void enqueueVoiceMedia(voiceQueue, voicePlaybackInterlock, value, handleVoice).catch((reason) => emit({
+      void enqueueVoiceMedia(voiceQueue, voicePlaybackInterlock, value,
+        (command, received) => handleVoice(command, { ...received, capture })).catch((reason) => emit({
         type: 'voice_result', operationId: safeCorrelationId(value?.operationId),
         succeeded: false, error: safeError(reason),
       }))
