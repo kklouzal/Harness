@@ -27,6 +27,7 @@ internal sealed partial class ShellBindings
     };
 
     private readonly BashSyntaxTree _tree;
+    internal AnalysisBudget Budget { get; }
     private readonly int[] _function;
     // Set only while the constructor runs.
     private bool _disabled;
@@ -39,9 +40,10 @@ internal sealed partial class ShellBindings
     private readonly Dictionary<int, List<int>> _deferred = [];
     private readonly HashSet<int> _positionalChangers = [];
 
-    private ShellBindings(BashSyntaxTree tree)
+    private ShellBindings(BashSyntaxTree tree, AnalysisBudget budget)
     {
         _tree = tree;
+        Budget = budget;
         _function = new int[tree.Count];
         for (var node = 0; node < tree.Count; node++)
         {
@@ -87,7 +89,7 @@ internal sealed partial class ShellBindings
     [System.Text.RegularExpressions.GeneratedRegex("[A-Za-z_][A-Za-z0-9_]*")]
     private static partial System.Text.RegularExpressions.Regex Identifier();
 
-    internal static ShellBindings Build(BashSyntaxTree tree) => new(tree);
+    internal static ShellBindings Build(BashSyntaxTree tree, AnalysisBudget budget) => new(tree, budget);
 
     /// <summary>The nearest enclosing function definition, or -1 at the program level.</summary>
     internal int FunctionOf(int node) => _function[node];
@@ -132,6 +134,7 @@ internal sealed partial class ShellBindings
     private void Declaration(int node, ref bool disabled)
     {
         var tree = _tree;
+        if (!Budget.Spend(Length(node))) return; // The text is refused then.
         var keyword = tree.Children(node).FirstOrDefault(child => !tree.IsNamed(child));
         var attributesAllowed = true;
         foreach (var child in tree.NamedChildren(node))
@@ -194,6 +197,7 @@ internal sealed partial class ShellBindings
     private void Command(int node, ref bool disabled)
     {
         var tree = _tree;
+        if (!Budget.Spend(Length(node))) return; // The text is refused then.
         // After a redirect the grammar takes the next line for the command (x=1 2>file ⏎ cmd), so x can be this shell's own.
         if (tree.Children(node).Select(tree.Field).FirstOrDefault(field => field is "redirect" or "name") == "redirect")
             foreach (var assignment in tree.Children(node).Where(child => tree.Kind(child) == "variable_assignment"))
@@ -404,31 +408,59 @@ internal sealed partial class ShellBindings
     /// </summary>
     internal ShellWord? Resolve(string name, int use, int depth = 0)
     {
-        if (_disabled || depth >= MaxResolutionDepth || _invalid.Contains(name)
+        if (_disabled || depth >= MaxResolutionDepth || Budget.Exhausted || _invalid.Contains(name)
             || !_definitions.TryGetValue(name, out var definitions)) return null;
         var function = _function[use];
-        (int End, int Value) definition;
+        int definition;
         if (function < 0)
         {
-            var offset = _tree.StartByte(use);
-            var preceding = definitions.Where(item => item.End <= offset).ToArray();
-            if (preceding.Length == 0) return null;
-            definition = preceding[^1];
+            var last = LastBefore(definitions, _tree.StartByte(use));
+            if (last < 0) return null;
+            definition = definitions[last].Value;
         }
         else
         {
             // A function may run whenever it is called: only one agreed value, assigned before it is defined.
-            var values = definitions.Select(item => item.Value < 0 ? "" : _tree.Text(item.Value)).Distinct(StringComparer.Ordinal).Count();
-            if (values != 1 || _tree.StartByte(function) < definitions[0].End) return null;
-            definition = definitions[0];
+            if (_tree.StartByte(function) < definitions[0].End || !Budget.Spend(definitions.Sum(item => Length(item.Value) + 1L))) return null;
+            if (definitions.Select(item => item.Value < 0 ? "" : _tree.Text(item.Value)).Distinct(StringComparer.Ordinal).Count() != 1) return null;
+            definition = definitions[0].Value;
         }
-        if (definition.Value < 0) return ShellWord.FromLiteral("");
-        return BashCommandAnalyzer.EvaluateWord(_tree, definition.Value,
+        if (definition < 0) return ShellWord.FromLiteral("");
+        if (!Budget.Spend(Length(definition))) return null;
+        return BashCommandAnalyzer.EvaluateWord(_tree, definition,
             new ShellWordResolver(this, null, -2, depth + 1, ResolveVariables: true));
+    }
+
+    private long Length(int value) => value < 0 ? 0 : _tree.EndByte(value) - _tree.StartByte(value);
+
+    /// <summary>The index of the last definition that ends at or before <paramref name="offset"/>, or -1.</summary>
+    private static int LastBefore(List<(int End, int Value)> definitions, int offset)
+    {
+        int low = 0, high = definitions.Count;
+        while (low < high)
+        {
+            var middle = (low + high) / 2;
+            if (definitions[middle].End <= offset) low = middle + 1;
+            else high = middle;
+        }
+        return low - 1;
     }
 
     /// <summary>Whether IFS may differ from its default anywhere in this text.</summary>
     internal bool FieldSeparatorChanged => _invalid.Contains("IFS") || _definitions.ContainsKey("IFS") || _disabled;
+}
+
+/// <summary>
+/// The characters one analysis may still read. A short text can ask for any number of them: a variable can hold others
+/// several times, a function can be called again, and substitutions nest. A text that needs more is refused.
+/// </summary>
+internal sealed class AnalysisBudget(long characters)
+{
+    private const int ReadCost = 16; // What a word costs besides its characters.
+
+    internal bool Exhausted => characters < 0;
+
+    internal bool Spend(long count, int words = 1) => characters >= 0 && (characters -= count + (long)words * ReadCost) >= 0;
 }
 
 /// <summary>How words are evaluated: optional constant propagation and positional parameters.</summary>

@@ -768,6 +768,25 @@ public sealed class BashCommandAnalysisTests
         Assert.Equal(construct, Assert.Single(analysis.Opaque).Construct);
     }
 
+    // Short texts that repeat a value, a call or a substitution: reading them in full would take minutes or gigabytes.
+    [Theory]
+    [InlineData("value")]
+    [InlineData("call")]
+    [InlineData("substitution")]
+    public async Task ATextThatRepeatsItselfTooMuchIsOpaque(string repeated)
+    {
+        static string Repeat(string text, int count) => string.Concat(Enumerable.Repeat(text, count));
+        var script = repeated switch
+        {
+            "value" => "x0=abcdefgh\n" + string.Concat(Enumerable.Range(1, 7).Select(index => $"x{index}={Repeat($"$x{index - 1}", 10)}\n")) + "$x7",
+            "call" => $"f() {{ g \"{Repeat("$1", 1000)}\"; }}; g() {{ h \"{Repeat("$1", 1000)}\"; }}; h() {{ echo \"$1\"; }}; f abcdefgh",
+            _ => Repeat("cat $(", 20_000) + "true" + Repeat(")", 20_000)
+        };
+        var token = TestContext.Current.CancellationToken;
+        var analysis = await Task.Run(() => Analyze("bash x.sh", new() { ["x.sh"] = script }), token).WaitAsync(TimeSpan.FromSeconds(30), token);
+        Assert.Contains(analysis.Opaque, opaque => opaque.Construct == "analysis size limit");
+    }
+
     private static readonly Dictionary<string, string> PushScripts = new()
     {
         ["x.sh"] = "true\n",

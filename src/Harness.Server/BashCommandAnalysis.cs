@@ -442,6 +442,10 @@ internal sealed partial class BashCommandAnalyzer
             return state.ToAnalysis();
         }
         AnalyzeSource(Encoding.UTF8.GetBytes(command), "command", 0, state);
+        if (state.Budget.Exhausted)
+            state.Opaque.Add(new("analysis size limit", "command",
+                "This text repeats too much of itself through its variables, function calls or nested substitutions to be analysed. Write it with less repetition, or split it.",
+                "command"));
         foreach (var (path, exists, construct) in state.ProgramFiles)
             if (state.Paths.Where(access => exists ? ReplacesContent(access) : (access.Access & PathAccess.Write) != 0)
                     .Select(access => access.Path.PathLiteral).Concat(state.PlacedFiles)
@@ -496,6 +500,7 @@ internal sealed partial class BashCommandAnalyzer
         /// <summary>A cd/pushd/popd whose target is only known at run time.</summary>
         internal bool ComputedDirectoryChange;
         internal int TotalBytes;
+        internal readonly AnalysisBudget Budget = new(8 * MaxTotalBytes);
         internal int Scripts;
         internal bool CommandLimitReported;
         /// <summary>Characters brace expansion may still produce; negative once it needed more.</summary>
@@ -556,13 +561,17 @@ internal sealed partial class BashCommandAnalyzer
                 origin));
             return;
         }
-        var bindings = ShellBindings.Build(tree);
+        var bindings = ShellBindings.Build(tree, state.Budget);
         var scope = new Scope(tree, origin, depth, state, bindings, [],
             Positional: positional is null || bindings.ChangesPositional(-1) ? null : positional, RuntimeInput: runtimeInput);
-        for (var node = 0; node < tree.Count; node++)
+        // Past either limit the text is refused, whatever the rest of it does.
+        for (var node = 0; node < tree.Count && !state.Budget.Exhausted && !state.CommandLimitReported; node++)
         {
             switch (tree.Kind(node))
             {
+                case "declaration_command" or "unset_command" or "file_redirect" or "variable_assignment" or "expansion"
+                    when !state.Budget.Spend(tree.EndByte(node) - tree.StartByte(node)):
+                    break;
                 // Commands of a function that use its parameters are analysed per call (Inline).
                 case "command" when !bindings.IsDeferred(node):
                     ProcessCommand(scope, node);
@@ -800,6 +809,7 @@ internal sealed partial class BashCommandAnalyzer
     private void ProcessCommand(Scope scope, int node)
     {
         var tree = scope.Tree;
+        if (!scope.State.Budget.Spend(tree.EndByte(node) - tree.StartByte(node), tree.Children(node).Count())) return;
         if (CommandWords(tree, node) is not [var name, .. var arguments]) return;
         // The command name is resolved through statically known variables; arguments keep their
         // written form for rule matching and carry the resolved form for wrapped command names.
@@ -2313,6 +2323,7 @@ internal sealed partial class BashCommandAnalyzer
         bool quoted, ShellWordResolver resolver)
     {
         ShellWord? value;
+        if (resolver.Bindings.Budget.Exhausted) return null;
         if (parameter.Special || parameter.Name.All(char.IsAsciiDigit))
         {
             if (resolver.PositionalAt(node) is not { } positional) return null;
@@ -2330,7 +2341,7 @@ internal sealed partial class BashCommandAnalyzer
             if (value?.HasUnquotedGlob == true) return null; // The call passes the file it matches.
         }
         else value = resolver.Variable(parameter.Name, node);
-        if (value is null || value.UnknownWordCount) return null;
+        if (value is null || value.UnknownWordCount || !resolver.Bindings.Budget.Spend(value.Parts.Sum(part => part.Text.Length + 1L))) return null;
         // Unquoted values are split and globbed by the shell: only plain literal text is substituted.
         if (!quoted && (resolver.Bindings.FieldSeparatorChanged || !value.IsLiteral
             || value.Literal!.AsSpan().IndexOfAny(" \t\n*?[") >= 0)) return null;
