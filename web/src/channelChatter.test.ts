@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   CHATTER_LIVE_PAGES, CHATTER_MAX_HELD, LIVE_REASON_TEXT, ChatterRunner, channelChatterPath, decodeChannelChatterEvent, decodeChannelChatterPage,
-  formatProbability, mergeChatter, placeChatter, readShowChatter, transcriptRowTime, writeShowChatter,
+  formatProbability, mergeChatter, placeChatter, transcriptRowTime,
   type ChannelChatterItem, type ChannelChatterPage, type ChatterQuery, type ChatterState,
 } from './channelChatter.ts'
 
@@ -59,7 +59,7 @@ test('a malformed page is a read failure, never an empty or partial list', () =>
   for (const value of malformed) assert.throws(() => decodeChannelChatterPage(value), /invalid response/, JSON.stringify(value))
 })
 
-test('the user event, the request path and the remembered toggle', () => {
+test('the user event and the request path', () => {
   assert.deepEqual(decodeChannelChatterEvent('{"conversationId":"c","eventId":"e"}'), { conversationId: 'c', eventId: 'e' })
   for (const invalid of ['{', '{"conversationId":"c"}', '{"conversationId":"","eventId":"e"}', 'null']) assert.equal(decodeChannelChatterEvent(invalid), null)
   assert.equal(channelChatterPath('a/b', { after: '2026-11-14T12:00:00.000Z', before: null }),
@@ -67,14 +67,6 @@ test('the user event, the request path and the remembered toggle', () => {
   assert.equal(channelChatterPath('c', { after: null, before: 'x' }, 5), '/api/conversations/c/channel-chatter?before=x&limit=5')
   assert.equal(channelChatterPath('c', { after: null, before: 'x', beforeEventId: 'e1' }, 5),
     '/api/conversations/c/channel-chatter?before=x&beforeEventId=e1&limit=5')
-  const values = new Map<string, string>()
-  const storage = { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => { values.set(key, value) } }
-  assert.equal(readShowChatter(storage), true, 'on by default')
-  writeShowChatter(storage, false)
-  assert.equal(readShowChatter(storage), false)
-  const blocked = { getItem: () => { throw new Error('blocked') }, setItem: () => { throw new Error('blocked') } }
-  assert.equal(readShowChatter(blocked), true)
-  assert.doesNotThrow(() => writeShowChatter(blocked, false))
 })
 
 test('a merge replaces what the read covers and keeps unchanged items by identity', () => {

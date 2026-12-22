@@ -1348,6 +1348,11 @@ try {
       await control.getByText('Sign-in required').waitFor()
       assert.equal(await control.getAttribute('data-attention'), 'true')
       assert.equal(await control.getAttribute('title'), 'An enabled MCP server needs sign-in')
+      // It stays when the header's other controls are put away.
+      const controls = page.getByRole('button', { name: 'Conversation controls' })
+      await controls.click()
+      assert.deepEqual([await control.isVisible(), await page.locator('#conversation-model').isVisible()], [true, false])
+      await controls.click()
     })
     await check('Sign in in the panel reads the server’s revision, opens the authorization page and waits for the result', async () => {
       await control.click()

@@ -1554,11 +1554,27 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .conversation-mcp-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .conversation-mcp-signin { flex: none; color: var(--color-attention); white-space: nowrap; }
 .conversation-mcp-button[data-attention]::before { content: ""; width: 0.375rem; height: 0.375rem; flex: none; border-radius: 50%; background: var(--color-attention); }
+/* The button that puts the header's controls away keeps the top right corner in every layout; the header leaves it room
+   in the title's row, and a toolbar on a row of its own takes that room back. */
+.workspace-header:has(> .header-disclosure) { --disclosure-room: 2.25rem; padding-right: calc(var(--space-4) + var(--disclosure-room)); }
+.header-disclosure { position: absolute; top: 1.125rem; right: var(--space-3); width: 2rem; height: 2rem; min-height: 0; padding: 0; border-color: transparent; color: var(--color-muted-strong); background: transparent; box-shadow: none; }
+.header-disclosure .icon { font-size: 1.125rem; transition: transform var(--duration) var(--ease); }
+.header-disclosure[aria-expanded="true"] .icon { transform: rotate(180deg); }
+/* Put away: one row with the agent, the title, the timer, Stop while a run works, and the MCP control while a server needs
+   attention. Everything stays mounted, so opening it again loses nothing. */
+.workspace-header[data-collapsed] { flex-wrap: nowrap; min-height: 0; padding-block: var(--space-1); }
+.workspace-header[data-collapsed] > .header-disclosure { top: calc(50% - 1rem); }
+.workspace-header[data-collapsed] > .workspace-heading-copy { display: flex; align-items: baseline; min-height: 2rem; gap: var(--space-2); padding-block: 0.25rem; }
+.workspace-header[data-collapsed] .eyebrow { flex: 0 1 auto; max-width: 40%; margin: 0; }
+.workspace-header[data-collapsed] h2 { flex: 1 1 auto; min-width: 0; font-size: var(--text-md); }
+.workspace-header[data-collapsed] :is(.workspace-header-meta, .conversation-settings-toggle, .conversation-settings, .conversation-mcp-button:not([data-attention])) { display: none; }
+.workspace-header[data-collapsed] ~ .provider-switch-note.selection-locked { display: none; }
 /* When the conversation pane (not the viewport: the inspector also narrows it) cannot hold the title and
    the pickers on one row, the pickers take their own row and share it instead of wrapping one by one. */
 [data-view="chat"] .workspace-content { container: chat-content / inline-size; }
 @container chat-content (max-width: 60rem) {
-  .workspace-header > .workspace-toolbar { width: 100%; justify-content: flex-start; }
+  .workspace-header > .workspace-toolbar { width: calc(100% + var(--disclosure-room, 0px)); margin-right: calc(-1 * var(--disclosure-room, 0px)); justify-content: flex-start; }
+  .workspace-header[data-collapsed] > .workspace-toolbar { width: auto; margin-right: 0; }
   .conversation-selection-field { flex: 1 1 9rem; }
   .conversation-selection-field select { min-width: 0; flex: 1 1 auto; max-width: none; }
   .conversation-mcp-button { flex: 1 1 9rem; max-width: none; }
@@ -1578,7 +1594,7 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 }
 @media (min-width: 721px) {
   @container chat-content (max-width: 45rem) {
-    [data-view="chat"] .workspace-header > .workspace-toolbar { width: auto; max-width: 67%; flex: 0 1 auto; flex-wrap: nowrap; justify-content: flex-end; }
+    [data-view="chat"] .workspace-header > .workspace-toolbar { width: auto; max-width: 67%; margin-right: 0; flex: 0 1 auto; flex-wrap: nowrap; justify-content: flex-end; }
     [data-view="chat"] .workspace-header > .workspace-heading-copy { flex-basis: 6rem; }
     [data-view="chat"] .conversation-settings-toggle { flex: 0 1 auto; min-width: 3rem; }
     [data-view="chat"] .conversation-mcp-button { flex: 0 1 auto; max-width: 11rem; }
@@ -2152,7 +2168,21 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .manual-compaction { min-height: var(--control-height-sm); padding: 0 0.625rem; border-color: var(--color-border); color: var(--color-text-soft); background: transparent; box-shadow: none; font-size: var(--text-xs); }
 .message-submit { min-width: 5rem; min-height: 2rem; border-radius: 0.625rem; }
 .message-form > .queue-status { order: 10; margin: 0; padding: 0.4375rem var(--space-4) 0.5rem; border-top: 1px solid var(--color-divider); }
-.queue-status { display: flex; align-items: center; min-width: 0; min-height: 0; gap: 0.25rem var(--space-3); flex-wrap: wrap; color: var(--color-muted-strong); font-size: var(--text-2xs); }
+.queue-status { display: flex; align-items: flex-start; min-width: 0; min-height: 0; gap: var(--space-3); color: var(--color-muted-strong); font-size: var(--text-2xs); }
+.queue-status-text { display: flex; align-items: center; flex: 1 1 auto; min-width: 0; gap: 0.25rem var(--space-3); flex-wrap: wrap; }
+/* The usage button's row is a little taller than a line of text; both keep their place when the usage is hidden. */
+.queue-status:has(> .usage-toggle) > .queue-status-text { padding-block: 0.15rem; }
+.queue-status[data-one-line] .composer-status-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.usage-toggle { flex: none; min-height: 1.5rem; margin-block: -0.125rem; padding: 0 var(--space-1); gap: 0.25rem; border-color: transparent; color: var(--color-muted-strong); background: transparent; box-shadow: none; font-size: var(--text-2xs); }
+/* On phones the usage takes the full width under the status and the button. */
+@media (max-width: 720px) {
+  .queue-status { flex-wrap: wrap; gap: 0.25rem var(--space-3); }
+  .queue-status-text { display: contents; }
+  .queue-status .composer-status-text { flex: 1 1 0; min-width: calc(100% - 6rem); padding-block: 0.15rem; }
+  .queue-status :is(.cache-status, .provider-metrics-status) { order: 1; flex: 1 0 100%; }
+}
+.usage-toggle .icon { transition: transform var(--duration) var(--ease); }
+.usage-toggle[aria-expanded="true"] .icon { transform: rotate(180deg); }
 .queue-status .composer-status-text { min-width: 0; overflow-wrap: anywhere; line-height: 1.4; }
 .queue-status .cache-status { min-width: 0; color: var(--color-cache-text); overflow-wrap: anywhere; line-height: 1.4; }
 .queue-status .provider-metrics-status { min-width: 0; white-space: pre-line; color: var(--color-reasoning); overflow-wrap: anywhere; line-height: 1.4; font-variant-numeric: tabular-nums; }
@@ -2969,12 +2999,18 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
 
   .workspace-header { min-height: 3rem; padding: var(--space-2) var(--space-3); }
   .workspace-content > .workspace-header { align-items: flex-start; }
-  .workspace-content > .workspace-header > .workspace-toolbar { width: 100%; justify-content: flex-start; }
+  .workspace-content > .workspace-header > .workspace-toolbar { width: calc(100% + var(--disclosure-room, 0px)); margin-right: calc(-1 * var(--disclosure-room, 0px)); justify-content: flex-start; }
   .workspace-heading-copy h2 { white-space: normal; overflow-wrap: anywhere; }
   .workspace-content > .workspace-header > .workspace-toolbar > .count-badge { display: none; }
+  .workspace-header:has(> .header-disclosure) { padding-right: calc(var(--space-3) + var(--disclosure-room)); }
+  .header-disclosure { top: 0.75rem; right: var(--space-2); }
   .workspace-body { padding: var(--space-3); }
   .workspace-surface { padding: var(--space-3) var(--space-4); }
   [data-view="chat"] .workspace-content > .workspace-header > .workspace-toolbar { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  [data-view="chat"] .workspace-content > .workspace-header[data-collapsed] { align-items: center; }
+  [data-view="chat"] .workspace-content > .workspace-header[data-collapsed] > .workspace-toolbar { display: flex; flex-wrap: nowrap; width: auto; margin-right: 0; }
+  .workspace-header[data-collapsed] h2 { white-space: nowrap; }
+  .workspace-header[data-collapsed] .eyebrow { display: none; }
   /* One button stands for the provider, model, thinking and node controls, which open as a bottom sheet with their
      labels; Stop sits beside it, and the MCP control keeps its full row below. Two header rows instead of four. */
   [data-view="chat"] .conversation-settings-toggle { display: inline-flex; grid-column: span 2; }
@@ -3526,6 +3562,7 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
 @media (min-width: 721px) and (max-height: 640px) {
   [data-view="chat"] .workspace-content > .workspace-header { min-height: 0; padding-block: var(--space-1); }
   [data-view="chat"] .workspace-heading-copy > .eyebrow { display: none; }
+  [data-view="chat"] .header-disclosure { top: var(--space-1); }
   [data-view="chat"] .goal-ledger-inspector { margin-block-start: var(--space-1); }
   [data-view="chat"] .goal-ledger-inspector > summary { padding-block: var(--space-1); }
   [data-view="chat"] .message-form { margin-bottom: var(--space-1); }
@@ -3562,12 +3599,13 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   :root[data-viewport-short] [data-view="chat"] .workspace-content > .workspace-header .eyebrow, :root[data-viewport-short] [data-view="chat"] .workspace-content > .workspace-header .workspace-header-meta { display: none; }
   :root[data-viewport-short] [data-view="chat"] .workspace-content > .workspace-header > .workspace-heading-copy { flex: 1 1 0; min-width: 0; }
   :root[data-viewport-short] [data-view="chat"] .workspace-content > .workspace-header h2 { overflow: hidden; font-size: var(--text-sm); text-overflow: ellipsis; white-space: nowrap; }
-  :root[data-viewport-short] [data-view="chat"] .workspace-content > .workspace-header > .workspace-toolbar { display: flex; flex: none; flex-wrap: nowrap; width: auto; max-width: 62%; gap: var(--space-1); }
+  :root[data-viewport-short] [data-view="chat"] .workspace-content > .workspace-header > .workspace-toolbar { display: flex; flex: none; flex-wrap: nowrap; width: auto; max-width: 62%; margin-right: 0; gap: var(--space-1); }
   :root[data-viewport-short] [data-view="chat"] .workspace-content > .workspace-header > .workspace-toolbar > :is(.conversation-settings-toggle, .conversation-mcp-button) { flex: 0 1 auto; min-width: 2.5rem; max-width: 7.5rem; }
   :root[data-viewport-short] [data-view="chat"] .conversation-mcp-button { order: 0; overflow: hidden; }
   /* Beside Stop the settings button is its icon (its name stays for assistive technology), so the title keeps some room. */
   :root[data-viewport-short] [data-view="chat"] .workspace-toolbar:has(> .run-button) > .conversation-settings-toggle > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   :root[data-viewport-short] [data-view="chat"] .workspace-toolbar:has(> .run-button) > .conversation-mcp-button { max-width: 5.5rem; }
+  :root[data-viewport-short] [data-view="chat"] .header-disclosure { top: calc(50% - 1rem); }
   /* While typing the controls stay on the same row. Put the timer under the
      title so it cannot shrink the name to a single letter beside Stop. */
   @media (max-width: 420px) {
@@ -3578,10 +3616,12 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
       line-height: 1.15;
     }
     :root[data-viewport-short] .workspace-content:has(.message-form[data-composing]) .conversation-title-with-timer .turn-timer { justify-self: start; padding-block: 0; }
-    :root[data-viewport-short] [data-view="chat"] .workspace-content:not(:has(.message-form[data-composing])) > .workspace-header { flex-wrap: wrap; gap: var(--space-1); }
-    :root[data-viewport-short] [data-view="chat"] .workspace-content:not(:has(.message-form[data-composing])) > .workspace-header > .workspace-heading-copy { flex-basis: 100%; }
-    :root[data-viewport-short] [data-view="chat"] .workspace-content:not(:has(.message-form[data-composing])) > .workspace-header > .workspace-toolbar { width: 100%; max-width: none; }
+    :root[data-viewport-short] [data-view="chat"] .workspace-content:not(:has(.message-form[data-composing])) > .workspace-header:not([data-collapsed]) { flex-wrap: wrap; gap: var(--space-1); }
+    :root[data-viewport-short] [data-view="chat"] .workspace-content:not(:has(.message-form[data-composing])) > .workspace-header:not([data-collapsed]) > .workspace-heading-copy { flex-basis: 100%; }
+    :root[data-viewport-short] [data-view="chat"] .workspace-content:not(:has(.message-form[data-composing])) > .workspace-header:not([data-collapsed]) > .workspace-toolbar { width: calc(100% + var(--disclosure-room, 0px)); margin-right: calc(-1 * var(--disclosure-room, 0px)); max-width: none; }
     :root[data-viewport-short] [data-view="chat"] .workspace-content:not(:has(.message-form[data-composing])) .conversation-settings-toggle { flex-grow: 1; max-width: none; }
+    /* The title's row alone, above the toolbar's. */
+    :root[data-viewport-short] [data-view="chat"] .workspace-content:not(:has(.message-form[data-composing])) > .workspace-header:not([data-collapsed]) > .header-disclosure { top: 0.125rem; height: 1.5rem; }
     :root[data-viewport-short] [data-view="chat"] .workspace-content:has(.message-form[data-composing]) .conversation-settings-toggle > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   }
   /* The visual viewport can be much shorter than the layout viewport while

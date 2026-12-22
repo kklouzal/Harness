@@ -252,6 +252,75 @@ try {
   await reload('output 19 tok/s')
   checks.push('Explicit null optional metrics are omitted without inventing zero or deriving from run totals')
 
+  // Usage and the conversation controls can be put away for room to chat, each remembered on its own.
+  metrics = { ...emptyMetrics, inputTokens: 100, cachedInputTokens: 20, outputTokens: 40, inputProcessingMilliseconds: 400, generationMilliseconds: 2000 }
+  const usageText = 'input 100 tokens · cached 20 tokens · output 40 tokens\ninput 400 ms · generation 2 s'
+  await reload(usageText)
+  const usage = page.getByRole('button', { name: 'Usage', exact: true }).and(page.locator('.usage-toggle'))
+  const cache = page.locator('.cache-status'), status = page.locator('.composer-status-text')
+  assert.equal(await usage.getAttribute('aria-expanded'), 'true')
+  assert.match(await cache.textContent(), /Prompt cache · 50,000 cached tokens/)
+  await usage.click()
+  assert.deepEqual([await label.count(), await cache.count(), await usage.getAttribute('aria-expanded')], [0, 0, 'false'])
+  assert.match(await status.textContent(), /^Ready · /)
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await usage.waitFor()
+  assert.deepEqual([await label.count(), await cache.count()], [0, 0])
+  // A refused message says why on the status line, so that line is then shown whole.
+  const refusal = 'The fixture refuses this message, and says why at such length that one line cannot hold it. '.repeat(3).trim()
+  const refuse = route => route.fulfill({ status: 409, json: { error: refusal } })
+  await page.route(`**/api/conversations/${conversationId}/turns`, refuse)
+  await page.locator('#message').fill('A refused message')
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await status.filter({ hasText: refusal }).waitFor()
+  assert.equal(await status.evaluate(element => element.scrollWidth <= element.clientWidth && getComputedStyle(element).whiteSpace !== 'nowrap'), true)
+  await page.unroute(`**/api/conversations/${conversationId}/turns`, refuse)
+  await page.getByRole('button', { name: 'Delete queued turn 1' }).click()
+  await page.getByRole('button', { name: 'Delete message' }).click()
+  await usage.click()
+  assert.equal(await label.textContent(), usageText)
+  checks.push('The usage hides and shows on request, stays as chosen after a reload, and never takes the reason of a refused message with it')
+
+  runStatus = 'running'
+  await reload(usageText)
+  const controls = page.getByRole('button', { name: 'Conversation controls' })
+  const header = page.locator('[data-view="chat"] .workspace-content > .workspace-header')
+  const stop = page.getByRole('button', { name: 'Stop', exact: true })
+  // Nothing in the header covers anything else or leaves it.
+  const headerFits = () => header.evaluate(element => {
+    const outer = element.getBoundingClientRect()
+    const boxes = [...element.querySelectorAll('h2, button, select')].map(item => [item.id || item.className, item.getBoundingClientRect()]).filter(([, box]) => box.width > 1)
+    return boxes.flatMap(([name, a], index) => [
+      ...(a.left < outer.left - 1 || a.right > outer.right + 1 || a.top < outer.top - 1 || a.bottom > outer.bottom + 1 ? [`${name} leaves the header`] : []),
+      ...boxes.slice(index + 1).filter(([, b]) => a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1).map(([other]) => `${name} covers ${other}`),
+    ])
+  })
+  for (const [width, height] of [[1700, 900], [1100, 800], [800, 900], [721, 900], [390, 844], [320, 700], [390, 420], [320, 420], [800, 390], [1100, 500], [1700, 600]]) {
+    await page.setViewportSize({ width, height })
+    const size = `${width}x${height}`
+    await page.waitForFunction(short => document.documentElement.hasAttribute('data-viewport-short') === short, height <= 620)
+    assert.equal(await controls.getAttribute('aria-expanded'), 'true')
+    assert.deepEqual(await headerFits(), [], `open at ${size}`)
+    const open = await header.evaluate(element => element.offsetHeight)
+    await controls.click()
+    assert.deepEqual([await controls.getAttribute('aria-expanded'), await stop.isVisible()], ['false', true], size)
+    assert.equal(await page.locator('.conversation-selection-field, .conversation-settings-toggle, .conversation-mcp-button, .selection-locked').filter({ visible: true }).count(), 0, size)
+    assert.deepEqual(await headerFits(), [], `put away at ${size}`)
+    const height2 = await header.evaluate(element => element.offsetHeight)
+    assert.ok(height2 <= 48 && height2 <= open, `one row at ${size}: ${height2} of ${open}`)
+    assert.equal(await controls.evaluate(element => element === document.activeElement), true, 'the button keeps the focus')
+    await controls.click()
+  }
+  await page.setViewportSize({ width: 1400, height: 1000 })
+  await controls.click()
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await label.waitFor()
+  assert.deepEqual([await controls.getAttribute('aria-expanded'), await page.locator('#conversation-model').isVisible(), await stop.isVisible()], ['false', false, true])
+  await controls.click()
+  assert.equal(await page.locator('#conversation-model').isVisible(), true)
+  runStatus = 'succeeded'
+  checks.push('The conversation controls go away and come back at every width without covering Stop, and stay as chosen after a reload')
+
   malformedRestMetrics = true
   metrics = null
   await page.goto(origin, { waitUntil: 'domcontentloaded' })
@@ -364,7 +433,8 @@ try {
   const settlementInspector = page.getByRole('complementary', { name: 'Runtime activity' })
   await settlementInspector.getByRole('button', { name: 'Confirm stopped processes', exact: true }).click()
   await settlementInspector.getByRole('status').filter({ hasText: 'Process settlement confirmed' }).waitFor()
-  await settlementInspector.getByRole('alert').filter({ hasText: 'Controlled process state refresh failure' }).waitFor()
+  // The panel also reads the settled job again by itself, which fails with an alert of its own.
+  await settlementInspector.getByRole('alert').filter({ hasText: /^The processes are confirmed stopped, but .*Controlled process state refresh failure/ }).waitFor()
   assert.equal(jobSettlementCount, 1)
   failJobRefresh = false
   await page.reload({ waitUntil: 'domcontentloaded' })

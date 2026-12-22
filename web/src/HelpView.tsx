@@ -185,6 +185,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <p>The title shows when work is running, waiting to start, paused for a provider or compacting. <strong>Paused until</strong> shows an agent’s timer and reason. Choose <strong>Cancel</strong> to prevent that timer from resuming the conversation.</p>
             <h4>Manage context and display options</h4>
             <p>The line under the message box shows how much of the model’s context the conversation uses. Harness summarizes older history as context fills. <strong>Compact</strong> summarizes it now. <strong>Clear context</strong> starts with empty model context and keeps your messages on screen. On a phone, both actions are under <strong>Context</strong> beside Send.</p>
+            <p>To give the conversation more room, choose the arrow at the top right of the conversation: it puts the provider, model, thinking, node and MCP controls away and brings them back. <strong>Stop</strong> stays, and so does <strong>MCP</strong> while a server needs your attention. After a reply, <strong>Usage</strong> at the end of the line under the message box does the same for token counts and speeds. This browser remembers both choices.</p>
             <p>Open the gear beside <strong>Skills</strong> to change what you see.</p>
             <ul>
               <li><strong>Expand Tools</strong> opens tool groups, which start collapsed.</li>
