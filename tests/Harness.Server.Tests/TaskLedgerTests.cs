@@ -44,7 +44,7 @@ public sealed class TaskLedgerTests
     {
         var ledger = Three();
         Assert.Equal("parser:ready store:ready report:waiting", States(ledger));
-        ledger = Apply(ledger, """{"parts":[{"id":" Parser ","state":"done"},{"id":"cli","title":"Command\n line"},{"id":"store","note":"SQLite"}]}""");
+        ledger = Apply(ledger, """{"parts":[{"id":" Parser ","state":"done"},{"id":"cli","title":"Command\n\u0000\u001b line"},{"id":"store","note":"SQLite"}]}""");
         Assert.Equal("Ship the importer; all tests pass.", ledger.Goal);
         Assert.Equal("parser:done store:ready report:waiting cli:ready", States(ledger));
         Assert.Equal(("every sample parses", "SQLite", "Command line"), (ledger.Parts[0].DoneWhen, ledger.Parts[1].Note, ledger.Parts[3].Title));
@@ -93,6 +93,21 @@ public sealed class TaskLedgerTests
         Assert.StartsWith("parser is not done: the work of parser-1 is not merged.", Refusal(ledger, done, [Member("parser-1", "finished", unmerged: true)]));
         Assert.Equal(TaskLedger.Done, Apply(ledger, done, [Member("parser-1", "finished")]).Parts[0].State);
         Assert.Equal(TaskLedger.Done, Apply(ledger, done).Parts[0].State);
+        // Retired with its branch parked: only the user can delete that, so it holds up nothing.
+        Assert.Equal(TaskLedger.Done, Apply(ledger, done, [Member("parser-1", "retired", unmerged: true)]).Parts[0].State);
+    }
+
+    [Fact]
+    public void ADonePartStaysDoneWhateverItsSubagentDoesNext()
+    {
+        var ledger = Apply(Three().Assign("parser", null, ["parser-1"], 2)!.Value.Ledger, """{"parts":[{"id":"parser","state":"done"}]}""");
+        SubagentStore.RosterMember[] team = [Member("parser-1", "running", unmerged: true)];
+        // A lead that writes the whole list again, or adds a note.
+        ledger = Apply(ledger, """{"parts":[{"id":"parser","state":"done"},{"id":"store","state":"done"}]}""", team);
+        Assert.Equal("As planned", Apply(ledger, """{"parts":[{"id":"parser","note":"As planned"}]}""", team).Parts[0].Note);
+        // Opened again it must be true again.
+        ledger = Apply(ledger, """{"parts":[{"id":"parser","state":"open"}]}""", team);
+        Assert.StartsWith("parser is not done: parser-1 is still working on it.", Refusal(ledger, """{"parts":[{"id":"parser","state":"done"}]}""", team));
     }
 
     [Fact]
@@ -102,7 +117,8 @@ public sealed class TaskLedgerTests
         Assert.Equal("parser:working store:ready report:waiting", States(ledger, Member("parser-1", "waiting")));
         Assert.Equal("parser:unmerged store:ready report:waiting", States(ledger, Member("parser-1", "finished", unmerged: true)));
         Assert.Equal("parser:ended store:ready report:waiting", States(ledger, Member("parser-1", "failed")));
-        // Retired: no longer in the roster.
+        Assert.Equal("parser:unmerged store:ready report:waiting", States(ledger, Member("parser-1", "retired", unmerged: true)));
+        // Retired with nothing to merge: no longer in the roster.
         Assert.Equal("parser:ended store:ready report:waiting", States(ledger));
         // A subagent given the next part works on that one; the first waits for the lead's judgement.
         ledger = ledger.Assign("store", null, ["parser-1"], 3)!.Value.Ledger;
@@ -185,6 +201,16 @@ public sealed class TaskLedgerTests
         Assert.DoesNotContain("ttt", shown, StringComparison.Ordinal);
         Assert.Equal(TaskLedger.MaximumParts, shown.Split("[working: ").Length - 1);
         Assert.InRange(TaskLedgerStore.Notice(ledger.Actionable(Nobody), 3, 20).Length, 1, ConversationWakeStore.MaximumContentCharacters);
+        // Each part after all before it: the lists alone are too long, so the ids are left.
+        ledger = Apply(Full(TaskLedger.MaximumIdCharacters), JsonSerializer.Serialize(new
+        {
+            parts = ledger.Parts.Select((part, index) => new { id = part.Id, after = ledger.Parts.Take(index).Select(other => other.Id) })
+        }));
+        shown = ledger.Describe(Nobody);
+        Assert.InRange(shown.Length, 1, TaskLedger.MaximumDescribedCharacters);
+        Assert.StartsWith("Task ledger. Goal: ggg", shown);
+        Assert.Contains($"\nLedger: 0 of 40 parts done. Ready to start: {ledger.Parts[0].Id}. Waiting for others: {ledger.Parts[1].Id}, ", shown, StringComparison.Ordinal);
+        Assert.EndsWith($"{ledger.Parts[^1].Id}.\n(Shortened: ledger without arguments shows everything.)", shown);
     }
 
     [Theory]
@@ -200,6 +226,8 @@ public sealed class TaskLedgerTests
     [InlineData("""{"items":[]}""", "ledger has no \"items\"; use goal and parts.")]
     [InlineData("[]", "ledger arguments must be one JSON object")]
     [InlineData("{", "ledger arguments are not valid JSON")]
+    [InlineData("""{"goal":"\ud83d"}""", "ledger arguments are not valid JSON")]
+    [InlineData("""{"parts":[{"id":"parser","\ud83d":1}]}""", "ledger arguments are not valid JSON")]
     public void WrongArgumentsSayWhatToWrite(string json, string expected)
     {
         Assert.False(TaskLedgerTool.TryParseArguments(json, out var arguments, out var error));

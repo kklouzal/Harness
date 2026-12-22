@@ -95,16 +95,16 @@ The lead keeps the parts of its task in a **task ledger** ([`TaskLedger.cs`](../
 | `parts`: `id`, `title`, `done_when`, `after` (parts it needs first), `note`; at most 40 | Whether an ended subagent's work is not merged |
 | `state`: `open`, `done`, `blocked` (only the user can help; the note says with what), `dropped` | Which open parts are ready, and which wait for others |
 
-A call names only what changes; without arguments it reads the whole ledger. An impossible change is refused with its reason and changes nothing. So is an untrue one: a part is not `done` while its subagent works on it or its branch is not merged. `subagent create` and `send` name the part they are for with `part`; a new subagent whose title is that of an open part nobody has gets it without. When every part is closed, a new goal with new parts starts a new ledger.
+A call names only what changes; without arguments it reads the whole ledger. An impossible change is refused with its reason and changes nothing. So is an untrue one: a part cannot become `done` while its subagent works on it or its branch is not merged (a parked branch of a retired subagent does not hold it up, because only the user can delete that one). `subagent create` and `send` name the part they are for with `part`; a new subagent whose title is that of an open part nobody has gets it without. When every part is closed, a new goal with new parts starts a new ledger.
 
 An open part is **ready**, **waiting** (for the parts in `after`), **working**, **unmerged** (ended, its branch not merged) or **ended** (for the lead to check). These states are computed from the team at every reading and are not stored, so they cannot go stale.
 
-**Where the lead reads it.** The status block at the start of a turn shows the ledger, and a compaction during the turn writes it anew. It takes at most 4,000 characters: of a large ledger the details of closed and waiting parts are left out first. Reports of subagents end with one line on what is ready, unmerged, waiting and blocked. The tool's own result is that line too.
+**Where the lead reads it.** The status block at the start of a turn shows the ledger, and a compaction during the turn writes it anew. It takes at most 4,000 characters: of a large ledger the details of closed and waiting parts are left out first, then those of all parts, and at last only the ids are left, by state. Reports of subagents end with one line on what is ready, unmerged, waiting and blocked. The tool's own result is that line too.
 
 **Sent on.** A lead that ends its turn with a final reply while parts could go on and nobody works on them gets a follow-up event (`[Harness task ledger]`) that names these parts and starts its next turn, as a subagent's report does. It is not sent:
 
 - in Plan mode, after a question to the user, or when the turn failed or was stopped;
-- while a subagent or background command works, a wait is open or another event is due, because that resumes the conversation anyway;
+- while a message of the user waits, a subagent works or has yet to report, a background command runs, a wait is open or another event is due, because that resumes the conversation anyway;
 - when the lead has not changed the ledger since the user's last message, so a question beside the task stays one;
 - after the set number of times in a row without progress (*Settings → Runtime → Task ledger*, default 3; 0 turns this off). One more part done, dropped or blocked is progress. After 50 times since the user's last message it ends in any case.
 

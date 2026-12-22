@@ -1816,17 +1816,18 @@ internal sealed class SubagentStore(
         $"Team: waiting for your reply: {string.Join(", ", handles)} (answer with subagent send).";
 
     /// <summary>
-    /// A live subagent of a conversation: its state (as the team list gives it), whether its branch has unmerged work, and
-    /// whether it waits for its parent's reply.
+    /// A live subagent of a conversation, or a retired one whose branch is parked with unmerged work: its state (as the team
+    /// list gives it), whether its branch has unmerged work, and whether it waits for its parent's reply.
     /// </summary>
     internal sealed record RosterMember(string Handle, string State, bool Unmerged, bool AwaitsReply = false)
     {
         internal bool Working => State is "queued" or "running" or "waiting";
+        internal bool Retired => State == "retired";
     }
 
     /// <summary>
-    /// The conversation's own subagents that are not retired, oldest first, at most <see cref="MaximumListed"/>: when more
-    /// exist, those at work are kept first, then those with unmerged work, then the newest.
+    /// The conversation's own subagents that are not retired or left unmerged work, oldest first, at most
+    /// <see cref="MaximumListed"/>: when more exist, those at work are kept first, then those with unmerged work, then the newest.
     /// </summary>
     internal static async Task<IReadOnlyList<RosterMember>> RosterAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction,
         Guid conversation, CancellationToken token)
@@ -1834,10 +1835,10 @@ internal sealed class SubagentStore(
         await using var command = new NpgsqlCommand($"""
             WITH live AS (
                 SELECT m.handle,{StateSql("m")} AS state,
-                    COALESCE(member_branch.status='active' AND member_branch.unmerged IS NOT NULL,FALSE) AS unmerged,
+                    COALESCE(member_branch.status IN ('active','parked') AND member_branch.unmerged IS NOT NULL,FALSE) AS unmerged,
                     {WaitingForSql("m")} AS waiting_for,m.created_at,m.id
                 FROM team_members m {LatestActivationSql("m")} {SubagentWorktrees.BranchJoinSql("m")}
-                WHERE m.parent_conversation_id=@conversation AND m.retired_at IS NULL AND {VisibleSql("m")}
+                WHERE m.parent_conversation_id=@conversation AND (m.retired_at IS NULL OR member_branch.status='parked') AND {VisibleSql("m")}
             ), listed AS (
                 SELECT * FROM live
                 ORDER BY (state IN ('queued','running','waiting')) DESC,unmerged DESC,created_at DESC,id DESC LIMIT {MaximumListed})

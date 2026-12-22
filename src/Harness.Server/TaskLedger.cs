@@ -69,6 +69,7 @@ internal sealed record TaskLedger(string Goal, IReadOnlyList<TaskLedger.Part> Pa
         var fresh = current is null || goal is not null && goal != current.Goal && current.Parts.All(part => part.Closed)
             && changes.Any(change => current.Parts.All(part => part.Id != change.Id));
         var parts = fresh ? [] : current!.Parts.ToList();
+        var done = parts.Where(part => part.State == Done).Select(part => part.Id).ToHashSet(StringComparer.Ordinal);
         foreach (var change in changes)
         {
             var index = parts.FindIndex(part => part.Id == change.Id);
@@ -94,20 +95,23 @@ internal sealed record TaskLedger(string Goal, IReadOnlyList<TaskLedger.Part> Pa
         if (parts.Count > MaximumParts)
             throw Refused($"A ledger has at most {MaximumParts} parts, and this makes {parts.Count}: combine small ones.");
         var ledger = new TaskLedger(goal ?? current!.Goal, parts);
-        foreach (var part in changes.Select(change => change.Id).Distinct().Select(id => parts.Find(part => part.Id == id)!)) ledger.Check(part, team);
+        foreach (var part in changes.Select(change => change.Id).Distinct().Select(id => parts.Find(part => part.Id == id)!))
+            ledger.Check(part, team, done.Contains(part.Id));
         if (ledger.Cycle() is { } cycle) throw Refused($"These parts wait for each other: {string.Join(" after ", cycle)}.");
         return ledger;
     }
 
-    private void Check(Part part, IReadOnlyList<SubagentStore.RosterMember> team)
+    // A part that was done stays so, whatever else its subagent has done since.
+    private void Check(Part part, IReadOnlyList<SubagentStore.RosterMember> team, bool wasDone)
     {
         if (part.After.FirstOrDefault(id => id == part.Id || Parts.All(other => other.Id != id)) is { } wrong)
             throw Refused(wrong == part.Id ? $"{part.Id} cannot come after itself."
                 : $"{part.Id} comes after \"{wrong}\", which is not a part. The parts are {string.Join(", ", Parts.Select(other => other.Id))}.");
         if (part is { State: Blocked, Note: null })
             throw Refused($"{part.Id} is blocked: say in its note what the user must decide or provide.");
-        if (part.State != Done) return;
-        foreach (var member in Current(part, team))
+        if (part.State != Done || wasDone) return;
+        // A retired one's branch is parked: it shows as not merged, but only the user can delete it, so it holds up nothing.
+        foreach (var member in Current(part, team).Where(member => !member.Retired))
         {
             if (member.Working)
                 throw Refused($"{part.Id} is not done: {member.Handle} is still working on it. Wait for its report, or cancel it.");
@@ -173,7 +177,7 @@ internal sealed record TaskLedger(string Goal, IReadOnlyList<TaskLedger.Part> Pa
     /// <summary>
     /// A part's state now. An open one is, first match first: working (a subagent whose latest part it is), unmerged, ended
     /// (its subagents stopped and the lead has not judged it), waiting (for a part in After) or ready. A subagent the roster
-    /// does not list is retired: neither at work nor unmerged.
+    /// does not list is retired and left nothing to merge.
     /// </summary>
     internal string StateOf(Part part, IReadOnlyList<SubagentStore.RosterMember> team) =>
         part.State != Open ? part.State
@@ -210,20 +214,19 @@ internal sealed record TaskLedger(string Goal, IReadOnlyList<TaskLedger.Part> Pa
 
     /// <summary>
     /// The whole ledger as the lead reads it: closed parts by id, each other with its state, title, when it is done and note.
-    /// Over <paramref name="maximum"/> characters the parts that wait lose those details first, then all do.
+    /// Over <paramref name="maximum"/> characters the parts that wait lose those details first, then all do; when lists of
+    /// needed parts or subagents are still too long, only the parts' ids are left, by state.
     /// </summary>
     internal string Describe(IReadOnlyList<SubagentStore.RosterMember> team, int maximum = MaximumDescribedCharacters)
     {
         if (Parts.All(part => part.Closed))
             return $"Task ledger: finished, {Progress}. The goal was: {Goal}\nA new goal with new parts starts a new ledger.";
-        string text = "";
         foreach (var detail in new[] { Detail.All, Detail.NotWaiting, Detail.None })
-        {
-            text = Text(team, detail);
-            if (text.Length <= maximum) break;
-        }
-        return text;
+            if (Text(team, detail) is var text && text.Length <= maximum) return text;
+        return $"Task ledger. Goal: {Goal}\n{Summary(team)}{Shortened}";
     }
+
+    private const string Shortened = "\n(Shortened: ledger without arguments shows everything.)";
 
     private enum Detail { All, NotWaiting, None }
 
@@ -251,7 +254,7 @@ internal sealed record TaskLedger(string Goal, IReadOnlyList<TaskLedger.Part> Pa
             if (part.DoneWhen is not null) text.Append("; done when: ").Append(part.DoneWhen);
             if (part.Note is not null) text.Append("; note: ").Append(part.Note);
         }
-        if (detail != Detail.All) text.Append("\n(Shortened: ledger without arguments shows everything.)");
+        if (detail != Detail.All) text.Append(Shortened);
         return text.ToString();
     }
 
@@ -337,7 +340,8 @@ internal static partial class TaskLedgerTool
             error = null;
             return true;
         }
-        catch (JsonException exception)
+        // An escape that is no valid text (half a surrogate pair) shows only when its string is read.
+        catch (Exception exception) when (exception is JsonException or InvalidOperationException)
         {
             return Fail($"ledger arguments are not valid JSON: {TextBounds.BoundDiagnostic(exception.Message, 200)}", out error);
         }
@@ -385,14 +389,15 @@ internal static partial class TaskLedgerTool
         value.EnumerateObject().Select(property => property.Name).FirstOrDefault(name => !known.Contains(name)) is { } unknown
             ? TextBounds.BoundDiagnostic(unknown, 60) : null;
 
-    // Every text is one line: the ledger is shown as lines.
+    // Every text is one line, without control characters: the ledger is shown as lines.
     private static bool TryText(JsonElement value, string property, int maximum, string label, out string? text, out string? error)
     {
         text = error = null;
         if (!value.TryGetProperty(property, out var found) || found.ValueKind == JsonValueKind.Null) return true;
         if (found.ValueKind != JsonValueKind.String) return Fail($"{label} must be text.", out error);
-        text = string.Join(' ', found.GetString()!.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
-        return text.Length <= maximum && !text.Contains('\0') || Fail($"{label} must be at most {maximum} characters.", out error);
+        text = string.Join(' ', string.Concat(found.GetString()!.Select(character => char.IsControl(character) ? ' ' : character))
+            .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        return text.Length <= maximum || Fail($"{label} must be at most {maximum} characters.", out error);
     }
 
     private static bool Fail(string reason, out string? error)

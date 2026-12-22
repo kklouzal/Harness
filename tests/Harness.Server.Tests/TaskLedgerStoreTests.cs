@@ -116,6 +116,32 @@ public sealed partial class SubagentStoreTests
         Assert.Equal(2L, await f.Scalar("SELECT count(*) FROM team_members WHERE parent_conversation_id=@conversation"));
     });
 
+    // Without the ledger tool a part means nothing: not in an ordinary chat, and not while the ledger is off.
+    [PostgreSqlFact]
+    public Task APartWithoutALedgerToolIsIgnored() => WithSettings("max_depth=1", async f =>
+    {
+        using var receipt = JsonDocument.Parse(await f.Store.CreateAsync(f.Parent, await f.Tool(f.Parent),
+            new(SubagentTools.Create, "Parser", "Do it.", Part: "parser"), null, f.Token));
+        Assert.False(receipt.RootElement.TryGetProperty("part", out _));
+        Assert.Equal(1L, await f.Scalar("SELECT count(*) FROM team_members WHERE parent_conversation_id=@conversation"));
+    });
+
+    // Its branch is parked for the user, and its part does not look like one with nothing left to merge.
+    [PostgreSqlFact]
+    public Task TheLedgerKeepsARetiredSubagentsUnmergedWorkInSight() => WithWorktrees(async (f, rig) =>
+    {
+        await Ledger(f, TwoParts);
+        var (parser, _) = await rig.CreateIsolated("Parser fix");
+        await rig.Work(parser, "The parser is fixed.", ("parser.txt", "fixed\n"));
+        await rig.Age(parser.Conversation, 61);
+        await f.Store.ReconcileAsync(f.Token);
+        Assert.Equal("parked", await rig.Status(parser.Conversation));
+        Assert.Equal($"{CodingLead.TurnRule}\nTask ledger, 0 of 2 parts done. Goal: Fix the importer.\n- parser [ended, not merged: {parser.Handle}] Parser fix\n" +
+            "- report [waits for parser] Report", (await LeadStatus(f))!);
+        Assert.Equal("completed", (await rig.Merge(parser.Handle!)).Status);
+        Assert.Equal("ended", (await LedgerView(f))!.Parts[0].State);
+    });
+
     [PostgreSqlFact]
     public Task ALeadThatStopsWithPartsToGoOnWithIsSentOn() => WithWorktrees(async (f, rig) =>
     {
@@ -217,12 +243,33 @@ public sealed partial class SubagentStoreTests
         Assert.False(await SentOn("UPDATE runtime_settings SET task_ledger_maximum_continuations=0", "UPDATE runtime_settings SET task_ledger_maximum_continuations=3"));
         Assert.False(await SentOn("UPDATE runtime_settings SET task_ledger_enabled=FALSE", "UPDATE runtime_settings SET task_ledger_enabled=TRUE"));
 
-        // A subagent at work, on any part or none; its report undelivered.
+        // A message of the user that waits for this turn's end.
+        const string message = """
+            INSERT INTO run_steering_requests(id,owner_user_id,conversation_id,run_id,request_id,content,disposition,delivery_status)
+            SELECT gen_random_uuid(),owner_user_id,conversation_id,id,gen_random_uuid()::text,'And the tests?','{0}','pending' FROM runs WHERE id=@run
+            """;
+        foreach (var disposition in new[] { "queued", "boundary" })
+        {
+            Assert.False(await SentOn(message.Replace("{0}", disposition, StringComparison.Ordinal), ""));
+            Assert.Equal(1L, await f.Scalar("SELECT count(*) FROM runs WHERE conversation_id=@conversation AND status='queued'"));
+            await f.Execute("UPDATE runs SET status='cancelled',completed_at=clock_timestamp() WHERE conversation_id=@conversation AND status='queued'");
+        }
+
+        // A subagent at work, on any part or none; its report not yet made; its report undelivered.
         await f.NextParentRun();
         await Ledger(f, """{"parts":[{"id":"parser","note":"Go on"}]}""");
         var other = await f.Create("Survey");
         Assert.Null(await EndTurn(f));
-        await f.Complete(other, "Surveyed.");
+        await f.NextParentRun();
+        await Ledger(f, """{"parts":[{"id":"parser","note":"Go on"}]}""");
+        await f.Finish(other, "succeeded", "Surveyed.");
+        await f.Store.SettleAsync(f.Parent.OwnerUserId, other.Id, f.Token);
+        Assert.Contains($"Finished: {other.Handle}.", (await LeadStatus(f))!, StringComparison.Ordinal);
+        Assert.Null(await EndTurn(f));
+        await f.Store.ReconcileAsync(f.Token);
+        Assert.Equal(1, await f.AutonomousWakes(f.Parent.ConversationId));
+        await f.NextParentRun();
+        await Ledger(f, """{"parts":[{"id":"parser","note":"Go on"}]}""");
         Assert.Null(await EndTurn(f));
     });
 
