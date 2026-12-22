@@ -137,6 +137,8 @@ public sealed class McpPromptResourceUnitTests
             [new("user", new("resource", Data: [9, 8], Uri: "file:///b.bin", MimeType: "application/octet-stream"))]));
         Assert.Equal(("srv-go-1.bin", "application/octet-stream"), (Assert.Single(blob.Media).FileName, blob.Media[0].MediaType));
         Assert.Contains("[Attached the resource file:///b.bin as srv-go-1.bin", blob.Content, StringComparison.Ordinal);
+        var untyped = McpPromptRenderer.Render("srv-go", Command, new(null, [new("user", new("resource", Data: [9, 8], Uri: "file:///b.bin"))]));
+        Assert.Contains("[Attached the resource file:///b.bin as srv-go-1.bin (2 bytes).]", untyped.Content, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -259,5 +261,7 @@ public sealed class McpPromptResourceUnitTests
         Assert.Equal("a b.json", McpResourceService.FileName("file:///a%20b.json", "application/json", true, taken));
         Assert.Equal("x.bin", McpResourceService.FileName("urn:x", null, false, taken));
         Assert.Equal("resource.txt", McpResourceService.FileName("not a uri", null, true, taken));
+        // A cut never leaves half of a character, which neither a file name nor the database can hold.
+        Assert.Equal(new string('a', 119) + ".txt", McpResourceService.FileName($"file:///{new string('a', 119)}\U0001F600\U0001F600", null, true, taken));
     }
 }

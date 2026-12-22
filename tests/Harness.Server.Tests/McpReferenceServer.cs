@@ -141,9 +141,32 @@ internal sealed class McpReferenceServer : IAsyncDisposable
             Annotations = readOnly is null ? null : new ToolAnnotations { ReadOnlyHint = readOnly }
         };
 
+    /// <summary>
+    /// Middleware that answers one JSON-RPC method with <paramref name="outcome"/> (a raw <c>"result":…</c> or
+    /// <c>"error":…</c> member), for what the SDK's own server would not send.
+    /// </summary>
+    internal static Action<WebApplication> Answering(string method, string outcome) => app => app.Use(async (context, next) =>
+    {
+        if (HttpMethods.IsPost(context.Request.Method))
+        {
+            context.Request.EnableBuffering();
+            using var body = await JsonDocument.ParseAsync(context.Request.Body);
+            context.Request.Body.Position = 0;
+            if (body.RootElement.TryGetProperty("method", out var asked) && asked.GetString() == method)
+            {
+                context.Response.ContentType = "application/json";
+                await context.Response.WriteAsync(
+                    "{\"jsonrpc\":\"2.0\",\"id\":" + body.RootElement.GetProperty("id").GetRawText() + "," + outcome + "}");
+                return;
+            }
+        }
+        await next(context);
+    });
+
+    /// <param name="tools">False: a server that declares no tools and does not know <c>tools/list</c>.</param>
     internal static async Task<McpReferenceServer> StartAsync(McpEra era, string? instructions = null,
         Action<WebApplication>? configure = null, IPAddress? address = null, bool prompts = false, bool resources = false,
-        bool completions = false, bool listen = false)
+        bool completions = false, bool listen = false, bool tools = true)
     {
         var builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
@@ -161,7 +184,7 @@ internal sealed class McpReferenceServer : IAsyncDisposable
             options.ServerInstructions = instructions;
             options.Capabilities = new()
             {
-                Tools = new() { ListChanged = true },
+                Tools = tools ? new() { ListChanged = true } : null,
                 Prompts = prompts ? new() { ListChanged = true } : null,
                 Resources = resources ? new() : null,
                 Completions = completions ? new() : null
@@ -222,6 +245,7 @@ internal sealed class McpReferenceServer : IAsyncDisposable
                     catch (OperationCanceledException) { }
                     return new EmptyResult();
                 };
+            if (!tools) return;
             options.Handlers.ListToolsHandler = (context, _) =>
             {
                 server!.Sessions.Add(context.Server);

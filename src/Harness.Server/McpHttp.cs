@@ -241,10 +241,17 @@ internal static class McpHttp
 
     // Bounds one message: the whole body, or for an event stream the bytes between blank lines
     // (one event), so a long-lived stream is not cut while a single event cannot grow unbounded.
-    private sealed class MessageBoundStream(Stream inner, bool streaming) : Stream
+    // It also repairs escaped halves of surrogate pairs (JsonEscapes), which would lose the whole message: the SDK's
+    // parser refuses them and the call would end as a broken connection. An escape cut by a read waits for its rest,
+    // which never delays a complete event: one ends with a blank line.
+    internal sealed class MessageBoundStream(Stream inner, bool streaming) : Stream
     {
+        private readonly byte[] buffer = new byte[16 * 1024];
         private long current;
         private int lineLength;
+        // buffer[start..settled] is ready for the reader; buffer[settled..end] is an escape still arriving.
+        private int start, settled, end;
+        private bool ended;
 
         public override bool CanRead => true;
         public override bool CanSeek => false;
@@ -256,18 +263,47 @@ internal static class McpHttp
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
 
-        public override int Read(byte[] buffer, int offset, int count) => Account(buffer.AsSpan(offset, inner.Read(buffer, offset, count)));
-
-        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default)
+        public override int Read(byte[] destination, int offset, int count)
         {
-            var read = await inner.ReadAsync(buffer, token);
-            return Account(buffer.Span[..read]);
+            while (start == settled && !ended) Accept(inner.Read(Free().Span));
+            return Take(destination.AsSpan(offset, count));
         }
 
-        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken token) =>
-            ReadAsync(buffer.AsMemory(offset, count), token).AsTask();
+        public override async ValueTask<int> ReadAsync(Memory<byte> destination, CancellationToken token = default)
+        {
+            while (start == settled && !ended) Accept(await inner.ReadAsync(Free(), token));
+            return Take(destination.Span);
+        }
 
-        private int Account(ReadOnlySpan<byte> read)
+        public override Task<int> ReadAsync(byte[] destination, int offset, int count, CancellationToken token) =>
+            ReadAsync(destination.AsMemory(offset, count), token).AsTask();
+
+        private int Take(Span<byte> destination)
+        {
+            var count = Math.Min(destination.Length, settled - start);
+            buffer.AsSpan(start, count).CopyTo(destination);
+            start += count;
+            return count;
+        }
+
+        // Everything settled was taken: what is left moves to the front.
+        private Memory<byte> Free()
+        {
+            buffer.AsSpan(settled, end - settled).CopyTo(buffer);
+            end -= settled;
+            start = settled = 0;
+            return buffer.AsMemory(end);
+        }
+
+        private void Accept(int read)
+        {
+            Account(buffer.AsSpan(end, read));
+            end += read;
+            ended = read == 0;
+            settled = JsonEscapes.RepairSurrogates(buffer.AsSpan(0, end), ended);
+        }
+
+        private void Account(ReadOnlySpan<byte> read)
         {
             foreach (var value in read)
             {
@@ -282,7 +318,6 @@ internal static class McpHttp
             }
             if (current > MaximumMessageBytes)
                 throw new RefusedException($"An MCP server message exceeded {MaximumMessageBytes / (1024 * 1024)} MiB.");
-            return read.Length;
         }
 
         protected override void Dispose(bool disposing)

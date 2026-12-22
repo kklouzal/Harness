@@ -232,7 +232,7 @@ internal sealed class McpResourceService(McpStore store, McpConnectionManager co
             candidate = segment.Length > 0 ? segment : parsed.Host;
         }
         if (string.IsNullOrWhiteSpace(candidate) || !AttachmentEndpoints.TryFileName(candidate, out var name)) name = "resource";
-        if (name.Length > 120) name = name[..120];
+        name = TextBounds.Truncate(name, 120);
         if (Path.GetExtension(name).Length == 0)
         {
             var extension = McpToolExecutor.Extension(mediaType, "resource");

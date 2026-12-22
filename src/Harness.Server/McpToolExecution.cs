@@ -543,6 +543,7 @@ internal static class McpArguments
 
     private static string? Validate(HarnessToolDefinition tool, ToolCallNormalizer.ToolSchema schema, string argumentsJson)
     {
+        if (JsonEscapes.HasUnpairedSurrogate(argumentsJson)) return "the arguments must contain valid Unicode.";
         using var document = JsonDocument.Parse(argumentsJson);
         var root = document.RootElement;
         if (root.ValueKind != JsonValueKind.Object) return "the arguments must be a JSON object.";

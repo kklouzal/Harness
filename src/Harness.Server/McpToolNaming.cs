@@ -19,12 +19,12 @@ internal static partial class McpToolNaming
     private const int HashCharacters = 6;
     internal const int MaxRulePatternLength = 100;
 
-    [GeneratedRegex("^[a-z0-9][a-z0-9-]{0,31}$", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("^[a-z0-9][a-z0-9-]{0,31}\\z", RegexOptions.CultureInvariant)]
     private static partial Regex ServerNamePattern();
 
     // Deny-rule patterns for MCP tools: a server part and a tool part around the literal
     // separator, with '*' matching any run of characters (docs/execution.md#deny-rules).
-    [GeneratedRegex("^[a-z0-9*][a-z0-9*-]*__[A-Za-z0-9_*-]+$", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("^[a-z0-9*][a-z0-9*-]*__[A-Za-z0-9_*-]+\\z", RegexOptions.CultureInvariant)]
     private static partial Regex RulePattern();
 
     internal static bool ValidServerName(string? name) => name is not null && ServerNamePattern().IsMatch(name);
