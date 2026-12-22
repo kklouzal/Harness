@@ -255,6 +255,8 @@ export const auditAreas = [
   { value: 'feedback', label: 'Feedback' },
   { value: 'ssh', label: 'SSH hosts and keys' },
   { value: 'mcp', label: 'MCP servers' },
+  { value: 'ebay', label: 'eBay settings' },
+  { value: 'voice_device', label: 'Voice devices' },
 ] as const
 
 /** The audit list's query: a page of `limit` before an event ID, optionally one area and one account (as actor or target). */
