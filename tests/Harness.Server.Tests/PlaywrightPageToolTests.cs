@@ -415,33 +415,21 @@ public sealed class PlaywrightPageToolTests : IDisposable
     }
 
     [Fact]
-    public async Task DaemonFallbackMatchesOnlyTheExactInternalSessionCommand()
+    public void DaemonFallbackMatchesOnlyTheExactInternalSessionCommand()
     {
         const string session = "conversation-11111111222243338444555555555555";
-        var exact = Encoding.UTF8.GetBytes(
+        static byte[] Command(string rest) => Encoding.UTF8.GetBytes(
             "/usr/local/bin/node\0" +
-            "/opt/harness-browser/node_modules/playwright-core/lib/entry/cliDaemon.js\0" +
-            session + "\0");
+            "/opt/harness-browser/node_modules/playwright-core/lib/entry/cliDaemon.js\0" + rest);
 
-        Assert.True(PlaywrightPageRunner.IsSessionDaemonCommandLine(exact, session));
-        Assert.False(PlaywrightPageRunner.IsSessionDaemonCommandLine(
-            [.. exact, (byte)'x'], session));
-        Assert.False(PlaywrightPageRunner.IsSessionDaemonCommandLine(
-            exact, session + "-other"));
-        Assert.True(PlaywrightPageRunner.IsSessionDaemonCommandLine(
-            Encoding.UTF8.GetBytes(
-                "/usr/local/bin/node\0" +
-                "/opt/harness-browser/node_modules/playwright-core/lib/entry/cliDaemon.js\0" +
-                session + "\0--mobile\0--device=Pixel 10\0"),
-            session));
-        Assert.False(PlaywrightPageRunner.IsSessionDaemonCommandLine(
-            Encoding.UTF8.GetBytes(
-                "/usr/local/bin/node\0" +
-                "/opt/harness-browser/node_modules/playwright-core/lib/entry/cliDaemon.js\0" +
-                session + "\0--unexpected\0"),
-            session));
-        Assert.True(await PlaywrightPageRunner.TerminateSessionBestEffortAsync(
-            _workspaceRoot, "conversation-00000000000040008000000000000000"));
+        Assert.True(PlaywrightPageRunner.TryParseSessionDaemonCommandLine(Command(session + "\0"), out var parsed));
+        Assert.Equal(session, parsed);
+        Assert.False(PlaywrightPageRunner.TryParseSessionDaemonCommandLine(Command(session + "\0x"), out _));
+        // A manual open can set an idle time; the unmanaged sweep must still find that daemon.
+        Assert.True(PlaywrightPageRunner.TryParseSessionDaemonCommandLine(
+            Command(session + "\0--mobile\0--device=Pixel 10\0--idle-timeout=60000\0"), out _));
+        Assert.False(PlaywrightPageRunner.TryParseSessionDaemonCommandLine(Command(session + "\0--unexpected\0"), out _));
+        Assert.False(PlaywrightPageRunner.TryParseSessionDaemonCommandLine([0xff, 0], out _));
     }
 
     [Theory]

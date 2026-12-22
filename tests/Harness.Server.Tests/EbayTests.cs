@@ -162,6 +162,8 @@ public sealed class EbayTests
     [InlineData(HttpStatusCode.ServiceUnavailable, "PRIVATE", "provider_unavailable")]
     [InlineData(HttpStatusCode.OK, """{"access_token":"has space","expires_in":7200}""", "invalid_response")]
     [InlineData(HttpStatusCode.OK, """{"access_token":"t","expires_in":5}""", "invalid_response")]
+    [InlineData(HttpStatusCode.OK, """{"access_token":"t","expires_in":"7200"}""", "invalid_response")]
+    [InlineData(HttpStatusCode.OK, """{"access_token":"\ud83d","expires_in":7200}""", "invalid_response")]
     public async Task TokenFailuresMapToActionableCodes(HttpStatusCode status, string body, string code)
     {
         using var f = new Fake { TokenResponse = () => new(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") } };
@@ -176,6 +178,7 @@ public sealed class EbayTests
     [InlineData(HttpStatusCode.InternalServerError, """{"errors":[{"errorId":12000,"message":"PRIVATE"}]}""", "provider_unavailable")]
     [InlineData(HttpStatusCode.BadRequest, """{"errors":[{"errorId":12023,"message":"PRIVATE"}]}""", "request_rejected")]
     [InlineData(HttpStatusCode.BadRequest, """{"errors":[{"errorId":12002,"longMessage":"PRIVATE"}]}""", "request_rejected")]
+    [InlineData(HttpStatusCode.BadRequest, """{"errors":[{"errorId":"12002","message":"PRIVATE"}]}""", "request_rejected")]
     [InlineData(HttpStatusCode.Found, "", "redirect_rejected")]
     public async Task SearchFailuresMapToActionableCodesWithoutEbayText(HttpStatusCode status, string body, string code)
     {
@@ -184,7 +187,7 @@ public sealed class EbayTests
         Assert.Equal(code, failure.Code);
         Assert.DoesNotContain("PRIVATE", failure.ToolResult(), StringComparison.Ordinal);
         if (body.Contains("12023", StringComparison.Ordinal)) Assert.Contains("too many matches", failure.Message, StringComparison.Ordinal);
-        if (body.Contains("12002", StringComparison.Ordinal)) Assert.Contains("eBay error 12002", failure.Message, StringComparison.Ordinal);
+        if (body.Contains(":12002", StringComparison.Ordinal)) Assert.Contains("eBay error 12002", failure.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -213,8 +216,25 @@ public sealed class EbayTests
         Assert.Equal("invalid_response", (await Assert.ThrowsAsync<EbayException>(() => f.Client.SearchAsync(Fake.Credentials, Search("a"), Token))).Code);
         f.SearchResponse = _ => new(HttpStatusCode.OK) { Content = new StringContent(new string(' ', EbayClient.MaximumSearchResponseBytes + 1), Encoding.UTF8, "application/json") };
         Assert.Equal("response_too_large", (await Assert.ThrowsAsync<EbayException>(() => f.Client.SearchAsync(Fake.Credentials, Search("a"), Token))).Code);
+        foreach (var brotli in new[] { false, true })
+        {
+            f.SearchResponse = _ => WebSearchServiceTests.NotCompressed(brotli);
+            Assert.Equal("invalid_response", (await Assert.ThrowsAsync<EbayException>(() => f.Client.SearchAsync(Fake.Credentials, Search("a"), Token))).Code);
+        }
         f.SearchResponse = _ => Json("""{"itemSummaries":{}}""");
         Assert.Equal("invalid_response", (await Assert.ThrowsAsync<EbayException>(() => f.Client.SearchAsync(Fake.Credentials, Search("a"), Token))).Code);
+    }
+
+    [Fact]
+    public async Task OneListingWithBrokenTextDoesNotFailThePage()
+    {
+        // A title cut inside an emoji leaves half of its surrogate pair.
+        using var f = new Fake { SearchResponse = _ => Json("""
+            {"total":2,"itemSummaries":[{"itemId":"v1|1|0","title":"Cut \ud83d"},
+            {"itemId":"v1|2|0","title":"Whole","condition":"\ud83d","buyingOptions":["\ud83d","AUCTION"]}]}
+            """) };
+        var listing = Assert.Single((await f.Client.SearchAsync(Fake.Credentials, Search("a"), Token)).Results);
+        Assert.Equal("Whole", listing.Title); Assert.Null(listing.Condition); Assert.Equal(["AUCTION"], listing.Buying!);
     }
 
     [Fact]

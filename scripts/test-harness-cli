@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# Tests of the single-machine command (deploy/k3s/harness): what it must never lose or leave stopped when a step fails.
+# Each case sources the script into its own shell with its own state directories and replaces the commands that reach the
+# machine or the cluster. Needs bash and coreutils only.
+set -Eeuo pipefail
+shopt -s inherit_errexit
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
+readonly OLD=aaaaaaaaaaaa NEW=bbbbbbbbbbbb
+failed=0
+
+expect() { # description, then a command that must succeed
+  if "${@:2}"; then return; fi
+  printf 'FAIL %s: %s\n' "$case_name" "$1" >&2; exit 1
+}
+refute() { ! "$@"; }
+said() { grep -qF -- "$1" "$HARNESS_LIB/output"; }
+called() { grep -qF -- "$1" "$HARNESS_LIB/calls"; }
+
+# Runs one command of the script the way main does: errexit on, its exit status recorded.
+attempt() { local status=0; set +e; ( set -e; "$@" ) >"$HARNESS_LIB/output" 2>&1; status=$?; set -e; printf -v result %s "$status"; }
+
+installed() { # an installation of $OLD, with $1 backups
+  mkdir -p "$RELEASES/$OLD/k3s" "$RELEASES/$NEW/k3s"
+  touch "$RELEASES/$OLD/rendered.yaml" "$RELEASES/$NEW/rendered.yaml"
+  ln -s "$RELEASES/$OLD" "$RELEASES/current"
+  site_set HOSTNAME box.local
+  local day
+  for day in $(seq "$1"); do
+    mkdir -p "$BACKUPS/2026010${day}T000000Z-manual"
+    printf dump >"$BACKUPS/2026010${day}T000000Z-manual/harness.dump"
+    printf '{"items":[]}' >"$BACKUPS/2026010${day}T000000Z-manual/secrets.json"
+    printf '%s\n' "$OLD" >"$BACKUPS/2026010${day}T000000Z-manual/RELEASE"
+    printf 'HOSTNAME=box.local\n' >"$BACKUPS/2026010${day}T000000Z-manual/site.env"
+  done
+}
+
+fakes() {
+  require_root() { :; }
+  lock() { :; }
+  converge_platform() { :; }
+  pull_images() { :; }
+  prepare_host_paths() { :; }
+  render() { :; }
+  handoff() { :; }
+  configure_https() { echo configure_https >>"$HARNESS_LIB/calls"; }
+  fetch_release() { printf '%s' "$NEW"; }
+  hostname() { echo box; }
+  install() { if [[ ${*: -1} == /usr/local/bin/harness ]]; then return 0; fi; command install "$@"; }
+  # The cluster. $refuse names the call that fails.
+  kc() {
+    printf '%s\n' "$*" >>"$HARNESS_LIB/calls"
+    if [[ -n ${refuse:-} && "$*" == *"$refuse"* ]]; then echo "refused: $*" >&2; return 1; fi
+    case "$*" in
+      *pg_dump*) printf dump ;;
+      *'get secrets -o json'*) printf '{"items":[]}' ;;
+      *'get secret harness-postgres-'*) printf login | base64 ;;
+      *' -f -'|*'exec -i '*) cat >/dev/null ;;
+    esac
+  }
+}
+
+test_case() { # name function
+  case_name=$1
+  local status=0
+  export HARNESS_ETC=$work/$2/etc HARNESS_LIB=$work/$2/lib
+  mkdir -p "$HARNESS_ETC" "$HARNESS_LIB"; : >"$HARNESS_LIB/calls"
+  set +e
+  ( set -e; # shellcheck source=deploy/k3s/harness
+    source "$root/deploy/k3s/harness"; trap - EXIT; fakes; "$2" )
+  status=$?
+  set -e
+  if (( status )); then failed=1; printf 'not ok %s\n' "$1"; else printf 'ok %s\n' "$1"; fi
+}
+
+restoring_the_oldest_backup() {
+  installed 7
+  local oldest=$BACKUPS/20260101T000000Z-manual
+  # A path other than the one the command lists it under.
+  attempt cmd_restore "$BACKUPS/../backups/20260101T000000Z-manual/"
+  expect "the restore succeeds: $(cat "$HARNESS_LIB/output")" test "$result" = 0
+  expect "the restored backup is still there" test -f "$oldest/harness.dump"
+  expect "the current state was backed up" test -d "$(compgen -G "$BACKUPS/*-before-restore")"
+  expect "the database was restored" called 'pg_restore'
+  expect "the host name is unchanged" refute called configure_https
+  attempt backup manual
+  expect "an ordinary backup prunes to the newest seven" test "$(list_backups | wc -l)" = 7
+}
+
+restoring_onto_another_name() {
+  installed 1
+  site_set HOSTNAME other.local
+  attempt cmd_restore "$BACKUPS/20260101T000000Z-manual"
+  expect "the restore succeeds: $(cat "$HARNESS_LIB/output")" test "$result" = 0
+  expect "HTTPS follows this machine's name" called configure_https
+}
+
+a_failed_backup_before_an_upgrade() {
+  installed 1
+  refuse=pg_dump
+  attempt cmd_upgrade
+  expect "the upgrade fails" test "$result" != 0
+  expect "the server is started again" test "$(grep -o 'replicas=.' "$HARNESS_LIB/calls" | tail -n 1)" = replicas=1
+  expect "it says so" said 'nothing was changed'
+  expect "the release stays" test "$(current_release)" = "$OLD"
+  expect "nothing was applied" refute called 'apply'
+}
+
+an_upgrade() {
+  installed 1
+  attempt cmd_upgrade
+  expect "the upgrade succeeds: $(cat "$HARNESS_LIB/output")" test "$result" = 0
+  expect "the new release is live" test "$(current_release)" = "$NEW"
+  expect "only the release starts the server" test "$(grep -o 'replicas=.' "$HARNESS_LIB/calls" | tail -n 1)" = replicas=0
+  attempt cmd_upgrade "$OLD"
+  expect "a release without --to is refused, not read as stable" said 'unknown option'
+}
+
+a_backup_without_the_keys() {
+  installed 1
+  refuse='get secrets'
+  # As uninstall asks: in a condition, where errexit is off.
+  if (backup before-uninstall) >/dev/null 2>&1; then expect "a backup without the keys fails" false; fi
+  expect "it does not count as a backup" test "$(list_backups | wc -l)" = 1
+  refuse=''
+  attempt backup manual
+  expect "the next backup succeeds" test "$result" = 0
+  expect "and removes the partial one" refute compgen -G "$BACKUPS/*.partial"
+}
+
+a_repair_that_cannot_apply() {
+  installed 0
+  refuse='apply'
+  if apply_release "$NEW" 2>/dev/null; then expect "a failed apply is reported" false; fi
+  expect "the release stays" test "$(current_release)" = "$OLD"
+}
+
+the_registry_named_at_install() {
+  site_set REGISTRY registry.example/fork
+  expect "a later command keeps it" test "$(env -u HARNESS_REGISTRY bash -c 'source "$1"; echo "$REGISTRY"' _ "$root/deploy/k3s/harness")" = registry.example/fork
+  expect "the environment still wins" test "$(HARNESS_REGISTRY=registry.example/other bash -c 'source "$1"; echo "$REGISTRY"' _ "$root/deploy/k3s/harness")" = registry.example/other
+}
+
+installing_another_release_over_one() {
+  installed 1
+  attempt cmd_install --version "$NEW" --yes
+  expect "it refuses" test "$result" != 0
+  expect "it names the command that backs up first" said "upgrade --to $NEW"
+}
+
+names_on_the_network() {
+  systemd-escape() { printf '%s\n' "${1//-/\\x2d}"; }
+  systemctl() {
+    printf 'systemctl %s\n' "$*" >>"$HARNESS_LIB/calls"
+    if [[ $1 == list-units ]]; then
+      printf '%s loaded active running Announce\n' 'harness-mdns@companion.old\x2dname.local.service' 'harness-mdns@companion.box.local.service'
+    fi
+  }
+  site_set HOSTNAME box.local
+  expect "the machine's own name is avahi's" test "$(mdns_units)" = 'harness-mdns@companion.box.local.service'
+  site_set HOSTNAME my-ai.local
+  expect "another name is announced too" test "$(mdns_units)" = 'harness-mdns@companion.my\x2dai.local.service
+harness-mdns@my\x2dai.local.service'
+  site_set HOSTNAME ai.example.org
+  expect "a DNS name is not" test -z "$(mdns_units)"
+  retire_mdns 'harness-mdns@companion.box.local.service'
+  expect "an earlier name stops" called 'disable -q --now harness-mdns@companion.old\x2dname.local.service'
+  expect "the current one does not" refute called 'disable -q --now harness-mdns@companion.box.local.service'
+}
+
+test_case 'restoring the oldest backup keeps it' restoring_the_oldest_backup
+test_case 'a restore onto a machine of another name sets up HTTPS for it' restoring_onto_another_name
+test_case 'a failed backup before an upgrade leaves the server running' a_failed_backup_before_an_upgrade
+test_case 'an upgrade backs up, applies and moves on' an_upgrade
+test_case 'a backup without the keys fails and is not kept' a_backup_without_the_keys
+test_case 'a repair that cannot apply is not reported as done' a_repair_that_cannot_apply
+test_case 'the registry named at install is kept' the_registry_named_at_install
+test_case 'install does not move an installed release' installing_another_release_over_one
+test_case 'names announced on the network follow the host name' names_on_the_network
+exit "$failed"

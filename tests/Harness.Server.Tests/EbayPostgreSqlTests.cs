@@ -166,6 +166,17 @@ public sealed class EbaySettingsPostgreSqlTests
         instance.Fake.Clock.Advance(EbayClient.DefaultRateLimitWait + TimeSpan.FromSeconds(1));
         instance.Fake.SearchResponse = _ => new(HttpStatusCode.OK) { Content = new StringContent("""{"total":0}""", Encoding.UTF8, "application/json") };
         Assert.Contains("\"total\":0", await instance.Service.ExecuteAsync(new("camera"), Token), StringComparison.Ordinal);
+        // Another keyset saved while a request with the old one is under way does not inherit that request's refusal.
+        var before = await instance.Service.SettingsAsync(Token);
+        instance.Fake.SearchResponse = _ =>
+        {
+            instance.Service.UpdateAsync(instance.Owner.Id, new(before.Settings.Revision, true, "EBAY_US", "replace", "Other-Client-Id", EbayTests.Fake.Secret), Token)
+                .GetAwaiter().GetResult();
+            return new(HttpStatusCode.TooManyRequests) { Content = new StringContent("{}", Encoding.UTF8, "application/json") };
+        };
+        Assert.Equal("rate_limited", (await Assert.ThrowsAsync<EbayException>(() => instance.Service.ExecuteAsync(new("camera"), Token))).Code);
+        instance.Fake.SearchResponse = _ => new(HttpStatusCode.OK) { Content = new StringContent("""{"total":0}""", Encoding.UTF8, "application/json") };
+        Assert.Contains("\"total\":0", await instance.Service.ExecuteAsync(new("camera"), Token), StringComparison.Ordinal);
         // A refused item says nothing about the keyset: the status stays available.
         instance.Fake.ItemResponse = _ => new(HttpStatusCode.NotFound) { Content = new StringContent("{}", Encoding.UTF8, "application/json") };
         Assert.Equal("not_found", (await Assert.ThrowsAsync<EbayException>(() => instance.Service.ExecuteAsync(new(null, "v1|1|0"), Token))).Code);

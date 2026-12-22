@@ -1,9 +1,10 @@
 name: Release images
 
-# Every push to master publishes that commit's five images under its release tag (the commit's first 12 characters),
-# so `sudo harness upgrade --to <release>` can install it. Nobody receives it until `stable` moves: publishing a
-# GitHub Release (not a pre-release) builds the release's commit and moves `stable`, which `harness install` and
-# `harness upgrade` follow. Run it by hand from the Actions tab for any commit, optionally moving `stable`.
+# Every push to master that changes more than documentation publishes that commit's five images under its release tag
+# (the commit's first 12 characters), so `sudo harness upgrade --to <release>` can install it. Nobody receives it until
+# `stable` moves: publishing a GitHub Release (not a pre-release) builds the release's commit and moves `stable`, which
+# `harness install` and `harness upgrade` follow. Run it by hand from the Actions tab for any commit, optionally moving
+# `stable`.
 on:
   push:
     branches: [master]
@@ -23,10 +24,12 @@ on:
 permissions:
   contents: read
 
-# One release at a time, none cancelled: a later push waits rather than abandoning a half-pushed release.
+# One release at a time, none cancelled: a later push waits rather than abandoning a half-pushed release. Without
+# `queue: max` GitHub keeps only the newest waiting run: a push would cancel the waiting run that moves `stable`.
 concurrency:
   group: release-images
   cancel-in-progress: false
+  queue: max
 
 jobs:
   images:

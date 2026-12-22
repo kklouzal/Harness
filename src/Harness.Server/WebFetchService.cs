@@ -147,7 +147,9 @@ internal sealed class WebFetchService : IDisposable
             {
                 if (response.Headers.Location is not { } location)
                     throw new WebFetchException("redirect_rejected", "The server sent a redirect without a Location. No page was obtained.", status);
-                var next = location.IsAbsoluteUri ? location : new Uri(current, location);
+                // A relative Location can be one that no URL results from, such as "//[".
+                if (!Uri.TryCreate(current, location, out var next))
+                    throw new WebFetchException("redirect_rejected", "The server redirected to a malformed URL. No page was obtained.", status);
                 if (!WebFetchTool.TryParseUrl(next.AbsoluteUri, out var validated, out var reason))
                     throw new WebFetchException("redirect_rejected", $"The server redirected to a URL web_fetch does not follow: {reason}.", status);
                 if (hop == MaximumRedirects)
@@ -254,7 +256,14 @@ internal sealed class WebFetchService : IDisposable
         var buffer = new byte[16_384];
         while (true)
         {
-            var read = await stream.ReadAsync(buffer, token);
+            int read;
+            try { read = await stream.ReadAsync(buffer, token); }
+            // How the decompression streams report a body that is not what its Content-Encoding says; neither is an IOException.
+            catch (Exception failure) when (failure is InvalidDataException or InvalidOperationException)
+            {
+                throw new WebFetchException("transport_failed",
+                    "The server's compressed response could not be decoded. No usable page was obtained; retry later or read it with playwright_page.");
+            }
             if (read == 0) return (body.ToArray(), false);
             var room = MaximumDownloadBytes - (int)body.Length;
             body.Write(buffer, 0, Math.Min(room, read));
@@ -263,7 +272,8 @@ internal sealed class WebFetchService : IDisposable
     }
 
     // BOM, then the HTTP charset, then (for HTML) a <meta> charset in the first KiB,
-    // else UTF-8. WHATWG treats latin1/ASCII labels as windows-1252.
+    // else UTF-8. WHATWG treats latin1/ASCII labels as windows-1252, and a <meta> that names
+    // UTF-16 as UTF-8: a page whose <meta> can be read as ASCII is not UTF-16.
     internal static string Decode(byte[] bytes, string? charset, bool html)
     {
         if (bytes.AsSpan().StartsWith(Encoding.UTF8.Preamble)) return Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3);
@@ -272,7 +282,7 @@ internal sealed class WebFetchService : IDisposable
         var label = charset?.Trim().Trim('"', '\'');
         if (string.IsNullOrEmpty(label) && html
             && MetaCharset.Match(Encoding.Latin1.GetString(bytes, 0, Math.Min(bytes.Length, 1024))) is { Success: true } meta)
-            label = meta.Groups[1].Value;
+            label = EncodingFor(meta.Groups[1].Value) is { CodePage: 1200 or 1201 or 12000 or 12001 } ? null : meta.Groups[1].Value;
         return (EncodingFor(label) ?? Encoding.UTF8).GetString(bytes);
     }
 

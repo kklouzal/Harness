@@ -183,20 +183,14 @@ internal sealed class KubernetesApiClient : IDisposable
 
     private HttpClient CreateClient()
     {
-        var trustedCa = X509Certificate2.CreateFromPem(File.ReadAllText(_caCertificatePath));
+        var trusted = new X509Certificate2Collection();
+        trusted.ImportFromPem(File.ReadAllText(_caCertificatePath));
         var handler = new SocketsHttpHandler();
-        handler.SslOptions.RemoteCertificateValidationCallback = (_, certificate, _, errors) =>
-        {
-            if (certificate is null
-                || errors.HasFlag(SslPolicyErrors.RemoteCertificateNameMismatch)
-                || errors.HasFlag(SslPolicyErrors.RemoteCertificateNotAvailable)) return false;
-            using var presented = new X509Certificate2(certificate);
-            using var chain = new X509Chain();
-            chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
-            chain.ChainPolicy.CustomTrustStore.Add(trustedCa);
-            chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
-            return chain.Build(presented);
-        };
+        handler.SslOptions.RemoteCertificateValidationCallback = (_, certificate, presented, errors) =>
+            certificate is not null
+            && !errors.HasFlag(SslPolicyErrors.RemoteCertificateNameMismatch)
+            && !errors.HasFlag(SslPolicyErrors.RemoteCertificateNotAvailable)
+            && IsTrusted(certificate, presented?.ChainPolicy.ExtraStore, trusted);
         return new HttpClient(handler, disposeHandler: true)
         {
             BaseAddress = _baseUrl,
@@ -206,6 +200,19 @@ internal sealed class KubernetesApiClient : IDisposable
             // the stream wrapper as defense against alternate/internal content sources.
             MaxResponseContentBufferSize = MaxApiResponseBytes
         };
+    }
+
+    // ca.crt is a bundle: a cluster whose CA is being rotated lists the old and the new root, and one with its own
+    // intermediate CA lists that before its root. The server may also send intermediates with its certificate.
+    internal static bool IsTrusted(X509Certificate certificate, X509Certificate2Collection? intermediates, X509Certificate2Collection trusted)
+    {
+        using var presented = new X509Certificate2(certificate);
+        using var chain = new X509Chain();
+        chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
+        chain.ChainPolicy.CustomTrustStore.AddRange(trusted);
+        if (intermediates is not null) chain.ChainPolicy.ExtraStore.AddRange(intermediates);
+        chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+        return chain.Build(presented);
     }
 
     public void Dispose()

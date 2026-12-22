@@ -16,7 +16,7 @@
 | `web/` | React/Vite client and frontend tests. |
 | `tests/` | Deterministic, HTTP, provider, database and execution regression fixtures. |
 | `scripts/` | Checked-in native/UI/test-database helpers. |
-| `deploy/` | Compose initialization and site-specific Kubernetes resources/runbook. |
+| `deploy/` | The web container's NGINX configuration, Compose initialization, the single-machine `harness` command and its overlay, and the Kubernetes base, components, site and runbook. |
 | `docs/` | Maintained guides and route/configuration references. |
 
 Keep the modular monolith. Consolidate concrete identical policies, not merely similar-looking code with different scope, locks, lifetime, credential or failure semantics. Do not edit third-party packages or delete sparse-reference native/ABI members without verifying their external contract. Runtime providers receive compact component instructions and source data, not the documentation corpus.
@@ -109,6 +109,8 @@ node scripts/test-web-compression.mjs
 node scripts/test-web-proxy-key.mjs
 node scripts/test-companion-proxy.mjs
 node scripts/generate-companion-protocol.mjs --check
+bash scripts/check-deploy-render
+bash scripts/test-harness-cli
 (cd web && npm ci && npm test && npm run build)
 (cd src/Harness.CloakAdapter && npm ci && npm test)
 python3 -m unittest discover -s src/Harness.EsphomeAdapter -v
@@ -134,6 +136,8 @@ stack refuses to start without it.
 `scripts/test-companion-proxy.mjs` needs a local Docker engine and OpenSSL. It runs the checked-in companion proxy configuration, key script and certificate watcher in the pinned `nginx:1.31.8-alpine` image, read-only and unprivileged like the Deployment, and the web configuration's TLS listener beside it. It verifies rejected handshakes before a certificate exists, optional client verification, replaced identity headers, a real WebSocket exchanging frames across `nginx -s reload`, a certificate renewal and a bad bundle, and the cross-certificate in the served chain. Missing Docker is a failed prerequisite.
 
 `scripts/test-admission-policy [OVERLAY]` checks the owner-Pod admission policy in `deploy/kubernetes/base/execution.yaml`, as the home site (or the given overlay) renders it, before a release applies it (it is `failurePolicy: Fail`, so a mistake stops every owner Pod). It needs Docker, kubectl, jq, OpenSSL and the .NET SDK, and starts disposable etcd, kube-apiserver and kube-controller-manager containers (default v1.36.6, `HARNESS_ADMISSION_KUBERNETES_VERSION`). The policy must type-check with no warnings, the server's real owner and sign-in templates (written by the opt-in `OwnerRuntimeBoundaryTests.WritesPodTemplatesForTheAdmissionCheck`, with the images, node and host roots the policy pins) must be admitted, and a fixed list of variants must be denied. Run it after any change to the policy or to `OwnerPodTemplate`. `scripts/check-deploy-render [OVERLAY...]` renders every site overlay (`deploy/kubernetes/sites/*`) and fails on an unreplaced `SITE-VALUE-REQUIRED` or, outside `sites/home`, on any home-cluster value; run it after any manifest or `site.env` change.
+
+`scripts/test-harness-cli` runs the backup, restore, upgrade, repair and naming steps of the single-machine command (`deploy/k3s/harness`) with the machine and the cluster replaced by shell functions: a failed step must not lose a backup, leave the server stopped or be reported as done. It needs only bash and coreutils, and installs nothing.
 
 The server's companion stages build with `docker build --target companion-payloads -f src/Harness.Server/Dockerfile .`.
 

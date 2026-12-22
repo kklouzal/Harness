@@ -166,10 +166,9 @@ internal sealed class EbayClient : IDisposable
         }
         using var document = await ReadJsonAsync(response, MaximumTokenResponseBytes, cancellationToken);
         var root = document.RootElement;
-        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("access_token", out var accessToken) || accessToken.ValueKind != JsonValueKind.String
-            || !root.TryGetProperty("expires_in", out var expiresIn) || !expiresIn.TryGetInt32(out var seconds) || seconds is < 60 or > 7 * 86400)
+        if (root.ValueKind != JsonValueKind.Object || EbayResults.Raw(root, "access_token") is not { } value
+            || !root.TryGetProperty("expires_in", out var expiresIn) || expiresIn.ValueKind != JsonValueKind.Number || !expiresIn.TryGetInt32(out var seconds) || seconds is < 60 or > 7 * 86400)
             throw EbayResults.Protocol();
-        var value = accessToken.GetString()!;
         if (value.Length is 0 or > MaximumTokenBytes || value.Any(character => character is < '!' or > '~')) throw EbayResults.Protocol();
         // Replaced RefreshMargin before expiry (or at half its life for an unusually short token), measured from receipt.
         var lifetime = TimeSpan.FromSeconds(seconds);
@@ -182,8 +181,8 @@ internal sealed class EbayClient : IDisposable
         try
         {
             using var document = await ReadJsonAsync(response, MaximumTokenResponseBytes, cancellationToken);
-            return document.RootElement.ValueKind == JsonValueKind.Object && document.RootElement.TryGetProperty("error", out var error)
-                && error.ValueKind == JsonValueKind.String && error.GetString() is { Length: <= 64 } code ? code : null;
+            return document.RootElement.ValueKind == JsonValueKind.Object && EbayResults.Raw(document.RootElement, "error") is { Length: <= 64 } code
+                ? code : null;
         }
         catch (EbayException) { return null; }
     }
@@ -217,7 +216,7 @@ internal sealed class EbayClient : IDisposable
             using var document = await ReadJsonAsync(response, 64 * 1024, cancellationToken);
             return document.RootElement.ValueKind == JsonValueKind.Object && document.RootElement.TryGetProperty("errors", out var errors)
                 && errors.ValueKind == JsonValueKind.Array && errors.GetArrayLength() > 0 && errors[0].ValueKind == JsonValueKind.Object
-                && errors[0].TryGetProperty("errorId", out var id) && id.TryGetInt32(out var number) && number is > 0 and < 1_000_000 ? number : null;
+                && errors[0].TryGetProperty("errorId", out var id) && id.ValueKind == JsonValueKind.Number && id.TryGetInt32(out var number) && number is > 0 and < 1_000_000 ? number : null;
         }
         catch (EbayException) { return null; }
     }
@@ -246,7 +245,8 @@ internal sealed class EbayClient : IDisposable
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
         await using var bounded = new BoundedReadStream(stream, maximumBytes, TooLarge, leaveOpen: true);
         try { return await JsonDocument.ParseAsync(bounded, new JsonDocumentOptions { MaxDepth = 32 }, cancellationToken); }
-        catch (JsonException) { throw EbayResults.Protocol(); }
+        // InvalidData and InvalidOperation: a body that is not what its Content-Encoding says.
+        catch (Exception failure) when (failure is JsonException or InvalidDataException or InvalidOperationException) { throw EbayResults.Protocol(); }
     }
 
     private static EbayException TooLarge() => new("response_too_large", "eBay's response exceeded Harness's size limit. No listings were obtained.");

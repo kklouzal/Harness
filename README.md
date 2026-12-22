@@ -159,7 +159,7 @@ dotnet test --solution Harness.slnx            # database tests need an isolated
 node scripts/gates.mjs --db local              # the full verification gate used for every release
 ```
 
-Container images are built from a clean `git archive` by [`scripts/release-images`](scripts/release-images), which the [Release images](.github/workflows/release-images.yml) workflow runs for every push to master; publishing a GitHub Release moves `stable` to it. [Development](docs/development.md) covers the repository layout, test isolation and the complete verification procedure.
+Container images are built from a clean `git archive` by [`scripts/release-images`](scripts/release-images), which the [Release images](.github/workflows/release-images.yml) workflow runs for every push to master that changes more than documentation; publishing a GitHub Release moves `stable` to it. [Development](docs/development.md) covers the repository layout, test isolation and the complete verification procedure.
 
 ## Contributing
 
