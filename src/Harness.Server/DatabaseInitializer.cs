@@ -1193,9 +1193,10 @@ internal sealed class DatabaseInitializer(
             WHERE role IN ('user','assistant');
 
         ALTER TABLE conversations ADD COLUMN IF NOT EXISTS goal_evidence_fence timestamptz;
-        UPDATE conversations c SET goal_evidence_fence=(SELECT max((gl.observation_cursor->>'At')::timestamptz)
-            FROM conversation_goal_ledger_updates gl WHERE gl.conversation_id=c.id)
-            WHERE goal_evidence_fence IS NULL;
+        UPDATE conversations c SET goal_evidence_fence=observed.at
+            FROM (SELECT gl.conversation_id, max((gl.observation_cursor->>'At')::timestamptz) AS at
+                FROM conversation_goal_ledger_updates gl GROUP BY gl.conversation_id) observed
+            WHERE observed.conversation_id=c.id AND observed.at IS NOT NULL AND c.goal_evidence_fence IS NULL;
         CREATE OR REPLACE FUNCTION goal_ledger_evidence_timestamp(
             owner_id uuid, target_conversation_id uuid, candidate timestamp with time zone)
         RETURNS timestamp with time zone LANGUAGE plpgsql AS $$

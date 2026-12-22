@@ -120,8 +120,10 @@ public sealed class HttpsAutomationTests
     [InlineData("127.0.0.1")]
     [InlineData("bad_label.example")]
     [InlineData("-bad.example")]
-    public void HostnamesRejectNonDnsAndAmbiguousInput(string input) =>
-        Assert.Throws<ArgumentException>(() => KubernetesHttpsAutomation.NormalizeHostname(input));
+    [InlineData(null)]
+    public void HostnamesRejectNonDnsAndAmbiguousInput(string? input) =>
+        // The Settings page shows this sentence as it is: no "(Parameter 'hostname')" after it.
+        Assert.EndsWith(".", Assert.Throws<ArgumentException>(() => KubernetesHttpsAutomation.NormalizeHostname(input)).Message, StringComparison.Ordinal);
 
     [Fact]
     public void KubernetesResourcesUseStableNamesDurationsAndTrustChain()

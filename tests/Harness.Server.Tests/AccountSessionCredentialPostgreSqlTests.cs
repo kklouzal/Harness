@@ -288,10 +288,67 @@ public sealed partial class AccountSessionPostgreSqlTests
                 Assert.Equal(HttpStatusCode.BadRequest, locked.StatusCode);
                 Assert.Equal("locked_out", await CodeAsync(locked));
             }
+            // The confirmation before a sensitive change says so too, rather than that the right password is wrong.
+            using (var locked = await browser.SendAsync(HttpMethod.Post, "/api/auth/reauthenticate", new { password = Password }))
+            {
+                Assert.Equal(HttpStatusCode.BadRequest, locked.StatusCode);
+                Assert.Equal("locked_out", await CodeAsync(locked));
+            }
             Assert.IsType<DateTime>(await ScalarAsync(fixture.ConnectionString, "SELECT lockout_end FROM user_credentials WHERE user_id=@id", id));
             // Unchanged, and locked like any login.
             using var login = await fixture.Factory.NewBrowser().LoginAsync(username, Password);
             Assert.Equal(HttpStatusCode.Unauthorized, login.StatusCode);
+        }
+
+        // A request stopped by the end of its session is answered as every later one will be, not as a server error. A recheck that
+        // could not reach the database stops requests too; that session goes on, so its page must not be told to sign in again,
+        // also while the database still refuses to say.
+        [PostgreSqlTheory]
+        [InlineData(true, true)]
+        [InlineData(false, true)]
+        [InlineData(false, false)]
+        public async Task ARequestStoppedByItsSessionsAuthoritySaysWhetherTheSessionEnded(bool ended, bool readable)
+        {
+            await using var schema = new PrivatePostgresSchema();
+            await schema.InitializeAsync();
+            await TestDatabase.EnsureMigratedAsync(PostgresTestSupport.Configuration(schema.ConnectionString, "unused", "unused"));
+            await using var fixture = new Fixture { ConnectionString = schema.ConnectionString, Factory = new RealSessionFactory(schema.ConnectionString) };
+            var (id, username) = await fixture.AccountAsync();
+            using var browser = await fixture.LoggedInAsync(username);
+            var session = Guid.Parse(browser.Context!);
+            await using var holder = new NpgsqlConnection(fixture.ConnectionString);
+            await holder.OpenAsync();
+            await using var transaction = await holder.BeginTransactionAsync();
+            await using (var hold = new NpgsqlCommand("SELECT 1 FROM user_sessions WHERE id=@id FOR UPDATE", holder, transaction))
+            {
+                hold.Parameters.AddWithValue("id", session);
+                Assert.Equal(1, await hold.ExecuteScalarAsync());
+            }
+            var request = browser.SendAsync(HttpMethod.Post, "/api/auth/activity");
+            await using (var blocked = new NpgsqlCommand(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid<>pg_backend_pid() AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))", holder, transaction))
+                for (var attempt = 0; attempt < 500 && !(bool)(await blocked.ExecuteScalarAsync())!; attempt++) await Task.Delay(10);
+            if (ended)
+                await ScalarAsync(fixture.ConnectionString, "UPDATE users SET authorization_revision=authorization_revision+1 WHERE id=@id RETURNING id", id);
+            if (!readable) await ExecuteAsync($"REVOKE SELECT ON user_sessions FROM {PrivatePostgresSchema.RuntimeRole}");
+            fixture.Factory.Services.GetRequiredService<AccountAuthorityRegistry>().InvalidateSession(session);
+            using (var stopped = await request)
+            {
+                Assert.Equal(ended ? HttpStatusCode.Unauthorized : HttpStatusCode.ServiceUnavailable, stopped.StatusCode);
+                Assert.NotEmpty((await stopped.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error").GetString()!);
+            }
+            await transaction.RollbackAsync();
+            if (!readable) await ExecuteAsync($"GRANT SELECT ON user_sessions TO {PrivatePostgresSchema.RuntimeRole}");
+            using var next = await browser.SendAsync(HttpMethod.Get, "/api/me");
+            Assert.Equal(ended ? HttpStatusCode.Unauthorized : HttpStatusCode.OK, next.StatusCode);
+
+            async Task ExecuteAsync(string sql)
+            {
+                await using var connection = new NpgsqlConnection(schema.ConnectionString);
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand(sql, connection);
+                await command.ExecuteNonQueryAsync();
+            }
         }
 
         // A failed login's update must not write back what it read: an operator recovery or an address change committing while it

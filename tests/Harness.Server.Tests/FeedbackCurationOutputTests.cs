@@ -70,6 +70,9 @@ public sealed class FeedbackCurationOutputTests
         Assert.Contains("not valid JSON", Assert.Throws<FeedbackCurationOutput.Rejected>(() =>
             FeedbackCurationOutput.ParseAnalysis("{not json", Knowledge())).Message, StringComparison.Ordinal);
         Assert.Throws<FeedbackCurationOutput.Rejected>(() => FeedbackCurationOutput.ParseAnalysis("[]", Knowledge()));
+        // Valid JSON the result cannot hold goes back to the model too: a repeated field, half a surrogate pair.
+        foreach (var json in new[] { Analysis().ToJsonString().Insert(1, "\"reply\":\"Again.\","), """{"reply":"\ud83d"}""", """{"\ud83d":1}""" })
+            Assert.Throws<FeedbackCurationOutput.Rejected>(() => FeedbackCurationOutput.ParseAnalysis(json, Knowledge()));
 
         var bad = Analysis();
         bad["verdict"] = "approve";

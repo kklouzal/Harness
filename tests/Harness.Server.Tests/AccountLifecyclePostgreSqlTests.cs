@@ -1131,6 +1131,48 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
         }
     }
 
+    // An Administrator's topic change writes the topic, then its submissions; the purge deletes the submissions, then writes
+    // their topics. The purge waits for the change before it holds any row, or one of them is a deadlock victim.
+    [PostgreSqlFact]
+    public async Task APurgeWaitsForAFeedbackTopicChangeBeforeItHoldsARow()
+    {
+        await using var rig = await StartAsync();
+        var (targetId, _) = await rig.AccountAsync();
+        var (feedback, topic) = (Guid.NewGuid(), Guid.NewGuid());
+        await rig.ExecAsync("""
+            INSERT INTO feedback (id, owner_user_id, category, body, review_state, admin_direction) VALUES (@feedback, @id, 'bug', 'A report.', 'ready', 'Go');
+            INSERT INTO feedback_topics (id) VALUES (@topic);
+            INSERT INTO feedback_topic_versions (topic_id, version, content, member_ids, origin)
+                VALUES (@topic, 1, '{"title":"A topic","description":"A report.","findings":[]}', ARRAY[@feedback], 'created');
+            INSERT INTO feedback_topic_members (feedback_id, topic_id) VALUES (@feedback, @topic);
+            UPDATE users SET state='deleting' WHERE id=@id;
+            INSERT INTO account_lifecycle_settlements (user_id, kind, phase, settled_at) VALUES (@id, 'delete', 'purging', clock_timestamp());
+            """, ("id", targetId), ("feedback", feedback), ("topic", topic));
+        await using (var change = new NpgsqlConnection(rig.Cs))
+        {
+            await change.OpenAsync(Token);
+            await using var transaction = await change.BeginTransactionAsync(Token);
+            async Task ChangeAsync(string sql)
+            {
+                await using var command = new NpgsqlCommand(sql, change, transaction);
+                command.Parameters.AddWithValue("key", FeedbackCurationStore.TopicLockKey);
+                command.Parameters.AddWithValue("topic", topic);
+                command.Parameters.AddWithValue("feedback", feedback);
+                await command.ExecuteNonQueryAsync(Token);
+            }
+            await ChangeAsync("SELECT pg_advisory_xact_lock(@key)");
+            await ChangeAsync("UPDATE feedback_topics SET status='planned', revision=revision+1 WHERE id=@topic");
+            var purging = Task.Run(rig.PassAsync, Token);
+            await WaitUntilBlockedByAsync(rig.Cs, [change.ProcessID], Token);
+            await ChangeAsync("UPDATE feedback SET resolution='planned', revision=revision+1 WHERE id=@feedback");
+            await transaction.CommitAsync(Token);
+            Assert.Equal(1, await purging.WaitAsync(TimeSpan.FromSeconds(60), Token));
+        }
+        Assert.Equal("completed", await rig.ScalarAsync<string>("SELECT phase FROM account_lifecycle_settlements WHERE user_id=@id", ("id", targetId)));
+        Assert.True(await rig.ScalarAsync<bool>("SELECT retired_at IS NOT NULL FROM feedback_topics WHERE id=@topic", ("topic", topic)));
+        await rig.ExecAsync("DELETE FROM feedback_topics WHERE id=@topic", ("topic", topic));
+    }
+
     [PostgreSqlFact]
     public async Task AC67_MissingBackingStoreOrALiveMountNeverCountsAsDeleted()
     {

@@ -178,8 +178,9 @@ internal static class FeedbackContract
         if (string.IsNullOrEmpty(json)) return null;
         if (System.Text.Encoding.UTF8.GetByteCount(json) > MaximumContextBytes) throw InvalidContext("is too large");
         JsonNode? parsed;
-        try { parsed = JsonNode.Parse(json, documentOptions: new JsonDocumentOptions { MaxDepth = 4 }); }
-        catch (JsonException) { throw InvalidContext("is not JSON"); }
+        try { parsed = JsonNode.Parse(json, documentOptions: new JsonDocumentOptions { MaxDepth = 4, AllowDuplicateProperties = false }); }
+        // A name that escapes half a surrogate pair is no JSON this can hold either.
+        catch (Exception exception) when (exception is JsonException or InvalidOperationException) { throw InvalidContext("is not JSON"); }
         if (parsed is not JsonObject source) throw InvalidContext("is not an object");
         var context = new JsonObject();
         foreach (var (key, value) in source)
@@ -217,9 +218,16 @@ internal static class FeedbackContract
 
     private static FeedbackValidationException InvalidContext(string reason) => new("invalid_context", $"The diagnostic context {reason}.", "context");
 
+    /// <summary>The node's string, or null when it is no string or escapes half a surrogate pair, which decodes to no text.</summary>
+    internal static string? JsonText(JsonNode? node)
+    {
+        try { return node is JsonValue value && value.TryGetValue<string>(out var text) ? text : null; }
+        catch (InvalidOperationException) { return null; }
+    }
+
     private static string Text(JsonNode? value, string key, int maximum)
     {
-        if (value is not JsonValue text || !text.TryGetValue<string>(out var result)) throw InvalidContext($"{key} is not text");
+        if (JsonText(value) is not { } result) throw InvalidContext($"{key} is not text");
         if (result.Length > maximum || result.Any(char.IsControl)) throw InvalidContext($"{key} is too long or has control characters");
         return result;
     }

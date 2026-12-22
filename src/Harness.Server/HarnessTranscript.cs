@@ -219,13 +219,24 @@ internal static class HarnessToolCatalog
     // a bound voice channel), language tools, then device tools, then ssh, then generate_audio while an audio default is
     // configured, then ebay_search while an eBay keyset is enabled (docs/ebay.md). Node tools also add the node parameters to
     // the node-capable tools (companion specification 17.1); without them the list is unchanged.
-    private static readonly IReadOnlyList<HarnessToolDefinition>[] Conversations =
-        Enumerable.Range(0, 2048).Select(index => Combine((index & 8) != 0, (index & 4) != 0, (index & 2) != 0, (index & 1) != 0,
+    private static readonly IReadOnlyList<HarnessToolDefinition>[] Conversations = Combinations();
+
+    private static IReadOnlyList<HarnessToolDefinition>[] Combinations()
+    {
+        // Half the lists carry node forms of the same few definitions, so each form's schema is made once and shared.
+        var nodeForms = new Dictionary<HarnessToolDefinition, HarnessToolDefinition>(ReferenceEqualityComparer.Instance);
+        HarnessToolDefinition NodeForm(HarnessToolDefinition tool)
+        {
+            if (!nodeForms.TryGetValue(tool, out var form)) nodeForms.Add(tool, form = NodeTools.WithNodeParameters(tool));
+            return form;
+        }
+        return Enumerable.Range(0, 2048).Select(index => Combine(NodeForm, (index & 8) != 0, (index & 4) != 0, (index & 2) != 0, (index & 1) != 0,
             (index & 16) != 0, (index & 32) != 0, (index & 64) != 0, (index & 128) != 0, (index & 256) != 0, (index & 512) != 0,
             (index & 1024) != 0)).ToArray();
+    }
 
-    private static IReadOnlyList<HarnessToolDefinition> Combine(bool child, bool cloak, bool coding, bool language, bool voice, bool nodes,
-        bool ssh, bool audio, bool delegates, bool ownWorktree, bool ebay)
+    private static IReadOnlyList<HarnessToolDefinition> Combine(Func<HarnessToolDefinition, HarnessToolDefinition> nodeForm,
+        bool child, bool cloak, bool coding, bool language, bool voice, bool nodes, bool ssh, bool audio, bool delegates, bool ownWorktree, bool ebay)
     {
         // An agent that owns its worktree (a coding root, or an isolated member) can fork isolated members and merge them:
         // its subagent takes isolation and discard_unmerged, its git tools ref and source. A member sharing its parent's
@@ -241,7 +252,7 @@ internal static class HarnessToolCatalog
             .Concat(cloak && voice ? CloakTools.VoiceDefinitions : [])
             .Concat(language ? LanguageTools.Definitions : []);
         return Array.AsReadOnly((nodes
-            ? tools.Select(NodeTools.WithNodeParameters).Concat(NodeTools.DeviceDefinitions)
+            ? tools.Select(nodeForm).Concat(NodeTools.DeviceDefinitions)
             : tools).Concat(ssh ? [SshTool.ToolDefinition] : []).Concat(audio ? [GenerateAudioTool.ToolDefinition] : [])
             .Concat(ebay ? [EbayTool.ToolDefinition] : []).ToArray());
     }
@@ -952,6 +963,7 @@ internal static class HarnessTranscript
         var replay = HarnessReasoningReplay.Project(durableMessages, durableTools, replayPolicy, candidateUserMessage is not null);
         durableMessages = replay.Messages;
         durableTools = replay.Tools;
+        var messagesById = durableMessages.ToDictionary(message => message.Id);
 
         var aggregateContentBytes = 0;
         AddContextContentBytes(ref aggregateContentBytes, instruction, maximumContentBytes);
@@ -992,6 +1004,8 @@ internal static class HarnessTranscript
                 throw new InvalidOperationException(
                     $"Durable run '{runId}' contains an invalid or repeated run sequence.");
             var createdAt = messages.First(message => message.RunSequence == 0).CreatedAt;
+            // Unique, as checked above: what follows a position is its neighbour here.
+            var messageSequences = messages.Select(message => message.RunSequence!.Value).Order().ToArray();
             foreach (var group in tools.GroupBy(tool => tool.TurnGroupId))
             {
                 var orderedToolSequences = group.Select(tool => tool.RunSequence).Order().ToArray();
@@ -1008,14 +1022,13 @@ internal static class HarnessTranscript
                         $"Durable turn group '{group.Key}' has inconsistent assistant linkage.");
                 }
                 if (assistantIds[0] is Guid assistantId
-                    && durableMessages.Single(message => message.Id == assistantId) is { } assistant
+                    && messagesById[assistantId] is var assistant
                     && (!string.Equals(assistant.Role, "assistant", StringComparison.Ordinal)
                         || assistant.RunId != runId
                         || assistant.RunSequence is not int assistantSequence
                         || assistantSequence > orderedToolSequences[0]
-                        || messages.Any(message => message.Id != assistantId
-                                                   && message.RunSequence > assistantSequence
-                                                   && message.RunSequence <= orderedToolSequences[^1])))
+                        || Array.BinarySearch(messageSequences, assistantSequence) + 1 is var next && next < messageSequences.Length
+                            && messageSequences[next] <= orderedToolSequences[^1]))
                 {
                     throw new InvalidOperationException(
                         $"Durable turn group '{group.Key}' has invalid assistant linkage.");
@@ -1033,7 +1046,7 @@ internal static class HarnessTranscript
                     {
                         var ordered = group.OrderBy(tool => tool.RunSequence).ThenBy(tool => tool.Id).ToArray();
                         var linkedAssistantSequence = ordered[0].AssistantMessageId is Guid assistantId
-                            ? durableMessages.Single(message => message.Id == assistantId).RunSequence
+                            ? messagesById[assistantId].RunSequence
                             : null;
                         return new DurableEntry(
                             linkedAssistantSequence ?? ordered[0].RunSequence,
@@ -1066,17 +1079,12 @@ internal static class HarnessTranscript
 
             var tools = entry.Tools!;
             var assistantId = tools[0].AssistantMessageId;
-            var assistantContent = assistantId.HasValue
-                ? durableMessages.Single(message => message.Id == assistantId.Value).Content
-                : null;
+            var linkedAssistant = assistantId is { } linkedId ? messagesById[linkedId] : null;
+            var assistantContent = linkedAssistant?.Content;
             if (assistantContent is not null)
                 AddContextContentBytes(ref aggregateContentBytes, assistantContent, maximumContentBytes);
-            var assistantReasoning = assistantId.HasValue
-                ? durableMessages.Single(message => message.Id == assistantId.Value).ReasoningContent
-                : tools[0].ReasoningContent;
-            var assistantReasoningSource = assistantId.HasValue
-                ? durableMessages.Single(message => message.Id == assistantId.Value).ReasoningSource
-                : tools[0].ReasoningSource;
+            var assistantReasoning = linkedAssistant is null ? tools[0].ReasoningContent : linkedAssistant.ReasoningContent;
+            var assistantReasoningSource = linkedAssistant is null ? tools[0].ReasoningSource : linkedAssistant.ReasoningSource;
             if (assistantReasoning is not null)
                 AddContextContentBytes(ref aggregateContentBytes, assistantReasoning, maximumContentBytes);
             var replays = tools.Select(tool => ToolCallReplay.Create(

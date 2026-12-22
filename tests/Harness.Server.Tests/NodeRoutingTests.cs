@@ -242,6 +242,9 @@ public sealed class NodeRoutingTests
         var first = HarnessToolCatalog.ForConversation(false, false, nodeTools: true);
         // The list depends on the dimension only: there is no device or online state to pass in.
         Assert.Same(first, HarnessToolCatalog.ForConversation(false, false, nodeTools: true));
+        // A thousand lists carry node forms; each definition's schema is made once for all of them.
+        Assert.Same(first.Single(tool => tool.Name == ExecTool.Name),
+            HarnessToolCatalog.ForConversation(true, true, nodeTools: true).Single(tool => tool.Name == ExecTool.Name));
         Assert.Equal(HarnessToolCatalog.ContinuationFingerprint(provider, "scope", "prompt", first),
             HarnessToolCatalog.ContinuationFingerprint(provider, "scope", "prompt", HarnessToolCatalog.ForConversation(false, false, nodeTools: true)));
         // Gaining the dimension is an owner event, and it does change the fingerprint, once.

@@ -53,6 +53,8 @@ internal sealed class FeedbackCurator(
     internal const int SimilarCandidates = 8;
     internal const int TopicCandidates = 6;
     internal const int EmbeddedCharacters = 2_000;
+    /// <summary>The submissions of a topic a rewrite is shown in full, oldest first.</summary>
+    internal const int MaximumRefreshMembers = 60;
     /// <summary>A screenshot larger than this is not sent (the image bound media_view uses for every model).</summary>
     internal const int MaximumViewedSide = 8_192;
     internal const long MaximumViewedPixels = 16L * 1024 * 1024;
@@ -187,6 +189,8 @@ internal sealed class FeedbackCurator(
         internal string Nonce { get; } = nonce;
         internal FeedbackCurationOutput.Knowledge Knowledge { get; } = knowledge;
         internal int Steps;
+        /// <summary>The load gate is holding this call's next request back.</summary>
+        internal bool Waiting;
         internal long PromptTokens;
         internal long CompletionTokens;
         internal int ToolBytes;
@@ -205,7 +209,6 @@ internal sealed class FeedbackCurator(
     /// <summary>Runs one job to its validated result and writes it. False when the job was withdrawn meanwhile.</summary>
     internal async Task<bool> RunAsync(Guid administrator, ProviderConfig provider, FeedbackCurationJob job, CancellationToken cancellationToken)
     {
-        using var wall = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var budget = job.Kind switch
         {
             "triage" => FeedbackCuratorBudget.Triage,
@@ -214,7 +217,8 @@ internal sealed class FeedbackCurator(
             "refresh" => FeedbackCuratorBudget.Refresh,
             _ => throw new InvalidOperationException("Unknown curation job kind."),
         };
-        wall.CancelAfter(budget.WallTime);
+        using var limit = new CancellationTokenSource(budget.WallTime, clock);
+        using var wall = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, limit.Token);
         var call = new Call(budget, provider, administrator, Convert.ToHexString(RandomNumberGenerator.GetBytes(12)).ToLowerInvariant(),
             new FeedbackCurationOutput.Knowledge(source.Exists));
         try
@@ -264,6 +268,8 @@ internal sealed class FeedbackCurator(
         }
         catch (OperationCanceledException) when (wall.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
+            // Its time went on waiting for a busy server, which is no fault of the job.
+            if (call.Waiting) throw new ProviderLoadDeferredException();
             throw new TimeoutException($"The curator did not finish within its {budget.WallTime.TotalMinutes:0}-minute limit.");
         }
     }
@@ -403,7 +409,7 @@ internal sealed class FeedbackCurator(
         var text = new StringBuilder($"Topic {topic.Id} (status {topic.Status}), current content:\n");
         text.Append(Fence(call.Nonce, "topic", topic.Content.ToJsonString())).Append('\n');
         text.Append($"Its {topic.Members.Count} current submissions:\n");
-        foreach (var member in topic.Members.Take(60))
+        foreach (var member in topic.Members.Take(MaximumRefreshMembers))
         {
             var detail = await store.FeedbackAsync(call.Administrator, member.FeedbackId, cancellationToken);
             text.Append(Fence(call.Nonce, $"feedback {member.FeedbackId}",
@@ -411,10 +417,14 @@ internal sealed class FeedbackCurator(
                 (detail?.Brief.Summary is { } summary ? $"\nAgreed analysis summary: {summary}" : "") +
                 (member.Contribution is { } contribution ? $"\nContributed: {contribution}" : ""))).Append('\n');
         }
+        // The task drops what comes from no listed submission, so those past the bound have to be named as current.
+        if (topic.Members.Count > MaximumRefreshMembers)
+            text.Append("Also current, but not shown here; keep what the topic says from them: ")
+                .AppendJoin(", ", topic.Members.Skip(MaximumRefreshMembers).Select(member => member.FeedbackId)).Append(".\n");
         return text.ToString();
     }
 
-    private static string Clip(string text, int maximum) => text.Length <= maximum ? text : text[..maximum] + "…";
+    private static string Clip(string text, int maximum) => text.Length <= maximum ? text : TextBounds.Truncate(text, maximum) + "…";
 
     // ---- Embeddings --------------------------------------------------------------------------------------------------
 
@@ -505,14 +515,19 @@ internal sealed class FeedbackCurator(
         }
     }
 
-    /// <summary>Waits for the background load gate; a provider that is down defers the whole job instead.</summary>
+    /// <summary>
+    /// Waits for the background load gate. A provider that is down defers the whole job instead, as does a wait that
+    /// outlasts the call's wall time.
+    /// </summary>
     private async Task AdmitAsync(Call call, CancellationToken cancellationToken)
     {
         while (!await loadGate.TryAdmitAsync(call.Provider, BackgroundProviderWorkload.FeedbackCuration, cancellationToken))
         {
             if (outages?.IsDown(call.Provider.Id) == true) throw new ProviderOutageDeferredException();
+            call.Waiting = true;
             await Task.Delay(BackgroundProviderLoadGate.RecheckDelay, clock, cancellationToken);
         }
+        call.Waiting = false;
     }
 
     private async Task<T> LoopAsync<T>(Call call, string task, string context, HarnessToolDefinition submit, Func<string, T> parse, CancellationToken cancellationToken)
@@ -584,17 +599,13 @@ internal sealed class FeedbackCurator(
             }
             messages.Add(HarnessMessage.Assistant(string.IsNullOrWhiteSpace(result.AssistantContent) ? null : result.AssistantContent, result.ToolCalls,
                 replay ? result.ReasoningContent : null));
-            T? submitted = default;
-            var accepted = false;
             foreach (var toolCall in result.ToolCalls)
             {
-                if (toolCall.Name == submit.Name && !accepted && tools.Contains(submit))
+                if (toolCall.Name == submit.Name && tools.Contains(submit))
                 {
                     try
                     {
-                        submitted = parse(toolCall.ArgumentsJson);
-                        accepted = true;
-                        messages.Add(HarnessMessage.ToolResult(toolCall.CallId, ModelInputJson.Serialize(new { status = "accepted" })));
+                        return parse(toolCall.ArgumentsJson);
                     }
                     catch (FeedbackCurationOutput.Rejected rejected)
                     {
@@ -610,7 +621,6 @@ internal sealed class FeedbackCurator(
                 var (content, image) = await ExecuteToolAsync(call, toolCall, tools, cancellationToken);
                 messages.Add(HarnessMessage.ToolResult(toolCall.CallId, content, image));
             }
-            if (accepted) return submitted!;
         }
         throw new FeedbackCuratorException($"The model did not submit a valid result within {call.Budget.Steps} steps.");
     }

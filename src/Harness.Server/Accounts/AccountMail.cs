@@ -24,7 +24,7 @@ internal sealed class AccountMailService(
     private string _connectionString => ConfigurationValue.Required(
         configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
     private readonly Channel<AccountMailMessage> _queue = Channel.CreateBounded<AccountMailMessage>(
-        new BoundedChannelOptions(64) { FullMode = BoundedChannelFullMode.DropWrite, SingleReader = true });
+        new BoundedChannelOptions(64) { FullMode = BoundedChannelFullMode.Wait, SingleReader = true });
 
     internal async Task<bool> IsConfiguredAsync(CancellationToken cancellationToken)
     {
@@ -244,7 +244,8 @@ internal sealed class AccountResetStore(IConfiguration configuration, TimeProvid
             if (await consume.ExecuteNonQueryAsync(cancellationToken) != 1) return false;
         }
         await using (var credentials = new NpgsqlCommand("""
-            UPDATE user_credentials SET password_hash=@password, security_stamp=@next WHERE user_id=@user AND security_stamp=@verified
+            UPDATE user_credentials SET password_hash=@password, security_stamp=@next, access_failed_count=0, lockout_end=NULL
+            WHERE user_id=@user AND security_stamp=@verified
             """, connection, transaction))
         {
             credentials.Parameters.AddWithValue("password", passwordHash);

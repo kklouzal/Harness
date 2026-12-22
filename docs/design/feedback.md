@@ -213,14 +213,16 @@ and the model searches by words.
 `FeedbackCurationWorker` (a hosted service, woken by submissions and actions, else every 30 s) acts as the instance's earliest active
 Administrator (so row-level security applies to it as to a person; with no active Administrator nothing runs), checks the provider,
 queues triage and returns lapsed leases to pending, then claims due jobs one at a time (replies first, then placement, triage,
-rewrites), at most 20 per pass. A reply is not claimed while its submission's triage is queued or running (a failed one no longer
+rewrites), at most 20 per pass. It checks the provider again before each further job, so one cleared or changed meanwhile gets no
+more feedback. A reply is not claimed while its submission's triage is queued or running (a failed one no longer
 holds it), and an Administrator's message queues a triage the worker has not queued yet, so the triage stays the thread's first
 analysis and the reply the current one. Every model request waits for `BackgroundProviderLoadGate` (`BackgroundProviderWorkload.FeedbackCuration`),
-so curation yields to foreground conversations on a busy TensorFold. A provider found down (the shared `ProviderOutageTracker`)
+so curation yields to foreground conversations on a busy TensorFold; a job whose wall time runs out in that wait is deferred without
+counting the attempt. A provider found down (the shared `ProviderOutageTracker`)
 defers the job without counting the attempt; the worker then runs nothing until the outage probe sees the provider answer, and the
 page says *Curation paused*. A request past the provider's own request timeout fails the attempt with that reason. Any other failure
 is retried after 2, 10 and 30 minutes; after 4 attempts the job stays `failed` with
-its error, shown in the thread with **Retry**. A result is written in the same transaction that deletes its job (by lease), so a job
+its error, shown in the thread with **Retry**; a failed rewrite is dropped once its topic is retired. A result is written in the same transaction that deletes its job (by lease), so a job
 withdrawn meanwhile (Mark ready, Decline, Reopen) writes nothing, and a stop leaves it to resume. Every write bumps the submission's
 revision, and the review read returns the revision from the same snapshot as the thread, so an Administrator acting on a thread read
 before a reply landed is refused and reloads.
