@@ -17,13 +17,13 @@ public sealed class ThinkingControlLiveTests(ITestOutputHelper output)
             new Uri(endpoint!), model!, TimeSpan.FromSeconds(10), true, 0);
         var discovery = new ThinkingControlDiscovery(new Factory());
         var result = await discovery.ResolveAsync(provider, TestContext.Current.CancellationToken);
-        // Only TensorFold's launcher advertises a control; a vLLM or llama.cpp template grants none.
-        if (type == ProviderTypes.TensorFold)
-        {
-            Assert.NotNull(result.Keyword);
-            Assert.Equal("native-metadata", result.Source);
-        }
-        else Assert.Null(result.Keyword);
+        // TensorFold's launcher advertises a control. llama.cpp advertises effort levels, and an off control only
+        // when "none" is one of them. vLLM advertises nothing.
+        if (type == ProviderTypes.TensorFold) Assert.NotNull(result.Keyword);
+        if (type == ProviderTypes.Vllm) Assert.Null(result.Keyword);
+        if (result.Keyword is not null) Assert.Equal("native-metadata", result.Source);
+        output.WriteLine("selections={0}", string.Join(',',
+            await discovery.ResolveReasoningEffortsAsync(provider, TestContext.Current.CancellationToken)));
         output.WriteLine("keyword={0}; top_level={1}; on={2}; off={3}; source={4}",
             result.Keyword ?? "none", result.IsTopLevel, result.OnValue?.ToString() ?? "unset", result.OffValue?.ToString() ?? "unset", result.Source);
     }

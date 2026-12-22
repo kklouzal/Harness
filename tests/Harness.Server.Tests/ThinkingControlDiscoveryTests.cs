@@ -76,6 +76,29 @@ public sealed class ThinkingControlDiscoveryTests
         }
     }
 
+    // llama.cpp renders its listed levels itself, so one metadata read is the whole discovery.
+    [Fact]
+    public async Task LlamaCppEffortLevelsNeedNoRenderProbes()
+    {
+        var requests = 0;
+        var discovery = new ThinkingControlDiscovery(new Factory(request =>
+        {
+            requests++;
+            Assert.Equal(HttpMethod.Get, request.Method);
+            Assert.Equal("/props", request.RequestUri!.AbsolutePath);
+            return """{"chat_template_caps":{"supports_tools":true,"reasoning_effort_levels":["low","medium","high","xhigh"],"reasoning_effort_rejected":["minimal","max"]}}""";
+        }));
+        var provider = Provider(ProviderTypes.LlamaCpp);
+        Assert.Equal(["low", "medium", "high", "xhigh"], await discovery.ResolveReasoningEffortsAsync(provider, CancellationToken.None));
+        var payload = new Dictionary<string, object?>();
+        (await discovery.ResolveSelectionAsync(provider, "medium", CancellationToken.None)).Apply(payload, true);
+        Assert.Equal("medium", ((JsonElement)Assert.Single(payload).Value!).GetString());
+        foreach (var unavailable in new[] { "off", "none", "minimal", "max" })
+            await Assert.ThrowsAsync<ProviderUnavailableException>(() =>
+                discovery.ResolveSelectionAsync(provider, unavailable, CancellationToken.None));
+        Assert.Equal(1, requests);
+    }
+
     [Fact]
     public async Task DistinctArbitraryInterpolationDoesNotEstablishModelSupport()
     {

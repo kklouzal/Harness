@@ -309,7 +309,7 @@ export function HelpView({ administrator }: { administrator: boolean }) {
 
           <section className={workspaceClasses.surface} id="reasoning-controls">
             <WorkspaceSurfaceHeader title="Reasoning controls" description="Harness keeps prompt measurement and generation on the same request contract." />
-            <p>For vLLM and llama.cpp, Harness probes known effort values through tokenizer/template rendering and only offers stable, distinct values for the selected model. A selected value is sent as top-level <code>reasoning_effort</code> during exact counting and generation.</p>
+            <p>llama.cpp lists the effort values its loaded chat template renders distinctly, and Harness offers those for the selected model, with <code>off</code> only when the template has a <code>none</code> level. vLLM advertises none, so its choices come from the provider's thinking override. A selected value is sent as <code>reasoning_effort</code> during exact counting and generation.</p>
             <p>Normal conversations use <code>-1</code> for an unrestricted reasoning token budget. Goal, compaction, memory, and skill requests use their bounded runtime policy. Harness translates the shared budget to <code>thinking_token_budget</code> for vLLM and <code>thinking_budget_tokens</code> for llama.cpp.</p>
             <p>TensorFold uses the launcher's exact tokenizer for the same rendering probes and sends <code>reasoning_effort</code> with both counting and generation. Only stable, distinct renderings are offered; protocol names that the model maps to the same effort do not create extra choices. Its request budget field is <code>thinking_budget</code>.</p>
           </section>

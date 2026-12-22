@@ -141,11 +141,14 @@ internal static class ProviderThinkingProfiles
             };
         }
         if (root.TryGetProperty("chat_template_caps", out var caps) && caps.ValueKind == JsonValueKind.Object)
+        {
+            if (providerType == ProviderTypes.LlamaCpp) profile = ReadLlamaCppEfforts(caps);
             profile = profile with
             {
                 SupportsTools = ReadBoolean(caps, "supports_tools"),
                 SupportsParallelToolCalls = ReadBoolean(caps, "supports_parallel_tool_calls")
             };
+        }
         if (providerType == ProviderTypes.Vllm
             && root.TryGetProperty("capabilities", out var inputCapabilities) && inputCapabilities.ValueKind == JsonValueKind.Object)
             profile = profile with { SupportsAudio = ReadBoolean(inputCapabilities, "audio") };
@@ -188,6 +191,23 @@ internal static class ProviderThinkingProfiles
             && (on.ValueKind != JsonValueKind.String || off.ValueKind != JsonValueKind.String))
             return ThinkingControl.Unknown;
         return new(name, on.Clone(), off.Clone(), top.Value, "native-metadata");
+    }
+
+    // llama.cpp lists the levels its loaded template renders distinctly. "none" among them is the off choice;
+    // without it the model has no advertised way to stop thinking, although the server accepts the value.
+    private static ProviderThinkingProfile ReadLlamaCppEfforts(JsonElement caps)
+    {
+        if (!caps.TryGetProperty("reasoning_effort_levels", out var levels) || levels.ValueKind != JsonValueKind.Array)
+            return ProviderThinkingProfile.Unknown;
+        var tiers = levels.EnumerateArray().Where(level => !IsNone(level)).ToArray();
+        var none = levels.GetArrayLength() - tiers.Length;
+        if (none > 1 || levels.GetArrayLength() == 0 || ReadEfforts(JsonSerializer.SerializeToElement(tiers)) is not { } efforts)
+            return ProviderThinkingProfile.Unknown;
+        var toggle = none == 0 ? ThinkingControl.Unknown : new ThinkingControl("reasoning_effort",
+            OffValue: JsonSerializer.SerializeToElement("none"), IsTopLevel: true, Source: "native-metadata");
+        return Create(toggle, efforts, "native-metadata");
+
+        static bool IsNone(JsonElement level) => level.ValueKind == JsonValueKind.String && level.ValueEquals("none");
     }
 
     private static string[]? ReadEfforts(JsonElement value)

@@ -344,7 +344,8 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
         if (metadata is null || provider.Type == ProviderTypes.TensorFold
             && !ValidTensorFoldEnvelope(provider, metadata.RootElement)) return ProviderThinkingProfile.Unknown;
         var profile = ProviderThinkingProfiles.FromMetadata(provider.Type, metadata.RootElement);
-        if (profile.Selections.Count == 0) return profile;
+        // llama.cpp already rendered each level it lists, so only TensorFold's declarations need the render probes.
+        if (profile.Selections.Count == 0 || provider.Type != ProviderTypes.TensorFold) return profile;
 
         var stable = new Dictionary<string, (ThinkingControl Control, string Render)>(StringComparer.Ordinal);
         foreach (var selection in profile.SupportedSelections)
@@ -388,7 +389,7 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
         ["return_tokens"] = true
     };
 
-    // Only TensorFold metadata advertises selections, so only its tokenizer renders them.
+    // Only TensorFold's declared selections are probed, so only its tokenizer renders them.
     private async Task<string?> RenderAsync(ProviderConfig provider, ThinkingControl control, bool enabled,
         CancellationToken cancellationToken)
     {
