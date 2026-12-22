@@ -1829,14 +1829,31 @@ internal sealed class ChannelOutboxStore(
         }
         if (source is null) return false;
 
-        var projection = await BuildPresentationAsync(source, cancellationToken);
-        var changes = IsFinalReply(source) && turnChanges is not null
-            ? await ReadTurnChangesAsync(turnChanges, source, cancellationToken)
-            : null;
-        // A summary that does not fit the reply is left out, and so is its diff: the diff is never
-        // sent without the summary that introduces it.
-        if (changes is not null && WithChanges(projection, changes.Summary) is { } withChanges) projection = withChanges;
-        else changes = null;
+        ChannelPresentationProjection projection;
+        ChannelTurnChanges? changes;
+        string? presentation;
+        try
+        {
+            projection = await BuildPresentationAsync(source, cancellationToken);
+            changes = IsFinalReply(source) && turnChanges is not null
+                ? await ReadTurnChangesAsync(turnChanges, source, cancellationToken)
+                : null;
+            // A summary that does not fit the reply is left out, and so is its diff: the diff is never
+            // sent without the summary that introduces it.
+            if (changes is not null && WithChanges(projection, changes.Summary) is { } withChanges) projection = withChanges;
+            else changes = null;
+            presentation = projection.Presentation is null ? null : SerializePresentation(projection.Presentation);
+        }
+        catch (Exception exception) when (exception is not (NpgsqlException or TimeoutException)
+            && !cancellationToken.IsCancellationRequested)
+        {
+            // One reply that cannot be presented is sent as its plain text. Escaping here, it would end the worker, and with
+            // it the server, again on every start until the reply is too old to send.
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(exception,
+                    "Channel delivery {DeliveryId} could not be presented; it is sent as plain text", source.Id);
+            (projection, changes, presentation) = (new(source.Content, null), null, null);
+        }
         const string updateSql = """
             UPDATE channel_outbox
             SET content=@content, presentation=@presentation,
@@ -1850,10 +1867,7 @@ internal sealed class ChannelOutboxStore(
         update.Parameters.AddWithValue("id", source.Id);
         update.Parameters.AddWithValue("owner", ownerUserId);
         update.Parameters.AddWithValue("content", projection.Content);
-        update.Parameters.Add("presentation", NpgsqlDbType.Jsonb).Value =
-            projection.Presentation is null
-                ? DBNull.Value
-                : SerializePresentation(projection.Presentation);
+        update.Parameters.Add("presentation", NpgsqlDbType.Jsonb).Value = (object?)presentation ?? DBNull.Value;
         update.Parameters.Add("file_name", NpgsqlDbType.Text).Value =
             (object?)changes?.File?.FileName ?? DBNull.Value;
         update.Parameters.Add("file_media_type", NpgsqlDbType.Text).Value =
@@ -1916,6 +1930,8 @@ internal sealed class ChannelOutboxStore(
         ChannelPresentationProjection projection,
         string summary)
     {
+        // Its last line can be a file name that ends in a space, which a presentation section must not.
+        summary = summary.TrimEnd();
         var content = projection.Content.TrimEnd() + "\n\n" + summary;
         if (content.Length > MaxOutboxContentCharacters) return null;
         if (projection.Presentation is not { } presentation
@@ -2310,26 +2326,16 @@ internal sealed class ChannelOutboxStore(
             content = "…" + content[start..];
             truncated = true;
         }
-        return new(content.Trim(), truncated);
+        // The excerpt can be blank although the reasoning is not: some models end theirs in thousands of line breaks.
+        content = content.Trim();
+        return content.Length == 0 ? null : new(content, truncated);
     }
 
     private static string Summary(string content)
     {
         var firstLine = content.Split(['\r', '\n'], 2)[0].Trim();
-        var value = firstLine.Length == 0 ? content.Trim() : firstLine;
-        return value.Length <= ChannelPresentationContract.MaxSummaryCharacters
-            ? value
-            : WithEllipsis(value, ChannelPresentationContract.MaxSummaryCharacters);
-    }
-
-    private static string WithEllipsis(string value, int maximum)
-    {
-        if (value.Length <= maximum) return value;
-        var end = maximum - 1;
-        if (end > 0 && char.IsHighSurrogate(value[end - 1])
-            && char.IsLowSurrogate(value[end]))
-            end--;
-        return value[..end] + "…";
+        return TextBounds.Ellipsize(firstLine.Length == 0 ? content.Trim() : firstLine,
+            ChannelPresentationContract.MaxSummaryCharacters);
     }
 
     /// <summary>The owners one idle pass visits: its projection and its claim share this read.</summary>

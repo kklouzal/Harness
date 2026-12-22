@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -26,6 +27,13 @@ public sealed partial class ChannelTransportPostgreSqlTests
             await stopping.Task;
             return new(ChannelSendOutcome.Sent, ExternalMessageId: delivery.Id.ToString("N"));
         }
+    }
+
+    private sealed class FailingTurnChanges : IChannelTurnChangeSource
+    {
+        public string AwaitingSql(string run) => "FALSE";
+        public Task<ChannelTurnChanges?> ReadAsync(Guid ownerUserId, Guid runId, bool includeFile, CancellationToken cancellationToken) =>
+            throw new InvalidOperationException("The changes cannot be read, for testing.");
     }
 
     /// <summary>One of ChannelTransportPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
@@ -200,6 +208,59 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.Equal("sent", await ScalarAsync<string>(connectionString, """
                     SELECT d.outcome FROM channel_delivery_attempts d INNER JOIN channel_outbox o ON o.id=d.outbox_id WHERE o.account_id=@id
                     """, accountId));
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+            }
+        }
+
+        // Presenting runs in the outbox worker's own pass, so a reply it cannot present must neither end the worker nor
+        // stay pending: it goes out as its plain text.
+        [PostgreSqlFact]
+        public async Task AReplyThatCannotBePresentedIsSentAsPlainText()
+        {
+            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+                connectionString, $"channel-plain-{Guid.NewGuid():N}", "Plain reply"));
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+                using var client = factory.CreateClient();
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                var accountId = Guid.NewGuid();
+                await InsertRoutingAsync(connectionString, owner.Id, accountId, Guid.NewGuid(), conversation.AgentId, conversation.Id);
+                var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+                var worker = CreateInboxWorker(factory, inbox);
+                async Task<ChannelOutboxItem> ReplyAsync(string message, string reasoning, ChannelOutboxStore outbox)
+                {
+                    await inbox.ReceiveAsync(new(accountId, owner.Id, CloakChannelAdapter.Type, JsonSerializer.SerializeToElement(new { })),
+                        Envelope(message, "allowed", message), CancellationToken.None);
+                    var receipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+                    await worker.ProcessAsync(receipt, CancellationToken.None);
+                    var run = await ScalarAsync<Guid>(connectionString,
+                        "SELECT run_id FROM channel_inbound_events WHERE id=@id", receipt.Id);
+                    await InsertReasoningAsync(connectionString, owner.Id, conversation.Id, run, reasoning);
+                    await CompleteRunAsync(connectionString, run, owner.Id, conversation.Id, "the answer to " + message);
+                    var item = Require(await outbox.ClaimAsync(CancellationToken.None));
+                    await outbox.CompleteAsync(item, new(ChannelSendOutcome.Sent, ExternalMessageId: "native-" + message), CancellationToken.None);
+                    return item;
+                }
+
+                // Its reasoning's last 4,000 characters, which the card quotes, are blank: the card leaves them out.
+                var blank = await ReplyAsync("blank", "Thought." + new string('\n', 5_000), factory.Services.GetRequiredService<ChannelOutboxStore>());
+                Assert.Equal("the answer to blank", blank.Delivery.Content);
+                Assert.Equal(ChannelPresentationSectionKind.Answer, Assert.Single(blank.Delivery.Presentation!.Sections).Kind);
+
+                var failing = new ChannelOutboxStore(factory.Services.GetRequiredService<IConfiguration>(),
+                    factory.Services.GetRequiredService<ChannelTransportWakeSignal>(),
+                    factory.Services.GetRequiredService<ChannelTypingWakeSignal>(),
+                    factory.Services.GetRequiredService<ChannelActivityWakeSignal>(),
+                    factory.Services.GetRequiredService<ConversationContextService>(),
+                    NullLogger<ChannelOutboxStore>.Instance, new FailingTurnChanges());
+                var plain = await ReplyAsync("plain", "Thought.", failing);
+                Assert.Equal("the answer to plain", plain.Delivery.Content);
+                Assert.Null(plain.Delivery.Presentation);
             }
             finally
             {
