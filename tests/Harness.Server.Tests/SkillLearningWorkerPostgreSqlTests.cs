@@ -567,6 +567,45 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             Assert.Equal(duplicate, await context.Catalog.RestoreUserSkillAsync(context.Owner, newer.Id, ct));
         }, outcomes: true);
 
+    // A running turn that was given the newer skill keeps it, so the confirmed pair is asked again once that turn has ended.
+    [PostgreSqlFact]
+    public Task AConfirmedDuplicateHeldByARunningTurnIsAskedAgain() => RunScriptedAsync(
+        ["Check why the bars are clipped."],
+        (call, messages) => JsonSerializer.Serialize(new { reason = "Both list members, then extract.", duplicate = true, readRequests = Array.Empty<object>() }),
+        async (context, ct) =>
+        {
+            await ActiveWithoutPendingWindowAsync(context, ct);
+            var keeper = await LearnedElsewhereAsync(context, SkillContractTests.Example, TimeSpan.FromDays(3), incubate: false, ct);
+            var newer = await LearnedElsewhereAsync(context, SkillContractTests.Example with { Title = "Inspect a zebra tarball before unpacking" },
+                TimeSpan.FromDays(1), incubate: false, ct);
+            var run = await context.ScalarAsync<Guid>("SELECT id FROM runs WHERE conversation_id=@conversation", ct);
+            await using (var held = new NpgsqlCommand("""
+                INSERT INTO skill_curator_events(id,owner_user_id,skill_id,action,reason) VALUES(gen_random_uuid(),@owner,@newer,'duplicate',@reason);
+                UPDATE runs SET status='running',completed_at=NULL WHERE id=@run;
+                INSERT INTO skill_context_deliveries(scope_id,window_key,skill_id,revision,anchor_message_id,run_id,needed_run_id,status)
+                    SELECT r.execution_scope_id,'held',@newer,1,(SELECT id FROM messages WHERE conversation_id=r.conversation_id LIMIT 1),r.id,r.id,'accepted'
+                    FROM runs r WHERE r.id=@run;
+                """, context.Connection))
+            {
+                held.Parameters.AddWithValue("owner", context.Owner); held.Parameters.AddWithValue("newer", newer.Id); held.Parameters.AddWithValue("run", run);
+                held.Parameters.AddWithValue("reason", $"Near-duplicate of {keeper.Id:D}; merge awaits confirmation.");
+                await held.ExecuteNonQueryAsync(ct);
+            }
+            var queue = new SkillCurationQueue(context.ConnectionString, context.Outcomes, context.Store);
+            async Task AskAsync(string expected)
+            {
+                Assert.Equal(1, await queue.RunOwnerAsync(context.Owner, ct));
+                await context.ExecuteAsync("UPDATE skill_learning_jobs SET available_at=clock_timestamp()", ct);
+                Assert.True(await context.Worker.ProcessOneAsync(ct));
+                Assert.Equal(expected, await context.ScalarAsync<string>($"SELECT status FROM skills WHERE id='{newer.Id}'", ct));
+            }
+            await AskAsync("active");
+            await context.ExecuteAsync("UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE conversation_id=@conversation", ct);
+            await AskAsync("retired");
+            Assert.Equal(2, context.Plugin.Calls);
+            Assert.Equal(0, await queue.RunOwnerAsync(context.Owner, ct));
+        }, outcomes: true);
+
     // The usage-review queue becomes one usage-review job per skill and pass: its queued learnable uses (a correction cites
     // the user's next message) and its unassisted occurrences with a failed step, each queued once.
     [PostgreSqlFact]
