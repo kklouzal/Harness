@@ -564,7 +564,8 @@ internal static class RunProviderPauseStore
     }
 
     internal sealed record PausedRun(Guid Id, Guid OwnerUserId, Guid ConversationId, Guid ProviderId, string ProviderName,
-        string ProviderType, string ProviderModel, DateTime Since, Guid? ParentConversationId, Guid? ChannelOriginEventId);
+        string ProviderType, string ProviderModel, DateTime Since, Guid? ParentConversationId, Guid? TeamConversationId,
+        Guid? ChannelOriginEventId);
 
     internal static Task<IReadOnlyList<Guid>> OwnersAsync(string connectionString, CancellationToken cancellationToken) =>
         AccountDirectory.ReadAsync(connectionString, "SELECT id FROM harness_owners_with_paused_runs() AS id ORDER BY id", cancellationToken);
@@ -572,13 +573,14 @@ internal static class RunProviderPauseStore
     // The columns PausedRun reads, from runs r and its subagent member.
     private const string PausedRunSql = """
         SELECT r.id, r.owner_user_id, r.conversation_id, r.provider_id, r.provider_name, r.provider_type, r.provider_model,
-               r.provider_wait_since, task.parent_conversation_id, r.channel_origin_event_id
+               r.provider_wait_since, task.parent_conversation_id, task.team_conversation_id, r.channel_origin_event_id
         FROM runs r LEFT JOIN team_members task ON task.conversation_id=r.conversation_id AND task.owner_user_id=r.owner_user_id
         """;
 
     private static PausedRun ReadPausedRun(NpgsqlDataReader reader) => new(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
         reader.GetGuid(3), reader.GetString(4), reader.GetString(5), reader.GetString(6), reader.GetDateTime(7),
-        reader.IsDBNull(8) ? null : reader.GetGuid(8), reader.IsDBNull(9) ? null : reader.GetGuid(9));
+        reader.IsDBNull(8) ? null : reader.GetGuid(8), reader.IsDBNull(9) ? null : reader.GetGuid(9),
+        reader.IsDBNull(10) ? null : reader.GetGuid(10));
 
     // includeResuming: also the runs whose provider answered and that wait for a worker.
     internal static async Task<IReadOnlyList<PausedRun>> ListAsync(string connectionString, Guid ownerUserId, Guid? providerId,

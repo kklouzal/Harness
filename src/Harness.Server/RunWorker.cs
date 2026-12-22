@@ -377,7 +377,8 @@ internal sealed class RunWorker(
     private async Task SettleDetachedRunAsync(RunProviderPauseStore.PausedRun run, CancellationToken stoppingToken)
     {
         var claim = new RunClaim(run.Id, run.OwnerUserId, run.ConversationId, run.ProviderId, run.ProviderName, run.ProviderType,
-            null, run.ProviderModel, null, TimeSpan.FromSeconds(1), ParentConversationId: run.ParentConversationId);
+            null, run.ProviderModel, null, TimeSpan.FromSeconds(1), ParentConversationId: run.ParentConversationId,
+            TeamConversationId: run.TeamConversationId);
         if (coding is not null) await coding.CommitTurnAsync(claim, stoppingToken);
         if (claim.IsSubagent && subagents is not null)
             await CleanupDiagnostic.TryPersistAsync(token => subagents.SettleAsync(claim.OwnerUserId, claim.Id, token), claim.Id,

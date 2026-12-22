@@ -236,6 +236,13 @@ public sealed partial class SubagentStoreTests
             var claimed = await RunWorker.ClaimAsync(f.ConnectionString, f.Token);
             Assert.Equal((leaf.Id, lead.Conversation, f.Parent.ConversationId),
                 (claimed?.Id, claimed?.ParentConversationId, claimed?.TeamConversationId));
+            // A run that pauses for its provider and ends without a worker is announced to both as well.
+            Assert.True(await RunProviderPauseStore.PauseAsync(f.ConnectionString, claimed!, DateTime.UtcNow, new RunResumeState(), f.Token));
+            var paused = Assert.Single(await RunProviderPauseStore.ListAsync(f.ConnectionString, f.Parent.OwnerUserId, null, f.Token));
+            Assert.Equal((leaf.Id, lead.Conversation, f.Parent.ConversationId),
+                (paused.Id, paused.ParentConversationId, paused.TeamConversationId));
+            await RunProviderPauseStore.ResumeNowAsync(f.ConnectionString, f.Parent.OwnerUserId, [leaf.Id], f.Token);
+            Assert.Equal(leaf.Id, (await RunWorker.ClaimAsync(f.ConnectionString, f.Token))?.Id);
             // At the limit: no further level, and the leaf is no sibling or child of the lead's sibling.
             var leafClaim = Below(leadClaim, leaf);
             await f.Running(leaf);

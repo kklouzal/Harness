@@ -65,7 +65,7 @@ internal sealed class RunProviderPauses : IProviderOutageListener
         // Known before the commit, so a pause that ends at once (claimed after a quick recovery) is never settled twice.
         _committing[claim.Id] = 0;
         _paused[claim.Id] = new(claim.Id, claim.OwnerUserId, claim.ConversationId, claim.ProviderId, claim.ProviderName,
-            claim.ProviderType, claim.ProviderModel, outage.Since, claim.ParentConversationId, null);
+            claim.ProviderType, claim.ProviderModel, outage.Since, claim.ParentConversationId, claim.TeamConversationId, null);
         var paused = false;
         try { paused = await RunProviderPauseStore.PauseAsync(connectionString, claim, outage.Since, state, cancellationToken); }
         finally

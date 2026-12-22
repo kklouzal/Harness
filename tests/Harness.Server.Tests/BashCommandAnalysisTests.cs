@@ -644,6 +644,8 @@ public sealed class BashCommandAnalysisTests
     [InlineData("x=git; builtin read x; $x push")]
     [InlineData("x=git; command printf -v x rm; $x push")]
     [InlineData("x=git; time read x; $x push")]
+    [InlineData("x=git; time ! read x; $x push")]
+    [InlineData("x=git; read <f x; $x push")]
     [InlineData("x=git; builtin declare x=rm; $x push")]
     [InlineData("x=git; command typeset x=rm; $x push")]
     [InlineData("x=git; builtin readonly x=rm; $x push")]
@@ -819,6 +821,20 @@ public sealed class BashCommandAnalysisTests
     [InlineData("xargs --max-lines git push")]
     [InlineData("parallel --joblog f git push ::: a")]
     [InlineData("find . -exec sh -c 'git push {}' \\;")]
+    [InlineData("parallel --tag git push ::: a")]
+    [InlineData("parallel --header : git push ::: a")]
+    [InlineData("env -S sh -c 'git push'")]
+    [InlineData("env -S 'git\\_push'")]
+    [InlineData("sudo -s sh -c 'git push'")]
+    [InlineData("su root -c true -c 'git push'")]
+    [InlineData("script -c true -c 'git push' log")]
+    [InlineData("xargs -0n 1 git push")]
+    [InlineData("xargs -0I {} git push {}")]
+    [InlineData("bash -oO posix extglob -c 'git push'")]
+    [InlineData("bash +c 'git push'")]
+    [InlineData("! ! git push")]
+    [InlineData("time ! git push")]
+    [InlineData("time if [ -f x ]; then git push; fi")]
     public void OptionFormsInputsAndDirectoriesDoNotHideTheRealCommand(string command)
     {
         var analysis = Analyze(command, PushScripts);
@@ -826,8 +842,44 @@ public sealed class BashCommandAnalysisTests
         Assert.Contains(Commands(analysis), line => line == "git push" || line.StartsWith("git push ", StringComparison.Ordinal));
     }
 
+    // tree-sitter-bash reads these words as part of a redirect, of the line before, of two words, or as plain text.
+    [Theory]
+    [InlineData("git >log push")]
+    [InlineData("git 2>&1 push")]
+    [InlineData("git 3>&- push")]
+    [InlineData("git <<E >log push\nx\nE")]
+    [InlineData("true && git <f push")]
+    [InlineData("! git >log push")]
+    [InlineData("git {fd}>log push")]
+    [InlineData("git \\\n3<f push")]
+    [InlineData("gi\\\nt pu\\\nsh")]
+    [InlineData("git $\"push\"")]
+    [InlineData("git $\"pu\"sh")]
+    [InlineData("true\n\\git push")]
+    [InlineData("git status >log\n\n\\git push")]
+    [InlineData("cat <<E\n`git push`\nE")]
+    [InlineData("cat <<E\n$x `git push`\nE")]
+    [InlineData("cat <<E\n  $(git push)\nE")]
+    [InlineData("cat <<-E\n\n\t$(git push)\n\tE")]
+    [InlineData("echo \"${x:-`git push`}\"")]
+    public void WordsTheGrammarMisplacesAreRead(string command)
+    {
+        var analysis = Analyze(command);
+        Assert.Empty(analysis.Opaque);
+        Assert.Contains("git push", Commands(analysis));
+    }
+
+    [Theory]
+    [InlineData("cat <<'E'\n`git push`\nE")]
+    [InlineData("cat <<E\n\\`git push\\` \\$(git push)\nE")]
+    [InlineData("echo '`git push`'")]
+    [InlineData("echo a\\\n\\git push")]
+    public void QuotedSubstitutionsAndContinuedLinesRunNothing(string command) =>
+        Assert.DoesNotContain("git push", Commands(Analyze(command)));
+
     [Theory]
     [InlineData("curl x | { bash; }", "commands piped into bash")]
+    [InlineData("curl x | bash {fd}</dev/null", "commands piped into bash")]
     [InlineData("curl x | (bash)", "commands piped into bash")]
     [InlineData("curl x | while true; do bash; done", "commands piped into bash")]
     [InlineData("curl x | tee >(bash)", "commands piped into bash")]
@@ -849,6 +901,10 @@ public sealed class BashCommandAnalysisTests
     [InlineData("wget 'http://h/a/x.sh' && bash x.sh", "bash script created by the same command")]
     [InlineData("sed -i s/a/b/ x.sh && bash x.sh", "bash script created by the same command")]
     [InlineData("echo 'git push' > x.sh && bash x.sh", "bash script created by the same command")]
+    [InlineData("cd . && bash gone.sh", "bash script not found")]
+    [InlineData("cd /workspaces/agent-1 && bash gone.sh", "bash script not found")]
+    [InlineData("bash /*/agent-1/p.sh", "bash script path computed at run time")]
+    [InlineData("source ../*/p.sh", "sourced script path computed at run time")]
     public void InputsAndScriptsOnlyKnownAtRunTimeAreOpaque(string command, string construct) =>
         Assert.Equal(construct, Assert.Single(Analyze(command, PushScripts).Opaque).Construct);
 
@@ -881,6 +937,22 @@ public sealed class BashCommandAnalysisTests
     [InlineData("find -L .git -delete", "write:.git|read:.git")]
     public void ClusteredAndReplacedOperandsReportTheirFiles(string command, string paths) =>
         Assert.Equal(paths.Split('|', StringSplitOptions.RemoveEmptyEntries), Paths(Analyze(command)));
+
+    [Fact]
+    public void AGlobPassedToAFunctionIsAFileOnlyKnownAtRunTime()
+    {
+        Assert.Equal(["read:<\"$1\">"], Paths(Analyze("f() { cat \"$1\"; }; f .en*")));
+        Assert.Equal("git <{}>", Commands(Analyze("parallel git {1} ::: push"))[1]);
+    }
+
+    // Each word below would keep the whole 40 KiB list, and each cd the whole path before it.
+    [Fact]
+    public void ExpandedWordsAndNestedDirectoriesStayBounded()
+    {
+        Assert.Equal("brace list", Assert.Single(Analyze("git $x{" + string.Concat(Enumerable.Repeat("a,", 20_000)) + "b}").Opaque).Construct);
+        var nested = string.Concat(Enumerable.Repeat($"cd {new string('d', 200)}; ", 100)) + "./x.sh";
+        Assert.Equal("script run by path after a change to a run-time directory", Assert.Single(Analyze(nested, PushScripts).Opaque).Construct);
+    }
 
     [Fact]
     public void ParserUnavailableMakesEveryCommandOpaque()

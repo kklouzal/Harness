@@ -742,7 +742,7 @@ internal sealed class OwnerRuntimeCoordinator(
                 if ((await pods.GetPodAsync(podName, cancellationToken))?.Uid != current.PodUid
                     && await connector.BothComponentsGoneAsync(entry.Owner, generation, cancellationToken))
                 {
-                    await SettleStoppedAsync(entry.Owner, generation, cancellationToken);
+                    await SettleStoppedAsync(entry.Owner, generation);
                     return;
                 }
             }
@@ -765,7 +765,7 @@ internal sealed class OwnerRuntimeCoordinator(
             // the sockets give direct evidence for one that did.
             if (await connector.BothComponentsGoneAsync(row.OwnerUserId, generation, cancellationToken))
             {
-                await SettleStoppedAsync(row.OwnerUserId, generation, cancellationToken);
+                await SettleStoppedAsync(row.OwnerUserId, generation);
                 return await store.GetAsync(row.OwnerUserId, cancellationToken);
             }
             await store.TransitionAsync(row.OwnerUserId, generation, row.State, OwnerRuntimeStates.Quarantined, null, "termination_unproved", null, cancellationToken);
@@ -776,9 +776,11 @@ internal sealed class OwnerRuntimeCoordinator(
         return await store.GetAsync(row.OwnerUserId, cancellationToken);
     }
 
-    private async Task SettleStoppedAsync(Guid owner, Guid generation, CancellationToken cancellationToken)
+    // On the server's lifetime, not its caller's: a cancelled run that waited for this end would leave the generation's jobs unsettled once
+    // no live row names it, and then only the owner's next generation settles them.
+    private async Task SettleStoppedAsync(Guid owner, Guid generation)
     {
-        if (!await store.MarkStoppedAsync(owner, generation, cancellationToken)) return;
+        if (!await store.MarkStoppedAsync(owner, generation, _closing.Token)) return;
         ReleaseStartupHold(owner, generation);
         // Stopped is proved and recorded; a leaf left behind is the next pass's sweep (RemoveStaleControlLeavesAsync).
         try { files.RetireGeneration(owner, generation); }
@@ -789,8 +791,8 @@ internal sealed class OwnerRuntimeCoordinator(
         foreach (var recovery in recoveries)
         {
             // The owner is already stopped. A failure here leaves rows for the next generation's recovery, never a stuck owner.
-            try { await recovery.OnGenerationStoppedAsync(owner, generation, cancellationToken); }
-            catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            try { await recovery.OnGenerationStoppedAsync(owner, generation, _closing.Token); }
+            catch (Exception exception) when (exception is not OperationCanceledException || !_closing.IsCancellationRequested)
             {
                 if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Settling stopped generation {Generation} failed; the next generation retries it", generation);
             }
@@ -1112,7 +1114,7 @@ internal sealed class OwnerRuntimeCoordinator(
             // Our delete was graceful, but someone else's force-delete also empties the API, with processes still running (spec 13.5).
             if (await connector.BothComponentsGoneAsync(row.OwnerUserId, generation, cancellationToken))
             {
-                await SettleStoppedAsync(row.OwnerUserId, generation, cancellationToken);
+                await SettleStoppedAsync(row.OwnerUserId, generation);
                 return;
             }
         }
@@ -1132,7 +1134,7 @@ internal sealed class OwnerRuntimeCoordinator(
             return;
         }
         if (await connector.BothComponentsGoneAsync(row.OwnerUserId, generation, cancellationToken))
-            await SettleStoppedAsync(row.OwnerUserId, generation, cancellationToken);
+            await SettleStoppedAsync(row.OwnerUserId, generation);
     }
 
     private async Task DropConnectionAsync(Entry entry, Guid generation)
