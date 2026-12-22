@@ -344,6 +344,9 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 // The send that may have happened stays uncertain; it is never called failed or replayed.
                 Assert.Equal("indeterminate", await fixture.Scalar<string>("SELECT status FROM channel_outbox WHERE id=@id", ("id", sending)));
                 Assert.Equal("indeterminate", await fixture.Scalar<string>("SELECT outcome FROM channel_delivery_attempts WHERE outbox_id=@id", ("id", sending)));
+                // Closing the route did not lose it: a stopped server or lost storage did.
+                Assert.Equal(ChannelOutboxStore.LostSendError, await fixture.Scalar<string>("SELECT last_error FROM channel_outbox WHERE id=@id", ("id", sending)));
+                Assert.Equal(ChannelOutboxStore.LostSendError, await fixture.Scalar<string>("SELECT error FROM channel_delivery_attempts WHERE outbox_id=@id", ("id", sending)));
                 // The history is kept.
                 Assert.Equal(1L, await fixture.Scalar<long>("SELECT count(*) FROM messages WHERE run_id=@id AND role='assistant'", ("id", run)));
 

@@ -2391,6 +2391,11 @@ internal sealed class ChannelOutboxStore(
         return item;
     }
 
+    // A send still "sending" after its lease: nothing but a stopped process or lost storage leaves one, whether or not its
+    // route has closed since (ChannelRouteLifecycle.SettleDeliverySql records the same).
+    internal const string LostSendError =
+        "Harness restarted or lost storage while a channel send was in progress; delivery is unknown.";
+
     // Before each claim, in its transaction: a reply still queued an hour after it was written fails unsent
     // (MaximumReplyAge) and stops holding later replies of its address, and a send whose lease ran out becomes
     // uncertain. Outbox lock order: a statement that may wait on several channel_outbox rows first locks every row it
@@ -2416,14 +2421,14 @@ internal sealed class ChannelOutboxStore(
             UPDATE channel_outbox
             SET status='indeterminate', lease_until=NULL,
                 dispatched_at=COALESCE(dispatched_at, clock_timestamp()),
-                last_error='Harness restarted or lost storage while a channel send was in progress; delivery is unknown.',
+                last_error='{LostSendError}',
                 updated_at=clock_timestamp()
             WHERE id=ANY(ARRAY(SELECT id FROM locked)) AND status='sending' AND lease_until < clock_timestamp()
             RETURNING id, attempt_count
         )
         UPDATE channel_delivery_attempts d
         SET outcome='indeterminate',
-            error='Harness restarted or lost storage while a channel send was in progress; delivery is unknown.',
+            error='{LostSendError}',
             completed_at=clock_timestamp()
         FROM recovered r
         WHERE d.outbox_id=r.id AND d.attempt_number=r.attempt_count
