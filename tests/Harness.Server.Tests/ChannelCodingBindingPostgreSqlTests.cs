@@ -318,6 +318,11 @@ public sealed class ChannelCodingBindingPostgreSqlTests
         // The caller then drops the generated diff too (it never travels without its summary).
         Assert.Null(ChannelOutboxStore.WithChanges(new(new string('a', ChannelOutboxStore.MaxOutboxContentCharacters), null),
             "Changed 1 file(s)."));
+        // A changed file's name may end in a space; the section that lists it stays valid.
+        var spaced = ChannelOutboxStore.WithChanges(new("Done.", new(ChannelPresentationKind.TurnResult, "Harness response", "Done.",
+            [new(ChannelPresentationSectionKind.Answer, "Response", "Done.")])), "Changed 1 file(s).\n- notes ");
+        Assert.Equal("Changed 1 file(s).\n- notes",
+            ChannelPresentationContract.Validate(spaced!.Presentation!).Sections[1].Content);
     }
 
     [PostgreSqlFact]

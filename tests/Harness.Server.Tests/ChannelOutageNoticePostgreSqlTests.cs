@@ -291,6 +291,47 @@ public sealed class ChannelOutageNoticePostgreSqlTests
         }
     }
 
+    [PostgreSqlFact]
+    public async Task ANoticeThatCouldNotBeRecordedIsRecordedLaterAndNeverPostedTwice()
+    {
+        const string refuse = """
+            CREATE FUNCTION test_refuse_notice_record() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'storage is unavailable for testing'; END $$;
+            CREATE TRIGGER test_refuse_notice_record BEFORE UPDATE OF provider_wait_notice ON runs
+            FOR EACH ROW EXECUTE FUNCTION test_refuse_notice_record();
+            """;
+        const string accept = """
+            DROP TRIGGER IF EXISTS test_refuse_notice_record ON runs;
+            DROP FUNCTION IF EXISTS test_refuse_notice_record();
+            """;
+        var fixture = await CreateAsync();
+        var plugin = new RecordingNoticePlugin();
+        await using var harness = new Harness(fixture.ConnectionString, plugin, Clock());
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            await ExecuteAsync(fixture, refuse);
+            await Assert.ThrowsAsync<PostgresException>(() => harness.Notices.ReconcileAsync(token));
+            Assert.Equal("notice-1", Assert.Single(plugin.Posted).MessageId);
+            Assert.Null(await NoticeAsync(fixture));
+
+            // The next pass records the message that is already there; its removal then works as always.
+            await ExecuteAsync(fixture, accept);
+            await harness.Notices.ReconcileAsync(token);
+            Assert.Single(plugin.Posted);
+            Assert.Equal("notice-1", ChannelOutageNoticeRecord.Parse((await NoticeAsync(fixture))!).MessageId);
+            await harness.Pauses.ProviderRecoveredAsync(fixture.ProviderId, await LiveAsync(fixture), token);
+            await harness.Notices.ReconcileAsync(token);
+            Assert.Equal("notice-1", Assert.Single(plugin.Deleted).MessageId);
+            Assert.Null(await NoticeAsync(fixture));
+        }
+        finally
+        {
+            await ExecuteAsync(fixture, accept);
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.OwnerId);
+        }
+    }
+
     [Fact]
     public void CloakNoticeResultsCarryTheirMessageOnlyWhenWellFormed()
     {

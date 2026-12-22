@@ -745,6 +745,14 @@ internal sealed class ChannelInboxWorker(
             {
                 await RecordCleanupFailureAsync(receipt, cleanup, stoppingToken);
             }
+            catch (Exception persistence) when (persistence is NpgsqlException or TimeoutException)
+            {
+                // Left to its lease too: escaping here would end the worker, and with it the server.
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning(persistence,
+                        "The failure of channel inbound event {EventId} could not be recorded; its lease will recover it",
+                        receipt.Id);
+            }
         }
     }
 
@@ -1389,6 +1397,14 @@ internal sealed class ChannelInboxWorker(
         await ChannelVoiceCoalescing.RecordAsync(connection, transaction, route, outcome.RunId!.Value, candidate,
             supersedeId, waiting.Joined, waiting.Ignored, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        if (candidate is not null)
+        {
+            // Durable first; the worker that still executes the cancelled turn stops at its next check. Before the
+            // announcement and the activity record below, which would delay it.
+            if (cancelled?.StartedAt is not null) runCancellation?.Cancel(candidate.RunId);
+            broadcaster.NotifyDurableStateChanged(receipt.OwnerUserId, route.ConversationId);
+            if (cancelled is not null) broadcaster.Complete(receipt.OwnerUserId, route.ConversationId, candidate.RunId);
+        }
         if (chatter is not null && receipt.ConversationKind == "group" && (waiting.Joined.Count > 0 || waiting.Ignored.Count > 0))
             await chatter.AnnounceAsync(receipt.OwnerUserId,
                 [.. waiting.Joined.Select(item => item.EventId), .. waiting.Ignored.Select(item => item.EventId)], cancellationToken);
@@ -1403,13 +1419,6 @@ internal sealed class ChannelInboxWorker(
                     utterances = utterances.Count,
                     cancelledWhileRunning = cancelled?.StartedAt is not null
                 }), CancellationToken.None);
-        if (candidate is not null)
-        {
-            // Durable first; the worker that still executes the cancelled turn stops at its next check.
-            if (cancelled?.StartedAt is not null) runCancellation?.Cancel(candidate.RunId);
-            broadcaster.NotifyDurableStateChanged(receipt.OwnerUserId, route.ConversationId);
-            if (cancelled is not null) broadcaster.Complete(receipt.OwnerUserId, route.ConversationId, candidate.RunId);
-        }
         return outcome;
     }
 
@@ -1764,68 +1773,28 @@ internal sealed class ChannelOutboxStore(
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
 
-    // The idle pass runs these and the claim each second for every channel owner, and planning each (1.5-6 ms) costs more
-    // than running it (0.1-0.5 ms), so they run prepared: after five executions on a pooled connection PostgreSQL keeps
-    // their generic plan.
+    // The idle pass runs this, ProjectResponsesSql and the claim each second for every channel owner, and planning each
+    // (1.5-6 ms) costs more than running it (0.1-0.5 ms), so they run prepared: after five executions on a pooled
+    // connection PostgreSQL keeps their generic plan.
     private readonly string _presentationSelectSql = BuildPresentationSelectSql(turnChanges);
-    private readonly string _projectResponsesSql = BuildProjectResponsesSql(turnChanges);
     private readonly OwnerRotation _rotation = new();
-
-    internal async Task EnqueueResponseAsync(
-        Guid ownerUserId,
-        Guid eventId,
-        string content,
-        CancellationToken cancellationToken)
-    {
-        const string sql = """
-            INSERT INTO channel_outbox (
-                id, owner_user_id, account_id, source_event_id, conversation_kind,
-                native_scope_id, native_conversation_id, native_thread_id,
-                native_target_user_id, native_group_id, content,
-                presentation_pending)
-            SELECT gen_random_uuid(), owner_user_id, account_id, id, conversation_kind,
-                   native_scope_id, native_conversation_id, native_thread_id,
-                   CASE WHEN conversation_kind='direct' THEN native_user_id ELSE NULL END,
-                   native_group_id, @content, true
-            FROM channel_inbound_events WHERE id=@event_id AND owner_user_id=@owner
-            ON CONFLICT DO NOTHING;
-            """;
-        int inserted;
-        await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken))
-        {
-            await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
-            command.Parameters.AddWithValue("event_id", eventId);
-            command.Parameters.AddWithValue("owner", ownerUserId);
-            command.Parameters.AddWithValue("content", content);
-            inserted = await command.ExecuteNonQueryAsync(cancellationToken);
-        }
-        if (inserted == 1)
-        {
-            wakeSignal.Signal();
-            activityWakeSignal.Signal();
-        }
-    }
 
     // Assistant-message rows are inserted atomically by the database trigger.
     // This reconciliation adds the response that has no source message (a
-    // terminal failure notice) and wakes presentation workers for atomically
-    // projected assistant rows.
+    // terminal failure notice). The claim that follows it prepares and sends both.
     internal async Task ProjectResponsesAsync(CancellationToken cancellationToken, IReadOnlyList<Guid>? owners = null)
     {
-        var due = false;
+        var inserted = 0;
         foreach (var owner in owners ?? await ActiveOwnersAsync(cancellationToken))
         {
             await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
-            await using var command = new NpgsqlCommand(_projectResponsesSql, ownerDb.Connection);
+            await using var command = new NpgsqlCommand(ProjectResponsesSql, ownerDb.Connection);
             command.Parameters.AddWithValue("owner", owner);
             await command.PrepareAsync(cancellationToken);
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            due |= await reader.ReadAsync(cancellationToken)
-                && (reader.GetBoolean(0) || reader.GetBoolean(1));
+            inserted += await command.ExecuteNonQueryAsync(cancellationToken);
         }
-        if (due)
+        if (inserted > 0)
         {
-            wakeSignal.Signal();
             typingWakeSignal.Signal();
             activityWakeSignal.Signal();
         }
@@ -1860,14 +1829,31 @@ internal sealed class ChannelOutboxStore(
         }
         if (source is null) return false;
 
-        var projection = await BuildPresentationAsync(source, cancellationToken);
-        var changes = IsFinalReply(source) && turnChanges is not null
-            ? await ReadTurnChangesAsync(turnChanges, source, cancellationToken)
-            : null;
-        // A summary that does not fit the reply is left out, and so is its diff: the diff is never
-        // sent without the summary that introduces it.
-        if (changes is not null && WithChanges(projection, changes.Summary) is { } withChanges) projection = withChanges;
-        else changes = null;
+        ChannelPresentationProjection projection;
+        ChannelTurnChanges? changes;
+        string? presentation;
+        try
+        {
+            projection = await BuildPresentationAsync(source, cancellationToken);
+            changes = IsFinalReply(source) && turnChanges is not null
+                ? await ReadTurnChangesAsync(turnChanges, source, cancellationToken)
+                : null;
+            // A summary that does not fit the reply is left out, and so is its diff: the diff is never
+            // sent without the summary that introduces it.
+            if (changes is not null && WithChanges(projection, changes.Summary) is { } withChanges) projection = withChanges;
+            else changes = null;
+            presentation = projection.Presentation is null ? null : SerializePresentation(projection.Presentation);
+        }
+        catch (Exception exception) when (exception is not (NpgsqlException or TimeoutException)
+            && !cancellationToken.IsCancellationRequested)
+        {
+            // One reply that cannot be presented is sent as its plain text. Escaping here, it would end the worker, and with
+            // it the server, again on every start until the reply is too old to send.
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(exception,
+                    "Channel delivery {DeliveryId} could not be presented; it is sent as plain text", source.Id);
+            (projection, changes, presentation) = (new(source.Content, null), null, null);
+        }
         const string updateSql = """
             UPDATE channel_outbox
             SET content=@content, presentation=@presentation,
@@ -1881,10 +1867,7 @@ internal sealed class ChannelOutboxStore(
         update.Parameters.AddWithValue("id", source.Id);
         update.Parameters.AddWithValue("owner", ownerUserId);
         update.Parameters.AddWithValue("content", projection.Content);
-        update.Parameters.Add("presentation", NpgsqlDbType.Jsonb).Value =
-            projection.Presentation is null
-                ? DBNull.Value
-                : SerializePresentation(projection.Presentation);
+        update.Parameters.Add("presentation", NpgsqlDbType.Jsonb).Value = (object?)presentation ?? DBNull.Value;
         update.Parameters.Add("file_name", NpgsqlDbType.Text).Value =
             (object?)changes?.File?.FileName ?? DBNull.Value;
         update.Parameters.Add("file_media_type", NpgsqlDbType.Text).Value =
@@ -1947,6 +1930,8 @@ internal sealed class ChannelOutboxStore(
         ChannelPresentationProjection projection,
         string summary)
     {
+        // Its last line can be a file name that ends in a space, which a presentation section must not.
+        summary = summary.TrimEnd();
         var content = projection.Content.TrimEnd() + "\n\n" + summary;
         if (content.Length > MaxOutboxContentCharacters) return null;
         if (projection.Presentation is not { } presentation
@@ -1960,60 +1945,45 @@ internal sealed class ChannelOutboxStore(
         });
     }
 
-    private static string BuildProjectResponsesSql(IChannelTurnChangeSource? turnChanges) => $$"""
-            WITH checkpoint AS (
-                SELECT started_at
-                FROM channel_projection_checkpoints
-                WHERE projection='assistant_messages_v1'
-            ), inserted AS (
-                INSERT INTO channel_outbox (
-                    id, owner_user_id, account_id, source_event_id, source_run_id,
-                    source_message_id, source_run_sequence,
-                    conversation_kind,
-                    native_scope_id, native_conversation_id, native_thread_id,
-                    native_target_user_id, native_group_id, content,
-                    presentation_pending, available_at, created_at)
-                SELECT gen_random_uuid(), e.owner_user_id, e.account_id, e.id, r.id,
-                       NULL, NULL,
-                       e.conversation_kind, e.native_scope_id, e.native_conversation_id,
-                       e.native_thread_id,
-                       CASE WHEN e.conversation_kind='direct'
-                            THEN e.native_user_id ELSE NULL END,
-                       e.native_group_id, 'Harness could not complete that request. You can send it again; the error is shown in the Harness web app.',
-                       true, COALESCE(r.completed_at, r.created_at),
-                       COALESCE(r.completed_at, r.created_at)
-                FROM runs r
-                INNER JOIN channel_inbound_events e
-                  ON e.id=r.channel_origin_event_id
-                 AND e.owner_user_id=r.owner_user_id
-                CROSS JOIN checkpoint c
-                WHERE r.owner_user_id=@owner
-                  AND e.status='admitted' AND e.kind='message'
-                  AND e.channel_mode='text' AND r.status='failed'
-                  AND COALESCE(r.completed_at, r.created_at) >= c.started_at
-                  AND NOT EXISTS (
-                      SELECT 1
-                      FROM channel_outbox existing
-                      WHERE existing.source_run_id=r.id
-                        AND existing.source_run_sequence IS NULL
-                  )
-                ON CONFLICT DO NOTHING
-                RETURNING 1
-            )
-            SELECT EXISTS (SELECT 1 FROM inserted), EXISTS (
-                SELECT 1
-                FROM channel_outbox o
-                INNER JOIN channel_inbound_events e ON e.id=o.source_event_id
-                LEFT JOIN runs r
-                  ON r.id=o.source_run_id AND r.owner_user_id=e.owner_user_id
-                WHERE o.owner_user_id=@owner
-                  AND o.status='queued' AND o.presentation_pending
-                  AND o.available_at <= clock_timestamp()
-                  AND harness_channel_lineage_current(o.binding_id, o.route_generation, o.connection_generation)
-                  -- A held final reply wakes nothing until it is released (no busy loop).
-                  AND NOT {{HeldFinalReplySql(turnChanges)}}
-            );
-            """;
+    private const string ProjectResponsesSql = """
+        WITH checkpoint AS (
+            SELECT started_at
+            FROM channel_projection_checkpoints
+            WHERE projection='assistant_messages_v1'
+        )
+        INSERT INTO channel_outbox (
+            id, owner_user_id, account_id, source_event_id, source_run_id,
+            source_message_id, source_run_sequence,
+            conversation_kind,
+            native_scope_id, native_conversation_id, native_thread_id,
+            native_target_user_id, native_group_id, content,
+            presentation_pending, available_at, created_at)
+        SELECT gen_random_uuid(), e.owner_user_id, e.account_id, e.id, r.id,
+               NULL, NULL,
+               e.conversation_kind, e.native_scope_id, e.native_conversation_id,
+               e.native_thread_id,
+               CASE WHEN e.conversation_kind='direct'
+                    THEN e.native_user_id ELSE NULL END,
+               e.native_group_id, 'Harness could not complete that request. You can send it again; the error is shown in the Harness web app.',
+               true, COALESCE(r.completed_at, r.created_at),
+               COALESCE(r.completed_at, r.created_at)
+        FROM runs r
+        INNER JOIN channel_inbound_events e
+          ON e.id=r.channel_origin_event_id
+         AND e.owner_user_id=r.owner_user_id
+        CROSS JOIN checkpoint c
+        WHERE r.owner_user_id=@owner
+          AND e.status='admitted' AND e.kind='message'
+          AND e.channel_mode='text' AND r.status='failed'
+          AND COALESCE(r.completed_at, r.created_at) >= c.started_at
+          AND NOT EXISTS (
+              SELECT 1
+              FROM channel_outbox existing
+              WHERE existing.source_run_id=r.id
+                AND existing.source_run_sequence IS NULL
+          )
+        ON CONFLICT DO NOTHING;
+        """;
 
     // A queued reply (o, its event e, its run r) that is its run's final reply while the turn-change
     // source still awaits the run's settlement (bounded by that source).
@@ -2356,38 +2326,46 @@ internal sealed class ChannelOutboxStore(
             content = "…" + content[start..];
             truncated = true;
         }
-        return new(content.Trim(), truncated);
+        // The excerpt can be blank although the reasoning is not: some models end theirs in thousands of line breaks.
+        content = content.Trim();
+        return content.Length == 0 ? null : new(content, truncated);
     }
 
     private static string Summary(string content)
     {
         var firstLine = content.Split(['\r', '\n'], 2)[0].Trim();
-        var value = firstLine.Length == 0 ? content.Trim() : firstLine;
-        return value.Length <= ChannelPresentationContract.MaxSummaryCharacters
-            ? value
-            : WithEllipsis(value, ChannelPresentationContract.MaxSummaryCharacters);
-    }
-
-    private static string WithEllipsis(string value, int maximum)
-    {
-        if (value.Length <= maximum) return value;
-        var end = maximum - 1;
-        if (end > 0 && char.IsHighSurrogate(value[end - 1])
-            && char.IsLowSurrogate(value[end]))
-            end--;
-        return value[..end] + "…";
+        return TextBounds.Ellipsize(firstLine.Length == 0 ? content.Trim() : firstLine,
+            ChannelPresentationContract.MaxSummaryCharacters);
     }
 
     /// <summary>The owners one idle pass visits: its projection and its claim share this read.</summary>
     internal Task<IReadOnlyList<Guid>> ActiveOwnersAsync(CancellationToken cancellationToken) =>
         ChannelOwners.ActiveAsync(_connectionString, cancellationToken);
 
-    internal async Task<ChannelOutboxItem?> ClaimAsync(CancellationToken cancellationToken, IReadOnlyList<Guid>? owners = null) =>
-        await _rotation.ClaimAsync(owners ?? await ActiveOwnersAsync(cancellationToken), async owner =>
+    internal async Task<ChannelOutboxItem?> ClaimAsync(CancellationToken cancellationToken, IReadOnlyList<Guid>? owners = null)
+    {
+        var prepared = false;
+        var item = await _rotation.ClaimAsync(owners ?? await ActiveOwnersAsync(cancellationToken), async owner =>
         {
-            await PrepareNextPresentationAsync(owner, cancellationToken);
+            prepared |= await PrepareNextPresentationAsync(owner, cancellationToken);
             return await ClaimAsync(owner, cancellationToken);
         });
+        if (prepared)
+        {
+            typingWakeSignal.Signal();
+            activityWakeSignal.Signal();
+            // Only a pass that prepared a reply asks for the next one at once: each takes a reply out of the pending
+            // ones, so this ends. A reply waiting behind an earlier one of its address, however long that takes to be
+            // sent, asks for nothing (no busy loop).
+            if (item is null) wakeSignal.Signal();
+        }
+        return item;
+    }
+
+    // A send still "sending" after its lease: nothing but a stopped process or lost storage leaves one, whether or not its
+    // route has closed since (ChannelRouteLifecycle.SettleDeliverySql records the same).
+    internal const string LostSendError =
+        "Harness restarted or lost storage while a channel send was in progress; delivery is unknown.";
 
     // Before each claim, in its transaction: a reply still queued an hour after it was written fails unsent
     // (MaximumReplyAge) and stops holding later replies of its address, and a send whose lease ran out becomes
@@ -2396,7 +2374,7 @@ internal sealed class ChannelOutboxStore(
     // release do; a statement that locks one row, or skips locked rows (the claim's candidate), waits on no second
     // row. So two of them cannot each hold a row the other waits for. The voice
     // outbox follows the same order (ChannelVoiceOutboxStore.RecoverSql).
-    internal const string ExpireSql = """
+    internal const string ExpireSql = $"""
         WITH locked AS MATERIALIZED (
             SELECT id FROM channel_outbox
             WHERE owner_user_id=@owner
@@ -2414,14 +2392,14 @@ internal sealed class ChannelOutboxStore(
             UPDATE channel_outbox
             SET status='indeterminate', lease_until=NULL,
                 dispatched_at=COALESCE(dispatched_at, clock_timestamp()),
-                last_error='Harness restarted or lost storage while a channel send was in progress; delivery is unknown.',
+                last_error='{LostSendError}',
                 updated_at=clock_timestamp()
             WHERE id=ANY(ARRAY(SELECT id FROM locked)) AND status='sending' AND lease_until < clock_timestamp()
             RETURNING id, attempt_count
         )
         UPDATE channel_delivery_attempts d
         SET outcome='indeterminate',
-            error='Harness restarted or lost storage while a channel send was in progress; delivery is unknown.',
+            error='{LostSendError}',
             completed_at=clock_timestamp()
         FROM recovered r
         WHERE d.outbox_id=r.id AND d.attempt_number=r.attempt_count
@@ -3006,6 +2984,7 @@ internal sealed class ChannelOutboxWorker(
     ILogger<ChannelOutboxWorker> logger) : BackgroundService
 {
     internal const int DispatchConcurrency = 4;
+    private static readonly TimeSpan OutcomeRecordingTime = TimeSpan.FromSeconds(5);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -3098,9 +3077,13 @@ internal sealed class ChannelOutboxWorker(
                 // nothing crossed the wire. An exception provides no such proof.
                 result = new(ChannelSendOutcome.Indeterminate, exception.Message);
             }
-            try { await store.CompleteAsync(item, result, stoppingToken); }
+            // The outcome is known, so a stopping server still records it, for a bounded time: unrecorded, a reply that was
+            // sent, or one that never was, would become "delivery unknown" once its lease ends.
+            using var recording = new CancellationTokenSource();
+            using var bounded = stoppingToken.Register(() => recording.CancelAfter(OutcomeRecordingTime));
+            try { await store.CompleteAsync(item, result, recording.Token); }
             catch (Exception exception) when (
-                exception is NpgsqlException or TimeoutException)
+                exception is NpgsqlException or TimeoutException or OperationCanceledException)
             {
                 // Never redispatch an expired "sending" row: recovery marks it
                 // indeterminate because the frame may already be on the wire.

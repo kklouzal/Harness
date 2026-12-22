@@ -103,7 +103,8 @@ internal sealed class ChannelOutageNotices : BackgroundService, IProviderOutageL
     private readonly SemaphoreSlim _pass = new(1, 1);
     // Per run: failures since the last success and when the next attempt is due (a TimeProvider timestamp and delay).
     private readonly Dictionary<Guid, Retry> _retries = [];
-    // Notices recorded on runs, as last seen, so one whose run row disappears is still deleted.
+    // Posted notices: recorded on their runs, as last seen, so one whose run row disappears is still deleted; or not yet
+    // recorded, because storage failed after the post, so the next pass records or deletes it instead of posting another.
     private readonly Dictionary<Guid, Known> _known = [];
 
     public ChannelOutageNotices(IConfiguration configuration, ChannelAdapterCatalog adapters, RunProviderPauses pauses,
@@ -216,6 +217,12 @@ internal sealed class ChannelOutageNotices : BackgroundService, IProviderOutageL
                 await ClearAsync(owner, row.RunId, notice, cancellationToken);
             return;
         }
+        if (_known.TryGetValue(row.RunId, out var unrecorded) && !unrecorded.Recorded)
+        {
+            if (await RecordAsync(owner, row.RunId, unrecorded.Record, cancellationToken))
+                _known[row.RunId] = unrecorded with { Recorded = true };
+            return;
+        }
         if (!row.Paused || row.Account is not { } origin || row.Target is not { } target || !row.AccountAvailable
             || !_adapters.TryResolveCapability<IChannelOutageNoticeCapability>(origin.Type, out var capability)
             || !Due(row.RunId))
@@ -239,15 +246,16 @@ internal sealed class ChannelOutageNotices : BackgroundService, IProviderOutageL
             Failed(row.RunId, exception, "posted", exception is ChannelOutageNoticeNotRecoverableException ? MaximumRetryDelay : null);
             return;
         }
-        if (await RecordAsync(owner, row.RunId, posted, cancellationToken))
-        {
+        if (_logger.IsEnabled(LogLevel.Information))
+            _logger.LogInformation("Posted an outage notice for paused run {RunId} on channel account {AccountId}", row.RunId, origin.Id);
+        // Known before it is recorded, which may fail. When the run row went away between the read and the post (its
+        // conversation was deleted), the notice is taken down again from here. A stopping server still records it, for a
+        // bounded time: only the record lets the next process remove it.
+        _known[row.RunId] = new(origin, posted, Recorded: false);
+        using var recording = new CancellationTokenSource();
+        using var bounded = cancellationToken.Register(() => recording.CancelAfter(TimeSpan.FromSeconds(5)));
+        if (await RecordAsync(owner, row.RunId, posted, recording.Token))
             _known[row.RunId] = new(origin, posted);
-            if (_logger.IsEnabled(LogLevel.Information))
-                _logger.LogInformation("Posted an outage notice for paused run {RunId} on channel account {AccountId}", row.RunId, origin.Id);
-            return;
-        }
-        // The run row went away between the read and the post (its conversation was deleted): take the notice down again.
-        _known[row.RunId] = new(origin, posted);
     }
 
     private enum DeleteOutcome { Deleted, Unrecoverable, Failed }
@@ -406,7 +414,7 @@ internal sealed class ChannelOutageNotices : BackgroundService, IProviderOutageL
     private sealed record Row(Guid RunId, string ProviderName, DateTime Since, bool Paused, ChannelOutageNoticeRecord? Notice,
         ChannelOutageNoticeTarget? Target, ChannelAccountContext? Account, bool AccountAvailable);
 
-    private sealed record Known(ChannelAccountContext Account, ChannelOutageNoticeRecord Record);
+    private sealed record Known(ChannelAccountContext Account, ChannelOutageNoticeRecord Record, bool Recorded = true);
 
     private sealed record Retry(int Failures, long FailedAt, TimeSpan Delay);
 

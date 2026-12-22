@@ -242,8 +242,14 @@ internal sealed class ChannelTopologyWorker(
                     if (logger.IsEnabled(LogLevel.Warning))
                         logger.LogWarning(exception,
                             "Channel topology event {TopologyEventId} failed", item.Id);
-                    await store.FailOrRequeueAsync(
-                        item, exception.Message, stoppingToken);
+                    try { await store.FailOrRequeueAsync(item, exception.Message, stoppingToken); }
+                    catch (Exception persistence) when (persistence is NpgsqlException or TimeoutException)
+                    {
+                        // The lease recovers the event. Escaping here would end the worker, and with it the server.
+                        if (logger.IsEnabled(LogLevel.Warning))
+                            logger.LogWarning(persistence,
+                                "Channel topology event {TopologyEventId} could not be requeued; its lease will recover it", item.Id);
+                    }
                 }
             }
         }
