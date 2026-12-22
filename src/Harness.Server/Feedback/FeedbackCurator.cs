@@ -187,6 +187,8 @@ internal sealed class FeedbackCurator(
         internal string Nonce { get; } = nonce;
         internal FeedbackCurationOutput.Knowledge Knowledge { get; } = knowledge;
         internal int Steps;
+        /// <summary>The load gate is holding this call's next request back.</summary>
+        internal bool Waiting;
         internal long PromptTokens;
         internal long CompletionTokens;
         internal int ToolBytes;
@@ -205,7 +207,6 @@ internal sealed class FeedbackCurator(
     /// <summary>Runs one job to its validated result and writes it. False when the job was withdrawn meanwhile.</summary>
     internal async Task<bool> RunAsync(Guid administrator, ProviderConfig provider, FeedbackCurationJob job, CancellationToken cancellationToken)
     {
-        using var wall = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var budget = job.Kind switch
         {
             "triage" => FeedbackCuratorBudget.Triage,
@@ -214,7 +215,8 @@ internal sealed class FeedbackCurator(
             "refresh" => FeedbackCuratorBudget.Refresh,
             _ => throw new InvalidOperationException("Unknown curation job kind."),
         };
-        wall.CancelAfter(budget.WallTime);
+        using var limit = new CancellationTokenSource(budget.WallTime, clock);
+        using var wall = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, limit.Token);
         var call = new Call(budget, provider, administrator, Convert.ToHexString(RandomNumberGenerator.GetBytes(12)).ToLowerInvariant(),
             new FeedbackCurationOutput.Knowledge(source.Exists));
         try
@@ -264,6 +266,8 @@ internal sealed class FeedbackCurator(
         }
         catch (OperationCanceledException) when (wall.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
+            // Its time went on waiting for a busy server, which is no fault of the job.
+            if (call.Waiting) throw new ProviderLoadDeferredException();
             throw new TimeoutException($"The curator did not finish within its {budget.WallTime.TotalMinutes:0}-minute limit.");
         }
     }
@@ -505,14 +509,19 @@ internal sealed class FeedbackCurator(
         }
     }
 
-    /// <summary>Waits for the background load gate; a provider that is down defers the whole job instead.</summary>
+    /// <summary>
+    /// Waits for the background load gate. A provider that is down defers the whole job instead, as does a wait that
+    /// outlasts the call's wall time.
+    /// </summary>
     private async Task AdmitAsync(Call call, CancellationToken cancellationToken)
     {
         while (!await loadGate.TryAdmitAsync(call.Provider, BackgroundProviderWorkload.FeedbackCuration, cancellationToken))
         {
             if (outages?.IsDown(call.Provider.Id) == true) throw new ProviderOutageDeferredException();
+            call.Waiting = true;
             await Task.Delay(BackgroundProviderLoadGate.RecheckDelay, clock, cancellationToken);
         }
+        call.Waiting = false;
     }
 
     private async Task<T> LoopAsync<T>(Call call, string task, string context, HarnessToolDefinition submit, Func<string, T> parse, CancellationToken cancellationToken)

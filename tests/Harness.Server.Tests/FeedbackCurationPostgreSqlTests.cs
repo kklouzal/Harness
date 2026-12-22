@@ -18,12 +18,13 @@ public sealed class FeedbackCurationPostgreSqlTests
     internal const string CuratorType = "test-feedback-curator";
 
     /// <summary>A chat provider with deferred tool execution whose every turn is scripted by the test.</summary>
-    internal sealed class ScriptedCurator : IProviderPlugin, IProviderChatCapability, IProviderDeferredToolExecutionCapability, IProviderTurnExecutor
+    internal sealed class ScriptedCurator(string type = CuratorType)
+        : IProviderPlugin, IProviderChatCapability, IProviderDeferredToolExecutionCapability, IProviderTurnExecutor
     {
-        public ProviderPluginDescriptor Descriptor { get; } = new(CuratorType, "Test curator",
+        public ProviderPluginDescriptor Descriptor { get; } = new(type, "Test curator",
             ProviderCapabilities.Chat | ProviderCapabilities.Tools | ProviderCapabilities.DeferredToolExecution, []);
         public IProviderTurnExecutor TurnExecutor => this;
-        public string ProviderType => CuratorType;
+        public string ProviderType => type;
         internal bool Images { get; set; }
         public bool SupportsImageToolResults => Images;
         internal List<HarnessTurnRequest> Requests { get; } = [];
@@ -115,7 +116,7 @@ public sealed class FeedbackCurationPostgreSqlTests
         internal CurrentUser Alice { get; private set; } = null!;
         internal CurrentUser Bob { get; private set; } = null!;
         internal Guid ProviderId { get; } = Guid.NewGuid();
-        internal ScriptedCurator Model { get; } = new();
+        internal ScriptedCurator Model { get; private set; } = new();
         internal ActiveMemoryTestSupport.Embedding Embedding { get; } = new();
         internal FeedbackStore Feedback { get; private set; } = null!;
         internal FeedbackCurationStore Store { get; private set; } = null!;
@@ -126,9 +127,11 @@ public sealed class FeedbackCurationPostgreSqlTests
         internal ManualTimeProvider Time { get; } = new(DateTimeOffset.UtcNow);
         internal ProviderOutageTracker Tracker { get; private set; } = null!;
 
-        internal static async Task<Scene> CreateAsync(bool configure = true, WebFetchService? webFetch = null)
+        /// <param name="tensorFoldLoad">Makes the curation provider a TensorFold server that reports this load whenever it is asked.</param>
+        internal static async Task<Scene> CreateAsync(bool configure = true, WebFetchService? webFetch = null, Func<string>? tensorFoldLoad = null)
         {
             var scene = new Scene();
+            if (tensorFoldLoad is not null) scene.Model = new(ProviderTypes.TensorFold);
             await scene._schema.InitializeAsync();
             var cs = scene.Cs;
             scene.Admin = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, $"curation-admin-{Guid.NewGuid():N}", "Ada Admin"));
@@ -138,7 +141,7 @@ public sealed class FeedbackCurationPostgreSqlTests
             var embedding = Guid.NewGuid();
             await ExecuteAsync(cs, $"""
                 INSERT INTO providers (id, owner_user_id, name, type, base_url, model, request_timeout_seconds, enabled, display_order, embedding_dimensions)
-                VALUES (@curator, NULL, 'Curator', '{CuratorType}', 'http://192.168.1.50:8080/', 'curator-model', 60, TRUE, 80, NULL),
+                VALUES (@curator, NULL, 'Curator', '{scene.Model.ProviderType}', 'http://192.168.1.50:8080/', 'curator-model', 60, TRUE, 80, NULL),
                        (@embedding, NULL, 'Test embedding', '{ActiveMemoryTestSupport.EmbeddingType}', 'http://embedding.test', 'test-embedding', 30, TRUE, 81,
                         {ActiveMemoryTestSupport.Dimensions});
                 UPDATE provider_defaults SET default_embedding_provider_id=@embedding WHERE owner_user_id IS NULL;
@@ -155,13 +158,14 @@ public sealed class FeedbackCurationPostgreSqlTests
             scene.Adapters = new ProviderAdapterCatalog([scene.Model, scene.Embedding]);
             scene.Tracker = new ProviderOutageTracker(scene.Probe, new ProviderOutageTests.RecordingOutageStore(),
                 NullLogger<ProviderOutageTracker>.Instance, scene.Time);
-            // Not TensorFold: the gate reads no statistics and admits unless the provider is down.
+            // For any other type the gate reads no statistics and admits unless the provider is down.
             var gate = new BackgroundProviderLoadGate(new TensorFoldServerStatsReader(
-                new TensorFoldServerStatsTests.Handler(_ => throw new InvalidOperationException("No statistics are read.")),
-                NullLogger<TensorFoldServerStatsReader>.Instance, new TensorFoldServerStatsTests.ManualClock()),
-                NullLogger<BackgroundProviderLoadGate>.Instance, outages: scene.Tracker);
+                new TensorFoldServerStatsTests.Handler(_ => tensorFoldLoad is null
+                    ? throw new InvalidOperationException("No statistics are read.") : TensorFoldServerStatsTests.Json(tensorFoldLoad())),
+                NullLogger<TensorFoldServerStatsReader>.Instance, scene.Time),
+                NullLogger<BackgroundProviderLoadGate>.Instance, scene.Time, scene.Tracker);
             var curator = new FeedbackCurator(scene.Store, new FeedbackSourceSnapshot(scene._source), scene.Adapters, scene.Registry, gate,
-                NullLogger<FeedbackCurator>.Instance, webFetch: webFetch, outages: scene.Tracker);
+                NullLogger<FeedbackCurator>.Instance, webFetch: webFetch, timeProvider: scene.Time, outages: scene.Tracker);
             scene.Worker = new FeedbackCurationWorker(scene.Store, curator, scene.Registry, scene.Adapters, new DatabaseInitializationReadiness(),
                 new FeedbackCurationWakeSignal(), NullLogger<FeedbackCurationWorker>.Instance, outages: scene.Tracker);
             return scene;
@@ -342,6 +346,60 @@ public sealed class FeedbackCurationPostgreSqlTests
         await scene.DueAsync();
         Assert.Equal(1, await scene.PassAsync());
         Assert.Equal("triage", await ScalarAsync<string>(scene.Cs, "SELECT kind FROM feedback_review_messages WHERE feedback_id=@id", ("id", id)));
+    }
+
+    // A TensorFold busy with conversations holds the curator's requests back, one per ten minutes getting through. A wait that
+    // outlasts the job's twenty minutes is the server's load, not a failed attempt.
+    [PostgreSqlFact]
+    public async Task WaitingOutABusyServerDefersTheJobWithoutCountingAnAttempt()
+    {
+        var running = 1;
+        await using var scene = await Scene.CreateAsync(tensorFoldLoad: () =>
+            $$$"""{"schema_version":1,"limits":{"lanes":1},"load":{"requests_running":{{{running}}},"requests_waiting":0}}""");
+        var id = await scene.SubmitAsync(scene.Alice, "The send button is hidden on phones.");
+        scene.Model.Fallback = _ => Calls((FeedbackSourceSnapshot.SearchTool, new { query = "send" }));
+        var pass = scene.PassAsync();
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+        while (!pass.IsCompleted && DateTime.UtcNow < deadline)
+        {
+            // Only the armed recheck is let through, so the clock never outruns the curator.
+            if (scene.Time.HasTimerDueAt(scene.Time.GetUtcNow() + BackgroundProviderLoadGate.RecheckDelay))
+                scene.Time.Advance(BackgroundProviderLoadGate.RecheckDelay);
+            else await Task.Delay(5, TestContext.Current.CancellationToken);
+        }
+        Assert.Equal(1, await pass);
+        Assert.Equal(FeedbackCuratorBudget.Triage.WallTime, scene.Time.Elapsed);
+        Assert.Single(scene.Model.Requests);
+        Assert.True(await ScalarAsync<bool>(scene.Cs,
+            "SELECT state='pending' AND attempts=0 AND last_error IS NULL AND available_at > clock_timestamp() FROM feedback_curation_jobs WHERE feedback_id=@id", ("id", id)));
+
+        running = 0;
+        scene.Time.Advance(TensorFoldServerStatsReader.AvailableLifetime);
+        scene.Model.Fallback = Researcher;
+        await scene.DueAsync();
+        Assert.Equal(1, await scene.PassAsync());
+        Assert.Equal(1L, await ScalarAsync<long>(scene.Cs, "SELECT count(*) FROM feedback_review_messages WHERE feedback_id=@id AND kind='triage'", ("id", id)));
+    }
+
+    // Jobs take minutes, and clearing the provider says that no curation runs: the pass asks again before each job.
+    [PostgreSqlFact]
+    public async Task ClearingTheProviderDuringAPassSendsItNoFurtherFeedback()
+    {
+        await using var scene = await Scene.CreateAsync();
+        await scene.SubmitAsync(scene.Alice, "The send button is hidden on phones.");
+        await scene.SubmitAsync(scene.Bob, "Send button missing on mobile.");
+        scene.Model.Fallback = request =>
+        {
+            using var connection = new NpgsqlConnection(scene.Cs);
+            connection.Open();
+            using var clear = new NpgsqlCommand("UPDATE provider_defaults SET default_feedback_curation_provider_id=NULL WHERE owner_user_id IS NULL", connection);
+            clear.ExecuteNonQuery();
+            return Researcher(request);
+        };
+        Assert.Equal(1, await scene.PassAsync());
+        Assert.Single(scene.Model.Requests.Select(Subject).Distinct());
+        Assert.Equal(1L, await ScalarAsync<long>(scene.Cs, "SELECT count(*) FROM feedback_review_messages WHERE kind='triage'"));
+        Assert.True(await ScalarAsync<bool>(scene.Cs, "SELECT count(*)=1 AND bool_and(state='pending' AND attempts=0) FROM feedback_curation_jobs"));
     }
 
     // A topic change holds the topics lock while it updates member submissions and queues rewrites. Whoever needs that lock too
