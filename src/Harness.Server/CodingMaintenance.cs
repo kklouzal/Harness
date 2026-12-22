@@ -11,8 +11,8 @@ internal sealed record CodingStorageMeasurement(
 /// <list type="bullet">
 /// <item><c>pack</c>: <c>git gc --prune=2.weeks.ago</c> daily, or early after many snapshots.</item>
 /// <item><c>reconcile</c>: a branch whose conversation is gone (deleted, or its agent deleted) is
-/// abandoned: its worktree is removed and its branch archived as <c>refs/harness/archive/&lt;c&gt;</c>;
-/// stray worktree directories are removed.</item>
+/// abandoned: its worktree is removed and its branch archived as <c>refs/harness/archive/&lt;c&gt;</c>, with
+/// the worktree's uncommitted files; stray worktree directories are removed.</item>
 /// <item><c>retention</c>: 30 days after abandonment, the branch's snapshot, checkpoint, safety and
 /// archive refs are deleted (the next pack prunes the objects).</item>
 /// <item><c>reclaim</c>: in a worktree idle for 14 days, ignored content of rebuildable dependency
@@ -207,69 +207,24 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
                 OR (b.status = 'parked' AND NOT EXISTS(SELECT 1 FROM coding_conversations cc WHERE cc.conversation_id = b.source_conversation_id)));
             """, projectId, cancellationToken, now);
         var removed = 0;
+        // Each branch is contained: one that cannot be settled now (an unreadable file in its worktree, say) is retried by the
+        // failed task's next pass and holds up neither the others nor the directories below.
+        var failures = new List<string>();
         foreach (var branch in await Store.ListBranchesAsync(ownerUserId, projectId, includeRetired: false, cancellationToken))
         {
             // A retired isolated subagent's worktree goes too; its branch stays while parked (unmerged work for the user).
             if (branch.Status is not ("abandoned" or "merged" or "parked")) continue;
-            if (branch.WorktreeState == "removed")
-            {
-                // A parked branch the user merged or deleted lost its worktree when it was parked: only the branch goes now.
-                if (branch.IsMember && branch.Status == "abandoned") await ArchiveAndDeleteBranchAsync(project, branch, cancellationToken);
-                continue;
-            }
-            // A merged conversation still exists and can still take turns until its worktree is
-            // gone. Under the conversation row lock that turn and terminal admission take, the
-            // worktree is claimed for removal only while nothing works in it (turn, background
-            // command, subagent, terminal, or a run whose settlement and turn commit are still
-            // pending). A later turn is refused cleanly by the claim, so no uncommitted work is
-            // deleted under a running turn; the git work below holds no database lock. The conversation's git
-            // lane is held as for reclaim, so a worktree creation already under way (EnsureWorktreeAsync) finishes
-            // first and one starting later sees the claim, and neither writes its state over the removal's.
-            using var lane = await service.EnterGitLaneAsync(branch.ConversationId, cancellationToken);
-            if (!await Store.ClaimWorktreeAsync(ownerUserId, branch.ConversationId, "removing", "TRUE", _ => { },
-                    () => service.IsSettling(branch.ConversationId), cancellationToken))
-                continue;
-            var destructive = false;
             try
             {
-                // A member branch abandoned without being discarded is checked once more (and parked if it still holds
-                // unmerged work); a parked one gets its uncommitted files committed. Then a parked branch loses only its worktree.
-                if (branch.IsMember && await service.SettleMemberWorktreeAsync(branch,
-                        await service.DiscardedAsync(ownerUserId, branch.ConversationId, cancellationToken), cancellationToken) == "parked")
-                {
-                    destructive = true;
-                    diagnostics?.Forget(branch.ConversationId);
-                    await Engine.RemoveWorktreeAsync(project, branch.ConversationId, cancellationToken);
-                    await service.SetWorktreeStateAsync(branch, "removed", null, cancellationToken);
-                    RemoveProjectCheckCaches(branch.OwnerUserId, projectId, branch.ConversationId);
-                    removed++;
-                    continue;
-                }
-                var tip = await Engine.ResolveAsync(project, $"refs/heads/{branch.BranchName}", cancellationToken);
-                // The archive ref is written before anything is removed: a failed write leaves the
-                // worktree and branch as they were (the task fails and is retried), so the branch's
-                // commits never lose their last ref. A retry after a failed branch deletion finds the
-                // worktree already gone (idempotent) and archives the same tip again.
-                if (tip is not null)
-                    Require(await Engine.RunAsync(project, ["update-ref", GitEngine.ArchiveRef(branch.ConversationId), tip],
-                        token: cancellationToken), "archive the branch");
-                destructive = true;
-                // Its analyses stop before the worktree and their scratch go.
-                diagnostics?.Forget(branch.ConversationId);
-                await Engine.RemoveWorktreeAsync(project, branch.ConversationId, cancellationToken);
-                if (tip is not null)
-                    Require(await Engine.RunAsync(project, ["update-ref", "-d", $"refs/heads/{branch.BranchName}", tip],
-                        token: cancellationToken), "delete the archived branch");
+                if (await RemoveBranchAsync(ownerUserId, project, branch, cancellationToken)) removed++;
             }
-            catch when (!destructive && branch.WorktreeState != "removing")
+            catch (Exception failure) when (failure is GitOperationException or IOException or UnauthorizedAccessException)
             {
-                // Nothing was removed, so the conversation keeps its worktree until the retry.
-                await service.SetWorktreeStateAsync(branch, branch.WorktreeState, branch.WorktreeError, CancellationToken.None);
-                throw;
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning(failure, "The worktree or branch of conversation {ConversationId} could not be removed; it will be retried",
+                        branch.ConversationId);
+                failures.Add($"{branch.BranchName}: {failure.Message}");
             }
-            await service.SetWorktreeStateAsync(branch, "removed", null, cancellationToken);
-            RemoveProjectCheckCaches(branch.OwnerUserId, projectId, branch.ConversationId);
-            removed++;
         }
         // Directories under worktrees/ that no branch record owns (an interrupted creation or import).
         // The directories are listed before the branch records are read: a conversation's record
@@ -291,18 +246,79 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
                 RemoveProjectCheckCaches(ownerUserId, projectId, id);
             }
         }
+        if (failures.Count > 0)
+            throw new GitOperationException($"{failures.Count} branch(es) could not be removed. {string.Join(" ", failures)}");
         return removed;
     }
 
-    // The branch tip is archived (refs/harness/archive/<conversation>) before the branch is deleted; idempotent.
+    // Removes the worktree and, unless parked, the branch of one abandoned, merged or parked branch, after archiving what they
+    // hold; true when a worktree was removed.
+    private async Task<bool> RemoveBranchAsync(Guid ownerUserId, ExecRootDescriptor project, CodingBranch branch, CancellationToken cancellationToken)
+    {
+        if (branch.WorktreeState == "removed")
+        {
+            // A parked branch the user merged or deleted lost its worktree when it was parked: only the branch goes now.
+            if (branch.IsMember && branch.Status == "abandoned") await ArchiveAndDeleteBranchAsync(project, branch, cancellationToken);
+            return false;
+        }
+        // A merged conversation still exists and can still take turns until its worktree is
+        // gone. Under the conversation row lock that turn and terminal admission take, the
+        // worktree is claimed for removal only while nothing works in it (turn, background
+        // command, subagent, terminal, or a run whose settlement and turn commit are still
+        // pending). A later turn is refused cleanly by the claim, so no uncommitted work is
+        // deleted under a running turn; the git work below holds no database lock. The conversation's git
+        // lane is held as for reclaim, so a worktree creation already under way (EnsureWorktreeAsync) finishes
+        // first and one starting later sees the claim, and neither writes its state over the removal's.
+        using var lane = await service.EnterGitLaneAsync(branch.ConversationId, cancellationToken);
+        if (!await Store.ClaimWorktreeAsync(ownerUserId, branch.ConversationId, "removing", "TRUE", _ => { },
+                () => service.IsSettling(branch.ConversationId), cancellationToken))
+            return false;
+        var archive = GitEngine.ArchiveRef(branch.ConversationId);
+        // A removal that failed or was interrupted once it had begun: it archived everything first, and what is left of the
+        // worktree now may be only part of it.
+        var begun = branch.WorktreeState == "removing" && await Engine.ResolveAsync(project, archive, cancellationToken) is not null;
+        var status = branch.Status;
+        try
+        {
+            // The archive ref is written before anything is removed: a failed read or write leaves the worktree and branch as
+            // they were (the task fails and is retried), so neither the branch's commits nor uncommitted files lose their last ref.
+            if (!begun)
+            {
+                (status, var kept) = await service.SettleWorktreeAsync(branch,
+                    await service.DiscardedAsync(ownerUserId, branch.ConversationId, cancellationToken), cancellationToken);
+                if (kept is not null) await ArchiveAsync(project, archive, kept, cancellationToken);
+            }
+        }
+        catch when (branch.WorktreeState != "removing")
+        {
+            // Nothing was removed, so the conversation keeps its worktree until the retry.
+            await service.SetWorktreeStateAsync(branch, branch.WorktreeState, branch.WorktreeError, CancellationToken.None);
+            throw;
+        }
+        // Its analyses stop before the worktree and their scratch go.
+        diagnostics?.Forget(branch.ConversationId);
+        await Engine.RemoveWorktreeAsync(project, branch.ConversationId, cancellationToken);
+        if (status != "parked") await ArchiveAndDeleteBranchAsync(project, branch, cancellationToken);
+        await service.SetWorktreeStateAsync(branch, "removed", null, cancellationToken);
+        RemoveProjectCheckCaches(branch.OwnerUserId, branch.ProjectId, branch.ConversationId);
+        return true;
+    }
+
+    // The branch tip is archived (refs/harness/archive/<conversation>), unless the archive already holds it with the worktree's
+    // uncommitted work on top, before the branch is deleted; idempotent.
     private async Task ArchiveAndDeleteBranchAsync(ExecRootDescriptor project, CodingBranch branch, CancellationToken cancellationToken)
     {
-        if (await Engine.ResolveAsync(project, $"refs/heads/{branch.BranchName}", cancellationToken) is not { } tip) return;
-        Require(await Engine.RunAsync(project, ["update-ref", GitEngine.ArchiveRef(branch.ConversationId), tip], token: cancellationToken),
-            "archive the branch");
+        if (await Engine.ResolveAsync(project, $"refs/heads/{branch.BranchName}^{{commit}}", cancellationToken) is not { } tip) return;
+        var archive = GitEngine.ArchiveRef(branch.ConversationId);
+        if (await Engine.ResolveAsync(project, archive, cancellationToken) is not { } kept
+            || !await Engine.IsAncestorAsync(project, tip, kept, cancellationToken))
+            await ArchiveAsync(project, archive, tip, cancellationToken);
         Require(await Engine.RunAsync(project, ["update-ref", "-d", $"refs/heads/{branch.BranchName}", tip], token: cancellationToken),
             "delete the archived branch");
     }
+
+    private async Task ArchiveAsync(ExecRootDescriptor project, string archive, string commit, CancellationToken cancellationToken) =>
+        Require(await Engine.RunAsync(project, ["update-ref", archive, commit], token: cancellationToken), "archive the branch");
 
     private static void Require(GitRunResult result, string operation)
     {

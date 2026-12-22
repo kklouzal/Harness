@@ -638,36 +638,47 @@ internal sealed partial class CodingService
     // ---- Branch maintenance (CodingMaintenance.ReconcileAsync) ----
 
     /// <summary>
-    /// Before a retired member's worktree is removed: an abandoned branch that was not discarded is checked once more and
-    /// parked instead when it still holds unmerged work (retirement read a record; this reads git). Returns the status to
-    /// apply (parked or abandoned). A parked branch's uncommitted worktree content is committed to it first, so removing the
-    /// directory loses nothing. The caller holds the member's git lane and its worktree claim.
+    /// Before a worktree is removed: a member's abandoned branch that was not discarded is checked once more and parked
+    /// instead when it still holds unmerged work (retirement read a record; this reads git). Returns the status to apply and
+    /// the commit to archive (null when the branch is gone and no worktree is left): the branch tip, or, when the worktree
+    /// holds something no commit of the branch has (files edited in a terminal, by a background command or in a turn whose
+    /// commit failed), a commit of it on top, which a member's branch also moves to. The caller holds the conversation's git
+    /// lane and its worktree claim, and archives before it removes anything.
     /// </summary>
-    internal async Task<string> SettleMemberWorktreeAsync(CodingBranch member, bool discarded, CancellationToken cancellationToken)
+    internal async Task<(string Status, string? Archive)> SettleWorktreeAsync(CodingBranch branch, bool discarded,
+        CancellationToken cancellationToken)
     {
-        if (member.WorktreeState is "removed" or "pending" || (member.Status == "abandoned" && discarded)) return member.Status;
-        var worktree = Worktree(member);
+        var project = branch.ProjectRoot.IfRunning();
+        var tip = await engine.ResolveAsync(project, $"refs/heads/{branch.BranchName}^{{commit}}", cancellationToken);
+        var worktree = Worktree(branch) with { Passive = true };
         var root = worktree.Root;
-        var captured = await engine.CaptureTreeAsync(root, worktree.ServerPath, cancellationToken);
-        var tip = await engine.HeadAsync(root, cancellationToken);
-        var status = member.Status;
-        if (status == "abandoned")
+        var exists = branch.WorktreeState != "pending" && Directory.Exists(worktree.ServerPath);
+        if (discarded || tip is null && !exists) return (branch.Status, tip);
+        var head = exists ? await engine.ResolveAsync(root, "HEAD^{commit}", cancellationToken) : tip;
+        var captured = exists ? await engine.CaptureTreeAsync(root, worktree.ServerPath, cancellationToken, readHead: head is not null) : null;
+        var tree = captured?.TreeSha ?? await engine.TreeOfAsync(project, tip!, cancellationToken);
+        var status = branch.Status;
+        if (branch.IsMember && status == "abandoned" && (head ?? tip) is { } work)
         {
-            var unmerged = await UnmergedAsync(root, member, await SquashedCommitAsync(member.OwnerUserId, member.ConversationId,
-                cancellationToken), captured.TreeSha, tip, cancellationToken);
-            if (unmerged is null) return status;
-            status = "parked";
-            await ParkAsync(member, unmerged, cancellationToken);
+            var unmerged = await UnmergedAsync(exists ? root : project, branch,
+                await SquashedCommitAsync(branch.OwnerUserId, branch.ConversationId, cancellationToken), tree, work, cancellationToken);
+            if (unmerged is not null)
+            {
+                status = "parked";
+                await ParkAsync(branch, unmerged, cancellationToken);
+            }
         }
-        if (captured.TreeSha != await engine.TreeOfAsync(root, tip, cancellationToken)
-            && await engine.CurrentBranchAsync(root, cancellationToken) == $"refs/heads/{member.BranchName}")
-        {
-            var commit = await engine.CommitTreeAsync(root, captured.TreeSha, [tip],
-                "Harness: uncommitted work at the subagent's retirement\n\nHarness-Conversation: " + member.ConversationId.ToString("D"),
-                engine.HarnessIdentity(), cancellationToken);
-            await engine.MoveRefAsync(root, $"refs/heads/{member.BranchName}", commit, tip, cancellationToken);
-        }
-        return status;
+        if (captured is null || head is not null && tip is not null && tree == await engine.TreeOfAsync(root, head, cancellationToken)
+            && (head == tip || await engine.IsAncestorAsync(root, head, tip, cancellationToken)))
+            return (status, tip);
+        var omitted = captured.OmittedFiles.Count == 0 ? "" : TextBounds.BoundDiagnostic(
+            $"\n\nToo large to keep: {string.Join(", ", captured.OmittedFiles)}", 4_000);
+        var commit = await engine.CommitTreeAsync(root, tree, [.. new[] { tip, head }.OfType<string>().Distinct()],
+            $"Harness: uncommitted work when the worktree was removed{omitted}\n\nHarness-Conversation: {branch.ConversationId:D}",
+            engine.HarnessIdentity(), cancellationToken);
+        if (branch.IsMember && head is not null && head == tip)
+            await engine.MoveRefAsync(root, $"refs/heads/{branch.BranchName}", commit, tip, cancellationToken);
+        return (status, commit);
     }
 
     // An abandoned (not discarded) member branch that still holds unmerged work is parked, and its parent told once.
