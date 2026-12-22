@@ -463,12 +463,17 @@ public sealed class StableAudioProviderTests
                 new MemoryStream(Wave(2, floatSamples: true)), 2, GradioAudioTransport.MaxWaveBytes, CancellationToken.None,
                 executable: Script("failing", "echo 'Unknown encoder libopus' >&2; exit 1")).WaitAsync(TimeSpan.FromSeconds(20)));
             Assert.Contains("ffmpeg failed: Unknown encoder libopus", failed.Message);
+            // A download that breaks off while the encoder waits for more is the provider's failure, reported at once.
+            var brokenOff = new HttpIOException(HttpRequestError.ResponseEnded);
+            Assert.Same(brokenOff, await Assert.ThrowsAsync<HttpIOException>(() => GeneratedAudioEncoder.EncodeAsync(
+                new EndlessStream(Wave(2, floatSamples: true)[..^4], brokenOff), 2, GradioAudioTransport.MaxWaveBytes, CancellationToken.None,
+                executable: Script("waiting", "exec cat >/dev/null")).WaitAsync(TimeSpan.FromSeconds(20))));
         }
         finally { directory.Delete(recursive: true); }
     }
 
-    // Returns its bytes, then waits for more that never come (until cancelled).
-    private sealed class EndlessStream(byte[] bytes) : Stream
+    // Returns its bytes, then fails, or waits for more that never come (until cancelled).
+    private sealed class EndlessStream(byte[] bytes, IOException? failure = null) : Stream
     {
         private int _position;
         public override bool CanRead => true;
@@ -486,6 +491,7 @@ public sealed class StableAudioProviderTests
         {
             if (_position == bytes.Length)
             {
+                if (failure is not null) throw failure;
                 await Task.Delay(Timeout.Infinite, cancellationToken);
                 return 0;
             }
