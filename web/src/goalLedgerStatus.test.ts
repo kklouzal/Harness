@@ -18,7 +18,7 @@ test('ledger status reports saved state without claiming it covers the current c
   assert.equal(goalLedgerStatusLabel({ ...saved, status: 'pending', attemptRevision: 2 }), 'observing…')
   assert.equal(goalLedgerStatusLabel({ ...saved, status: 'failed', attemptRevision: 2 }), 'retry pending')
   assert.equal(goalLedgerStatusLabel({ ...saved, catchUpPending: true }), 'catching up…')
-  assert.equal(goalLedgerStatusLabel({ ...saved, status: 'failed', catchUpPending: true, failureHeld: true }), 'needs correction')
+  assert.equal(goalLedgerStatusLabel({ ...saved, status: 'failed', catchUpPending: true, failureHeld: true }), 'Update failed')
   assert.equal(goalLedgerStatusLabel({ ...saved, attemptRevision: 2 }), 'refresh needed')
 })
 
@@ -48,6 +48,7 @@ test('notices say what ends a held failure or a catch-up, and never both for one
   assert.deepEqual(goalLedgerNotices(saved), [])
   const held = goalLedgerNotices({ ...saved, status: 'failed', error: 'x', catchUpPending: true, failureHeld: true })
   assert.equal(held.length, 1)
+  assert.match(held[0]!, /You can keep chatting. Messages missing from this update are kept./)
   assert.match(held[0]!, /tries again after new activity in this conversation, or after the goal-ledger provider, the Runtime goal settings or Harness itself changes/)
   const catchingUp = goalLedgerNotices({ ...saved, catchUpPending: true, attemptRevision: 2 })
   assert.equal(catchingUp.length, 2)

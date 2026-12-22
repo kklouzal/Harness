@@ -61,23 +61,32 @@ test('the edit notice says what is hidden and whether files are restored', () =>
     /^Sending hides this message and the reply to it .*Its 2 attached files are not sent again\.$/)
 })
 
-test('an edit survives a reload through its store, and damaged or foreign data is dropped', async () => {
-  const { decodeTurnEdit, turnEditStore, TURN_EDIT_KEY } = await import('./turnEdit.ts')
+test('sent edits migrate from a separate account slot and stay bound to an empty draft', async () => {
+  const { decodeTurnEdit, TURN_EDIT_KEY } = await import('./turnEdit.ts')
+  const { COMPOSER_SESSION_KEY, recoverComposerSession, encodeComposerSession } = await import('./composerSession.ts')
   const edit = beginTurnEdit(message('a', '2026-10-26T10:00:00Z') as Message & { runId: string }, [], 'draft before', 'request-1', null)
   const values = new Map<string, string>()
   const storage = { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => { values.set(key, value) },
     removeItem: (key: string) => { values.delete(key) } }
-  const store = turnEditStore(() => storage)
-  assert.equal(store.read(), null)
-  store.write(edit)
-  assert.deepEqual(store.read(), edit)
-  store.write(null)
-  assert.equal(values.has(TURN_EDIT_KEY), false)
-  for (const damaged of ['', 'null', '[]', '{"conversationId":"c"}', JSON.stringify({ ...edit, hiddenTurns: 0 }),
-    JSON.stringify({ ...edit, previousDraft: 'x'.repeat(20_001) }), JSON.stringify({ ...edit, createdAt: 'yesterday' }),
-    JSON.stringify({ ...edit, coding: 'yes' })]) assert.equal(decodeTurnEdit(damaged), null, damaged.slice(0, 40))
-  // Unavailable storage never throws: the edit just does not survive a reload.
-  const broken = turnEditStore(() => { throw new Error('blocked') })
-  assert.equal(broken.read(), null)
-  broken.write(edit)
+  assert.equal(recoverComposerSession(storage).sentEdit, undefined)
+  values.set(COMPOSER_SESSION_KEY, JSON.stringify({ version: 2, drafts: {}, queues: {}, conversations: {} }))
+  values.set(TURN_EDIT_KEY, JSON.stringify(edit))
+  assert.deepEqual(recoverComposerSession(storage).sentEdit, edit)
+  const previousSkills = [{ id: '10000000-0000-4000-8000-000000000001', title: 'Remember', origin: 'user' as const }]
+  const saved = { ...edit, previousSkills }
+  values.set(COMPOSER_SESSION_KEY, encodeComposerSession({ drafts: {}, queues: {}, conversations: {}, sentEdit: saved }))
+  assert.deepEqual(recoverComposerSession(storage).sentEdit, saved)
+  values.set(COMPOSER_SESSION_KEY, encodeComposerSession({ drafts: {}, queues: {}, conversations: {} }))
+  assert.equal(recoverComposerSession(storage).sentEdit, undefined, 'a stale legacy record cannot revive a removed edit')
+  for (const damaged of ['', null, [], { conversationId: 'c' }, { ...edit, hiddenTurns: 0 }, { ...edit, previousSkills: [{}] },
+    { ...edit, previousDraft: 'x'.repeat(20_001) }, { ...edit, createdAt: 'yesterday' },
+    { ...edit, coding: 'yes' }]) assert.equal(decodeTurnEdit(damaged), null)
+  for (const malformed of ['{', 'null', '[]', '{"conversationId":"c"}']) {
+    values.set(COMPOSER_SESSION_KEY, JSON.stringify({ version: 2, drafts: { ordinary: 'retained' } }))
+    values.set(TURN_EDIT_KEY, malformed)
+    const recovered = recoverComposerSession(storage)
+    assert.equal(recovered.sentEdit, undefined)
+    assert.equal(recovered.drafts.ordinary, 'retained')
+  }
+  assert.throws(() => recoverComposerSession({ ...storage, getItem() { throw new Error('blocked') } }), /blocked/)
 })

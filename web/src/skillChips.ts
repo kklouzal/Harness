@@ -44,11 +44,15 @@ export const isSkillChips = (value: unknown, maximum: number): value is SkillChi
 export type SkillPickerOrigin = 'all' | 'user' | 'learned'
 
 /** The picker's list: skills a message can carry (active or shadow), searched by title and summary. */
-export function skillPickerPath(query: string, origin: SkillPickerOrigin): string {
+export function skillPickerPath(query: string, origin: SkillPickerOrigin, after: string | null = null): string {
   const parameters = new URLSearchParams({ attachable: 'true' })
   const text = query.trim().slice(0, 160)
   if (text) parameters.set('query', text)
   if (origin !== 'all') parameters.set('origin', origin)
+  if (after !== null) {
+    if (!isUuid(after)) throw new Error('Invalid skill picker cursor.')
+    parameters.set('after', after)
+  }
   return `/api/skills?${parameters.toString()}`
 }
 

@@ -82,7 +82,7 @@ function ActiveMemoryTry({ agentId, disabled, id, settingsKey }: { agentId: stri
     <h4 id={`${id}-try-title`}>Try a message</h4>
     <small id={`${id}-try-help`}>See what active memory would add to a message, with the settings saved above (it works while the switch is off). Nothing is recorded or sent to a conversation.</small>
     <div className="active-memory-try-row">
-      <input aria-describedby={`${id}-try-help`} aria-label="Message to try" disabled={disabled || running} maxLength={4000} placeholder="When was Neo born?" value={message}
+      <input aria-describedby={`${id}-try-help`} aria-label="Message to try" disabled={disabled || running} maxLength={4000} placeholder="My birthday?" value={message}
         onChange={(event) => { setMessage(event.target.value); setResult(null); setError(null) }}
         onKeyDown={(event) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) { event.preventDefault(); void run() } }} />
       <button disabled={disabled || running || !message.trim()} onClick={() => void run()} type="button">{running ? 'Trying…' : 'Try'}</button>
@@ -106,7 +106,15 @@ function ActiveMemoryTry({ agentId, disabled, id, settingsKey }: { agentId: stri
   </div>
 }
 
-export function AgentActiveMemory({ agentId, agentName }: { agentId: string; agentName: string }) {
+export type MemoryOverrideDraft = { profileKey: string; fields: ThresholdDraft }
+
+export function AgentActiveMemory({ agentId, agentName, override, onOverride, openMemoryStatus }: {
+  openMemoryStatus: (agentId: string) => void
+  agentId: string
+  agentName: string
+  override: MemoryOverrideDraft | null
+  onOverride: (next: MemoryOverrideDraft | null) => void
+}) {
   const id = useId()
   const [view, setView] = useState<ActiveMemoryView | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
@@ -115,7 +123,10 @@ export function AgentActiveMemory({ agentId, agentName }: { agentId: string; age
   const busyRef = useRef(false)
   const [error, setError] = useState<string | null>(null)
   const [status, setStatus] = useState<string | null>(null)
-  const [draft, setDraft] = useState<ThresholdDraft>(() => thresholdDraft(null))
+  const profile = view?.profile ?? null
+  const baseline = thresholdDraft(profile?.thresholds ?? null)
+  const changedModels = override !== null && override.profileKey !== profile?.key
+  const draft = override && !changedModels ? override.fields : baseline
   const mountedRef = useRef(true)
   // Set on every mount: StrictMode's simulated unmount must not leave the section believing it is gone.
   useEffect(() => {
@@ -123,16 +134,11 @@ export function AgentActiveMemory({ agentId, agentName }: { agentId: string; age
     return () => { mountedRef.current = false }
   }, [])
 
-  function publish(next: ActiveMemoryView) {
-    setView(next)
-    setDraft(thresholdDraft(next.profile?.thresholds ?? null))
-  }
-
   useEffect(() => {
     let current = true
     setLoadError(null)
     api<unknown>(`/api/agents/${encodeURIComponent(agentId)}/active-memory`)
-      .then((value) => { if (current) publish(decodeActiveMemoryView(value)) })
+      .then((value) => { if (current) setView(decodeActiveMemoryView(value)) })
       .catch((reason: unknown) => { if (current) setLoadError(failureText(reason, 'Could not read the active memory settings.')) })
     return () => { current = false }
   }, [agentId, attempt])
@@ -159,7 +165,8 @@ export function AgentActiveMemory({ agentId, agentName }: { agentId: string; age
     try {
       const next = decodeActiveMemoryView(await api<unknown>(`/api/agents/${encodeURIComponent(agentId)}/active-memory${path}`, init))
       if (!mountedRef.current) return
-      publish(next)
+      setView(next)
+      if (path === '/override' && init.method === 'PUT') onOverride(null)
       setStatus(done)
     } catch (reason) {
       if (!mountedRef.current) return
@@ -180,10 +187,9 @@ export function AgentActiveMemory({ agentId, agentName }: { agentId: string; age
   // The section sits inside the agent form, so Enter in an override field saves the override, never the agent, and the
   // fields carry no native range constraints that would block the agent's own save (parseThresholdDraft checks them).
   const saveOverride = () => {
-    if ('thresholds' in parsedDraft)
+    if (!changedModels && 'thresholds' in parsedDraft)
       void mutate('/override', jsonRequest({ thresholds: parsedDraft.thresholds }, 'PUT'), 'Override saved.')
   }
-  const profile = view?.profile ?? null
   const rate = view ? firedRate(view.usage) : null
   const outcomes = view ? outcomeRows(view.usage.outcomes) : []
   const nextCalibration = view ? nextCalibrationText(view, Date.now()) : null
@@ -191,21 +197,26 @@ export function AgentActiveMemory({ agentId, agentName }: { agentId: string; age
   // A requested or running calibration finishes by itself: re-read the report until its result is there. A write in
   // progress owns the view, so a tick during one is skipped.
   useEffect(() => {
-    if (!inProgress) return
+    if (!inProgress || busy) return
+    let pending: AbortController | null = null
     const timer = window.setInterval(() => {
-      if (busyRef.current) return
-      api<unknown>(`/api/agents/${encodeURIComponent(agentId)}/active-memory`)
-        .then((value) => { if (mountedRef.current && !busyRef.current) setView(decodeActiveMemoryView(value)) })
+      if (busyRef.current || pending) return
+      const controller = new AbortController()
+      pending = controller
+      api<unknown>(`/api/agents/${encodeURIComponent(agentId)}/active-memory`, { signal: controller.signal })
+        .then((value) => { if (!controller.signal.aborted && !busyRef.current) setView(decodeActiveMemoryView(value)) })
         .catch(() => { /* The next tick, or the user's next action, reads it again. */ })
+        .finally(() => { pending = null })
     }, CALIBRATION_POLL_MILLISECONDS)
-    return () => window.clearInterval(timer)
-  }, [agentId, inProgress])
+    return () => { window.clearInterval(timer); pending?.abort() }
+  }, [agentId, inProgress, busy])
 
   return <section aria-labelledby={`${id}-title`} className={`${workspaceClasses.surface} agent-active-memory`}>
     <WorkspaceSurfaceHeader
       description="Before the agent answers, Harness looks in its memory and, when something clearly relevant is found, adds one short hidden note to your message. Show Injections in Chat displays the notes. They come from the Wiki, and from past conversations only when included. In a multi-user channel, only when its binding allows memory lookups."
       meta={busy ? 'Saving…' : status ?? undefined}
       title="Active memory"
+      actions={<button type="button" onClick={() => openMemoryStatus(agentId)} title={`Read and update memory requests for ${agentName}`}>Open Memory status</button>}
       titleId={`${id}-title`}
     />
     {loadError && <div className="error" role="alert"><span>Active memory could not be read: {loadError}</span><button onClick={() => setAttempt((value) => value + 1)} type="button">Retry</button></div>}
@@ -246,7 +257,7 @@ export function AgentActiveMemory({ agentId, agentName }: { agentId: string; age
         </>}
 
       <h4>Calibrations</h4>
-      <small>Once a week Harness samples this agent’s recent messages, has the compaction model judge the matches, and refits the thresholds so notes stay precise. Nothing leaves this server.</small>
+      <small>Once a week Harness samples recent messages and uses the configured providers to find matching notes. The compaction provider receives sample text and candidate passages to judge their relevance.</small>
       {nextCalibration && <p className="muted" role={inProgress ? 'status' : undefined}>{nextCalibration}</p>}
       {view.calibrationRequestedAt !== undefined && <div className={workspaceClasses.toolbar} ref={calibrationToolbar}>
         <button aria-describedby={`${id}-calibrate-help`} disabled={busy || !canRequestCalibration(view)} type="button"
@@ -275,6 +286,10 @@ export function AgentActiveMemory({ agentId, agentName }: { agentId: string; age
           </li>
         })}</ul>}
 
+      {changedModels && <p className="storage-warning" role="status">
+        Your unsaved override belongs to a different model configuration. Return to those models or
+        {' '}<button type="button" disabled={busy} onClick={() => onOverride(null)}>Discard override draft</button>.
+      </p>}
       {profile && <>
         <h4>Version history</h4>
         {profile.history.length === 0
@@ -297,17 +312,24 @@ export function AgentActiveMemory({ agentId, agentName }: { agentId: string; age
         <div aria-labelledby={`${id}-override-title`} className="active-memory-override" role="group">
           <h4 id={`${id}-override-title`}>Manual override</h4>
           <small>Pins these thresholds for {agentName}: weekly calibration no longer changes them until the override is removed.</small>
+          {override && !changedModels && <p role="status">Unsaved thresholds. Choose Save override to apply them separately from the agent settings.</p>}
           <div className="active-memory-override-grid">
             {THRESHOLD_MODES.map(({ mode, label: modeLabel }) => THRESHOLD_FIELDS.map(({ field, label }) => <label key={`${mode}-${field}`}>
               <span>{modeLabel}: {label.toLowerCase()}</span>
-              <input aria-label={`${modeLabel}: ${label.toLowerCase()}`} disabled={busy} inputMode="decimal" step="any" type="number" value={draft[mode][field]}
-                onChange={(event) => setDraft((current) => ({ ...current, [mode]: { ...current[mode], [field]: event.target.value } }))}
+              <input aria-label={`${modeLabel}: ${label.toLowerCase()}`} disabled={busy || changedModels} inputMode="decimal" step="any" type="number" value={draft[mode][field]}
+                onChange={(event) => {
+                  const next = { ...draft, [mode]: { ...draft[mode], [field]: event.target.value } }
+                  const dirty = THRESHOLD_MODES.some(({ mode }) => THRESHOLD_FIELDS.some(({ field }) =>
+                    next[mode][field] !== baseline[mode][field]))
+                  onOverride(dirty ? { profileKey: profile.key, fields: next } : null)
+                }}
                 onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); saveOverride() } }} />
             </label>))}
           </div>
           {'error' in parsedDraft && <small role="alert">{parsedDraft.error}</small>}
           <div className={workspaceClasses.toolbar}>
-            <button disabled={busy || 'error' in parsedDraft} onClick={saveOverride} type="button">Save override</button>
+            <button disabled={busy || changedModels || 'error' in parsedDraft} onClick={saveOverride} type="button">Save override</button>
+            {override && !changedModels && <button disabled={busy} onClick={() => onOverride(null)} type="button">Reset to saved thresholds</button>}
             <button disabled={busy || !profile.pinned} type="button"
               onClick={() => void mutate('/override', { method: 'DELETE' }, 'Override removed.')}>Remove override</button>
           </div>

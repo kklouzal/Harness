@@ -122,7 +122,7 @@ test('device cards sit beside their shown tool call in the live store, apart fro
   const [beside, alone] = readDeviceConfirmations([card(), card({ id: id(5), toolExecutionId: id(99) })])
   store.setDeviceConfirmations(id(9), [beside!, alone!], new Set([id(3)]))
   assert.equal(notified, 1)
-  assert.equal(store.conversationId(), id(9))
+  assert.equal(store.answers.read('device', id(1))?.conversationId, id(9))
   assert.deepEqual(store.deviceConfirmations(id(3)).map(item => item.id), [id(1)])
   assert.deepEqual(store.unhostedDeviceConfirmations().map(item => item.id), [id(5)])
   assert.deepEqual(store.elicitations(id(3)), [])
@@ -133,6 +133,7 @@ test('device cards sit beside their shown tool call in the live store, apart fro
   store.setDeviceConfirmations(id(9), [], new Set([id(3)]))
   assert.deepEqual(store.deviceConfirmations(id(3)), [])
   assert.deepEqual(store.unhostedDeviceConfirmations(), [])
+  assert.equal(store.answers.read('device', id(1)), null)
   assert.equal(notified, 2)
 })
 

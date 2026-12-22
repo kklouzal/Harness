@@ -17,8 +17,10 @@ export type QueuedTurn = {
   steerRunId?: string
   waitForInternalWake?: boolean
   error?: string
-  /** Set only in the composer's list, never stored: the server queue entry this row shows (serverQueue.ts). */
+  /** The server entry and version that editing and deletion must still match. */
   serverEntryId?: string
+  /** A server-origin steer also keeps this precondition in its persisted local shadow. */
+  queueVersion?: string
   /** Set only in the composer's list: a change of that entry is on its way to the server. */
   busyLabel?: string
 }
@@ -55,6 +57,7 @@ export function transitionQueuedTurn(
   const result: QueuedTurn = { ...turn, phase }
   delete result.retryAfterRunId
   delete result.steerRunId
+  if (!steerRunId) delete result.queueVersion
   delete result.waitForInternalWake
   delete result.error
   if (retryAfterRunId !== undefined) result.retryAfterRunId = retryAfterRunId
@@ -101,7 +104,7 @@ export function dispatchableHead(
   observation: DispatchObservation,
 ): QueuedTurn | null {
   const head = queue[0]
-  if (!head) return null
+  if (!head || head.queueVersion || head.steerRunId) return null
   // The server queue takes a plain message while a run is active (serverQueue.ts); a bound one waits for its end.
   if (head.phase === 'pending' && !head.answerToQuestionId && !head.resumeRunId) return head
   if (observation.activeRun) return null

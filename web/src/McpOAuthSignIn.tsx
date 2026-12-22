@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { ApiError, api, failureText, jsonRequest } from './appApi.ts'
 import { Dialog } from './AppPrimitives.tsx'
 import { mcpPaths, openMcpBrowserPage } from './mcp.ts'
@@ -54,7 +54,7 @@ export function McpSignInWaiting({ server, flow, disabled, onPaste }: {
     <p role="status"><strong>Waiting for sign-in in the other tab.</strong> The sign-in expires at <time dateTime={pending.expiresAt}>{time(pending.expiresAt)}</time>;
       this page updates when it finishes.</p>
     <div className="settings-actions">
-      {reopen && <button className="secondary-button" disabled={disabled} type="button" onClick={() => openMcpBrowserPage(reopen)}>Open the sign-in page again</button>}
+      {reopen && <button className="primary-button" disabled={disabled} type="button" onClick={() => openMcpBrowserPage(reopen)}>Open the sign-in page again</button>}
       <button aria-haspopup="dialog" className="secondary-button" disabled={disabled} type="button" onClick={onPaste}>Paste the address instead</button>
     </div>
   </div>
@@ -131,8 +131,14 @@ export function McpOAuthCallbackDialog({ server, request, onClose, onCompleted }
 
 type HeaderSignIn =
   | { phase: 'starting'; serverId: string }
-  | { phase: 'waiting'; serverId: string; server: McpServer; flow: McpSignInFlow }
+  | { phase: 'waiting'; serverId: string; server: McpServer; flow: McpSignInFlow; pasting: boolean }
   | { phase: 'done'; serverId: string; text: string; tone: 'success' | 'error' }
+
+async function readHeaderServer(request: typeof api, id: string, signal: AbortSignal) {
+  const server = readMcpServer(await request<unknown>(mcpPaths.server(id), { signal }))
+  if (server.id !== id) throw new Error('The sign-in response was for a different MCP server.')
+  return server
+}
 
 /**
  * Sign-in from the conversation header: reads the server for its current revision, starts the same flow as
@@ -140,7 +146,6 @@ type HeaderSignIn =
  */
 export function useMcpHeaderSignIn(request: typeof api, onSettled: () => void) {
   const [state, setState] = useState<HeaderSignIn | null>(null)
-  const [pasting, setPasting] = useState(false)
   const lifetime = useRef<AbortController | null>(null)
   useEffect(() => {
     const controller = new AbortController()
@@ -151,7 +156,6 @@ export function useMcpHeaderSignIn(request: typeof api, onSettled: () => void) {
   useEffect(() => { settledRef.current = onSettled })
 
   const finish = (server: McpServer) => {
-    setPasting(false)
     setState({ phase: 'done', serverId: server.id, tone: server.status === 'connected' ? 'success' : 'error',
       text: server.status === 'connected' ? `${server.name}: signed in and connected.`
         : `${server.name}: sign-in did not finish${server.lastError ? `: ${server.lastError}` : '.'}` })
@@ -160,10 +164,10 @@ export function useMcpHeaderSignIn(request: typeof api, onSettled: () => void) {
 
   async function start(serverId: string) {
     const signal = lifetime.current?.signal
-    if (!signal || state?.phase === 'starting') return
+    if (!signal || state?.phase === 'starting' || state?.phase === 'waiting') return
     setState({ phase: 'starting', serverId })
     try {
-      const server = readMcpServer(await request<unknown>(mcpPaths.server(serverId), { signal }))
+      const server = await readHeaderServer(request, serverId, signal)
       if (signal.aborted) return
       if (server.authKind !== 'oauth' || !server.oauth) {
         setState({ phase: 'done', serverId, tone: 'error', text: `${server.name} does not use OAuth sign-in; update its credential in Settings → MCP servers.` })
@@ -175,22 +179,30 @@ export function useMcpHeaderSignIn(request: typeof api, onSettled: () => void) {
       }
       const { result, flow } = await startMcpOAuthSignIn(request, server, signal)
       if (signal.aborted) return
-      if (flow) setState({ phase: 'waiting', serverId, server: result.server, flow })
+      if (flow) setState({ phase: 'waiting', serverId, server: result.server, flow, pasting: false })
       else finish(result.server)
     } catch (failure) {
       if (!signal.aborted) setState({ phase: 'done', serverId, tone: 'error', text: mcpSignInFailureText(failure) })
     }
   }
 
-  const waitingId = state?.phase === 'waiting' ? state.serverId : null
-  useEffect(() => {
-    if (waitingId === null) return
+  const setPasting = (pasting: boolean) => setState(current =>
+    current?.phase === 'waiting' ? { ...current, pasting } : current)
+  // The paste dialog owns the callback until completion or Cancel. Retire the
+  // observer in the same commit so a late poll cannot take down the form or
+  // abort its write. Cancel starts a fresh status read.
+  const waiting = state?.phase === 'waiting' && !state.pasting ? state.flow : null
+  useLayoutEffect(() => {
+    if (!waiting) return
+    const waitingId = waiting.serverId
     const controller = new AbortController()
     pollWhileVisible(async () => {
       try {
-        const server = readMcpServer(await request<unknown>(mcpPaths.server(waitingId), { signal: controller.signal }))
+        const server = await readHeaderServer(request, waitingId, controller.signal)
         if (controller.signal.aborted) return
-        if (server.oauth?.pendingFlow) setState(current => current?.phase === 'waiting' && current.serverId === server.id ? { ...current, server } : current)
+        if (server.oauth?.pendingFlow && server.oauth.pendingFlow.flowId !== waiting.flowId)
+          throw new Error('Another sign-in replaced this one. Its original link is no longer valid.')
+        if (server.oauth?.pendingFlow) setState(current => current?.phase === 'waiting' && current.flow === waiting ? { ...current, server } : current)
         else { controller.abort(); finish(server) }
       } catch (failure) {
         if (!controller.signal.aborted) setState({ phase: 'done', serverId: waitingId, tone: 'error', text: failureText(failure, 'The sign-in status could not be read.') })
@@ -200,7 +212,7 @@ export function useMcpHeaderSignIn(request: typeof api, onSettled: () => void) {
     return () => controller.abort()
     // request is a stable injected client; finish reads the latest onSettled through a ref.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [waitingId, request])
+  }, [waiting, request])
 
-  return { state, start, pasting, setPasting, finish, dismiss: () => setState(null) }
+  return { state, start, setPasting, finish }
 }

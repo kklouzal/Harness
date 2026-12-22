@@ -31,6 +31,8 @@ export type SessionSnapshot = Readonly<{
   view: SessionView
   /** A redeemable link opened in this page, which replaces the application until dismissed. */
   capability: CapabilityLink | null
+  /** Each link owns a fresh redemption form. The link itself must never be a React key. */
+  capabilityRevision: number
   /** A sensitive route refused for lack of a recent password check. */
   reauthentication: boolean
   /** The username a redeemed activation link named, for the sign-in form that follows it. */
@@ -120,7 +122,7 @@ export class AccountSessionController {
 
   constructor(environment: SessionControllerEnvironment, capability: CapabilityLink | null) {
     this.environment = environment
-    this.snapshot = { view: { phase: 'loading' }, capability, reauthentication: false, suggestedUsername: null }
+    this.snapshot = { view: { phase: 'loading' }, capability, capabilityRevision: 0, reauthentication: false, suggestedUsername: null }
   }
 
   readonly subscribe = (listener: () => void): (() => void) => {
@@ -145,7 +147,7 @@ export class AccountSessionController {
 
   /** A link opened in a tab that is already running. */
   openCapability(capability: CapabilityLink): void {
-    this.publish({ capability })
+    this.publish({ capability, capabilityRevision: this.snapshot.capabilityRevision + 1 })
   }
 
   /** `username` is the account a redeemed link named, which the sign-in form that follows starts with. */

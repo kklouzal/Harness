@@ -1,5 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { ApiError, api, failureText, jsonRequest } from './appApi.ts'
+import { useMcpToolFilter } from './McpToolFilter.tsx'
+import { useDialogDraft } from './useDialogDraft.ts'
 import { Dialog } from './AppPrimitives.tsx'
 import {
   approximateTokens,
@@ -13,6 +15,7 @@ import {
 } from './mcp.ts'
 import {
   isMcpResourceTool,
+  mcpLongToolDescription,
   mcpDraftServerEnabled,
   mcpDraftToolEnabled,
   mcpSelectionChanges,
@@ -31,6 +34,7 @@ import { conversationSelectionLockedNote } from './providerSelection.ts'
 import { useIsAdministrator } from './AccountSessionContext.ts'
 import { McpOAuthCallbackDialog, McpSignInWaiting, useMcpHeaderSignIn } from './McpOAuthSignIn.tsx'
 import { openAccountMcpServers } from './accountPanelLink.ts'
+import { viewRouteHash } from './viewRoute.ts'
 
 /** The header control's latest read of the conversation's selection. */
 export type McpSelectionLoad = { conversationId: string; selection: McpConversationSelection | null; loading: boolean; error: string | null }
@@ -47,6 +51,7 @@ export function McpSelectionDialog({ conversationId, loaded, locked, subagent, r
   /** Re-reads the selection (a sign-in finished, or a read failed and is retried). */
   onRefresh: () => void
 }) {
+  const administrator = useIsAdministrator()
   const selection = loaded.selection
   const [draft, setDraft] = useState<McpSelectionDraft>({})
   const [base, setBase] = useState<McpConversationSelection | null>(null)
@@ -68,6 +73,7 @@ export function McpSelectionDialog({ conversationId, loaded, locked, subagent, r
   const readOnly = subagent || (view?.readOnly ?? false)
   const editable = !readOnly && !locked && !saving
   const changes = view ? mcpSelectionChanges(view, draft) : null
+  const { leave, dialog } = useDialogDraft(() => changes !== null)
   const totals = view ? mcpSelectionTotals(draft, view) : null
   // Signing in changes the registry, not this conversation's selection, so it is offered even while the selection is locked.
   const signIn = useMcpHeaderSignIn(request, onRefresh)
@@ -100,7 +106,7 @@ export function McpSelectionDialog({ conversationId, loaded, locked, subagent, r
     if (!next.delete(serverId)) next.add(serverId)
     return next
   })
-  return <Dialog busy={saving} className="mcp-dialog" description={readOnly
+  return <><Dialog busy={saving} className="mcp-dialog" description={readOnly
     ? 'This subagent uses its parent conversation’s MCP selection.'
     : 'Choose the servers and tools this conversation’s agents can use. Changes apply from the next turn.'}
   footer={<>
@@ -115,17 +121,19 @@ export function McpSelectionDialog({ conversationId, loaded, locked, subagent, r
     {loaded.error && <p className="error" role="alert">{view ? `The selection could not be refreshed: ${loaded.error}` : loaded.error}{' '}
       <button className="link-button" disabled={loaded.loading} onClick={onRefresh} type="button">Retry</button></p>}
     {!view && loaded.loading && <p className="muted" role="status">Loading MCP servers…</p>}
-    {view && view.servers.length === 0 && <p className="muted">No MCP servers are configured. An Administrator adds one in Settings → MCP servers; it then
-      appears here for every conversation.</p>}
+    {view && view.servers.length === 0 && <p className="muted">No MCP servers are configured.{' '}
+      {administrator ? <a href={viewRouteHash('settings', 'mcp')}>Open Settings → MCP servers</a>
+        : 'Ask an Administrator to add a server before choosing tools.'}</p>}
     {view && view.servers.length > 0 && <ul className="mcp-panel-servers" aria-label="MCP servers">
       {view.servers.map(server => <McpPanelServer disabled={!editable} draft={draft} expanded={expanded.has(server.serverId)} key={server.serverId}
         onChange={setDraft} onToggle={() => toggleExpanded(server.serverId)} server={server} signIn={signIn.state?.serverId === server.serverId ? signIn.state : null}
-        signInBusy={signIn.state?.phase === 'starting' || signIn.state?.phase === 'waiting'} onSignIn={() => void signIn.start(server.serverId)}
-        onPaste={() => signIn.setPasting(true)} onOpenAccount={() => { onClose(); openAccountMcpServers() }} />)}
+        signInBusy={saving || signIn.state?.phase === 'starting' || signIn.state?.phase === 'waiting'} onSignIn={() => void signIn.start(server.serverId)}
+        onPaste={() => signIn.setPasting(true)} onOpenAccount={saving ? null : () =>
+          leave(() => { onClose(); openAccountMcpServers() })} />)}
     </ul>}
-    {waiting && signIn.pasting && <McpOAuthCallbackDialog onClose={() => signIn.setPasting(false)} onCompleted={signIn.finish} request={request}
+    {waiting?.pasting && <McpOAuthCallbackDialog key={waiting.flow.flowId} onClose={() => signIn.setPasting(false)} onCompleted={signIn.finish} request={request}
       server={waiting.server} />}
-  </Dialog>
+  </Dialog>{dialog}</>
 }
 
 function McpPanelServer({ server, draft, disabled, expanded, onChange, onToggle, signIn, signInBusy, onSignIn, onPaste, onOpenAccount }: {
@@ -142,7 +150,7 @@ function McpPanelServer({ server, draft, disabled, expanded, onChange, onToggle,
   onSignIn: () => void
   onPaste: () => void
   /** Leaves for Account → MCP servers, where this account enters its own credential for a per-account server. */
-  onOpenAccount: () => void
+  onOpenAccount: (() => void) | null
 }) {
   const id = useId()
   const enabled = mcpDraftServerEnabled(draft, server)
@@ -153,6 +161,7 @@ function McpPanelServer({ server, draft, disabled, expanded, onChange, onToggle,
   const ownNoun = mcpOwnCredentialNoun(server)
   const ownSignsIn = ownNoun === 'sign-in'
   const totals = mcpServerTotals(draft, server)
+  const { filter, filtered, filtering } = useMcpToolFilter(server.name, server.tools)
   const attention = enabled && server.status === 'failed'
   const signInRequired = server.status === 'sign_in_required'
   // Nothing of a server an Administrator disabled or removed can be switched on; what is on can be switched off
@@ -182,9 +191,9 @@ function McpPanelServer({ server, draft, disabled, expanded, onChange, onToggle,
       <p className="mcp-panel-warning">{needsOwn
         ? `This server uses per-account credentials: everyone ${ownSignsIn ? 'signs in for themselves' : 'enters their own'}, and your agents use only yours. Until you have ${ownSignsIn ? 'signed in' : 'entered it'}, none of its tools is offered to your agents; what you select here is kept.`
         : `${server.lastError ?? (ownSignsIn ? 'Your sign-in to this server needs renewing.' : 'Your credential for this server needs entering again.')} Its tools cannot be called until then.`}</p>
-      <button className="secondary-button" type="button" onClick={onOpenAccount}
+      <button className="secondary-button" disabled={!onOpenAccount} type="button" onClick={onOpenAccount ?? undefined}
         aria-label={`Open Account → MCP servers to ${ownSignsIn ? 'sign in to' : 'enter your credential for'} ${server.name}`}>
-        {needsOwn ? `${ownSignsIn ? 'Sign in' : 'Enter it'} under Account → MCP servers` : 'Open Account → MCP servers'}</button>
+        {needsOwn ? `${ownSignsIn ? 'Sign in' : 'Enter your credential'} under Account → MCP servers` : 'Open Account → MCP servers'}</button>
     </div>}
     {!perAccount && (signInRequired || signIn !== null) && <div className="mcp-panel-signin">
       {signInRequired && signIn?.phase !== 'waiting' && <>
@@ -201,14 +210,15 @@ function McpPanelServer({ server, draft, disabled, expanded, onChange, onToggle,
     </div>}
     <div hidden={!expanded} id={`${id}-tools`}>
       {server.tools.length === 0 ? <p className="muted mcp-panel-empty">This server lists no tools yet. An Administrator can test it in Settings → MCP servers.</p> : <>
-        <div className="mcp-panel-shortcuts" role="group" aria-label={`${server.name} shortcuts`}>
+        {filter}
+        {!filtering && <div className="mcp-panel-shortcuts" role="group" aria-label={`${server.name} shortcuts`}>
           <button className="secondary-button" disabled={disabled || fenced} type="button" aria-label={`Select every ${server.name} tool`}
             onClick={() => onChange(withAllMcpTools(draft, server, true))}>All</button>
           <button className="secondary-button" disabled={disabled} type="button" aria-label={`Select no ${server.name} tools`}
             onClick={() => onChange(withAllMcpTools(draft, server, false))}>None</button>
-        </div>
+        </div>}
         <ul className="mcp-panel-tools" aria-label={`${server.name} tools`}>
-          {server.tools.map(tool => <McpPanelTool disabled={disabled} draft={draft} fenced={fenced} key={tool.name} onChange={onChange} server={server} tool={tool} />)}
+          {filtered.map(tool => <McpPanelTool disabled={disabled} draft={draft} fenced={fenced} key={tool.name} onChange={onChange} server={server} tool={tool} />)}
         </ul>
       </>}
     </div>
@@ -226,13 +236,18 @@ function McpPanelTool({ server, tool, draft, disabled, fenced, onChange }: {
 }) {
   const id = useId()
   const checked = mcpDraftToolEnabled(draft, server, tool)
+  const [expanded, setExpanded] = useState(false)
+  const long = tool.description && mcpLongToolDescription(tool.description)
   return <li className={`mcp-panel-tool${tool.unavailableReason ? ' unavailable' : ''}`}>
-    <input aria-describedby={`${id}-details`} checked={checked} disabled={disabled || (fenced && !checked && !tool.enabled)} id={id} type="checkbox"
+    <input aria-describedby={tool.description ? `${id}-description ${id}-details` : `${id}-details`} checked={checked} disabled={disabled || (fenced && !checked && !tool.enabled)} id={id} type="checkbox"
       onChange={event => onChange(withMcpToolEnabled(draft, server, tool, event.target.checked))} />
     <div className="mcp-panel-tool-body">
       <label className="mcp-panel-tool-name" htmlFor={id}><code>{tool.name}</code>{tool.title && <span>{tool.title}</span>}</label>
+      {tool.description && <span className={`mcp-panel-tool-description${long && !expanded ? ' clamped' : ''}`}
+        id={`${id}-description`}>{tool.description}</span>}
+      {long && <button aria-controls={`${id}-description`} aria-expanded={expanded} className="link-button"
+        onClick={() => setExpanded(value => !value)} type="button">{expanded ? 'Show less' : 'Show full description'}</button>}
       <div className="mcp-panel-tool-details" id={`${id}-details`}>
-        {tool.description && <span className="mcp-panel-tool-description">{tool.description}</span>}
         <span className="mcp-panel-tool-badges">
           {isMcpResourceTool(tool) && <span className="tone-badge">Resources · by Harness</span>}
           {tool.readOnly && <span className="tone-badge tone-info">Read-only</span>}

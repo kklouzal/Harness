@@ -1,4 +1,4 @@
-// Spec 17.1: one's own account. The execution-environment status panel joins `accountPanels` when its route exists.
+// Spec 17.1: one's own account. The rail and command palette share panel definitions.
 // Once shown, the view stays mounted for the session, hidden while another view is open, because Providers owns a native
 // sign-in that must outlive a visit to Chat (spec 9.2.3). The other panels mount only while shown, so each visit reads afresh.
 import { useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from 'react'
@@ -9,68 +9,84 @@ import { PASSWORD_HINT, passwordLengthProblem } from './AuthScreens.tsx'
 import { api, failureText, jsonRequest } from './appApi.ts'
 import type { StorageGovernanceStatus } from './appTypes.ts'
 import {
-  ConfirmButton, CountBadge, FormStatus, SegmentedControl, WorkspaceBody, WorkspaceContent, WorkspaceFrame, WorkspaceHeader, WorkspaceRail,
+  ConfirmButton, CountBadge, Dialog, FormStatus, SegmentedControl, WorkspaceBody, WorkspaceContent, WorkspaceFrame, WorkspaceHeader, WorkspaceRail,
   WorkspaceSurfaceHeader, type FormStatusValue,
 } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
 import { DesktopNotificationsCard } from './DesktopNotifications.tsx'
 import { MyFeedbackPanel } from './FeedbackViews.tsx'
 import { McpAccountPanel } from './McpAccountPanel.tsx'
-import { useAccountPanelRequest } from './accountPanelLink.ts'
+import { useAccountPanelRequest, visibleAccountPanels, type LinkedAccountPanel } from './accountPanelLink.ts'
 import { RulesSettings } from './RulesSettings.tsx'
 import { SettingsDirtyContext } from './settingsDirty.ts'
 import { readStorageGovernanceStatus } from './storageGovernance.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { useDiscardConfirmation, useLeaveGuard } from './DiscardChangesDialog.tsx'
 import { keepFocusAfterDialog, keepFocusInSection, rememberFocus } from './focusRestore.ts'
+import { SettingsShortcuts } from './SettingsShortcuts.tsx'
 import { formatDateTime } from './dateTime.ts'
 import { sessionTransport } from './sessionTransport.ts'
 import { ThemeContext, type ThemeChoice, type ThemeController } from './theme.ts'
 
-const accountPanels = [
-  { id: 'profile', label: 'Profile and security', detail: 'Name, appearance and password' },
-  { id: 'sessions', label: 'Sessions', detail: 'Where you are signed in' },
-  { id: 'providers', label: 'Providers', detail: 'Your Codex and Claude Code' },
-  { id: 'mcp', label: 'MCP servers', detail: 'Your own sign-ins and tokens' },
-  { id: 'rules', label: 'Rules', detail: 'Guardrails for your agents' },
-  { id: 'notifications', label: 'Notifications', detail: 'Desktop notifications' },
-  { id: 'usage', label: 'Usage', detail: 'What your work stores' },
-  { id: 'feedback', label: 'Feedback', detail: 'What you sent and its status' },
-] as const
-
-type AccountPanelId = typeof accountPanels[number]['id']
-
 /** `onProvidersChanged`: a change in Providers (a default, a configuration, a sign-in) that the rest of the app shows (the
  * provider pickers, the system status), so the shell reads them again. */
-export function AccountView({ active, onProvidersChanged }: { active: boolean; onProvidersChanged: () => void }) {
+export function AccountView({ active, onProvidersChanged, signOutWarning }: {
+  active: boolean; onProvidersChanged: () => void; signOutWarning: () => string
+}) {
   const { session } = useAccountSession()
-  const [panel, setPanel] = useState<AccountPanelId>('profile')
+  const [panel, setPanel] = useState<LinkedAccountPanel>('profile')
   // Providers mounts at its first opening and then stays, hidden like the view, until the session ends.
   const [providersMounted, setProvidersMounted] = useState(false)
-  const shown = accountPanels.find((item) => item.id === panel)!
+  const panels = visibleAccountPanels(session.user.role === 'Administrator')
+  const shown = panels.find((item) => item.id === panel)!
   // A typed display name, password or recovery address is asked about before another panel replaces the forms, and
   // (useLeaveGuard below) before another view does.
   const unsaved = useRef(new Set<string>())
   const setUnsaved = useCallback((form: string, dirty: boolean) => { if (dirty) unsaved.current.add(form); else unsaved.current.delete(form) }, [])
   const { confirmDiscard, dialog: discardDialog, dismiss: dismissDiscard } = useDiscardConfirmation()
+  const [signOutRequest, setSignOutRequest] = useState<{ warning: string; proceed: () => void; passwordChange: boolean } | null>(null)
+  const requestSignOut: RequestSignOut = (proceed, passwordChange = false) => {
+    // The password being submitted is the one edit this action will save.
+    const accountEdits = [...unsaved.current].some(form => !passwordChange || form !== 'password')
+    const warning = [signOutWarning(), accountEdits ? 'Unsaved changes in Account will be lost.' : ''].filter(Boolean).join(' ')
+    if (warning) setSignOutRequest({ warning, proceed, passwordChange })
+    else proceed()
+  }
+  useEffect(() => { if (!active) setSignOutRequest(null) }, [active])
   // The forms are unmounted when Account is left: the shell asks the same question before any change of view, in
   // place of one still open here. So no question outlives the visit it was asked in: this view stays mounted while
   // another is shown, and a modal dialog left open in it would keep the whole page inert.
-  useLeaveGuard(() => unsaved.current.size > 0, dismissDiscard)
-  // An Administrator's rules, the Global ones included, are in Settings → Rules: one editor in one place.
-  const panels = accountPanels.filter((item) => item.id !== 'rules' || session.user.role !== 'Administrator')
-  const select = (id: AccountPanelId) => {
-    if (id === panel) return
+  useLeaveGuard(() => unsaved.current.size > 0, () => { dismissDiscard(); setSignOutRequest(null) })
+  // A shortcut can target the very panel hidden behind the phone's rail.
+  const [panelRevision, setPanelRevision] = useState(0)
+  const select = (id: LinkedAccountPanel) => {
+    if (!panels.some(item => item.id === id)) return
+    setSignOutRequest(null)
+    if (id === panel) { setPanelRevision(value => value + 1); return }
     if (unsaved.current.size > 0) keepFocusAfterDialog()
     confirmDiscard(unsaved.current.size > 0, () => {
       unsaved.current.clear()
+      setPanelRevision(value => value + 1)
       setPanel(id)
       if (id === 'providers') setProvidersMounted(true)
     })
   }
-  const showing = (id: AccountPanelId) => active && panel === id
+  const showing = (id: LinkedAccountPanel) => active && panel === id
   useAccountPanelRequest(select)
-  return <WorkspaceFrame labelledBy="account-title" railLabel="Account" view="account"
+  return <>{discardDialog}
+    {active && signOutRequest && <Dialog onClose={() => setSignOutRequest(null)} size="small"
+      title={signOutRequest.passwordChange ? 'Change password and discard unsaved work?' : 'Sign out and discard unsaved work?'}
+      description={signOutRequest.passwordChange ? 'Changing your password signs you out on every device and removes unsent drafts.'
+        : 'This signs you out of every tab in this browser and removes unsent drafts. Work already running on the server continues.'}
+      footer={<>
+        <button data-autofocus onClick={() => setSignOutRequest(null)} type="button">Stay signed in</button>
+        <button className="danger-button" onClick={() => { setSignOutRequest(null); signOutRequest.proceed() }} type="button">
+          {signOutRequest.passwordChange ? 'Discard and change password' : 'Discard and sign out'}
+        </button>
+      </>}>
+      <p>{signOutRequest.warning}</p>
+    </Dialog>}
+    <WorkspaceFrame contentRevision={panelRevision} labelledBy="account-title" railLabel="Account" view="account"
     rail={<WorkspaceRail label="Account">
       <WorkspaceHeader eyebrow={session.bootstrap.https?.hostname ?? 'This Harness'} title="Account" titleId="account-title" meta={session.user.displayName} />
       <div className={workspaceClasses.list}>
@@ -82,8 +98,8 @@ export function AccountView({ active, onProvidersChanged }: { active: boolean; o
     <WorkspaceContent labelledBy="account-content-title">
       <WorkspaceHeader eyebrow="Account" title={shown.label} titleId="account-content-title" />
       <WorkspaceBody className="settings-body">
-        {showing('profile') && <ProfilePanel setUnsaved={setUnsaved} />}
-        {showing('sessions') && <SessionsPanel />}
+        {showing('profile') && <ProfilePanel requestSignOut={requestSignOut} setUnsaved={setUnsaved} />}
+        {showing('sessions') && <SessionsPanel requestSignOut={requestSignOut} />}
         {providersMounted && <div className="retained-panel" hidden={!showing('providers')}><ProvidersPanel active={showing('providers')} onChanged={onProvidersChanged} /></div>}
         {/* Their forms report unsaved edits as Settings' forms do; here the reports reach Account's one guard. */}
         <SettingsDirtyContext value={setUnsaved}>
@@ -95,11 +111,11 @@ export function AccountView({ active, onProvidersChanged }: { active: boolean; o
         {showing('feedback') && <MyFeedbackPanel />}
       </WorkspaceBody>
     </WorkspaceContent>
-    {discardDialog}
-  </WorkspaceFrame>
+  </WorkspaceFrame></>
 }
 
 type SetUnsaved = (form: string, dirty: boolean) => void
+type RequestSignOut = (proceed: () => void, passwordChange?: boolean) => void
 
 /** Reports whether a form holds something typed and not saved; a form that is gone holds nothing. */
 function useUnsavedReport(setUnsaved: SetUnsaved, form: string, dirty: boolean) {
@@ -109,7 +125,7 @@ function useUnsavedReport(setUnsaved: SetUnsaved, form: string, dirty: boolean) 
   }, [dirty, form, setUnsaved])
 }
 
-function ProfilePanel({ setUnsaved }: { setUnsaved: SetUnsaved }) {
+function ProfilePanel({ setUnsaved, requestSignOut }: { setUnsaved: SetUnsaved; requestSignOut: RequestSignOut }) {
   const { session, controller } = useAccountSession()
   const [profile, setProfile] = useState<OwnProfile | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -143,9 +159,15 @@ function ProfilePanel({ setUnsaved }: { setUnsaved: SetUnsaved }) {
   }
   return <>
     {error && <div className="error" role="alert"><span>{error}</span><button onClick={keepFocusInSection(load)} type="button">Retry</button></div>}
+    <SettingsShortcuts targets={{
+      'account-appearance-title': 'Appearance', 'account-password-title': 'Password',
+      ...(!session.emailRecovery ? { 'account-recovery-none-title': 'Recovery' } : profile && { 'account-recovery-title': 'Recovery email' }),
+      ...(profile && { 'account-cloak-title': 'Cloak ID' }),
+      'account-sign-out-title': 'Sign out',
+    }} />
     <DisplayNameForm current={session.user.displayName} role={session.user.role} setUnsaved={setUnsaved} username={session.user.username} />
     <AppearanceSection />
-    <ChangePasswordForm setUnsaved={setUnsaved} username={session.user.username} />
+    <ChangePasswordForm requestSignOut={requestSignOut} setUnsaved={setUnsaved} username={session.user.username} />
     {session.emailRecovery && profile && <RecoveryEmailForm current={profile.recoveryEmail} setUnsaved={setUnsaved} />}
     {profile && <CloakUserIdForm current={profile.cloakUserId} onSaved={(cloakUserId) => setProfile({ ...profile, cloakUserId })} setUnsaved={setUnsaved} />}
     {/* Without email recovery there is nothing to set up here, and the person should know before the day they need it. */}
@@ -154,9 +176,9 @@ function ProfilePanel({ setUnsaved }: { setUnsaved: SetUnsaved }) {
         title="Recovery" titleId="account-recovery-none-title" />
     </section>}
     <section className="danger-zone">
-      <div><strong>Sign out of this browser</strong><p>Closes this page’s private content in every tab and removes this session’s unsent drafts. Durable work such as cron jobs keeps running.</p>
+      <div><strong id="account-sign-out-title">Sign out of this browser</strong><p>Signs you out of every tab in this browser and removes unsent drafts. Work already running on the server continues.</p>
         {signOutError && <p className="error" role="alert">{signOutError}</p>}</div>
-      <button className="danger-button" disabled={signingOut} onClick={() => void signOut()} type="button">{signingOut ? 'Signing out…' : 'Sign out'}</button>
+      <button className="danger-button" disabled={signingOut} onClick={() => requestSignOut(signOut)} type="button">{signingOut ? 'Signing out…' : 'Sign out'}</button>
     </section>
   </>
 }
@@ -217,7 +239,7 @@ function AppearanceChoice({ controller }: { controller: ThemeController }) {
   </section>
 }
 
-function ChangePasswordForm({ username, setUnsaved }: { username: string; setUnsaved: SetUnsaved }) {
+function ChangePasswordForm({ username, setUnsaved, requestSignOut }: { username: string; setUnsaved: SetUnsaved; requestSignOut: RequestSignOut }) {
   const { controller } = useAccountSession()
   const [current, setCurrent] = useState('')
   const [next, setNext] = useState('')
@@ -242,17 +264,19 @@ function ChangePasswordForm({ username, setUnsaved }: { username: string; setUns
       return
     }
     const restoreFocus = rememberFocus()
-    setBusy(true)
-    setError(null)
-    try {
-      await api<void>('/api/account/password', jsonRequest({ currentPassword: current, newPassword: next }), undefined, binding)
-      // The server ended every session of this account, this one included.
-      await controller.sessionEndedByServer(binding, 'Your password changed, and every session ended. Sign in with the new one.')
-    } catch (failure) {
-      setBusy(false)
-      setError(failureText(failure, 'Your password could not be changed.'))
-      restoreFocus()
-    }
+    requestSignOut(async () => {
+      if (sessionTransport.current() !== binding) return
+      setBusy(true)
+      setError(null)
+      try {
+        await api<void>('/api/account/password', jsonRequest({ currentPassword: current, newPassword: next }), undefined, binding)
+        await controller.sessionEndedByServer(binding, 'Your password changed, and every session ended. Sign in with the new one.')
+      } catch (failure) {
+        setBusy(false)
+        setError(failureText(failure, 'Your password could not be changed.'))
+        restoreFocus()
+      }
+    }, true)
   }
   return <section aria-labelledby="account-password-title" className={workspaceClasses.surface}>
     <WorkspaceSurfaceHeader description="Changing it signs you out everywhere, this browser included." title="Password" titleId="account-password-title" />
@@ -334,17 +358,17 @@ function CloakUserIdForm({ current, onSaved, setUnsaved }: { current: string | n
     }
   }
   return <section aria-labelledby="account-cloak-title" className={workspaceClasses.surface}>
-    <WorkspaceSurfaceHeader description="Harness uses this to recognise you in group channels; your statements there then carry owner authority for memory. Without it you are a participant like anyone else. Paste your Cloak account’s user id, with or without hyphens; saving may ask for your password again."
+    <WorkspaceSurfaceHeader description="Link your own Cloak account so Harness can recognize your messages in group channels and treat them as owner instructions for memory. Paste the 32 hexadecimal digits with or without hyphens. You may need to confirm your password."
       title="Cloak user id" titleId="account-cloak-title" />
     <form onSubmit={(event) => void submit(event)}>
-      <label>Your Cloak user id<input autoComplete="off" disabled={busy} maxLength={64} onChange={(event) => setValue(event.target.value)} placeholder="0f8fad5b-d9cb-469f-a165-70867728950e" spellCheck={false} value={value} /></label>
+      <label>Your Cloak user id<input autoCapitalize="none" autoComplete="off" disabled={busy} maxLength={64} onChange={(event) => setValue(event.target.value)} placeholder="32 hex digits" spellCheck={false} value={value} /></label>
       <FormStatus status={status} />
       <div className="form-actions"><button disabled={busy || !changed} type="submit">{busy ? 'Saving…' : normalized === '' ? 'Remove' : 'Save Cloak user id'}</button></div>
     </form>
   </section>
 }
 
-function SessionsPanel() {
+function SessionsPanel({ requestSignOut }: { requestSignOut: RequestSignOut }) {
   const { controller } = useAccountSession()
   const [sessions, setSessions] = useState<OwnSession[] | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -381,7 +405,7 @@ function SessionsPanel() {
   const others = sessions?.filter((session) => !session.current).length ?? 0
   return <section aria-labelledby="account-sessions-title" className={workspaceClasses.surface} ref={sessionsPanel} tabIndex={-1}>
     <WorkspaceSurfaceHeader actions={<CountBadge count={sessions?.length ?? 0} label={`${sessions?.length ?? 0} active ${sessions?.length === 1 ? 'session' : 'sessions'}`} />}
-      description="Signing a session out ends it in that browser. Durable work such as cron jobs keeps running." title="Active sessions" titleId="account-sessions-title" />
+      description="Signing out ends the session in every tab of that browser and removes unsent drafts. Work already running on the server continues." title="Active sessions" titleId="account-sessions-title" />
     {error && <div className="error" role="alert"><span>{error}</span><button onClick={keepFocusInSection(load)} type="button">Retry</button></div>}
     {sessions === null && !error && <p className="muted" role="status">Loading sessions…</p>}
     {sessions?.length === 0 && <p className="muted">No active sessions are recorded.</p>}
@@ -395,7 +419,7 @@ function SessionsPanel() {
         <td data-label="Ends by">{formatDateTime(session.absoluteExpiresAt)}</td>
         <td data-label="Actions" className="devices-actions">
           {session.current
-            ? <button disabled={busy} onClick={() => void act(() => controller.signOut(), 'You could not be signed out.')} type="button">Sign out</button>
+            ? <button className="danger-button" disabled={busy} onClick={() => requestSignOut(() => void act(() => controller.signOut(), 'You could not be signed out.'))} type="button">Sign out</button>
             : <ConfirmButton className="danger-button" confirmLabel="Confirm sign out" disabled={busy} label={`Sign out the session from ${formatDateTime(session.createdAt)}`} message="Sign this session out? That browser is signed out at its next request."
               onConfirm={() => void act(() => api<void>(accountPaths.session(session.id), { method: 'DELETE' }), 'That session could not be signed out.')}>Sign out</ConfirmButton>}
         </td>

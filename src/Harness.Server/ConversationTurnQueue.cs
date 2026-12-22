@@ -3,7 +3,7 @@ using Npgsql;
 /// <summary>A message waiting in a conversation's queue, as the live state and the queue routes show it.</summary>
 internal sealed record QueuedTurnView(
     Guid Id, string RequestId, Guid RunId, string Content, IReadOnlyList<AttachmentMetadata> Attachments, DateTime CreatedAt,
-    IReadOnlyList<MessageSkillChip> Skills);
+    IReadOnlyList<MessageSkillChip> Skills, string QueueVersion);
 
 internal enum TurnQueueStatus
 {
@@ -23,6 +23,8 @@ internal enum TurnQueueStatus
     SteeringConflict,
     // The entry is no longer waiting: it was sent, steered or deleted.
     Gone,
+    // Another tab changed what the user saw before requesting this action.
+    Changed,
     // The queue moved to another run on every attempt.
     Busy,
     InvalidContent
@@ -61,6 +63,11 @@ internal sealed class ConversationTurnQueueService(
     /// </summary>
     internal const int MaxEntries = 20;
     internal const string AttachmentsOnlyContent = "Attached file(s) for review.";
+    // Compare the reviewed row and its entire editable payload. The row can move to the next
+    // run without a change to that payload. UUIDs have fixed width, UUID arrays have distinct
+    // closing braces, and the message text comes last. Use this same expression on locked reads.
+    internal const string QueueVersionSql =
+        "encode(sha256(convert_to(s.id::text || s.attachment_ids::text || s.skill_ids::text || s.content, 'UTF8')), 'hex')";
     // A change that finds its run ended looks again: the entry moved to the next run or was sent.
     private const int Attempts = 4;
 
@@ -320,14 +327,15 @@ internal sealed class ConversationTurnQueueService(
     /// its position and request ID stay. Empty text is allowed only for an entry that holds files.
     /// </summary>
     internal Task<TurnQueueOutcome> EditAsync(Guid ownerUserId, Guid conversationId, Guid entryId, string? content,
-        IReadOnlyList<Guid>? attachmentIds, CancellationToken cancellationToken, IReadOnlyList<Guid>? skillIds = null)
+        IReadOnlyList<Guid>? attachmentIds, CancellationToken cancellationToken, IReadOnlyList<Guid>? skillIds = null,
+        string? expectedQueueVersion = null)
     {
         var attachments = attachmentIds?.ToArray();
         var skills = skillIds?.ToArray();
         if (attachments is not null && (attachments.Length > AttachmentLimits.MaxFilesPerTurn || attachments.Any(id => id == Guid.Empty)
             || attachments.Distinct().Count() != attachments.Length))
             return Task.FromResult(new TurnQueueOutcome(TurnQueueStatus.AttachmentConflict));
-        return ChangeAsync(ownerUserId, conversationId, entryId, async (connection, transaction, runId) =>
+        return ChangeAsync(ownerUserId, conversationId, entryId, expectedQueueVersion, async (connection, transaction, runId) =>
         {
             if (attachments is not null && !await AttachmentsAvailableAsync(connection, transaction, ownerUserId, conversationId,
                     attachments, entryId, cancellationToken))
@@ -359,8 +367,9 @@ internal sealed class ConversationTurnQueueService(
     }
 
     /// <summary>Removes a waiting entry. Its staged files stay staged in the conversation; the caller removes them.</summary>
-    internal Task<TurnQueueOutcome> DeleteAsync(Guid ownerUserId, Guid conversationId, Guid entryId, CancellationToken cancellationToken) =>
-        ChangeAsync(ownerUserId, conversationId, entryId, async (connection, transaction, runId) =>
+    internal Task<TurnQueueOutcome> DeleteAsync(Guid ownerUserId, Guid conversationId, Guid entryId,
+        CancellationToken cancellationToken, string? expectedQueueVersion = null) =>
+        ChangeAsync(ownerUserId, conversationId, entryId, expectedQueueVersion, async (connection, transaction, runId) =>
         {
             await using var delete = new NpgsqlCommand("""
                 DELETE FROM run_steering_requests
@@ -439,7 +448,7 @@ internal sealed class ConversationTurnQueueService(
     // Runs a change of one waiting entry under its run's row lock, whether that run is working or ended with its queue
     // held. The transaction that sends the entry or moves it to another run holds that lock (and the entry's) until
     // its commit: the change then finds it gone or looks again.
-    private async Task<TurnQueueOutcome> ChangeAsync(Guid ownerUserId, Guid conversationId, Guid entryId,
+    private async Task<TurnQueueOutcome> ChangeAsync(Guid ownerUserId, Guid conversationId, Guid entryId, string? expectedQueueVersion,
         Func<NpgsqlConnection, NpgsqlTransaction, Guid, Task<TurnQueueOutcome>> change, CancellationToken cancellationToken)
     {
         for (var attempt = 0; attempt < Attempts; attempt++)
@@ -467,14 +476,16 @@ internal sealed class ConversationTurnQueueService(
             }
             // The entry may have left this run while the lock was awaited (sent, steered, deleted, or moved to
             // another run): only a row still waiting on the locked run is changed.
-            await using (var waiting = new NpgsqlCommand("""
-                SELECT 1 FROM run_steering_requests
+            await using (var waiting = new NpgsqlCommand($"""
+                SELECT @version IS NULL OR {QueueVersionSql}=@version FROM run_steering_requests s
                 WHERE id=@id AND run_id=@run AND disposition='queued' AND delivery_status='pending' FOR UPDATE;
                 """, connection, transaction))
             {
                 waiting.Parameters.AddWithValue("id", entryId);
                 waiting.Parameters.AddWithValue("run", runId);
-                if (await waiting.ExecuteScalarAsync(cancellationToken) is null) continue;
+                waiting.Parameters.Add("version", NpgsqlTypes.NpgsqlDbType.Text).Value = (object?)expectedQueueVersion ?? DBNull.Value;
+                if (await waiting.ExecuteScalarAsync(cancellationToken) is not bool matches) continue;
+                if (!matches) return new(TurnQueueStatus.Changed);
             }
             var outcome = await change(connection, transaction, runId);
             if (outcome.Status == TurnQueueStatus.Queued)
@@ -565,7 +576,7 @@ internal sealed class ConversationTurnQueueService(
               AND s.disposition='queued' AND s.delivery_status='pending' AND (@entry IS NULL OR s.id=@entry)
             """;
         await using var command = new NpgsqlCommand($"""
-            SELECT s.id, s.request_id, s.run_id, s.content, s.created_at {from} {where} ORDER BY s.created_at, s.id;
+            SELECT s.id, s.request_id, s.run_id, s.content, s.created_at, {QueueVersionSql} {from} {where} ORDER BY s.created_at, s.id;
             SELECT s.id, a.id, a.original_file_name, a.kind, a.media_type, a.byte_length,
                    encode(a.sha256, 'hex'), a.workspace_relative_path, a.created_at, a.source_tool_execution_id
             {from}
@@ -579,17 +590,17 @@ internal sealed class ConversationTurnQueueService(
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.Add("entry", NpgsqlTypes.NpgsqlDbType.Uuid).Value = (object?)entryId ?? DBNull.Value;
-        var rows = new List<(Guid Id, string RequestId, Guid RunId, string Content, DateTime CreatedAt)>();
+        var rows = new List<(Guid Id, string RequestId, Guid RunId, string Content, DateTime CreatedAt, string QueueVersion)>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
-            rows.Add((reader.GetGuid(0), reader.GetString(1), reader.GetGuid(2), reader.GetString(3), reader.GetDateTime(4)));
+            rows.Add((reader.GetGuid(0), reader.GetString(1), reader.GetGuid(2), reader.GetString(3), reader.GetDateTime(4), reader.GetString(5)));
         if (rows.Count == 0) return [];
         await reader.NextResultAsync(cancellationToken);
         var attachments = await AttachmentMetadata.ReadByMessageAsync(reader, cancellationToken);
         await reader.NextResultAsync(cancellationToken);
         var skills = await MessageSkillChips.ReadAsync(reader, cancellationToken);
         return rows.Select(row => new QueuedTurnView(row.Id, row.RequestId, row.RunId, row.Content,
-            attachments.GetValueOrDefault(row.Id) ?? [], row.CreatedAt, skills.GetValueOrDefault(row.Id) ?? [])).ToArray();
+            attachments.GetValueOrDefault(row.Id) ?? [], row.CreatedAt, skills.GetValueOrDefault(row.Id) ?? [], row.QueueVersion)).ToArray();
     }
 
     /// <summary>
@@ -672,33 +683,48 @@ internal static class ConversationTurnQueueEndpoints
         };
     }
 
-    private static async Task<IResult> EditAsync(Guid conversationId, Guid entryId, EditRequest request, CurrentIdentity identity,
+    internal static IResult? VersionError(string? version) =>
+        version is null || (version.Length == 64 && version.All(char.IsAsciiHexDigitLower))
+            ? null : Results.BadRequest(new { error = "Expected the queue version from the message being changed." });
+
+    private static async Task<IResult> EditAsync(Guid conversationId, Guid entryId, EditRequest request, string? expectedQueueVersion, CurrentIdentity identity,
         ConversationTurnQueueService queue, CancellationToken cancellationToken)
     {
+        if (VersionError(expectedQueueVersion) is { } versionError) return versionError;
         // Empty text is decided with the entry's files (ConversationTurnQueueService.EditAsync).
         if (!string.IsNullOrWhiteSpace(request.Content) && FeatureEndpoints.TurnRequestError(request.Content, null) is { } invalid)
             return Results.BadRequest(new { error = invalid });
         var outcome = await queue.EditAsync(identity.User.Id, conversationId, entryId, request.Content, request.AttachmentIds,
-            cancellationToken, request.SkillIds);
+            cancellationToken, request.SkillIds, expectedQueueVersion);
         return outcome.Status == TurnQueueStatus.Queued ? Results.Ok(outcome.Entry) : Failure(outcome);
     }
 
-    private static async Task<IResult> DeleteAsync(Guid conversationId, Guid entryId, CurrentIdentity identity,
+    private static async Task<IResult> DeleteAsync(Guid conversationId, Guid entryId, string? expectedQueueVersion, CurrentIdentity identity,
         ConversationTurnQueueService queue, CancellationToken cancellationToken)
     {
-        var outcome = await queue.DeleteAsync(identity.User.Id, conversationId, entryId, cancellationToken);
+        if (VersionError(expectedQueueVersion) is { } versionError) return versionError;
+        var outcome = await queue.DeleteAsync(identity.User.Id, conversationId, entryId, cancellationToken, expectedQueueVersion);
         return outcome.Status == TurnQueueStatus.Queued
             ? Results.Ok(new { attachmentIds = outcome.ReleasedAttachmentIds })
             : Failure(outcome);
     }
 
+    internal static IResult EntryGone() => Results.NotFound(new
+    {
+        error = "This queued message is no longer waiting. It was already sent, steered or deleted.",
+        code = "queue_entry_gone"
+    });
+
+    internal static IResult EntryChanged() => Results.Conflict(new
+    {
+        error = "This queued message changed. Review the latest version before trying again.",
+        code = "queue_entry_changed"
+    });
+
     private static IResult Failure(TurnQueueOutcome outcome) => outcome.Status switch
     {
-        TurnQueueStatus.Gone => Results.NotFound(new
-        {
-            error = "This queued message is no longer waiting: it was already sent, steered or deleted.",
-            code = "queue_entry_gone"
-        }),
+        TurnQueueStatus.Gone => EntryGone(),
+        TurnQueueStatus.Changed => EntryChanged(),
         TurnQueueStatus.Busy => Results.Conflict(new
         {
             error = "The queue was being sent while this change arrived. Try again.",

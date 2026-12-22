@@ -55,6 +55,7 @@ const analysis = (summary) => ({ summary, verdict: 'actionable', verdictReason: 
  * would), Mark ready into a topic, topic decisions, and the admin routes.
  */
 function feedbackServer(role) {
+  let failNextList = false
   const items = [], requests = [], topics = []
   const stamp = () => new Date().toISOString()
   const status = (item) => item.reviewState === 'declined' ? 'declined' : item.resolution ?? (item.reviewState === 'awaiting_review' ? 'received' : 'under_review')
@@ -112,6 +113,7 @@ function feedbackServer(role) {
       const item = add(fixtureUserId, form.get('category'), form.get('body'))
       item.context = form.has('context') ? JSON.parse(form.get('context')) : null
       for (const file of form.getAll('screenshots')) item.screenshots.push({ id: randomUUID(), bytes: Buffer.from(await file.arrayBuffer()), name: file.name })
+      if (item.body.startsWith('A second note')) return { status: 201, json: {} }
       return { status: 201, json: detail(item, administrator) }
     }
     if (p === '/api/feedback' && method === 'GET') return { json: { items: items.filter((item) => item.owner === fixtureUserId).map((item) => summary(item, false)), nextBefore: null } }
@@ -128,6 +130,10 @@ function feedbackServer(role) {
     }
     if (p === '/api/admin/feedback/summary') return { json: counts() }
     if (p === '/api/admin/feedback') {
+      if (failNextList) {
+        failNextList = false
+        return { status: 503, json: { error: 'Feedback temporarily unavailable' } }
+      }
       const category = url.searchParams.get('category'), state = url.searchParams.get('state')
       return { json: { items: items.filter((item) => (!category || item.category === category) && (!state || item.reviewState === state)).map((item) => summary(item, true)),
         nextBefore: null } }
@@ -178,7 +184,7 @@ function feedbackServer(role) {
     }
     return null
   }
-  return { items, requests, topics, add, handle }
+  return { items, requests, topics, add, handle, failNextList: () => { failNextList = true } }
 }
 
 async function check(name, action) {
@@ -410,6 +416,51 @@ try {
     assert.ok(withDialog > withoutDialog * 3, `the dialog is not in the capture (${withDialog} vs ${withoutDialog})`)
   })
 
+  await check('captures paint visible summaries and expanded content without disclosing collapsed text or fields', async () => {
+    // Watch the text actually painted to the capture canvas. A tiny leaked field can pass a whole-image average.
+    await page.evaluate(() => {
+      const fixture = document.createElement('div')
+      Object.assign(fixture.style, { position: 'fixed', inset: '100px auto auto 300px', zIndex: '10' })
+      fixture.innerHTML = '<details><summary>VisibleSummary</summary>PrivateText<input value="PrivateDraft"><summary>ExtraSummary</summary></details>'
+        + '<details>NoSummaryText<input value="NoSummaryDraft"></details>'
+        + '<details open><summary>ExpandedSummary</summary>VisibleContent<input value="VisibleDraft"></details>'
+        + '<span class="visually-hidden">HiddenLabel</span>'
+      document.body.append(fixture)
+      const painted = []
+      const original = CanvasRenderingContext2D.prototype.fillText
+      CanvasRenderingContext2D.prototype.fillText = function (text, ...args) {
+        painted.push(text)
+        return original.call(this, text, ...args)
+      }
+      window.finishDisclosureCapture = () => {
+        CanvasRenderingContext2D.prototype.fillText = original
+        const intact = fixture.querySelector('input').value === 'PrivateDraft' && fixture.querySelectorAll('details[open]').length === 1
+        fixture.remove()
+        return { intact, text: painted.join('') }
+      }
+    })
+    let result
+    try {
+      await headerButton(page).click()
+      await dialog(page).getByRole('button', { name: 'Take screenshot' }).click()
+      await dialog(page).getByRole('img', { name: /^Screenshot 1: Screenshot of/ }).waitFor()
+    } finally {
+      result = await page.evaluate(() => {
+        const value = window.finishDisclosureCapture()
+        delete window.finishDisclosureCapture
+        return value
+      })
+    }
+    await dialog(page).getByRole('button', { name: 'Discard draft' }).click()
+    await dialog(page).getByRole('button', { name: 'Confirm discard draft' }).click()
+    await dialog(page).waitFor({ state: 'detached' })
+    assert.ok(result.intact)
+    for (const visible of ['VisibleSummary', 'ExpandedSummary', 'VisibleContent', 'VisibleDraft'])
+      assert.ok(result.text.includes(visible), `missing visible content: ${visible}`)
+    for (const hidden of ['PrivateText', 'PrivateDraft', 'ExtraSummary', 'NoSummaryText', 'NoSummaryDraft', 'HiddenLabel'])
+      assert.ok(!result.text.includes(hidden), `disclosed hidden content: ${hidden}`)
+  })
+
   await check('a capture larger than 1 MB is downscaled until it fits, as PNG', async () => {
     // A viewport of random pixels encodes far above 1 MB at full size.
     await page.evaluate(() => {
@@ -466,6 +517,7 @@ try {
     await dialog(page).getByRole('radio', { name: /Other/ }).check()
     await dialog(page).getByLabel('Your feedback').fill('A second note, sent from the Account page.')
     await dialog(page).getByRole('button', { name: 'Send feedback' }).click()
+    await page.getByRole('status').filter({ hasText: 'the receipt could not be read' }).waitFor()
     await page.getByRole('dialog', { name: 'Thank you' }).getByRole('button', { name: 'Close', exact: true }).click()
     await page.getByRole('button', { name: /Other · .*Received A second note, sent from the Account page\./ }).waitFor()
     assert.equal(await rows.count(), before + 1)
@@ -495,12 +547,16 @@ try {
     await tabs.getByRole('tab', { name: /Awaiting review/ }).focus()
     await page.keyboard.press('ArrowRight')
     assert.equal(await tabs.getByRole('tab', { name: /In discussion/ }).getAttribute('aria-selected'), 'true')
+    await page.getByText('No feedback in this tab yet.', { exact: true }).waitFor()
+    assert.equal(await page.locator('.feedback-filters select').count(), 0)
     await page.keyboard.press('End')
     await page.keyboard.press('ArrowLeft')
     await page.waitForFunction(() => document.querySelectorAll('.feedback-table tbody tr').length === 1)
     await page.keyboard.press('Home')
     await page.waitForFunction(() => document.querySelectorAll('.feedback-table tbody tr').length === 2)
+    admin.server.failNextList()
     await page.locator('.feedback-filters').getByLabel('Category').selectOption('bug')
+    await page.getByRole('alert').filter({ hasText: 'Feedback temporarily unavailable' }).getByRole('button', { name: 'Retry' }).click()
     await page.waitForFunction(() => document.querySelectorAll('.feedback-table tbody tr').length === 1)
     await table.getByRole('button', { name: /The send button hides/ }).click()
     const review = page.getByRole('region', { name: /^Bug from Fixture user/ })
@@ -600,7 +656,18 @@ try {
     await page.locator('.provider-card-select').filter({ hasText: 'Fixture provider' }).click()
     const warning = page.getByRole('note').filter({ hasText: 'Outside your network.' })
     await warning.getByText(/it would receive/).waitFor()
-    await page.getByRole('button', { name: 'Set feedback curation' }).click()
+    const choose = page.getByRole('button', { name: 'Set feedback curation' })
+    const review = page.getByRole('dialog', { name: 'Send feedback outside your network?' })
+    await choose.click()
+    await review.getByText('https://fixture.example/v1', { exact: true }).waitFor()
+    await review.getByText(/text and screenshots/).waitFor()
+    await review.getByRole('button', { name: 'Cancel' }).click()
+    assert.deepEqual(curationRoleRequests, [])
+    await choose.click()
+    const request = page.waitForRequest(r => r.method() === 'PUT' && new URL(r.url()).pathname === `/api/providers/default-feedback-curation/${providerId}`)
+    await review.getByRole('button', { name: 'Confirm provider' }).click()
+    assert.deepEqual((await request).postDataJSON(), { name: 'Fixture provider', type: 'tensorfold', model: 'fixture-model',
+      baseUrl: 'https://fixture.example/v1', leavesNetwork: true })
     await page.getByRole('button', { name: 'Clear feedback curation' }).waitFor()
     await warning.getByText(/it receives/).waitFor()
     assert.deepEqual(curationRoleRequests, [`PUT /api/providers/default-feedback-curation/${providerId}`])

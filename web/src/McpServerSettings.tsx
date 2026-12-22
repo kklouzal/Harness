@@ -1,5 +1,6 @@
+import { useMcpToolFilter } from './McpToolFilter.tsx'
 import { useReportUnsavedChanges } from './settingsDirty.ts'
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ApiError, api, failureText, jsonRequest } from './appApi.ts'
 import { latestRequestGuard } from './appState.ts'
 import { ConfirmButton, SegmentedControl, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
@@ -12,6 +13,7 @@ import {
   emptyMcpServerDraft,
   isMcpResourceTool,
   listedMcpTools,
+  mcpLongToolDescription,
   mcpAccountCredentialsLostNote,
   mcpAuthNeedsSecret,
   mcpCredentialModeChangeNote,
@@ -79,12 +81,12 @@ const host = (url: string) => { try { return new URL(url).host } catch { return 
 export function McpServerRegistry({ active, onSelect, request = api, children }: {
   active: boolean
   /** Shows the MCP detail pane (Settings section) when a rail item is chosen. */
-  onSelect: () => void
+  onSelect: (proceed?: () => void) => void
   request?: typeof api
   children: (view: McpRegistryView) => ReactNode
 }) {
   const [servers, setServers] = useState<McpServer[] | null>(null)
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState(active)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [selection, setSelection] = useState<Selection>({ kind: 'none' })
   const [tools, setTools] = useState<ToolsState | null>(null)
@@ -100,8 +102,8 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
   // Counts the tests that followed a save: their outcome is shown at the top of the page, which the form is far below.
   const [revealOutcome, setRevealOutcome] = useState(0)
   const detailRef = useRef<HTMLDivElement>(null)
-  useEffect(() => {
-    if (revealOutcome > 0) detailRef.current?.querySelector('.error, .workspace-success')?.scrollIntoView({ block: 'nearest' })
+  useLayoutEffect(() => {
+    if (revealOutcome > 0) detailRef.current?.querySelector(':scope > [role="alert"], :scope > [role="status"]')?.scrollIntoView({ block: 'nearest' })
   }, [revealOutcome])
   const lifetime = useRef<AbortController | null>(null)
   const listGeneration = useRef(0)
@@ -212,9 +214,10 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
       : current.some(item => item.id === server.id) ? current.map(item => item.id === server.id ? server : item) : [...current, server])
   }
   function adoptTool(serverId: string, tool: McpTool) {
+    if (shownRef.current !== serverId) return
     toolsGeneration.current += 1
     setTools(current => current?.serverId === serverId && current.tools
-      ? { ...current, tools: current.tools.map(item => item.name === tool.name ? tool : item) } : current)
+      ? { ...current, loading: false, error: null, tools: current.tools.map(item => item.name === tool.name ? tool : item) } : current)
   }
 
   /** One registry mutation at a time; the result is shown as the page's notice or error. */
@@ -364,18 +367,29 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
     else void loadTools(server.id)
   }
 
+  // The Settings owner must confirm before replacing the mounted form, including
+  // when selecting another server in this registry.
   const choose = (next: Selection) => {
-    setSelection(next); setNotice(null); setError(null); onSelect()
-    // The list may be minutes old: an opened server shows its current status and revision.
-    if (next.kind === 'server') void loadServers()
+    // The selected row stays in the rail alongside other Settings sections.
+    // Reveal it through the section guard without replacing an open draft.
+    if (selection.kind === next.kind && (next.kind !== 'server' || selectedId === next.id)) {
+      onSelect()
+      return
+    }
+    onSelect(() => {
+      setSelection(next); setNotice(null); setError(null)
+      // The list may be minutes old: an opened server shows its current status and revision.
+      if (next.kind === 'server') void loadServers()
+    })
   }
   const messages = <>
     {error && <p className="error" role="alert">{error}</p>}
     {notice && <p className="workspace-success" role="status">{notice}</p>}
   </>
 
+  const changingRegistry = busy === 'create' || busy === 'delete'
   const rail = <>
-    <button className="rail-action" onClick={() => choose({ kind: 'add' })} type="button">
+    <button className="rail-action" disabled={changingRegistry} onClick={() => choose({ kind: 'add' })} type="button">
       <span className="rail-action-icon" aria-hidden="true"><Icon name="plus" /></span>
       <span><strong>Add server</strong><small>Connect a remote MCP server</small></span>
       <span className="row-arrow" aria-hidden="true">›</span>
@@ -385,7 +399,7 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
       {!loading && loadError && servers === null && <p className="error" role="alert">{loadError}</p>}
       {!loading && servers?.length === 0 && <p className="muted">No MCP servers yet.</p>}
       {servers?.map(server => <article className={`provider-rail-card ${selectedId === server.id ? 'selected' : ''}`} key={server.id}>
-        <button aria-current={selectedId === server.id ? 'true' : undefined} className="provider-card-select" onClick={() => choose({ kind: 'server', id: server.id })} type="button">
+        <button aria-current={selectedId === server.id ? 'true' : undefined} className="provider-card-select" disabled={changingRegistry} onClick={() => choose({ kind: 'server', id: server.id })} type="button">
           <span><strong>{server.name}</strong><small>{host(server.url)}</small></span>
           <span className={`status-chip ${mcpStatusTone(server.status)}`}>{mcpStatusLabel(server.status)}</span>
         </button>
@@ -406,8 +420,9 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
     {selection.kind === 'none' && <McpIntroduction servers={servers} loading={loading} onAdd={() => choose({ kind: 'add' })}
       onReload={() => void loadServers(undefined, true)} />}
     {selection.kind === 'add' && <McpServerForm busy={busyAny} key="new" onCancel={() => choose({ kind: 'none' })}
-      onSave={draft => saveServer(draft, null)} saved={null} />}
-    {selected && <>
+      onSave={saveServer} saved={null} />}
+    {/* The editor, filter and tool list share one lifetime per server. */}
+    {selected && <Fragment key={selected.id}>
       <McpServerStatus busy={busy} onConnect={kind => void connect(selected, kind)} server={selected} />
       {selected.accountCredentials && <McpPerAccountSection accounts={selected.accountCredentials} server={selected} />}
       {selected.oauth && selected.credentialMode === 'shared' && <McpOAuthSection busy={busy} flow={flow} lead={leadToSignIn === selected.id} oauth={selected.oauth}
@@ -420,18 +435,18 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
         state={tools?.serverId === selected.id ? tools : null} />
       <McpPromptList onReload={() => void loadPrompts(selected.id)} server={selected}
         state={prompts?.serverId === selected.id ? prompts : null} />
-      <McpServerForm busy={busyAny} key={selected.id} onSave={draft => saveServer(draft, selected)} saved={selected}
+      <McpServerForm busy={busyAny} onSave={saveServer} saved={selected}
         onReload={() => void loadServers()} />
       <section aria-labelledby="mcp-server-delete-title" className={`${workspaceClasses.surface} mcp-danger`}>
         <WorkspaceSurfaceHeader title="Delete server" titleId="mcp-server-delete-title"
           description="Removes the server, its stored credential and its tools for every account. A conversation that had it on shows it as removed." />
         <div className="settings-actions">
-          <ConfirmButton key={selected.id} className="danger" confirmLabel="Confirm deletion" disabled={busyAny} label={`Delete ${selected.name}`}
+          <ConfirmButton key={`${selected.id}:${selected.revision}`} className="danger" confirmLabel="Confirm deletion" disabled={busyAny} label={`Delete ${selected.name}`}
             message={`Delete ${selected.name}? Its tools disappear from every conversation from the next turn and its stored credential is deleted. Past transcripts keep their tool calls.`}
             onConfirm={() => void deleteServer(selected)}>Delete server</ConfirmButton>
         </div>
       </section>
-    </>}
+    </Fragment>}
   </div>
 
   return children({
@@ -468,6 +483,11 @@ function McpServerStatus({ server, busy, onConnect }: {
       description="Tests and refreshes use the saved settings. Save changes first."
       meta={<span className={`status-chip ${mcpStatusTone(server.status)}`}>{mcpStatusLabel(server.status)}</span>}
       actions={<>
+        <button type="button" className="secondary-button" disabled={busy !== null} onClick={event => {
+          const field = event.currentTarget.closest('.mcp-settings')?.querySelector<HTMLInputElement>('.mcp-server-form input[type="url"]')
+          field?.focus()
+          field?.scrollIntoView({ block: 'center' })
+        }}>Edit settings</button>
         <button type="button" disabled={busy !== null} onClick={() => onConnect('test')}>{busy === 'test' ? 'Testing…' : 'Test connection'}</button>
         <button type="button" disabled={busy !== null} onClick={() => onConnect('refresh')}>{busy === 'refresh' ? 'Refreshing…' : 'Refresh tools'}</button>
       </>} />
@@ -475,8 +495,12 @@ function McpServerStatus({ server, busy, onConnect }: {
     {server.status === 'failed' && <p className="error">{server.lastError ?? 'The last connection attempt failed.'}</p>}
     {server.accountCredentials && <p className="muted mcp-own-credential-note">This server uses per-account credentials, so a test or refresh connects once with
       <strong> your own</strong> {server.authKind === 'oauth' ? 'sign-in' : 'credential'} and closes again{server.accountCredentials.own ? '.' : '; you have not entered it yet (Account → MCP servers).'}</p>}
-    {server.status === 'sign_in_required' && <p className="storage-warning">This server needs sign-in{server.lastError ? `: ${server.lastError}` : '.'}
-      {server.authKind === 'oauth' ? ' Sign in under Sign-in below.' : ' Check its credential below.'}</p>}
+    {server.status === 'sign_in_required' && <p className="storage-warning">
+      {server.accountCredentials ? 'Open Account → MCP servers to update your own credential.'
+        : server.oauth?.pendingFlow ? 'Finish the pending sign-in below.'
+          : server.oauth?.unavailableReason ? 'See Sign-in below for the setup needed to connect.'
+            : server.authKind === 'oauth' ? 'Connect this server in the Sign-in section below.' : 'Check the saved credential below.'}
+      {(!server.oauth || server.accountCredentials) && server.lastError && <> {server.lastError}</>}</p>}
     {server.status === 'disabled' && <>
       <p className="storage-warning" role="note">Disabled for every account: no conversation can use this server. Turn on “Enabled for every account” in the
         server settings below to allow it. You can still test the connection here.</p>
@@ -544,7 +568,7 @@ function McpOAuthSection({ server, oauth, flow, busy, lead, onLed, onSignIn, onS
     onLed()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lead, busy])
-  const pending = oauth.pendingFlow !== null
+  const pending = oauth.pendingFlow
   const chip = pending ? <span className="status-chip checking">Waiting for sign-in</span>
     : oauth.signedIn && server.status !== 'sign_in_required' ? <span className="status-chip reachable">Signed in</span>
       : <span className="status-chip checking">Sign-in required</span>
@@ -552,16 +576,33 @@ function McpOAuthSection({ server, oauth, flow, busy, lead, onLed, onSignIn, onS
     <WorkspaceSurfaceHeader title="Sign-in" titleId="mcp-oauth-title" meta={chip}
       description="OAuth: you approve access in the server’s own sign-in page; Harness keeps the tokens encrypted and refreshes them."
       actions={<>
-        <button className={oauth.signedIn ? undefined : 'primary-button'} disabled={busy !== null || !available} ref={signInButton} type="button" onClick={onSignIn}>
-          {busy === 'sign-in' ? 'Starting sign-in…' : oauth.signedIn || pending ? 'Sign in again' : 'Sign in'}</button>
-        {pending && <button className="secondary-button" disabled={busy !== null} type="button" onClick={onCancelSignIn}>
-          {busy === 'cancel-sign-in' ? 'Cancelling…' : 'Cancel sign-in'}</button>}
-        {(oauth.signedIn || pending) && <button disabled={busy !== null} type="button" onClick={onSignOut}>{busy === 'sign-out' ? 'Signing out…' : 'Sign out'}</button>}
+        {pending
+          ? <button className="secondary-button" disabled={busy !== null} type="button" onClick={onCancelSignIn}>
+            {busy === 'cancel-sign-in' ? 'Cancelling…' : 'Cancel sign-in'}</button>
+          : <button className={oauth.signedIn ? undefined : 'primary-button'} disabled={busy !== null || !available} ref={signInButton} type="button" onClick={onSignIn}>
+            {busy === 'sign-in' ? 'Starting sign-in…' : oauth.signedIn ? 'Sign in again' : 'Sign in'}</button>}
+        {oauth.signedIn && <ConfirmButton key={`sign-out:${server.revision}:${oauth.pendingFlow?.flowId ?? ''}`}
+          className="danger-button" confirmLabel="Confirm sign out" disabled={busy !== null}
+          message={`Sign out of ${server.name} for every account? This removes the shared tokens, closes all sessions for this server and cancels any pending sign-in. A pre-registered client stays configured.`}
+          onConfirm={onSignOut}>{busy === 'sign-out' ? 'Signing out…' : 'Sign out'}</ConfirmButton>}
       </>} />
     {!available && <p className="storage-warning" role="note">Sign-in is unavailable: {oauth.unavailableReason}</p>}
-    {oauth.stepUpScope && <p className="storage-warning">The server asks for more access (<code>{oauth.stepUpScope}</code>). Sign in again to grant it.</p>}
-    {!pending && server.status === 'sign_in_required' && !oauth.stepUpScope && <p className="error">{server.lastError ?? 'Sign in to use this server’s tools.'}</p>}
-    {pending && <McpSignInWaiting disabled={busy !== null} flow={flow} onPaste={onPaste} server={server} />}
+    {oauth.stepUpScope && <p className="storage-warning">The server asks for more access (<code>{oauth.stepUpScope}</code>).
+      {available && !pending && ' Sign in again to grant it.'}</p>}
+    {oauth.signedIn && <p className="muted mcp-oauth-hint">Signing out removes the shared tokens and closes every account’s sessions on this server.
+      {pending && ' Cancel sign-in stops only the new attempt.'}</p>}
+    {available && !pending && server.status === 'sign_in_required' && !oauth.stepUpScope && <p className="error">{server.lastError ?? 'Sign in to use this server’s tools.'}</p>}
+    {pending && <>
+      <McpSignInWaiting disabled={busy !== null} flow={flow} onPaste={onPaste} server={server} />
+      <div className="settings-actions">
+        <small>Restarting replaces the waiting sign-in and invalidates its link.</small>
+        <ConfirmButton key={pending.flowId} className="secondary-button" disabled={busy !== null || !available}
+          confirmLabel="Confirm restart" onConfirm={onSignIn}
+          message="Restart sign-in? The current attempt will stop and its link will no longer work.">
+          {busy === 'sign-in' ? 'Restarting…' : 'Restart sign-in'}
+        </ConfirmButton>
+      </div>
+    </>}
     <dl className="provider-detail-grid mcp-facts">
       <div><dt>Issuer</dt><dd>{oauth.issuer ?? (oauth.signedIn ? 'Unknown' : 'Not signed in')}</dd></div>
       <div><dt>Granted scope</dt><dd>{oauth.scope ? <code>{oauth.scope}</code> : oauth.signedIn ? 'None reported' : 'Not signed in'}</dd></div>
@@ -585,13 +626,14 @@ function McpToolList({ server, state, busy, onChange, onApprove, onReload }: {
   const tools = all ? listedMcpTools(all) : null
   const removed = all && tools ? all.length - tools.length : 0
   const defaults = tools ? mcpDefaultTotals(tools) : null
+  const { filter, filtered } = useMcpToolFilter(server.name, tools ?? [])
   const pending = tools?.filter(tool => tool.pendingDefinition !== null).length ?? 0
   const held = tools?.filter(tool => tool.awaitingApproval && tool.pendingDefinition === null).length ?? 0
   return <section aria-labelledby="mcp-tools-title" className={workspaceClasses.surface} aria-busy={state?.loading ?? true}>
     <WorkspaceSurfaceHeader title="Tools" titleId="mcp-tools-title"
       description={tools ? `${toolCount(tools.length)} advertised · ${toolCount(defaults!.enabledTools)} on by default (${approximateTokens(defaults!.tokenEstimate)})` : undefined}
       meta={pending + held > 0 ? <span className="tone-badge tone-warning">{pending + held} awaiting approval</span> : undefined}
-      actions={<button type="button" disabled={state?.loading ?? true} onClick={onReload}>Reload</button>} />
+      actions={<button type="button" disabled={busy?.startsWith('tool:') || (state?.loading ?? true)} onClick={onReload}>Reload</button>} />
     {state?.loading && <p className="muted" role="status">Loading tools…</p>}
     {state?.error && <p className="error" role="alert">{state.error}</p>}
     {pending > 0 && <p className="storage-warning">The server changed {pending === 1 ? 'a tool definition' : `${pending} tool definitions`}. Conversations keep
@@ -600,8 +642,9 @@ function McpToolList({ server, state, busy, onChange, onApprove, onReload }: {
     {tools && tools.length === 0 && <p className="muted">No tools listed yet. Test the connection or refresh the tools.</p>}
     {tools && tools.length > 0 && <p className="muted">Tools discovered later start off everywhere. “On by default” applies to new conversations only;
       each conversation keeps its own selection.</p>}
-    {tools && tools.length > 0 && <ul className="mcp-tool-list" aria-label={`${server.name} tools`}>
-      {tools.map(tool => <McpToolRow busy={busy} key={tool.name} onApprove={() => onApprove(tool)} onChange={change => onChange(tool, change)}
+    {filter}
+    {filtered.length > 0 && <ul className="mcp-tool-list" aria-label={`${server.name} tools`}>
+      {filtered.map(tool => <McpToolRow busy={state?.loading ? 'reload' : busy} key={tool.name} onApprove={() => onApprove(tool)} onChange={change => onChange(tool, change)}
         server={server} tool={tool} />)}
     </ul>}
     {removed > 0 && <p className="muted">{removed} tool{removed === 1 ? '' : 's'} the server no longer lists {removed === 1 ? 'is' : 'are'} hidden and never offered to the model.</p>}
@@ -658,8 +701,6 @@ function McpPromptRow({ prompt }: { prompt: McpPrompt }) {
   </li>
 }
 
-const LONG_DESCRIPTION = 240
-
 function McpToolRow({ server, tool, busy, onChange, onApprove }: {
   server: McpServer
   tool: McpTool
@@ -670,7 +711,7 @@ function McpToolRow({ server, tool, busy, onChange, onApprove }: {
   const id = useId()
   const [expanded, setExpanded] = useState(false)
   const description = tool.description ?? ''
-  const long = description.length > LONG_DESCRIPTION || description.includes('\n')
+  const long = mcpLongToolDescription(description)
   const disabled = busy !== null
   const resourceTool = isMcpResourceTool(tool)
   const hintedReadOnly = tool.annotations?.readOnlyHint === true
@@ -714,7 +755,7 @@ function McpToolRow({ server, tool, busy, onChange, onApprove }: {
         <KeyboardScrollable as="pre" className="mcp-code" label={`${tool.name} annotations`}>{JSON.stringify(tool.annotations, null, 2)}</KeyboardScrollable></>}
     </details>
     {tool.awaitingApproval && tool.pendingDefinition === null && <div className="settings-actions">
-      <ConfirmButton key={server.id} confirmLabel="Confirm approval" disabled={disabled} label={`Approve the new tool ${tool.name}`}
+      <ConfirmButton key={tool.pendingSha256 ?? tool.definitionSha256} confirmLabel="Confirm approval" disabled={disabled} label={`Approve the new tool ${tool.name}`}
         message={`Approve ${tool.name}? Every account can then select it in its conversations.`} onConfirm={onApprove}>Approve tool</ConfirmButton>
     </div>}
     {pendingDiff && <details className="mcp-details mcp-pending" open>
@@ -722,7 +763,7 @@ function McpToolRow({ server, tool, busy, onChange, onApprove }: {
       <p className="muted">Lines marked − are the approved definition the model sees now; lines marked + are what the server advertises instead.</p>
       <div className="mcp-definition-diff"><FileDiffView diff={pendingDiff} label={`${tool.name} definition changes`} /></div>
       <div className="settings-actions">
-        <ConfirmButton key={server.id} confirmLabel="Confirm approval" disabled={disabled} label={`Approve the changed definition of ${tool.name}`}
+        <ConfirmButton key={tool.pendingSha256 ?? tool.definitionSha256} confirmLabel="Confirm approval" disabled={disabled} label={`Approve the changed definition of ${tool.name}`}
           message={`Approve the new definition of ${tool.name}? Conversations that use it are offered the new definition from their next turn.`}
           onConfirm={onApprove}>Approve change</ConfirmButton>
       </div>
@@ -759,7 +800,7 @@ function McpServerForm({ saved, busy, onSave, onCancel, onReload }: {
   saved: McpServer | null
   busy: boolean
   /** Resolves with the saved server, or rejects with the request failure. */
-  onSave: (draft: McpServerDraft) => Promise<McpServer>
+  onSave: (draft: McpServerDraft, base: McpServer | null) => Promise<McpServer>
   onCancel?: () => void
   onReload?: () => void
 }) {
@@ -772,14 +813,22 @@ function McpServerForm({ saved, busy, onSave, onCancel, onReload }: {
   // The form is unmounted by a section switch and when Settings is left: Settings asks before a typed draft would go
   // with it (settingsDirty.ts). A new server's form counts once something was typed.
   const [blank] = useState(emptyMcpServerDraft)
-  useReportUnsavedChanges('mcp-server', base === null ? JSON.stringify(draft) !== JSON.stringify(blank) : mcpServerDraftChanged(draft, base))
+  useReportUnsavedChanges('mcp-server', base === null ? JSON.stringify(draft) !== JSON.stringify(blank) : dirty)
   // A newer saved server replaces an unchanged form; a changed form keeps its draft and reports the newer revision.
-  if (saved !== null && saved !== base && !(base !== null && mcpServerDraftChanged(draft, base))) {
+  if (saved !== null && saved !== base && !dirty) {
     setBase(saved); setDraft(mcpServerDraft(saved))
   }
   const stale = saved !== null && base !== null && saved.revision !== base.revision
   const set = (change: Partial<McpServerDraft>) => {
     const next = { ...draft, ...change }
+    // Do not restore a typed secret after the user deselects its credential method.
+    if (next.authKind !== draft.authKind || next.credentialAction !== draft.credentialAction
+      || (next.credentialMode !== draft.credentialMode && next.authKind !== 'oauth')) {
+      next.token = ''; next.clientId = ''; next.clientSecret = ''
+      next.headers = base && base.authKind === next.authKind ? mcpServerDraft(base).headers : blank.headers
+      if (next.authKind !== draft.authKind || next.credentialMode !== draft.credentialMode)
+        next.credentialAction = base?.authKind === next.authKind && base.credential.configured ? 'keep' : 'replace'
+    }
     setDraft(next)
     if (submitted) setErrors(validateMcpServerDraft(next, base))
   }
@@ -791,6 +840,7 @@ function McpServerForm({ saved, busy, onSave, onCancel, onReload }: {
   const field = (name: McpServerField) => `${id}-${name}`
 
   async function submit() {
+    if (stale || !dirty) return
     setSubmitted(true)
     const found = validateMcpServerDraft(draft, base)
     setErrors(found)
@@ -802,7 +852,7 @@ function McpServerForm({ saved, busy, onSave, onCancel, onReload }: {
     // Secrets are write-only: the typed values leave the page with the request, whatever its outcome.
     setDraft(current => ({ ...current, token: '', clientId: '', clientSecret: '', headers: current.headers.map(header => ({ ...header, value: '' })) }))
     try {
-      const result = await onSave(submittedDraft)
+      const result = await onSave(submittedDraft, base)
       setBase(result); setDraft(mcpServerDraft(result)); setSubmitted(false); setErrors({})
     } catch (failure) {
       const name = mcpServerErrorField(failure)
@@ -818,7 +868,7 @@ function McpServerForm({ saved, busy, onSave, onCancel, onReload }: {
     <WorkspaceSurfaceHeader title={saved ? 'Server settings' : 'New MCP server'} titleId={titleId}
       description={saved ? `Revision ${saved.revision} · updated ${when(saved.updatedAt)}` : 'Remote servers only: Harness connects to an existing MCP server; it runs none itself.'} />
     {stale && <p className="storage-warning" role="status">This server changed after you started editing (revision {saved!.revision}), so saving will be refused.
-      {' '}<button className="link-button" type="button" onClick={() => { setBase(saved); setDraft(mcpServerDraft(saved!)); setErrors({}); onReload?.() }}>Discard your changes and load it</button></p>}
+      {' '}<button className="link-button" disabled={busy} type="button" onClick={() => { setBase(saved); setDraft(mcpServerDraft(saved!)); setErrors({}); onReload?.() }}>Discard your changes and load it</button></p>}
     <form className="settings-form mcp-server-form" data-mcp-form={id} noValidate onSubmit={event => { event.preventDefault(); void submit() }}>
       <fieldset className="settings-timeouts" disabled={busy}>
         <legend>Connection</legend>
@@ -949,8 +999,8 @@ function McpServerForm({ saved, busy, onSave, onCancel, onReload }: {
         </Field>
       </fieldset>
       <div className="settings-actions">
-        <button disabled={busy || (saved !== null && !dirty)} type="submit">{saved ? 'Save changes' : 'Add server'}</button>
-        {saved && <button disabled={busy || !dirty} type="button" onClick={() => { setDraft(mcpServerDraft(base ?? saved)); setErrors({}); setSubmitted(false) }}>Discard changes</button>}
+        <button disabled={busy || stale || !dirty} type="submit">{saved ? 'Save changes' : 'Add server'}</button>
+        {saved && !stale && <button disabled={busy || !dirty} type="button" onClick={() => { setDraft(mcpServerDraft(base ?? saved)); setErrors({}); setSubmitted(false) }}>Discard changes</button>}
         {onCancel && <button disabled={busy} type="button" onClick={onCancel}>Cancel</button>}
       </div>
     </form>

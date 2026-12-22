@@ -29,6 +29,16 @@ export function useDiscardConfirmation(): { confirmDiscard: (dirty: boolean, pro
 /** How a form tells the shell that leaving its view would drop an unsaved draft: `register(probe)` returns its removal. */
 export const LeaveGuardContext = createContext<((probe: () => boolean) => () => void) | null>(null)
 
+/** These editors survive a workspace switch. Only ending this session would lose their work.
+ * A probe returns the location of an edit, never the contents of a field. */
+export const SessionDraftContext = createContext<((probe: () => string | null) => () => void) | null>(null)
+
+export function useSessionDraft(location: string, dirty: () => boolean): void {
+  const register = useContext(SessionDraftContext)
+  const probe = useStableCallback(() => dirty() ? location : null)
+  useEffect(() => register?.(probe), [register, probe])
+}
+
 /**
  * For a form that is unmounted when its top-level view is left (Devices' SSH host form, Account's profile forms):
  * while it is mounted the shell asks "Discard unsaved changes?" before any change of view if `atRisk()` is true.

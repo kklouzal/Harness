@@ -1,4 +1,5 @@
-import type { Message } from './appTypes.ts'
+import type { Message, SkillChip } from './appTypes.ts'
+import { isSkillChips } from './skillChips.ts'
 import { compareText, compareTimestamps } from './timestampOrder.ts'
 
 // Edit and resend (POST /api/conversations/{id}/edit-turn): the conversation returns to just
@@ -17,6 +18,7 @@ export type TurnEdit = {
   attachments: number
   /** The draft the edit replaced, restored when it is cancelled. */
   previousDraft: string
+  previousSkills?: SkillChip[]
   /** One idempotency key per edit, so a retried send cannot admit twice. */
   requestId: string
   /** Whether the conversation codes in a project (files are restored); null while unknown. */
@@ -65,19 +67,13 @@ export function turnEditNotice(edit: TurnEdit, also: { heldMessages?: number; re
   return `${hidden} (they stay collapsed in the transcript), then sends the edited text as a new turn.${files}${attachments}${held}${rewind}`
 }
 
-// A reload keeps the composer's text (the composer session) but would lose the fact that it is an edit: the old message
-// text would then be sent as a new, duplicate message and the draft the edit replaced would be gone. The edit is
-// therefore kept per tab beside the composer session and restored with it.
+// Before the composer stored edit identity and text in the same write, the
+// edit lived in this separate account-scoped session key. Read for migration only.
 export const TURN_EDIT_KEY = 'harness.turn-edit.v1'
-
-export type TurnEditStore = { read: () => TurnEdit | null; write: (edit: TurnEdit | null) => void }
 
 const MAX_ID_LENGTH = 200, MAX_DRAFT_LENGTH = 20_000
 
-export function decodeTurnEdit(raw: string | null): TurnEdit | null {
-  if (raw === null) return null
-  let value: unknown
-  try { value = JSON.parse(raw) } catch { return null }
+export function decodeTurnEdit(value: unknown): TurnEdit | null {
   if (typeof value !== 'object' || value === null) return null
   const edit = value as Record<string, unknown>
   const id = (candidate: unknown): candidate is string => typeof candidate === 'string' && candidate.length > 0 && candidate.length <= MAX_ID_LENGTH
@@ -86,23 +82,12 @@ export function decodeTurnEdit(raw: string | null): TurnEdit | null {
       || typeof edit.createdAt !== 'string' || Number.isNaN(Date.parse(edit.createdAt))
       || !count(edit.hiddenTurns) || edit.hiddenTurns < 1 || !count(edit.attachments)
       || typeof edit.previousDraft !== 'string' || edit.previousDraft.length > MAX_DRAFT_LENGTH
+      || edit.previousSkills !== undefined && !isSkillChips(edit.previousSkills, 3)
       || !(edit.coding === null || typeof edit.coding === 'boolean')) return null
   return {
     conversationId: edit.conversationId, runId: edit.runId, messageId: edit.messageId, createdAt: edit.createdAt,
     hiddenTurns: edit.hiddenTurns, attachments: edit.attachments, previousDraft: edit.previousDraft, requestId: edit.requestId,
     coding: edit.coding,
-  }
-}
-
-/** Storage failures are not errors here: without storage an edit simply does not survive a reload. */
-export function turnEditStore(storage: () => Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>): TurnEditStore {
-  return {
-    read: () => { try { return decodeTurnEdit(storage().getItem(TURN_EDIT_KEY)) } catch { return null } },
-    write: (edit) => {
-      try {
-        if (edit) storage().setItem(TURN_EDIT_KEY, JSON.stringify(edit))
-        else storage().removeItem(TURN_EDIT_KEY)
-      } catch { /* see above */ }
-    },
+    ...(edit.previousSkills ? { previousSkills: edit.previousSkills } : {}),
   }
 }

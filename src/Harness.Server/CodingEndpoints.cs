@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
 using Harness.Storage;
 using Npgsql;
 
@@ -80,7 +81,9 @@ internal static class CodingEndpoints
 
     internal sealed record CreateConversationRequest(string? Title, Guid? AgentId, Guid? ForkFromCheckpointId);
 
-    internal sealed record ModeRequest(string? Mode, long? Revision, bool? CancelRunning);
+    // Undefined is the legacy request. Explicit null must never opt a caller into unscoped cancellation.
+    internal sealed record ModeRequest(string? Mode, long? Revision, bool? CancelRunning,
+        JsonElement ExpectedRunningJobs = default, JsonElement ExpectedOpenTerminals = default);
 
     internal sealed record RewindRequest(Guid? CheckpointId, string? Scope);
 
@@ -609,10 +612,34 @@ internal static class CodingEndpoints
         };
         if (mode is null) return Invalid("mode must be plan or build.");
         if (request.Revision is <= 0) return Invalid("revision must be positive when given.");
+        CodingPlanConfirmation? confirmation = null;
+        if (request.ExpectedRunningJobs.ValueKind != JsonValueKind.Undefined || request.ExpectedOpenTerminals.ValueKind != JsonValueKind.Undefined)
+        {
+            if (mode != CodingMode.Plan || request.CancelRunning != true)
+                return Invalid("Expected work is only valid when switching to Plan with cancelRunning: true.");
+            // A lower current scheduler setting can coexist with work admitted under
+            // an earlier setting. Use the supported ceiling when bounding the request.
+            var jobs = ExpectedIds(request.ExpectedRunningJobs, "expectedRunningJobs", ExecJobSchedulingPolicy.MaximumOwnerLimit);
+            var terminals = ExpectedIds(request.ExpectedOpenTerminals, "expectedOpenTerminals", CodingTerminalService.PerConversationLimit);
+            if (jobs.Count == 0 && terminals.Count == 0)
+                return Invalid("Confirm at least one background job or terminal.");
+            confirmation = new(jobs, terminals);
+        }
         var (current, revision) = await service.SetModeAsync(identity.User.Id, conversationId, mode.Value, request.Revision,
-            request.CancelRunning == true, cancellationToken);
+            request.CancelRunning == true, cancellationToken, confirmation);
         return Results.Ok(new { mode = CodingModes.Name(current), revision });
     });
+
+    private static HashSet<Guid> ExpectedIds(JsonElement value, string field, int limit)
+    {
+        if (value.ValueKind != JsonValueKind.Array || value.GetArrayLength() > limit)
+            throw new ArgumentException($"{field} must be an array of at most {limit} IDs.");
+        var ids = new HashSet<Guid>();
+        foreach (var item in value.EnumerateArray())
+            if (item.ValueKind != JsonValueKind.String || !item.TryGetGuid(out var id) || id == Guid.Empty || !ids.Add(id))
+                throw new ArgumentException($"{field} must contain distinct, nonempty UUIDs.");
+        return ids;
+    }
 
     /// <summary>
     /// The user's "Sync with base": <c>{ status: synced | up_to_date, ahead, behind }</c>, or <c>409 sync_conflicts</c>

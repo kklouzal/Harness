@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { ChannelSettings, type ChannelSettingsView } from './ChannelsView.tsx'
+import { SettingsShortcuts } from './SettingsShortcuts.tsx'
 import { Icon } from './icons.tsx'
 import { ChannelBindingsPanel } from './ChannelBindingsPanel.tsx'
 import { WebSearchSettings } from './WebSearchSettings.tsx'
@@ -21,7 +22,7 @@ import {
   defaultProviderTimeoutSeconds,
   providerDefaultRoleBadges,
   providerDefaultRoles,
-  providerDefaultRoleServerName,
+  defaultRoleEmptyState,
   providerEligibleForRole,
   providerFormFieldGroups,
   registryProviderStatusText,
@@ -54,6 +55,7 @@ import {
   WorkspaceRail,
   WorkspaceSurfaceHeader,
   ConfirmButton,
+  Dialog,
   CountBadge,
 } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
@@ -81,14 +83,16 @@ export function SettingsPanel({ active, bindingsActive, settings }: {
       agents={agents}
       agentListState={settings.agentListState}
       onOpenConversation={openChannelConversation}
-      onSelectAccount={() => { if (!bindingsActive) openSettingsSection('channels') }}
+      onSelectAccount={proceed => { if (!bindingsActive) openSettingsSection('channels', proceed); else proceed() }}
       providerPlugins={providerPlugins}
       providers={providers}
       request={api}
     >
       {(channelSettings) => bindingsActive ? <ChannelBindingsPanel channels={channelSettings} /> : active ? <McpServerRegistry
-        active={settingsRegistry === 'mcp'} onSelect={() => openSettingsSection('mcp')}>
+        active={settingsRegistry === 'mcp'} onSelect={proceed => openSettingsSection('mcp', proceed)}>
         {(mcp) => <WorkspaceFrame
+          contentRevision={settings.sectionRevision}
+          feedback={settings.settingsSection === 'channels' && settings.providerFormMode === 'closed' && !settings.selectedRegistryProvider && channelSettings.feedback}
           labelledBy="settings-title"
           railLabel="Settings"
           view="settings"
@@ -112,13 +116,17 @@ function SettingsRail({ settings, channelSettings, mcp }: { settings: SettingsCo
     settingsSection } = settings
   const [query, setQuery] = useState('')
   const tabs = useRef<HTMLElement>(null)
+  function showRegistry() {
+    const current = tabs.current?.querySelector<HTMLButtonElement>('button[aria-current="true"]')
+    current?.focus({ preventScroll: true })
+    tabs.current?.scrollIntoView({ block: 'start' })
+  }
   // Clear only after any discard prompt was accepted. The result button goes
   // away, so on desktop move focus to the registry it opened.
   function revealRegistry() {
     setQuery('')
     window.requestAnimationFrame(() => {
-      if (document.activeElement === document.body)
-        tabs.current?.querySelector<HTMLButtonElement>('button[aria-current="true"]')?.focus()
+      if (document.activeElement === document.body) showRegistry()
     })
   }
   const searching = query.trim() !== ''
@@ -134,29 +142,38 @@ function SettingsRail({ settings, channelSettings, mcp }: { settings: SettingsCo
   const newFeedback = useFeedbackShell()?.newCount ?? 0
   const outages = new Map(settings.providerOutages.map((outage) => [outage.providerId, outage]))
   return (
-    <WorkspaceRail label="Settings navigation">
+    <WorkspaceRail className="settings-rail" label="Settings navigation">
       <WorkspaceHeader
-        actions={settingsRegistry === 'providers'
+        actions={<button className="secondary-button settings-services" type="button"
+          aria-label="Jump to providers, channels and MCP servers" title="Go to providers, channels and MCP servers" onClick={() => {
+            if (searching) {
+              setQuery('')
+              requestAnimationFrame(showRegistry)
+            } else showRegistry()
+          }}>
+          {settingsRegistry === 'providers' ? 'Providers' : settingsRegistry === 'channels' ? 'Channels' : 'MCP servers'}
+          {settingsRegistry === 'providers'
           ? <CountBadge count={providers.length} label={`${providers.length} ${providers.length === 1 ? 'provider' : 'providers'}`} />
           : settingsRegistry === 'mcp' ? <CountBadge count={mcp.count} label={`${mcp.count} MCP ${mcp.count === 1 ? 'server' : 'servers'}`} />
           : <CountBadge count={channelSettings.accountCount}
             label={`${channelSettings.accountCount} channel ${channelSettings.accountCount === 1 ? 'account' : 'accounts'}`} />}
-        eyebrow="Configure"
+          <span aria-hidden="true">↓</span>
+        </button>}
         title="Settings"
         titleId="settings-title"
       />
       <label className="rail-search">
         <span className="visually-hidden">Find settings and providers</span>
-        <input type="search" placeholder="Find settings and providers" maxLength={128} autoComplete="off"
+        <input type="search" placeholder="Find a setting…" maxLength={128} autoComplete="off"
           value={query} onChange={event => setQuery(event.target.value)} />
       </label>
       <div className={`${workspaceClasses.list} settings-rail-scroll`}>
         {searching && <p role="status" className={resultCount ? 'visually-hidden' : 'muted'}>
           {resultCount ? `${resultCount} ${resultCount === 1 ? 'result' : 'results'}` : 'No results. Try a different name or clear the search.'}
         </p>}
-        <nav aria-label="Settings sections" className="settings-navigation">
+        <nav aria-label="Settings sections" className="settings-navigation" data-browse={!searching || undefined}>
           {sections.map((entry) => <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === entry.section ? 'true' : undefined}
-            key={entry.section} onClick={() => {
+            key={entry.section} title={entry.hint} onClick={() => {
               if (entry.section === 'channels' || entry.section === 'mcp') openSettingsRegistry(entry.section, revealRegistry)
               else openSettingsSection(entry.section)
             }} type="button">
@@ -199,10 +216,10 @@ function SettingsRail({ settings, channelSettings, mcp }: { settings: SettingsCo
                   <span>{providerPlugins.find((plugin) => plugin.type === provider.type)?.displayName ?? provider.type}</span>
                   {providerDefaultRoleBadges(provider).map((badge) => <span key={badge}>{badge}</span>)}
                 </div>
-                <div className="provider-row-actions">
-                  <button aria-label={`Move ${provider.name} up`} disabled={index === 0 || providerMutation !== null} onClick={() => void reorderProvider(provider.id, -1)} type="button">↑</button>
-                  <button aria-label={`Move ${provider.name} down`} disabled={index === providers.length - 1 || providerMutation !== null} onClick={() => void reorderProvider(provider.id, 1)} type="button">↓</button>
-                </div>
+                {!searching && providers.length > 1 && <div className="provider-row-actions">
+                  <button aria-label={`Move ${provider.name} up`} disabled={index === 0 || providersLoading || providersReadFailed || providerMutation !== null} onClick={() => void reorderProvider(provider.id, -1)} type="button">↑</button>
+                  <button aria-label={`Move ${provider.name} down`} disabled={index === providers.length - 1 || providersLoading || providersReadFailed || providerMutation !== null} onClick={() => void reorderProvider(provider.id, 1)} type="button">↓</button>
+                </div>}
               </article>
             ))}
             </div>
@@ -226,7 +243,8 @@ function SettingsContent({ settings, channelSettings, mcp }: { settings: Setting
     {providerNotice && <p className="workspace-success" role="status">{providerNotice}</p>}
   </>
   return (
-    <WorkspaceContent labelledBy="settings-content-title">
+    <WorkspaceContent label={providerFormMode !== 'closed' || selectedSettingsProviderId
+      ? 'Provider details' : `${settingsSectionPresentation.title} settings`}>
       <WorkspaceHeader
         actions={providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'channels'
           ? channelSettings.actions
@@ -249,15 +267,17 @@ function SettingsContent({ settings, channelSettings, mcp }: { settings: Setting
               : settingsSection === 'mcp' ? mcp.title : settingsSectionPresentation.title)}
         titleId="settings-content-title"
       />
-      <WorkspaceBody className="settings-body">
+      <WorkspaceBody key={settingsSection} className="settings-body">
         {/* Registry results (e.g. "Provider added.") stay visible in every section. */}
         {!providerGroupShown && providerMessages}
+        {selectedRegistryProvider && <SettingsShortcuts targets={{ 'provider-health-title': 'Health and roles', 'provider-removal-title': 'Removal' }} />}
         {providerGroupShown && <section aria-label={providerFormMode !== 'closed' || selectedRegistryProvider ? 'Provider configuration' : undefined} className="settings-group">
         {providerMessages}
         {providerFormMode !== 'closed' && <ProviderFormCard settings={settings} />}
         {selectedRegistryProvider && <ProviderDetailCard key={selectedRegistryProvider.id} provider={selectedRegistryProvider} settings={settings} />}
         </section>}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'connections' && <>
+        <SettingsShortcuts targets={{ 'managed-https-title': 'HTTPS and certificates' }} />
         <ProviderRolesCard settings={settings} />
         <ManagedHttpsForm settings={settings} />
         </>}
@@ -285,8 +305,32 @@ function ProviderFormCard({ settings }: { settings: SettingsController }) {
     setProviderForm, setProviderModelCatalog, visibleProviderFormErrors } = settings
   const { primary, advanced } = providerFormFieldGroups(providerFormPlugin)
   const discovers = providerSupports(providerFormPlugin, 'modelCatalog')
-  return (
-    <form aria-labelledby="provider-form-title" className={`${workspaceClasses.surface} ${workspaceClasses.form}`} noValidate onSubmit={saveProvider}>
+  // An opaque identity, not a retained copy of the form or a closure over its secrets.
+  const version = useMemo(() => Symbol(), [settings.editingProvider, providerForm, providerPlugins])
+  const [review, setReview] = useState<{ version: symbol; baseUrl: string | null; model: string } | null>(null)
+  if (review && version !== review.version) setReview(null)
+  function submit(event: Pick<FormEvent, 'preventDefault'>, confirmed = false) {
+    void saveProvider(event, (baseUrl, model) => {
+      if (confirmed && review?.version === version && review.baseUrl === baseUrl && review.model === model) {
+        setReview(null)
+        return true
+      }
+      setReview({ version, baseUrl, model })
+      return false
+    })
+  }
+  return <>
+    {review && review.version === version && <Dialog size="small" title="Change the feedback destination?"
+      description="This provider receives the text and screenshots of every feedback submission from every account. Changing it may send feedback outside your network."
+      onClose={() => setReview(null)} footer={<>
+        <button type="button" data-autofocus onClick={() => setReview(null)}>Cancel</button>
+        <button type="button" className="primary-button" disabled={providerMutation !== null || settings.providersLoading || settings.providersReadFailed}
+          onClick={event => submit(event, true)}>Confirm and save</button>
+      </>}>
+      <p>Currently using <strong>{settings.editingProvider?.model}</strong> at <strong>{settings.editingProvider?.baseUrl ?? 'Hosted service'}</strong></p>
+      <p>After saving <strong>{review.model}</strong> at <strong>{review.baseUrl ?? 'Hosted service'}</strong></p>
+    </Dialog>}
+    <form aria-labelledby="provider-form-title" className={`${workspaceClasses.surface} ${workspaceClasses.form}`} noValidate onSubmit={event => submit(event)}>
       <WorkspaceSurfaceHeader
         actions={<button aria-label="Close provider form" className="icon-button" onClick={closeProviderForm} type="button">×</button>}
         description={providerFormMode === 'edit' ? 'Connection, model and options of this provider.' : 'Connect one model server or generation service.'}
@@ -322,9 +366,9 @@ function ProviderFormCard({ settings }: { settings: SettingsController }) {
       </div>
       {advanced.length > 0 && <ProviderAdvancedFields fields={advanced} key={`${providerFormMode}:${settings.editingProvider?.id ?? ''}:${providerForm.type}`} settings={settings} />}
       <label className="provider-checkbox"><input disabled={providerMutation !== null} checked={providerForm.enabled} onChange={(event) => setProviderForm({ ...providerForm, enabled: event.target.checked })} type="checkbox" /> Enabled</label>
-      <div className="form-actions"><button disabled={providerMutation !== null} type="submit">{providerMutation ? 'Saving…' : 'Save provider'}</button><button className="secondary-button" onClick={closeProviderForm} type="button">Cancel</button></div>
+      <div className="form-actions"><button disabled={providerMutation !== null} type="submit">{settings.providerFormSaving ? 'Saving…' : 'Save provider'}</button><button className="secondary-button" onClick={closeProviderForm} type="button">Cancel</button></div>
     </form>
-  )
+  </>
 }
 
 type ProviderFormField = ReturnType<typeof providerFormFieldGroups>['primary'][number]
@@ -438,9 +482,39 @@ function ProviderCredentialFieldset({ settings }: { settings: SettingsController
   )
 }
 
+// Both entry points assign the saved record, never the current editor draft.
+// A refreshed catalog invalidates an open review even if the id was reused.
+function useFeedbackAssignment(settings: SettingsController) {
+  const [review, setReview] = useState<ProviderRecord | null>(null)
+  const blocked = settings.providerMutation !== null || settings.providersLoading || settings.providersReadFailed
+  const current = review && !blocked && settings.providers.includes(review)
+  if (review && !current) setReview(null)
+  function assign({ id, name, type, model, baseUrl, leavesNetwork }: ProviderRecord) {
+    void settings.mutateProvider(defaultProviderPath('feedback-curation', id), 'PUT', `default-feedback-curation:${id}`,
+      `Feedback curation: ${name}.`, { name, type, model, baseUrl, leavesNetwork })
+  }
+  function choose(provider: ProviderRecord) {
+    if (blocked || !provider.enabled || !settings.providers.includes(provider)) return
+    if (provider.leavesNetwork) setReview(provider)
+    else assign(provider)
+  }
+  const cancel = () => setReview(null)
+  const dialog = current && review && <Dialog size="small" title="Send feedback outside your network?" onClose={cancel}
+    description="This provider will receive the text and screenshots of every feedback submission from every account."
+    footer={<>
+      <button data-autofocus type="button" onClick={cancel}>Cancel</button>
+      <button type="button" className="primary-button" onClick={() => { cancel(); assign(review) }}>Confirm provider</button>
+    </>}>
+    <p>Saved provider <strong>{review.name}</strong> · {review.model}</p>
+    <p>{review.baseUrl ?? 'Hosted service'}</p>
+  </Dialog>
+  return { blocked, choose, dialog }
+}
+
 function ProviderDetailCard({ settings, provider }: { settings: SettingsController; provider: ProviderRecord }) {
   const { cancelProviderRemoval, mutateProvider, providerMutation, providerPlugins, providerRemovalReview, refreshRegistryProviderStatus,
     registryProviderStatus, registryStatusLoading, removeReviewedProvider, reviewProviderRemoval } = settings
+  const feedback = useFeedbackAssignment(settings)
   // A review belongs to the provider it was read for.
   const review = providerRemovalReview?.providerId === provider.id ? providerRemovalReview : null
   const blocker = review ? providerDeletionBlocker(review) : null
@@ -468,7 +542,7 @@ function ProviderDetailCard({ settings, provider }: { settings: SettingsControll
     <WorkspaceSurfaceHeader
       actions={<span className={`status-chip ${provider.enabled && !outage ? 'reachable' : 'unavailable'}`}>{!provider.enabled ? 'disabled' : outage ? 'not responding' : 'enabled'}</span>}
       description="Check current reachability and assign this provider to supported workloads."
-      title="Health and roles"
+      title="Health and roles" titleId="provider-health-title"
     />
     {roleBadges.length > 0 && <div className="provider-badges provider-detail-badges">
       {roleBadges.map((badge) => <span key={badge}>{badge}</span>)}
@@ -523,13 +597,15 @@ function ProviderDetailCard({ settings, provider }: { settings: SettingsControll
         : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('reranking', provider.id), 'PUT', `default-reranking:${provider.id}`, 'Default reranking provider saved.')} type="button">Set reranking default</button>)}
       {supportsFeedbackCuration && (provider.isDefaultFeedbackCuration
         ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('feedback-curation'), 'DELETE', 'clear-feedback-curation', 'Feedback curation provider cleared; curation stops until another is chosen.')} type="button">Clear feedback curation</button>
-        : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('feedback-curation', provider.id), 'PUT', `default-feedback-curation:${provider.id}`, 'Feedback curation provider saved.')} type="button">Set feedback curation</button>)}
+        : <button disabled={!provider.enabled || feedback.blocked} aria-describedby={provider.leavesNetwork ? 'feedback-network-warning' : undefined}
+          onClick={() => feedback.choose(provider)} type="button">Set feedback curation</button>)}
     </div>
-    {supportsFeedbackCuration && provider.leavesNetwork && <p className="provider-network-warning" role="note">
+    {feedback.dialog}
+    {supportsFeedbackCuration && provider.leavesNetwork && <p id="feedback-network-warning" className="provider-network-warning" role="note">
       <strong>Outside your network.</strong> {provider.isDefaultFeedbackCuration ? 'As the Feedback curation provider, it receives' : 'As the Feedback curation provider, it would receive'} the
       text and screenshots of every feedback submission, so they leave this deployment.
     </p>}
-    <section aria-label={`Remove ${provider.name}`} className="provider-danger-zone" data-confirm-scope>
+    <section aria-label={`Remove ${provider.name}`} className="provider-danger-zone" id="provider-removal-title" data-confirm-scope>
       <div>
         <div><strong>Remove provider</strong><p>{supportsChat
           ? 'Its conversations move to the chat default; history is kept.'
@@ -556,40 +632,63 @@ function ProviderDetailCard({ settings, provider }: { settings: SettingsControll
  */
 function ProviderRolesCard({ settings }: { settings: SettingsController }) {
   const { mutateProvider, openProviderForm, providerMutation, providerPlugins, providers, providersLoading, providersReadFailed, unavailableDefaultRoles } = settings
+  const feedback = useFeedbackAssignment(settings)
   const plugin = (provider: ProviderRecord) => providerPlugins.find((item) => item.type === provider.type)
   return (
     <section aria-labelledby="provider-roles-title" className={`${workspaceClasses.surface} provider-roles`}>
-      <WorkspaceSurfaceHeader description="Which provider does each job for this Harness. Conversations can still choose their own provider." meta="Providers" title="Default providers" titleId="provider-roles-title" />
+      <WorkspaceSurfaceHeader actions={providers.length > 0 && <button className="settings-mobile-add primary-button" type="button"
+        onClick={() => openProviderForm()}><Icon name="plus" />Add provider</button>}
+        description="Changes save immediately. External feedback sharing asks for confirmation." title="Default providers" titleId="provider-roles-title" />
       {providersLoading && providers.length === 0 && <p className="muted" role="status">Loading providers…</p>}
-      {!providersLoading && providers.length === 0 && providersReadFailed && <p className="muted">The provider list could not be read, so the roles cannot be shown.</p>}
-      {!providersLoading && providers.length === 0 && !providersReadFailed && <div className="provider-roles-empty">
-        <p>No provider is registered yet. Add the model server this Harness should talk to; it becomes available for the roles below.</p>
-        <button onClick={() => openProviderForm()} type="button">Add provider</button>
+      {!providersLoading && providersReadFailed && <div className="settings-actions">
+        <p className="muted">{providers.length === 0 ? 'The provider list could not be read, so the roles cannot be shown.' : 'The provider list may be out of date.'}</p>
+        <button type="button" disabled={providerMutation !== null} onClick={() => void settings.loadProviders()}>Retry provider list</button>
       </div>}
+      {!providersLoading && providers.length === 0 && !providersReadFailed && <div className="provider-roles-empty">
+        <p>No shared providers yet. Add a model server to make it available to accounts on this Harness.</p>
+        <button className="primary-button" onClick={() => openProviderForm()} type="button"><Icon name="plus" />Add provider</button>
+      </div>}
+      {feedback.dialog}
       {providers.length > 0 && <ul className="provider-roles-list">
         {providerDefaultRoles.map((definition) => {
           const current = providers.find((provider) => provider[definition.flag]) ?? null
-          const options = providers.filter((provider) => provider === current || providerEligibleForRole(provider, plugin(provider), definition))
-          const unavailable = current === null && unavailableDefaultRoles.includes(providerDefaultRoleServerName(definition.role))
+          const eligible = providers.filter(provider => providerEligibleForRole(provider, plugin(provider), definition))
+          const invalid = current && !eligible.includes(current)
+          const empty = defaultRoleEmptyState(definition, unavailableDefaultRoles)
+          const blocked = !current && empty.blocked
           const id = `provider-role-${definition.role}`
-          const note = current && !current.enabled ? `${current.name} is disabled, so this role does not work until it is enabled or another provider is chosen.`
-            : unavailable ? 'Its former provider is no longer available. Nothing takes its place until you choose one.'
-              : current === null ? options.length === 0 ? `${definition.unset} No enabled provider can do this yet.` : definition.unset
-                : definition.role === 'feedback-curation' && current.leavesNetwork ? 'Outside your network: the text and screenshots of every feedback submission are sent there.'
-                  : null
+          const outside = definition.role === 'feedback-curation' && eligible.some(provider => provider.leavesNetwork)
+          const note = invalid ? `${current.name} is ${current.enabled ? 'ineligible' : 'disabled'}. Choose another provider.`
+            : !current ? empty.note + (eligible.length ? '' : ' No enabled provider can do this yet.')
+              : null
+          const locked = providerMutation !== null || providersLoading || providersReadFailed
+          const clear = () => void mutateProvider(defaultProviderPath(definition.role), 'DELETE', `clear-${definition.role}`, empty.cleared)
           return <li key={definition.role}>
             <label htmlFor={id}>{definition.label}</label>
-            <select aria-describedby={note ? `${id}-note` : undefined} disabled={providerMutation !== null || options.length === 0} id={id} value={current?.id ?? ''}
-              onChange={(event) => {
-                const chosen = providers.find((provider) => provider.id === event.target.value)
-                void (chosen
-                  ? mutateProvider(defaultProviderPath(definition.role, chosen.id), 'PUT', `default-${definition.role}:${chosen.id}`, `${definition.label}: ${chosen.name}.`)
-                  : mutateProvider(defaultProviderPath(definition.role), 'DELETE', `clear-${definition.role}`, `${definition.label}: no provider. ${definition.unset}`))
+            <select aria-describedby={note || outside ? `${id}-note` : undefined}
+              disabled={locked || !eligible.length && !(current && definition.clearable)} id={id} value={current?.id ?? ''}
+              onChange={event => {
+                const value = event.target.value
+                if (!value && current && definition.clearable) return clear()
+                const chosen = eligible.find(provider => provider.id === value)
+                if (!chosen || chosen === current) return
+                if (definition.role === 'feedback-curation') feedback.choose(chosen)
+                else void mutateProvider(defaultProviderPath(definition.role, chosen.id), 'PUT', `default-${definition.role}:${chosen.id}`, `${definition.label}: ${chosen.name}.`)
               }}>
-              {(current === null || definition.clearable) && <option value="">{current === null && !definition.clearable ? 'Choose a provider' : 'None'}</option>}
-              {options.map((provider) => <option key={provider.id} value={provider.id}>{provider.name} · {fixedProviderModels[provider.type]?.summary ?? provider.model}{provider.enabled ? '' : ' (disabled)'}{definition.role === 'feedback-curation' && provider.leavesNetwork ? ' (outside your network)' : ''}</option>)}
+              {(!current || definition.clearable) && <option value="" disabled={blocked || !definition.clearable}>
+                {blocked || definition.clearable ? empty.label : eligible.length ? 'Choose a provider' : 'No eligible provider'}
+              </option>}
+              {invalid && <option disabled value={current.id}>{current.name} ({current.enabled ? 'ineligible' : 'disabled'})</option>}
+              {eligible.map(provider => <option key={provider.id} value={provider.id}>{provider.name} · {fixedProviderModels[provider.type]?.summary ?? provider.model}{definition.role === 'feedback-curation' && provider.leavesNetwork ? ' (outside your network)' : ''}</option>)}
             </select>
-            {note && <small className={unavailable || current && !current.enabled ? 'provider-role-warning' : undefined} id={`${id}-note`}>{note}</small>}
+            {(note || outside) && <small className={outside || invalid || !current && empty.warning ? 'provider-role-warning' : undefined} id={`${id}-note`}>
+              {note}
+              {outside && (current?.leavesNetwork
+                ? ' Feedback text and screenshots are sent outside your network.'
+                : ' External providers receive feedback text and screenshots outside your network.')}
+            </small>}
+            {blocked && definition.clearable && definition.fallbackLabel &&
+              <button type="button" className="secondary-button" disabled={locked} onClick={clear}>{definition.fallbackLabel}</button>}
           </li>
         })}
       </ul>}
@@ -598,7 +697,7 @@ function ProviderRolesCard({ settings }: { settings: SettingsController }) {
 }
 
 function ManagedHttpsForm({ settings }: { settings: SettingsController }) {
-  const { configureHttps, disableHttps, httpsAutomation, httpsCompanionHostname, httpsError, httpsHostname, httpsLoading, httpsNotice,
+  const { configureHttps, disableHttps, discardHttpsDraft, httpsDirty, httpsAutomation, httpsCompanionHostname, httpsError, httpsHostname, httpsLoading, httpsNotice,
     httpsSaving, invalidateHttpsRead, loadHttpsAutomation, setHttpsCompanionHostname, setHttpsHostname, setHttpsNotice } = settings
   const companion = httpsAutomation?.companion ?? null
   const clearingCompanion = Boolean(companion?.hostname) && httpsCompanionHostname.trim().length === 0
@@ -609,7 +708,12 @@ function ManagedHttpsForm({ settings }: { settings: SettingsController }) {
         {httpsError && <p className="error" role="alert">{httpsError}</p>}
         {httpsNotice && <p className="workspace-success" role="status">{httpsNotice}</p>}
         {!httpsLoading && httpsError && !httpsAutomation && <button onClick={() => void loadHttpsAutomation()} type="button">Retry HTTPS status</button>}
-        {!httpsLoading && httpsAutomation && <>
+        {!httpsLoading && httpsAutomation && !httpsAutomation.supported && !httpsAutomation.configured
+          ? <>
+            <p className="muted">{httpsAutomation.message ?? 'Managed HTTPS is unavailable in this deployment.'}</p>
+            <button type="button" disabled={httpsSaving} onClick={() => void loadHttpsAutomation()}>Refresh status</button>
+          </>
+          : !httpsLoading && httpsAutomation && <>
           <div className="https-status-line">
             <strong>{httpsAutomation.state === 'ready' ? 'HTTPS ready' : httpsAutomation.state === 'provisioning' ? 'Certificate provisioning' : httpsAutomation.supported ? 'HTTPS disabled' : 'Unavailable in this deployment'}</strong>
             <span className={`status-chip ${httpsAutomation.state === 'ready' ? 'reachable' : httpsAutomation.state === 'provisioning' ? 'checking' : 'unavailable'}`}>{httpsAutomation.state}</span>
@@ -631,13 +735,14 @@ function ManagedHttpsForm({ settings }: { settings: SettingsController }) {
           <CompanionHttpsStatus companion={companion} trust={httpsAutomation.trust ?? null} />
           {httpsAutomation.message && httpsAutomation.state !== 'ready' && <p className="muted">{httpsAutomation.message}</p>}
           <p className="muted">Browsers must trust the Harness CA before this HTTPS origin—and closed-browser Web Push—will be trusted. Install the downloaded CA as a trusted root; bypassing a browser warning is not equivalent.</p>
-          {httpsAutomation.configured && <p className="muted">Disabling HTTPS cuts off tabs on the HTTPS address; they must reopen at the direct HTTP address.</p>}
+          {httpsAutomation.configured && <p className="muted">Disabling managed HTTPS can lock you out. Confirm that you have another working HTTPS address or server access to restore it. Registered devices will lose access.</p>}
           <div className="form-actions">
             <button disabled={!httpsAutomation.supported || httpsSaving || httpsHostname.trim().length === 0} type="submit">{httpsSaving ? 'Saving…' : httpsAutomation.configured ? 'Update hostname' : 'Enable HTTPS'}</button>
+            {httpsDirty && <button className="secondary-button" disabled={httpsSaving} onClick={discardHttpsDraft} type="button">Discard hostname changes</button>}
             <button disabled={httpsLoading || httpsSaving} onClick={() => void loadHttpsAutomation()} type="button">Refresh status</button>
             {httpsAutomation.caCertificateAvailable && <a className="button-link" download href={sessionResourceUrl('/api/https/ca-certificate')}>Download Harness CA</a>}
             {httpsAutomation.configured && <ConfirmButton className="danger-button" confirmLabel="Confirm disable" disabled={httpsSaving}
-              message="Disable the managed HTTPS route? Existing HTTPS tabs will need the direct HTTP address, and registered devices cannot reach Harness until HTTPS and a companion hostname are saved again. The private CA is retained so future certificates remain trusted."
+              message="Disable the managed HTTPS route? Your browser and registered devices may lose access. You may need server access to restore HTTPS and the companion hostname. The private CA is retained so future certificates remain trusted."
               onConfirm={() => void disableHttps()}>Disable HTTPS</ConfirmButton>}
           </div>
         </>}
@@ -697,8 +802,15 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
       <WorkspaceSurfaceHeader description="For every account. Saved values apply to new model calls, summaries, commands and terminals." meta="Instance-wide" title="Runtime settings" titleId="runtime-settings-title" />
     {settingsLoading && <p className="muted" role="status">Loading settings…</p>}
     {settingsError && <p className="error" role="alert">{settingsError}</p>}
+    {settingsError && !settingsLoading && !runtimeSettings && <button type="button" onClick={() => void settings.loadRuntimeSettings()}>Retry runtime settings</button>}
     {!settingsLoading && !runtimeSettings && goalLedgerStatus}
     {!settingsLoading && runtimeSettings && <>
+      <SettingsShortcuts targets={{
+        'runtime-summary': 'Summaries', 'runtime-command': 'Commands and terminals',
+        ...(runtimeSettings.deviceCaptureRetentionDays !== undefined && { 'runtime-devices': 'Device captures' }),
+        'runtime-goals': 'Goal ledger', 'runtime-cache': 'Prompt cache', 'runtime-actions': 'Save or discard',
+        'runtime-skills': 'Dynamic skills', 'subagent-settings-title': 'Subagent limits',
+      }} />
       <div onChangeCapture={markRuntimeSettingsDraftChanged} style={{ display: 'contents' }}>
       <fieldset className="settings-timeouts">
         <legend>Context headroom</legend>
@@ -712,7 +824,7 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
         <p className="settings-conversion"><strong>{Number(settingsTokens || 0).toLocaleString()} tokens</strong>{providerStatus?.contextMaximum ? ` of ${providerStatus.contextMaximum.toLocaleString()} (${reservePercentage(Number(settingsTokens), providerStatus.contextMaximum)?.toFixed(2) ?? '–'}%)` : ' · live percentage unavailable'}. Default: 4,096 tokens.</p>
       </fieldset>
       <fieldset className="settings-timeouts">
-        <legend>Conversation summary slots</legend>
+        <legend id="runtime-summary">Conversation summary slots</legend>
         <label><input checked={settingsCompactionEnableThinking} disabled={settingsSaving} onChange={(event) => { setSettingsCompactionEnableThinking(event.target.checked); setSettingsError(null); setSettingsStatus(null) }} type="checkbox" /> Request thinking for summarization and compaction</label>
         <small>Also applies to goal-progress summaries. Used when the selected provider supports thinking; it can increase latency and consume response capacity.</small>
         <label htmlFor="settings-archive-summary-characters">Archive summary target</label>
@@ -725,7 +837,7 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
         <small>Newly compacted verbatim context enters this slot. Default: 8,192 characters. Each target permits up to 15% model spill before trimming.</small>
       </fieldset>
       <fieldset className="settings-timeouts">
-        <legend>Command and terminal limits</legend>
+        <legend id="runtime-command">Command and terminal limits</legend>
         <label htmlFor="settings-foreground-exec-seconds">Foreground command limit</label>
         <div className="settings-input-suffix"><input aria-describedby={settingsForegroundError ? 'settings-foreground-exec-seconds-error' : undefined} aria-invalid={Boolean(settingsForegroundError)} id="settings-foreground-exec-seconds" min="1" max="86400" step="1" type="number" value={settingsForegroundExecSeconds} onChange={(event) => { setSettingsForegroundExecSeconds(event.target.value); setSettingsError(null); setSettingsStatus(null) }} /><span>sec</span></div>
         {settingsForegroundError && <small className="field-error" id="settings-foreground-exec-seconds-error">{settingsForegroundError}</small>}
@@ -740,14 +852,14 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
         <small>Maximum active interactive terminals in one run. Default: 3. Lower values affect new starts without stopping existing terminals.</small>
       </fieldset>
       {runtimeSettings.deviceCaptureRetentionDays !== undefined && <fieldset className="settings-timeouts">
-        <legend>Devices</legend>
+        <legend id="runtime-devices">Devices</legend>
         <label htmlFor="settings-device-capture-retention-days">Keep device captures for</label>
         <div className="settings-input-suffix"><input aria-describedby={settingsDeviceCaptureError ? 'settings-device-capture-retention-days-help settings-device-capture-retention-days-error' : 'settings-device-capture-retention-days-help'} aria-invalid={Boolean(settingsDeviceCaptureError)} id="settings-device-capture-retention-days" min="1" max="365" step="1" type="number" value={settingsDeviceCaptureRetentionDays} onChange={(event) => { setSettingsDeviceCaptureRetentionDays(event.target.value); setSettingsError(null); setSettingsStatus(null) }} /><span>days</span></div>
         {settingsDeviceCaptureError && <small className="field-error" id="settings-device-capture-retention-days-error">{settingsDeviceCaptureError}</small>}
         <small id="settings-device-capture-retention-days-help">Screenshots and recordings an agent takes of a registered computer, and their previews, are deleted after this long. 1–365 days. Default: 7.</small>
       </fieldset>}
       <fieldset className="settings-timeouts">
-        <legend>Goal ledger</legend>
+        <legend id="runtime-goals">Goal ledger</legend>
         {goalLedgerStatus}
         <label htmlFor="settings-goal-ledger-mode">Goal-ledger mode</label>
         <select id="settings-goal-ledger-mode" disabled={settingsSaving} value={settingsGoalLedgerMode} onChange={(event) => { setSettingsGoalLedgerMode(event.target.value as GoalLedgerDeploymentStatus['mode']); setSettingsError(null); setSettingsStatus(null) }}>
@@ -765,7 +877,7 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
         {settingsGoalLedgerError && <small className="field-error" id="settings-goal-ledger-max-tokens-error">{settingsGoalLedgerError}</small>}
       </fieldset>
       <fieldset className="settings-timeouts">
-        <legend>Background prompt-prefix reuse</legend>
+        <legend id="runtime-cache">Background prompt-prefix reuse</legend>
         <p className="muted">Main conversation requests always request prefix reuse. On a llama.cpp server with at least two advertised slots, Harness pins main conversations to slot 0 and background generation to slot 1. These controls affect reuse within the background lane; disabling one does not reserve or protect a server slot. Providers with engine-wide automatic prefix caching, such as vLLM and TensorFold, may not support a per-request opt-out.</p>
         <label><input checked={settingsCompactionPromptCaching} disabled={settingsSaving} onChange={(event) => { setSettingsCompactionPromptCaching(event.target.checked); setSettingsError(null); setSettingsStatus(null) }} type="checkbox" /> Reuse summarization and compaction prefixes</label>
         <small>Includes conversation, tool-pair, and goal-progress summaries.</small>
@@ -778,7 +890,7 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
       </fieldset>
       </div>
       {settingsStatus && <p className="workspace-success" role="status">{settingsStatus}</p>}
-      <div className="form-actions">
+      <div className="form-actions" id="runtime-actions" role="group" aria-label="Runtime changes">
         <button disabled={settingsSaving || !settingsDirty} type="submit">{settingsSaving ? 'Saving…' : 'Save runtime settings'}</button>
         <button aria-describedby="runtime-settings-title" className="secondary-button" disabled={settingsSaving || !settingsDirty} onClick={discardRuntimeSettingsDraft} type="button">Discard changes</button>
       </div>
@@ -815,34 +927,40 @@ function StorageGovernanceCard({ settings }: { settings: SettingsController }) {
             <div><dt>Attached files</dt><dd>{storageStatus.attachedFileCount.toLocaleString()} · {compactByteCount(storageStatus.attachedFileBytes)}</dd></div>
             <div><dt>Memory Wiki</dt><dd>{storageStatus.wikiPageCount.toLocaleString()} pages · {compactByteCount(storageStatus.wikiBytes)}</dd></div>
             <div>
-              <dt>Waiting for Dreaming</dt><dd>{storageStatus.dreamBacklog.toLocaleString()} messages</dd>
-              <small>Not yet read into the Memory Wiki.</small>
+              <dt>Waiting for Dreaming</dt><dd>{storageStatus.dreamBacklog.toLocaleString()} messages
+                <small>Not yet read into the Memory Wiki.</small>
+              </dd>
             </div>
             <div>
-              <dt>Memory search index</dt><dd>{storageStatus.semanticIndexCount.toLocaleString()} entries · {compactByteCount(storageStatus.semanticIndexBytes)}</dd>
-              <small>What memory search looks through. An entry is retired once the Memory Wiki covers its message.</small>
-              {due(storageStatus.eligibleSemanticIndexCount, 'due to retire')}
-              {due(storageStatus.retiredSemanticIndexCount, 'retired so far')}
+              <dt>Memory search index</dt><dd>{storageStatus.semanticIndexCount.toLocaleString()} entries · {compactByteCount(storageStatus.semanticIndexBytes)}
+                <small>What memory search looks through. An entry is retired once the Memory Wiki covers its message.</small>
+                {due(storageStatus.eligibleSemanticIndexCount, 'due to retire')}
+                {due(storageStatus.retiredSemanticIndexCount, 'retired so far')}
+              </dd>
             </div>
             <div>
-              <dt>Unsent files</dt><dd>{storageStatus.stagedFileCount.toLocaleString()} · {compactByteCount(storageStatus.stagedFileBytes)}</dd>
-              <small>Uploaded or produced, never sent in a message.</small>
-              {due(storageStatus.eligibleStagedFileCount, `due for removal (${compactByteCount(storageStatus.eligibleStagedFileBytes)})`)}
+              <dt>Unsent files</dt><dd>{storageStatus.stagedFileCount.toLocaleString()} · {compactByteCount(storageStatus.stagedFileBytes)}
+                <small>Uploaded or produced, never sent in a message.</small>
+                {due(storageStatus.eligibleStagedFileCount, `due for removal (${compactByteCount(storageStatus.eligibleStagedFileBytes)})`)}
+              </dd>
             </div>
             {storageStatus.pendingManagedCopyRetirements !== undefined && storageStatus.blockedManagedCopyRetirements !== undefined && storageStatus.pendingManagedCopyRetirements > 0 &&
               <div>
-                <dt>File copies awaiting deletion</dt><dd>{storageStatus.pendingManagedCopyRetirements.toLocaleString()}</dd>
-                <small>Removed unsent files whose copy on disk is still to be deleted.</small>
-                {due(storageStatus.blockedManagedCopyRetirements, 'could not be deleted automatically; the server log names them')}
+                <dt>File copies awaiting deletion</dt><dd>{storageStatus.pendingManagedCopyRetirements.toLocaleString()}
+                  <small>Removed unsent files whose copy on disk is still to be deleted.</small>
+                  {due(storageStatus.blockedManagedCopyRetirements, 'could not be deleted automatically; the server log names them')}
+                </dd>
               </div>}
             <div>
-              <dt>Channel message copies</dt><dd>{storageStatus.channelPayloadCount.toLocaleString()} · {compactByteCount(storageStatus.channelPayloadBytes)}</dd>
-              <small>Incoming channel messages as they arrived; each message also stays in its conversation.</small>
-              {due(storageStatus.eligibleChannelPayloadCount, 'due for removal')}
+              <dt>Channel message copies</dt><dd>{storageStatus.channelPayloadCount.toLocaleString()} · {compactByteCount(storageStatus.channelPayloadBytes)}
+                <small>Incoming channel messages as they arrived; each message also stays in its conversation.</small>
+                {due(storageStatus.eligibleChannelPayloadCount, 'due for removal')}
+              </dd>
             </div>
             {storageStatus.databaseBytes !== null && <div>
-              <dt>Database</dt><dd>{compactByteCount(storageStatus.databaseBytes)}</dd>
-              <small>The whole server, every account.</small>
+              <dt>Database</dt><dd>{compactByteCount(storageStatus.databaseBytes)}
+                <small>The whole server, every account.</small>
+              </dd>
             </div>}
           </dl>
           <p className="storage-policy-note">Learned skills follow their own rule: one nobody has used for {storageStatus.minimumAgeDays} days is removed, and the Skill Library shows each skill’s date. Database backups and volume snapshots are not managed here.</p>

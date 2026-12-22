@@ -589,6 +589,8 @@ export type ConversationCompaction = {
 }
 
 export type MaintenanceFailure = {
+  /** Absent on snapshots from servers predating conditional dismissal. */
+  failureId?: string
   executionScopeId: string
   kind: 'conversation' | 'toolPair'
   state: 'failed' | 'resolved'

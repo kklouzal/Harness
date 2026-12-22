@@ -68,6 +68,12 @@ export const ShellHeader = memo(function ShellHeader({
 }: ShellHeaderProps) {
   // No provider is chosen for new conversations: not an outage, a setup step. The menu names it and where to do it.
   const unconfigured = providerStatus?.notConfigured === true
+  const systemReady = apiStatus === 'ready' && databaseStatus === 'ready'
+  const providerIssue = unconfigured ? null : providerStatus?.status === 'unavailable' ? 'Default unavailable'
+    : providerStatus?.status === 'sign_in_required' ? 'Sign-in required' : null
+  const statusTone = apiStatus === 'unavailable' || databaseStatus === 'unavailable' ? 'unavailable'
+    : !systemReady || unconfigured || !providerStatus ? 'checking'
+    : providerIssue ? 'unavailable' : 'ready'
   const providerSetup = unconfigured && (setup === 'provider' || setup === 'provider-choice') ? chatSetupCopy(setup, administrator) : null
   const [menuOpen, setMenuOpen] = useState(false)
   // An Administrator's untriaged feedback, on the Settings entry that leads to it.
@@ -81,6 +87,13 @@ export const ShellHeader = memo(function ShellHeader({
   const navigation = useRef<HTMLElement>(null)
   const status = useRef<HTMLDetailsElement>(null)
   const menuToggle = useRef<HTMLButtonElement>(null)
+  const visitSetup = (target: ChatSetupTarget) => {
+    if (status.current) {
+      status.current.open = false
+      status.current.querySelector('summary')?.focus()
+    }
+    openSetup(target)
+  }
   useEffect(() => {
     // Header disclosures share space on small screens. Dismiss either
     // when the other opens, or when keyboard focus leaves it.
@@ -107,7 +120,7 @@ export const ShellHeader = memo(function ShellHeader({
       <div className="brand">
         <BrandMark />
         <h1>Harness</h1>
-        <span>Local command center</span>
+        <span>Agent workspace</span>
       </div>
       <button
         aria-controls="primary-navigation"
@@ -118,7 +131,7 @@ export const ShellHeader = memo(function ShellHeader({
         ref={menuToggle}
         type="button"
       >
-        <Icon name={workspaceViewIcons[activeView]} />
+        <Icon name="menu" />
         <span>{workspaceViews[activeView].label}</span>
         {attention.count > 0 && <span aria-hidden="true" className="nav-attention-count">{attention.count}</span>}
         <Icon className="nav-menu-chevron" name="chevronDown" />
@@ -132,6 +145,7 @@ export const ShellHeader = memo(function ShellHeader({
         {views.map((viewId) => (
           <button
             aria-current={activeView === viewId ? 'page' : undefined}
+            aria-description={workspaceViews[viewId].hint}
             key={viewId}
             onClick={() => {
               // The phone menu closes on a choice, which hides the pressed button: focus goes to the view it opened
@@ -144,7 +158,8 @@ export const ShellHeader = memo(function ShellHeader({
             type="button"
           >
             <Icon name={workspaceViewIcons[viewId]} />
-            <span className="nav-label">{workspaceViews[viewId].label}</span>
+            <span className="nav-label">{workspaceViews[viewId].label}<small aria-hidden="true" className="nav-hint">{workspaceViews[viewId].hint}</small></span>
+            {workspaceViews[viewId].compactLabel && <span aria-hidden="true" className="nav-short-label">{workspaceViews[viewId].compactLabel}</span>}
             {viewId === 'chat' && attention.count > 0 &&
               <span className="nav-attention-count" aria-label={attention.label}>{attention.count}</span>}
             {viewId === 'settings' && newFeedback > 0 &&
@@ -167,8 +182,10 @@ export const ShellHeader = memo(function ShellHeader({
         <summary>
           {/* Narrow layouts hide the summary's spans and model; this name stays. */}
           <small className="visually-hidden">System status: </small>
-          <span className={`health-dot ${apiStatus === 'unavailable' || databaseStatus === 'unavailable' ? 'unavailable' : apiStatus === 'checking' || databaseStatus === 'checking' || unconfigured ? 'checking' : 'ready'}`} aria-hidden="true" />
-          <span>{shellHealthLabel(apiStatus, databaseStatus)}</span>
+          <span className={`health-dot ${statusTone}`} aria-hidden="true">
+            <Icon name={statusTone === 'ready' ? 'checkCircle' : statusTone === 'unavailable' ? 'warning' : unconfigured ? 'sliders' : 'clock'} />
+          </span>
+          {(!systemReady || !unconfigured) && <span>{systemReady && providerIssue ? providerIssue : shellHealthLabel(apiStatus, databaseStatus)}</span>}
           {/* The workspace default chat provider, not the open conversation's. */}
           {unconfigured
             ? <strong className="status-setup">{providerSetup?.statusLabel ?? 'No provider'}</strong>
@@ -177,27 +194,28 @@ export const ShellHeader = memo(function ShellHeader({
               <strong title={providerStatus?.model}>{compactModelName(providerStatus?.model)}</strong>
             </>}
         </summary>
-        <dl className="status-list" aria-label="System status">
+        <dl className="status-list" aria-label="System status" tabIndex={0}>
           <div><dt>API</dt><dd className={apiStatus}>{apiStatus}</dd></div>
           <div><dt>Database</dt><dd className={databaseStatus}>{databaseStatus}</dd></div>
           {unconfigured ? <div className="status-setup-row"><dt>Default provider</dt><dd>
             <span>{providerSetup?.description ?? 'No provider is chosen for new conversations yet.'}</span>
-            {providerSetup?.actions.map((action) => <button className="link-button" key={action.target} type="button" onClick={(event) => {
-              const details = event.currentTarget.closest('details')
-              if (details) details.open = false
-              openSetup(action.target)
-            }}>{action.label}</button>)}
+            {providerSetup?.actions.map((action) => <button className="link-button" key={action.target} type="button"
+              onClick={() => visitSetup(action.target)}>{action.label}</button>)}
           </dd></div> : <>
-            <div><dt>Default provider</dt><dd className={providerStatus?.status ?? 'checking'}>{providerStatus ? `${providerStatusName(providerStatus, providers)} · ${providerStatus.status}` : 'checking'}</dd></div>
+            <div><dt>Default provider</dt><dd className={providerStatus?.status ?? 'checking'}>{providerStatus ? `${providerStatusName(providerStatus, providers)} · ${providerStatus.status.replaceAll('_', ' ')}` : 'checking'}</dd></div>
             <div><dt>Default model</dt><dd>{providerStatus?.model ?? 'checking'}</dd></div>
             <div><dt>Context</dt><dd>{providerStatus
             ? providerStatus.contextMaximum === null
               ? providerStatus.contextCapabilityStatus
               : `${providerStatus.contextMaximum.toLocaleString()} · ${providerStatus.contextCapabilityStatus}`
             : 'checking'}</dd></div>
-            <div><dt>Compatibility</dt><dd>{providerStatus?.compatibilityStatus ?? 'checking'}</dd></div>
+            <div><dt>Compatibility</dt><dd>{providerStatus?.compatibilityStatus.replaceAll('_', ' ') ?? 'checking'}</dd></div>
             <div><dt>Context headroom</dt><dd>{providerStatus ? providerStatus.reservedCompletionTokens.toLocaleString() : 'checking'}</dd></div>
           </>}
+          {providerIssue && <div className="status-setup-row"><dt>Provider options</dt><dd>
+            <button className="link-button" onClick={() => visitSetup('account')} type="button">Your providers</button>
+            {administrator && <button className="link-button" onClick={() => visitSetup('connections')} type="button">Shared providers</button>}
+          </dd></div>}
           {providerStatus?.providerRuntime && providerRuntimeRows(providerStatus.providerRuntime).map((row) =>
             <div key={row.label}><dt>{row.label}</dt><dd>{row.value}</dd></div>)}
           {providerOutages === 'unavailable'
@@ -214,29 +232,53 @@ export const ShellHeader = memo(function ShellHeader({
   )
 })
 
-/** Transient notification toasts; activating one opens its conversation. */
-export const NotificationToasts = memo(function NotificationToasts({ toasts, openToast }: {
-  toasts: HarnessNotification[]
+type ToastActions = {
   openToast: (notification: HarnessNotification) => void
+  dismiss: (id: number) => void
+}
+
+/** Expiry belongs to a visible toast, so eviction, dismissal and sign-out all release its timer. */
+function NotificationToast({ notification, openToast, dismiss }: ToastActions & { notification: HarnessNotification }) {
+  const [hovered, setHovered] = useState(false)
+  const [focused, setFocused] = useState(false)
+  const copy = notificationText(notification)
+  useEffect(() => {
+    if (hovered || focused) return
+    const timer = window.setTimeout(() => dismiss(notification.id), notification.kind.startsWith('needs_input') ? 15_000 : 8_000)
+    return () => window.clearTimeout(timer)
+  }, [notification, dismiss, focused, hovered])
+  return <div className="notification-toast" onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
+    onMouseEnter={() => setHovered(true)} onMouseLeave={() => setHovered(false)}>
+    <button className="notification-open" onClick={() => openToast(notification)} title="Open conversation" type="button">
+      <strong>{copy.title}</strong><span>{copy.body}</span>
+    </button>
+    <button aria-label={`Dismiss notification for ${copy.body}`} className="icon-button" onClick={() => {
+      dismiss(notification.id)
+      document.getElementById('workspace')?.focus()
+    }} title="Dismiss notification" type="button"><Icon name="close" /></button>
+  </div>
+}
+
+export const NotificationToasts = memo(function NotificationToasts({ toasts, openToast, dismiss }: ToastActions & {
+  toasts: HarnessNotification[]
 }) {
   if (toasts.length === 0) return null
   return (
     <aside aria-label="Notifications" className="notification-toasts">
-      {toasts.map((notification) => {
-        const copy = notificationText(notification)
-        return <button key={notification.id} onClick={() => openToast(notification)} type="button">
-          <strong>{copy.title}</strong><span>{copy.body}</span>
-        </button>
-      })}
+      {toasts.map(notification => <NotificationToast key={notification.id} notification={notification} openToast={openToast} dismiss={dismiss} />)}
     </aside>
   )
 })
 
 /** Shell-level error channels relevant to the current selection. */
 export const ShellErrors = memo(function ShellErrors({
-  bootstrapError, conversationError, conversationErrorReloadable, mutationError, composerStorageWarning, reloadConversation,
+  bootstrapError, retryAgents, directoryError, retryDirectory, dismissMissingCreation, conversationError, conversationErrorReloadable, mutationError, composerStorageWarning, reloadConversation,
 }: {
   bootstrapError: string | null
+  retryAgents: () => void
+  directoryError: string | null
+  retryDirectory: () => void
+  dismissMissingCreation: (() => void) | null
   conversationError: string | null
   /** Whether the conversation error belongs to the selected conversation and may be retried by reloading it. */
   conversationErrorReloadable: boolean
@@ -246,13 +288,19 @@ export const ShellErrors = memo(function ShellErrors({
 }) {
   return (
     <div className="error-list">
-      {/* The agents never loaded, so nothing below can work: say so and offer the way out. */}
       {bootstrapError && (
         <div className="error" role="alert">
           <span>Harness could not load your agents: {bootstrapError}</span>
-          <button onClick={() => window.location.reload()} type="button">Reload Harness</button>
+          <button onClick={retryAgents} type="button">Retry loading agents</button>
         </div>
       )}
+      {directoryError && <div className="error" role="alert">
+        <span>{directoryError}</span>
+        <div className="directory-error-actions">
+          <button onClick={retryDirectory} title="Retry loading conversations" type="button">Retry</button>
+          {dismissMissingCreation && <button className="secondary-button" onClick={dismissMissingCreation} type="button">Dismiss</button>}
+        </div>
+      </div>}
       {conversationError && (
         <div className="error" role="alert">
           <span>{conversationError}</span>
@@ -286,14 +334,17 @@ export const UnsentWorkNavigation = memo(function UnsentWorkNavigation({
           const agentAvailable = item.agentId !== null && agents.some((agent) => agent.id === item.agentId)
           const loadingTarget = agentAvailable && item.agentId !== reconciledConversationAgentId
           const navigable = item.routeStatus === 'routable' || loadingTarget
+          // A different agent's unverified queue can start dispatching when opened.
+          // Keep local removal available without making the person open it first.
           const removable = item.routeStatus !== 'routable'
           return <span className={item.headStatus !== 'ready' ? 'attention' : ''} key={item.conversationId}>
             <button disabled={!navigable} onClick={() => openUnsentWork(item.conversationId, item.agentId)} type="button">
-              {item.title} · {item.draft ? 'draft' : 'no draft'} · {item.queuedCount} queued{item.queuedCount > 0 && item.headStatus === 'ready' ? ' (sent when you open it)' : ''}
-              {item.headStatus === 'failed' ? ' · failed head' : item.headStatus === 'ambiguous' ? ' · delivery unknown' : ''}
-              {loadingTarget ? ' · verify target' : item.routeStatus === 'missing' ? ' · target missing' : ''}
+              {item.title}{item.draft && ' · Draft'}{item.queuedCount > 0 && ` · ${item.queuedCount} queued`}
+              {item.queuedCount > 0 && item.headStatus === 'ready' && navigable ? ' (sends when opened)' : ''}
+              {item.headStatus === 'failed' ? ' · First message failed' : item.headStatus === 'ambiguous' ? ' · Delivery unknown' : ''}
+              {loadingTarget ? ' · Check conversation' : !navigable ? ' · Conversation unavailable' : ''}
             </button>
-            {removable && item.removalWarning !== null && <ConfirmButton className="danger" confirmLabel="Confirm remove" label={`Remove orphaned unsent work for ${item.title}`}
+            {removable && item.removalWarning !== null && <ConfirmButton className="danger" confirmLabel="Confirm remove" label={`Remove ${loadingTarget ? 'local' : 'orphaned'} unsent work for ${item.title}`}
               message={item.removalWarning} onConfirm={() => removeOrphanedUnsentWork(item.conversationId)}>Remove</ConfirmButton>}
           </span>
         })}

@@ -144,7 +144,9 @@ export function VoiceDevicesContent({ pane, state, request, select, saved, setDi
   }
   return <>
     {loadError}
-    {devices.length === 0 ? <WorkspaceEmptyState description="Add a voice satellite to connect a speaker to one of your agents." title="No voice satellites" /> : <table className="devices-table">
+    {devices.length === 0 ? <WorkspaceEmptyState description="Add a voice satellite to connect a speaker to one of your agents." title="No voice satellites">
+      <button type="button" onClick={() => select({ kind: 'voice-add' })}>Set up a satellite</button>
+    </WorkspaceEmptyState> : <table className="devices-table">
       <caption className="visually-hidden">Voice satellites and their bindings</caption>
       <thead><tr><th scope="col">Satellite</th><th scope="col">Address</th><th scope="col">Status</th></tr></thead>
       <tbody>{devices.map((device) => {
@@ -156,7 +158,7 @@ export function VoiceDevicesContent({ pane, state, request, select, saved, setDi
         </tr>
       })}</tbody>
     </table>}
-    <div className="form-actions"><button onClick={() => select({ kind: 'voice-add' })} type="button">Add voice satellite</button></div>
+    {devices.length > 0 && <div className="form-actions"><button onClick={() => select({ kind: 'voice-add' })} type="button">Add voice satellite</button></div>}
   </>
 }
 
@@ -370,7 +372,7 @@ function VoiceDeviceForm({ device, request, setDirty, onSave, cancel, reload, re
         <small id={`${id}-end-silence-help`}>Wait this long after speech stops before submitting it. Applies after the wake word and during continuous listening.</small>
       </label>
       <BindingStopWordsField agentName="" disabled={busy} help="Say one of these on its own to stop a voice request. Use the satellite’s cancel control to interrupt playback. The default phrase is “stop”." phrases={draft.stopPhrases} onChange={(stopPhrases) => update({ stopPhrases })} />
-      <BindingToolsField disabled={disabledTools} error={toolsError} help="Choose which tools the agent can use on this binding. Anyone within microphone range can speak to the agent. The conversation’s settings control MCP tools." onChange={(next) => update({ disabledTools: next })} readOnly={busy} retry={() => setToolsRetry(current => current + 1)} tools={tools} />
+      <BindingToolsField requiredForCreation={!device} disabled={disabledTools} error={toolsError} help="Choose which tools the agent can use on this binding. Anyone within microphone range can speak to the agent. The conversation’s settings control MCP tools." onChange={(next) => update({ disabledTools: next })} readOnly={busy} retry={() => setToolsRetry(current => current + 1)} tools={tools} />
       <BindingActiveMemoryField activeMemory={draft.activeMemory} allowMemoryLookups={false} disabled={busy} disabledTools={disabledTools} multiUser={false} onChange={update} summarize={draft.activeMemorySummarize} />
       <label className="checkbox-label"><input checked={draft.enabled} disabled={busy} type="checkbox" onChange={(event) => update({ enabled: event.target.checked })} /><span>Binding enabled</span></label>
       {error && <p className="error" role="alert">{error}</p>}

@@ -1,5 +1,7 @@
 import {
   AMBIGUOUS_DISPATCH_ERROR,
+  composerWorkIds,
+  hasComposerDraft,
   normalizeComposerSession,
   type ComposerConversationMetadata,
   type ComposerSessionState,
@@ -49,6 +51,9 @@ export type UnsentNavigationRequest = {
   agentId: string
   conversationId: string | null
   mode?: ChatMode
+  /** The conversation just created must be a root in this project (null for ordinary chat).
+   * Only then may navigation place the cursor in its composer. */
+  createdProjectId?: string | null
 }
 
 type UnsentConversationLoadIdentity = {
@@ -107,7 +112,7 @@ export function conversationQueueDeletionNote(serverQueuedTurnCount: number, act
 function summarizeConversationIds(state: ComposerSessionState, conversationIds: string[], pendingAttachments: PendingAttachmentWork | null): LocalUnsentWorkSummary {
   const summary = emptySummary()
   for (const conversationId of conversationIds) {
-    const draft = Object.hasOwn(state.drafts, conversationId) && Boolean(state.drafts[conversationId]?.trim())
+    const draft = hasComposerDraft(state, conversationId)
     const queue = Object.hasOwn(state.queues, conversationId) ? state.queues[conversationId]! : []
     const pending = pendingAttachments?.conversationId === conversationId ? pendingAttachments : null
     if (!draft && queue.length === 0 && !pending?.fileCount) continue
@@ -157,6 +162,13 @@ export function summarizeConversationUnsentWork(
   return summarizeConversationIds(state, [conversationId], pendingAttachments)
 }
 
+/** Include orphaned drafts and files that do not yet have a conversation entry. */
+export function summarizeSessionUnsentWork(state: ComposerSessionState, pending: PendingAttachmentWork | null): LocalUnsentWorkSummary {
+  const ids = composerWorkIds(state)
+  if (pending) ids.add(pending.conversationId)
+  return summarizeConversationIds(state, [...ids], pending)
+}
+
 /** What a removal would lose, in counts only (never message text): "1 draft and 2 queued turns. …". */
 export function describeLocalUnsentWork(summary: LocalUnsentWorkSummary): string {
   const count = (n: number, one: string) => `${n.toLocaleString()} ${n === 1 ? one : `${one}s`}`
@@ -183,7 +195,9 @@ export function removeConversationsFromComposerSession(
   const queues = Object.fromEntries(Object.entries(state.queues).filter(([id]) => !removed.has(id)))
   const conversations = Object.fromEntries(Object.entries(state.conversations).filter(([id]) => !removed.has(id)))
   const skills = Object.fromEntries(Object.entries(state.skills ?? {}).filter(([id]) => !removed.has(id)))
-  return normalizeComposerSession({ drafts, queues, conversations, skills })
+  return normalizeComposerSession({ drafts, queues, conversations, skills,
+    ...(state.sentEdit && !removed.has(state.sentEdit.conversationId) ? { sentEdit: state.sentEdit } : {}),
+    ...(state.serverEdit && !removed.has(state.serverEdit.conversationId) ? { serverEdit: state.serverEdit } : {}) })
 }
 
 export function removeAgentFromComposerSession(
@@ -204,11 +218,11 @@ export function summarizeUnsentWork(
   reconciledAgentId: string | null = null,
 ): UnsentWorkItem[] {
   const known = new Map(knownConversations.map((conversation) => [conversation.id, conversation]))
-  const ids = new Set([...Object.keys(state.drafts), ...Object.keys(state.queues)])
+  const ids = composerWorkIds(state)
   const items: UnsentWorkItem[] = []
   for (const conversationId of ids) {
     if (conversationId === selectedConversationId) continue
-    const draft = Object.hasOwn(state.drafts, conversationId) && Boolean(state.drafts[conversationId]?.trim())
+    const draft = hasComposerDraft(state, conversationId)
     const queue = Object.hasOwn(state.queues, conversationId) ? state.queues[conversationId]! : []
     if (!draft && queue.length === 0) continue
 

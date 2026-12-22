@@ -18,10 +18,10 @@ public sealed partial class SubagentStoreTests
                 f.Token))!.Mode;
             Assert.Equal(CodingMode.Build, await MemberMode());
             Assert.Equal(CodingMode.Plan, (await rig.Service.Store.SetModeAsync(f.Parent.OwnerUserId, f.Parent.ConversationId, CodingMode.Plan,
-                null, allowRunningJobs: false, f.Token)).Mode);
+                null, f.Token)).Mode);
             Assert.Equal(CodingMode.Plan, await MemberMode());
             Assert.Equal("build", await f.Scalar("SELECT mode FROM coding_conversations WHERE conversation_id=@c", ("c", member.Conversation)));
-            await rig.Service.Store.SetModeAsync(f.Parent.OwnerUserId, f.Parent.ConversationId, CodingMode.Build, null, false, f.Token);
+            await rig.Service.Store.SetModeAsync(f.Parent.OwnerUserId, f.Parent.ConversationId, CodingMode.Build, null, f.Token);
             Assert.Equal(CodingMode.Build, await MemberMode());
         });
     }

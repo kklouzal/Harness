@@ -732,16 +732,24 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration)
     }
 
     // Section 18.2 steps 1, 2 and 6 in one commit; the caller then closes sessions and CertificateRequests.
-    internal async Task<IReadOnlyList<string>?> RevokeDeviceAsync(Guid ownerUserId, Guid deviceId, DateTimeOffset now, CancellationToken cancellationToken)
+    internal async Task<IReadOnlyList<string>?> RevokeDeviceAsync(
+        Guid ownerUserId, Guid deviceId, DateTimeOffset now, CancellationToken cancellationToken, Guid? pendingEnrollmentId = null)
     {
         await using var work = await OwnerDb.BeginAsync(ConnectionString, ownerUserId, cancellationToken);
         var (connection, transaction) = (work.Connection, work.Transaction);
+        // Issuance commits under the same device row lock. If registration wins, a stale
+        // setup discard must fail here before any device or certificate cleanup can run.
         await using (var revoke = new NpgsqlCommand(
             """
             UPDATE companion_devices SET state = 'revoked', revoked_at = COALESCE(revoked_at, @now), session_generation = NULL
             WHERE id = @id AND owner_user_id = @owner
+              AND (@setup IS NULL OR (state = 'pending' AND EXISTS (
+                  SELECT 1 FROM companion_enrollments
+                  WHERE id = @setup AND device_id = @id AND owner_user_id = @owner
+                    AND state IN ('pending', 'redeeming', 'expired'))))
             """, connection, transaction))
         {
+            revoke.Parameters.AddWithValue("setup", NpgsqlDbType.Uuid, (object?)pendingEnrollmentId ?? DBNull.Value);
             revoke.Parameters.AddWithValue("id", deviceId);
             revoke.Parameters.AddWithValue("owner", ownerUserId);
             revoke.Parameters.AddWithValue("now", now);

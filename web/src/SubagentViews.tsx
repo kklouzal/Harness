@@ -40,6 +40,7 @@ import { JumpToLatest } from './AppPrimitives.tsx'
 import { useContextInjections } from './contextInjections.ts'
 import { isMcpToolProgress, type McpElicitation } from './mcp.ts'
 import { McpLiveContext, createMcpLiveStore, hostedToolExecutionIds } from './mcpLiveActivity.ts'
+import { AnswerClock } from './answerDeadline.ts'
 
 type ListEntry = {
   key: string; title: string; handle: string | null; status: MainStatus; rate: number | null
@@ -250,7 +251,6 @@ type ChildState = {
 const emptyChild: ChildState = { messages: [], reasoningMessages: [], runs: [], toolExecutions: [], compactions: [], maintenanceFailures: [] }
 const NO_IDS: ReadonlySet<string> = new Set()
 const answerNothing = () => false
-const ignore = () => {}
 const NO_ELICITATIONS: McpElicitation[] = []
 const historyProblem = (noun: string) => `The ${noun}’s full history could not be loaded`
 
@@ -616,7 +616,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
     return true
   }, [conversationId, question.pendingId, question.sentId])
   const dismissQuestion = useCallback((executionId: string) => {
-    api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/pending-question/${encodeURIComponent(executionId)}`, { method: 'DELETE' })
+    return api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/pending-question/${encodeURIComponent(executionId)}`, { method: 'DELETE' })
       .then(() => setQuestion(current => current.pendingId === executionId ? { pendingId: null, sentId: null, problem: null, readProblem: null } : current))
       .catch((reason: unknown) => setQuestion(current => ({ ...current, problem: failureText(reason, 'The question could not be dismissed.') })))
   }, [conversationId])
@@ -638,7 +638,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
       <p>{view.problem}</p>
       {!view.problem.startsWith('Live updates disconnected') && <button className="secondary-button" onClick={() => setAttempt(value => value + 1)} type="button">Retry</button>}
     </div>}
-    <McpLiveContext.Provider value={mcpLive}><div
+    <AnswerClock value={serverClockOffset}><McpLiveContext.Provider value={mcpLive}><div
       aria-label={subject.transcriptLabel}
       className="messages subagent-messages"
       ref={history.scrollerRef}
@@ -659,7 +659,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
           answerQuestion={answers ? answerQuestion : answerNothing}
           assistantName={assistantName}
           deferredQuestionIds={deferredQuestionIds}
-          dismissQuestion={answers ? dismissQuestion : ignore}
+          dismissQuestion={answers ? dismissQuestion : undefined}
           editTurn={null}
           expandReasoningBlocks={expandReasoningBlocks}
           expandTools={expandTools}
@@ -690,8 +690,9 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
           serverClockOffset={serverClockOffset}
           toolCallStarts={visibleToolCallStarts}
         />
-        <JumpToLatest following={history.following} jump={history.forceBottom} />
       </div>
-    </div></McpLiveContext.Provider>
+    </div>
+    <JumpToLatest following={history.following} jump={history.jumpToLatest} />
+    </McpLiveContext.Provider></AnswerClock>
   </>
 }

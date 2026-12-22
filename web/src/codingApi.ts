@@ -744,10 +744,15 @@ export function decodeModeResult(value: unknown): ModeResult {
  * terminals (CodingRunningJobsException); `cancelRunning` cancels and closes them.
  */
 export function runningJobsRefusal(details: unknown): { jobs: string[]; terminals: string[] } | null {
-  if (!isRecord(details) || !Array.isArray(details.runningJobs) || !details.runningJobs.every(isId)) return null
+  if (!isRecord(details)) return null
+  const identities = (value: unknown, limit: number): value is string[] => Array.isArray(value) && value.length <= limit
+    && value.every(id => isId(id) && id !== '00000000-0000-0000-0000-000000000000')
+    && new Set(value.map(id => id.toLowerCase())).size === value.length
+  // The installation may have admitted these jobs under an earlier, higher owner limit.
+  if (!identities(details.runningJobs, 4096)) return null
   const terminals = details.openTerminals === undefined ? [] : details.openTerminals
-  if (!Array.isArray(terminals) || !terminals.every(isId) || details.runningJobs.length + terminals.length === 0) return null
-  return { jobs: details.runningJobs as string[], terminals: terminals as string[] }
+  if (!identities(terminals, MAX_CODING_TERMINALS) || details.runningJobs.length + terminals.length === 0) return null
+  return { jobs: details.runningJobs, terminals }
 }
 
 // Diffs and rewinds ---------------------------------------------------------------------------

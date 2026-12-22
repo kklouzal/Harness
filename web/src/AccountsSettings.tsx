@@ -1,5 +1,6 @@
 // Settings → Accounts (spec 5.4, 14.5): administration over metadata. No route used here can read an account's
 // private content. An activation link appears once, from memory, and is never stored.
+import { SettingsShortcuts } from './SettingsShortcuts.tsx'
 import { useReportUnsavedChanges } from './settingsDirty.ts'
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { useAccountSession } from './AccountSessionContext.ts'
@@ -27,6 +28,7 @@ import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
 import { keepFocusInSection, rememberFocus } from './focusRestore.ts'
 import { formatDateTime } from './dateTime.ts'
+import { Icon } from './icons.tsx'
 
 const AUDIT_PAGE = 100
 /** How often the list is reread while a disablement or deletion is still settling. */
@@ -70,6 +72,7 @@ export function AccountsSettings({ request = api }: { request?: typeof api }) {
       requestAnimationFrame(() => (document.querySelector<HTMLElement>(`.accounts-row[data-username="${CSS.escape(username)}"] > summary`)
         ?? document.querySelector<HTMLElement>('[aria-labelledby="accounts-create-title"] input'))?.focus())
     }} />}
+    <SettingsShortcuts targets={{ 'accounts-list-title': 'Manage accounts', 'accounts-audit-title': 'Audit', 'accounts-mail-title': 'Recovery mail' }} />
     <CreateAccountForm onCreated={(issued, username) => { setInvitation({ ...issued, username }); void load() }} request={request} />
     <section aria-labelledby="accounts-list-title" className={workspaceClasses.surface}>
       <WorkspaceSurfaceHeader actions={<CountBadge count={accounts?.length ?? 0} label={`${accounts?.length ?? 0} ${accounts?.length === 1 ? 'account' : 'accounts'}`} />} title="Accounts" titleId="accounts-list-title" />
@@ -123,7 +126,7 @@ function CreateAccountForm({ onCreated, request }: { onCreated: (issued: IssuedI
   const [username, setUsername] = useState('')
   const [displayName, setDisplayName] = useState('')
   const [role, setRole] = useState<ManagedAccount['role']>('User')
-  useReportUnsavedChanges('create-account', username.trim() !== '' || displayName.trim() !== '')
+  useReportUnsavedChanges('create-account', username.trim() !== '' || displayName.trim() !== '' || role !== 'User')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   async function submit(event: FormEvent) {
@@ -206,6 +209,7 @@ function AccountRow({ account, onChanged, onInvitation, request }: {
   const [opened, setOpened] = useState(false)
   return <details className="accounts-row" data-username={account.username} onToggle={(event) => { if (event.currentTarget.open) setOpened(true) }} ref={row}>
     <summary>
+      <Icon className="account-row-chevron" name="chevronRight" />
       <strong>{name}</strong>
       <span className={`status-chip ${stateTones[account.state]}`}>{stateLabels[account.state]}</span>
       <small className="muted">{account.role}{self ? ' · you' : ''}{account.activatedAt ? ` · activated ${formatDateTime(account.activatedAt)}` : ` · created ${formatDateTime(account.createdAt)}`}
@@ -306,6 +310,7 @@ function AllowlistForm({ account, onSaved, request }: { account: ManagedAccount;
 /** Where this account may create projects on NFS or SMB (spec 12.3). The server validates each root and refuses overlap with another account. */
 function RemoteRootsForm({ account, request }: { account: ManagedAccount; request: typeof api }) {
   const [saved, setSaved] = useState<string | null>(null)
+  const [attempt, setAttempt] = useState(0)
   const [lines, setLines] = useState('')
   useReportUnsavedChanges(`remote-roots:${account.id}`, saved !== null && lines !== saved)
   const [busy, setBusy] = useState(false)
@@ -320,7 +325,7 @@ function RemoteRootsForm({ account, request }: { account: ManagedAccount; reques
       setLines(text)
     }).catch((failure: unknown) => { if (!abort.signal.aborted) setStatus({ text: failureText(failure, 'The remote roots could not be read.'), failed: true }) })
     return () => abort.abort()
-  }, [account.id, request])
+  }, [account.id, request, attempt])
   async function submit(event: FormEvent) {
     event.preventDefault()
     const parsed = parseRemoteRootLines(lines)
@@ -354,6 +359,8 @@ function RemoteRootsForm({ account, request }: { account: ManagedAccount; reques
       NFS or <code>//files.lan/projects/alice</code> for SMB. Two accounts’ roots cannot overlap, since the share sees the same machine for both. Removing a
       root unmounts the projects it covered.</small>
     <FormStatus status={status} />
+    {saved === null && (status?.failed ? <button type="button" onClick={() => { setStatus(null); setAttempt(value => value + 1) }}>Retry remote roots</button>
+      : <p className="muted" role="status">Loading remote roots…</p>)}
     <div className="form-actions"><button disabled={busy || saved === null || lines === saved} type="submit">{busy ? 'Saving…' : 'Save remote roots'}</button></div>
   </form>
 }
@@ -401,7 +408,7 @@ function AuditList({ accounts, request }: { accounts: AccountListEntry[] | null;
   const usernames = new Map(accounts?.flatMap((account) => 'removed' in account ? [] : [[account.id, account.username] as const]))
   const who = (id: string | null, none: string) => id === null ? none : usernames.get(id) ?? <code>{id}</code>
   return <details className={`${workspaceClasses.surface} accounts-audit`} onToggle={(event) => { if (event.currentTarget.open) setOpened(true) }}>
-    <summary ref={summary}><strong>Audit</strong> <small className="muted">Who changed what, without content</small></summary>
+    <summary id="accounts-audit-title" ref={summary}><strong>Audit</strong> <small className="muted">Who changed what, without content</small></summary>
     <div className="accounts-audit-filters">
       <label>Area
         <select onChange={(event) => setArea(event.target.value)} value={area}>
@@ -436,6 +443,7 @@ function AuditList({ accounts, request }: { accounts: AccountListEntry[] | null;
 
 function MailSettingsForm({ request }: { request: typeof api }) {
   const { controller } = useAccountSession()
+  const [attempt, setAttempt] = useState(0)
   const [settings, setSettings] = useState<MailSettings | null>(null)
   const [host, setHost] = useState('')
   const [port, setPort] = useState('587')
@@ -447,25 +455,31 @@ function MailSettingsForm({ request }: { request: typeof api }) {
   // Dirty against what was loaded; a typed password always counts (it is never loaded).
   useReportUnsavedChanges('mail-settings', settings !== null && (host !== (settings.host ?? '') || port !== String(settings.port ?? 587)
     || username !== (settings.username ?? '') || fromAddress !== (settings.fromAddress ?? '') || password !== ''))
-  const load = useCallback(async (signal?: AbortSignal) => {
+  const load = useCallback(async (signal?: AbortSignal, acknowledged = false) => {
     try {
       const value = decodeMailSettings(await request<unknown>('/api/admin/mail-settings', signal ? { signal } : {}))
-      if (signal?.aborted) return
+      if (signal?.aborted) return false
       setSettings(value)
       setHost(value.host ?? '')
       setPort(String(value.port ?? 587))
       setUsername(value.username ?? '')
       setFromAddress(value.fromAddress ?? '')
       setPassword('')
+      return true
     } catch (failure) {
-      if (!signal?.aborted) setStatus({ text: failureText(failure, 'Mail settings could not be read.'), failed: true })
+      if (!signal?.aborted) {
+        setSettings(null)
+        const detail = failureText(failure, 'Mail settings could not be read.')
+        setStatus({ text: acknowledged ? `The mail change was accepted, but the saved settings could not be verified. ${detail}` : detail, failed: true })
+      }
+      return false
     }
   }, [request])
   useEffect(() => {
     const abort = new AbortController()
     void load(abort.signal)
     return () => abort.abort()
-  }, [load])
+  }, [load, attempt])
   async function act(work: () => Promise<void>, done: string, fallback: string) {
     const restoreFocus = rememberFocus()
     setBusy(true)
@@ -474,10 +488,11 @@ function MailSettingsForm({ request }: { request: typeof api }) {
     setTestStatus(null)
     try {
       await work()
-      await load()
+      setPassword('')
+      const verified = await load(undefined, true)
       // Whether Login offers "Forgot password?" and Account offers a recovery address follows this.
       await controller.revalidate()
-      setStatus({ text: done, failed: false })
+      if (verified) setStatus({ text: done, failed: false })
     } catch (failure) {
       setStatus({ text: failureText(failure, fallback), failed: true })
     } finally {
@@ -514,7 +529,11 @@ function MailSettingsForm({ request }: { request: typeof api }) {
   return <section aria-labelledby="accounts-mail-title" className={workspaceClasses.surface}>
     <WorkspaceSurfaceHeader description="Optional. With a server here, people can confirm a recovery address and reset a forgotten password by email." title="Email recovery (SMTP)" titleId="accounts-mail-title"
       meta={settings ? (settings.configured ? 'Configured' : 'Not configured') : undefined} />
-    <form onSubmit={submit}>
+    {!settings ? <>
+      <FormStatus status={status} />
+      {status?.failed ? <button type="button" disabled={busy} onClick={() => { setStatus(null); setAttempt(value => value + 1) }}>Retry mail settings</button>
+        : <p className="muted" role="status">Loading mail settings…</p>}
+    </> : <form onSubmit={submit}>
       <label>SMTP host<input autoComplete="off" disabled={busy} onChange={(event) => setHost(event.target.value)} required value={host} /></label>
       <label>Port<input disabled={busy} max={65535} min={1} onChange={(event) => setPort(event.target.value)} required type="number" value={port} /></label>
       <label>Username<input autoCapitalize="none" spellCheck={false} autoComplete="off" disabled={busy} onChange={(event) => setUsername(event.target.value)} value={username} /></label>
@@ -522,11 +541,11 @@ function MailSettingsForm({ request }: { request: typeof api }) {
       <label>Sender address<input autoComplete="off" disabled={busy} onChange={(event) => setFromAddress(event.target.value)} required type="email" value={fromAddress} /></label>
       <FormStatus status={status} />
       <div className="form-actions">
-        <button disabled={busy || !host || !fromAddress} type="submit">{busy ? 'Saving…' : 'Save mail settings'}</button>
-        {settings?.configured && <ConfirmButton className="danger-button" confirmLabel="Confirm remove" disabled={busy} message="Remove mail settings? Password reset by email stops working."
+        <button disabled={busy || testing || !host || !fromAddress} type="submit">{busy ? 'Saving…' : 'Save mail settings'}</button>
+        {settings?.configured && <ConfirmButton className="danger-button" confirmLabel="Confirm remove" disabled={busy || testing} message="Remove mail settings? Password reset by email stops working."
           onConfirm={() => void act(() => request<void>('/api/admin/mail-settings', { method: 'DELETE' }), 'Mail settings removed.', 'Mail settings could not be removed.')}>Remove</ConfirmButton>}
       </div>
-    </form>
+    </form>}
     {settings?.configured && <form className="accounts-mail-test" onSubmit={(event) => void sendTest(event)}>
       <label>Send a test message to<input aria-describedby="accounts-mail-test-help" autoComplete="email" disabled={testing || busy} maxLength={254} onChange={(event) => setTestTo(event.target.value)} required type="email" value={testTo} /></label>
       <small className="muted" id="accounts-mail-test-help">Uses the saved settings{unsaved ? ', not the unsaved changes above' : ''}, and waits up to 30 seconds for the mail server’s answer.</small>

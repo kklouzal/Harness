@@ -1,7 +1,8 @@
-import { useContext, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { useFocusHandoffOnUnmount } from './cardFocus.ts'
-import { remainingText, useNow } from './answerDeadline.ts'
-import { ApiError, failureText, jsonRequest } from './appApi.ts'
+import { remainingText, useAnswerNow } from './answerDeadline.ts'
+import { failureText } from './appApi.ts'
+import { useCardAnswer } from './CardAnswer.tsx'
 import {
   mcpPaths,
   openMcpBrowserPage,
@@ -23,7 +24,6 @@ import {
   type McpElicitationDraft,
   type McpElicitationValue,
 } from './mcpElicitationAnswers.ts'
-import { McpLiveContext } from './mcpLiveActivity.ts'
 
 /** Radio buttons up to this many options; a select beyond. */
 const MAX_RADIO_OPTIONS = 6
@@ -38,32 +38,29 @@ type Phase = 'edit' | 'review'
  * The card disappears when the conversation's snapshot no longer lists the request.
  */
 export function McpElicitationCard({ elicitation }: { elicitation: McpElicitation }) {
-  const store = useContext(McpLiveContext)
   const id = useId()
   const fields = elicitation.fields ?? []
   const [phase, setPhase] = useState<Phase>('edit')
   const [draft, setDraft] = useState<McpElicitationDraft>(() => mcpElicitationDraft(fields))
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [checked, setChecked] = useState(false)
-  const [sending, setSending] = useState<McpElicitationAction | null>(null)
-  const [settled, setSettled] = useState<McpElicitationStatus | null>(null)
   const [requestError, setRequestError] = useState<string | null>(null)
-  const lifetime = useRef<AbortController | null>(null)
   const card = useRef<HTMLElement>(null)
+  const { sending, status: answerStatus, locked, feedback, submit } = useCardAnswer(
+    'mcp', elicitation.id, mcpPaths.elicitation, answeredLabels, card)
   // Settled, the card leaves the transcript: focus it held goes to the next waiting card or the message box.
   useFocusHandoffOnUnmount(card)
-  useEffect(() => {
-    const controller = new AbortController()
-    lifetime.current = controller
-    return () => controller.abort()
-  }, [])
-  const now = useNow()
+  const now = useAnswerNow()
   const remaining = remainingText(elicitation.expiresAt, now)
-  const expired = remaining === 'Expired'
-  const disabled = sending !== null || settled !== null || expired || store === null
+  const elapsed = remaining === 'Expired' && !answerStatus
+  const retired = locked || elapsed
+  const disabled = sending !== null || retired
   const titleId = `${id}-title`
   const fieldId = (name: string) => `${id}-field-${encodeURIComponent(name)}`
-  const focusLater = (selector: string) => window.requestAnimationFrame(() => card.current?.querySelector<HTMLElement>(selector)?.focus())
+  const focusLater = (selector: string) => window.requestAnimationFrame(() => {
+    if (document.activeElement === document.body || card.current?.contains(document.activeElement))
+      card.current?.querySelector<HTMLElement>(selector)?.focus()
+  })
 
   const set = (name: string, value: McpElicitationValue) => {
     const next = { ...draft, [name]: value }
@@ -71,38 +68,23 @@ export function McpElicitationCard({ elicitation }: { elicitation: McpElicitatio
     if (checked) setErrors(validateMcpElicitation(fields, next))
   }
 
-  async function answer(action: McpElicitationAction) {
-    const signal = lifetime.current?.signal
-    const conversationId = store?.conversationId()
-    if (!store || !conversationId || !signal || disabled) return
+  async function answer(action: McpElicitationAction, open?: () => boolean) {
+    if (disabled) return
     const body = action === 'accept' && elicitation.mode === 'form' ? { action, content: mcpElicitationContent(fields, draft) } : { action }
-    setSending(action); setRequestError(null)
-    try {
-      const result = readMcpElicitationAnswer(await store.request<unknown>(mcpPaths.elicitation(conversationId, elicitation.id),
-        { ...jsonRequest(body), signal }), elicitation.id, action)
-      if (signal.aborted) return
-      setSettled(result.status)
-      card.current?.focus()
-    } catch (failure) {
-      if (signal.aborted) return
-      const field = mcpElicitationErrorField(failure, elicitation.fields)
-      if (field !== null) {
-        // The server refused a value: back to the form, at that field.
-        setErrors({ [field]: failureText(failure, 'The server refused this value.') })
-        setPhase('edit')
-        focusLater(`#${CSS.escape(fieldId(field))}, [data-field-group="${CSS.escape(fieldId(field))}"] input`)
-        return
-      }
-      setRequestError(failure instanceof ApiError && failure.status === 409
-        ? `${failureText(failure, 'This request is no longer waiting for an answer.')} The server stopped waiting; nothing was sent.`
-        : failureText(failure, 'The answer was not sent.'))
-    } finally {
-      if (!signal.aborted) setSending(null)
-    }
+    setRequestError(null)
+    const refusal = await submit(action, body, raw => readMcpElicitationAnswer(raw, elicitation.id, action).status, open)
+    if (!refusal) return
+    const field = mcpElicitationErrorField(refusal, elicitation.fields)
+    if (field !== null) {
+      setErrors({ [field]: failureText(refusal, 'The server refused this value.') })
+      setPhase('edit')
+      focusLater(`#${CSS.escape(fieldId(field))}, [data-field-group="${CSS.escape(fieldId(field))}"] input`)
+    } else setRequestError(failureText(refusal, 'The server refused this answer.'))
   }
 
   const review = (event: FormEvent) => {
     event.preventDefault()
+    if (disabled) return
     setChecked(true)
     const problems = validateMcpElicitation(fields, draft)
     setErrors(problems)
@@ -111,25 +93,26 @@ export function McpElicitationCard({ elicitation }: { elicitation: McpElicitatio
     focusLater('.mcp-elicitation-review h4')
   }
 
-  const status = settled ? answeredLabels[settled] : sending ? 'Sending…' : expired ? 'Expired' : 'Waiting for you'
+  const status = answerStatus ?? (elapsed ? 'Time elapsed' : 'Waiting for you')
   const secondary = <>
     <button className="secondary-button" disabled={disabled} onClick={() => void answer('decline')} type="button">
       {sending === 'decline' ? 'Declining…' : 'Decline'}</button>
     <button className="secondary-button" disabled={disabled} onClick={() => void answer('cancel')} type="button">
       {sending === 'cancel' ? 'Cancelling…' : 'Cancel'}</button>
   </>
-  return <article aria-labelledby={titleId} className={`mcp-elicitation-card${settled || expired ? ' settled' : ''}`} ref={card} tabIndex={-1}>
+  return <article aria-labelledby={titleId} className={`mcp-elicitation-card${retired ? ' settled' : ''}`} ref={card} tabIndex={-1}>
     <div className="mcp-elicitation-header">
       <strong>MCP request</strong>
       <span><span role="status">{status}</span> · <code>{elicitation.toolName}</code>
-        {!settled && !expired && <> · <time dateTime={elicitation.expiresAt}>{remaining}</time></>}</span>
+        {!answerStatus && !elapsed && <> · <time dateTime={elicitation.expiresAt}>{remaining}</time></>}</span>
     </div>
     <h3 className="mcp-elicitation-title" id={titleId}><code>{elicitation.serverName}</code> is asking</h3>
     <p className="mcp-elicitation-message">{elicitation.message}</p>
     {requestError && <p className="error" role="alert">{requestError}</p>}
-    {expired && !settled && <p className="muted">This request expired; the server stopped waiting for an answer.</p>}
-    {elicitation.mode === 'url'
-      ? <McpUrlRequest disabled={disabled} elicitation={elicitation} onConsent={() => void answer('accept')} secondary={secondary} sending={sending} />
+    {feedback}
+    {elapsed && <p className="muted">The countdown has ended. Waiting for the server to confirm the outcome.</p>}
+    {!retired && (elicitation.mode === 'url'
+      ? <McpUrlRequest disabled={disabled} elicitation={elicitation} onConsent={open => void answer('accept', open)} secondary={secondary} sending={sending} />
       : phase === 'edit'
         ? <form className="mcp-elicitation-form" noValidate onSubmit={review}>
           <p className="mcp-elicitation-note" role="note">MCP servers must not ask for passwords, API keys or other secrets. Decline if this asks for one.</p>
@@ -155,13 +138,13 @@ export function McpElicitationCard({ elicitation }: { elicitation: McpElicitatio
               onClick={() => { setPhase('edit'); focusLater('.mcp-elicitation-fields input, .mcp-elicitation-fields select') }}>Edit</button>
             {secondary}
           </div>
-        </section>}
-    <small className="mcp-elicitation-help">Decline tells the server you refuse; Cancel dismisses the request without an answer.</small>
+        </section>)}
+    {!retired && <small className="mcp-elicitation-help">Decline tells the server you refuse. Cancel dismisses the request without an answer.</small>}
   </article>
 }
 
 function McpUrlRequest({ elicitation, disabled, sending, onConsent, secondary }: {
-  elicitation: McpElicitation; disabled: boolean; sending: McpElicitationAction | null; onConsent: () => void; secondary: ReactNode
+  elicitation: McpElicitation; disabled: boolean; sending: string | null; onConsent: (open: () => boolean) => void; secondary: ReactNode
 }) {
   const shown = mcpUrlPresentation(elicitation.url!)
   if (shown === null) return <p className="error">This request’s address cannot be opened safely.</p>
@@ -177,7 +160,7 @@ function McpUrlRequest({ elicitation, disabled, sending, onConsent, secondary }:
     <div className="mcp-elicitation-actions">
       <button className="primary-button" disabled={disabled} type="button" onClick={() => {
         // Opened synchronously inside the click; accepting means consent to open it, nothing more.
-        if (openMcpBrowserPage(shown.href)) onConsent()
+        onConsent(() => openMcpBrowserPage(shown.href))
       }}>{sending === 'accept' ? 'Sending…' : 'Open and consent'}</button>
       {secondary}
     </div>

@@ -41,6 +41,7 @@ function Agents() {
     selectedAgentIdRef: { current: fixture.agents[0].id }, conversationsRef: { current: [] },
     composerSessionRef: { current: { drafts: {}, queues: {}, conversations: {} } }, agentMutationsRef, setAgents,
     setConversations() {}, setSelectedConversationId() {}, setComposerDrafts() {}, setQueuedTurnsByConversation() {},
+    setEditingQueuedTurn() {}, setEditingTurn() {},
     setComposerConversations() {}, setComposerSkills() {}, resetConversationState() {}, setPendingAttachmentWork() {}, acknowledgeContextControlChange() {},
     tryAcquireAgentMutation(id) {
       if (agentMutationsRef.current.has(id)) return false
@@ -55,7 +56,7 @@ function Agents() {
 }
 function Channels() {
   return h(ChannelSettings, { active: true, bindingsActive: true, agents: fixture.agents, providers: fixture.providers, providerPlugins: fixture.providerPlugins,
-    request: api, onSelectAccount() {}, onOpenConversation() {} }, (view) => h('div', null,
+    request: api, onSelectAccount(proceed) { proceed() }, onOpenConversation() {} }, (view) => h('div', null,
       h('aside', { 'aria-label': 'Channel bindings' }, view.rail), h('div', null, view.actions), h('section', { 'aria-label': 'Channel detail' }, view.detail)))
 }
 createRoot(document.getElementById('root')).render(h(StrictMode, null, fixture.view === 'agents' ? h(Agents) : h(Channels)))
@@ -322,8 +323,13 @@ try {
       memory.state.extraCalibrations = []
     })
     await check('each toggle saves all three settings through the active memory PUT, not the agent PUT', async () => {
+      const score = section.getByRole('spinbutton', { name: 'Without summary: minimum score', exact: true })
+      await score.fill('0.92')
       await box('Active memory').check()
       await settled()
+      assert.equal(await score.inputValue(), '0.92', 'an unrelated toggle preserves an override draft')
+      await section.getByRole('button', { name: 'Reset to saved thresholds' }).click()
+      assert.equal(await score.inputValue(), '0.9')
       assert.deepEqual(memoryWrites().at(-1), { method: 'PUT', path: `/api/agents/${agentId}/active-memory`, body: { enabled: true, summarize: true, pastConversations: false } })
       await box('Include past conversations').check()
       await settled()

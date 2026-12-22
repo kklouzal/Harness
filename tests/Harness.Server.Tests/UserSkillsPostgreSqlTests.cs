@@ -187,16 +187,22 @@ public sealed class UserSkillsPostgreSqlTests
 
         // Queued behind the run, the entry shows its skills; the run's end makes it a turn that carries them.
         await fixture.SetRunningAsync(first);
+        string originalVersion;
         using (var queued = await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/queue", new { content = "Then this", requestId = "queue-1", skillIds = new[] { c } }))
         {
             var body = await queued.Content.ReadFromJsonAsync<JsonElement>();
             Assert.Equal("queued", body.GetProperty("disposition").GetString());
             Assert.Equal(c, Assert.Single(body.GetProperty("entry").GetProperty("skills").EnumerateArray()).GetProperty("id").GetGuid());
+            originalVersion = body.GetProperty("entry").GetProperty("queueVersion").GetString()!;
         }
         // A queued entry's skills can be replaced.
         var entry = await Scalar<Guid>(cs, "SELECT id FROM run_steering_requests WHERE conversation_id=@id AND request_id='queue-1'", conversation.Id);
-        using (var edit = await client.PutAsJsonAsync($"/api/conversations/{conversation.Id}/queue/{entry}", new { content = "Then this", skillIds = new[] { c, d } }))
+        var path = $"/api/conversations/{conversation.Id}/queue/{entry}?expectedQueueVersion={originalVersion}";
+        using (var edit = await client.PutAsJsonAsync(path, new { content = "Then this", skillIds = new[] { c, d } }))
             Assert.Equal(2, (await edit.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("skills").GetArrayLength());
+        await ConflictAsync(client.PutAsJsonAsync(path, new { content = "Stale change" }), "queue_entry_changed");
+        await ConflictAsync(client.PostAsJsonAsync($"/api/runs/{first}/steer",
+            new { content = "Then this", requestId = "queue-1", expectedQueueVersion = originalVersion }), "queue_entry_changed");
         await Run(cs, "UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@id", first);
         var second = await Scalar<Guid>(cs, "SELECT id FROM runs WHERE conversation_id=@id AND status='queued'", conversation.Id);
         Assert.Equal($"{c},{d}", await AttachedAsync(cs, second));

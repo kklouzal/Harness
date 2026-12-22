@@ -15,6 +15,7 @@ internal static class CompanionOwnerEndpoints
         app.MapGet("/api/devices/enrollments/{id:guid}/registration", DownloadRegistrationAsync);
         app.MapGet("/api/devices/installers/{platform}/{architecture}", DownloadGenericInstallerAsync);
         app.MapGet("/api/devices/{id:guid}/usage", UsageAsync);
+        app.MapDelete("/api/devices/{deviceId:guid}/enrollments/{enrollmentId:guid}", DiscardSetupAsync);
         app.MapDelete("/api/devices/{id:guid}", RemoveAsync);
     }
 
@@ -367,6 +368,12 @@ internal static class CompanionOwnerEndpoints
         context.Response.ContentLength = payload.Size;
         await context.Response.SendFileAsync(payloads.PathOf(payload), cancellationToken);
     }
+
+    private static async Task<IResult> DiscardSetupAsync(
+        Guid deviceId, Guid enrollmentId, CurrentIdentity identity, CompanionDeviceManagement management, CancellationToken cancellationToken) =>
+        await management.RevokeAsync(identity.User.Id, deviceId, cancellationToken, pendingEnrollmentId: enrollmentId)
+            ? Results.NoContent()
+            : Results.NotFound(new { error = "This setup is no longer pending. Check All devices for the registered computer." });
 
     private static async Task<IResult> RemoveAsync(Guid id, CurrentIdentity identity, CompanionDeviceManagement management, CancellationToken cancellationToken) =>
         await management.RevokeAsync(identity.User.Id, id, cancellationToken)

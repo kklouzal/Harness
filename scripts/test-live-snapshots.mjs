@@ -150,6 +150,9 @@ try {
       const text = (url.searchParams.get('query') ?? '').toLowerCase(), from = url.searchParams.get('origin')
       const skills = attachable.filter(skill => (!from || skill.origin === from)
         && (`${skill.title} ${skill.summary}`.toLowerCase().includes(text)))
+      if (from === 'learned') return route.fulfill({ json: url.searchParams.has('after')
+        ? { skills: skills.slice(1), hasMore: false, nextCursor: null }
+        : { skills: skills.slice(0, 1), hasMore: true, nextCursor: skills[0].id } })
       return route.fulfill({ json: { skills, hasMore: false, nextCursor: null } })
     }
     if (pathname === `/api/conversations/${conversationId}/turns`) {
@@ -395,6 +398,15 @@ try {
   // The Learning (shadow) skill is marked; each says whose it is.
   assert.deepEqual(await options.nth(2).locator('.tone-badge').allInnerTexts(), ['Learning', 'Learned'])
   assert.deepEqual(await options.nth(0).locator('.tone-badge').allInnerTexts(), ['Mine'])
+  const picker = page.getByRole('dialog', { name: 'Attach a skill' })
+  await picker.getByRole('button', { name: 'Learned', exact: true }).click()
+  await picker.getByRole('button', { name: 'Next page' }).click()
+  await picker.getByText(attachable[3].title, { exact: true }).waitFor()
+  assert.equal(skillQueries.at(-1), `?attachable=true&origin=learned&after=${skillId(3)}`)
+  assert.deepEqual(await picker.locator('.skill-picker-title strong').allInnerTexts(), [attachable[3].title])
+  await picker.getByRole('button', { name: 'Previous page' }).click()
+  await picker.getByRole('button', { name: 'Next page' }).waitFor()
+  assert.equal(skillQueries.at(-1), '?attachable=true&origin=learned')
   await page.getByRole('button', { name: 'Mine', exact: true }).click()
   await eventually(() => skillQueries.at(-1) === '?attachable=true&origin=user')
   await page.waitForFunction(() => document.querySelectorAll('.skill-picker [role="option"]').length === 2)
@@ -726,6 +738,54 @@ try {
   assert.equal(await page.getByRole('button', { name: 'Confirm stopped processes', exact: true }).count(), 0)
   assert.equal(await page.locator('.job-detail').getByRole('button', { name: 'Cancel', exact: true }).count(), 0)
   checks.push('Captured running REST cannot reverse a live terminal job or reclaim its confirmed process lease')
+  // A held cancellation cannot finish a later action when the same conversation is opened again.
+  const jobWrites = []
+  const actionRoot = `/api/conversations/${conversationId}/exec-jobs/`
+  const actionJob = { ...runningJob, id: 'cancel-fixture', command: 'fixture cancellable' }
+  const leaseJob = { ...terminalJob, id: 'lease-fixture', command: 'fixture unconfirmed',
+    scheduling: { ...terminalJob.scheduling, leaseHeld: true, settlement: 'unconfirmed', capacity } }
+  fixtureExecJobs = [terminalJob, actionJob, leaseJob]
+  await page.route(url => url.pathname.startsWith(actionRoot), async route => {
+    if (route.request().method() === 'POST') { jobWrites.push(route); return }
+    const id = new URL(route.request().url()).pathname.slice(actionRoot.length)
+    const job = fixtureExecJobs.find(item => item.id === id)
+    if (!job) return route.fallback()
+    return route.fulfill({ json: { ...job, stdoutTail: '', stderrTail: '', stdoutTruncated: false, stderrTruncated: false } })
+  })
+  await emit('conversation-state', snapshot(true))
+  const selectJob = job => page.locator('.job-list-row').filter({ hasText: job.command }).click()
+  const cancelButton = page.locator('.job-detail').getByRole('button', { name: 'Cancel', exact: true })
+  await selectJob(actionJob)
+  await cancelButton.click()
+  await eventually(() => jobWrites.length === 1)
+  await page.getByRole('button', { name: 'Other fixture', exact: true }).click()
+  await page.locator('#messages-title').filter({ hasText: 'Other fixture' }).waitFor()
+  await page.getByRole('button', { name: 'Live fixture', exact: true }).click()
+  await selectJob(actionJob)
+  await cancelButton.click()
+  await eventually(() => jobWrites.length === 2)
+  await jobWrites[0].fulfill({ status: 503, json: { error: 'Old cancellation failure' } })
+  await page.waitForFunction(() => window.__liveFixture.pending() === 1)
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  assert.equal(await page.locator('.job-detail').getByRole('button', { name: 'Cancelling…' }).isDisabled(), true)
+  assert.equal(await page.getByText('Old cancellation failure').count(), 0)
+  await selectJob(leaseJob)
+  await jobWrites[1].fulfill({ status: 503, json: { error: 'Current cancellation failure' } })
+  await idle()
+  assert.equal(await page.getByText('Current cancellation failure').count(), 0)
+  await selectJob(actionJob)
+  await page.getByRole('alert').filter({ hasText: 'Current cancellation failure' }).waitFor()
+  await selectJob(leaseJob)
+  await page.getByRole('button', { name: 'Confirm stopped processes' }).click()
+  await eventually(() => jobWrites.length === 3)
+  const checking = page.getByRole('status').filter({ hasText: 'Checking that the command' })
+  await checking.waitFor()
+  await jobWrites[2].fulfill({ json: { jobId: actionJob.id, settlementConfirmed: true } })
+  await page.getByRole('alert').filter({ hasText: 'without confirming that the processes stopped' }).waitFor()
+  assert.equal(await checking.count(), 0)
+  assert.deepEqual(jobWrites.map(route => new URL(route.request().url()).pathname.slice(actionRoot.length)),
+    ['cancel-fixture/cancel', 'cancel-fixture/cancel', 'lease-fixture/settle'])
+  checks.push('Returning to a conversation fences late cancellations, keeps failures with their jobs and retires settlement progress')
   assert.deepEqual(errors, [])
   console.log(JSON.stringify({ checks, reads, browser: browser.version(), productionBuild: true }, null, 2))
 } catch (error) { failures.push(error) } finally {

@@ -4,6 +4,7 @@ import {
   decodeProviderStatus,
   decodeRegistryProviderStatus,
   defaultProviderPath,
+  defaultRoleEmptyState,
   decodeProviderPlugins,
   decodeProviders as decodeProviderRecords,
   decodeVisibleProviders,
@@ -14,6 +15,7 @@ import {
   providerSupports,
   initialProviderConfiguration,
   providerServesConversations,
+  isEnabledChatProvider,
   providerSupportsPurpose,
   providerStatusRequestIsCurrent,
   reorderedProviderIds,
@@ -968,6 +970,10 @@ test('a provider is offered for a role only when enabled, serving its purpose an
   const llama = plugins.find((plugin) => plugin.type === 'llama.cpp')!
   const role = (name: string) => providerDefaultRoles.find((definition) => definition.role === name)!
   const record = (values: Partial<ProviderRecord>) => ({ enabled: true, useFor: null, embeddingDimensions: null, ...values }) as ProviderRecord
+  assert.equal(isEnabledChatProvider(record({ type: llama.type }), plugins), true)
+  assert.equal(isEnabledChatProvider(record({ type: llama.type, enabled: false }), plugins), false)
+  assert.equal(isEnabledChatProvider(record({ type: llama.type, useFor: 'embeddings' }), plugins), false)
+  assert.equal(isEnabledChatProvider(record({ type: llama.type }), []), false)
   assert.equal(providerEligibleForRole(record({}), llama, role('chat')), true)
   assert.equal(providerEligibleForRole(record({ enabled: false }), llama, role('chat')), false)
   assert.equal(providerEligibleForRole(record({}), llama, role('speech-to-text')), false)
@@ -1046,4 +1052,18 @@ test('the status menu names the default provider, not its type', async () => {
   // Not in the list (not read yet) or no id: the reported type, as before.
   assert.equal(providerStatusName(status, []), status.provider)
   assert.equal(providerStatusName(decodeProviderStatus(globalStatus), [{ id: 'p-1', name: 'GB10 gemma' }]), status.provider)
+})
+
+test('role pickers distinguish fallback, no provider and migration blocks', () => {
+  const empty = (role: string, unavailable: string[] = []) =>
+    defaultRoleEmptyState(providerDefaultRoles.find(item => item.role === role)!, unavailable)
+  assert.equal(empty('compaction').label, 'Use shared chat default')
+  assert.equal(empty('memory-curator').label, 'Use compaction default')
+  assert.equal(empty('sound-effect-generation').label, 'Use music default if supported')
+  assert.equal(empty('speech-to-text').label, 'None')
+  assert.equal(empty('compaction', ['compaction']).label, 'Unavailable')
+  assert.match(empty('memory-curator', ['compaction']).note, /Compaction is unavailable/)
+  assert.equal(empty('memory-curator', ['compaction']).blocked, false)
+  assert.equal(empty('memory-curator', ['memory_curator']).blocked, true)
+  assert.doesNotMatch(empty('sound-effect-generation').cleared, /no provider/)
 })

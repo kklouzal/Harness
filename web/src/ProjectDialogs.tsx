@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type FormEvent, type InputHTMLAttributes, type ReactNode } from 'react'
+import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type InputHTMLAttributes, type ReactNode } from 'react'
 import { api, ApiError, failureText, jsonRequest } from './appApi.ts'
 import type { Agent } from './appTypes.ts'
 import {
@@ -16,11 +16,12 @@ import {
   credentialDraftErrors, smbEchoInterval, smbVersions, storageCredentialBody, StorageDraftError, storageChoiceLabel, storageDraftErrors,
   storageErrorField, type CredentialDraft, type IntegerOption, type RemoteStorageKind, type StorageDraft, type StorageErrors, type StorageField,
 } from './remoteStorage.ts'
-import type { Loadable } from './codingHooks.ts'
+import type { CodingExecution, Loadable } from './codingHooks.ts'
 import { decodeProviderModelCatalog, providerModelLabel, type ProviderModelCatalog } from './providerSelection.ts'
 import type { ProviderRecord } from './providerRegistry.ts'
 import { PaneError, type ProjectSettingsTab } from './CodingBar.tsx'
 import { ConfirmButton, Dialog, SegmentedControl } from './AppPrimitives.tsx'
+import { useDialogDraft } from './useDialogDraft.ts'
 import { compactByteCount } from './byteCount.ts'
 import { CLIENT_BOOTSTRAP_PATH, decodeClientBootstrap, type ClientBootstrap } from './clientBootstrap.ts'
 import { decodeRemoteRoots, remoteRootLine, remoteRootPaths, type RemoteRoot } from './remoteRoots.ts'
@@ -28,26 +29,41 @@ import { Icon } from './icons.tsx'
 import { formatDateTime } from './dateTime.ts'
 import { openAccountPanel } from './accountPanelLink.ts'
 
+function PausedCreation({ execution, message }: { execution: CodingExecution; message: string }) {
+  return <p className="coding-notice warning compact" role="alert" ref={reveal}>
+    {message} Your draft stays here while this dialog is open.{' '}
+    {execution.failed && !execution.retrying && 'The last check failed. '}
+    <button className="link-button" disabled={execution.retrying} type="button" onClick={() => execution.refresh?.()}>
+      {execution.retrying ? 'Checking…' : 'Retry execution check'}
+    </button>
+  </p>
+}
+
 // Project creation -----------------------------------------------------------------------------
 
 /** New project: an empty repository, or a copy of a folder of an agent workspace (never moved), on this server or a share. */
-export function ProjectCreateDialog({ agents, defaultAgentId, created, storageObserved, close }: {
+export function ProjectCreateDialog({ execution, agents, defaultAgentId, created, reloadProjects, storageObserved, close }: {
+  execution: CodingExecution
   agents: readonly Agent[]
   defaultAgentId: string
   /** With the notice text describing what was created and copied. */
   created: (result: ProjectCreated, summary: string) => void
+  reloadProjects: () => void
   /** The created remote project's first storage read, shared with the rail and the coding bar. */
   storageObserved: (projectId: string, location: StorageLocation) => void
   close: () => void
 }) {
-  const [draft, setDraft] = useState<ProjectDraft>(() => emptyProjectDraft(defaultAgentId))
+  const [initial] = useState(() => emptyProjectDraft(defaultAgentId))
+  const [draft, setDraft] = useState<ProjectDraft>(initial)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   /** Client errors show for fields left once and for every field after a submit; server ones until their field changes. */
   const [touched, setTouched] = useState<ReadonlySet<StorageField>>(() => new Set())
   const [submitted, setSubmitted] = useState(false)
   const [serverError, setServerError] = useState<{ field: StorageField; message: string } | null>(null)
-  const [done, setDone] = useState<{ project: CodingProject; location: Loadable<StorageLocation> } | null>(null)
+  const [done, setDone] = useState<{ project: CodingProject; location: Loadable<StorageLocation> } | 'unreadable' | null>(null)
+  const { leave, dialog } = useDialogDraft(() => !done && (Boolean(draft.cloneToken || draft.storage.password)
+    || JSON.stringify(draft) !== JSON.stringify(initial)))
   const set = (change: Partial<ProjectDraft>) => setDraft(current => ({ ...current, ...change }))
   const setStorage = (change: Partial<StorageDraft>, field?: StorageField) => {
     setDraft(current => ({ ...current, storage: { ...current.storage, ...change } }))
@@ -72,6 +88,7 @@ export function ProjectCreateDialog({ agents, defaultAgentId, created, storageOb
 
   async function submit(event: FormEvent) {
     event.preventDefault()
+    if (busy || done || execution.unsupported || execution.checking) return
     setError(null)
     setSubmitted(true)
     let body: ReturnType<typeof projectCreateBody>
@@ -83,22 +100,33 @@ export function ProjectCreateDialog({ agents, defaultAgentId, created, storageOb
       return
     }
     setBusy(true)
+    let acknowledged = false
+    let location: string | null = null
+    let result: ProjectCreated
     try {
-      const result = decodeProjectCreated(await api<unknown>(codingPaths.projects, jsonRequest(body)))
-      created(result, importSummary(result))
-      if (result.project.storageKind === 'local') { close(); return }
-      // The share's probed differences and git settings are known only now; the dialog shows them before it closes.
-      setDraft(emptyProjectDraft(defaultAgentId))
-      setDone({ project: result.project, location: { status: 'loading' } })
-      setBusy(false)
-      try {
-        const location = decodeStorageReport(await api<unknown>(codingPaths.storage(result.project.id))).location
-        storageObserved(result.project.id, location)
-        setDone({ project: result.project, location: { status: 'loaded', value: location } })
-      } catch (failure) {
-        setDone({ project: result.project, location: { status: 'failed', error: failureText(failure, 'The share’s details could not be read.') } })
-      }
+      const response = await api<unknown>(codingPaths.projects, jsonRequest(body), receipt => {
+        acknowledged = receipt.status === 201
+        location = receipt.location
+      })
+      result = decodeProjectCreated(response)
+      if (result.project.name !== body.name || result.project.storageKind !== draft.storage.kind
+          || (location !== null && location !== codingPaths.project(result.project.id)))
+        throw new Error('The project details do not match this request.')
     } catch (failure) {
+      if (acknowledged) {
+        // The server has already created a repository. Retire the submitted credentials and
+        // read the owned list instead of inviting a second clone or trusting a response URL.
+        setDraft(initial)
+        setDone('unreadable')
+        setBusy(false)
+        reloadProjects()
+        return
+      }
+      if (failure instanceof ApiError && failure.code === 'execution_unsupported') {
+        execution.refresh?.(failure)
+        setBusy(false)
+        return
+      }
       const field = storageErrorField(failure)
       // A field without an input of the chosen kind (kind, an NFS credential) cannot come from this form; it is shown whole.
       if (field && field !== 'kind' && !(field.startsWith('credential') && draft.storage.kind !== 'smb')) {
@@ -107,10 +135,28 @@ export function ProjectCreateDialog({ agents, defaultAgentId, created, storageOb
         focusField(field)
       } else if (remote && isStorageOffline(failure)) {
         setError(`The share could not be mounted or did not answer, so no project was created. ${failure.message}`)
-      } else setError(failureText(failure, 'The project was not created.'))
+      } else setError(failureText(failure, 'Project creation could not be confirmed. Check Projects before trying again.'))
       setBusy(false)
+      return
+    }
+    created(result, importSummary(result))
+    if (result.project.storageKind === 'local') { close(); return }
+    // The share's probed differences and git settings are known only now; the dialog shows them before it closes.
+    setDraft(initial)
+    setDone({ project: result.project, location: { status: 'loading' } })
+    setBusy(false)
+    try {
+      const share = decodeStorageReport(await api<unknown>(codingPaths.storage(result.project.id))).location
+      storageObserved(result.project.id, share)
+      setDone({ project: result.project, location: { status: 'loaded', value: share } })
+    } catch (failure) {
+      setDone({ project: result.project, location: { status: 'failed', error: failureText(failure, 'The share’s details could not be read.') } })
     }
   }
+  if (done === 'unreadable') return <Dialog onClose={close} title="Project created" size="small"
+    footer={<button className="primary-button" data-autofocus onClick={close} type="button">Done</button>}>
+    <p role="status">Harness could not read the project details. Check the refreshed Projects list before creating another repository.</p>
+  </Dialog>
   if (done) return <Dialog description={`${done.project.name} · ${done.project.storage ? storageSourceLabel(done.project.storage) : ''}`}
     onClose={close} title="Project created"
     footer={<button className="primary-button" data-autofocus onClick={close} type="button">Done</button>}>
@@ -119,15 +165,16 @@ export function ProjectCreateDialog({ agents, defaultAgentId, created, storageOb
     {done.location.status === 'failed' && <p className="coding-notice warning compact" role="alert">{done.location.error} Project settings → Storage shows them later.</p>}
     {done.location.status === 'loaded' && <StorageDifferences location={done.location.value} />}
   </Dialog>
-  return <Dialog busy={busy} description="A git repository that Harness manages. Every coding conversation gets its own branch and worktree."
-    onClose={close} title="New project"
+  return <><Dialog busy={busy} description="A git repository that Harness manages. Every coding conversation gets its own branch and worktree."
+    onClose={() => leave(close)} title="New project"
     footer={<>
-      <button className="secondary-button" disabled={busy} onClick={close} type="button">Cancel</button>
-      <button className="primary-button" disabled={busy} form={formId} type="submit">
+      <button className="secondary-button" disabled={busy} onClick={() => execution.unsupported ? leave(close) : close()} type="button">Cancel</button>
+      <button className="primary-button" disabled={busy || execution.checking || execution.unsupported} form={formId} type="submit">
         {busy ? remote ? 'Setting up the share…' : draft.source === 'clone' ? 'Cloning from GitHub…' : 'Creating…' : 'Create project'}</button>
     </>}>
     <form className="dialog-form" id={formId} onSubmit={submit} ref={form}>
-      <fieldset className="dialog-form plain" disabled={busy}>
+      {execution.unsupported && <PausedCreation execution={execution} message="Project creation is paused. This installation cannot run Git." />}
+      <fieldset className="dialog-form plain" disabled={busy || execution.checking || execution.unsupported}>
         <label>Name
           <input data-autofocus maxLength={MAX_PROJECT_NAME_LENGTH} onChange={event => set({ name: event.target.value })}
             required value={draft.name} /></label>
@@ -138,9 +185,10 @@ export function ProjectCreateDialog({ agents, defaultAgentId, created, storageOb
             <span><strong>An empty repository</strong><small>The default branch starts with an empty commit.</small></span>
           </label>
           <label className="choice-card">
-            <input checked={draft.source === 'import'} name="project-source" onChange={() => set({ source: 'import' })} type="radio" />
+            <input checked={draft.source === 'import'} disabled={agents.length === 0} name="project-source" onChange={() => set({ source: 'import' })} type="radio" />
             <span><strong>A copy of an agent workspace</strong>
-              <small>Copies a folder into the new repository; the agent workspace is left untouched.</small></span>
+              <small>{agents.length === 0 ? 'Create an agent in Agents before importing a workspace.'
+                : 'Copies a folder into the new repository. The agent workspace is left untouched.'}</small></span>
           </label>
           <label className="choice-card">
             <input checked={draft.source === 'clone'} name="project-source" onChange={() => set({ source: 'clone' })} type="radio" />
@@ -161,6 +209,7 @@ export function ProjectCreateDialog({ agents, defaultAgentId, created, storageOb
         {draft.source === 'import' && <div className="dialog-grid">
           <label>Agent workspace
             <select onChange={event => set({ importAgentId: event.target.value })} required value={draft.importAgentId}>
+              {!agents.some(agent => agent.id === draft.importAgentId) && <option value="">Choose an agent</option>}
               {agents.map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
             </select></label>
           <label>Folder
@@ -194,7 +243,7 @@ export function ProjectCreateDialog({ agents, defaultAgentId, created, storageOb
       {busy && remote && <CreationProgress kind={draft.storage.kind as RemoteStorageKind} source={draft.source} />}
       {error && <p className="error" key={error} ref={reveal} role="alert">{error}</p>}
     </form>
-  </Dialog>
+  </Dialog>{dialog}</>
 }
 
 /** The create form is long: its progress and errors are placed under it and brought into view once when they appear. */
@@ -420,16 +469,22 @@ function importSummary(result: ProjectCreated): string {
 
 // New coding conversation ----------------------------------------------------------------------
 
-export function CodingConversationDialog({ project, agents, defaultAgentId, fork, created, close }: {
+export function CodingConversationDialog({ execution, project, agents, defaultAgentId, fork, beginCreation, close }: {
+  execution: CodingExecution
   project: CodingProject
   agents: readonly Agent[]
   defaultAgentId: string
   fork: { checkpoint: CodingCheckpoint; conversationTitle: string } | null
-  created: (result: CodingConversationCreated) => void
+  /** Bind the navigation intent at submission. A null receipt means the creation was acknowledged but unreadable. */
+  beginCreation: (agentId: string) => (result: CodingConversationCreated | null) => void
   close: () => void
 }) {
   const [title, setTitle] = useState('')
-  const [agentId, setAgentId] = useState(project.defaultAgentId ?? defaultAgentId)
+  const [initialAgent] = useState(project.defaultAgentId ?? defaultAgentId)
+  const [agentId, setAgentId] = useState(initialAgent)
+  const paused = !fork && (execution.checking || execution.unsupported)
+  const hasAgent = agents.some(agent => agent.id === agentId)
+  const { leave, dialog } = useDialogDraft(() => title !== '' || agentId !== initialAgent)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const formId = useId()
@@ -437,45 +492,66 @@ export function CodingConversationDialog({ project, agents, defaultAgentId, fork
     event.preventDefault()
     setError(null)
     let body: ReturnType<typeof codingConversationBody>
+    if (paused || !hasAgent) return
     try { body = codingConversationBody({ title, agentId, forkFromCheckpointId: fork?.checkpoint.id ?? null }) }
     catch (failure) { setError(failureText(failure, 'Check the conversation.')); return }
+    if (busy) return
     setBusy(true)
+    const created = beginCreation(body.agentId)
+    let acknowledged = false
+    let result: CodingConversationCreated | null = null
     try {
-      const result = decodeCodingConversationCreated(await api<unknown>(codingPaths.conversations(project.id), jsonRequest(body)), project.id)
-      created(result)
-      close()
+      const response = await api<unknown>(codingPaths.conversations(project.id), jsonRequest(body), () => { acknowledged = true })
+      const receipt = decodeCodingConversationCreated(response, project.id)
+      if (receipt.conversation.agentId === body.agentId && receipt.conversation.forkedFromCheckpointId === body.forkFromCheckpointId)
+        result = receipt
     } catch (failure) {
-      setError(failureText(failure, 'The conversation was not created.'))
-      setBusy(false)
+      if (!acknowledged) {
+        if (!fork && failure instanceof ApiError && failure.code === 'execution_unsupported') execution.refresh?.(failure)
+        else setError(failureText(failure, 'The conversation could not be confirmed. Check the project before trying again.'))
+        setBusy(false)
+        return
+      }
     }
+    // A 201 created a branch. Never offer to resubmit it just because its details were unreadable.
+    created(result)
+    close()
   }
-  return <Dialog busy={busy} description={`In ${project.name}`} onClose={close} size="small"
+  return <><Dialog busy={busy} description={`In ${project.name}`} size="small"
+    onClose={() => leave(close)}
     title={fork ? 'Fork a new conversation' : 'New coding conversation'}
     footer={<>
-      <button className="secondary-button" disabled={busy} onClick={close} type="button">Cancel</button>
-      <button className="primary-button" disabled={busy} form={formId} type="submit">{busy ? 'Creating…' : 'Create conversation'}</button>
+      <button className="secondary-button" disabled={busy} onClick={() => paused ? leave(close) : close()} type="button">Cancel</button>
+      <button className="primary-button" disabled={busy || paused || !hasAgent} form={formId} type="submit">{busy ? 'Creating…' : 'Create conversation'}</button>
     </>}>
     <form className="dialog-form" id={formId} onSubmit={submit}>
+      {execution.unsupported && (fork
+        ? <p className="coding-notice warning compact" role="alert">You can save a fork, but its worktree and commands need an installation that can run Git.</p>
+        : <PausedCreation execution={execution} message="This installation cannot start a new branch." />)}
       <label>Title
         <input data-autofocus disabled={busy} maxLength={MAX_CODING_TITLE_LENGTH} onChange={event => setTitle(event.target.value)}
           placeholder="New coding conversation" value={title} /></label>
       <small>The branch name is derived from the title.</small>
       <label>Agent
-        <select disabled={busy} onChange={event => setAgentId(event.target.value)} required value={agentId}>
-          {!agents.some(agent => agent.id === agentId) && <option value="">Choose an agent</option>}
+        <select disabled={busy || agents.length === 0} onChange={event => setAgentId(event.target.value)} required value={hasAgent ? agentId : ''}>
+          {!hasAgent && <option value="">Choose an agent</option>}
           {agents.map(agent => <option key={agent.id} value={agent.id}>{agent.name}{agent.id === project.defaultAgentId ? ' (project default)' : ''}</option>)}
         </select></label>
+      {!hasAgent && <p className="muted" role="status">{agents.length === 0
+        ? 'Create an agent in Agents before starting a coding conversation.'
+        : 'Choose an available agent to create the conversation.'}</p>}
       <div className="dialog-facts">
         <p><Icon name="branch" /><span>{fork
           ? <>Starts at checkpoint #{fork.checkpoint.sequence} of “{fork.conversationTitle}”.</>
           : <>Starts from the latest <code>{project.defaultBranch}</code>.</>}</span></p>
         <p><Icon name="sparkles" /><span>{project.defaultModel
           ? <>Uses the project’s pinned model <code>{project.defaultModel}</code>; you can switch it in the conversation.</>
-          : <>Uses your default chat model; you can switch it in the conversation.</>}</span></p>
+          : project.defaultProviderId ? <>Uses the project provider’s default model. You can switch models in the conversation.</>
+            : <>Uses your default chat model. You can switch models in the conversation.</>}</span></p>
       </div>
       {error && <p className="error" role="alert">{error}</p>}
     </form>
-  </Dialog>
+  </Dialog>{dialog}</>
 }
 
 // Project settings ----------------------------------------------------------------------------
@@ -483,6 +559,19 @@ export function CodingConversationDialog({ project, agents, defaultAgentId, fork
 const settingsTabs: readonly { id: ProjectSettingsTab; label: string }[] = [
   { id: 'general', label: 'General' }, { id: 'github', label: 'GitHub' }, { id: 'storage', label: 'Storage' }, { id: 'project', label: 'Delete' },
 ]
+
+// Only one tab-local editor can be mounted. Keep its values (especially credentials)
+// in that editor. The dialog only needs to know when changing tabs would lose work.
+type EditorState = 'clean' | 'dirty' | 'busy'
+const ProjectEditor = createContext<((state: EditorState) => void) | null>(null)
+function useProjectEditor(dirty: boolean, busy: boolean) {
+  const report = useContext(ProjectEditor)
+  const state = busy ? 'busy' : dirty ? 'dirty' : 'clean'
+  useLayoutEffect(() => {
+    report?.(state)
+    return () => report?.('clean')
+  }, [report, state])
+}
 
 export function ProjectSettingsDialog({ project, agents, providers, upstream, conversations, initialTab, saved, upstreamChanged, reloadUpstream,
   reloadConversations, conversationsDeleted, deleted, openRules, storageObserved, close }: {
@@ -508,6 +597,8 @@ export function ProjectSettingsDialog({ project, agents, providers, upstream, co
   close: () => void
 }) {
   const [tab, setTab] = useState(initialTab)
+  const [editor, setEditor] = useState<EditorState>('clean')
+  const [base, setBase] = useState(project)
   const [draft, setDraft] = useState<ProjectSettingsDraft>(() => projectSettingsDraft(project))
   const [saving, setSaving] = useState(false)
   /** The Delete tab is deleting conversations and the project: the dialog stays open on that tab until it ends. */
@@ -522,17 +613,35 @@ export function ProjectSettingsDialog({ project, agents, providers, upstream, co
     if (!upstreamKnown) reloadUpstream()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [upstreamKnown])
-  const dirty = JSON.stringify(draft) !== JSON.stringify(projectSettingsDraft(project))
+  // A project update replaces every editable setting. Keep the revision the draft
+  // came from until a read is safe to adopt, or the server accepts our write.
+  const dirty = JSON.stringify(draft) !== JSON.stringify(projectSettingsDraft(base))
+  if (base.revision !== project.revision && !dirty) {
+    setBase(project)
+    setDraft(projectSettingsDraft(project))
+  }
+  const busy = saving || deleting || editor === 'busy'
+  const { leave, confirmDiscard, dialog } = useDialogDraft(() => dirty || editor !== 'clean')
+  // The old tab may still be behind a modal discard prompt when the switch is requested.
+  const previousTab = useRef(tab)
+  useLayoutEffect(() => {
+    if (previousTab.current !== tab) document.getElementById(`${baseId}-${tab}`)?.focus()
+    previousTab.current = tab
+  }, [baseId, tab])
+  const selectTab = (next: ProjectSettingsTab) => {
+    if (!busy && tab !== next) confirmDiscard(editor === 'dirty', () => setTab(next))
+  }
   async function save() {
     setNotice(null)
     let body: ReturnType<typeof projectUpdateBody>
-    try { body = projectUpdateBody(draft, project) } catch (failure) {
+    try { body = projectUpdateBody(draft, base) } catch (failure) {
       setNotice({ tone: 'error', text: failureText(failure, 'Check the settings.') }); return
     }
     setSaving(true)
     try {
       const updated = decodeProject(await api<unknown>(codingPaths.project(project.id), jsonRequest(body, 'PUT')))
       saved(updated)
+      setBase(updated)
       setDraft(projectSettingsDraft(updated))
       setNotice({ tone: 'success', text: 'Settings saved.' })
     } catch (failure) {
@@ -542,12 +651,21 @@ export function ProjectSettingsDialog({ project, agents, providers, upstream, co
     }
   }
   const savable = tab === 'general' || tab === 'storage'
-  return <Dialog busy={saving || deleting} className="project-settings" description={project.name} onClose={close} size="large" title="Project settings"
+  const updateProject = (updated: CodingProject) => {
+    // Renaming a branch or replacing credentials advances our own revision without editing the settings.
+    if (project.revision === base.revision) setBase(updated)
+    saved(updated)
+  }
+  return <ProjectEditor.Provider value={setEditor}><Dialog busy={busy} className="project-settings" description={project.name}
+    onClose={() => leave(close)} size="large" title="Project settings"
     footer={savable ? <>
-      {notice && <span className={notice.tone === 'success' ? 'dialog-footer-success' : 'dialog-footer-error'} role={notice.tone === 'error' ? 'alert' : 'status'}>
+      {dirty && base.revision !== project.revision && <span className="dialog-footer-error" role="alert">
+        These settings changed elsewhere. Reopen the project settings to see the latest version.
+      </span>}
+      {notice && (notice.tone === 'error' || !dirty) && <span className={notice.tone === 'success' ? 'dialog-footer-success' : 'dialog-footer-error'} role={notice.tone === 'error' ? 'alert' : 'status'}>
         {notice.text}</span>}
-      <button className="secondary-button" disabled={saving} onClick={close} type="button">Close</button>
-      <button className="primary-button" disabled={saving || !dirty} onClick={() => void save()} type="button">{saving ? 'Saving…' : 'Save changes'}</button>
+      <button className="secondary-button" disabled={busy} onClick={() => leave(close)} type="button">Close</button>
+      <button className="primary-button" disabled={busy || !dirty || base.revision !== project.revision} onClick={() => void save()} type="button">{saving ? 'Saving…' : 'Save changes'}</button>
     </> : undefined}>
     <div aria-label="Settings sections" className="dialog-tabs" role="tablist" onKeyDown={event => {
       const index = settingsTabs.findIndex(item => item.id === tab)
@@ -556,22 +674,24 @@ export function ProjectSettingsDialog({ project, agents, providers, upstream, co
           : event.key === 'Home' ? 0 : event.key === 'End' ? settingsTabs.length - 1 : null
       if (next === null) return
       event.preventDefault()
-      setTab(settingsTabs[next]!.id)
-      document.getElementById(`${baseId}-${settingsTabs[next]!.id}`)?.focus()
+      selectTab(settingsTabs[next]!.id)
     }}>
-      {settingsTabs.map(item => <button aria-controls={`${baseId}-panel`} aria-selected={tab === item.id} disabled={deleting && tab !== item.id}
-        id={`${baseId}-${item.id}`} key={item.id} onClick={() => setTab(item.id)} role="tab" tabIndex={tab === item.id ? 0 : -1} type="button">{item.label}</button>)}
+      {settingsTabs.map(item => <button aria-controls={`${baseId}-panel`} aria-selected={tab === item.id} disabled={busy && tab !== item.id}
+        id={`${baseId}-${item.id}`} key={item.id} onClick={() => selectTab(item.id)} role="tab" tabIndex={tab === item.id ? 0 : -1} type="button">{item.label}</button>)}
     </div>
     <div aria-labelledby={`${baseId}-${tab}`} className="dialog-tab-panel" id={`${baseId}-panel`} role="tabpanel">
-      {tab === 'general' && <GeneralSettings agents={agents} draft={draft} openRules={openRules ? () => openRules(project) : () => { close(); openAccountPanel('rules') }} rulesInAccount={!openRules} project={project}
-        providers={providers} saved={saved} saving={saving} setDraft={setDraft} upstream={upstream} />}
+      {tab === 'general' && <GeneralSettings agents={agents} draft={draft} openRules={() => leave(() => {
+        if (openRules) openRules(project)
+        else { close(); openAccountPanel('rules') }
+      })} rulesInAccount={!openRules} project={project}
+        providers={providers} saved={updateProject} saving={busy} setDraft={setDraft} upstream={upstream} />}
       {tab === 'github' && <UpstreamSettings changed={upstreamChanged} project={project} reload={reloadUpstream} upstream={upstream} />}
       {tab === 'storage' && <StorageSettings draft={draft} observed={location => storageObserved(project.id, location)} project={project}
-        saved={saved} saving={saving} setDraft={setDraft} />}
+        saved={updateProject} saving={saving} setDraft={setDraft} />}
       {tab === 'project' && <DeleteProject conversations={conversations} conversationsDeleted={conversationsDeleted}
         deleted={() => { deleted(project.id); close() }} project={project} reloadConversations={reloadConversations} setDeleting={setDeleting} />}
     </div>
-  </Dialog>
+  </Dialog>{dialog}</ProjectEditor.Provider>
 }
 
 function GeneralSettings({ project, agents, providers, draft, setDraft, saving, openRules, rulesInAccount, upstream, saved }: {
@@ -657,6 +777,7 @@ function DefaultBranch({ project, upstream, saved }: {
   const [name, setName] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  useProjectEditor(name !== null && name !== project.defaultBranch, busy)
   const mirrored = upstream?.status === 'loaded' && upstream.value.configured
   const known = upstream?.status === 'loaded'
   async function rename() {
@@ -680,7 +801,7 @@ function DefaultBranch({ project, upstream, saved }: {
       type="button">Rename</button></>}</span></p>
   return <div className="default-branch-rename">
     <label>New default branch name
-      <input data-autofocus disabled={busy} maxLength={63} onChange={event => setName(event.target.value)}
+      <input autoFocus disabled={busy} maxLength={63} onChange={event => setName(event.target.value)}
         spellCheck={false} value={name} /></label>
     <small>Renames <code>{project.defaultBranch}</code> in the repository. Every conversation compares against the new name from its next
       turn; it is refused while a conversation is working.</small>
@@ -753,6 +874,9 @@ function UpstreamForm({ project, view, changed }: { project: CodingProject; view
   const [busy, setBusy] = useState<'save' | 'remove' | 'sync' | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [sync, setSync] = useState<UpstreamSyncResult | null>(null)
+  const baseline = upstreamDraft(view)
+  const dirty = (Object.keys(baseline) as (keyof UpstreamDraft)[]).some(key => draft[key] !== baseline[key])
+  useProjectEditor(dirty, busy !== null)
   const set = (change: Partial<UpstreamDraft>) => setDraft(current => ({ ...current, ...change }))
   const formId = useId()
   async function run(kind: 'save' | 'remove' | 'sync', work: () => Promise<void>) {
@@ -831,17 +955,20 @@ function UpstreamForm({ project, view, changed }: { project: CodingProject; view
           A public repository can sync without one; pull requests need it.</small>
       </fieldset>
     </fieldset>
-    {error && <p className="error" role="alert">{error}</p>}
+    {error && <p className="error" ref={reveal} role="alert">{error}</p>}
     {view.lastFetch && <p className="muted dialog-note">Last sync <time dateTime={view.lastFetch.at}>{formatDateTime(view.lastFetch.at)}</time>
       {view.lastFetch.status ? ` · ${view.lastFetch.status.replaceAll('_', ' ')}` : ''}{view.lastFetch.error ? ` · ${view.lastFetch.error}` : ''}</p>}
     {sync && <p className={sync.status === 'diverged' ? 'coding-notice danger compact' : 'workspace-success'} role="status">{sync.message}</p>}
+    {view.configured && dirty && <p className="muted dialog-note" role="status">Save your changes or reset the form before syncing or removing the upstream.</p>}
     {view.configured && <p className="muted dialog-note">Remove upstream also deletes the saved token and every branch record. Pull requests stay on GitHub.</p>}
     <div className="dialog-actions">
       <button className="primary-button" disabled={busy !== null} type="submit">
         {busy === 'save' ? 'Verifying with GitHub…' : view.configured ? 'Save GitHub settings' : 'Connect repository'}</button>
-      {view.configured && <button className="secondary-button" disabled={busy !== null} onClick={syncNow} type="button">
+      {dirty && <button className="secondary-button" disabled={busy !== null} onClick={() => { setDraft(baseline); setError(null) }}
+        type="button">Reset GitHub form</button>}
+      {view.configured && <button className="secondary-button" disabled={busy !== null || dirty} onClick={syncNow} type="button">
         <Icon name="refresh" />{busy === 'sync' ? 'Syncing…' : 'Sync from GitHub now'}</button>}
-      {view.configured && <ConfirmButton className="danger-button" confirmLabel="Confirm remove" disabled={busy !== null}
+      {view.configured && <ConfirmButton className="danger-button" confirmLabel="Confirm remove" disabled={busy !== null || dirty}
         message="Removes the repository settings, the saved token and every branch record. Pull requests stay on GitHub."
         onConfirm={remove}>Remove upstream</ConfirmButton>}
     </div>
@@ -856,38 +983,44 @@ function StorageSettings({ project, draft, setDraft, saving, saved, observed }: 
   saved: (project: CodingProject) => void
   observed: (location: StorageLocation) => void
 }) {
-  const [report, setReport] = useState<Loadable<StorageReport>>({ status: 'loading' })
+  const [value, setReport] = useState<StorageReport | null>(null)
   /** `check` re-probes the share (Check now), `measure` also schedules a measurement (Measure now), null only reads. */
   const [refresh, setRefresh] = useState<{ attempt: number; kind: 'check' | 'measure' | null }>({ attempt: 0, kind: null })
   /** A read that re-probes the share is in flight. */
   const [probing, setProbing] = useState(false)
+  const [refreshError, setRefreshError] = useState<string | null>(null)
   const observedRef = useRef(observed)
   observedRef.current = observed
   useEffect(() => {
     const controller = new AbortController()
-    setReport(current => current.status === 'loaded' ? current : { status: 'loading' })
     setProbing(refresh.kind !== null)
+    setRefreshError(null)
     api<unknown>(codingPaths.storage(project.id, refresh.kind), { signal: controller.signal })
       .then(value => {
+        if (controller.signal.aborted) return
         const decoded = decodeStorageReport(value)
-        setReport({ status: 'loaded', value: decoded })
+        setReport(decoded)
         observedRef.current(decoded.location)
       })
-      .catch(failure => { if (!controller.signal.aborted) setReport({ status: 'failed', error: failureText(failure, 'Storage could not be read.') }) })
+      .catch(failure => {
+        if (controller.signal.aborted) return
+        // A failed refresh must not tear down an open credential form.
+        setRefreshError(failureText(failure, 'Storage could not be read.'))
+      })
       .finally(() => { if (!controller.signal.aborted) setProbing(false) })
     return () => controller.abort()
   }, [project.id, refresh])
-  const value = report.status === 'loaded' ? report.value : null
   const usage = value ? storageUsage(value) : null
   const measurement = value?.measurement ?? null
   const reread = (kind: 'check' | 'measure' | null) => setRefresh(current => ({ attempt: current.attempt + 1, kind }))
-  return <div className="dialog-form plain storage-settings">
+  // Both the quota and the SMB credential update the project at the same revision.
+  return <fieldset className="dialog-form plain storage-settings" disabled={saving}>
     {project.storageKind === 'local'
       ? <div className="dialog-facts"><p><Icon name="folder" /><span>Location: {storageKindLabel.local} (the existing workspace volume).</span></p></div>
       : value && <ShareLocation checking={probing} check={() => reread('check')}
         location={value.location} project={project} reread={() => reread(null)} saved={saved} />}
-    {report.status === 'loading' && <p className="muted" role="status">Reading storage…</p>}
-    {report.status === 'failed' && <PaneError message={report.error} retry={() => reread(null)} />}
+    {refreshError ? <PaneError message={value ? `Showing the previous storage report. ${refreshError}` : refreshError} retry={() => reread(null)} />
+      : !value && <p className="muted" role="status">Reading storage…</p>}
     {value && <>
       <h3 className="storage-subheading">Usage</h3>
       {usage?.usedBytes !== null && usage && <div className={`quota-meter${usage.overQuota ? ' over' : usage.ratio !== null && usage.ratio > 0.8 ? ' near' : ''}`}>
@@ -916,14 +1049,14 @@ function StorageSettings({ project, draft, setDraft, saving, saved, observed }: 
         : 'Not measured yet.'}{value.refreshRequested ? ' A new measurement is scheduled; refresh in a moment.' : ''}
         {project.storageKind !== 'local' && ' The share’s free space is the file server’s; Harness does not read it.'}</p>
       <div className="dialog-actions">
-        <button className="secondary-button" onClick={() => reread('measure')} type="button"><Icon name="refresh" />Measure now</button>
-        <button className="ghost-button" onClick={() => reread(null)} type="button">Refresh</button>
+        <button className="secondary-button" disabled={probing} onClick={() => reread('measure')} type="button"><Icon name="refresh" />Measure now</button>
+        <button className="ghost-button" disabled={probing} onClick={() => reread(null)} type="button">Refresh</button>
       </div>
     </>}
     <label>Soft quota (GiB)
-      <input disabled={saving} inputMode="decimal" onChange={event => setDraft({ ...draft, softQuotaGiB: event.target.value })} value={draft.softQuotaGiB} /></label>
+      <input inputMode="decimal" onChange={event => setDraft({ ...draft, softQuotaGiB: event.target.value })} value={draft.softQuotaGiB} /></label>
     <small>A warning threshold for history, worktrees and caches together; Harness never deletes work to stay under it.</small>
-  </div>
+  </fieldset>
 }
 
 /**
@@ -947,7 +1080,7 @@ function ShareLocation({ project, location, check, checking, reread, saved }: {
     <div className="share-location-header">
       <h3 className="storage-subheading" id={`${project.id}-share`}>{storageKindLabel[location.kind]}</h3>
       <span className={`tone-badge tone-${state.tone}`}>{state.label}</span>
-      <button className="secondary-button" onClick={check} type="button"><Icon name="refresh" />{checking ? 'Checking…' : 'Check now'}</button>
+      <button className="secondary-button" disabled={checking} onClick={check} type="button"><Icon name="refresh" />{checking ? 'Checking…' : 'Check now'}</button>
     </div>
     <p className="muted share-state" role="status">{location.state === 'online'
       ? <>The share answers{location.probeMilliseconds !== null ? ` (probe ${location.probeMilliseconds} ms)` : ''}.</>
@@ -988,6 +1121,8 @@ function ShareCredential({ project, credential, offline, reread, saved }: {
   const [error, setError] = useState<{ field: StorageField | null; message: string } | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [submitted, setSubmitted] = useState(false)
+  useProjectEditor(draft !== null && (draft.password !== '' || draft.username !== (credential.username ?? '')
+    || draft.domain !== (credential.domain ?? '')), busy)
   const errors = draft ? credentialDraftErrors(draft) : {}
   const shown = (field: StorageField) => error?.field === field ? error.message : submitted ? errors[field] : undefined
   const begin = () => { setDraft({ username: credential.username ?? '', password: '', domain: credential.domain ?? '' }); setNotice(null); setError(null); setSubmitted(false) }
@@ -997,7 +1132,12 @@ function ShareCredential({ project, credential, offline, reread, saved }: {
     setSubmitted(true)
     setError(null)
     let storageCredential: ReturnType<typeof storageCredentialBody>
-    try { storageCredential = storageCredentialBody(draft) } catch { return }
+    try { storageCredential = storageCredentialBody(draft) } catch (failure) {
+      if (failure instanceof StorageDraftError) {
+        event.currentTarget.querySelector<HTMLElement>(`[data-storage-field="${failure.field}"]`)?.focus()
+      } else setError({ field: null, message: failureText(failure, 'Check the credential.') })
+      return
+    }
     setBusy(true)
     try {
       const body = { ...projectUpdateBody(projectSettingsDraft(project), project), storageCredential }

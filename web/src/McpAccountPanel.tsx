@@ -2,6 +2,7 @@
 // each MCP server an Administrator set to per-account credentials. Every role has it; it shows only this account's
 // state and never a server's address. Values are write-only.
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { latestRequestGuard } from './appState.ts'
 import { ApiError, api, failureText, jsonRequest } from './appApi.ts'
 import { ConfirmButton, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { CredentialHeaderRows } from './CredentialFields.tsx'
@@ -31,12 +32,30 @@ export function McpAccountPanel({ request = api }: { request?: typeof api }) {
   const [servers, setServers] = useState<McpAccountServer[] | null>(null)
   const [error, setError] = useState<string | null>(null)
   const lifetime = useRef<AbortController | null>(null)
+  const generation = useRef(0)
+  const updatedDuringRead = useRef<Set<string> | null>(null)
   const load = useCallback(async (signal: AbortSignal) => {
+    const isCurrent = latestRequestGuard(generation, signal)
+    const updated = new Set<string>()
+    updatedDuringRead.current = updated
     try {
       const next = readMcpAccountServerList(await request<unknown>(mcpPaths.accountCredentials, { signal }))
-      if (!signal.aborted) { setServers(next); setError(null) }
+      if (!isCurrent()) return
+      // Preserve only the rows changed after this read began. Another server's
+      // removal or completed sign-in still has to reach the panel.
+      setServers(current => {
+        if (!current || !updated.size) return next
+        const newer = new Map(current.filter(row => updated.has(row.serverId)).map(row => [row.serverId, row]))
+        return next.map(row => {
+          const saved = newer.get(row.serverId)
+          return saved && saved.revision >= row.revision ? saved : row
+        })
+      })
+      setError(null)
     } catch (failure) {
-      if (!signal.aborted) setError(failureText(failure, 'Your MCP servers could not be read.'))
+      if (isCurrent()) setError(failureText(failure, 'Your MCP servers could not be read.'))
+    } finally {
+      if (updatedDuringRead.current === updated) updatedDuringRead.current = null
     }
   }, [request])
   useEffect(() => {
@@ -45,7 +64,11 @@ export function McpAccountPanel({ request = api }: { request?: typeof api }) {
     void load(controller.signal)
     return () => controller.abort()
   }, [load])
-  const adopt = (server: McpAccountServer) => setServers(current => current?.map(item => item.serverId === server.serverId ? server : item) ?? current)
+  const adopt = (server: McpAccountServer) => {
+    // A poll started before a save or cancellation must not reinstate the old status.
+    updatedDuringRead.current?.add(server.serverId)
+    setServers(current => current?.map(item => item.serverId === server.serverId && item.revision <= server.revision ? server : item) ?? current)
+  }
   // A sign-in finishes in another tab: the list is read again while one waits.
   const waiting = servers?.some(server => server.oauth?.pendingFlow) ?? false
   useEffect(() => {
@@ -82,29 +105,44 @@ function McpAccountServerRow({ server, request, onChanged, onReload }: {
   const [token, setToken] = useState('')
   const [headers, setHeaders] = useState<CredentialHeaderDraft[]>(emptyCredentialHeaders)
   const [fieldError, setFieldError] = useState<string | null>(null)
-  const [authorizationUrl, setAuthorizationUrl] = useState<string | null>(null)
+  const [authorization, setAuthorization] = useState<{ url: string; flowId: string | null } | null>(null)
   const [pasting, setPasting] = useState(false)
   const [pasted, setPasted] = useState('')
   // A typed token, header or pasted address is asked about before another panel or view replaces this one.
-  useReportUnsavedChanges(`mcp-credential:${server.serverId}`, token !== '' || pasted.trim() !== '' || headers.some(header => header.name.trim() !== '' || header.value !== ''))
+  const enteredCredential = token !== '' || headers.some(header => header.name.trim() !== '' || header.value !== '')
+  useReportUnsavedChanges(`mcp-credential:${server.serverId}`, enteredCredential || pasted.trim() !== '')
   const state = mcpAccountState(server)
   const configured = server.credential.configured
   const pending = server.oauth?.pendingFlow ?? null
+  const authorizationUrl = authorization?.flowId === pending?.flowId ? authorization?.url : null
+  // Another server's OAuth poll can also report a change to this server. Never
+  // submit a credential typed for the old configuration against the new revision.
+  const [revision, setRevision] = useState(server.revision)
+  if (revision !== server.revision) {
+    setRevision(server.revision)
+    setEditing(false)
+    setFieldError(null)
+    if (enteredCredential) {
+      setToken(''); setHeaders(emptyCredentialHeaders())
+      setNotice({ text: `The settings for ${server.name} changed. Check the server and enter your credential again.`, failed: true })
+    }
+  }
   // A sign-in that was waiting and no longer is has finished, one way or the other.
-  const wasPending = useRef(false)
+  const previousFlow = useRef<string | null>(null)
   // Set when this account cancelled the waiting sign-in itself: that is said as such, not as a failure.
   const cancelled = useRef(false)
   useEffect(() => {
-    if (wasPending.current && !pending) {
-      setPasting(false); setPasted(''); setFieldError(null); setAuthorizationUrl(null)
-      if (cancelled.current) cancelled.current = false
+    if (previousFlow.current && previousFlow.current !== pending?.flowId) {
+      setPasting(false); setPasted(''); setFieldError(null); setAuthorization(null)
+      if (pending) setNotice({ text: 'A new sign-in has started. Use the address from that sign-in.', failed: false })
+      else if (cancelled.current) cancelled.current = false
       else setNotice(configured ? { text: `Signed in to ${server.name}.`, failed: false }
         : { text: `The sign-in to ${server.name} did not finish${server.lastError ? `: ${server.lastError}` : '.'}`, failed: true })
     }
-    wasPending.current = pending !== null
+    previousFlow.current = pending?.flowId ?? null
     // Only the pending state drives this.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pending !== null])
+  }, [pending?.flowId])
 
   async function run(action: () => Promise<void>, fallback: string, fieldSubmission = false) {
     setBusy(true); setNotice(null); setFieldError(null)
@@ -131,7 +169,7 @@ function McpAccountServerRow({ server, request, onChanged, onReload }: {
   }
   const remove = () => void run(async () => {
     await request<void>(mcpPaths.accountCredential(server.serverId), { method: 'DELETE' })
-    setAuthorizationUrl(null); setPasting(false)
+    setAuthorization(null); setPasting(false)
     setNotice({ text: `Your ${noun(server)} for ${server.name} was removed. Its tools are not offered to your agents until you ${server.authKind === 'oauth' ? 'sign in' : 'enter it'} again.`, failed: false })
     onReload()
   }, 'Your credential was not removed.')
@@ -142,7 +180,7 @@ function McpAccountServerRow({ server, request, onChanged, onReload }: {
     try {
       onChanged(readMcpAccountServerResult(await request<unknown>(mcpPaths.accountOAuthCancel(server.serverId), { method: 'POST' }), server.serverId))
     } catch (failure) { cancelled.current = false; throw failure }
-    setAuthorizationUrl(null); setPasting(false)
+    setAuthorization(null); setPasting(false)
     setNotice({ text: configured ? `The new sign-in to ${server.name} was cancelled. You are still signed in.`
       : `The sign-in to ${server.name} was cancelled.`, failed: false })
   }, 'The sign-in was not cancelled.')
@@ -154,7 +192,7 @@ function McpAccountServerRow({ server, request, onChanged, onReload }: {
       setNotice({ text: `Signed in to ${server.name}.`, failed: false })
       return
     }
-    setAuthorizationUrl(started.authorizationUrl)
+    setAuthorization({ url: started.authorizationUrl, flowId: started.flowId })
     openMcpBrowserPage(started.authorizationUrl)
   }, 'Sign-in could not start.')
   const complete = () => {

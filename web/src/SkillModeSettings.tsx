@@ -114,7 +114,7 @@ export function SkillModeSettings({ onContextChange, setting }: { onContextChang
   }, [])
 
   return <fieldset aria-busy={busy} className="settings-timeouts">
-    <legend>Dynamic skills</legend>
+    <legend id="runtime-skills">Dynamic skills</legend>
     <SkillModeControl mode={pendingMode ?? mode} disabled={busy} onChange={nextMode => void save(nextMode)} />
     {busy && <p role="status">{pendingMode === null ? 'Loading skill mode…' : 'Saving skill mode…'}</p>}
     {saved && <p role="status">Skill mode saved.</p>}

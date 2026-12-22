@@ -1,5 +1,5 @@
 // Spec 3.1: registered companions, adding a computer, and removing one.
-import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
 import { api, ApiError, failureText, jsonRequest } from './appApi.ts'
 import { latestRequestGuard } from './appState.ts'
 import {
@@ -60,6 +60,8 @@ import { useVoiceDevices, VoiceDevicesContent, VoiceDevicesRail, voicePaneTitle,
 import { formatDateTime } from './dateTime.ts'
 import { focusableByScript, keepFocusAfterDialog, keepFocusInSection, rememberFocus } from './focusRestore.ts'
 
+type DeviceSnapshot = DeviceList & { generation: number }
+
 type Pane = { kind: 'list' } | { kind: 'add' } | { kind: 'device'; id: string } | SshPane | VoicePane
 
 const isSshPane = (pane: Pane): pane is SshPane => pane.kind === 'ssh-keys' || pane.kind === 'ssh-add' || pane.kind === 'ssh-host'
@@ -80,7 +82,7 @@ export function DevicesView({ openHttpsSettings, openConversation, request = api
   openConversation?: (agentId: string, conversationId: string) => void
   request?: typeof api
 }) {
-  const [list, setList] = useState<DeviceList | null>(null)
+  const [list, setList] = useState<DeviceSnapshot | null>(null)
   const [support, setSupport] = useState<DeviceSupport | null>(null)
   const [listError, setListError] = useState<string | null>(null)
   const [supportError, setSupportError] = useState<string | null>(null)
@@ -88,17 +90,23 @@ export function DevicesView({ openHttpsSettings, openConversation, request = api
   const [pane, setPaneNow] = useState<Pane>({ kind: 'list' })
   // Ask before another pane replaces a half-written device configuration.
   const formDirty = useRef(false)
-  const setFormDirty = useCallback((dirty: boolean) => { formDirty.current = dirty }, [])
+  // Asynchronous completions may update the inventory after navigation. Only the
+  // originating pane may clear its draft guard or move to a different pane.
+  const paneRef = useRef(pane)
+  useLayoutEffect(() => { paneRef.current = pane }, [pane])
+  const setFormDirty = useCallback((dirty: boolean) => {
+    if (paneRef.current === pane) formDirty.current = dirty
+  }, [pane])
   const { confirmDiscard, dialog: discardDialog, dismiss: dismissDiscard } = useDiscardConfirmation()
   // Leaving Devices unmounts the form: the shell asks the same question as a pane switch does, in place of one still open.
   useLeaveGuard(() => formDirty.current, dismissDiscard)
   const setPane = (next: Pane) => {
+    if (paneRef.current !== pane) return
+    if (pane.kind === next.kind && (!('id' in pane) || ('id' in next && pane.id === next.id))) return
     if (formDirty.current) keepFocusAfterDialog()
     confirmDiscard(formDirty.current, () => { formDirty.current = false; setPaneNow(next) })
   }
   const [removing, setRemoving] = useState<string | null>(null)
-  const paneRef = useRef(pane)
-  paneRef.current = pane
   const listGeneration = useRef(0)
   const supportGeneration = useRef(0)
   const ssh = useSshInventory(request)
@@ -110,7 +118,7 @@ export function DevicesView({ openHttpsSettings, openConversation, request = api
     try {
       const loaded = decodeDeviceList(await request<unknown>('/api/devices', signal ? { signal } : {}))
       if (!isCurrent()) return
-      setList(loaded)
+      setList({ ...loaded, generation: listGeneration.current })
       setListError(null)
     } catch (failure) {
       if (isCurrent()) setListError(failureText(failure, 'The device list could not be read.'))
@@ -136,7 +144,7 @@ export function DevicesView({ openHttpsSettings, openConversation, request = api
     return () => controller.abort()
   }, [loadList, loadSupport])
 
-  async function remove(id: string) {
+  async function remove(id: string, enrollmentId?: string) {
     // The removed device's controls go with it: focus then goes to the rail's All devices row, or, at phone width
     // where the rail is hidden, to the pane that now lists the devices.
     const restoreFocus = rememberFocus(() => {
@@ -146,7 +154,8 @@ export function DevicesView({ openHttpsSettings, openConversation, request = api
     setRemoving(id)
     setActionError(null)
     try {
-      await request<void>(`/api/devices/${encodeURIComponent(id)}`, { method: 'DELETE' })
+      const device = `/api/devices/${encodeURIComponent(id)}`
+      await request<void>(enrollmentId === undefined ? device : `${device}/enrollments/${encodeURIComponent(enrollmentId)}`, { method: 'DELETE' })
       setPaneNow((current) => current.kind === 'device' && current.id === id ? { kind: 'list' } : current)
     } catch (failure) {
       setActionError(failureText(failure, 'This could not be removed.'))
@@ -161,15 +170,34 @@ export function DevicesView({ openHttpsSettings, openConversation, request = api
   const shownDevice = pane.kind === 'device' ? devices.find((device) => device.id === pane.id) ?? null : null
   const now = Date.now()
   const sshPane = isSshPane(pane) ? pane : null
-  return <WorkspaceFrame
+  const showSetup = () => {
+    setPane({ kind: 'add' })
+    void loadSupport()
+  }
+  const setupUnavailable = support && (!support.available || support.targets.length === 0)
+  return <>{discardDialog}<WorkspaceFrame
+    feedback={!sshPane && !voicePane && (listError || supportError || actionError) && <>
+      {actionError && <div className="error workspace-feedback" role="alert">
+        <span>{actionError}</span>
+        <button type="button" onClick={keepFocusInSection(async () => setActionError(null))}>Dismiss</button>
+      </div>}
+      {listError && <div className="error workspace-feedback" role="alert">
+        <span>{listError}</span>
+        <button onClick={keepFocusInSection(loadList)} type="button">Retry device list</button>
+      </div>}
+      {supportError && <div className="error workspace-feedback" role="alert">
+        <span>{supportError}</span>
+        <button onClick={keepFocusInSection(loadSupport)} type="button">Retry setup check</button>
+      </div>}
+    </>}
     labelledBy="devices-title"
     railLabel="Devices"
     view="devices"
     rail={<WorkspaceRail label="Devices">
       <WorkspaceHeader actions={<CountBadge count={devices.length} label={`${devices.length} ${devices.length === 1 ? 'device' : 'devices'}`} />} eyebrow="Companions" title="Devices" titleId="devices-title" />
-      <button aria-current={pane.kind === 'add' ? 'true' : undefined} className="rail-action" onClick={() => { setPane({ kind: 'add' }); void loadSupport() }} type="button">
+      <button aria-current={pane.kind === 'add' ? 'true' : undefined} className="rail-action" onClick={showSetup} type="button">
         <span aria-hidden="true" className="rail-action-icon"><Icon name="plus" /></span>
-        <span><strong>Add device</strong><small>Installer or registration file</small></span>
+        <span><strong>Add device</strong><small>{setupUnavailable ? 'Setup unavailable · View details' : 'Installer or registration file'}</small></span>
         <span aria-hidden="true" className="row-arrow">›</span>
       </button>
       <div className={workspaceClasses.list}>
@@ -189,38 +217,50 @@ export function DevicesView({ openHttpsSettings, openConversation, request = api
         eyebrow={sshPane ? 'SSH' : voicePane ? 'Voice' : 'Devices'}
         title={sshPane ? sshPaneTitle(sshPane, ssh.inventory) : voicePane ? voicePaneTitle(voicePane, voice.devices) : pane.kind === 'add' ? 'Add device' : shownDevice ? deviceDisplayName(shownDevice) : 'All devices'}
         titleId="devices-content-title"
-        meta={pane.kind === 'list' ? 'Computers running the Harness companion. Select a device name for details.' : pane.kind === 'ssh-keys' ? 'Keys Harness signs in to your SSH hosts with.' : undefined}
+        meta={pane.kind === 'list' ? devices.length ? 'Computers running the Harness companion. Select a device name for details.' : 'Computers running the Harness companion.' : pane.kind === 'ssh-keys' ? 'Keys Harness signs in to your SSH hosts with.' : undefined}
       />
       <WorkspaceBody className="settings-body devices-body">
         {sshPane && <SshContent pane={sshPane} request={request} select={setPane} setDirty={setFormDirty} state={ssh} />}
         {voicePane && <VoiceDevicesContent key={voicePane.kind === 'voice-device' ? voicePane.id : voicePane.kind}
           openConversation={openConversation} pane={voicePane} request={request}
           saved={(next) => setPaneNow((current) => current === voicePane ? next : current)}
-          select={setPane} setDirty={(dirty) => { if (paneRef.current === voicePane) setFormDirty(dirty) }} state={voice} />}
-        {!sshPane && !voicePane && listError && <div className="error" role="alert"><span>{listError}</span><button onClick={keepFocusInSection(loadList)} type="button">Retry</button></div>}
-        {!sshPane && !voicePane && supportError && <div className="error" role="alert"><span>{supportError}</span><button onClick={keepFocusInSection(loadSupport)} type="button">Retry</button></div>}
-        {!sshPane && !voicePane && actionError && <p className="error" role="alert">{actionError}</p>}
+          select={setPane} setDirty={setFormDirty} state={voice} />}
         {pane.kind === 'list' && <>
           <UnavailableNotice openHttpsSettings={openHttpsSettings} support={support} />
-          {(list !== null || !listError) && <DeviceTable devices={devices} loaded={list !== null} now={now} openDevice={(id) => setPane({ kind: 'device', id })} remove={(id) => void remove(id)} removing={removing} support={support} />}
+          {!list && !listError && <p className="muted" role="status">Loading devices…</p>}
+          {list && devices.length === 0 && <>
+            {support?.available && !support.targets.length && <p className="muted" role="status">{support.payloadProblem || 'This Harness carries no companion packages.'}</p>}
+            <WorkspaceEmptyState headingLevel="h3"
+              title={support?.available && support.targets.length ? 'No devices registered' : 'Other connections'}
+              description={support?.available && support.targets.length
+                ? 'Install the companion to run tools on a computer. SSH hosts and voice satellites work separately.'
+                : 'SSH hosts and voice satellites do not need a companion.'}>
+              <div className="devices-empty-actions">
+                {support?.available && support.targets.length > 0 && <button type="button" onClick={showSetup}>Add device</button>}
+                <button className="secondary-button" type="button" onClick={() => setPane({ kind: 'ssh-keys' })}>Manage SSH keys</button>
+                <button className="secondary-button" type="button" onClick={() => setPane({ kind: 'voice-list' })}>Manage voice satellites</button>
+              </div>
+            </WorkspaceEmptyState>
+          </>}
+          {devices.length > 0 && <DeviceTable devices={devices} now={now} openDevice={(id) => setPane({ kind: 'device', id })} remove={(id) => void remove(id)} removing={removing} support={support} />}
         </>}
         {pane.kind === 'device' && (shownDevice
-          ? <DeviceDetails device={shownDevice} now={now} openConversation={openConversation} remove={(id) => void remove(id)} removing={removing} request={request} support={support} />
+          ? <DeviceDetails key={shownDevice.id} device={shownDevice} now={now} openConversation={openConversation} remove={(id) => void remove(id)} removing={removing} request={request} support={support} />
           : list && <WorkspaceEmptyState description="It was removed. Choose another from the list." title="Device not found" />)}
         {pane.kind === 'add' && <AddDevice
           now={now}
           openHttpsSettings={openHttpsSettings}
-          pending={list?.pending ?? []}
-          refresh={() => { void loadList(); void loadSupport() }}
-          remove={(id) => void remove(id)}
+          list={list}
+          listError={listError}
+          refresh={() => { void loadList(); void loadSupport(); return listGeneration.current }}
+          discardSetup={(setup) => void remove(setup.deviceId, setup.enrollmentId)}
           removing={removing}
           request={request}
           support={support}
         />}
       </WorkspaceBody>
     </WorkspaceContent>
-    {discardDialog}
-  </WorkspaceFrame>
+  </WorkspaceFrame></>
 }
 
 function UnavailableNotice({ support, openHttpsSettings }: { support: DeviceSupport | null; openHttpsSettings: (() => void) | null }) {
@@ -238,17 +278,14 @@ function UnavailableNotice({ support, openHttpsSettings }: { support: DeviceSupp
   </section>
 }
 
-function DeviceTable({ devices, loaded, now, support, openDevice, remove, removing }: {
+function DeviceTable({ devices, now, support, openDevice, remove, removing }: {
   devices: CompanionDevice[]
-  loaded: boolean
   now: number
   support: DeviceSupport | null
   openDevice: (id: string) => void
   remove: (id: string) => void
   removing: string | null
 }) {
-  if (!loaded) return <p className="muted" role="status">Loading devices…</p>
-  if (devices.length === 0) return <WorkspaceEmptyState description="Choose Add device to install the companion on a computer." headingLevel="h3" title="No devices registered" />
   return <table className="devices-table">
     <caption className="visually-hidden">Registered devices</caption>
     <thead><tr><th scope="col">Device</th><th scope="col">Platform</th><th scope="col">Status</th><th scope="col">Last seen</th><th scope="col">Registered</th><th scope="col">Companion</th><th scope="col"><span className="visually-hidden">Actions</span></th></tr></thead>
@@ -318,7 +355,7 @@ function DeviceDetails({ device, now, support, remove, removing, request, openCo
         <div><dt>Platform</dt><dd>{platformLabel(device.platform, device.architecture)}{device.osVersion ? ` · ${device.osVersion}` : ''}</dd></div>
         <div><dt>Registered</dt><dd>{when(device.registeredAt)}</dd></div>
         <div><dt>Companion</dt><dd>{updateLabel(device)}</dd></div>
-        <div><dt>Agent</dt><dd>{device.agentStopped ? 'Stopped by a person on that computer' : 'Accepting work'}</dd></div>
+        <div><dt>Agent</dt><dd>{device.agentStopped ? 'Stopped by a person on that computer' : device.online ? 'Accepting work' : 'Offline'}</dd></div>
         <div><dt>Desktop</dt><dd>{device.desktop ? `${device.desktop.ready ? 'Ready' : 'Not ready'}${device.desktop.backend ? ` · ${device.desktop.backend}` : ''}${device.desktop.reason ? ` · ${device.desktop.reason}` : ''}` : 'Reported while online'}</dd></div>
         <div><dt>Capabilities</dt><dd>{device.capabilities.length > 0 ? device.capabilities.join(', ') : 'Reported while online'}</dd></div>
       </dl>
@@ -486,7 +523,7 @@ function ApprovedFolders({ device, request }: { device: CompanionDevice; request
       <label htmlFor={`${id}-path`}>Add a folder</label>
       <div className="approved-folder-row">
         <input aria-describedby={fieldError ? `${errorId} ${helpId}` : helpId} aria-invalid={fieldError ? true : undefined} autoCapitalize="none"
-          autoComplete="off" disabled={os === null} id={`${id}-path`} onChange={(event) => { setDraft(event.target.value); setFieldError(null) }}
+          autoComplete="off" disabled={os === null} readOnly={saving} id={`${id}-path`} onChange={(event) => { setDraft(event.target.value); setFieldError(null) }}
           placeholder={os ? folderExample(os) : undefined} ref={field} spellCheck={false} value={draft} />
         <button disabled={saving || os === null} type="submit">{saving ? 'Saving…' : 'Add folder'}</button>
       </div>
@@ -508,23 +545,26 @@ function RootFingerprints({ support }: { support: DeviceSupport }) {
   </ul>
 }
 
-function AddDevice({ support, pending, now, request, refresh, remove, removing, openHttpsSettings }: {
+function AddDevice({ support, list, listError, now, request, refresh, discardSetup, removing, openHttpsSettings }: {
   support: DeviceSupport | null
-  pending: PendingSetup[]
+  list: DeviceSnapshot | null
+  listError: string | null
   now: number
   request: typeof api
-  refresh: () => void
-  remove: (id: string) => void
+  refresh: () => number
+  discardSetup: (setup: PendingSetup) => void
   removing: string | null
   openHttpsSettings: (() => void) | null
 }) {
   const [targetChoice, setTargetChoice] = useState<string | null>(null)
   const [creating, setCreating] = useState<'installer' | 'registration' | null>(null)
   const [createError, setCreateError] = useState<string | null>(null)
-  const [created, setCreated] = useState<CreatedSetup | null>(null)
+  const [created, setCreated] = useState<(CreatedSetup & { generation: number }) | null>(null)
   const createdPanel = useRef<HTMLDivElement>(null)
   // It appears below the platform table, out of sight on a phone.
-  useEffect(() => { if (created) createdPanel.current?.scrollIntoView({ block: 'start', behavior: 'smooth' }) }, [created])
+  useEffect(() => {
+    if (created && document.activeElement === document.body) createdPanel.current?.focus()
+  }, [created])
   if (!support) return <p className="muted" role="status">Loading device support…</p>
   const target = support.targets.find((item) => targetKey(item) === targetChoice) ?? support.targets[0] ?? null
 
@@ -535,17 +575,24 @@ function AddDevice({ support, pending, now, request, refresh, remove, removing, 
     setCreateError(null)
     try {
       const value = await request<unknown>('/api/devices/enrollments', jsonRequest({ platform: target.platform, architecture: target.architecture, delivery }))
-      setCreated(decodeCreatedSetup(value))
+      const setup = decodeCreatedSetup(value)
+      // A list read before this write cannot establish that a setup is gone.
+      setCreated({ ...setup, generation: refresh() })
     } catch (failure) {
       setCreateError(failureText(failure, 'The setup could not be created.'))
-    } finally {
-      setCreating(null)
       refresh()
       restoreFocus()
+    } finally {
+      setCreating(null)
     }
   }
 
   const canCreate = support.available && support.https && target !== null && creating === null
+  const pending = list?.pending ?? []
+  const verifying = created && (!list || list.generation < created.generation)
+  const discard = (setup: PendingSetup) => <ConfirmButton key={setup.enrollmentId} className="danger-button" confirmLabel="Confirm discard"
+    disabled={removing !== null} label={`Discard ${platformLabel(setup.platform, setup.architecture)} setup`}
+    message="Discard this setup? Files already downloaded from it stop working." onConfirm={() => discardSetup(setup)}>Discard</ConfirmButton>
   const createdPending = created ? pending.find((row) => row.enrollmentId === created.enrollmentId) ?? null : null
   const otherPending = pending.filter((row) => row.enrollmentId !== created?.enrollmentId)
   return <>
@@ -589,7 +636,7 @@ function AddDevice({ support, pending, now, request, refresh, remove, removing, 
             {support.targets.map((item) => {
               const key = targetKey(item)
               return <tr key={key}>
-                <td data-label="Platform"><label className="devices-target-choice"><input checked={target !== null && targetKey(target) === key} name="device-target" onChange={() => setTargetChoice(key)} type="radio" /><span>{platformLabel(item.platform, item.architecture)}</span></label></td>
+                <td data-label="Platform"><label className="devices-target-choice"><input checked={target !== null && targetKey(target) === key} name="device-target" disabled={creating !== null} onChange={() => setTargetChoice(key)} type="radio" /><span>{platformLabel(item.platform, item.architecture)}</span></label></td>
                 <td data-label="Minimum OS">{item.osMinimum ?? 'Not stated'}</td>
                 <td data-label="Desktops">{item.desktopBackends.join(', ') || 'Not stated'}</td>
                 <td data-label="Browsers">{item.browsers.join(', ') || 'Not stated'}</td>
@@ -603,10 +650,14 @@ function AddDevice({ support, pending, now, request, refresh, remove, removing, 
         <button disabled={!canCreate} onClick={() => void create('registration')} type="button">{creating === 'registration' ? 'Generating…' : 'Already installed? Download registration file'}</button>
       </div>
       <p className="muted">A registration file is imported from the companion’s Settings, or by a generic installer. Both options create the same kind of setup, and nothing is registered until the file is used.</p>
-      {support.https && target !== null && <p className="muted devices-generic-installer">Generic installer for {platformLabel(target.platform)}: <a download={target.genericInstallerFileName} href={sessionResourceUrl(target.genericInstallerPath)}>{target.genericInstallerFileName}</a>. It holds no secret and asks for a registration file when run. SHA-256 <code>{target.sha256}</code>.</p>}
+      {support.https && target !== null && <p className="muted devices-generic-installer devices-digest">Generic installer for {platformLabel(target.platform)}: <a download={target.genericInstallerFileName} href={sessionResourceUrl(target.genericInstallerPath)}>{target.genericInstallerFileName}</a>. It holds no secret and asks for a registration file when run. SHA-256 <code>{target.sha256}</code>.</p>}
     </section>
 
-    {created && <div ref={createdPanel}><CreatedSetupPanel created={created} now={now} pending={createdPending} support={support} /></div>}
+    {created && <div ref={createdPanel} tabIndex={-1}>
+      {verifying ? <p role="status">{listError ? 'Setup created. Retry the device list to check its status.' : 'Checking the new setup…'}</p>
+        : createdPending ? <CreatedSetupPanel created={created} now={now} pending={createdPending} support={support} discard={discard(createdPending)} />
+          : <p role="status">This setup is no longer waiting in the list. Check All devices for the registered computer.</p>}
+    </div>}
 
     {support.available && support.https && !created && support.roots.length > 0 && <section aria-labelledby="device-root-title" className={workspaceClasses.surface}>
       <WorkspaceSurfaceHeader description="Compare it from a computer or phone that already trusts Harness." title="Harness root" titleId="device-root-title" />
@@ -624,7 +675,7 @@ function AddDevice({ support, pending, now, request, refresh, remove, removing, 
           </span>
           <span className="devices-pending-actions">
             {support.https && setupIsUsable(setup, now) && <a className="button-link" download href={setupDownloadPath(setup)} title="A new download replaces the secret in the previous one, so its digest changes.">Download again</a>}
-            <ConfirmButton className="danger-button" confirmLabel="Confirm discard" disabled={removing !== null} label={`Discard ${platformLabel(setup.platform, setup.architecture)} setup`} message="Discard this setup? Files already downloaded from it stop working." onConfirm={() => remove(setup.deviceId)}>Discard</ConfirmButton>
+            {discard(setup)}
           </span>
         </li>)}
       </ul>
@@ -632,30 +683,30 @@ function AddDevice({ support, pending, now, request, refresh, remove, removing, 
   </>
 }
 
-function CreatedSetupPanel({ created, pending, now, support }: {
+function CreatedSetupPanel({ created, pending, now, support, discard }: {
+  discard: React.ReactNode
   created: CreatedSetup
-  pending: PendingSetup | null
+  pending: PendingSetup
   now: number
   support: DeviceSupport
 }) {
-  const fileName = pending?.setupFileName ?? created.fileName
+  const fileName = pending.setupFileName ?? created.fileName
   const installer = created.delivery === 'installer'
-  const usable = pending !== null && setupIsUsable(pending, now)
+  const usable = support.https && setupIsUsable(pending, now)
   return <section aria-labelledby="device-created-title" className={`${workspaceClasses.surface} devices-created`}>
     <WorkspaceSurfaceHeader
       description={`${platformLabel(created.platform, created.architecture)} · expires ${when(created.expiresAt)}`}
-      title={installer ? 'Your installer is ready' : 'Your registration file is ready'}
+      title={usable ? installer ? 'Your installer is ready' : 'Your registration file is ready' : 'Setup status'}
       titleId="device-created-title"
     />
-    {pending === null
-      ? <p className="workspace-success" role="status">This setup is no longer waiting: it was used or discarded. A device it registered appears under All devices.</p>
-      : <div className="form-actions">
-        {usable
-          ? <a className="button-link devices-download" download href={setupDownloadPath({ enrollmentId: created.enrollmentId, delivery: created.delivery })}>{pending.setupDownloadedAt ? 'Download again' : 'Download'}{fileName ? ` ${fileName}` : ''}</a>
-          : <span className="status-chip unavailable">{setupStateLabel(pending, now)}</span>}
-      </div>}
-    {pending !== null && !usable && pending.state !== 'redeeming' && !pending.bound && <p className="muted">Generate a new one above.</p>}
-    {pending?.setupDownloadedAt && usable && <p className="muted">Each download carries a fresh secret and replaces the previous one, so only the newest file works, and its digest is the one below.</p>}
+    <div className="form-actions">
+      {usable
+        ? <a className="button-link devices-download" download href={setupDownloadPath(pending)}>{pending.setupDownloadedAt ? 'Download again' : 'Download'}{fileName ? ` ${fileName}` : ''}</a>
+        : <span className="status-chip unavailable">{support.https ? setupStateLabel(pending, now) : 'HTTPS required'}</span>}
+      {discard}
+    </div>
+    {support.https && !usable && pending.state !== 'redeeming' && !pending.bound && <p className="muted">Generate a new one above.</p>}
+    {pending.setupDownloadedAt && usable && <p className="muted">Each download carries a fresh secret and replaces the previous one, so only the newest file works, and its digest is the one below.</p>}
     {installer && <>
       <h4>Run it</h4>
       {created.platform === 'windows'
@@ -668,7 +719,7 @@ function CreatedSetupPanel({ created, pending, now, support }: {
     <h4>Check what you downloaded</h4>
     <p>This download’s authenticity rests on your trusted LAN. It is not cryptographic proof: a machine able to intercept it could substitute the file. To reduce that risk, compare these from a computer or phone that already trusts Harness.</p>
     <dl className="https-certificate-details">
-      <div><dt>{installer ? 'Installer' : 'File'} SHA-256</dt><dd>{pending?.setupSha256 ? <code>{pending.setupSha256}</code> : pending ? 'Shown after the download starts.' : 'No longer available.'}</dd></div>
+      <div><dt>{installer ? 'Installer' : 'File'} SHA-256</dt><dd>{pending.setupSha256 ? <code>{pending.setupSha256}</code> : 'Shown after the download starts.'}</dd></div>
     </dl>
     <RootFingerprints support={support} />
   </section>

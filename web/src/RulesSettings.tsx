@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, failureText, jsonRequest } from './appApi.ts'
 import { ConfirmButton, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
+import { focusableByScript } from './focusRestore.ts'
 import { useReportUnsavedChanges } from './settingsDirty.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 import {
@@ -36,6 +37,8 @@ export function RulesSettings({ agents: givenAgents, request = api, projectFilte
   useReportUnsavedChanges('rules', editing !== null && JSON.stringify(draft) !== JSON.stringify(draftBaseline))
   const [formError, setFormError] = useState<string | null>(null)
   const [test, setTest] = useState<EvaluationDraft>({ subject: 'command', text: '', access: 'read', agentId: '' })
+  const testInputs = useRef({ command: '', path: '', tool: '' })
+  const testRequest = useRef<AbortController | null>(null)
   const [evaluation, setEvaluation] = useState<RuleEvaluation | null>(null)
   const [testError, setTestError] = useState<string | null>(null)
   const [testing, setTesting] = useState(false)
@@ -43,7 +46,21 @@ export function RulesSettings({ agents: givenAgents, request = api, projectFilte
   const [busyLabel, setBusyLabel] = useState('Loading rules…')
   const active = useRef<AbortController | null>(null)
 
+  function resetResult() {
+    testRequest.current?.abort()
+    testRequest.current = null
+    setTesting(false)
+    setTestError(null)
+    setEvaluation(null)
+  }
+
+  useEffect(() => {
+    resetResult()
+    return () => testRequest.current?.abort()
+  }, [projectFilter?.id])
+
   async function run<T>(work: (signal: AbortSignal) => Promise<T>, label = 'Saving rules…'): Promise<T | undefined> {
+    resetResult()
     active.current?.abort()
     const controller = new AbortController()
     active.current = controller
@@ -133,7 +150,6 @@ export function RulesSettings({ agents: givenAgents, request = api, projectFilte
     setError(null); setNotice(null)
     try {
       await run(signal => request<unknown>(`/api/rules/${rule.id}?expectedRevision=${rule.revision}`, { method: 'DELETE', signal }))
-      if (editing !== 'new' && editing?.id === rule.id) setEditing(null)
       setNotice(`Rule '${rule.pattern}' deleted.`)
       await load()
     } catch (failure) {
@@ -142,7 +158,8 @@ export function RulesSettings({ agents: givenAgents, request = api, projectFilte
   }
 
   async function evaluate() {
-    setTestError(null); setEvaluation(null)
+    if (busy || testing) return
+    resetResult()
     let body: ReturnType<typeof evaluationRequestBody>
     try {
       body = evaluationRequestBody(test, projectFilter?.id ?? null)
@@ -150,16 +167,23 @@ export function RulesSettings({ agents: givenAgents, request = api, projectFilte
       setTestError(failureText(failure, 'Check the test input.'))
       return
     }
+    const controller = new AbortController()
+    testRequest.current = controller
     setTesting(true)
     try {
-      setEvaluation(readRuleEvaluation(await request<unknown>('/api/rules/evaluate', jsonRequest(body))))
+      const result = await request<unknown>('/api/rules/evaluate', { ...jsonRequest(body), signal: controller.signal })
+      if (!controller.signal.aborted) setEvaluation(readRuleEvaluation(result))
     } catch (failure) {
-      setTestError(failureText(failure, 'The rules could not be evaluated.'))
+      if (!controller.signal.aborted) setTestError(failureText(failure, 'The rules could not be evaluated.'))
     } finally {
-      setTesting(false)
+      if (testRequest.current === controller) {
+        testRequest.current = null
+        setTesting(false)
+      }
     }
   }
 
+  const editingId = editing && editing !== 'new' ? editing.id : undefined
   const groups = (data ? groupRules(data.rules, agents, projects) : [])
     .filter(group => !projectFilter || group.scope === 'global' || group.key === `project:${projectFilter.id}`)
     .map(group => projectFilter && group.key === `project:${projectFilter.id}` ? { ...group, title: `Project: ${projectFilter.name}` } : group)
@@ -190,7 +214,8 @@ export function RulesSettings({ agents: givenAgents, request = api, projectFilte
     {!data && !busy && <button type="button" onClick={() => void load()}>Reload rules</button>}
     {data && <>
       <div className="settings-actions">
-        <button type="button" disabled={busy} onClick={() => openEditor('new')}>Add rule</button>
+        <button className="primary-button" type="button" disabled={busy || editing !== null} onClick={() => openEditor('new')}>Add rule</button>
+        <button type="button" onClick={() => focusableByScript(document.getElementById('rule-test-heading'))?.focus()}>Jump to rule test</button>
         <button type="button" disabled={busy} onClick={() => void load()}>Reload rules</button>
       </div>
       {editing !== null && <RuleEditor key={editing === 'new' ? 'new' : editing.id} agents={agents} scopes={ruleScopeChoices(data.canEditGlobal)} projects={projectFilter && !projects.some(project => project.id === projectFilter.id) ? [...projects, projectFilter] : projects} busy={busy} draft={draft} error={formError} isNew={editing === 'new'}
@@ -213,9 +238,9 @@ export function RulesSettings({ agents: givenAgents, request = api, projectFilte
             {rule.note && <p>{rule.note}</p>}
             {rule.validationError && <p className="error">This rule no longer applies: {rule.validationError}</p>}
             {canEditRule(rule, data.canEditGlobal) && <div className="settings-actions">
-              <button type="button" disabled={busy} onClick={() => openEditor(rule)}>Edit</button>
-              <button type="button" disabled={busy} onClick={() => void toggle(rule)}>{rule.enabled ? 'Disable' : 'Enable'}</button>
-              <ConfirmButton className="danger" confirmLabel="Confirm deletion" disabled={busy}
+              <button type="button" disabled={busy || editing !== null} onClick={() => openEditor(rule)}>Edit</button>
+              <button type="button" disabled={busy || editingId === rule.id} onClick={() => void toggle(rule)}>{rule.enabled ? 'Disable' : 'Enable'}</button>
+              <ConfirmButton className="danger" confirmLabel="Confirm deletion" disabled={busy || editingId === rule.id}
                 message={`Delete the ${rule.effect} rule '${rule.pattern}'?${rule.defaultKey ? ' Deleted defaults are not recreated.' : ''}`}
                 onConfirm={() => void remove(rule)}>Delete</ConfirmButton>
             </div>}
@@ -223,10 +248,15 @@ export function RulesSettings({ agents: givenAgents, request = api, projectFilte
         </ol>}
       </div>)}
       <form className="settings-form rule-test" onSubmit={event => { event.preventDefault(); void evaluate() }}>
-        <fieldset className="settings-timeouts" disabled={testing}>
-          <legend>Test a command, tool or path</legend>
+        <fieldset className="settings-timeouts" disabled={testing || busy} onChangeCapture={resetResult}>
+          <legend id="rule-test-heading">Test a command, tool or path</legend>
+          {editing && <small>Tests use saved rules. Save your changes first to include them.</small>}
           <label>Check
-            <select value={test.subject} onChange={event => setTest({ ...test, subject: event.target.value as EvaluationDraft['subject'] })}>
+            <select value={test.subject} onChange={event => {
+              const subject = event.target.value as EvaluationDraft['subject']
+              testInputs.current[test.subject] = test.text
+              setTest({ ...test, subject, text: testInputs.current[subject] })
+            }}>
               <option value="command">Shell command</option><option value="tool">Tool</option><option value="path">Path</option>
             </select></label>
           <label>As agent

@@ -168,6 +168,8 @@ test('Cancel is disabled while another job is being cancelled or settled', () =>
     interactiveSessions: [], selectedJobId: selected.id, detail: null, detailLoading: false, error: null, cancellingJobId,
     onToggle() {}, onSelect() {}, onCancel() {},
   }))
+  assert.match(render(null), /aria-label="Job details"/)
+  assert.match(render(null), /Back to jobs/)
   const cancel = (markup: string) => /<button[^>]*class="danger-button"[^>]*>[^<]*<\/button>/.exec(markup)?.[0] ?? ''
   assert.doesNotMatch(cancel(render(null)), /disabled/)
   assert.match(cancel(render('job-a')), /disabled=""[^>]*>Cancel</)

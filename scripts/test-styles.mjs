@@ -350,15 +350,34 @@ try {
         <div class="attachment-controls"><button type="button"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"></svg><span class="attach-label">Attach files</span></button><span>Up to 6 files, 25 MiB each, 150 MiB total.</span></div>
         <div class="queue-status"><span class="composer-status-text">Ready · Context unavailable</span><span class="provider-metrics-status">TTFT 3.2 s</span></div>
         <div class="composer-actions"><div class="composer-view-toggles"><label class="reasoning-expand-toggle"><input type="checkbox"> Expand Reasoning</label><label class="reasoning-expand-toggle"><input type="checkbox"> Show Injections</label></div>
-          <button class="manual-compaction" type="button">Clear context</button><button class="manual-compaction" type="button">Compact</button><button class="message-submit" type="submit">Send</button></div>
+          <button class="context-toggle" type="button">Context</button><div class="context-inline"><button class="manual-compaction" type="button">Clear context</button><button class="manual-compaction" type="button">Compact</button></div><button class="message-submit" type="submit">Send</button></div>
       </form></section></div></main></div>`)
   await check('phone chat keeps a usable transcript and a full-width composer status line', async () => {
     const layout = await chatPage.evaluate(() => {
       const form = document.querySelector('.message-form'), status = document.querySelector('.composer-status-text')
-      return { formFits: form.scrollWidth <= form.clientWidth + 1, statusWide: status.getBoundingClientRect().width > 150,
+      return { context: form.querySelector('.context-toggle').offsetWidth > 0 && form.querySelector('.context-inline').offsetWidth === 0,
+        formFits: form.scrollWidth <= form.clientWidth + 1, statusWide: status.getBoundingClientRect().width > 150,
         transcript: document.querySelector('.messages').getBoundingClientRect().height >= 150 }
     })
-    assert.deepEqual(layout, { formFits: true, statusWide: true, transcript: true })
+    assert.deepEqual(layout, { context: true, formFits: true, statusWide: true, transcript: true })
+  })
+  await check('typing focus stays inside the message field when forced colors remove the composer shadow', async () => {
+    const field = chatPage.locator('#message')
+    for (const forcedColors of ['none', 'active']) {
+      await chatPage.emulateMedia({ forcedColors })
+      await chatPage.locator('.attachment-controls button').focus()
+      await chatPage.keyboard.press('Shift+Tab')
+      const focus = await field.evaluate(element => {
+        const style = getComputedStyle(element)
+        return {
+          focused: element.matches(':focus-visible'),
+          ring: style.outlineStyle,
+          width: style.outlineWidth,
+          inside: parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset) <= 0,
+        }
+      })
+      assert.deepEqual(focus, { focused: true, ring: 'solid', width: '2px', inside: true })
+    }
   })
   await chatPage.close()
 } finally { await browser.close() }

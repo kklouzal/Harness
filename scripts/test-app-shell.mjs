@@ -143,17 +143,19 @@ function queueFixture(conversationId, activeRun) {
       const index = fixture.entries.findIndex((entry) => entry.id === entryId)
       if (entryId !== null && index < 0)
         return route.fulfill({ status: 404, json: { error: 'This queued message is no longer waiting: it was already sent, steered or deleted.', code: 'queue_entry_gone' } })
+      if (entryId !== null && new URL(request.url()).searchParams.get('expectedQueueVersion') !== fixture.entries[index].queueVersion)
+        return route.fulfill({ status: 409, json: { code: 'queue_entry_changed', error: 'The queued message changed.' } })
       if (request.method() === 'POST') {
         fixture.posts.push(body)
         let entry = fixture.entries.find((item) => item.requestId === body.requestId)
         if (!entry) {
-          entry = { id: uuid(900 + fixture.posts.length), requestId: body.requestId, runId: activeRun.id, content: body.content || 'Attached file(s) for review.',
+          entry = { id: uuid(900 + fixture.posts.length), queueVersion: 'a'.repeat(64), requestId: body.requestId, runId: activeRun.id, content: body.content || 'Attached file(s) for review.',
             attachments: (body.attachmentIds ?? []).map((id) => fixture.files.get(id)), createdAt: stamp(40 + fixture.posts.length) }
           fixture.entries = [...fixture.entries, entry]
         }
         await route.fulfill({ status: 202, json: { disposition: 'queued', entry } })
       } else if (request.method() === 'PUT') {
-        const entry = { ...fixture.entries[index], content: body.content }
+        const entry = { ...fixture.entries[index], content: body.content, queueVersion: 'b'.repeat(64) }
         fixture.entries = fixture.entries.map((item) => item.id === entryId ? entry : item)
         await route.fulfill({ status: 200, json: entry })
       } else {
@@ -426,7 +428,12 @@ try {
         if (/^attachments\/[^/]+$/.test(tail) && request.method() === 'DELETE' && state.queue) return route.fulfill({ status: 204 })
         if (tail === 'context-reset') return json({ status: 'reset' })
         if (tail === 'pending-wake') return json({ wake: state.pendingWake ?? null })
-        if (tail === `pending-wake/${state.pendingWake?.id}` && request.method() === 'DELETE') { state.cancelledWake = state.pendingWake.id; state.pendingWake = null; return route.fulfill({ status: 204 }) }
+        if (tail === `pending-wake/${state.pendingWake?.id}` && request.method() === 'DELETE') {
+          if (state.rejectWakeCancellation) return json({ error: 'Timer cancellation fixture rejected' }, 409)
+          state.cancelledWake = state.pendingWake.id
+          state.pendingWake = null
+          return route.fulfill({ status: 204 })
+        }
         if (tail === 'context-injections') {
           if (state.contextInjectionsFail) return json({ error: 'Controlled injection failure' }, 503)
           const page = state.contextInjections ?? { injections: [], inputSpans: [], nextSequence: null }
@@ -491,6 +498,7 @@ try {
       if (p === '/api/providers/provider-a' && request.method() === 'DELETE') return route.fulfill({ status: 204 })
       if (p === '/api/provider-plugins') return json(plugins ?? [{ type: 'codex', displayName: 'Codex', capabilities: 0, capabilityNames: [],
         supportedPurposes: ['chat'], configurationFields: [] }])
+      if (p === '/api/providers/provider-a/models' && state.catalogOffline) return json({ error: 'Catalog temporarily offline' }, 503)
       if (p === '/api/providers/provider-a/models') return json({ providerId: 'provider-a', providerType: 'codex', availability: 'available',
         error: null, models: (channels ? ['fixture-model', 'secondary-model'] : ['fixture-model']).map(id => ({ id, name: null, displayName: null, description: null, contextMaximum: 262144,
           supportedReasoningEfforts: null, defaultReasoningEffort: null, inputModalities: ['text'], isDefault: id === 'fixture-model' })) })
@@ -502,7 +510,7 @@ try {
       // A new installation: no provider is chosen for new conversations (Program.cs GET /api/provider/status).
       if (p === '/api/provider/status' && state.noChatProvider)
         return json({ error: 'No provider is set up for new conversations yet.', code: 'no_chat_provider' }, 503)
-      if (p === '/api/provider/status') return json({ provider: 'Fixture', model: 'fixture-model', status: 'reachable', contextMaximum: 262144,
+      if (p === '/api/provider/status') return json({ provider: 'Fixture', model: 'fixture-model', status: state.catalogOffline ? 'unavailable' : 'reachable', contextMaximum: 262144,
         contextCapabilityStatus: 'available', compatibilityStatus: 'compatible', reservedCompletionTokens: 4096, exactPromptCountingStatus: 'not_probed' })
       if (p === '/api/settings') return json({ reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600,
         interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, goalLedgerMaxTokens: 16384,
@@ -634,6 +642,16 @@ try {
       const badge = page.locator('[data-view="chat"] .workspace-rail .count-badge')
       assert.equal(await badge.locator('.visually-hidden').textContent(), '2 conversations')
       assert.equal(await badge.locator('[aria-hidden="true"]').textContent(), '2')
+    })
+
+    await check('speaker headings give each message a keyboard navigation point below the conversation title', async () => {
+      for (const role of ['assistant', 'user']) {
+        const article = page.locator(`article[data-role="${role}"]`).first()
+        const heading = article.getByRole('heading', { level: 3 }).first()
+        await heading.waitFor()
+        const name = (await heading.textContent()).trim()
+        assert.equal(await heading.getAttribute('aria-label'), `${name}, ${await article.locator('time').innerText()}`)
+      }
     })
 
     await check('historical run failures are rendered without live alert roles', async () => {
@@ -880,7 +898,7 @@ try {
       assert.ok(requested(/\/assets\/MemoryWikiPanel-/).length >= 1)
       await page.getByText('No Wiki pages yet.').waitFor()
       await page.getByRole('heading', { name: 'This agent has no Wiki pages yet' }).waitFor()
-      assert.equal(await page.getByRole('button', { name: 'Next topics' }).isDisabled(), true)
+      assert.equal(await page.getByRole('button', { name: /Previous topics|Next topics/ }).count(), 0, 'no paging for an empty directory')
       const directoryReads = requested(/memory-wiki\/directory/).length
       await page.getByRole('button', { name: 'Refresh pages', exact: true }).click()
       await page.waitForFunction(() => !document.querySelector('.wiki-topic-navigator[aria-busy="true"]'))
@@ -1020,7 +1038,12 @@ try {
       // (Help's chunk failed earlier in this session; Cron's is loaded.)
       // An in-page fragment (skip link target) is not a route and keeps the view.
       await page.locator('body').evaluate((body) => { body.tabIndex = -1; body.focus(); body.removeAttribute('tabindex') })
-      await page.keyboard.press('Tab'); await page.keyboard.press('Enter')
+      // The deferred view-change recovery must respect this newer focus
+      // choice even if its frame arrives before Tab.
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0))))
+      await page.keyboard.press('Tab')
+      assert.equal(await page.evaluate(() => document.activeElement?.textContent), 'Skip to workspace')
+      await page.keyboard.press('Enter')
       // page.url() follows the browser's navigation events, which can arrive after the key press resolves: wait for them.
       await page.waitForURL((url) => url.hash === '#workspace')
       await page.goBack()
@@ -1034,7 +1057,7 @@ try {
   })
 
   sections.add(async () => {
-    const { context, page, state, requested } = await open()
+    const { context, page, state, requested, gate } = await open()
     await page.goto(origin)
     await page.waitForFunction((n) => document.querySelectorAll('[data-transcript-key]').length >= n, 6)
     await check('live snapshot reasoning text is shown without a read and survives a later listing', async () => {
@@ -1078,6 +1101,14 @@ try {
       await history.getByText('No paused goals.', { exact: true }).waitFor()
       const filtered = new URLSearchParams(requested(/\/goals\?/).at(-1).search)
       assert.deepEqual([filtered.get('state'), filtered.has('after'), filtered.has('runId')], ['paused', false, false])
+      const resumeGoals = gate(new RegExp(`/api/conversations/${alpha}/goals$`))
+      try {
+        await history.getByRole('combobox', { name: 'Show' }).selectOption('active')
+        await history.getByText('Showing the previous list (Paused).', { exact: true }).waitFor()
+        assert.equal(await history.getByText('No paused goals.', { exact: true }).isVisible(), true)
+        assert.equal(await history.getByText('No active goals.', { exact: true }).count(), 0)
+      } finally { resumeGoals() }
+      await history.getByText('g1: Ship the release', { exact: true }).waitFor()
     })
 
     await check('the interactive terminal library and stylesheet load only when a terminal is opened', async () => {
@@ -1097,6 +1128,34 @@ try {
     })
 
     await check('no page errors in the goal and terminal session', async () => assert.deepEqual(state.errors, []))
+    await context.close()
+  })
+
+  sections.add(async () => {
+    const { context, page, state, gate, requested } = await open()
+    state.pendingWake = { id: uuid(952), wakeAt: new Date(Date.now() + 3_600_000).toISOString(), reason: 'Waiting on a check' }
+    state.rejectWakeCancellation = true
+    await page.goto(origin)
+    await check('a rejected timer cancellation stays visible after refresh and only retries on request', async () => {
+      const cancel = page.locator('.pending-wake button')
+      const failure = page.getByRole('alert').filter({ hasText: 'Timer cancellation fixture rejected' })
+      const hold = gate(/\/pending-wake\//)
+      try {
+        await cancel.click()
+        await page.getByRole('button', { name: 'Cancelling…' }).waitFor()
+        assert.equal(await cancel.isDisabled(), true)
+      } finally { hold() }
+      await failure.waitFor()
+      await cancel.waitFor()
+      assert.equal(await failure.isVisible(), true)
+      assert.equal(requested(/\/pending-wake\//).length, 1)
+      state.rejectWakeCancellation = false
+      await cancel.click()
+      await cancel.waitFor({ state: 'detached' })
+      assert.equal(await failure.count(), 0)
+      assert.equal(state.cancelledWake, uuid(952))
+      assert.equal(requested(/\/pending-wake\//).length, 2)
+    })
     await context.close()
   })
 
@@ -2426,7 +2485,9 @@ try {
     await check('Skill Library opens without any agent', async () => {
       await page.getByRole('button', { name: 'Skill Library', exact: true }).click()
       await page.locator('[data-view="skill-library"]').waitFor()
-      // The Library opens on its Mine tab (the person's own skills).
+      // The frame renders before the effect that fetches the Mine tab.
+      // Wait for the list receipt rather than racing the request observer.
+      await page.getByText('You have not written any skills yet.', { exact: true }).waitFor()
       assert.ok(requested(/^\/api\/skills\?origin=user$/).length >= 1)
       assert.equal(requested(/^\/api\/agents\/.+/).length, 0)
       assert.deepEqual(state.errors, [])
@@ -2502,7 +2563,7 @@ try {
     await page.getByRole('heading', { name: 'Alpha conversation' }).waitFor()
     await page.locator('#message').fill('Keep Chat draft')
     await check('Channel Bindings sits between Skill Library and Settings and owns routing controls exclusively', async () => {
-      const labels = await page.locator('.primary-navigation button').allTextContents()
+      const labels = await page.locator('.primary-navigation button').allInnerTexts()
       assert.equal(labels[labels.indexOf('Skill Library') + 1], 'Channel Bindings')
       assert.equal(labels[labels.indexOf('Channel Bindings') + 1], 'Settings')
       await page.getByRole('button', { name: 'Settings', exact: true }).click()
@@ -2513,8 +2574,14 @@ try {
       assert.equal(await page.getByRole('button', { name: 'Add binding', exact: true }).count(), 0)
       assert.equal(await page.getByRole('button', { name: 'Bindings for Community bot', exact: true }).count(), 0)
       await page.getByLabel('Access token *', { exact: true }).fill('synthetic-secret')
+      await page.locator('.channel-account-card .provider-card-select[aria-current="true"]').click()
+      assert.equal(await page.getByRole('dialog').count(), 0)
+      await page.getByRole('button', { name: 'Channel Bindings', exact: true }).click()
+      await page.getByRole('button', { name: 'Keep editing' }).click()
+      assert.equal(await page.getByLabel('Access token *', { exact: true }).inputValue(), 'synthetic-secret')
       const authReads = channels.authReads
       await page.getByRole('button', { name: 'Channel Bindings', exact: true }).click()
+      await page.getByRole('dialog').getByRole('button', { name: 'Discard', exact: true }).click()
       await selectBinding('Text room')
       await page.getByRole('button', { name: 'Edit Text room', exact: true }).waitFor()
       // The channel is named as Cloak lists it (read once on opening, the stored name being old), never by its ID.
@@ -2629,12 +2696,19 @@ try {
       assert.equal(await directory.getByRole('button', { name: 'Select channel calendar', exact: true }).isDisabled(), true)
       await directory.getByLabel('Channel type', { exact: true }).selectOption('voice')
       await directory.getByRole('button', { name: 'Select channel lounge-voice', exact: true }).click()
+      const bindingName = page.getByLabel('Display name', { exact: true })
+      assert.equal(await bindingName.inputValue(), 'New room', 'a directory selection preserves a custom name')
+      await bindingName.fill('')
+      await directory.getByRole('button', { name: 'Select channel lounge-voice', exact: true }).click()
+      assert.equal(await bindingName.inputValue(), 'Native voice lounge')
       assert.equal(await page.getByLabel('Channel ID', { exact: true }).inputValue(), 'lounge-voice')
       assert.equal(await page.getByLabel('Channel format', { exact: true }).inputValue(), 'voice')
       await directory.getByLabel('Channel type', { exact: true }).selectOption('text')
       await directory.getByLabel('Filter channel names or IDs', { exact: true }).fill('Native new room')
       await directory.getByRole('button', { name: 'Select channel new-room', exact: true }).click()
       assert.equal(await page.getByLabel('Channel ID', { exact: true }).inputValue(), 'new-room')
+      assert.equal(await bindingName.inputValue(), 'Native new room', 'an automatic name follows the selected channel')
+      await bindingName.fill('New room')
       assert.equal(await page.getByLabel('Channel format', { exact: true }).inputValue(), 'text')
       const memberSearch = page.locator('.channel-binding-form .channel-member-search')
       await memberSearch.getByLabel('Member name prefix', { exact: true }).fill('Ali')
@@ -2710,7 +2784,24 @@ try {
       await model.waitFor()
       const savedModel = page.waitForResponse(response => response.request().method() === 'PUT'
         && new URL(response.url()).pathname === `/api/conversations/${alpha}/provider-selection`)
-      await model.selectOption('secondary-model'); await savedModel
+      const holdSelection = gate(/\/provider-selection$/)
+      const submissionCount = () => state.requests.filter(request => /\/(turns|edit-turn|queue)$/.test(request.path) && request.method === 'POST').length
+      const sentBefore = submissionCount()
+      const composer = page.locator('#message')
+      try {
+        await composer.fill('Keep this draft while changing models')
+        await model.selectOption('secondary-model')
+        await page.locator('#selection-pending').waitFor()
+        assert.equal(await page.locator('.message-submit').isDisabled(), true)
+        await composer.press('Enter')
+        assert.equal(await composer.inputValue(), 'Keep this draft while changing models')
+        assert.equal(submissionCount(), sentBefore)
+      } finally { holdSelection() }
+      await savedModel
+      await page.locator('#selection-pending').waitFor({ state: 'detached' })
+      assert.equal(await composer.inputValue(), 'Keep this draft while changing models')
+      assert.equal(submissionCount(), sentBefore)
+      await composer.fill('')
       // The select is controlled by the saved selection, which applies once the page has read the PUT
       // response (after waitForResponse resolves): wait for it rather than reading the pre-save value.
       await page.waitForFunction(() => document.querySelector('#conversation-model')?.value === 'secondary-model')
@@ -2946,9 +3037,9 @@ try {
         await page.getByRole('button', { name: /^Alpha agent/ }).click()
         await page.locator('#edit-agent-prompt').fill('Alpha editor draft')
         await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
-        const creation = page.locator('details.conversation-controls').filter({ hasText: 'New conversation' })
+        const creation = page.locator('details.conversation-controls:has(summary[aria-label="New conversation options"])')
         await creation.locator('summary').click()
-        const creationAgent = creation.getByRole('combobox', { name: 'Agent', exact: true })
+        const creationAgent = creation.getByRole('combobox', { name: 'Agent for this chat', exact: true })
         await creationAgent.selectOption(agentB)
         const saved = page.waitForResponse((response) => response.request().method() === 'PUT' && new URL(response.url()).pathname === `/api/agents/${agentB}`)
         release()
@@ -2971,6 +3062,13 @@ try {
       await page.getByRole('button', { name: /Create agent.*Define a new assistant/ }).click()
       await page.locator('#new-agent-name').fill('Gamma agent')
       await page.getByRole('form', { name: 'Create agent' }).getByRole('button', { name: 'Create agent', exact: true }).click()
+      // The previous scenario left a real unsaved Alpha draft. Creating
+      // Gamma must not destroy it or steal the editor.
+      const gamma = page.getByRole('button', { name: /^Gamma agent/ })
+      await gamma.waitFor()
+      assert.equal(await page.locator('#edit-agent-prompt').inputValue(), 'Alpha editor draft')
+      await gamma.click()
+      await page.getByRole('dialog', { name: 'Discard unsaved changes?' }).getByRole('button', { name: 'Discard', exact: true }).click()
       await page.waitForFunction(() => document.querySelector('#edit-agent-name')?.value === 'Gamma agent')
       await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
       assert.equal(await page.locator('#chat-agent').inputValue(), agentA)
@@ -3145,7 +3243,7 @@ try {
       await page.locator('#wiki-agent').selectOption(agentB)
       await article('Beta second').waitFor()
       assert.equal(requested(new RegExp(`/api/agents/${agentB}/memory-wiki/directory`)).length, betaReads + 1)
-      assert.equal(await page.getByRole('button', { name: 'Previous topics' }).isDisabled(), true, 'the old agent\'s position does not carry over')
+      assert.equal(await page.getByRole('button', { name: /Previous topics|Next topics/ }).count(), 0, 'the old agent\'s position does not carry over')
       state.wikiPaged.delete(agentA)
       await page.locator('#wiki-agent').selectOption(agentA)
       await article('Alpha').first().waitFor()
@@ -3210,8 +3308,18 @@ try {
   })
 
   sections.add(async () => {
-    const { context, page, state } = await open({ viewport: { width: 360, height: 800 } })
+    const { context, page, state } = await open({ viewport: { width: 360, height: 800 },
+      providers: [authenticationProvider('provider-a', 'Fixture provider', 'codex')] })
     await page.goto(origin)
+    await check('phone settings open at the first available field and Escape returns to the model control', async () => {
+      const toggle = page.getByRole('button', { name: /^Conversation settings/ })
+      await page.waitForFunction(() => document.querySelector('#conversation-provider:not(:disabled)'))
+      await toggle.click()
+      await page.getByRole('dialog', { name: 'Conversation settings' }).waitFor()
+      await page.waitForFunction(() => document.activeElement?.id === 'conversation-provider')
+      await page.keyboard.press('Escape')
+      assert.equal(await toggle.evaluate(element => document.activeElement === element), true)
+    })
     await check('phone Chat agent selector fits the rail and switches conversations', async () => {
       await page.waitForFunction((id) => document.querySelector('#chat-agent')?.value === id, agentA)
       // Phones open on the conversation; its back control reveals the conversation rail.
@@ -3310,7 +3418,7 @@ try {
   })
 
   sections.add(async () => {
-    const { context, page, state } = await open()
+    const { context, page, state } = await open({ providers: [authenticationProvider('provider-a', 'Fixture provider', 'codex')] })
     await page.goto(origin)
     const palette = page.getByRole('dialog', { name: 'Go to' })
     const search = palette.getByRole('combobox')
@@ -3322,7 +3430,7 @@ try {
       assert.equal(await search.evaluate((input) => input === document.activeElement), true, 'the search field takes focus')
       // Every view this role has is offered before anything is typed.
       assert.deepEqual(await palette.getByRole('group', { name: 'Views' }).getByRole('option').allTextContents(),
-        ['Chat', 'Cron', 'Agents', 'Devices', 'Memory Wiki', 'Skill Library', 'Channel Bindings', 'Settings', 'Usage', 'Account', 'Help'])
+        ['Chat', 'Cron', 'Agents', 'Devices', 'Memory Wiki', 'Skill Library', 'Channel Bindings', 'Settings', 'Usage', 'Account', 'Help', 'Coding'])
       await search.fill('schedule')
       assert.equal(await selected(), 'Cron')
       await search.fill('cron')
@@ -3345,6 +3453,7 @@ try {
       await box.fill('itin')
       const hit = results.locator('.conversation-search-message')
       await hit.waitFor()
+      assert.equal(await results.getByText('Results across all agents').isVisible(), true)
       assert.equal(await results.getByText('Titles', { exact: true }).count(), 0)
       assert.equal(await results.getByText('Messages', { exact: true }).count(), 1)
       assert.match(await hit.textContent(), /^Beta conversationBeta agent · reply · .*Here is the «itinerary» for Lisbon$/)
@@ -3354,6 +3463,20 @@ try {
       await hit.press('Escape')
       assert.equal(await box.inputValue(), '')
       assert.equal(await box.evaluate(input => document.activeElement === input), true)
+      const failTitle = /\/conversations\/search$/
+      state.abort.add(failTitle)
+      try {
+        await box.fill('itin')
+        await hit.waitFor()
+        await results.getByText(/Title search failed/).waitFor()
+      } finally { state.abort.delete(failTitle) }
+      await results.getByRole('button', { name: 'Retry search' }).click()
+      await hit.waitFor()
+      assert.equal(await results.getByRole('alert').count(), 0)
+      await box.press('Enter')
+      await page.getByRole('heading', { name: conversationTitle('Beta conversation') }).waitFor()
+      await page.locator('#chat-agent').selectOption(agentA)
+      await page.getByRole('heading', { name: conversationTitle('Alpha conversation') }).waitFor()
       // A word of a title: the title group; no message holds it.
       await box.fill('empty')
       await results.getByRole('button', { name: /^Empty conversation/ }).waitFor()
@@ -3369,6 +3492,21 @@ try {
       await page.locator('#chat-agent').selectOption(agentA)
       await page.getByRole('heading', { name: conversationTitle('Alpha conversation') }).waitFor()
       assert.deepEqual(state.errors, [])
+    })
+    await check('Go to can retry a failed remote title search without losing the query', async () => {
+      const failSearch = /\/conversations\/search$/
+      state.abort.add(failSearch)
+      await page.keyboard.press('Control+k')
+      try {
+        await search.fill('beta conv')
+        await palette.getByRole('button', { name: 'Retry search' }).waitFor()
+        assert.equal(await palette.getByText(/Nothing matches/).count(), 0)
+      } finally { state.abort.delete(failSearch) }
+      await palette.getByRole('button', { name: 'Retry search' }).click()
+      await palette.getByRole('option', { name: 'Beta conversation Beta agent' }).waitFor()
+      assert.equal(await search.inputValue(), 'beta conv')
+      assert.equal(await search.evaluate(el => el === document.activeElement), true)
+      await page.keyboard.press('Escape')
     })
     await check('Go to finds a conversation and an agent, and the arrow keys move the choice', async () => {
       const button = page.getByRole('banner').getByRole('button', { name: 'Go to', exact: true })
@@ -3560,7 +3698,7 @@ try {
       const frame = page.locator('.workspace-frame[data-view="settings"]')
       await frame.waitFor()
       const showRail = async () => {
-        if (await frame.getAttribute('data-pane') !== 'rail') await frame.locator(':scope > .workspace-pane-switch button').click()
+        if (await frame.getAttribute('data-pane') !== 'rail') await frame.locator(':scope > .workspace-pane-switch > button').click()
         await page.waitForFunction(() => document.querySelector('.workspace-frame[data-view="settings"]')?.getAttribute('data-pane') === 'rail')
       }
       await showRail()
@@ -3603,7 +3741,7 @@ try {
       assert.deepEqual({ ...typing, transcript: 0 }, { topbar: false, gear: true, paneSwitch: false, runtime: false, more: true, expanded: 'false', send: true, attach: true, transcript: 0 })
       // Out of sight, not out of reach: the box keeps its name, and the top bar, pane switch and Runtime stay in the accessibility tree.
       assert.equal(await page.getByRole('combobox', { name: 'New user message' }).count() + await page.getByRole('textbox', { name: 'New user message' }).count(), 1)
-      assert.equal(await page.locator('.workspace-frame[data-view="chat"] > .workspace-pane-switch button').isVisible(), true)
+      assert.equal(await page.locator('.workspace-frame[data-view="chat"] > .workspace-pane-switch > button').isVisible(), true)
       assert.equal(await page.locator('.topbar .palette-button').isVisible(), true)
       // More is in the Tab order beside the toggles it shows; activating it keeps focus in the composer.
       for (let index = 0; index < 4 && !await page.locator('.composer-more').evaluate((button) => button === document.activeElement); index++) await page.keyboard.press('Tab')
@@ -3634,6 +3772,44 @@ try {
       assert.deepEqual(state.errors, [])
     })
     await context.close()
+  })
+
+  sections.add(async () => {
+    const { context, page, state, gate } = await open({ viewport: { width: 390, height: 844 }, touch: true })
+    const release = gate(/\/execution-scopes$/)
+    try {
+      await page.goto(origin)
+      await check('a slow context read and collapsed goals keep space for typing, and More remains reversible', async () => {
+        await page.getByText('Loading conversation contexts…').waitFor()
+        await page.waitForFunction(id => window.__sources.some(source => source.url.includes(id)), alpha)
+        await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha, data: snapshot(alpha, { goalLedger }) })
+        const goals = page.locator('.goal-ledger-inspector')
+        await goals.waitFor()
+        const message = page.locator('#message')
+        await message.fill('Draft to keep')
+        await page.setViewportSize({ width: 390, height: 323 })
+        await page.waitForFunction(() => document.documentElement.hasAttribute('data-viewport-short'))
+        const submit = page.locator('.message-submit')
+        assert.equal(await submit.isDisabled(), true)
+        assert.equal(await submit.evaluate(button => document.getElementById(button.getAttribute('aria-describedby'))?.textContent), 'Loading conversation contexts…')
+        assert.ok((await page.locator('.messages').boundingBox()).height >= 180)
+        const more = page.locator('.composer-more')
+        await more.click()
+        assert.ok((await goals.boundingBox()).height > 20)
+        const runtime = await page.locator('.jobs-inspector').boundingBox()
+        for (const button of [more, submit]) {
+          const box = await button.boundingBox()
+          assert.ok(box.y >= 0 && box.y + box.height <= runtime.y, `Less and Send stay reachable above Runtime: ${JSON.stringify({ box, runtime })}`)
+        }
+        await more.click()
+        release()
+        await page.locator('#conversation-context-status').waitFor({ state: 'detached' })
+        await page.waitForFunction(() => document.querySelector('.message-submit')?.disabled === false)
+        assert.equal(await message.inputValue(), 'Draft to keep')
+        assert.equal(await message.evaluate(field => document.activeElement === field), true)
+        assert.deepEqual(state.errors, [])
+      })
+    } finally { release(); await context.close() }
   })
 
   sections.add(async () => {
@@ -3671,6 +3847,19 @@ try {
       assert.equal(await page.getByRole('button', { name: 'Go to', exact: true }).count(), 1)
       await page.locator('.topbar .palette-button').focus()
       assert.equal((await measure()).topbar, true)
+      // Neither entering the composer on a button nor leaving it for a control
+      // in the header may move the target between pointer press and release.
+      await page.setViewportSize({ width: 390, height: 480 })
+      await page.getByRole('button', { name: 'Context', exact: true }).tap()
+      const contextDialog = page.getByRole('dialog', { name: 'Conversation context' })
+      await contextDialog.getByRole('button', { name: 'Close dialog' }).tap()
+      await contextDialog.waitFor({ state: 'detached' })
+      await page.locator('#message').fill('Preserve this draft while checking the model')
+      await page.getByRole('button', { name: /^Conversation settings/ }).tap()
+      const settings = page.getByRole('dialog', { name: 'Conversation settings' })
+      await settings.getByRole('button', { name: 'Done' }).tap()
+      await settings.waitFor({ state: 'hidden' })
+      assert.equal(await page.locator('#message').inputValue(), 'Preserve this draft while checking the model')
       // The keyboard closes: the tall phone layout is back.
       await page.locator('#message').focus()
       await page.setViewportSize({ width: 390, height: 844 })
@@ -3682,12 +3871,15 @@ try {
   })
 
   sections.add(async () => {
-    const { context, page, state } = await open({ viewport: { width: 390, height: 844 } })
+    const { context, page, state } = await open({ viewport: { width: 390, height: 844 },
+      providers: [authenticationProvider('provider-a', 'Fixture provider', 'codex')] })
+    await page.route('**/api/agents/*/cron-jobs', route => route.fulfill({ json: [] }))
+    await page.route('**/api/agents/*/cron-delivery-channels', route => route.fulfill({ json: { items: [] } }))
     // Presses the pane switch in the same frame the Cron view first shows it: sooner than any person, and than any
     // step of this script, which a loaded machine otherwise places before or after the frame's own timers by chance.
     await page.addInitScript(() => {
       const press = () => {
-        const button = document.querySelector('.workspace-frame[data-view="cron"] .workspace-pane-switch button')
+        const button = document.querySelector('.workspace-frame[data-view="cron"] .workspace-pane-switch > button')
         if (!button) return void requestAnimationFrame(press)
         window.__firstCronPane = button.textContent
         button.click()
@@ -3730,6 +3922,95 @@ try {
       await page.getByRole('button', { name: 'Conversations', exact: true }).click()
       assert.equal(await page.locator('#chat-agent').inputValue(), agentA)
       assert.deepEqual(state.errors, [])
+    })
+    await check('Go to opens Add cron job directly on a phone', async () => {
+      await page.getByRole('button', { name: 'Go to', exact: true }).click()
+      const palette = page.getByRole('dialog', { name: 'Go to' })
+      await palette.getByRole('combobox').fill('add cron')
+      await palette.getByRole('option', { name: /^Add cron job/ }).click()
+      await page.locator('#cron-prompt').waitFor()
+      assert.equal(await page.locator('[data-view="cron"]').getAttribute('data-pane'), 'content')
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  })
+
+  sections.add(async () => {
+    const { context, page, requested } = await open()
+    const originals = [0, 1].map(index => ({ id: uuid(110 + index), runId: uuid(300 + index),
+      runSequence: 0, role: 'user', conversationId: alpha, createdAt: stamp(index + 1), content: 'Original ' + index }))
+    await page.route(url => url.pathname === `/api/conversations/${alpha}/messages`, route =>
+      route.fulfill({ json: [...messages[alpha], ...originals] }))
+    await page.goto(origin)
+    await check('clearing a sent edit and reloading preserves the editor, replacement guard and displaced draft', async () => {
+      const box = page.locator('#message')
+      const edit = index => page.locator(`[data-transcript-key="message:${originals[index].id}"] .message-edit`)
+      await edit(0).waitFor()
+      await box.fill('My original draft')
+      await edit(0).click()
+      await box.fill('')
+      await page.waitForFunction(([key, id]) => {
+        const saved = JSON.parse(sessionStorage.getItem(key) ?? '{}')
+        return saved.sentEdit?.previousDraft === 'My original draft' && !saved.drafts[id]
+      }, [COMPOSER_SESSION_KEY, alpha])
+      await page.reload()
+      await edit(1).waitFor()
+      await page.getByText('Edit sent message', { exact: true }).waitFor()
+      assert.equal(await box.inputValue(), '')
+      await edit(1).click()
+      const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+      await discard.getByRole('button', { name: 'Keep editing' }).click()
+      assert.equal(await box.inputValue(), '')
+      await edit(1).click()
+      await discard.getByRole('button', { name: 'Discard', exact: true }).click()
+      assert.equal(await box.inputValue(), 'Original 1')
+      await page.getByRole('button', { name: 'Cancel edit', exact: true }).click()
+      assert.equal(await box.inputValue(), 'My original draft')
+      assert.equal(requested(/\/(edit-turn|turns|queue)$/).length, 0)
+    })
+    await context.close()
+  })
+
+  sections.add(async () => {
+    // An earlier tab may have saved the skill selection before learning the conversation title.
+    const storage = encodeComposerSession({ drafts: {}, queues: {}, conversations: {},
+      skills: { [alpha]: [{ id: uuid(343), title: 'Only attachment', origin: 'user' }] } })
+    const { context, page, requested } = await open({ storage: [[COMPOSER_SESSION_KEY, storage]] })
+    await page.goto(origin)
+    await check('an unsent skill alone keeps its conversation across agent changes and can be removed without sending', async () => {
+      await page.getByRole('button', { name: 'Remove skill Only attachment' }).waitFor()
+      await page.locator('#chat-agent').selectOption(agentB)
+      await page.getByRole('heading', { name: 'Beta conversation' }).waitFor()
+      const work = page.getByRole('navigation', { name: 'Unsent work in other conversations' })
+      await work.getByRole('button', { name: /Alpha conversation · Draft/ }).waitFor()
+      assert.doesNotMatch(await work.innerText(), /Only attachment/)
+      await work.getByRole('button', { name: 'Remove local unsent work for Alpha conversation' }).click()
+      await work.getByRole('button', { name: 'Confirm remove', exact: true }).click()
+      await work.waitFor({ state: 'detached' })
+      await page.waitForFunction(([key, id]) => !JSON.parse(sessionStorage.getItem(key)).skills?.[id], [COMPOSER_SESSION_KEY, alpha])
+      assert.equal(requested(/\/(turns|queue)$/).length, 0)
+    })
+    await context.close()
+  })
+
+  sections.add(async () => {
+    const deleted = uuid(338)
+    const storage = encodeComposerSession({ drafts: {}, queues: { [alpha]: [{ id: 'review', phase: 'failed', content: 'Review this' }] },
+      conversations: { [deleted]: { agentId: agentA, title: 'Gone chat' } },
+      sentEdit: { conversationId: deleted, runId: uuid(339), messageId: uuid(340), requestId: uuid(341),
+        createdAt: stamp(1), hiddenTurns: 1, attachments: 0, coding: false, previousDraft: 'Do not revive',
+        previousSkills: [{ id: uuid(342), title: 'Owned skill', origin: 'user' }] } })
+    const { context, page } = await open({ storage: [[COMPOSER_SESSION_KEY, storage]] })
+    await page.goto(origin)
+    await check('removing a blank orphaned sent edit releases its ownership of the editor', async () => {
+      await page.getByRole('button', { name: 'Remove orphaned unsent work for Gone chat' }).click()
+      await page.getByRole('button', { name: 'Confirm remove', exact: true }).click()
+      await page.waitForFunction(key => JSON.parse(sessionStorage.getItem(key) ?? '{}').sentEdit === null, COMPOSER_SESSION_KEY)
+      await page.getByRole('button', { name: 'Edit queued turn 1' }).click()
+      await page.getByText('Edit queued message', { exact: true }).waitFor()
+      assert.equal(await page.locator('#message').inputValue(), 'Review this')
+      const serialized = await page.evaluate(key => sessionStorage.getItem(key), COMPOSER_SESSION_KEY)
+      assert.doesNotMatch(serialized, /Do not revive|Owned skill/)
     })
     await context.close()
   })
@@ -3777,7 +4058,7 @@ try {
       attachmentIds: [file], phase: 'pending' }] }, conversations: { [alpha]: { agentId: agentA, title: 'Alpha conversation' } } })
     const navigation = JSON.stringify({ view: 'chat', agentId: agentA, conversationId: alpha, settingsSection: 'connections',
       settingsRegistry: 'providers' })
-    const { context, page, state, requested } = await open({ storage: [[COMPOSER_SESSION_KEY, queued], [WORKSPACE_NAVIGATION_KEY, navigation]] })
+    const { context, page, state, requested, gate } = await open({ storage: [[COMPOSER_SESSION_KEY, queued], [WORKSPACE_NAVIGATION_KEY, navigation]] })
     await page.addInitScript(() => {
       const nativeFetch = window.fetch
       window.__clickedDuringDispatch = false
@@ -3799,6 +4080,24 @@ try {
       assert.deepEqual(state.requests.filter((request) => request.method === 'DELETE').map((request) => request.path), [],
         'the dispatched turn\'s file was deleted')
       assert.equal(await page.locator('.queued-turn-list li').count(), 1)
+      assert.deepEqual(state.errors, [])
+    })
+    await check('failed messages keep Retry on short screens, with no second Retry during dispatch', async () => {
+      await page.setViewportSize({ width: 390, height: 480 })
+      await page.waitForFunction(() => document.documentElement.hasAttribute('data-viewport-short'))
+      const row = page.locator('.queued-turn-list li')
+      const retry = row.getByRole('button', { name: 'Retry queued turn 1' })
+      await retry.waitFor()
+      assert.equal(await row.locator('.queued-turn-error').isVisible(), true)
+      assert.equal(requested(/\/turns$/).length, 1)
+      const hold = gate(/\/turns$/)
+      try {
+        await retry.click()
+        await row.getByText('Sending', { exact: true }).waitFor()
+        assert.equal(await retry.count(), 0)
+      } finally { hold() }
+      await retry.waitFor()
+      assert.equal(requested(/\/turns$/).length, 2)
       assert.deepEqual(state.errors, [])
     })
     await context.close()
@@ -3839,25 +4138,66 @@ try {
       assert.deepEqual((JSON.parse(await first.page.evaluate((key) => sessionStorage.getItem(key), COMPOSER_SESSION_KEY) ?? '{}').queues ?? {})[alpha] ?? [], [])
       // What Queue does, and how Steer differs, is said beside the list in both tabs.
       for (const tab of [first, second]) {
-        const note = await tab.page.locator('.queue-explanation').textContent()
+        const explanation = tab.page.locator('.queue-explanation')
+        const summary = explanation.locator('summary')
+        assert.match(await summary.innerText(), /Stop keeps the queue/)
+        await summary.click()
+        const note = await explanation.innerText()
         assert.match(note, /sent one at a time, each as its own turn, when this work has finished, even if this page is closed/)
+        assert.match(note, /Stop ends the current run and leaves the queue in place/)
+        const stop = tab.page.getByRole('button', { name: 'Stop', exact: true })
+        assert.match(await stop.getAttribute('title'), /The next queued message follows/)
+        assert.equal(await stop.getAttribute('aria-describedby'), 'queue-explanation')
         assert.match(note, /Steer puts the first one into the running work now instead/)
+        await summary.click()
         assert.match(await tab.page.getByRole('button', { name: 'Steer active run with first queued turn' }).getAttribute('title'), /instead of leaving it queued for a turn of its own/)
       }
     })
 
     await check('the other tab edits a queued message in place and the first tab shows the new text', async () => {
+      await first.page.getByRole('button', { name: 'Edit queued turn 1' }).click()
+      await first.page.locator('#message').fill('This edit must survive the other tab')
       await second.page.getByRole('button', { name: 'Edit queued turn 1' }).click()
       assert.equal(await second.page.locator('#message').inputValue(), 'Then run the tests')
       await second.page.getByText('Editing queued message 1; saving keeps its queue position.').waitFor()
+      assert.equal(await second.page.evaluate(() => document.activeElement?.id), 'message')
       await second.page.locator('#message').fill('Then run the tests and the linter')
-      await second.page.getByRole('button', { name: 'Update', exact: true }).click()
+      const release = second.gate(/\/queue\/[^/]+$/)
+      try {
+        await second.page.getByRole('button', { name: 'Update', exact: true }).click()
+        await second.page.getByText('Saving queued message…').waitFor()
+        assert.equal(await second.page.getByRole('button', { name: 'Cancel edit' }).isDisabled(), true)
+        assert.equal(await second.page.locator('#message').isEditable(), false)
+        await second.page.locator('#message').press('Enter')
+        assert.equal(mutations(second).length, 1)
+      } finally { release() }
       await rows(first).filter({ hasText: '1. Then run the tests and the linter' }).waitFor()
       await rows(second).filter({ hasText: '1. Then run the tests and the linter' }).filter({ hasText: 'Waiting' }).waitFor()
       assert.deepEqual(mutations(second), [`PUT queue/${server.entries[0].id}`])
       assert.equal(await second.page.locator('#message').inputValue(), '')
       assert.equal(await second.page.getByText('Editing queued message').count(), 0)
       assert.equal(server.entries.length, 1)
+      await first.page.getByText(/This message changed elsewhere/).waitFor()
+      const originalViewport = first.page.viewportSize()
+      await first.page.setViewportSize({ width: 320, height: 568 })
+      const conflict = first.page.locator('.queue-edit-banner')
+      assert.ok(await conflict.evaluate(row => row.scrollWidth <= row.clientWidth), 'actions fit the narrow edit banner')
+      await conflict.locator('summary').click()
+      await conflict.getByText('Then run the tests and the linter', { exact: true }).waitFor()
+      await conflict.locator('summary').click()
+      assert.equal(await first.page.locator('#message').inputValue(), 'This edit must survive the other tab')
+      await first.page.setViewportSize(originalViewport)
+      assert.equal(await first.page.getByRole('button', { name: 'Update', exact: true }).isDisabled(), true)
+      await first.page.locator('#message').press('Enter')
+      assert.deepEqual(mutations(first), ['POST queue'])
+      await first.page.getByRole('button', { name: 'Cancel edit' }).click()
+      const keep = first.page.getByRole('button', { name: 'Keep editing' })
+      await keep.waitFor()
+      assert.equal(await keep.evaluate(button => button === document.activeElement), true)
+      await keep.click()
+      await first.page.getByRole('button', { name: 'Use text as draft' }).click()
+      assert.equal(await first.page.locator('#message').inputValue(), 'This edit must survive the other tab')
+      await first.page.locator('#message').fill('')
     })
 
     await check('a queued message takes its staged files with it, and the other tab deletes it with them', async () => {
@@ -3879,6 +4219,13 @@ try {
 
       const removed = server.entries[1].id
       await second.page.getByRole('button', { name: 'Delete queued turn 2' }).click()
+      const dialog = second.page.getByRole('dialog', { name: 'Delete queued message?' })
+      assert.equal(await dialog.getByRole('button', { name: 'Cancel', exact: true }).evaluate(button => button === document.activeElement), true)
+      await second.page.keyboard.press('Escape')
+      assert.equal(server.entries.length, 2)
+      assert.equal(mutations(second).length, 1)
+      await second.page.getByRole('button', { name: 'Delete queued turn 2' }).click()
+      await dialog.getByRole('button', { name: 'Delete message', exact: true }).click()
       await first.page.waitForFunction(() => document.querySelectorAll('.queued-turn-list li').length === 1)
       await second.page.waitForFunction(() => document.querySelectorAll('.queued-turn-list li').length === 1)
       // The entry's deletion, then its file's removal, both by the tab that deleted it.
@@ -3909,6 +4256,7 @@ try {
       const stale = server.entries[0].id
       server.entries = []
       await second.page.getByRole('button', { name: 'Delete queued turn 1' }).click()
+      await second.page.getByRole('button', { name: 'Delete message', exact: true }).click()
       await second.page.getByText('That queued message is no longer waiting: it was already sent, steered or deleted.').first().waitFor()
       await second.page.waitForFunction(() => document.querySelectorAll('.queued-turn-list li').length === 0)
       assert.deepEqual(mutations(second).at(-1), `DELETE queue/${stale}`)
@@ -3951,6 +4299,75 @@ try {
       assert.deepEqual([...first.state.errors, ...second.state.errors], [])
     })
 
+    await check('the conditional write preserves a refused edit and deletion even before the live update arrives', async () => {
+      const box = first.page.locator('#message')
+      await box.fill('Original')
+      await first.page.getByRole('button', { name: 'Queue', exact: true }).click()
+      await first.page.getByRole('button', { name: 'Edit queued turn 1' }).click()
+      await box.fill('Personal changes')
+      const other = { ...server.entries[0], content: 'Concurrent change', queueVersion: 'c'.repeat(64) }
+      server.entries = [other]
+      await first.page.getByRole('button', { name: 'Update', exact: true }).click()
+      await first.page.getByText(/This message changed elsewhere/).waitFor()
+      assert.equal(await box.inputValue(), 'Personal changes')
+      assert.equal(server.entries[0].content, 'Concurrent change')
+      await first.page.getByRole('button', { name: 'Cancel edit' }).click()
+      await first.page.getByRole('button', { name: 'Discard edit', exact: true }).click()
+      await server.publish()
+      await rows(first).filter({ hasText: 'Concurrent change' }).waitFor()
+      await first.page.getByRole('button', { name: 'Edit queued turn 1' }).click()
+      await box.fill('Keep my edit')
+      await first.page.getByRole('button', { name: 'Delete queued turn 1' }).click()
+      server.entries = [{ ...other, queueVersion: 'd'.repeat(64), content: 'Latest' }]
+      await first.page.getByRole('button', { name: 'Delete message', exact: true }).click()
+      await first.page.getByText(/This message changed elsewhere/).waitFor()
+      assert.equal(await box.inputValue(), 'Keep my edit')
+      assert.equal(server.entries[0].content, 'Latest')
+      await first.page.getByRole('button', { name: 'Cancel edit' }).click()
+      await first.page.getByRole('button', { name: 'Discard edit', exact: true }).click()
+      await server.publish()
+      await rows(first).filter({ hasText: 'Latest' }).waitFor()
+    })
+
+    await check('a server steer keeps its version across ambiguous replies and never resends a server-owned restart', async () => {
+      const count = server.posts.length
+      const observed = []
+      const entry = server.entries[0]
+      const payload = { requestId: entry.requestId, content: entry.content, expectedQueueVersion: entry.queueVersion }
+      await first.page.route(/\/api\/runs\/[^/]+$/, (route, request) => {
+        const runId = new URL(request.url()).pathname.split('/').at(-1)
+        return route.fulfill({ json: run(runId, alpha, 'running', 95) })
+      })
+      await first.page.route(/\/runs\/[^/]+\/steer$/, (route, request) => {
+        observed.push(request.postDataJSON())
+        if (observed.length === 1)
+          return route.fulfill({ status: 409, json: { error: 'Checking delivery.', code: 'steering_in_progress' } })
+        if (observed.length === 2) return route.fulfill({ status: 202, json: { disposition: 'restart' } })
+        if (observed.length === 3)
+          return route.fulfill({ status: 202, json: { disposition: 'restart', queueRetained: true } })
+        return route.fulfill({ status: 404, json: { error: 'The queued instruction is gone.', code: 'queue_entry_gone' } })
+      })
+      await first.page.locator('.queue-steer').click()
+      const retry = first.page.getByRole('button', { name: 'Retry queued turn 1' })
+      await retry.waitFor()
+      assert.deepEqual(observed, [payload])
+      await retry.click()
+      await first.page.locator('.composer-status-text').filter({ hasText: 'did not confirm who holds' }).waitFor()
+      assert.deepEqual(observed, [payload, payload])
+      await retry.click()
+      await first.page.locator('.queue-steer').waitFor()
+      assert.deepEqual(observed, [payload, payload, payload])
+      assert.equal(server.posts.length, count)
+      // A separate click races deletion by another device. No new instruction.
+      server.entries = []
+      await first.page.locator('.queue-steer').click()
+      await first.page.getByText('The queued instruction is gone.').first().waitFor()
+      await first.page.waitForFunction(() => !document.querySelector('.queued-turn-list li'))
+      assert.deepEqual(observed, [payload, payload, payload, payload])
+      assert.equal(server.posts.length, count)
+      assert.equal(first.requested(/\/turns$/).length, 0)
+    })
+
     await check('a conversation with queued messages can be deleted: the confirmation says what is discarded and the request takes the queue along', async () => {
       // Working with nothing queued (both tabs read the emptied queue): Stop comes first, as before.
       await server.publish()
@@ -3964,6 +4381,14 @@ try {
       await rows(first).filter({ hasText: '1. Never sent' }).waitFor()
       await remove.click()
       await first.page.getByText('Delete conversation Alpha conversation? This cannot be undone. The work in progress will be stopped and its 1 queued message discarded without being sent.').waitFor()
+      // Replacing the reviewed content still changes the consequences even with the same count.
+      server.entries = [{ ...server.entries[0], content: 'Revised in another tab', queueVersion: 'd'.repeat(64) }]
+      await server.publish()
+      await rows(first).filter({ hasText: 'Revised in another tab' }).waitFor()
+      await remove.waitFor()
+      assert.equal(await first.page.getByRole('button', { name: 'Confirm delete', exact: true }).count(), 0)
+      assert.equal(first.state.requests.filter(r => r.method === 'DELETE' && r.path === `/api/conversations/${alpha}`).length, 0)
+      await remove.click()
       await first.page.route((url) => url.pathname === `/api/conversations/${alpha}`,
         (route, request) => request.method() === 'DELETE' ? route.fulfill({ status: 204 }) : route.fallback())
       const deleting = first.page.waitForRequest((request) => request.method() === 'DELETE' && new URL(request.url()).pathname === `/api/conversations/${alpha}`)
@@ -3976,6 +4401,165 @@ try {
     await first.context.close()
     await second.context.close()
   }, { exclusive: true }) // It adds a run to the shared fixture while it runs.
+
+  sections.add(async () => {
+    const { context, page, state } = await open()
+    await page.route(url => url.pathname === '/api/usage', route => {
+      const query = new URL(route.request().url()).searchParams
+      const totals = { calls: 1, failedCalls: 0, cancelledCalls: 0, inputTokens: 10, cachedInputTokens: 0, cacheWriteInputTokens: 0,
+        outputTokens: 2, uncountedCalls: 0, costUsd: 0, unpricedCalls: 1 }
+      const rates = { prefillTps: null, decodeTps: null, ttftMs: null }
+      const provider = { providerId: uuid(702), providerName: 'Test model', providerType: 'fixture', model: 'test' }
+      const bucketStart = new Date(Date.parse(query.get('to')) - 86400000).toISOString()
+      return route.fulfill({ json: {
+        from: query.get('from'), to: query.get('to'), bucket: query.get('bucket'), timeZone: query.get('tz'), rawRetentionDays: 90,
+        subject: { kind: 'self', userId: 'fixture-user', displayName: 'Fixture user' }, totals,
+        byProvider: [{ ...totals, ...rates, ...provider }], byPurpose: [{ ...totals, kind: 'user', purpose: 'chat' }],
+        series: [{ ...totals, ...rates, bucketStart, providerId: provider.providerId, kind: 'user' }],
+        recentCalls: [{ ...provider, completedAt: stamp(0), purpose: 'chat', kind: 'user', outcome: 'succeeded',
+          durationMs: 100, inputTokens: 10, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 2,
+          queueMs: null, ttftMs: null, prefillMs: null, decodeMs: null, prefillTps: null, decodeTps: null, costUsd: null }],
+        pricing: [{ ...provider, shared: false, canEdit: true, pricing: null }],
+      } })
+    })
+    await page.goto(origin)
+    await check('Usage filters preserve a pricing draft, and leaving its scope or view asks first', async () => {
+      const nav = page.getByRole('navigation', { name: 'Primary navigation' })
+      await nav.getByRole('button', { name: 'Usage', exact: true }).click()
+      await page.getByRole('button', { name: 'Edit prices' }).click()
+      const input = page.locator('#usage-pricing').getByLabel('Input', { exact: true })
+      assert.equal(await input.evaluate(element => document.activeElement === element), true)
+      await page.locator('#usage-pricing').getByRole('button', { name: 'Cancel', exact: true }).click()
+      const editPrices = page.getByRole('button', { name: 'Edit prices' })
+      await page.waitForFunction(() => document.activeElement?.textContent === 'Edit prices')
+      await editPrices.click()
+      await input.fill('1.25')
+      await page.getByRole('group', { name: 'Kind of work' }).getByRole('button', { name: 'System' }).click()
+      await page.getByRole('heading', { name: 'No usage' }).waitFor()
+      assert.equal(await input.inputValue(), '1.25')
+      await page.getByRole('button', { name: 'Clear filters' }).click()
+      await page.locator('#usage-overview').waitFor()
+      await page.getByRole('button', { name: /^All accounts/ }).click()
+      await page.getByRole('button', { name: 'Keep editing' }).click()
+      assert.equal(await input.inputValue(), '1.25')
+      await nav.getByRole('button', { name: 'Help', exact: true }).click()
+      await page.getByRole('button', { name: 'Discard', exact: true }).click()
+      await page.locator('#help-start').waitFor()
+      assert.deepEqual(state.errors, [])
+    })
+    await check('Usage keeps chart and call labels, distinguishes unpriced calls and shares sorting across widths', async () => {
+      let failUsers = false
+      await page.route(url => url.pathname === '/api/admin/usage/users', route => {
+        if (failUsers) return route.fulfill({ status: 503, json: { error: 'Range could not be loaded' } })
+        const row = { calls: 1, failedCalls: 0, cancelledCalls: 0, systemCalls: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0,
+          inputTokens: 0, outputTokens: 0, uncountedCalls: 0, costUsd: 0, unpricedCalls: 0, lastCallAt: null }
+        return route.fulfill({ json: { users: [
+          { ...row, userId: uuid(701), displayName: 'Zoe', inputTokens: 120, lastCallAt: stamp(1) },
+          { ...row, userId: uuid(702), displayName: 'Bea', uncountedCalls: 1, unpricedCalls: 1, lastCallAt: stamp(2) },
+          { ...row, userId: uuid(703), displayName: 'Al', lastCallAt: stamp(3) },
+        ] } })
+      })
+      await page.getByRole('navigation', { name: 'Primary navigation' }).getByRole('button', { name: 'Usage', exact: true }).click()
+      await page.locator('#usage-tokens summary').click()
+      await page.setViewportSize({ width: 390, height: 844 })
+      for (const selector of ['#usage-tokens', '#usage-providers', '#usage-purposes', '#usage-recent']) {
+        const table = page.locator(selector + ' table').first()
+        await table.waitFor()
+        const labels = await table.evaluate(element => ({
+          columns: [...element.querySelectorAll('thead th')].slice(1).map(th => th.firstChild.textContent),
+          visible: [...element.querySelectorAll('tbody tr:first-child td')].map(td => getComputedStyle(td, '::before').content.replaceAll('"', '')),
+          fits: element.parentElement.scrollWidth <= element.parentElement.clientWidth,
+        }))
+        assert.ok(labels.visible.length > 0 && labels.fits, selector)
+        assert.deepEqual(labels.visible, labels.columns, selector)
+      }
+      await page.locator('#usage-cost').getByText(/No calls in this range have a price/).waitFor()
+      assert.equal(await page.locator('#usage-recent td[data-label="Est. cost"]').innerText(), 'Unpriced')
+      await page.getByRole('button', { name: 'Usage', exact: true }).click()
+      await page.getByRole('button', { name: /^All accounts/ }).click()
+      const sort = page.getByRole('combobox', { name: 'Sort by', exact: true })
+      await sort.waitFor()
+      const rows = page.locator('section[aria-labelledby="usage-users-title"] tbody tr')
+      const order = () => rows.locator('th button').allTextContents()
+      assert.deepEqual(await order(), ['Zoe', 'Al', 'Bea'])
+      await sort.selectOption('name')
+      assert.deepEqual(await order(), ['Al', 'Bea', 'Zoe'])
+      assert.equal(await rows.nth(0).locator('td[data-label="Total tokens"]').innerText(), '0')
+      assert.equal(await rows.nth(1).locator('td[data-label="Total tokens"]').innerText(), '—')
+      assert.equal(await rows.nth(0).locator('td[data-label="Est. cost"]').innerText(), '$0.00')
+      assert.equal(await rows.nth(1).locator('td[data-label="Est. cost"]').innerText(), 'Unpriced')
+      await page.getByRole('combobox', { name: 'Order', exact: true }).selectOption('desc')
+      assert.deepEqual(await order(), ['Zoe', 'Bea', 'Al'])
+      await page.setViewportSize({ width: 1440, height: 900 })
+      const header = page.getByRole('columnheader', { name: 'Account', exact: true })
+      assert.equal(await header.getAttribute('aria-sort'), 'descending')
+      await header.getByRole('button').click()
+      assert.deepEqual(await order(), ['Al', 'Bea', 'Zoe'])
+      await page.setViewportSize({ width: 320, height: 680 })
+      assert.equal(await sort.inputValue(), 'name')
+      assert.equal(await page.getByRole('combobox', { name: 'Order', exact: true }).inputValue(), 'asc')
+      assert.equal(await page.locator('.usage-mobile-sort').evaluate(el => el.scrollWidth <= el.clientWidth), true)
+      failUsers = true
+      await page.getByRole('button', { name: 'Custom', exact: true }).click()
+      const dates = page.locator('.usage-custom-range')
+      await dates.waitFor()
+      assert.equal(await dates.evaluate(form => form.scrollWidth <= form.clientWidth
+        && [...form.querySelectorAll('input,button')].every(field => field.getBoundingClientRect().right <= innerWidth)), true)
+      await page.getByText(/Showing the last loaded range/).waitFor()
+      await page.getByRole('alert').filter({ hasText: 'Range could not be loaded' }).waitFor()
+      assert.deepEqual(await order(), ['Al', 'Bea', 'Zoe'])
+      await dates.getByLabel('From').fill('')
+      await dates.getByRole('button', { name: 'Apply' }).click()
+      await page.getByRole('alert').filter({ hasText: 'Choose a start and an end date.' }).waitFor()
+      assert.equal(await page.locator('.usage-content').getAttribute('aria-busy'), 'false')
+      assert.equal(await page.getByRole('button', { name: 'Retry', exact: true }).count(), 0)
+      failUsers = false
+      await page.locator('.usage-range-options button').first().click()
+      await page.getByText(/Showing the last loaded range/).waitFor({ state: 'detached' })
+      assert.deepEqual(await order(), ['Al', 'Bea', 'Zoe'])
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  })
+
+  sections.add(async () => {
+    const { context, page, requested, state } = await open({ viewport: { width: 390, height: 844 }, touch: true })
+    const path = /^\/api\/agents$/
+    state.abort.add(path)
+    await page.goto(origin + `/?agent=${agentB}&conversation=${beta}`)
+    await check('retrying the agent directory preserves the notification destination and other view state', async () => {
+      const retry = page.getByRole('button', { name: 'Retry loading agents', exact: true })
+      await retry.waitFor()
+      assert.equal(await page.getByText('No conversations yet.').count(), 0)
+      const reads = requested(path).length
+      const plugins = requested(/\/api\/provider-plugins$/).length
+      state.abort.delete(path)
+      await retry.click()
+      await page.locator('#chat-agent').waitFor({ state: 'attached' })
+      await page.waitForFunction(id => document.querySelector('#chat-agent')?.value === id, agentB)
+      await page.waitForFunction(() => document.querySelector('#messages-title')?.textContent.includes('Beta conversation'))
+      assert.equal(new URL(page.url()).search, '')
+      assert.equal(requested(path).length, reads + 1)
+      assert.equal(requested(/\/api\/provider-plugins$/).length, plugins)
+      assert.equal(await retry.count(), 0)
+      assert.deepEqual(state.errors, [])
+    })
+    await check('Memory status opens directly on a phone for the chat agent and never replaces an open Wiki editor', async () => {
+      const openStatus = async () => {
+        await page.getByRole('button', { name: 'Go to', exact: true }).click()
+        const palette = page.getByRole('dialog', { name: 'Go to' })
+        await palette.getByRole('combobox').fill('Memory status')
+        return palette.getByRole('option', { name: 'Memory status Beta agent' })
+      }
+      await (await openStatus()).click()
+      await page.locator('.workspace-content[aria-label="Memory status"]').waitFor()
+      assert.equal(await page.locator('#wiki-agent').inputValue(), agentB)
+      assert.equal(await (await openStatus()).count(), 0)
+      await page.keyboard.press('Escape')
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  })
 
   sections.add(async () => {
     // Health read unavailable at startup (a database restart) is read again while the page is visible.
@@ -3998,6 +4582,169 @@ try {
     await context.close()
   })
 
+  sections.add(async () => {
+    const { context, page, requested, state, gate } = await open()
+    state.catalogOffline = true
+    await page.goto(origin)
+    await check('an unavailable provider is named and Reload models retries only its catalog read', async () => {
+      const retry = page.getByRole('button', { name: 'Reload models' })
+      await retry.waitFor()
+      await page.locator('.system-status summary').filter({ hasText: 'Default unavailable' }).waitFor()
+      const before = requested(/provider-a\/models/).length
+      const release = gate(/provider-a\/models/)
+      state.catalogOffline = false
+      await retry.click()
+      await eventually(() => requested(/provider-a\/models/).length > before)
+      await retry.waitFor({ state: 'detached' })
+      release()
+      await page.waitForFunction(() => !document.querySelector('#conversation-model').disabled)
+      assert.equal(requested(/provider-a\/models/).length, before + 1)
+      assert.equal(requested(/provider-selection/).filter(request => request.method !== 'GET').length, 0)
+      assert.equal(await page.locator('#conversation-model').inputValue(), 'fixture-model')
+    })
+    await check('a delayed conversation result does not replace the chosen agent in Go to', async () => {
+      const release = gate(/conversations\/search$/)
+      await page.keyboard.press('Control+k')
+      const palette = page.getByRole('dialog', { name: 'Go to' })
+      const input = palette.getByRole('combobox')
+      await input.fill('beta')
+      await input.press('ArrowDown')
+      await eventually(() => requested(/conversations\/search/).length > 0)
+      release()
+      await palette.getByRole('option', { name: 'Beta conversation Beta agent' }).waitFor()
+      assert.match(await palette.locator('[aria-selected="true"]').textContent(), /^Beta agent/)
+      await input.fill('')
+      await input.press('End')
+      await input.fill('sessions')
+      const option = palette.getByRole('option', { name: 'Sessions Account' })
+      await option.waitFor()
+      assert.equal(await option.evaluate(element => element.closest('[role=listbox]').scrollTop), 0)
+      await option.click()
+      await page.locator('#account-content-title').filter({ hasText: 'Sessions' }).waitFor()
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  })
+
+  sections.add(async () => {
+    const { context, page, requested, state } = await open({ viewport: { width: 360, height: 740 }, touch: true })
+    await page.goto(origin)
+    await check('the phone Context dialog explains actions and closing an armed clear sends nothing', async () => {
+      await page.waitForFunction(() => document.querySelectorAll('[data-transcript-key]').length >= 6)
+      const opener = page.getByRole('button', { name: 'Context', exact: true })
+      const view = page.getByRole('dialog', { name: 'Conversation context' })
+      await opener.click()
+      await view.locator('summary').filter({ hasText: 'File limits' }).click()
+      await view.getByText(/Up to 6 files/).waitFor()
+      await view.getByText(/next message starts with no prior conversation context/).waitFor()
+      await view.getByRole('button', { name: 'Clear context' }).click()
+      await view.getByRole('button', { name: 'Confirm clear' }).waitFor()
+      await view.getByRole('button', { name: 'Close dialog' }).click()
+      await view.waitFor({ state: 'detached' })
+      assert.ok(await opener.evaluate(button => button === document.activeElement))
+      await opener.click()
+      assert.equal(await view.getByRole('button', { name: 'Confirm clear' }).count(), 0)
+      await view.getByRole('button', { name: 'Compact', exact: true }).waitFor()
+      await page.keyboard.press('Escape')
+      assert.equal(requested(/context-reset/).length, 0)
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  })
+
+  sections.add(async () => {
+    const { context, page, state } = await open({ viewport: { width: 390, height: 844 } })
+    await page.goto(origin + '/#/settings/runtime')
+    await check('a phone search opens the chosen settings section even from its list pane', async () => {
+      await page.locator('[data-view="settings"] .workspace-pane-switch > button').click()
+      await page.getByRole('searchbox', { name: 'Find settings and providers' }).waitFor()
+      await page.getByRole('button', { name: 'Go to', exact: true }).click()
+      const input = page.getByRole('dialog', { name: 'Go to' }).getByRole('combobox')
+      // The health endpoint can still be reachable with no eligible providers in this account's catalog.
+      await input.fill('add cron')
+      await page.getByRole('dialog', { name: 'Go to' }).getByRole('status').filter({ hasText: 'Nothing matches' }).waitFor()
+      assert.equal(await page.getByRole('option', { name: /^Add cron job/ }).count(), 0)
+      await input.fill('connections')
+      await input.press('Enter')
+      await page.getByRole('heading', { name: 'Default providers', exact: true }).waitFor()
+      assert.equal(await page.locator('[data-view="settings"]').getAttribute('data-pane'), 'content')
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  })
+
+  sections.add(async () => {
+    const { context, page } = await open({ viewport: { width: 820, height: 610 }, touch: true })
+    await page.goto(origin)
+    await check('a narrow tablet keeps history above Send and opens the model controls together', async () => {
+      await page.locator('#message').waitFor()
+      const toggle = page.getByRole('button', { name: /^Conversation settings/ })
+      await toggle.click()
+      const panel = page.getByRole('dialog', { name: 'Conversation settings' })
+      await panel.locator('#conversation-model').waitFor()
+      await panel.getByRole('button', { name: 'Done' }).click()
+      await panel.waitFor({ state: 'hidden' })
+      const [history, send] = await Promise.all([page.locator('.messages').boundingBox(), page.locator('.message-submit').boundingBox()])
+      assert.ok(history.height > 0 && history.y + history.height <= send.y && send.y + send.height <= 610)
+    })
+    await context.close()
+  })
+
+  sections.add(async () => {
+    const { context, page, state } = await open({ viewport: { width: 390, height: 844 }, touch: true })
+    await page.goto(origin + '/#/help')
+    const frame = page.locator('[data-view="help"]')
+    const list = frame.getByRole('button', { name: 'Help topics', exact: true })
+    const expectTopic = async id => {
+      await page.waitForFunction(target => {
+        const article = document.querySelector('.help-content')?.getBoundingClientRect()
+        const heading = document.querySelector('#' + target + ' h3')
+        const rect = heading?.getBoundingClientRect()
+        return location.hash === '#' + target && article && rect && rect.height > 0 &&
+          rect.top >= article.top && rect.bottom <= article.bottom && document.activeElement === heading
+      }, id)
+      assert.equal(await frame.getAttribute('data-pane'), 'content')
+    }
+    await check('Help topics open directly, work with Back and reload, and reveal their headings from the phone list', async () => {
+      await list.click()
+      const search = page.getByRole('searchbox', { name: 'Filter help topics' })
+      await search.fill('ssh devices')
+      await search.press('Enter')
+      await expectTopic('help-devices')
+      await list.click()
+      await search.fill('')
+      const devicesLink = page.locator('a[href="#help-devices"]')
+      assert.equal(await devicesLink.getAttribute('aria-current'), 'true')
+      await page.locator('a[href="#llama-launch"]').click()
+      await expectTopic('llama-launch')
+      await page.goBack()
+      await expectTopic('help-devices')
+      await page.reload()
+      await expectTopic('help-devices')
+      await list.click()
+      await page.locator('.palette-button').click()
+      const go = page.getByRole('dialog', { name: 'Go to' })
+      await go.getByRole('combobox').fill('keyboard')
+      await go.getByRole('option', { name: /Keyboard shortcuts/ }).click()
+      await expectTopic('help-keyboard')
+      await page.locator('.palette-button').click()
+      await go.getByRole('combobox').fill('help shadow')
+      await go.getByRole('group', { name: 'Help' }).getByRole('option', { name: /Skill Library.*Write, attach and manage skills/ }).click()
+      await expectTopic('help-skills')
+      await page.locator('.palette-button').click()
+      await go.getByRole('combobox').fill('cloak voice')
+      await go.getByRole('group', { name: 'Help' }).getByRole('option', { name: /^Channels/ }).click()
+      await expectTopic('help-channels')
+      await page.locator('.nav-menu-toggle').click()
+      await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
+      await page.locator('[data-view="chat"]').waitFor()
+      await page.goBack()
+      await expectTopic('help-channels')
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  })
+
   // First use: with no provider chosen for new conversations, Chat and the system status say so and lead an
   // Administrator to Settings → Connections; once one exists the hint is gone and a conversation can be started.
   sections.add(async () => {
@@ -4012,6 +4759,12 @@ try {
       assert.match(await content.innerText(), /Settings → Connections/)
       // Nothing offers a conversation that would be refused, and the status names the step instead of an outage.
       assert.equal(await railStart.count(), 0)
+      await page.keyboard.press('Control+k')
+      const go = page.getByRole('dialog', { name: 'Go to' })
+      await go.getByRole('combobox').waitFor()
+      assert.equal(await go.getByRole('option', { name: /New conversation|Add cron job/ }).count(), 0)
+      await page.keyboard.press('Escape')
+      await go.waitFor({ state: 'detached' })
       assert.equal(await page.locator('.workspace-rail .conversation-controls').filter({ hasText: 'New conversation' }).count(), 0)
       const status = page.locator('.system-status')
       assert.match(await status.locator('summary').innerText(), /No provider/)
@@ -4126,6 +4879,40 @@ try {
       assert.equal(await person.getAttribute('data-origin'), null)
       assert.match(await person.locator('.message-label strong').textContent(), /^user$/i)
       assert.equal(await person.locator('.message-edit').count(), 1)
+      await page.locator('#message').fill('Unsent draft')
+      await person.locator('.message-edit').click()
+      assert.equal(await page.evaluate(() => document.activeElement?.id), 'message')
+      await page.locator('#message').fill('Unsent edit')
+      await person.locator('.message-edit').click()
+      assert.equal(await page.locator('#message').inputValue(), 'Unsent edit')
+      await page.getByRole('button', { name: 'Cancel edit', exact: true }).click()
+      const abandon = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+      await abandon.getByRole('button', { name: 'Keep editing' }).waitFor()
+      await page.keyboard.press('Escape')
+      assert.equal(await page.locator('#message').inputValue(), 'Unsent edit')
+      await page.getByRole('button', { name: 'Cancel edit', exact: true }).click()
+      await abandon.getByRole('button', { name: 'Discard', exact: true }).click()
+      assert.equal(await page.locator('#message').inputValue(), 'Unsent draft')
+      const held = Promise.withResolvers()
+      const edits = []
+      await page.route(/\/edit-turn$/, (route, request) => {
+        edits.push(request.postDataJSON())
+        return held.promise.then(() => route.fulfill({ status: 200, contentType: 'application/json', body: '{' }))
+      })
+      await person.locator('.message-edit').click()
+      const box = page.locator('#message')
+      await box.fill('Apply once')
+      try {
+        await page.getByRole('button', { name: 'Rewind & send' }).click()
+        await eventually(() => edits.length === 1)
+        assert.equal(await box.isEditable(), false)
+        assert.equal(await page.getByRole('button', { name: 'Cancel edit' }).isDisabled(), true)
+        await box.press('Enter')
+      } finally { held.resolve() }
+      await page.getByText(/The edited message was accepted/).first().waitFor()
+      assert.equal(await box.inputValue(), 'Unsent draft')
+      assert.equal(edits.length, 1)
+      await box.fill('')
       // Steering accepted in another tab (or before a reload) is shown from the state.
       await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha, data: state1 })
       await page.getByText('2 steering messages (newest: “And update the docs”) reach this run after its current tool step; if the run finishes first, they become the next turn.').waitFor()
@@ -4166,6 +4953,52 @@ try {
       await page.getByRole('alert').filter({ hasText: 'Live updates returned invalid responses and were stopped' }).waitFor()
       assert.equal(await sourcesFor(), initial + 4)
       assert.equal(await page.getByRole('button', { name: 'Reload conversation' }).count(), 1)
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  })
+  for (const earlier of [false, true]) sections.add(async () => {
+    const { context, page, state, gate } = await open({ channels: channelFixture(),
+      providers: [authenticationProvider('provider-a', 'Fixture provider', 'codex')] })
+    const question = toolRow(702, 8, {
+      status: 'succeeded', providerToolName: 'ask_user', command: null, stdout: '', exitCode: null,
+      question: { id: uuid(702).replaceAll('-', ''), prompt: 'Choose a route', allowCustomResponse: true, allowMultiple: false,
+        choices: [{ id: 'a', label: 'Route A', description: null }, { id: 'b', label: 'Route B', description: null }] },
+    })
+    await page.route(url => url.pathname === '/api/notifications/state/v2', route => route.fulfill({
+      json: attentionPage(new URL(route.request().url()), [{ conversationId: alpha, agentId: agentA, runId: question.runId,
+        executionId: question.id, conversationTitle: 'Alpha conversation', agentName: 'Alpha agent', createdAt: stamp(8), reminderDueAt: stamp(28) }]),
+    }))
+    await page.route(url => url.pathname === `/api/conversations/${alpha}/pending-question`, route => route.fulfill({ json: { question } }))
+    if (!earlier) {
+      await page.route(url => url.pathname === `/api/conversations/${alpha}/tool-executions`,
+        route => route.fulfill({ json: [listedTool(question)] }))
+      await page.route(url => url.pathname === `/api/conversations/${alpha}/messages`, route => route.fulfill({
+        json: [...messages[alpha], { ...messages[alpha].at(-1), id: uuid(107), runId: question.runId,
+          runSequence: question.runSequence + 1, createdAt: stamp(9), content: question.question.prompt }],
+      }))
+    }
+    await page.goto(origin)
+    await check(`a held model selection blocks the ${earlier ? 'earlier' : 'transcript'} question without losing its draft`, async () => {
+      const card = page.getByRole('article', { name: 'Assistant question' })
+      const typed = card.getByRole('textbox', { name: 'Or enter a custom response' })
+      const submit = card.getByRole('button', { name: 'Submit response' })
+      const dismiss = card.getByRole('button', { name: 'Dismiss', exact: true })
+      await typed.fill('Keep these directions')
+      assert.equal(await card.evaluate(el => Boolean(el.closest('.earlier-question'))), earlier)
+      const release = gate(/\/provider-selection$/)
+      try {
+        await page.locator('#conversation-model').selectOption('secondary-model')
+        await card.getByText('Waiting for conversation settings…').waitFor()
+        for (const control of [typed, card.getByRole('radio', { name: 'Route A' }), submit, dismiss])
+          assert.equal(await control.isDisabled(), true)
+        await card.locator('form').evaluate(form => form.requestSubmit())
+      } finally { release() }
+      await card.getByText('Awaiting your response').waitFor()
+      assert.equal(await typed.inputValue(), 'Keep these directions')
+      for (const control of [typed, submit, dismiss]) assert.equal(await control.isEnabled(), true)
+      assert.deepEqual(state.requests.filter(item => item.method === 'DELETE' ||
+        item.method === 'POST' && /\/(turns|queue)$/.test(item.path)), [])
       assert.deepEqual(state.errors, [])
     })
     await context.close()

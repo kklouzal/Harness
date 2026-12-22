@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useId, useRef, useState, type ChangeEventHandler, type FormEvent, type ReactNode } from 'react'
 import type { AccountSessionController } from './accountSession.ts'
 import { ApiError, api, failureText, jsonRequest } from './appApi.ts'
 import type { CapabilityLink } from './capabilityFragment.ts'
@@ -34,13 +34,74 @@ export function LoginScreen({ controller, emailRecovery, notice, username = null
   const [mode, setMode] = useState<'login' | 'forgot'>('login')
   // What was typed survives a look at Forgot password? and goes with it, so nobody types the name twice.
   const [typed, setTyped] = useState(username ?? '')
+  if (setupRequired) return <InitialSetup controller={controller} notice={notice} />
   return mode === 'login'
-    ? <LoginForm controller={controller} forgot={emailRecovery ? () => setMode('forgot') : null} notice={notice} setUsername={setTyped} setupRequired={setupRequired} username={typed} />
+    ? <LoginForm controller={controller} forgot={emailRecovery ? () => setMode('forgot') : null} notice={notice} setUsername={setTyped} username={typed} />
     : <ForgotPasswordForm back={() => setMode('login')} setUsername={setTyped} username={typed} />
 }
 
-function LoginForm({ controller, forgot, notice, username, setUsername, setupRequired }: {
-  controller: AccountSessionController; forgot: (() => void) | null; notice: string | null; username: string; setUsername: (value: string) => void; setupRequired: boolean
+function InitialSetup({ controller, notice }: { controller: AccountSessionController; notice: string | null }) {
+  const [checking, setChecking] = useState(false)
+  const [checked, setChecked] = useState(false)
+  async function check() {
+    const restoreFocus = rememberFocus()
+    setChecking(true)
+    try {
+      await controller.revalidate()
+      setChecked(true)
+    } finally {
+      setChecking(false)
+      restoreFocus()
+    }
+  }
+  return <AuthScreenFrame title="Set up Harness">
+    {notice && <p className="storage-warning" role="status">{notice}</p>}
+    {checked && !checking && <p className="muted" role="status">Still waiting for the first account.</p>}
+    <p>This Harness has no accounts yet. Ask the server operator for an activation link.</p>
+    <p className="muted">If you run this server, create the first Administrator with
+      {' '}<code className="auth-command">--bootstrap-admin</code>{' '}<code className="auth-command">--username &lt;name&gt;</code>.
+      Open the one-time link it prints to choose a password.</p>
+    <div className="form-actions auth-actions">
+      <button disabled={checking} onClick={() => void check()} type="button">{checking ? 'Checking…' : 'Check setup status'}</button>
+    </div>
+  </AuthScreenFrame>
+}
+
+/** The field starts masked. Revealing one entry never reveals its confirmation. */
+function PasswordField({ label, ...input }: {
+  label: string
+  name: 'password' | 'confirmation'
+  autoComplete: 'new-password' | 'current-password'
+  autoFocus?: boolean
+  disabled: boolean
+  value: string
+  onChange: ChangeEventHandler<HTMLInputElement>
+  'aria-describedby'?: string
+}) {
+  const id = useId()
+  const [visible, setVisible] = useState(false)
+  if (visible && input.disabled) setVisible(false)
+  useEffect(() => {
+    if (!visible) return
+    const hide = () => setVisible(false)
+    window.addEventListener('pagehide', hide)
+    document.addEventListener('visibilitychange', hide)
+    return () => {
+      window.removeEventListener('pagehide', hide)
+      document.removeEventListener('visibilitychange', hide)
+    }
+  }, [visible])
+  return <div className="auth-password-field">
+    <label htmlFor={id}>{label}</label>
+    <input {...input} autoCapitalize="none" autoCorrect="off" id={id} required spellCheck={false} type={visible ? 'text' : 'password'} />
+    <button aria-controls={id} className="link-button" disabled={input.disabled} onClick={() => setVisible(value => !value)} type="button">
+      {visible ? 'Hide' : 'Show'}<span className="visually-hidden">{input.name === 'confirmation' ? ' repeated password' : ' password'}</span>
+    </button>
+  </div>
+}
+
+function LoginForm({ controller, forgot, notice, username, setUsername }: {
+  controller: AccountSessionController; forgot: (() => void) | null; notice: string | null; username: string; setUsername: (value: string) => void
 }) {
   const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false)
@@ -62,10 +123,9 @@ function LoginForm({ controller, forgot, notice, username, setUsername, setupReq
   }
   return <AuthScreenFrame title="Sign in">
     {notice && <p className="storage-warning" role="status">{notice}</p>}
-    {setupRequired && <p className="storage-warning" role="status">This Harness has no accounts yet. The person who operates it creates the first Administrator on the server with <code className="auth-command">--bootstrap-admin</code> <code className="auth-command">--username &lt;name&gt;</code>, which prints a one-time link to choose the password.</p>}
     <form onSubmit={(event) => void submit(event)}>
       <label>Username<input autoCapitalize="none" spellCheck={false} autoComplete="username" autoFocus={username.length === 0} disabled={busy} maxLength={64} name="username" onChange={(event) => setUsername(event.target.value)} required value={username} /></label>
-      <label>Password<input autoComplete="current-password" autoFocus={username.length > 0} disabled={busy} name="password" onChange={(event) => setPassword(event.target.value)} required type="password" value={password} /></label>
+      <PasswordField label="Password" autoComplete="current-password" autoFocus={username.length > 0} disabled={busy} name="password" onChange={(event) => setPassword(event.target.value)} value={password} />
       {error && <p className="error" role="alert">{error}</p>}
       <div className="form-actions auth-actions">
         <button disabled={busy} type="submit">{busy ? 'Signing in…' : 'Sign in'}</button>
@@ -73,7 +133,7 @@ function LoginForm({ controller, forgot, notice, username, setUsername, setupReq
       </div>
     </form>
     {/* Without email recovery there is no self-service way back, and an Administrator cannot reset a password either. */}
-    {!forgot && !setupRequired && <p className="muted auth-hint">Forgot your password? Ask the person who operates this Harness for a recovery link.</p>}
+    {!forgot && <p className="muted auth-hint">Forgot your password? Ask the person who operates this Harness for a recovery link.</p>}
   </AuthScreenFrame>
 }
 
@@ -106,7 +166,7 @@ function ForgotPasswordForm({ back, username, setUsername }: { back: () => void;
         {error && <p className="error" role="alert">{error}</p>}
         <div className="form-actions"><button disabled={busy || username.length === 0} type="submit">{busy ? 'Sending…' : 'Send reset link'}</button></div>
       </form>}
-    <div className="form-actions auth-actions"><button className="secondary-button" onClick={back} ref={backButton} type="button">Back to sign in</button></div>
+    <div className="form-actions auth-actions"><button className="secondary-button" disabled={busy} onClick={back} ref={backButton} type="button">Back to sign in</button></div>
   </AuthScreenFrame>
 }
 
@@ -181,7 +241,7 @@ export function CapabilityScreen({ link, controller }: { link: CapabilityLink; c
       restoreFocus()
     }
   }
-  const leave = <div className="form-actions auth-actions"><button className={done ? undefined : 'secondary-button'} onClick={() => controller.dismissCapability(redeemedUsername)} ref={continueButton} type="button">Continue to Harness</button></div>
+  const leave = <div className="form-actions auth-actions"><button className={done ? undefined : 'secondary-button'} disabled={busy} onClick={() => controller.dismissCapability(redeemedUsername)} ref={continueButton} type="button">Continue to Harness</button></div>
   if (done) return <AuthScreenFrame title={screen.title}>
     {redeemedDisabled
       ? <p className="storage-warning" role="status">Your password is set{redeemedUsername && <> for <strong>{redeemedUsername}</strong></>}, but this account is disabled, so it cannot sign in yet. An Administrator can reactivate it in Settings → Accounts.</p>
@@ -193,8 +253,8 @@ export function CapabilityScreen({ link, controller }: { link: CapabilityLink; c
   return <AuthScreenFrame title={screen.title}>
     <form onSubmit={(event) => void submit(event)}>
       {needsPassword && <>
-        <label>New password<input aria-describedby="activation-password-help" name="password" autoComplete="new-password" autoFocus disabled={busy} onChange={(event) => setPassword(event.target.value)} required type="password" value={password} /></label>
-        <label>Repeat it<input name="confirmation" autoComplete="new-password" disabled={busy} onChange={(event) => setConfirmation(event.target.value)} required type="password" value={confirmation} /></label>
+        <PasswordField label="New password" aria-describedby="activation-password-help" name="password" autoComplete="new-password" autoFocus disabled={busy} onChange={(event) => setPassword(event.target.value)} value={password} />
+        <PasswordField label="Repeat it" name="confirmation" autoComplete="new-password" disabled={busy} onChange={(event) => setConfirmation(event.target.value)} value={confirmation} />
         <p id="activation-password-help" className="muted">{PASSWORD_HINT}</p>
       </>}
       {error && <p className="error" role="alert">{error}</p>}

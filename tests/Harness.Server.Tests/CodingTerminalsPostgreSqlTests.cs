@@ -126,6 +126,8 @@ internal sealed class ManagedTerminalRuntime(WorkspaceSettings workspaces) : IEx
     internal TaskCompletionSource ListHeld { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     /// <summary>When set, scope closes fail with it (an unconfirmed cleanup).</summary>
     internal Exception? CloseFailure;
+    /// <summary>Introduce work between the locked mode checks, during the first confirmed terminal close.</summary>
+    internal Func<Task>? BeforeNextClose;
 
     public async Task<IReadOnlyList<InteractiveSessionSummary>> ListInteractiveSessionsAsync(Guid agentId, Guid runId,
         CancellationToken cancellationToken)
@@ -142,6 +144,7 @@ internal sealed class ManagedTerminalRuntime(WorkspaceSettings workspaces) : IEx
     public async Task CloseInteractiveSessionsAsync(Guid agentId, Guid runId, CancellationToken cancellationToken)
     {
         Interlocked.Increment(ref ScopeCloses);
+        if (Interlocked.Exchange(ref BeforeNextClose, null) is { } beforeClose) await beforeClose();
         if (CloseFailure is { } failure) throw failure;
         var response = await ExecRuntimeHost.JoinScopeCleanupAsync(
             _scopes.CloseForegroundScopeAsync(agentId, runId, cancellationToken), Sessions.CloseRunAsync(agentId, runId));
@@ -401,6 +404,108 @@ public sealed class CodingTerminalsPostgreSqlTests
         harness.Runtime.CloseFailure = null;
         using (var close = await harness.Client.DeleteAsync($"/api/conversations/{conversation}/terminals/{terminal}", Token))
             Assert.Equal(HttpStatusCode.NoContent, close.StatusCode);
+    }
+
+    [PostgreSqlFact]
+    public async Task PlanConfirmationStopsOnlyTheNamedWorkAndRefusesNewJobsDuringCleanup()
+    {
+        await using var harness = await StartAsync("terminal-confirm");
+        var (agent, _, conversation) = await ConversationAsync(harness);
+        var path = $"/api/conversations/{conversation}/coding/mode";
+        var job = Guid.NewGuid();
+        var later = Guid.NewGuid();
+        await using var connection = new NpgsqlConnection(harness.ConnectionString);
+        await connection.OpenAsync(Token);
+        async Task StartJobAsync(Guid id)
+        {
+            await using var command = new NpgsqlCommand("""
+                INSERT INTO runs (id, owner_user_id, conversation_id, status, execution_scope_id, started_at, completed_at)
+                VALUES (@run, @owner, @conversation, 'succeeded',
+                    (SELECT id FROM execution_scopes WHERE conversation_id=@conversation AND kind='ordinary'),
+                    clock_timestamp(), clock_timestamp());
+                INSERT INTO tool_executions (id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence,
+                    provider_call_id, status, started_at, command)
+                VALUES (@tool, @owner, @agent, @conversation, @run, 1, 1, 'call', 'running', clock_timestamp(), 'fixture');
+                INSERT INTO exec_jobs (id, owner_user_id, agent_id, conversation_id, originating_run_id, tool_execution_id,
+                    command, status, started_at)
+                VALUES (@job, @owner, @agent, @conversation, @run, @tool, 'fixture', 'running', clock_timestamp());
+                """, connection);
+            command.Parameters.AddWithValue("job", id);
+            command.Parameters.AddWithValue("agent", agent);
+            command.Parameters.AddWithValue("owner", harness.Owner.Id);
+            command.Parameters.AddWithValue("conversation", conversation);
+            command.Parameters.AddWithValue("run", Guid.NewGuid());
+            command.Parameters.AddWithValue("tool", Guid.NewGuid());
+            await command.ExecuteNonQueryAsync(Token);
+        }
+
+        async Task<string?> StatusAsync(Guid id)
+        {
+            await using var command = new NpgsqlCommand("SELECT status FROM exec_jobs WHERE id=@job", connection);
+            command.Parameters.AddWithValue("job", id);
+            return (string?)await command.ExecuteScalarAsync(Token);
+        }
+
+        async Task<JsonElement> PutAsync(object request, HttpStatusCode expected)
+        {
+            using var response = await harness.Client.PutAsJsonAsync(path, request, Token);
+            var body = await Json(response);
+            Assert.True(response.StatusCode == expected, body.ToString());
+            return body;
+        }
+
+        static object Confirm(Guid[] jobs, Guid[] terminals) => new
+        {
+            mode = "plan",
+            revision = 1,
+            cancelRunning = true,
+            expectedRunningJobs = jobs,
+            expectedOpenTerminals = terminals
+        };
+
+        // All blockers may have finished since the UI asked. The stale request must not switch modes.
+        var gone = await PutAsync(Confirm([job], []), HttpStatusCode.Conflict);
+        Assert.Contains("Nothing was stopped", gone.GetProperty("error").GetString(), StringComparison.Ordinal);
+        var first = (await OpenAsync(harness, conversation)).GetProperty("id").GetGuid();
+        var second = (await OpenAsync(harness, conversation)).GetProperty("id").GetGuid();
+        await StartJobAsync(job);
+        await PutAsync(new { mode = "plan", cancelRunning = true, expectedRunningJobs = new[] { job } }, HttpStatusCode.BadRequest);
+        await PutAsync(new { mode = "plan", cancelRunning = true, expectedRunningJobs = (Guid[]?)null, expectedOpenTerminals = (Guid[]?)null },
+            HttpStatusCode.BadRequest);
+        await PutAsync(new { mode = "build", cancelRunning = true, expectedRunningJobs = new[] { job }, expectedOpenTerminals = new[] { first } },
+            HttpStatusCode.BadRequest);
+        await PutAsync(new { mode = "plan", cancelRunning = false, expectedRunningJobs = new[] { job }, expectedOpenTerminals = new[] { first } },
+            HttpStatusCode.BadRequest);
+        await PutAsync(Confirm([], []), HttpStatusCode.BadRequest);
+        await PutAsync(Confirm([Guid.Empty], [first, second]), HttpStatusCode.BadRequest);
+        await PutAsync(Confirm([job], [first, first]), HttpStatusCode.BadRequest);
+        await PutAsync(Confirm([job], [first, second, Guid.NewGuid()]), HttpStatusCode.BadRequest);
+        var oversized = Enumerable.Range(0, ExecJobSchedulingPolicy.MaximumOwnerLimit + 1).Select(_ => Guid.NewGuid()).ToArray();
+        await PutAsync(Confirm(oversized, [first, second]), HttpStatusCode.BadRequest);
+        var wrongJob = await PutAsync(Confirm([later], [first, second]), HttpStatusCode.Conflict);
+        var wrongTerminal = await PutAsync(Confirm([job], [first, Guid.NewGuid()]), HttpStatusCode.Conflict);
+        Assert.False(wrongJob.TryGetProperty("runningJobs", out _));
+        Assert.False(wrongTerminal.TryGetProperty("openTerminals", out _));
+        Assert.Equal("running", await StatusAsync(job));
+        Assert.Equal(2, await RowsAsync(harness, conversation));
+        Assert.Equal(0, harness.Runtime.ScopeCloses);
+
+        // Order is irrelevant. Matching work is stopped, but a job that appears while the
+        // terminals close remains running and prevents Plan from taking effect.
+        harness.Runtime.BeforeNextClose = () => StartJobAsync(later);
+        var changed = await PutAsync(Confirm([job], [second, first]), HttpStatusCode.Conflict);
+        Assert.Contains("after cleanup", changed.GetProperty("error").GetString(), StringComparison.Ordinal);
+        Assert.Equal("cancelled", await StatusAsync(job));
+        Assert.Equal("running", await StatusAsync(later));
+        Assert.Equal(0, await RowsAsync(harness, conversation));
+        var refusal = await PutAsync(new { mode = "plan", revision = 1 }, HttpStatusCode.Conflict);
+        // Both jobs still lack a process settlement. The existing cancellation is safe to acknowledge again.
+        Assert.Equal(2, refusal.GetProperty("runningJobs").GetArrayLength());
+        Assert.Empty(refusal.GetProperty("openTerminals").EnumerateArray());
+        var accepted = await PutAsync(Confirm([later, job], []), HttpStatusCode.OK);
+        Assert.Equal("plan", accepted.GetProperty("mode").GetString());
+        Assert.Equal(2, accepted.GetProperty("revision").GetInt64());
+        Assert.Equal("cancelled", await StatusAsync(later));
     }
 
     [PostgreSqlFact]

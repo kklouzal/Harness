@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { readMcpElicitation, type McpToolProgress } from './mcp.ts'
 import { createMcpLiveStore, hostedToolExecutionIds } from './mcpLiveActivity.ts'
+import { ApiError } from './appApi.ts'
 
 const id = (n: number) => `10000000-0000-4000-8000-${String(n).padStart(12, '0')}`
 const request = (n: number, toolExecutionId: string, expiresAt = '2026-10-26T09:10:00Z') => readMcpElicitation({
@@ -19,7 +20,7 @@ test('elicitations sit beside a shown tool call, others at the end of the live t
   const [beside, alone] = [request(40, id(32)), request(41, id(99))]
   store.setElicitations(id(5), [beside, alone], new Set([id(32)]))
   assert.equal(notified, 1)
-  assert.equal(store.conversationId(), id(5))
+  assert.equal(store.answers.read('mcp', id(40))?.conversationId, id(5))
   assert.deepEqual(store.elicitations(id(32)).map(item => item.id), [id(40)])
   assert.deepEqual(store.unhosted().map(item => item.id), [id(41)])
   assert.deepEqual(store.elicitations(id(99)), [])
@@ -40,7 +41,7 @@ test('elicitations sit beside a shown tool call, others at the end of the live t
   assert.equal(notified, 3)
   // Another conversation is a change even with the same requests.
   store.setElicitations(id(6), [alone], new Set([id(32), id(99)]))
-  assert.equal(store.conversationId(), id(6))
+  assert.equal(store.answers.read('mcp', id(41))?.conversationId, id(6))
   assert.equal(notified, 4)
 })
 
@@ -75,4 +76,76 @@ test('hosted tool executions are the transcript window’s non-rewound tool rows
     { kind: 'tool-group', tools: [{ id: 'c' }] },
   ])
   assert.deepEqual([...ids], ['a', 'c'])
+})
+
+test('an answer stays in flight through placement changes and cannot settle a new visit to the same conversation', async () => {
+  const held = Promise.withResolvers<unknown>()
+  const urls: string[] = []
+  const store = createMcpLiveStore(async <T>(url: string) => {
+    urls.push(url)
+    return await held.promise as T
+  })
+  const item = request(51, id(47))
+  const show = (hosted: boolean) => store.setElicitations(id(5), [item], new Set(hosted ? [item.toolExecutionId] : []))
+  show(false)
+  const original = store.answers.read('mcp', item.id)!
+  const respond = () => store.answers.send('mcp', item.id, original, (chat, prompt) => chat + '/' + prompt,
+    'accept', { action: 'accept' }, () => 'Answer sent', Symbol())
+  const pending = respond()
+  show(true)
+  assert.equal(store.answers.read('mcp', item.id)?.state.phase, 'sending')
+  await respond()
+  assert.deepEqual(urls, [id(5) + '/' + item.id])
+  store.setDeviceConfirmations(id(6), [], new Set())
+  assert.equal(store.answers.read('mcp', item.id), null)
+  assert.deepEqual(store.elicitations(item.toolExecutionId), [])
+  show(true)
+  held.resolve({ id: item.id, status: 'accepted' })
+  await pending
+  assert.equal(store.answers.read('mcp', item.id)?.state.phase, 'ready')
+})
+
+test('a refusal moving between tool rows remains visible without retaining submitted values', async () => {
+  const result = Promise.withResolvers<never>()
+  const store = createMcpLiveStore(() => result.promise)
+  const item = request(51, id(47))
+  const origin = Symbol()
+  store.setElicitations(id(5), [item], new Set())
+  const previous = store.answers.read('mcp', item.id)!
+  const sending = store.answers.send('mcp', item.id, previous, () => '/answer', 'accept', { content: 'private' }, () => 'Answer sent', origin)
+  store.setElicitations(id(5), [item], new Set([item.toolExecutionId]))
+  const refusal = new ApiError('The server refused private data', 400)
+  result.reject(refusal)
+  assert.equal(await sending, refusal)
+  const moved = store.answers.read('mcp', item.id)!
+  assert.deepEqual(moved.state, { phase: 'ready', refusedFor: origin })
+  assert.doesNotMatch(JSON.stringify(moved), /private/)
+})
+
+test('an uncertain answer can only be checked by GET, and reopening after a confirmed pending result is explicit', async () => {
+  const item = request(51, id(47))
+  const reads = [{ id: id(99), status: 'declined' }, { id: item.id, status: 'constructor' }, { id: item.id, status: 'pending' }]
+  const methods: string[] = []
+  const store = createMcpLiveStore(async <T>(_path: string, init?: RequestInit) => {
+    methods.push(init?.method ?? 'GET')
+    if (init?.method === 'POST') throw new TypeError('Lost response')
+    assert.equal(init?.cache, 'no-store')
+    return reads.shift() as T
+  })
+  store.setElicitations(id(5), [item], new Set())
+  const current = () => store.answers.read('mcp', item.id)!
+  const route = () => '/answer'
+  await store.answers.send('mcp', item.id, current(), route, 'decline', { action: 'decline' }, () => 'Declined', Symbol())
+  assert.equal(current().state.phase, 'unknown')
+  store.answers.review('mcp', item.id, current())
+  await store.answers.send('mcp', item.id, current(), route, 'decline', { action: 'decline' }, () => 'Declined', Symbol())
+  for (const state of ['unknown', 'unknown', 'pending']) {
+    const record = current()
+    const check = () => store.answers.check('mcp', item.id, record, route, { declined: 'Declined' })
+    await Promise.all([check(), check()])
+    assert.equal(current().state.phase, state)
+  }
+  store.answers.review('mcp', item.id, current())
+  assert.equal(current().state.phase, 'ready')
+  assert.deepEqual(methods, ['POST', 'GET', 'GET', 'GET'])
 })

@@ -35,3 +35,23 @@ test('reports a copy the browser would not make', async () => {
   assert.equal(await copyText('x', { clipboard: undefined, document: page(new Error('blocked')).document }), false)
   assert.equal(await copyText('x', { clipboard: undefined, document: undefined }), false)
 })
+
+test('a clipboard refusal after unmount does not attempt another copy or change focus', async () => {
+  const fixture = page(true)
+  const controller = new AbortController()
+  const pending = copyText('hello', { clipboard: { writeText: async () => { throw new Error('refused') } },
+    document: fixture.document }, controller.signal)
+  controller.abort()
+  assert.equal(await pending, false)
+  assert.deepEqual(fixture.events, [])
+})
+
+test('selection fallback runs inside the focused dialog', async () => {
+  const fixture = page(true)
+  Object.assign(fixture.document.activeElement!, { closest: (selector: string) => {
+    assert.equal(selector, 'dialog[open]')
+    return { appendChild() { fixture.events.push('dialog') } }
+  } })
+  assert.equal(await copyText('hello', { document: fixture.document }), true)
+  assert.deepEqual(fixture.events, ['dialog', 'select', 'copy', 'remove', 'refocus'])
+})

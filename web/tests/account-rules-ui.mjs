@@ -163,6 +163,7 @@ try {
       assert.equal(await scope.inputValue(), 'agent')
       // Saving without choosing the agent is caught before any request.
       await page.getByLabel('Pattern').fill('rm -rf *')
+      assert.equal(await group(page, /^Agent: Coder/).getByRole('button', { name: 'Edit' }).isDisabled(), true)
       await page.getByRole('button', { name: 'Add rule', exact: true }).last().click()
       await page.getByRole('alert').filter({ hasText: 'Choose the agent this rule applies to.' }).waitFor()
       assert.equal(state.writes.some((write) => write.method === 'POST'), false)
@@ -190,6 +191,12 @@ try {
       await page.getByRole('button', { name: 'Test against rules', exact: true }).click()
       await page.locator('.rule-evaluation').getByText('refused', { exact: true }).waitFor()
       assert.deepEqual(state.writes.at(-1), { method: 'POST', path: '/api/rules/evaluate', body: { agentId, command: 'git push -f' } })
+      const subject = page.getByRole('combobox', { name: 'Check', exact: true })
+      await subject.selectOption('tool')
+      assert.equal(await page.locator('.rule-evaluation').count(), 0)
+      assert.equal(await page.locator('.rule-test select').last().inputValue(), '')
+      await subject.selectOption('command')
+      assert.equal(await page.getByRole('textbox', { name: 'Command', exact: true }).inputValue(), 'git push -f')
     })
     await check('deleting an own rule asks first and then removes it', async () => {
       const own = group(page, /^Agent: Coder/)

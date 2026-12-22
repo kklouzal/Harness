@@ -36,6 +36,25 @@ export function CommandTemplateSettings({ request = api }: { request?: typeof ap
   const [message, setMessage] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const active = useRef<AbortController | null>(null)
+  const opener = useRef<HTMLButtonElement | null>(null)
+  function open(button: HTMLButtonElement, template: CommandTemplate | null) {
+    opener.current = button
+    setError(null)
+    setMessage(null)
+    setEditor({ template, name: template?.name ?? '', content: template?.content ?? '' })
+  }
+  function close() {
+    setEditor(null)
+    setError(null)
+    const button = opener.current
+    opener.current = null
+    requestAnimationFrame(() => {
+      if (document.activeElement === document.body) {
+        const target = button?.isConnected ? button : document.getElementById(`${id}-new`)
+        target?.focus()
+      }
+    })
+  }
 
   async function perform(action: (signal: AbortSignal) => Promise<string | null>, fallback: string) {
     if (active.current) return
@@ -73,7 +92,7 @@ export function CommandTemplateSettings({ request = api }: { request?: typeof ap
     ))
     if (signal.aborted) return null
     setTemplates((current) => upsertCommandTemplate(current ?? [], saved))
-    setEditor(null)
+    close()
     return `Template /${saved.name} saved.`
   }, 'The template could not be saved.')
 
@@ -81,13 +100,16 @@ export function CommandTemplateSettings({ request = api }: { request?: typeof ap
     await request<void>(commandTemplateDeletePath(template), { method: 'DELETE', signal })
     if (signal.aborted) return null
     setTemplates((current) => current?.filter((item) => item.id !== template.id) ?? null)
-    setEditor((current) => current?.template?.id === template.id ? null : current)
     return `Template /${template.name} deleted.`
   }, 'The template could not be deleted.')
 
   // An open editor is dirty only when it differs from the template it was opened for (or, when new, has text).
-  useReportUnsavedChanges('command-templates', editor !== null
-    && (editor.name !== (editor.template?.name ?? '') || editor.content !== (editor.template?.content ?? '')))
+  const dirty = editor !== null && (editor.name !== (editor.template?.name ?? '') || editor.content !== (editor.template?.content ?? ''))
+  useReportUnsavedChanges('command-templates', dirty)
+  // Refreshing the list must never silently advance the revision an edit replaces.
+  const editing = editor?.template
+  const latest = editing && templates?.find(template => template.id === editing.id)
+  const stale = editor?.template && latest?.revision !== editor.template.revision
   return <section aria-busy={busy} aria-labelledby={`${id}-title`} className={`${workspaceClasses.surface} settings-group`}>
     <WorkspaceSurfaceHeader description="Shared templates, available as slash commands in every account's conversations." meta="Slash commands"
       title="Command templates" titleId={`${id}-title`} />
@@ -96,14 +118,26 @@ export function CommandTemplateSettings({ request = api }: { request?: typeof ap
     {message && <p className="workspace-success" role="status">{message}</p>}
     {busy && <p role="status">{templates ? 'Processing template request…' : 'Loading command templates…'}</p>}
     <div className="settings-actions">
-      <button disabled={busy || editor !== null || templates === null} onClick={() => setEditor({ template: null, name: '', content: '' })} type="button">New template</button>
+      <button className="primary-button" id={`${id}-new`} disabled={busy || editor !== null || templates === null} onClick={event => open(event.currentTarget, null)} type="button">New template</button>
       <button disabled={busy} onClick={() => void load()} type="button">Reload templates</button>
     </div>
-    {editor && <form className="settings-form" onSubmit={(event) => { event.preventDefault(); void save(editor) }}>
+    {editor && <form className="settings-form" onSubmit={(event) => { event.preventDefault(); if (!stale) void save(editor) }}>
       <fieldset className="settings-timeouts" disabled={busy}>
         <legend>{editor.template ? `Edit /${editor.template.name}` : 'New template'}</legend>
+        {stale && (latest ? <div className="warning-notice">
+          <p role="alert">Someone saved a newer version. Compare it with your draft before saving.</p>
+          <details key={latest.revision}>
+            <summary>Review the saved version</summary>
+            <p>/{latest.name} · Revision {latest.revision}</p>
+            <pre className="command-template-example">{latest.content}</pre>
+            <button type="button" onClick={() => {
+              setEditor({ ...editor, template: latest })
+              document.getElementById(`${id}-name`)?.focus()
+            }}>Keep my draft and edit revision {latest.revision}</button>
+          </details>
+        </div> : <p className="warning-notice" role="alert">This template was deleted. Copy any edits you want to keep before closing.</p>)}
         <label htmlFor={`${id}-name`}>Name</label>
-        <input aria-describedby={`${id}-name-help`} autoCapitalize="none" autoComplete="off" id={`${id}-name`} maxLength={32}
+        <input autoFocus aria-describedby={`${id}-name-help`} autoCapitalize="none" autoComplete="off" id={`${id}-name`} maxLength={32}
           onChange={(event) => setEditor({ ...editor, name: event.target.value })} spellCheck={false} value={editor.name} />
         <small id={`${id}-name-help`}>Invoked as /name: 1 to 32 lowercase letters, digits, hyphens or underscores. Built-in command names are reserved.</small>
         <label htmlFor={`${id}-content`}>Content (Markdown)</label>
@@ -114,8 +148,8 @@ export function CommandTemplateSettings({ request = api }: { request?: typeof ap
           <pre className="command-template-example">{contentExample}</pre>
         </div>
         <div className="settings-actions">
-          <button type="submit">{editor.template ? 'Save template' : 'Create template'}</button>
-          <button onClick={() => setEditor(null)} type="button">Cancel</button>
+          <button className="primary-button" disabled={Boolean(stale)} type="submit">{editor.template ? 'Save template' : 'Create template'}</button>
+          <button onClick={close} type="button">Cancel</button>
         </div>
       </fieldset>
     </form>}
@@ -128,8 +162,8 @@ export function CommandTemplateSettings({ request = api }: { request?: typeof ap
       </div>
       <div className={workspaceClasses.toolbar}>
         <button aria-label={`Edit /${template.name}`} disabled={busy || editor !== null}
-          onClick={() => setEditor({ template, name: template.name, content: template.content })} type="button">Edit</button>
-        <ConfirmButton className="danger" confirmLabel="Confirm delete" disabled={busy} label={`Delete /${template.name}`}
+          onClick={event => open(event.currentTarget, template)} type="button">Edit</button>
+        <ConfirmButton className="danger" confirmLabel="Confirm delete" disabled={busy || editor?.template?.id === template.id} label={`Delete /${template.name}`}
           message={`Delete the /${template.name} template? Conversations can no longer run it.`}
           onConfirm={() => void remove(template)}>Delete</ConfirmButton>
       </div>

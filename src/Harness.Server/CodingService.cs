@@ -1473,13 +1473,13 @@ internal sealed partial class CodingService(
     /// D1.5 mode switch. Refused while a turn is active. Switching to plan with running background
     /// jobs or open Build-mode terminals requires <paramref name="cancelRunning"/>: their sandbox
     /// cannot be narrowed, so the jobs are cancelled, the terminals closed (confirmed) and the
-    /// switch proceeds. A terminal opened meanwhile refuses the switch again.
+    /// switch proceeds only if no other work appeared in the meantime.
     /// </summary>
     internal async Task<(CodingMode Mode, long Revision)> SetModeAsync(Guid ownerUserId, Guid conversationId, CodingMode mode,
-        long? expectedRevision, bool cancelRunning, CancellationToken cancellationToken)
+        long? expectedRevision, bool cancelRunning, CancellationToken cancellationToken, CodingPlanConfirmation? confirmation = null)
     {
         var (current, revision, running, openTerminals) = await Store.SetModeAsync(ownerUserId, conversationId, mode,
-            expectedRevision, allowRunningJobs: false, cancellationToken);
+            expectedRevision, cancellationToken, confirmation);
         if (running.Count == 0 && openTerminals.Count == 0)
         {
             Notify(ownerUserId, conversationId);
@@ -1487,19 +1487,25 @@ internal sealed partial class CodingService(
         }
         if (!cancelRunning)
             throw new CodingRunningJobsException(running, openTerminals);
+        // Only a confirmed cancellation may still be awaiting process settlement at the final check.
+        // A job that finished independently needs no exemption.
+        var cancelled = new HashSet<Guid>();
         if (running.Count > 0)
         {
             var jobs = execJobs ?? throw new InvalidOperationException("Background job cancellation is unavailable.");
-            foreach (var job in running) await jobs.CancelAsync(ownerUserId, conversationId, job, cancellationToken);
+            foreach (var job in running)
+            {
+                var result = await jobs.CancelAsync(ownerUserId, conversationId, job, cancellationToken);
+                if (result.Found && result.Status == "cancelled") cancelled.Add(job);
+            }
         }
         if (openTerminals.Count > 0
             && !await (terminals ?? throw new InvalidOperationException("Terminal cleanup is unavailable."))
                 .CloseConversationAsync(ownerUserId, conversationId, openTerminals))
             throw new CodingConflictException(
                 "A terminal could not be confirmed closed, so the mode is unchanged; its cleanup is retried. Close it in the Terminal pane, then switch.");
-        var (changed, changedRevision, _, reopened) = await Store.SetModeAsync(ownerUserId, conversationId, mode, revision,
-            allowRunningJobs: true, cancellationToken);
-        if (reopened.Count > 0) throw new CodingRunningJobsException([], reopened);
+        var (changed, changedRevision, _, _) = await Store.SetModeAsync(ownerUserId, conversationId, mode, revision,
+            cancellationToken, cancelledJobs: cancelled);
         Notify(ownerUserId, conversationId);
         return (changed, changedRevision);
     }
@@ -2000,6 +2006,8 @@ internal sealed class CodingSyncConflictException(IReadOnlyList<string> conflict
 {
     internal IReadOnlyList<string> Conflicts { get; } = conflicts;
 }
+
+internal sealed record CodingPlanConfirmation(IReadOnlySet<Guid> Jobs, IReadOnlySet<Guid> Terminals);
 
 internal sealed class CodingRunningJobsException(IReadOnlyList<Guid> jobs, IReadOnlyList<Guid> terminals) : Exception(
     (jobs.Count > 0 && terminals.Count > 0 ? "Background commands and terminals of this conversation are"

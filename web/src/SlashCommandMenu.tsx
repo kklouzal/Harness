@@ -16,8 +16,8 @@ import { KeyboardScrollable, MessageBody } from './messageBody.ts'
 type ListingRead = { conversationId: string; listing: CommandListing | null; error: string | null }
 
 /**
- * Slash-command autocomplete for the composer textarea, which becomes its
- * combobox. Each opening re-reads the conversation's listing (templates are
+ * Slash-command autocomplete keeps the native multiline textbox. Each
+ * opening re-reads the conversation's listing (templates are
  * files that may change on disk) while showing the last one for it meanwhile.
  * `complete` receives the replacement draft.
  */
@@ -30,10 +30,9 @@ export function useSlashCommandMenu({ catalog, conversationId, draft, enabled, c
 }): {
   inputProps: {
     ref: RefObject<HTMLTextAreaElement | null>
-    role: 'combobox'
+    'aria-haspopup': 'listbox'
     'aria-autocomplete': 'list'
-    'aria-controls': string
-    'aria-expanded': boolean
+    'aria-controls': string | undefined
     'aria-activedescendant': string | undefined
     onFocus: () => void
     onBlur: (event: FocusEvent) => void
@@ -155,10 +154,9 @@ export function useSlashCommandMenu({ catalog, conversationId, draft, enabled, c
   return {
     inputProps: {
       ref: inputRef,
-      role: 'combobox',
+      'aria-haspopup': 'listbox',
       'aria-autocomplete': 'list',
-      'aria-controls': listboxId,
-      'aria-expanded': view.open,
+      'aria-controls': view.open ? listboxId : undefined,
       'aria-activedescendant': view.activeIndex >= 0 ? optionId(view.activeIndex) : undefined,
       onFocus: () => dispatch({ type: 'focus' }),
       onBlur: blur,

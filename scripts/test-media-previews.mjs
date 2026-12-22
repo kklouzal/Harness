@@ -12,14 +12,14 @@ const { chromium } = await import(root + '/src/Harness.BrowserRuntime/node_modul
 const htmlName = `.media-preview-check-${randomUUID()}.html`
 const htmlPath = root + '/web/' + htmlName
 const html = `<!doctype html><html><head><link rel="stylesheet" href="/src/styles.css"></head><body>
-<button id="toggle">Expand/collapse</button><button id="image">Image</button><button id="video">Video</button><button id="audio">Audio</button><button id="old">Old</button><button id="broken">Broken</button><button id="slow">Slow</button><button id="slow-switch">Slow switch</button><main id="root"></main>
+<button id="retry">Retry case</button><button id="toggle">Expand/collapse</button><button id="image">Image</button><button id="video">Video</button><button id="audio">Audio</button><button id="old">Old</button><button id="broken">Broken</button><button id="slow">Slow</button><button id="slow-switch">Slow switch</button><main id="root"></main>
 <script type="module">
 import { sessionTransport } from '/src/sessionTransport.ts'
 sessionTransport.bind({ sessionContext: 'fixture-context', userId: 'fixture-user' })
 import {createElement} from 'react';import{createRoot}from'react-dom/client';import{ToolMediaPreview}from'/src/toolMediaPreview.ts';
 const root=createRoot(document.getElementById('root'));let expanded=false;let id='image';
 function render(){root.render(createElement(ToolMediaPreview,{tool:{id,providerToolName:id==='audio'?'cloak_capture':'media_view',status:'succeeded'},expanded}));}
-document.getElementById('toggle').onclick=()=>{expanded=!expanded;render()};for(const name of ['image','video','audio','old','broken','slow','slow-switch'])document.getElementById(name).onclick=()=>{id=name;render()};render();window.ready=true;
+document.getElementById('toggle').onclick=()=>{expanded=!expanded;render()};for(const name of ['image','video','audio','old','broken','slow','slow-switch','retry'])document.getElementById(name).onclick=()=>{id=name;render()};render();window.ready=true;
 </script></body></html>`
 // A generate_audio clip in the transcript: inline right after its call, between the text before and after it, not repeated
 // on the message it is published with, and started by itself only when the transcript saw the call finish while visible.
@@ -30,6 +30,7 @@ const transcriptHtml = `<!doctype html><html><head><link rel="stylesheet" href="
 import { sessionTransport } from '/src/sessionTransport.ts'
 sessionTransport.bind({ sessionContext: 'fixture-context', userId: 'fixture-user' })
 import { createElement } from 'react'; import { createRoot } from 'react-dom/client'
+import { MaintenanceFailureNotices } from '/src/MaintenanceFailureNotices.tsx'
 import { ChatTranscript } from '/src/ChatTranscript.tsx'; import { prepareTranscript } from '/src/transcriptView.ts'
 // Headless Chromium has no audio output to play through: play() records the start and the clip plays until finish(name).
 window.plays = []; window.overlaps = []
@@ -39,6 +40,7 @@ const state = (element, paused, ended) => {
 }
 HTMLMediaElement.prototype.play = function () {
   window.plays.push(this.getAttribute('src'))
+  if (window.refuseNext) { window.refuseNext = false; return Promise.reject(new Error('Autoplay denied')) }
   window.overlaps.push([...document.querySelectorAll('audio')].filter((other) => other !== this && !other.paused && !other.ended).length)
   state(this, false, false)
   return Promise.resolve()
@@ -74,6 +76,15 @@ window.showPair = (status, key, completedAt) => transcript(key, prepareTranscrip
   message('pair-after', 4, 'The crowd cheers.', [file('fanfare', 'fanfare.ogg', 'audio', 'audio/ogg', 'fanfare-tool'),
     file('drum', 'drum.ogg', 'audio', 'audio/ogg', 'drum-tool')])],
   [tool(status, completedAt, 'fanfare-tool', 2), tool(status, completedAt, 'drum-tool', 3)]))
+window.trio = (key, status, skipFirst = false) => transcript(key, prepareTranscript(
+  [message('trio-intro', 1, key)],
+  ['first','second','third'].slice(skipFirst ? 1 : 0).map((name, index) =>
+    tool(status, new Date().toISOString(), name, index + 2))))
+window.showNotice = (chat, failureId) => root.render(createElement('section', { className: 'workspace-content' },
+  createElement(MaintenanceFailureNotices, { conversationId: chat, failures: [{
+    executionScopeId: 'scope', failureId, kind: 'conversation', state: 'resolved', diagnostic: 'Saved snapshot',
+    resolvedAt: at, failureCount: 1,
+  }] }), createElement('textarea', { id: 'message' })))
 window.order = () => [...document.querySelectorAll('[data-transcript-history] article[data-role] p, [data-transcript-history] audio, .message-attachments strong')]
   .map((node) => node.tagName === 'AUDIO' ? 'clip' : node.tagName === 'STRONG' ? 'file:' + node.textContent : node.textContent)
 window.ready = true
@@ -101,6 +112,8 @@ try {
   page.setDefaultTimeout(15_000)
   const origin = 'http://127.0.0.1:' + server.httpServer.address().port
   const requests=[];const errors=[]
+  const dismissals = []
+  let rejectDismissal = false
   page.on('pageerror', error=>errors.push(error.message))
   await page.route(fixtureRoutes(origin), async route=>{
     const url=new URL(route.request().url())
@@ -108,12 +121,21 @@ try {
       errors.push(`Unexpected external request: ${url.origin}`)
       return route.abort()
     }
+    if (url.pathname.includes('/maintenance-failures/')) {
+      const version = url.searchParams.get('expectedFailureId')
+      dismissals.push([route.request().method(), url.pathname, version])
+      const reject = rejectDismissal
+      if (gates.has(version)) await gates.get(version).promise
+      return reject ? route.fulfill({ status: 409, json: { error: 'Notice changed.' } }) : route.fulfill({ status: 204 })
+    }
     if (!url.pathname.startsWith('/api/tool-executions/')) return route.continue()
     requests.push(url.pathname)
     if (url.pathname.endsWith('/audio')) return route.fulfill({contentType:'audio/wav',body:wav.stdout})
     const id=url.pathname.split('/')[3]
     if(!url.pathname.endsWith('/content')) {
       if(id.startsWith('slow')) await gates.get(id).promise
+      if (id === 'retry' && requests.filter(path => path === url.pathname).length === 1)
+        return route.fulfill({ status: 503, json: { error: 'Offline' } })
       if(id==='old') return route.fulfill({status:404})
       return route.fulfill({json:{kind:id==='video'?'video':id==='audio'?'audio':'image',mediaType:id==='video'?'video/x-matroska':id==='audio'?'audio/wav':'image/png',byteLength:100}})
     }
@@ -140,6 +162,15 @@ try {
   await page.locator('#broken').click()
   await page.getByText('Your browser could not display this media. You can download the saved file.').waitFor()
   assert.ok(await page.getByText('Download viewed media').getAttribute('href'))
+  await page.locator('#retry').click()
+  await page.getByText('Media preview could not be loaded.').waitFor()
+  const retry = page.getByRole('button', { name: 'Retry preview' })
+  await retry.waitFor()
+  assert.equal(requests.filter(path => path === '/api/tool-executions/retry/media').length, 1)
+  await retry.click()
+  await page.waitForFunction(() => document.querySelector('img')?.naturalWidth === 64)
+  assert.equal(requests.filter(path => path === '/api/tool-executions/retry/media').length, 2)
+  assert.ok(await page.evaluate(() => document.activeElement.contains(document.querySelector('img')) && document.activeElement !== document.body))
   async function cancelPending(id, action) {
     let release
     const promise = new Promise(resolve => { release = resolve })
@@ -209,6 +240,120 @@ try {
   // A window that no longer holds the call shows the clip with its message instead.
   await page.evaluate(()=>window.show('succeeded', false, 'window'))
   assert.deepEqual(await page.evaluate(()=>window.order()), ['The tavern falls silent.', 'file:music.ogg', 'file:notes.txt'])
+  // A delayed predecessor cannot start a clip after visibility changes, after a manual takeover,
+  // after failure or after removal. Name each new transcript so the running render commits first.
+  await page.evaluate(() => { delete document.visibilityState })
+  async function trio(key, refuse = false) {
+    await page.evaluate(key => window.trio(key, 'running'), key)
+    await page.getByText(key, { exact: true }).waitFor()
+    await page.evaluate(({ key, refuse }) => {
+      window.plays = []; window.overlaps = []; window.refuseNext = refuse
+      window.trio(key, 'succeeded')
+    }, { key, refuse })
+    await page.waitForFunction(() => window.plays.length >= 1)
+  }
+  const played = () => page.evaluate(() => window.plays.map(path => path.split('/')[3]))
+  await trio('three in order')
+  await page.evaluate(() => window.finish('first'))
+  await page.evaluate(() => window.finish('second'))
+  assert.deepEqual(await played(), ['first', 'second', 'third'])
+  assert.deepEqual(await page.evaluate(() => window.overlaps), [0, 0, 0])
+
+  await trio('hide while queued')
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' })
+    window.finish('first')
+    delete document.visibilityState
+  })
+  assert.deepEqual(await played(), ['first'])
+
+  await trio('manual takeover')
+  await page.evaluate(async () => {
+    const [first, second] = document.querySelectorAll('audio')
+    Object.defineProperty(first, 'paused', { configurable: true, value: true })
+    await second.play()
+    second.dispatchEvent(new Event('play'))
+    window.finish('second')
+    window.finish('first')
+  })
+  assert.deepEqual(await played(), ['first', 'second'])
+
+  await trio('autoplay refused', true)
+  assert.equal(await page.locator('audio').count(), 3)
+  await page.evaluate(() => window.finish('first'))
+  assert.deepEqual(await played(), ['first'])
+
+  await trio('remove predecessor')
+  await page.evaluate(() => {
+    window.detached = document.querySelector('audio')
+    window.trio('remove predecessor', 'succeeded', true)
+  })
+  await page.waitForFunction(() => !window.detached.isConnected)
+  await page.evaluate(() => window.detached.dispatchEvent(new Event('ended')))
+  assert.deepEqual(await played(), ['first'])
+
+  await trio('recover media')
+  await page.evaluate(() => document.querySelector('audio').dispatchEvent(new Event('error')))
+  await retry.waitFor()
+  assert.equal(await page.getByText('Download generated audio').getAttribute('href'),
+    '/api/tool-executions/first/audio?sessionContext=fixture-context')
+  await retry.click()
+  await page.waitForFunction(() => document.querySelector('audio')?.readyState >= 1)
+  assert.equal(await page.evaluate(() => document.activeElement === document.querySelector('audio')), true)
+  assert.deepEqual(await played(), ['first'])
+
+  // A delayed clipboard denial after changing conversations must not attempt another write.
+  await page.evaluate(() => {
+    window.copies = []
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+      writeText: text => new Promise((resolve, reject) => { window.copies.push(text); window.deny = reject })
+    } })
+    document.execCommand = command => { window.copies.push(command); return true }
+  })
+  const copy = page.getByRole('button', { name: 'Copy reply as Markdown' }).first()
+  await copy.click()
+  await copy.evaluate(button => button.click())
+  assert.deepEqual(await page.evaluate(() => window.copies), ['recover media'])
+  await page.evaluate(() => window.show('succeeded', false, 'replace-copy'))
+  await page.getByText('The tavern falls silent.', { exact: true }).waitFor()
+  await page.evaluate(() => window.deny(new Error('Denied')))
+  assert.deepEqual(await page.evaluate(() => window.copies), ['recover media'])
+
+  // Same timestamp, new UUID. Neither a late refusal nor stale same-version snapshots may leak across episodes.
+  const firstId = '00000000-0000-4000-8000-000000000001', nextId = '00000000-0000-4000-8000-000000000002'
+  const showNotice = (chat, version) => page.evaluate(([chat, id]) => window.showNotice(chat, id), [chat, version])
+  const dismiss = page.locator('.maintenance-dismiss')
+  await showNotice('chat-1', firstId)
+  rejectDismissal = true
+  let resume
+  const wait = new Promise(resolve => { resume = resolve })
+  gates.set(firstId, { promise: wait, release: resume })
+  const firstResponse = page.waitForResponse(response => response.url().includes(firstId))
+  await dismiss.click()
+  await page.getByText('Dismissing…').waitFor()
+  await dismiss.evaluate(button => button.click())
+  await showNotice('chat-1', nextId)
+  await page.getByText('Dismiss', { exact: true }).waitFor()
+  resume()
+  await firstResponse
+  await dismiss.click()
+  await page.getByRole('alert').filter({ hasText: 'Notice changed.' }).waitFor()
+  assert.equal(await dismiss.evaluate(button => document.activeElement === button), true)
+  await showNotice('chat-2', nextId)
+  await page.getByRole('alert').waitFor({ state: 'detached' })
+  rejectDismissal = false
+  await dismiss.click()
+  await dismiss.waitFor({ state: 'detached' })
+  await showNotice('chat-2', nextId)
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  assert.equal(await dismiss.count(), 0)
+  await showNotice('chat-2', firstId)
+  await dismiss.waitFor()
+  assert.deepEqual(dismissals, [
+    ['DELETE', '/api/conversations/chat-1/maintenance-failures/scope/conversation', firstId],
+    ['DELETE', '/api/conversations/chat-1/maintenance-failures/scope/conversation', nextId],
+    ['DELETE', '/api/conversations/chat-2/maintenance-failures/scope/conversation', nextId],
+  ])
   assert.deepEqual(errors,[])
   console.log('Chromium preview smoke passed: collapsed lazy loading; exact image; playable WebM video and captured WAV without autoplay; old snapshot state; decode fallback; cancellation on collapse and keyed switch; a generated clip inline at its call, not repeated on its message, started only when a visible live run finished it (not on a reconnect), one clip after another.')
 } catch (error) {

@@ -2,12 +2,12 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { QueuedTurn } from './composerQueue.ts'
 import { decodeQueueDeletion, decodeQueueResponse, decodeServerQueuedTurn, isConversationState } from './appState.ts'
-import { composeQueueList, idleContextActionBlocked, queueHoldExplanation, queueableTurn, sameServerQueue, serverQueuedAttachmentCount, withServerEntry, type ServerQueuedTurn } from './serverQueue.ts'
+import { applyQueueEdit, serverQueuePath, composeQueueList, idleContextActionBlocked, queueHoldExplanation, queueableTurn, sameServerQueue, serverQueuedAttachmentCount, withServerEntry, type ServerQueuedTurn } from './serverQueue.ts'
 
 const file = (id: string) => ({ id, fileName: `${id}.txt`, kind: 'file', mediaType: 'text/plain', previewable: false, byteLength: 5,
   sha256: 'a'.repeat(64), workspacePath: `inbox/${id}/${id}.txt`, createdAt: '2026-11-11T10:00:00.000Z' })
 const entry = (id: string, requestId: string, second: number, attachments: ReturnType<typeof file>[] = []): ServerQueuedTurn =>
-  ({ id, requestId, runId: 'run-1', content: `message ${id}`, attachments: attachments as ServerQueuedTurn['attachments'],
+  ({ id, requestId, queueVersion: 'a'.repeat(64), runId: 'run-1', content: `message ${id}`, attachments: attachments as ServerQueuedTurn['attachments'],
     createdAt: `2026-11-11T10:00:${String(second).padStart(2, '0')}.000Z` })
 const local = (id: string, phase: QueuedTurn['phase'] = 'pending'): QueuedTurn => ({ id, content: `local ${id}`, phase })
 
@@ -16,8 +16,8 @@ test('the list shows the server\'s entries first, in their order, then this tab\
   const own = [local('upload-waiting', 'failed'), local('answer')]
   const list = composeQueueList(server, own, 'entry-2', new Map([['entry-1', 'Deleting']]))
   assert.deepEqual(list, [
-    { id: 'request-1', serverEntryId: 'entry-1', content: 'message entry-1', attachmentIds: ['file-1'], phase: 'pending', busyLabel: 'Deleting' },
-    { id: 'request-2', serverEntryId: 'entry-2', content: 'message entry-2', phase: 'editing' },
+    { id: 'request-1', serverEntryId: 'entry-1', queueVersion: 'a'.repeat(64), content: 'message entry-1', attachmentIds: ['file-1'], phase: 'pending', busyLabel: 'Deleting' },
+    { id: 'request-2', serverEntryId: 'entry-2', queueVersion: 'a'.repeat(64), content: 'message entry-2', phase: 'editing' },
     ...own,
   ])
   // With nothing on the server the tab's queue is the list itself (no new array, so nothing re-renders).
@@ -75,8 +75,13 @@ test('the live state\'s queue and the queue routes\' answers are validated', () 
   assert.throws(() => decodeQueueResponse({ disposition: 'steered' }))
   assert.equal(decodeServerQueuedTurn(waiting), waiting)
   assert.throws(() => decodeServerQueuedTurn({ ...waiting, id: '' }))
-  assert.deepEqual(decodeQueueDeletion({ attachmentIds: ['file-1'] }), ['file-1'])
-  assert.deepEqual(decodeQueueDeletion({}), [])
+  assert.deepEqual(decodeQueueDeletion({ attachmentIds: ['file-1'] }, ['file-1']), ['file-1'])
+  assert.deepEqual(decodeQueueDeletion({ attachmentIds: [] }, []), [])
+  for (const bad of [{}, { attachmentIds: ['other'] }, { attachmentIds: ['file-1', 'file-1'] }])
+    assert.throws(() => decodeQueueDeletion(bad, ['file-1']), /could not be verified/)
+  for (const version of [undefined, '', 'A'.repeat(64), 'a'.repeat(63), 42, null])
+    assert.throws(() => decodeServerQueuedTurn({ ...waiting, queueVersion: version }), /invalid entry/)
+  assert.equal(isConversationState(state([waiting, { ...waiting, id: 'other' }]), 'conversation-1'), false)
 })
 
 test('a held queue says what it waits for and what sends it', () => {
@@ -94,4 +99,20 @@ test('Clear context and Compact say why they wait, and a held queue is no reason
   assert.match(idleContextActionBlocked({ ...idle, queued: true })!, /wait to be sent/)
   // The hold text names what still works while the queue is held.
   assert.match(queueHoldExplanation('stopped'), /edit and send again counts.*Clear context and Compact leave them queued/)
+})
+
+test('conditional changes identify the observed row and a late save cannot undo a later snapshot', () => {
+  const original = entry('entry/1', 'request-1', 1)
+  const reviewed = composeQueueList([original], [], null, new Map())[0]!
+  assert.equal(serverQueuePath('conversation/x', reviewed),
+    '/api/conversations/conversation%2Fx/queue/entry%2F1?expectedQueueVersion=' + original.queueVersion)
+  assert.throws(() => serverQueuePath('conversation/x', local('request-1')))
+  const saved = { ...original, content: 'mine', queueVersion: 'b'.repeat(64) }
+  const changed = { ...original, content: 'theirs', queueVersion: 'c'.repeat(64) }
+  assert.deepEqual(applyQueueEdit([original], reviewed, saved), [saved])
+  assert.deepEqual(applyQueueEdit([{ ...original, runId: 'later' }], reviewed, saved), [{ ...saved, runId: 'later' }])
+  assert.deepEqual(applyQueueEdit([changed], reviewed, saved), [changed])
+  assert.deepEqual(applyQueueEdit([], reviewed, saved), [])
+  assert.equal(sameServerQueue([original], [{ ...original, queueVersion: changed.queueVersion }]), false)
+  assert.equal(sameServerQueue([original], [{ ...original, skills: [{ id: 'id', title: 'Title', origin: 'user' }] }]), false)
 })

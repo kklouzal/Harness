@@ -43,6 +43,7 @@ internal static class AccountEndpoints
         app.MapPost("/api/auth/reauthenticate", ReauthenticateAsync);
 
         app.MapGet("/api/me", MeAsync);
+        app.MapGet("/api/account/execution", ExecutionAsync);
         app.MapPut("/api/account/profile", UpdateProfileAsync);
         app.MapPost("/api/account/password", ChangePasswordAsync);
         app.MapGet("/api/account/sessions", ListSessionsAsync);
@@ -309,6 +310,18 @@ internal static class AccountEndpoints
             return Results.Json(new { error = "That password did not work.", code = "invalid_credentials" }, statusCode: StatusCodes.Status401Unauthorized);
         await store.MarkAuthenticatedAsync(authority.SessionId, cancellationToken);
         return Results.NoContent();
+    }
+
+    // Coding needs to distinguish an idle account from a deployment without execution.
+    // Never start a worker for this read or expose administrative runtime diagnostics.
+    private static async Task<IResult> ExecutionAsync(CurrentIdentity identity, IOwnerRuntimes runtimes, CancellationToken cancellationToken)
+    {
+        var status = await runtimes.GetStatusAsync(identity.User.Id, cancellationToken);
+        var reason = status.ReasonCode is OwnerRuntimeUnavailableException.NoRuntime or "unclaimed_pod" ? status.ReasonCode : null;
+        return Results.Ok(new
+        {
+            environment = new { state = status.State, reason, operator_action_required = status.OperatorActionRequired }
+        });
     }
 
     // The recovery address is the account's own: only this route returns it, never the Administrators' list.

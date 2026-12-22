@@ -4,6 +4,7 @@
 import { createContext, useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type ReactNode } from 'react'
 import { ApiError, api, createRequestId, failureText } from './appApi.ts'
 import { ConfirmButton, Dialog } from './AppPrimitives.tsx'
+import { useSessionDraft } from './DiscardChangesDialog.tsx'
 import {
   admitScreenshots, decodeFeedbackAdminSummary, decodeFeedbackDetail, emptyFeedbackDraft, FEEDBACK_CATEGORIES, FEEDBACK_COUNT_POLL_MS,
   feedbackBytes, feedbackContext, feedbackDraftHasContent, feedbackForm, feedbackPaths, formatMegabytes, MAX_FEEDBACK_BODY, MAX_SCREENSHOTS,
@@ -57,6 +58,7 @@ export function FeedbackProvider({ administrator, children }: { administrator: b
     devicePixelRatio: window.devicePixelRatio, colorScheme: getComputedStyle(document.documentElement).colorScheme, now: new Date(),
   })), [])
   const hasDraft = feedbackDraftHasContent(draft)
+  useSessionDraft('Feedback', () => hasDraft)
   const [sent, setSent] = useState(0)
   const onSent = useCallback(() => { setSent((count) => count + 1); refreshNewCount() }, [refreshNewCount])
   const shell = useMemo(() => ({ open, hasDraft, newCount, refreshNewCount, sent }), [open, hasDraft, newCount, refreshNewCount, sent])
@@ -133,7 +135,7 @@ function FeedbackDialog({ draft, setDraft, context, onClose, onSent }: {
   const [busy, setBusy] = useState<'adding' | 'capturing' | 'sending' | null>(null)
   const operating = useRef(false)
   const [announcement, setAnnouncement] = useState('')
-  const [sent, setSent] = useState(false)
+  const [sent, setSent] = useState<'confirmed' | 'unreadable' | null>(null)
   const anchor = useRef<HTMLDivElement>(null)
   const fileInput = useRef<HTMLInputElement>(null)
   const addFilesButton = useRef<HTMLButtonElement>(null)
@@ -223,18 +225,29 @@ function FeedbackDialog({ draft, setDraft, context, onClose, onSent }: {
     }
     const restoreFocus = rememberFocus()
     if (!begin('sending')) return
+    let created = false
     try {
-      decodeFeedbackDetail(await api<unknown>(feedbackPaths.submit, { method: 'POST', body: feedbackForm(draft, context) }))
+      // FeedbackEndpoints returns 201 only after storing the submission. Never offer a second
+      // send just because the browser could not read the body of that receipt.
+      let receipt: 'confirmed' | 'unreadable' = 'confirmed'
+      try {
+        decodeFeedbackDetail(await api<unknown>(feedbackPaths.submit, { method: 'POST', body: feedbackForm(draft, context) },
+          response => { created = response.status === 201 }))
+      } catch (error) {
+        if (!created) throw error
+        receipt = 'unreadable'
+      }
       setDraft(emptyFeedbackDraft)
       setRefusals([])
-      setSent(true)
+      setSent(receipt)
       onSent()
     } catch (error) {
       if (error instanceof ApiError && typeof (error.details as { field?: unknown } | null)?.field === 'string') {
         const field = (error.details as { field: string }).field
         if (field === 'category' || field === 'body' || field === 'screenshots') { setErrors({ [field]: error.message }); return }
       }
-      setFailure(failureText(error, 'Your feedback could not be sent. Your draft is kept; try again.'))
+      setFailure(error instanceof ApiError ? failureText(error, 'Could not send feedback. Your draft is kept.')
+        : 'The server did not confirm delivery. Your draft is kept. Check Account → Feedback before sending again.')
     } finally {
       end()
       restoreFocus()
@@ -243,7 +256,9 @@ function FeedbackDialog({ draft, setDraft, context, onClose, onSent }: {
 
   if (sent) return <Dialog className="feedback-dialog" key="sent" onClose={onClose} size="small" title="Thank you"
     footer={<button className="primary-button" data-autofocus onClick={onClose} type="button">Close</button>}>
-    <p role="status">Your feedback was sent. Follow its status in Account → Feedback.</p>
+    <p role="status">{sent === 'unreadable'
+      ? 'Your feedback was saved, but the receipt could not be read. Check Account → Feedback for its status.'
+      : 'Your feedback was sent. Follow its status in Account → Feedback.'}</p>
   </Dialog>
 
   const total = feedbackBytes(draft.screenshots)

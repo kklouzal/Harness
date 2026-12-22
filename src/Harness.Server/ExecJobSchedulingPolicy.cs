@@ -8,6 +8,7 @@ internal sealed record ExecJobSchedulingPolicy(
     int FiniteConcurrency, int ServiceConcurrency, int MaxQueued, int MaxOutstandingPerOwner)
 {
     internal const long AdvisoryLock = 0x4841524E45584A42;
+    internal const int MaximumOwnerLimit = 4096;
     internal const string OccupiedSql = """
         (started_at IS NOT NULL AND process_settled_at IS NULL)
         """;
@@ -18,7 +19,7 @@ internal sealed record ExecJobSchedulingPolicy(
         var finite = ReadInteger(configuration, "FiniteConcurrency", 2, 1, 32);
         var service = ReadInteger(configuration, "ServiceConcurrency", 2, 1, 32);
         var queued = ReadInteger(configuration, "MaxQueued", 64, 1, 4096);
-        var owner = ReadInteger(configuration, "MaxOutstandingPerOwner", 16, 1, 4096);
+        var owner = ReadInteger(configuration, "MaxOutstandingPerOwner", 16, 1, MaximumOwnerLimit);
         if (finite + service > 32)
             throw new InvalidOperationException("ExecJobs combined concurrency must not exceed 32.");
         if (owner > queued + finite + service)

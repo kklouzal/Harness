@@ -130,7 +130,7 @@ export function FeedbackReviewPanel({ id, configured, notConfiguredReason, onCha
       if (signal?.aborted) return
       setDetail(nextDetail)
       setReview(nextReview)
-      setNote((current) => current ?? nextDetail.adminNote ?? '')
+      setNote(current => current === (nextDetail.adminNote ?? '') ? null : current)
       setError(null)
     } catch (failure) {
       if (!signal?.aborted) setError(failureText(failure, 'This feedback could not be read.'))
@@ -149,14 +149,14 @@ export function FeedbackReviewPanel({ id, configured, notConfiguredReason, onCha
 
   const working = review?.jobs.some((job) => job.state !== 'failed') ?? false
   useEffect(() => {
-    if (!working) return
+    if (!working || busy) return
     const controller = new AbortController()
     pollWhileVisible(() => load(controller.signal), () => REVIEW_POLL_MS, controller.signal)
     return () => controller.abort()
-  }, [working, load])
+  }, [working, busy, load])
 
   async function act(action: Action, after?: () => void) {
-    if (!detail) return
+    if (!detail || busy) return
     // Marking ready, declining or reopening replaces the forms: focus then goes to the panel.
     const restoreFocus = rememberFocus(() => panel.current)
     setBusy(true)
@@ -193,6 +193,12 @@ export function FeedbackReviewPanel({ id, configured, notConfiguredReason, onCha
     }
   }
 
+  const refresh = async () => {
+    const restoreFocus = rememberFocus(() => panel.current)
+    setBusy(true)
+    try { await load() }
+    finally { setBusy(false); restoreFocus() }
+  }
   const state = detail?.summary.reviewState ?? null
   const open = state === 'awaiting_review' || state === 'in_discussion'
   const replyPending = review?.jobs.some((job) => job.kind === 'reply' && job.state !== 'failed') ?? false
@@ -202,7 +208,8 @@ export function FeedbackReviewPanel({ id, configured, notConfiguredReason, onCha
     <WorkspaceSurfaceHeader title={title} titleId="feedback-review-title"
       description={detail && state ? `Sent ${formatDateTime(detail.summary.createdAt)} · ${reviewStateLabel(state)}` : undefined}
       actions={<button onClick={onClose} type="button">Close</button>} />
-    {error && <p className="error" role="alert">{error}</p>}
+    {error && <p className="error" role="alert">{error}{' '}
+      <button disabled={busy} onClick={() => void refresh()} type="button">Retry review</button></p>}
     {!detail && !error && <p className="muted">Loading…</p>}
     {detail && review && <>
       <FeedbackDetailBody detail={detail} />
@@ -229,7 +236,7 @@ export function FeedbackReviewPanel({ id, configured, notConfiguredReason, onCha
         void act({ path: feedbackPaths.messages(id), body: { text: message }, done: 'Sent; the curator will reply here.' }, () => setMessage(''))
       }}>
         <label htmlFor={ids.message}>Message to the curator</label>
-        <textarea aria-describedby={!configured ? `${ids.message}-hint` : undefined} id={ids.message} maxLength={MAX_REVIEW_MESSAGE}
+        <textarea disabled={busy} aria-describedby={!configured ? `${ids.message}-hint` : undefined} id={ids.message} maxLength={MAX_REVIEW_MESSAGE}
           onChange={(event) => setMessage(event.target.value)} rows={3} value={message} />
         {!configured && <small id={`${ids.message}-hint`}>{notConfiguredReason ?? 'Curation not configured.'}</small>}
         <button className="primary-button" disabled={busy || !configured || replyPending || message.trim().length === 0} type="submit">
@@ -240,7 +247,7 @@ export function FeedbackReviewPanel({ id, configured, notConfiguredReason, onCha
         void act({ path: feedbackPaths.ready(id), body: { direction }, done: 'Marked ready; it goes into the overview.' }, () => setDirection(''))
       }}>
         <label htmlFor={ids.direction}>Your direction (carried verbatim onto the overview)</label>
-        <textarea id={ids.direction} maxLength={MAX_DIRECTION} onChange={(event) => setDirection(event.target.value)} rows={2} value={direction} />
+        <textarea disabled={busy} id={ids.direction} maxLength={MAX_DIRECTION} onChange={(event) => setDirection(event.target.value)} rows={2} value={direction} />
         <button disabled={busy || direction.trim().length === 0} type="submit">Mark ready</button>
       </form>}
       {state !== 'declined' && <form className="feedback-decision" onSubmit={(event) => {
@@ -248,7 +255,7 @@ export function FeedbackReviewPanel({ id, configured, notConfiguredReason, onCha
         void act({ path: feedbackPaths.decline(id), body: { reason }, done: 'Declined; it stays out of the overview.' }, () => setReason(''))
       }}>
         <label htmlFor={ids.reason}>Reason for declining (optional, for Administrators)</label>
-        <input id={ids.reason} maxLength={MAX_DECLINE_REASON} onChange={(event) => setReason(event.target.value)} value={reason} />
+        <input disabled={busy} id={ids.reason} maxLength={MAX_DECLINE_REASON} onChange={(event) => setReason(event.target.value)} value={reason} />
         <button className="danger-button" disabled={busy} type="submit">Decline</button>
       </form>}
       {(state === 'ready' || state === 'declined') && <div className="feedback-decision">
@@ -258,12 +265,13 @@ export function FeedbackReviewPanel({ id, configured, notConfiguredReason, onCha
       </div>}
       <form className="feedback-note" onSubmit={(event) => {
         event.preventDefault()
-        void act({ path: feedbackPaths.note(id), body: { adminNote: note ?? '' }, done: 'Note saved.' })
+        void act({ path: feedbackPaths.note(id), body: { adminNote: note ?? detail.adminNote ?? '' }, done: 'Note saved.' })
       }}>
         <label htmlFor={ids.note}>Note for Administrators</label>
-        <textarea id={ids.note} maxLength={MAX_ADMIN_NOTE} onChange={(event) => setNote(event.target.value)} rows={2} value={note ?? ''} />
+        <textarea disabled={busy} id={ids.note} maxLength={MAX_ADMIN_NOTE} onChange={(event) => setNote(event.target.value === (detail.adminNote ?? '') ? null : event.target.value)}
+          rows={2} value={note ?? detail.adminNote ?? ''} />
         {detail.stateChangedBy && detail.stateChangedAt && <small>Last state change by {detail.stateChangedBy}, {formatDateTime(detail.stateChangedAt)}.</small>}
-        <button disabled={busy || (note ?? '') === (detail.adminNote ?? '')} type="submit">Save note</button>
+        <button disabled={busy || note === null} type="submit">Save note</button>
       </form>
     </>}
   </section>

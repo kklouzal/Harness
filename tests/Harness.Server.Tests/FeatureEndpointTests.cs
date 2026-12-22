@@ -900,7 +900,11 @@ public sealed class FeatureEndpointTests
             async Task<ConversationResponse> Create(Guid agent, string title)
             {
                 using var response = await client.PostAsJsonAsync($"/api/agents/{agent}/conversations", new { title });
-                return (await response.Content.ReadFromJsonAsync<ConversationResponse>())!;
+                var created = (await response.Content.ReadFromJsonAsync<ConversationResponse>())!;
+                Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+                Assert.Equal($"/api/conversations/{created.Id}", response.Headers.Location?.OriginalString);
+                Assert.Equal(agent, created.AgentId);
+                return created;
             }
             var trip = await Create(planner.Id, "Trip to Lisbon");
             var percent = await Create(planner.Id, "100% done_now");

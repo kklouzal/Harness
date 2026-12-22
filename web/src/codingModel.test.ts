@@ -3,8 +3,8 @@ import test from 'node:test'
 import type { CodingCheckpoint, PendingRewindView, PullRequest, StorageReport } from './codingApi.ts'
 import {
   branchStatusPresentation, checkpointDiffCaption, checkpointGroupTitle, checkpointLabel, checksPresentation, conversationRewindUnavailable, diffBlocks, effectiveMode,
-  gitConfigFacts, groupCheckpoints, milestoneDisabledReason, modeSwitchBusyText, modeSwitchReducer, observeStorage, orderEntries, pullRequestPresentation, rewindSummary, treeWait,
-  decodeExecutionEnvironment, isFinishedConversation, quarantineNotice, readShowFinished, SHOW_FINISHED_KEY, storageSourceLabel, storageUsage, syncDisabledReason, syncOutcomeText, syncRequestText, tokenExpired, withPreparedMessage, writeShowFinished,
+  confirmsModeChange, gitConfigFacts, groupCheckpoints, milestoneDisabledReason, modeSwitchBusyText, modeSwitchReducer, observeStorage, orderEntries, pullRequestPresentation, rewindSummary, treeWait,
+  decodeExecutionEnvironment, executionUnsupported, isFinishedConversation, quarantineNotice, readShowFinished, SHOW_FINISHED_KEY, storageSourceLabel, storageUsage, syncDisabledReason, syncOutcomeText, syncRequestText, tokenExpired, withPreparedMessage, writeShowFinished,
   type ModeSwitch,
 } from './codingModel.ts'
 
@@ -80,21 +80,35 @@ test('a confirmed mode switch shows until the snapshot reaches its revision', ()
   assert.deepEqual(effectiveMode({ mode: 'plan', modeRevision: 1 }, null), { mode: 'plan', revision: 1 })
 })
 
+test('a mode receipt must prove the requested transition and still agree with live state', () => {
+  const previous = { mode: 'plan' as const, revision: 7 }
+  const applied = { mode: 'build' as const, revision: 8 }
+  assert.equal(confirmsModeChange(previous, 'build', applied, previous), true)
+  assert.equal(confirmsModeChange(previous, 'build', applied, applied), true)
+  assert.equal(confirmsModeChange(previous, 'plan', previous, previous), true)
+  assert.equal(confirmsModeChange(previous, 'build', { ...previous, revision: 8 }, previous), false)
+  assert.equal(confirmsModeChange(previous, 'build', { ...applied, revision: 9 }, previous), false)
+  assert.equal(confirmsModeChange(previous, 'build', applied, { ...previous, revision: 9 }), false)
+  assert.equal(confirmsModeChange(previous, 'build', applied, { ...previous, revision: 8 }), false)
+  assert.equal(confirmsModeChange(previous, 'build', applied, null), false)
+})
+
 test('switching to Plan with running jobs asks once, then cancels them', () => {
   let state: ModeSwitch = { status: 'idle' }
   state = modeSwitchReducer(state, { type: 'request', target: 'plan' })
   assert.deepEqual(state, { status: 'pending', target: 'plan', cancelRunning: false })
   assert.equal(modeSwitchReducer(state, { type: 'request', target: 'build' }), state, 'one switch at a time')
-  state = modeSwitchReducer(state, { type: 'running_jobs', jobs: [id(5), id(6)], terminals: [id(7)] })
-  assert.deepEqual(state, { status: 'jobs', target: 'plan', jobs: [id(5), id(6)], terminals: [id(7)] })
+  state = modeSwitchReducer(state, { type: 'running_jobs', revision: 4, jobs: [id(5), id(6)], terminals: [id(7)] })
+  assert.deepEqual(state, { status: 'jobs', target: 'plan', revision: 4, jobs: [id(5), id(6)], terminals: [id(7)] })
   state = modeSwitchReducer(state, { type: 'request', target: 'plan', cancelRunning: true })
   assert.deepEqual(state, { status: 'pending', target: 'plan', cancelRunning: true })
-  const refusedAgain = modeSwitchReducer(state, { type: 'running_jobs', jobs: [id(5)], terminals: [] })
+  assert.deepEqual(modeSwitchReducer(state, { type: 'conversation_changed' }), { status: 'idle' })
+  const refusedAgain = modeSwitchReducer(state, { type: 'running_jobs', revision: 4, jobs: [id(5)], terminals: [] })
   assert.equal(refusedAgain.status, 'failed')
-  const reopened = modeSwitchReducer(state, { type: 'running_jobs', jobs: [], terminals: [id(8)] })
+  const reopened = modeSwitchReducer(state, { type: 'running_jobs', revision: 4, jobs: [], terminals: [id(8)] })
   assert.deepEqual(reopened, { status: 'failed', target: 'plan', message: 'A terminal was opened meanwhile; switching was refused again.' })
   assert.deepEqual(modeSwitchReducer(state, { type: 'succeeded' }), { status: 'idle' })
-  assert.deepEqual(modeSwitchReducer({ status: 'jobs', target: 'plan', jobs: [], terminals: [] }, { type: 'dismiss' }), { status: 'idle' })
+  assert.deepEqual(modeSwitchReducer({ status: 'jobs', target: 'plan', revision: 4, jobs: [], terminals: [] }, { type: 'dismiss' }), { status: 'idle' })
   assert.deepEqual(modeSwitchReducer(modeSwitchReducer({ status: 'idle' }, { type: 'request', target: 'build' }),
     { type: 'failed', message: 'A turn is running.' }), { status: 'failed', target: 'build', message: 'A turn is running.' })
   assert.deepEqual(modeSwitchReducer({ status: 'idle' }, { type: 'succeeded' }), { status: 'idle' }, 'stale completions are ignored')
@@ -234,6 +248,19 @@ test('finished conversations are the merged and abandoned ones; the rail remembe
   writeShowFinished(storage, true)
   assert.equal(readShowFinished(storage), true)
   assert.equal(readShowFinished({ getItem: () => { throw new Error('blocked') } }), true)
+})
+
+test('only an explicit unsupported execution status blocks project creation', () => {
+  const stopped = { state: 'stopped', reason: 'execution_unsupported', operator_action_required: false }
+  assert.equal(executionUnsupported(decodeExecutionEnvironment({ environment: stopped })), true)
+  for (const environment of [
+    { ...stopped, reason: null }, { ...stopped, reason: 'execution_capacity' },
+    { ...stopped, state: 'unavailable' }, { ...stopped, state: 'ready', reason: null },
+    { ...stopped, state: 'quarantined', reason: 'unclaimed_pod', operator_action_required: true },
+    { ...stopped, state: 'quarantined', reason: null, operator_action_required: true },
+    { state: 'stopped', reason: 'execution_unsupported' }, null,
+  ]) assert.equal(executionUnsupported(decodeExecutionEnvironment({ environment })), false)
+  assert.equal(executionUnsupported(null), false)
 })
 
 test('a quarantined environment says what waits and what an Administrator must do; any other state says nothing', () => {

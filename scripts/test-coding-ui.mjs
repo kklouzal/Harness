@@ -431,12 +431,22 @@ async function route(state, request) {
 
 
   // Coding projects.
+  if (p === '/api/account/execution' && method === 'GET') {
+    const value = state.environment ?? { state: 'ready', reason: null, operator_action_required: false }
+    if (state.holdEnvironment) await state.holdEnvironment
+    if (state.environmentUnavailable) return json({ error: 'Unable to check this account.' }, 503)
+    return json({ environment: value })
+  }
   if (p === '/api/projects' && method === 'GET') {
     if (state.projectsUnavailable) return json({ error: 'Projects are unavailable while the database restarts.' }, 503)
     return json(state.projects)
   }
   if (p === '/api/projects' && method === 'POST') {
     const request = body()
+    if (state.refuseNewProject) {
+      state.environment = { state: 'stopped', reason: 'execution_unsupported', operator_action_required: false }
+      return json({ error: 'This installation has no execution environments.', code: 'execution_unsupported' }, 503)
+    }
     if (state.projects.some(item => item.name.toLowerCase() === request.name.toLowerCase()))
       return json({ error: 'A project with that name already exists.' }, 409)
     const storage = request.storage
@@ -456,6 +466,10 @@ async function route(state, request) {
         storageKind: storage?.kind ?? 'local', storage: settings })
     state.projects.push(value)
     state.projectConversations[value.id] ??= []
+    if (state.createReceipt === 'truncated')
+      return { status: 201, contentType: 'application/json', body: '{"project":', headers: { Location: '/api/projects/' + id } }
+    if (state.createReceipt === 'contradictory')
+      return { ...json({ project: value, omittedFiles: [], import: null }, 201), headers: { Location: '/api/projects/' + p1 } }
     return json({ project: value, omittedFiles: request.import ? ['assets/video.mp4'] : [], import: request.import ? { files: 128, directories: 14,
       symbolicLinks: 1, bytes: 2_400_000, skippedSpecial: 0, skippedRuntime: 3, skippedRepositories: 0 } : null }, 201)
   }
@@ -466,6 +480,7 @@ async function route(state, request) {
     if (!current) return json({ error: 'Not found' }, 404)
     if (!tail && method === 'PUT') {
       const request = body()
+      if (state.holdProjectUpdate) await state.holdProjectUpdate
       if (request.revision !== current.revision) return json({ error: 'The project changed; reload it.' }, 409)
       if (request.storageCredential?.action === 'replace') {
         if (request.storageCredential.username === 'refused') return json({ error: 'SMB username must be 1-256 characters without control characters.',
@@ -481,7 +496,10 @@ async function route(state, request) {
       return json(current)
     }
     // What keeps the project whatever happens to its conversations (asked before any conversation is deleted for it).
-    if (tail === 'deletion') return json({ blocker: state.projectRefusals[id] ?? null })
+    if (tail === 'deletion') {
+      if (state.holdDeletionCheck) await state.holdDeletionCheck
+      return json({ blocker: state.projectRefusals[id] ?? null })
+    }
     if (!tail && method === 'DELETE') {
       // A failure of the project's own deletion that no pre-check can know (a share that would not unmount).
       if (state.projectDeleteFailures?.[id]) return json({ error: state.projectDeleteFailures[id] }, 503)
@@ -498,11 +516,13 @@ async function route(state, request) {
     }
     if (tail === 'conversations' && method === 'POST') {
       const request = body()
+      if (state.holdCreation) await state.holdCreation
       const value = branch(created, id, request.agentId, request.title ?? 'New coding conversation', 'fix-the-build-1000',
         { forkedFromCheckpointId: request.forkFromCheckpointId })
       state.projectConversations[id].unshift(value)
       state.agentConversations[request.agentId].push(conversation(created, request.agentId, value.title, id))
       state.checkpoints[created] = [checkpoint(1, 'base', null, null, 40, 0, 0, 0)]
+      if (state.unreadableCreation) return { status: 201, contentType: 'application/json', body: '{' }
       return json({ conversation: value, worktreeError: null }, 201)
     }
     if (tail === 'upstream' && method === 'GET') return json(upstreamView(state, id))
@@ -561,8 +581,6 @@ async function route(state, request) {
   }
 
   // Slash commands (CommandRegistry): the listing and a /btw side answer whose markdown carries raw HTML.
-  // The caller's execution environment (the Terminal and Runtime panes read it to explain a quarantine).
-  if (p === '/api/runtime') return json({ environment: state.environment ?? { state: 'ready', reason: null, operator_action_required: false } })
   if (p === '/api/commands') return json({ commands: [
     { name: 'btw', description: 'Ask a side question without adding it to the conversation.', argumentHint: '<question>', source: 'builtin',
       kind: 'control', aliases: [], path: null, mcp: null },
@@ -677,7 +695,11 @@ async function route(state, request) {
       state.modes[id] = { mode: request.mode, revision: current.revision + 1 }
       return json(state.modes[id])
     }
-    if (tail === 'terminals' && method === 'GET') return json((state.terminals[id] ?? []).map(terminalView))
+    if (tail === 'terminals' && method === 'GET') {
+      const result = json((state.terminals[id] ?? []).map(terminalView))
+      if (state.holdTerminalList) await state.holdTerminalList
+      return result
+    }
     if (tail === 'terminals' && method === 'POST') {
       const request = body()
       const items = state.terminals[id] ??= []
@@ -714,6 +736,11 @@ async function route(state, request) {
       state.checkpoints[id].unshift(item)
       return json({ status: 'saved', checkpoint: item, note: null })
     }
+    if (tail === 'checkpoints' && state.pageCheckpoints) {
+      if (!url.searchParams.has('before')) return json({ checkpoints: state.checkpoints[id].slice(0, 3), more: true })
+      if (state.pageCheckpoints === 'fail') return json({ error: 'Earlier checkpoints unavailable.' }, 503)
+      return json({ checkpoints: state.checkpoints[id].slice(3), more: false })
+    }
     if (tail === 'checkpoints') return json({ checkpoints: state.checkpoints[id] ?? [], more: false })
     if (/^checkpoints\/[^/]+\/diff$/.test(tail)) {
       const checkpointId = tail.split('/')[1]
@@ -723,6 +750,13 @@ async function route(state, request) {
       const base = item.kind === 'turn' || item.kind === 'milestone' ? 'parent' : previous ? 'previous' : 'none'
       return json({ checkpoint: item, base, from: base === 'previous' ? previous.id : null,
         fromCommit: base === 'parent' ? sha('f') : base === 'previous' ? previous.commit : null, diff: patch, truncated: false })
+    }
+    if (tail === 'diff' && state.cutPatch) {
+      const split = patch.indexOf('diff --git a/old.txt')
+      if (url.searchParams.get('path') === 'old.txt') return json({ from: sha('a'), filesChanged: 1, insertions: 0, deletions: 1,
+        diff: patch.slice(split), truncated: false, omittedFiles: [] })
+      return json({ from: sha('a'), filesChanged: 3, insertions: 4, deletions: 2,
+        diff: patch.slice(0, split), truncated: true, omittedFiles: [] })
     }
     if (tail === 'diff') return json(url.searchParams.get('base') === 'head'
       ? { from: sha('6'), filesChanged: 0, insertions: 0, deletions: 0, diff: '', truncated: false, omittedFiles: [] }
@@ -1001,6 +1035,10 @@ try {
       await page.locator('.workspace-content').getByRole('button', { name: 'New conversation in Owner project' }).click()
       const dialog = page.getByRole('dialog', { name: 'New coding conversation' })
       await dialog.getByLabel('Title').fill('Fix the build')
+      await page.keyboard.press('Escape')
+      const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+      await discard.getByRole('button', { name: 'Keep editing' }).click()
+      assert.equal(await dialog.getByLabel('Title').inputValue(), 'Fix the build')
       await dialog.getByRole('button', { name: 'Create conversation' }).click()
       await dialog.waitFor({ state: 'detached' })
       await title.filter({ hasText: 'Fix the build' }).waitFor()
@@ -1054,10 +1092,27 @@ try {
       await emitState(c2, agentB)
       await rail.locator('.coding-row[aria-current="true"]', { hasText: 'Explore the parser' }).waitFor()
     })
+    await check('Go to restores each mode’s conversation even when the agents differ', async () => {
+      const palette = page.getByRole('dialog', { name: 'Go to' })
+      const chooseMode = async name => {
+        await page.keyboard.press('Control+k')
+        await palette.getByRole('group', { name: 'Views' }).getByRole('option', { name, exact: true }).click()
+        await palette.waitFor({ state: 'detached' })
+      }
+      await chooseMode('Chat')
+      await title.filter({ hasText: 'Plain chat' }).waitFor()
+      await emitState(plain, agentA)
+      assert.deepEqual(await liveStreams(), [plain])
+      await chooseMode('Coding')
+      await title.filter({ hasText: 'Explore the parser' }).waitFor()
+      await emitState(c2, agentB)
+      assert.deepEqual(await liveStreams(), [c2])
+      await rail.locator('.coding-row[aria-current="true"]', { hasText: 'Explore the parser' }).waitFor()
+    })
     await check('a conversation created in Chat mode leaves the Coding selection alone', async () => {
       await modeButton('Chat').click()
       await title.filter({ hasText: 'Plain chat' }).waitFor()
-      await rail.getByText('New conversation', { exact: true }).click()
+      await rail.locator('summary[aria-label="New conversation options"]').click()
       await rail.locator('.create-form').getByLabel('Title').fill('Notes')
       await rail.locator('.create-form').getByRole('button', { name: 'Create conversation' }).click()
       await title.filter({ hasText: 'Notes' }).waitFor()
@@ -1139,6 +1194,11 @@ try {
       await shot('desktop-rail-activity')
     })
     await check('a turn starting in the selected conversation shows Working on its row and re-reads the list once', async () => {
+      const bar = page.locator('.coding-bar')
+      const plan = bar.getByRole('button', { name: 'Plan', exact: true })
+      await plan.click()
+      const stopJobs = bar.getByRole('button', { name: 'Cancel 1 job and switch' })
+      await stopJobs.waitFor()
       const before = listReads()
       state.transcripts[c1] = { messages: [{ id: uuid(800), conversationId: c1, runId: null, runSequence: null, role: 'user',
         content: 'Build the Coding mode UI.', createdAt: stamp(2) }], toolExecutions: [],
@@ -1151,6 +1211,14 @@ try {
       for (let attempt = 0; attempt < 50 && listReads() === before; attempt++) await page.waitForTimeout(50)
       await page.waitForTimeout(300)
       assert.equal(listReads(), before + 1, 'the run start re-reads the project rows once, with no polling')
+      assert.equal(await plan.isDisabled(), true)
+      assert.equal(await stopJobs.count(), 0, 'a new turn withdraws the previous cancellation offer')
+      state.transcripts[c1].runs[0] = { ...state.transcripts[c1].runs[0], status: 'succeeded', completedAt: stamp(12) }
+      await emitState(c1, agentA)
+      await page.waitForFunction(() => !document.querySelector('.coding-bar .mode-toggle button')?.disabled)
+      assert.equal(await stopJobs.count(), 0)
+      assert.equal(state.bodies.some(item => item.path.endsWith('/coding/mode') && item.body.cancelRunning), false)
+
     })
     await check('rail activity: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
@@ -1182,7 +1250,17 @@ try {
     })
     await check('a channel binding that targets the project stops the deletion before any conversation is deleted', async () => {
       state.projectRefusals[p1] = 'The project is the target of 1 channel binding(s) (Cloak #dev); remove the project from those bindings or delete them first (Channel Bindings).'
-      await dialog.getByRole('button', { name: 'Confirm delete' }).click()
+      const deletion = Promise.withResolvers()
+      state.holdDeletionCheck = deletion.promise
+      try {
+        await dialog.getByRole('button', { name: 'Confirm delete' }).click()
+        await dialog.getByText('Checking that the project can be deleted…').waitFor()
+        const tab = dialog.getByRole('tab', { name: 'Delete' })
+        await tab.press('Home')
+        assert.equal(await tab.getAttribute('aria-selected'), 'true', 'keyboard tab navigation cannot abandon an active deletion')
+        await page.keyboard.press('Escape')
+        assert.equal(await dialog.isVisible(), true)
+      } finally { deletion.resolve(); delete state.holdDeletionCheck }
       await dialog.getByRole('alert').getByText(/The project is the target of 1 channel binding\(s\) \(Cloak #dev\).* Nothing was deleted\./).waitFor()
       assert.deepEqual(deletes(), [], 'no conversation and no project was deleted')
       assert.deepEqual(await rail.locator('.coding-row strong').allTextContents(), ['Add the coding UI', 'Explore the parser', 'Old spike'])
@@ -1412,6 +1490,14 @@ try {
       assert.equal(await name.getAttribute('maxlength'), '200')
       state.milestoneNothing = true
       await name.fill('  Parser works  ')
+      await inspector.getByRole('tab', { name: /^Terminal/ }).click()
+      await inspector.getByText(/No terminal is open/).waitFor()
+      await inspector.getByRole('tab', { name: /Checkpoints/ }).click()
+      assert.equal(await name.inputValue(), '  Parser works  ', 'checking terminals preserves the milestone draft')
+      await inspector.getByRole('button', { name: 'Collapse the coding inspector' }).click()
+      await inspector.getByRole('button', { name: /open the coding inspector/ }).click()
+      assert.equal(await name.inputValue(), '  Parser works  ', 'collapsing preserves the milestone draft')
+      assert.deepEqual(saves(), [], 'returning to the form never submits it')
       await name.press('Enter')
       await inspector.getByRole('status').filter({ hasText: 'Nothing changed since the last commit. There is nothing to save.' }).waitFor()
       assert.equal(await name.inputValue(), '  Parser works  ')
@@ -1448,12 +1534,22 @@ try {
       assert.deepEqual(state.bodies.filter(item => item.path.endsWith('/rewind')).map(item => item.body), [{ checkpointId: uuid(107), scope: 'files' }])
     })
     await check('in Plan mode the milestone control is disabled and says what to do', async () => {
+      await name.fill('Keep this name on the current branch only')
       await bar.getByRole('button', { name: 'Plan', exact: true }).click()
       await bar.getByRole('alert').getByRole('button', { name: 'Cancel 1 job and switch' }).click()
       await page.waitForFunction(() => document.querySelector('.coding-bar')?.dataset.mode === 'plan')
       await inspector.getByText('Plan mode changes no files: switch to Build to save a milestone.').waitFor()
       assert.equal(await name.isDisabled(), true)
       assert.equal(await name.getAttribute('aria-describedby'), await inspector.getByText('Plan mode changes no files: switch to Build to save a milestone.').getAttribute('id'))
+      assert.equal(saves().length, 2)
+    })
+    await check('a different conversation never inherits the previous milestone name', async () => {
+      assert.equal(await name.inputValue(), 'Keep this name on the current branch only')
+      await page.locator('.project-rail .coding-row', { hasText: 'Explore the parser' }).click()
+      await page.locator('#messages-title', { hasText: 'Explore the parser' }).waitFor()
+      await emitState(c2, agentB)
+      await inspector.getByRole('tab', { name: /Checkpoints/ }).click()
+      assert.equal(await name.inputValue(), '')
       assert.equal(saves().length, 2)
     })
     await check('milestone: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
@@ -1481,7 +1577,7 @@ try {
       await notice.getByRole('button', { name: 'Cancel 1 job and switch' }).click()
       await page.waitForFunction(() => document.querySelector('.coding-bar')?.dataset.mode === 'plan')
       const modes = state.bodies.filter(item => item.path === `/api/conversations/${c1}/coding/mode`).map(item => item.body)
-      assert.deepEqual(modes, [{ mode: 'plan', revision: 1, cancelRunning: false }, { mode: 'plan', revision: 1, cancelRunning: true }])
+      assert.deepEqual(modes, [{ mode: 'plan', revision: 1, cancelRunning: false }, { mode: 'plan', revision: 1, cancelRunning: true, expectedRunningJobs: [job], expectedOpenTerminals: [] }])
       assert.equal(await bar.getByRole('button', { name: 'Plan', exact: true }).getAttribute('aria-pressed'), 'true')
       assert.equal(await bar.getByRole('alert').count(), 0)
       // Plan mode changes no files: the sync says so instead of being refused.
@@ -1531,6 +1627,31 @@ try {
       await inspector.getByText('Nothing changed since the latest turn commit.').waitFor()
       assert.ok(state.requests.some(r => r.path === `/api/conversations/${c1}/diff` && r.search.includes('base=head')))
     })
+    await check('refreshing a truncated worktree diff invalidates separately loaded files', async () => {
+      state.cutPatch = true
+      try {
+        await inspector.getByRole('button', { name: 'Since main', exact: true }).click()
+        const load = inspector.getByRole('button', { name: 'Load diff', exact: true })
+        await load.click()
+        const old = inspector.locator('.diff-file > summary', { hasText: 'old.txt' })
+        await old.waitFor()
+        await inspector.getByRole('button', { name: 'Refresh changes' }).click()
+        await load.waitFor()
+        assert.equal(await old.count(), 0)
+      } finally { delete state.cutPatch }
+    })
+    await check('retrying an earlier page keeps the checkpoint cursor', async () => {
+      state.pageCheckpoints = 'fail'
+      await inspector.getByRole('tab', { name: /Checkpoints/ }).click()
+      await inspector.getByRole('button', { name: 'Load earlier checkpoints' }).click()
+      await inspector.getByText('Earlier checkpoints unavailable.').waitFor()
+      state.pageCheckpoints = 'ready'
+      await inspector.getByRole('button', { name: 'Retry', exact: true }).click()
+      await inspector.getByRole('button', { name: /Branch start #1/ }).waitFor()
+      const reads = state.requests.filter(r => r.path === `/api/conversations/${c1}/checkpoints`).slice(-2)
+      assert.deepEqual(reads.map(read => new URLSearchParams(read.search).get('before')), ['4', '4'])
+      delete state.pageCheckpoints
+    })
     await check('Checkpoints group turns with their steps; both rewinds confirm, then Redo', async () => {
       await inspector.getByRole('tab', { name: /Checkpoints/ }).click()
       await inspector.getByText('Coder: Wire the inspector panes').waitFor()
@@ -1541,6 +1662,7 @@ try {
       await inspector.getByRole('button', { name: 'Rewind files & conversation' }).click()
       const dialog = page.getByRole('dialog', { name: 'Rewind to this checkpoint' })
       await dialog.getByText(/hidden from the transcript and from the model/).waitFor()
+      await dialog.getByText(/Redo is available until the next turn starts or a sync or milestone moves the branch/).waitFor()
       await dialog.getByText(/force-updated/).count().then(count => assert.equal(count, 0, 'no pull request is open yet'))
       await shot('desktop-rewind-dialog')
       // Sent right after a run: refused twice as still settling, then retried by the page without an error.
@@ -1641,6 +1763,7 @@ try {
       const dialog = page.getByRole('dialog', { name: 'Open pull request' })
       await dialog.getByText('This publishes conversation text to GitHub.').waitFor()
       await dialog.getByText(/harness\/harness-web\/add-the-coding-ui-1000/).waitFor()
+      assert.equal(await dialog.getByRole('button', { name: 'Cancel' }).evaluate(button => button === document.activeElement), true)
       await shot('desktop-pr-dialog')
       await dialog.getByRole('button', { name: 'Push and open pull request' }).click()
       await dialog.waitFor({ state: 'detached' })
@@ -1652,6 +1775,9 @@ try {
       await bar.getByText('Updated after each turn', { exact: false }).waitFor()
       assert.equal(await bar.getByRole('link', { name: 'View on GitHub' }).getAttribute('href'), 'https://github.com/example/harness-web/pull/12')
       await shot('desktop-pr-chip')
+      await bar.getByRole('button', { name: 'Close details' }).click()
+      await bar.locator('.pr-popover').waitFor({ state: 'detached' })
+      await bar.getByRole('button', { name: 'PR #12 Open' }).click()
       // Escape inside the details closes them and returns focus to the chip.
       await bar.getByRole('link', { name: 'View on GitHub' }).focus()
       await page.keyboard.press('Escape')
@@ -1676,13 +1802,26 @@ try {
       await dialog.getByRole('tab', { name: 'GitHub' }).click()
       await dialog.getByText('No token', { exact: true }).waitFor()
       await dialog.getByLabel('Repository URL').fill('https://github.com/example/scratch')
+      const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+      await dialog.getByRole('tab', { name: 'GitHub' }).press('ArrowRight')
+      await discard.getByRole('button', { name: 'Keep editing' }).click()
+      assert.equal(await dialog.getByLabel('Repository URL').inputValue(), 'https://github.com/example/scratch')
       await dialog.getByRole('button', { name: 'Connect repository' }).click()
       await dialog.getByRole('button', { name: 'Save GitHub settings' }).waitFor()
       const upstream = state.bodies.findLast(item => item.method === 'PUT' && item.path === `/api/projects/${p2}/upstream`).body
       assert.equal(upstream.credentialAction, 'keep')
       assert.equal('token' in upstream, false)
       assert.equal(await dialog.getByRole('alert').count(), 0)
-      // A press that starts on the backdrop still closes it.
+      // Saving GitHub did not save the name. The backdrop must protect that draft, even on another tab.
+      await page.mouse.click(4, 4)
+      await discard.getByRole('button', { name: 'Keep editing' }).click()
+      await dialog.getByRole('tab', { name: 'General' }).click()
+      assert.equal(await name.inputValue(), 'Scratch draft')
+      await dialog.getByRole('button', { name: 'Open in Settings → Rules' }).click()
+      await discard.getByRole('button', { name: 'Keep editing' }).click()
+      assert.equal(await name.inputValue(), 'Scratch draft')
+      // A press that starts on the backdrop still closes a clean dialog.
+      await name.fill('Scratch')
       await page.mouse.click(4, 4)
       await dialog.waitFor({ state: 'detached' })
       delete state.upstreams[p2]
@@ -1757,6 +1896,46 @@ try {
     await context.close()
   })
 
+  // An early live Build update removes the special action while its PUT is still in flight.
+  // The ordinary reply controls must stay blocked. A later Plan update supersedes the PUT.
+  sections.add(async () => {
+    const { context, page, state, emitState } = await open({ navigation: { ...coding, agentId: agentB, conversationId: c2 },
+      setup: value => planQuestion(value, c2, agentB) })
+    await emitState(c2, agentB)
+    await check('a superseded Build receipt cannot approve the plan or re-enable the question early', async () => {
+      const path = `/api/conversations/${c2}/coding/mode`
+      const hold = Promise.withResolvers()
+      let writes = 0
+      await page.route(url => url.pathname === path, async route => {
+        writes++
+        await hold.promise
+        await route.fulfill({ json: { mode: 'build', revision: 3 } })
+      })
+      const card = page.getByRole('article', { name: 'Assistant question' })
+      const approve = card.getByRole('button', { name: 'Switch to Build and approve' })
+      const dismiss = card.getByRole('button', { name: 'Dismiss', exact: true })
+      try {
+        await Promise.all([page.waitForRequest(r => new URL(r.url()).pathname === path), approve.click()])
+        state.modes[c2] = { mode: 'build', revision: 3 }
+        await emitState(c2, agentB)
+        await page.locator('.coding-bar[data-mode=build]').waitFor()
+        assert.equal(await approve.count(), 0)
+        assert.equal(await dismiss.isDisabled(), true)
+        assert.equal(await card.getByRole('radio', { name: 'Keep planning' }).isDisabled(), true)
+        state.modes[c2] = { mode: 'plan', revision: 4 }
+        await emitState(c2, agentB)
+        await page.locator('.coding-bar[data-mode=plan]').waitFor()
+        assert.equal(await dismiss.isDisabled(), true)
+      } finally { hold.resolve() }
+      await page.getByRole('alert').filter({ hasText: 'The mode change could not be verified.' }).waitFor()
+      assert.equal(await dismiss.isEnabled(), true)
+      assert.equal(writes, 1)
+      assert.equal(state.bodies.some(item => item.path.endsWith('/turns')), false)
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  })
+
   // 3. After a reload: the rewind banner comes from the server, and a Plan-mode question asks to switch to Build.
   sections.add(async () => {
     const { context, page, state, emitState, shot } = await open({ navigation: { ...coding, agentId: agentB, conversationId: c2 } })
@@ -1789,6 +1968,28 @@ try {
       await emitState(c2, agentB)
       await card.getByText(/Switch to Build mode so I can make the change/).waitFor()
       assert.deepEqual(state.requests.filter((request) => request.path.endsWith('/pending-question')), [])
+    })
+    await check('choosing a suggested answer preserves a typed response until submission', async () => {
+      const card = page.getByRole('article', { name: 'Assistant question' })
+      const typed = card.getByRole('textbox', { name: 'Or enter a custom response' })
+      const choice = card.getByRole('radio', { name: 'Keep planning' })
+      await typed.fill('Please explain the final step.')
+      await choice.check()
+      assert.equal(await typed.count(), 0)
+      await card.getByRole('button', { name: 'Use my typed response' }).click()
+      await page.waitForFunction(() => document.activeElement?.matches('.ask-user-custom textarea'))
+      assert.equal(await typed.inputValue(), 'Please explain the final step.')
+      assert.equal(await choice.isChecked(), false)
+      await card.getByRole('button', { name: 'Switch to Build and approve', exact: true }).click()
+      await card.getByRole('button', { name: 'Confirm approval', exact: true }).waitFor()
+      await card.getByRole('button', { name: 'Cancel', exact: true }).click()
+      assert.equal(await page.locator('.coding-bar').getAttribute('data-mode'), 'plan')
+      assert.equal(await typed.inputValue(), 'Please explain the final step.')
+      await card.getByRole('button', { name: 'Dismiss', exact: true }).click()
+      await card.getByRole('button', { name: 'Confirm dismissal' }).waitFor()
+      await card.getByRole('button', { name: 'Cancel', exact: true }).click()
+      assert.equal(await typed.inputValue(), 'Please explain the final step.')
+      await typed.fill('')
     })
     await check('Switch to Build on the Plan-mode question switches the mode and answers the question', async () => {
       const card = page.getByRole('article', { name: 'Assistant question' })
@@ -1845,7 +2046,11 @@ try {
       await composer.pressSequentially('/b')
       const listbox = page.getByRole('listbox', { name: 'Slash commands' })
       await listbox.getByRole('option', { name: /\/btw/ }).waitFor()
-      assert.equal(await composer.getAttribute('aria-expanded'), 'true')
+      assert.equal(await composer.and(page.getByRole('textbox', { name: /^New user message/ })).count(), 1)
+      assert.equal(await composer.getAttribute('aria-haspopup'), 'listbox')
+      assert.equal(await composer.getAttribute('aria-autocomplete'), 'list')
+      assert.equal(await composer.getAttribute('aria-expanded'), null)
+      assert.equal(await composer.getAttribute('aria-controls'), await listbox.getAttribute('id'))
       assert.equal(await listbox.getByRole('option').count(), 1, 'the prefix filters the listing')
       await page.keyboard.press('Enter')
       assert.equal(await composer.inputValue(), '/btw ')
@@ -2064,23 +2269,36 @@ try {
       await bar.getByRole('button', { name: 'Plan', exact: true }).click()
       const notice = bar.getByRole('alert')
       await notice.getByText('1 terminal is open with write access.', { exact: false }).waitFor()
+      const confirmedTerminal = state.terminals[c1][0].id
       await shot('desktop-plan-refusal-terminal')
       await notice.getByRole('button', { name: 'Close 1 terminal and switch' }).click()
       await page.waitForFunction(() => document.querySelector('.coding-bar')?.dataset.mode === 'plan')
       await emitState(c1, agentA)
       await inspector.getByText('Plan mode: new terminals have a read-only worktree.').waitFor()
+      const confirmation = state.bodies.filter(item => item.path.endsWith('/coding/mode')).at(-1).body
+      assert.deepEqual(confirmation.expectedRunningJobs, [])
+      assert.deepEqual(confirmation.expectedOpenTerminals, [confirmedTerminal])
       await inspector.getByRole('button', { name: 'New terminal' }).click()
       await inspector.getByRole('tab', { name: /Terminal 1/ }).waitFor()
       const planTerminal = state.terminals[c1][0]
       assert.equal(planTerminal.mode, 'plan')
+      // A list started with the current terminal must not restore it after a later close.
+      const list = Promise.withResolvers()
+      state.holdTerminalList = list.promise
+      const pending = page.waitForRequest(request => request.method() === 'GET' && request.url().endsWith(`/conversations/${c1}/terminals`))
       await emitState(c1, agentA)
+      const request = await pending
       await inspector.getByRole('tab', { name: /Terminal 1.*Read-only/ }).waitFor()
       await page.waitForFunction((id) => window.__sources.some(source => source.readyState !== 2 && source.url.includes(`/terminals/${id}/events`)), planTerminal.id)
       await emitFrame(planTerminal, 'terminal-output', frame(planTerminal, { output: '. $ ', nextOffset: 4, outputBytes: 4 }))
       await inspector.getByText('Connected · read-only worktree (started in Plan mode)').waitFor()
       await shot('desktop-terminal-plan')
-      await inspector.getByRole('button', { name: 'Close', exact: true }).click()
-      await inspector.getByText(/No terminal is open/).waitFor()
+      try {
+        await inspector.getByRole('button', { name: 'Close', exact: true }).click()
+        await inspector.getByText(/No terminal is open/).waitFor()
+      } finally { list.resolve(); delete state.holdTerminalList }
+      assert.equal(await request.response(), null, 'the outdated list request was cancelled')
+      assert.equal(await inspector.getByRole('tab', { name: /Terminal 1/ }).count(), 0)
       assert.deepEqual(state.bodies.filter(item => item.method === 'DELETE').map(item => item.path), [`/api/conversations/${c1}/terminals/${planTerminal.id}`])
     })
     await check('terminal tabs: one Tab stop on the shown terminal; arrows, Home and End move between terminals and show each one', async () => {
@@ -2109,7 +2327,7 @@ try {
     })
     await check('a quarantined environment is explained in the Runtime and Terminal panes, with what an Administrator must do', async () => {
       assert.equal(await inspector.getByText(/execution environment is quarantined/).count(), 0, 'nothing is said while the environment is fine')
-      state.environment = { state: 'quarantined', reason: 'termination_unproved', operator_action_required: true }
+      state.environment = { state: 'quarantined', reason: null, operator_action_required: true }
       await inspector.getByRole('tab', { name: /Runtime/ }).click()
       const notice = inspector.getByRole('alert').filter({ hasText: 'Your execution environment is quarantined' })
       await notice.waitFor()
@@ -2447,6 +2665,23 @@ try {
       assert.equal(await dialog.getByLabel('New password').inputValue(), '', 'the password is never prefilled')
       await username.fill('refused')
       await dialog.getByLabel('New password').fill('N3w-pass')
+      await dialog.getByRole('tab', { name: 'General' }).click()
+      const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+      await discard.waitFor()
+      assert.equal(await discard.locator('input').count(), 0)
+      await page.keyboard.press('Escape')
+      assert.equal(await username.inputValue(), 'refused')
+      // The separate credential form also issues a full project PUT at the current revision.
+      const update = Promise.withResolvers()
+      state.holdProjectUpdate = update.promise
+      try {
+        await dialog.getByLabel('Soft quota (GiB)').fill('12')
+        await dialog.getByRole('button', { name: 'Save changes' }).click()
+        await dialog.getByRole('button', { name: 'Saving…' }).waitFor()
+        assert.equal(await dialog.getByRole('button', { name: 'Save credential' }).isDisabled(), true)
+      } finally { update.resolve(); delete state.holdProjectUpdate }
+      await dialog.getByText('Settings saved.').waitFor()
+      assert.equal(await username.inputValue(), 'refused')
       await dialog.getByRole('button', { name: 'Save credential' }).click()
       await dialog.getByText('SMB username must be 1-256 characters without control characters.').waitFor()
       assert.equal(await username.getAttribute('aria-invalid'), 'true')
@@ -2543,6 +2778,48 @@ try {
     await context.close()
   })
 
+  // A POST is not canceled by leaving the view. It still updates its project, never a later selection or dialog.
+  for (const leave of [false, true]) sections.add(async () => {
+    const { context, page, state, emitState } = await open({ navigation: coding })
+    await check(leave ? 'late creation respects leaving Coding and a newer dialog' : 'an unreadable creation receipt refreshes the project without reoffering a duplicate', async () => {
+      const group = page.locator('.project-rail .project-group', { hasText: 'Harness web' })
+      const create = group.getByRole('button', { name: 'New conversation' })
+      const dialog = page.getByRole('dialog', { name: 'New coding conversation' })
+      const url = `/api/projects/${p1}/conversations`
+      await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
+      await emitState(c1, agentA)
+      await group.locator('.coding-row[aria-current="true"]', { hasText: 'Add the coding UI' }).waitFor()
+      const response = Promise.withResolvers()
+      state.holdCreation = response.promise
+      state.unreadableCreation = !leave
+      try {
+        await create.click()
+        await dialog.getByLabel('Title').fill('First branch')
+        const posted = page.waitForRequest(request => request.url().endsWith(url) && request.method() === 'POST')
+        await dialog.getByRole('button', { name: 'Create conversation' }).click()
+        await posted
+        if (leave) {
+          await page.evaluate(() => { location.hash = '#/help' })
+          await page.getByRole('dialog', { name: 'Discard unsaved changes?' }).getByRole('button', { name: 'Discard', exact: true }).click()
+          await page.locator('#help-content-title').waitFor()
+          await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
+          await create.click()
+          await dialog.getByLabel('Title').fill('Another branch')
+        }
+      } finally { response.resolve() }
+      await group.locator('.coding-row', { hasText: 'First branch' }).waitFor()
+      if (leave) assert.equal(await dialog.getByLabel('Title').inputValue(), 'Another branch')
+      else {
+        await dialog.waitFor({ state: 'detached' })
+        await page.getByRole('alert').filter({ hasText: 'The conversation was created, but its details could not be confirmed.' }).waitFor()
+      }
+      assert.match(await page.locator('#messages-title').innerText(), /Add the coding UI/)
+      assert.equal(state.requests.filter(r => r.method === 'POST' && r.path === url).length, 1)
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  })
+
   // 6. Phone layouts and the forced-colors palette.
   sections.add(async () => {
     const { context, page, state, overflow } = await open({ viewport: { width: 390, height: 844 } })
@@ -2555,6 +2832,22 @@ try {
       await page.getByRole('button', { name: 'Hide Projects' }).click()
       await page.getByRole('heading', { name: 'Select a coding conversation or create a project' }).waitFor()
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+    })
+    await check('phone: direct Chat and Coding buttons preserve both selections without reopening the rail', async () => {
+      const frame = page.locator('[data-view="chat"]')
+      const actions = frame.locator('.workspace-pane-actions')
+      await frame.getByRole('button', { name: 'Projects', exact: true }).click()
+      await frame.locator('.project-toggle', { hasText: 'Harness web' }).click()
+      await frame.locator('.coding-row', { hasText: 'Add the coding UI' }).click()
+      const title = page.locator('#messages-title')
+      await title.filter({ hasText: 'Add the coding UI' }).waitFor()
+      for (const mode of ['Chat', 'Coding', 'Chat']) {
+        await actions.getByRole('button', { name: mode, exact: true }).click()
+        await title.filter({ hasText: mode === 'Chat' ? 'Plain chat' : 'Add the coding UI' }).waitFor()
+        assert.equal(await frame.getAttribute('data-pane'), 'content')
+        assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      }
+      assert.equal(state.bodies.some(item => item.method === 'POST' && item.path.endsWith('/conversations')), false)
     })
     await check('phone mode switch: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
@@ -3162,6 +3455,13 @@ try {
     await check('subagents forced colors: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
   })
+  const historyHasRoom = async page => {
+    const space = await page.locator('[data-view="chat"] .messages').evaluate(el => {
+      const style = getComputedStyle(el)
+      return el.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom)
+    })
+    assert.ok(space > 0, 'coding notices must leave space inside the transcript padding')
+  }
   for (const width of [390, 320]) sections.add(async () => {
     const { context, page, state, emitState, shot, overflow } = await open({ viewport: { width, height: 844 }, navigation: coding, setup: addProblems })
     await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
@@ -3177,7 +3477,14 @@ try {
       await dialog.getByRole('button', { name: 'Sync', exact: true }).click()
       await bar.locator('.sync-notice').getByText(/2 files conflict with the latest main\. Nothing was changed\./).waitFor()
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      await historyHasRoom(page)
+      const files = bar.getByRole('list', { name: 'Conflicting files' })
+      const summary = bar.locator('.sync-notice summary')
+      assert.equal(await files.count(), 0)
       await shot(`phone-${width}-sync-conflicts`)
+      await summary.click()
+      assert.deepEqual(await files.locator('li').allTextContents(), state.syncConflicts[c1])
+      await summary.click()
       await bar.locator('.sync-notice').getByRole('button', { name: 'Dismiss' }).click()
       await bar.locator('.sync-notice').waitFor({ state: 'detached' })
     })
@@ -3196,8 +3503,16 @@ try {
       const inspector = page.locator('.coding-inspector.open')
       await inspector.getByRole('tab', { name: /Checkpoints/ }).click()
       await inspector.getByText('Coder: Wire the inspector panes').waitFor()
+      const names = await inspector.locator('.coding-inspector-tabs .coding-tab-label').evaluateAll(labels => labels.map(label => {
+        const rect = label.getBoundingClientRect()
+        const tab = label.closest('[role="tab"]').getBoundingClientRect()
+        return rect.width >= label.scrollWidth - 1 && rect.left >= tab.left && rect.right <= tab.right
+          && rect.left >= 0 && rect.right <= innerWidth && rect.height > 1 ? label.textContent : null
+      }))
+      assert.deepEqual(names, ['Changes', 'Checkpoints', 'Files', 'Problems', 'Terminal', 'Runtime'], 'every pane is named on touch screens')
       assert.equal(await page.locator('[data-view="chat"] > .workspace-content').isVisible(), false, 'the inspector replaces the conversation')
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      await inspector.getByLabel('Milestone name').fill('Snapshot before parser changes')
       await shot(`phone-${width}-checkpoints`)
       await inspector.getByRole('tab', { name: /Changes/ }).click()
       await inspector.locator('.diff-file', { hasText: 'README.md' }).locator('summary').click()
@@ -3210,7 +3525,17 @@ try {
       await inspector.getByRole('tab', { name: /^Problems/ }).click()
       await inspector.getByRole('list', { name: 'Problems in src/big.py' }).waitFor()
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      const filters = inspector.getByRole('group', { name: 'Show', exact: true }).getByRole('button')
+      assert.deepEqual(await filters.allTextContents(), ['All', 'Errors & warnings', 'Errors'])
+      assert.deepEqual(await filters.evaluateAll(buttons => buttons.filter(button => {
+        const text = document.createRange()
+        text.selectNodeContents(button)
+        const label = text.getBoundingClientRect(), box = button.getBoundingClientRect()
+        return label.left < box.left || label.right > box.right || label.top < box.top || label.bottom > box.bottom
+      }).map(button => button.textContent)), [], 'the text of every severity choice is readable')
       await shot(`phone-${width}-problems`)
+      await inspector.getByRole('tab', { name: /Checkpoints/ }).click()
+      assert.equal(await inspector.getByLabel('Milestone name').inputValue(), 'Snapshot before parser changes')
       await inspector.getByRole('button', { name: 'Back to the conversation' }).click()
       await page.locator('[data-view="chat"] > .workspace-content').waitFor()
       await page.locator('.coding-bar').getByRole('button', { name: 'Settings for Harness web' }).click()
@@ -3226,6 +3551,10 @@ try {
       await page.locator('.project-rail .project-group', { hasText: 'Harness web' }).getByRole('button', { name: 'New conversation' }).click()
       const dialog = page.getByRole('dialog', { name: 'New coding conversation' })
       await dialog.getByLabel('Title').fill('Fix the build')
+      await page.keyboard.press('Escape')
+      const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+      await discard.getByRole('button', { name: 'Keep editing' }).click()
+      assert.equal(await dialog.getByLabel('Title').inputValue(), 'Fix the build')
       await dialog.getByRole('button', { name: 'Create conversation' }).click()
       await dialog.waitFor({ state: 'detached' })
       await page.locator('#messages-title', { hasText: 'Fix the build' }).waitFor()
@@ -3242,7 +3571,15 @@ try {
       await check(`phone ${width}px: the offline notice, the rail badge and the share form fit one pane`, async () => {
         await page.locator('.coding-bar .storage-offline').getByText('The share did not answer a probe within 5 s.').waitFor()
         assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+        await historyHasRoom(page)
+        const notice = page.locator('.coding-bar .storage-offline')
+        await notice.getByRole('button', { name: 'Check now' }).waitFor()
+        const details = notice.getByText(/checks every 10 seconds/)
+        assert.equal(await details.isVisible(), false)
         await shot(`phone-${width}-storage-offline`)
+        await notice.locator('summary').click()
+        await details.waitFor()
+        await notice.locator('summary').click()
         await page.getByRole('button', { name: /open the coding inspector/ }).click()
         await page.locator('.coding-inspector.open .storage-offline').waitFor()
         assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
@@ -3295,6 +3632,201 @@ try {
       await shot('desktop-forced-colors-storage-offline')
     })
     await check('forced colors storage: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  })
+  // A stopped Kubernetes owner can create a project. A deployment without owner
+  // runtimes can show the existing conversations but cannot run Git.
+  sections.add(async () => {
+    const hold = Promise.withResolvers()
+    const { context, page, state, shot, overflow } = await open({
+      auth: () => authState({ user: { ...authState().user, role: 'User' } }),
+      setup: value => {
+        value.environment = { state: 'stopped', reason: 'execution_unsupported', operator_action_required: false }
+        value.holdEnvironment = hold.promise
+      },
+    })
+    const rail = page.locator('[data-view="chat"] .workspace-rail')
+    const checksOfOwner = () => state.requests.filter(r => r.path === '/api/account/execution')
+    const create = page.getByRole('button', { name: /New project/ })
+    await check('a regular account sees the execution requirement before any new project form or credential field', async () => {
+      await rail.getByRole('button', { name: 'Plain chat' }).waitFor()
+      assert.equal(checksOfOwner().length, 0, 'ordinary Chat does no extra work')
+      await rail.getByRole('button', { name: 'Coding', exact: true }).click()
+      try {
+        await page.getByText('Checking project availability…', { exact: true }).waitFor()
+        assert.equal(await create.count(), 0)
+      } finally { hold.resolve() }
+      await page.getByRole('heading', { name: 'Project creation is unavailable here' }).waitFor()
+      assert.ok(checksOfOwner().length > 0 && checksOfOwner().every(r => r.method === 'GET'))
+      assert.equal(await create.count(), 0)
+      assert.equal(await page.locator('.project-new-conversation').count(), 0)
+      const project = rail.locator('.project-toggle', { hasText: 'Harness web' })
+      if (await project.getAttribute('aria-expanded') !== 'true') await project.click()
+      await rail.locator('.coding-row', { hasText: 'Add the coding UI' }).waitFor()
+      assert.equal(await rail.locator('.project-new-conversation').count(), 0)
+      await shot('desktop-no-execution')
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      await page.getByRole('button', { name: 'Switch to Chat' }).click()
+      await rail.getByRole('button', { name: 'Plain chat' }).waitFor()
+      assert.equal(state.bodies.filter(r => r.path === '/api/projects').length, 0)
+      assert.deepEqual(state.errors, [])
+    })
+    hold.resolve()
+    await context.close()
+  })
+
+  sections.add(async () => {
+    const { context, page, state, shot, overflow } = await open({
+      viewport: { width: 320, height: 568 },
+      navigation: { ...coding, conversationId: null },
+      setup: value => {
+        value.projects = []
+        value.environment = { state: 'stopped', reason: 'execution_unsupported', operator_action_required: false }
+      },
+    })
+    await check('the unsupported phone rail explains why creation is unavailable and keeps Chat reachable', async () => {
+      const rail = page.locator('.project-rail')
+      await page.getByRole('heading', { name: 'Project creation is unavailable here' }).waitFor()
+      await page.getByRole('button', { name: 'Switch to Chat' }).waitFor()
+      assert.equal(await page.locator('.workspace-pane-actions').getByRole('button', { name: 'Chat', exact: true }).count(), 0)
+      assert.equal(await page.locator('.jobs-inspector').count(), 0, 'no runtime panel for an absent conversation')
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      await shot('phone-320-no-execution-content')
+      await page.getByRole('button', { name: 'Projects', exact: true }).click()
+      await rail.getByText(/Creating projects requires a Kubernetes installation/).waitFor()
+      assert.equal(await rail.getByRole('button', { name: /New project/ }).count(), 0)
+      assert.equal(await rail.getByRole('checkbox', { name: 'Show finished' }).count(), 0)
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      await shot('phone-320-no-execution')
+      await rail.getByRole('button', { name: 'Chat', exact: true }).click()
+      await page.locator('.rail-new-conversation').waitFor()
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  })
+
+  sections.add(async () => {
+    const { context, page, state } = await open({
+      navigation: coding,
+      setup: value => { value.environmentUnavailable = true },
+    })
+    await check('a failed check can be retried, idle supports creation, and a later refusal keeps the project draft', async () => {
+      const retry = page.getByRole('button', { name: 'Retry execution check' })
+      await retry.waitFor()
+      assert.equal(await page.getByText(/Project creation is unavailable here/).count(), 0)
+      state.environmentUnavailable = false
+      state.environment = { state: 'stopped', reason: null, operator_action_required: false }
+      await retry.click()
+      await retry.waitFor({ state: 'detached' })
+      await page.locator('.project-rail').getByRole('button', { name: /New project/ }).click()
+      const dialog = page.getByRole('dialog', { name: 'New project' })
+      const create = dialog.getByRole('button', { name: 'Create project' })
+      const name = dialog.getByLabel('Name')
+      await name.fill('Keep these settings')
+      state.refuseNewProject = true
+      await create.click()
+      await dialog.getByText(/Project creation is paused/).waitFor()
+      assert.equal(await create.isDisabled(), true)
+      assert.equal(await name.inputValue(), 'Keep these settings')
+      await dialog.locator('form').evaluate(form => form.requestSubmit())
+      await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
+      await page.getByRole('button', { name: 'Keep editing', exact: true }).click()
+      state.environmentUnavailable = true
+      await dialog.getByRole('button', { name: 'Retry execution check' }).click()
+      await dialog.getByText(/The last check failed/).waitFor()
+      assert.equal(await create.isDisabled(), true)
+      state.environmentUnavailable = false
+      state.environment = { state: 'ready', reason: null, operator_action_required: false }
+      await dialog.getByRole('button', { name: 'Retry execution check' }).click()
+      await dialog.locator('button[type="submit"]:enabled').waitFor()
+      assert.equal(await name.inputValue(), 'Keep these settings')
+      assert.equal(state.bodies.filter(r => r.path === '/api/projects').length, 1, 'refresh must not replay creation')
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  })
+  sections.add(async () => {
+    const { context, page, state, emitState } = await open({
+      navigation: coding,
+      auth: () => authState({ user: { ...authState().user, role: 'User' } }),
+    })
+    await check('Terminal and Runtime explain this user’s environment without requesting administrator diagnostics', async () => {
+      await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
+      await emitState(c1, agentA)
+      await page.locator('.project-rail').getByRole('button', { name: /New project/ }).waitFor()
+      const inspector = page.locator('.coding-inspector')
+      const terminal = inspector.getByRole('tab', { name: /^Terminal/ })
+      const runtime = inspector.getByRole('tab', { name: /^Runtime/ })
+      state.environment = { state: 'quarantined', reason: 'unclaimed_pod', operator_action_required: true }
+      await terminal.click()
+      await inspector.getByRole('alert').filter({ hasText: /Your execution environment is quarantined.*earlier server start/ }).waitFor()
+      state.environment = { state: 'stopped', reason: 'execution_unsupported', operator_action_required: false }
+      await runtime.click()
+      await inspector.getByText(/This installation cannot run commands or open terminals/).waitFor()
+      await terminal.click()
+      const openTerminal = inspector.getByRole('button', { name: 'New terminal', exact: true })
+      assert.equal(await openTerminal.isDisabled(), true)
+      assert.equal(await page.locator('.project-new-conversation').count(), 0)
+      assert.ok(state.requests.some(r => r.path === '/api/account/execution'))
+      assert.ok(!state.requests.some(r => r.path === '/api/runtime' || r.method === 'POST' && r.path.endsWith('/terminals')))
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  })
+
+  sections.add(async () => {
+    const hold = Promise.withResolvers()
+    const { context, page, state } = await open({
+      setup: value => {
+        value.environment = { state: 'stopped', reason: 'execution_unsupported', operator_action_required: false }
+        value.holdEnvironment = hold.promise
+      },
+    })
+    await check('returning to Coding ignores the previous visit’s late status', async () => {
+      const rail = page.locator('[data-view="chat"] .workspace-rail')
+      const mode = name => rail.getByRole('button', { name, exact: true })
+      const firstRead = page.waitForRequest('**/api/account/execution')
+      await mode('Coding').click()
+      await firstRead
+      await mode('Chat').click()
+      await rail.getByRole('button', { name: 'Plain chat' }).waitFor()
+      state.environment = { state: 'stopped', reason: null, operator_action_required: false }
+      delete state.holdEnvironment
+      try {
+        await mode('Coding').click()
+        await rail.getByRole('button', { name: /New project/ }).waitFor()
+      } finally { hold.resolve() }
+      await rail.getByRole('button', { name: /New project/ }).click()
+      await page.getByRole('dialog', { name: 'New project' }).waitFor()
+      assert.equal(await page.getByRole('button', { name: 'Create project' }).isEnabled(), true)
+      assert.deepEqual(state.errors, [])
+    })
+    hold.resolve()
+    await context.close()
+  })
+  for (const receipt of ['truncated', 'contradictory']) sections.add(async () => {
+    const { context, page, state } = await open({ navigation: coding, setup: value => { value.createReceipt = receipt } })
+    const rail = page.locator('.project-rail')
+    await check(`a ${receipt} 201 after a clone retires submitted credentials and refreshes Projects without replay`, async () => {
+      await rail.getByRole('button', { name: /New project/ }).click()
+      const create = page.getByRole('dialog', { name: 'New project' })
+      await create.getByLabel('Name').fill('Review project')
+      await create.getByText('A clone of a GitHub repository').click()
+      await create.getByRole('textbox', { name: 'Repository URL' }).fill('https://github.com/example/test-project')
+      await create.getByLabel(/Access token/).fill('fixture-only')
+      const lists = () => state.requests.filter(r => r.method === 'GET' && r.path === '/api/projects').length
+      const before = lists()
+      await create.getByRole('button', { name: 'Create project' }).click()
+      const result = page.getByRole('dialog', { name: 'Project created' })
+      await result.getByText(/could not read the project details/).waitFor()
+      assert.equal(await page.locator('input[type=password]').count(), 0)
+      assert.equal(await result.getByRole('button', { name: 'Create project' }).count(), 0)
+      await result.getByRole('button', { name: 'Done' }).click()
+      await rail.locator('.project-toggle', { hasText: 'Review project' }).waitFor()
+      assert.equal(lists(), before + 1)
+      assert.equal(state.bodies.filter(item => item.path === '/api/projects').length, 1)
+      assert.deepEqual(state.errors, [])
+    })
     await context.close()
   })
   await sections.settle()

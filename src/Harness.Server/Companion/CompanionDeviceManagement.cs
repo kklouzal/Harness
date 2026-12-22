@@ -32,9 +32,9 @@ internal sealed class CompanionDeviceManagement(
 
     // Section 18.2: commit first, then stop everything that depended on the registration. False for a
     // device this owner does not have, whether it exists under another account or not at all.
-    internal async Task<bool> RevokeAsync(Guid ownerUserId, Guid deviceId, CancellationToken cancellationToken)
+    internal async Task<bool> RevokeAsync(Guid ownerUserId, Guid deviceId, CancellationToken cancellationToken, Guid? pendingEnrollmentId = null)
     {
-        var pendingRequests = await devices.RevokeDeviceAsync(ownerUserId, deviceId, time.GetUtcNow(), cancellationToken);
+        var pendingRequests = await devices.RevokeDeviceAsync(ownerUserId, deviceId, time.GetUtcNow(), cancellationToken, pendingEnrollmentId);
         if (pendingRequests is null) return false;
         router.CloseDevice(deviceId, CompanionProtocol.Errors.RegistrationRemoved, "This device's registration was removed.");
         foreach (var request in pendingRequests)

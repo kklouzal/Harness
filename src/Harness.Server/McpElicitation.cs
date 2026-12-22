@@ -599,6 +599,21 @@ internal sealed class McpElicitationService(IConfiguration configuration, McpSto
             }
     }
 
+    // Read the committed outcome even when the call has ended. Only the resolver records expiry.
+    internal async Task<string> ReadStatusAsync(Guid owner, Guid conversationId, Guid id, CancellationToken token)
+    {
+        await using var scope = await store.ScopeAsync(owner, token);
+        await using var command = new NpgsqlCommand("""
+            SELECT status FROM mcp_elicitations
+            WHERE id=@id AND owner_user_id=@owner AND conversation_id=@conversation
+            """, scope.Connection, scope.Transaction);
+        command.Parameters.AddWithValue("id", id);
+        command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        return (string?)await command.ExecuteScalarAsync(token)
+            ?? throw new McpException("elicitation_not_found", "The request for input was not found.");
+    }
+
     /// <summary>
     /// The owner's answer: <c>accept</c> (with validated form content; for URL mode, consent),
     /// <c>decline</c> or <c>cancel</c>. Returns the resulting status.

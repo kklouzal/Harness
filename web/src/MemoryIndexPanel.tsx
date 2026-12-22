@@ -16,6 +16,7 @@ export function MemoryIndexPanel({ agentId, request, onSettled, openConversation
   openConversation?: (conversationId: string) => void
 }) {
   const [status, setStatus] = useState<{ agentId: string; value: MemoryIndexStatus } | null>(null)
+  const [recoveryError, setRecoveryError] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [selected, setSelected] = useState<string[]>([])
@@ -29,6 +30,7 @@ export function MemoryIndexPanel({ agentId, request, onSettled, openConversation
     generation.current++
     setStatus(null)
     setSelected([])
+    setRecoveryError(null)
     setError(null)
     setNotice(null)
   }, [agentId])
@@ -59,12 +61,12 @@ export function MemoryIndexPanel({ agentId, request, onSettled, openConversation
   const visible = status?.agentId === agentId ? status.value : null
 
   async function recover() {
-    if (recovering || selected.length === 0) return
+    if (loading || recovering || selected.length === 0) return
     const owner = agentId
     const sources = [...selected]
     let accepted = false
     setRecovering(true)
-    setError(null)
+    setRecoveryError(null)
     setNotice(null)
     try {
       await retryMemoryIndexJobs(request, owner, sources, () => {
@@ -76,7 +78,7 @@ export function MemoryIndexPanel({ agentId, request, onSettled, openConversation
       })
     } catch (reason) {
       if (currentAgent.current === owner)
-        setError(reason instanceof Error ? reason.message : accepted ? 'The retry was scheduled; refresh to see its status.' : 'The retry request failed.')
+        setRecoveryError(reason instanceof Error ? reason.message : accepted ? 'The retry was scheduled; refresh to see its status.' : 'The retry request failed.')
     } finally {
       setRecovering(false)
       if (currentAgent.current === owner) { setRefresh((value) => value + 1); onSettled?.() }
@@ -95,6 +97,7 @@ export function MemoryIndexPanel({ agentId, request, onSettled, openConversation
       titleId={titleId}
     />
     {error && <p className="error" role="alert">{error}</p>}
+    {recoveryError && <p className="error" role="alert">{recoveryError}</p>}
     {notice && <p role="status">{notice}</p>}
     {!visible && !error && <p className="muted" role="status">Loading the index status…</p>}
     {visible && <>
@@ -113,7 +116,7 @@ export function MemoryIndexPanel({ agentId, request, onSettled, openConversation
             <label className="checkbox-label"><input checked={allSelected} disabled={recovering} type="checkbox"
               onChange={(event) => setSelected(event.target.checked ? failures.map((failure) => failure.sourceMessageId) : [])} />
               <span>Select all {failures.length.toLocaleString()} shown</span></label>
-            <button disabled={recovering || selected.length === 0} onClick={() => void recover()} type="button">{recovering ? 'Requesting retry…' : `Retry selected (${selected.length})`}</button>
+            <button disabled={loading || recovering || selected.length === 0} onClick={() => void recover()} type="button">{recovering ? 'Requesting retry…' : `Retry selected (${selected.length})`}</button>
           </div>
           <ul aria-label="Messages that need attention" className="memory-index-failures">
             {failures.map((failure) => <li key={failure.sourceMessageId}>

@@ -1,6 +1,6 @@
 // The "Go to" palette's pure parts: which key opens it and how a query narrows and orders its destinations.
 
-export type PaletteGroup = 'Views' | 'Actions' | 'Settings' | 'Agents' | 'Conversations' | 'Help'
+export type PaletteGroup = 'Views' | 'Actions' | 'Settings' | 'Agents' | 'Conversations' | 'Account' | 'Help'
 
 export type PaletteItem = {
   /** Unique among the items shown together. */
@@ -13,7 +13,7 @@ export type PaletteItem = {
   keywords?: string
 }
 
-export const paletteGroupOrder: readonly PaletteGroup[] = ['Views', 'Actions', 'Conversations', 'Agents', 'Settings', 'Help']
+export const paletteGroupOrder: readonly PaletteGroup[] = ['Views', 'Actions', 'Conversations', 'Agents', 'Settings', 'Account', 'Help']
 
 type ShortcutKey = { key: string; ctrlKey: boolean; metaKey: boolean; altKey: boolean; shiftKey: boolean }
 
@@ -28,6 +28,7 @@ export function isPaletteShortcut(event: ShortcutKey, apple: boolean): boolean {
 
 export const paletteShortcutLabel = (apple: boolean): string => apple ? '⌘K' : 'Ctrl+K'
 
+const PALETTE_LIMIT = 60
 const searchable = (item: PaletteItem): string => `${item.label} ${item.detail ?? ''} ${item.keywords ?? ''}`.toLowerCase()
 
 /**
@@ -35,7 +36,7 @@ const searchable = (item: PaletteItem): string => `${item.label} ${item.detail ?
  * starts with the query, then a label with a word that starts with the first term, then the rest. Equal items keep
  * their given order, and an empty query keeps all of them. At most `limit` are returned.
  */
-export function filterPaletteItems<T extends PaletteItem>(items: readonly T[], query: string, limit = 60): T[] {
+export function filterPaletteItems<T extends PaletteItem>(items: readonly T[], query: string, limit = PALETTE_LIMIT): T[] {
   const normalized = query.trim().toLowerCase().replace(/\s+/g, ' ')
   if (!normalized) return items.slice(0, limit)
   const terms = normalized.split(' ')
@@ -49,6 +50,17 @@ export function filterPaletteItems<T extends PaletteItem>(items: readonly T[], q
   })
   ranked.sort((a, b) => a.rank - b.rank || a.order - b.order)
   return ranked.slice(0, limit).map((entry) => entry.item)
+}
+
+/** Keep the entire result budget for direct destinations first. Help can fill
+ * the remaining places, without changing the arrow-key cycle of conversations
+ * and actions. An explicit Help query also searches the guide alongside those. */
+export function paletteResults<T extends PaletteItem>(destinations: readonly T[], topics: readonly T[], query: string): T[] {
+  const matches = filterPaletteItems(destinations, query)
+  const text = query.trim()
+  if (text.length < 2 || matches.length >= PALETTE_LIMIT) return matches
+  if (!/^help\b/i.test(text) && matches.some(item => item.group === 'Conversations' || item.group === 'Actions')) return matches
+  return [...matches, ...filterPaletteItems(topics, query, PALETTE_LIMIT - matches.length)]
 }
 
 /** The filtered items in display order: grouped, groups in `paletteGroupOrder`, each group keeping the filter's order. */

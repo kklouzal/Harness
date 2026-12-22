@@ -1,4 +1,4 @@
-import { Fragment, memo, type FormEvent, type MouseEvent, type ReactNode, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { createContext, Fragment, memo, type FormEvent, type MouseEvent, type ReactNode, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import {
   isRecentToolCompletion,
   isTerminalToolStatus,
@@ -195,6 +195,8 @@ export function WorkspaceFrame({
   labelledBy,
   rail,
   railLabel,
+  paneActions,
+  feedback,
   contentRevision = 0,
   selectionEmpty = false,
   children,
@@ -204,6 +206,10 @@ export function WorkspaceFrame({
   rail: ReactNode
   /** Names the rail on the phone back control, such as "Conversations". */
   railLabel: string
+  /** Frequent actions from the rail that should remain at hand when it is hidden on a phone. */
+  paneActions?: ReactNode
+  /** A result of working in either pane stays visible when a narrow screen hides the other pane. */
+  feedback?: ReactNode
   /** Changing it shows the content pane, for a rail action that finishes outside the rail (a dialog). */
   contentRevision?: number
   /**
@@ -214,28 +220,31 @@ export function WorkspaceFrame({
   selectionEmpty?: boolean
   children: ReactNode
 }) {
-  const [pane, setPane] = useState<'rail' | 'content'>(selectionEmpty ? 'rail' : 'content')
+  // An explicit destination supersedes even a list switch queued by an earlier render.
+  // Keep the choice with the revision it belongs to, so both change together.
+  const [choice, setChoice] = useState<{ pane: 'rail' | 'content'; revision: number }>(
+    () => ({ pane: selectionEmpty ? 'rail' : 'content', revision: contentRevision }))
+  const pane = choice.revision === contentRevision ? choice.pane : 'content'
+  const setPane = (next: 'rail' | 'content') => setChoice({ pane: next, revision: contentRevision })
   // Only a selection that goes away after the frame is shown moves the pane, once it has stayed away; the first
   // render already chose the pane, and a pane the user chooses meanwhile (the pane switch, a rail item) is their
   // choice, which a pending move must not undo.
-  const mounted = useRef(false)
+  const wasEmpty = useRef(selectionEmpty)
   const settling = useRef<number | null>(null)
   const cancelSettling = () => {
     if (settling.current !== null) window.clearTimeout(settling.current)
     settling.current = null
   }
   useEffect(() => {
-    const first = !mounted.current
-    mounted.current = true
-    if (first || !selectionEmpty) return
-    settling.current = window.setTimeout(() => { settling.current = null; setPane('rail') }, SELECTION_EMPTY_SETTLE_MS)
+    const lostSelection = !wasEmpty.current && selectionEmpty
+    wasEmpty.current = selectionEmpty
+    if (!lostSelection) return
+    settling.current = window.setTimeout(() => {
+      settling.current = null
+      setChoice({ pane: 'rail', revision: contentRevision })
+    }, SELECTION_EMPTY_SETTLE_MS)
     return cancelSettling
-  }, [selectionEmpty])
-  const [shownRevision, setShownRevision] = useState(contentRevision)
-  if (shownRevision !== contentRevision) {
-    setShownRevision(contentRevision)
-    setPane('content')
-  }
+  }, [selectionEmpty, contentRevision])
   const back = useRef<HTMLButtonElement>(null)
   const frame = useRef<HTMLElement>(null)
   const showContent = (target: EventTarget) => {
@@ -275,16 +284,25 @@ export function WorkspaceFrame({
           setPane('rail')
           window.requestAnimationFrame(() => {
             const shownRail = frame.current?.querySelector(`:scope > .${workspaceClasses.rail}`)
-            const target = shownRail?.querySelector<HTMLElement>('[aria-current="true"]')
-              ?? shownRail?.querySelector<HTMLElement>('button:not(:disabled), a[href]')
-            target?.focus()
+            if (!shownRail || document.activeElement !== back.current) return
+            const selected = shownRail.querySelector<HTMLElement>('[aria-current="true"]:not(:disabled)')
+            if (selected?.getClientRects().length) selected.focus()
+            if (document.activeElement === back.current) {
+              for (const target of shownRail.querySelectorAll<HTMLElement>('button:not(:disabled), a[href], summary, select:not(:disabled)')) {
+                if (!target.getClientRects().length) continue
+                target.focus()
+                if (document.activeElement === target) break
+              }
+            }
           })
         }} ref={back} type="button">
           {pane === 'rail'
             ? <><span>Hide {railLabel}</span><Icon className="pane-switch-hide" name="chevronDown" /></>
             : <><Icon name="back" /><span>{railLabel}</span></>}
         </button>
+        {pane === 'content' && paneActions && <div className="workspace-pane-actions">{paneActions}</div>}
       </div>
+      {feedback && <KeyboardScrollable as="div" className="workspace-notices" label="Workspace messages">{feedback}</KeyboardScrollable>}
       {rail}
       {children}
     </section>
@@ -801,6 +819,10 @@ function ToolProgress({ progress }: { progress: McpToolProgress }) {
 
 type QuestionInteractionState = 'active' | 'queued' | 'closed'
 
+// A question can be rendered in a memoized tool group, a terminal message or
+// above the composer. Update the card without rebuilding the transcript cache.
+export const QuestionWaitingForSelection = createContext<string | null>(null)
+
 /**
  * A one-step answer a surface offers for one question, beside its choices: Coding mode's
  * "Switch to Build" for a Plan-mode request (`ask_user` intent `request_build_mode`).
@@ -821,7 +843,7 @@ export function UserQuestionCard({
   /** Shown while the question is active when it is meant for this question. */
   action?: QuestionAction | null | undefined
   onAnswer?: ((executionId: string, content: string) => boolean) | undefined
-  onDismiss?: ((executionId: string) => void) | undefined
+  onDismiss?: ((executionId: string) => Promise<void>) | undefined
   contextLabel?: string | null | undefined
   timestamp?: string | undefined
 }) {
@@ -829,16 +851,23 @@ export function UserQuestionCard({
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [customResponse, setCustomResponse] = useState('')
   const [submitted, setSubmitted] = useState(false)
+  const [dismissing, setDismissing] = useState(false)
+  const custom = useRef<HTMLTextAreaElement>(null)
   const card = useRef<HTMLElement>(null)
   const promptId = useId()
   const state = submitted ? 'queued' : interaction
-  const answer = userQuestionAnswer(question, selectedIds, customResponse)
+  const waitingForSelection = useContext(QuestionWaitingForSelection) === tool.id
+  const switchingMode = action?.questionId === tool.id && action.busy
+  const busy = dismissing || waitingForSelection || switchingMode
+  // Choosing an option replaces what would be sent, but does not erase a typed answer.
+  const heldResponse = selectedIds.length > 0 && customResponse.trim().length > 0
+  const answer = userQuestionAnswer(question, selectedIds, selectedIds.length ? '' : customResponse)
 
   useEffect(() => setSubmitted(false), [interaction])
 
   const submit = (event: FormEvent) => {
     event.preventDefault()
-    if (state !== 'active' || !answer || !onAnswer) return
+    if (state !== 'active' || busy || !answer || !onAnswer) return
     if (onAnswer(tool.id, answer)) {
       setSubmitted(true)
       // The focused submit control is removed once the response is queued.
@@ -847,10 +876,16 @@ export function UserQuestionCard({
   }
 
   const selectChoice = (choiceId: string, checked: boolean) => {
-    setCustomResponse('')
     setSelectedIds((current) => question.allowMultiple
       ? checked ? [...current, choiceId] : current.filter((id) => id !== choiceId)
       : checked ? [choiceId] : [])
+  }
+
+  async function dismiss() {
+    if (!onDismiss || busy || state !== 'active') return
+    setDismissing(true)
+    card.current?.focus()
+    try { await onDismiss(tool.id) } finally { setDismissing(false) }
   }
 
   return (
@@ -864,13 +899,15 @@ export function UserQuestionCard({
         <div className="ask-user-header">
           <strong>Assistant question</strong>
           <span>
-            <span role="status">{state === 'active' ? 'Awaiting your response' : state === 'queued' ? 'Response queued' : 'Closed'}</span>
+            <span role="status">{state === 'closed' ? 'Closed' : state === 'queued' ? 'Response queued'
+              : dismissing ? 'Dismissing…' : switchingMode ? 'Switching to Build…'
+                : waitingForSelection ? 'Waiting for conversation settings…' : 'Awaiting your response'}</span>
             {contextLabel && <> · {contextLabel}</>}
             {timestamp && <> · <time dateTime={timestamp}>{formatDateTime(timestamp)}</time></>}
           </span>
         </div>
         <p className="ask-user-prompt" id={promptId}>{question.prompt}</p>
-        <fieldset aria-describedby={promptId} disabled={state !== 'active'}>
+        <fieldset aria-describedby={promptId} disabled={state !== 'active' || busy}>
           <legend>{question.allowMultiple ? 'Select one or more options' : 'Select one option'}</legend>
           <div className="ask-user-choices">
             {question.choices.map((choice) => (
@@ -889,7 +926,13 @@ export function UserQuestionCard({
               </label>
             ))}
           </div>
-          {question.allowCustomResponse && (
+          {question.allowCustomResponse && heldResponse && state === 'active' && (
+            <button className="link-button" type="button" onClick={() => {
+              setSelectedIds([])
+              requestAnimationFrame(() => custom.current?.focus())
+            }}>Use my typed response</button>
+          )}
+          {question.allowCustomResponse && !heldResponse && (
             <label className="ask-user-custom">
               <span>Or enter a custom response</span>
               <textarea
@@ -899,6 +942,7 @@ export function UserQuestionCard({
                   setCustomResponse(event.target.value)
                 }}
                 placeholder="Type your response…"
+                ref={custom}
                 rows={2}
                 value={customResponse}
               />
@@ -907,18 +951,24 @@ export function UserQuestionCard({
         </fieldset>
         {state === 'active' && action?.questionId === tool.id && (
           <div className="ask-user-actions ask-user-quick-action">
-            <button className="primary-button" disabled={action.busy} onClick={action.run} type="button">
-              {action.busy ? 'Switching…' : action.label}
-            </button>
+            {customResponse.trim()
+              ? <ConfirmButton className="primary-button" confirmLabel="Confirm approval" disabled={busy}
+                message="Approve the plan and switch to Build without sending your typed response?" onConfirm={action.run}>{action.label}</ConfirmButton>
+              : <button className="primary-button" disabled={busy} onClick={action.run} type="button">
+                {action.busy ? 'Switching…' : action.label}
+              </button>}
             <small>{action.detail}</small>
           </div>
         )}
         {state === 'active' && (
           <div className="ask-user-actions">
-            <button className="ask-user-submit" disabled={!answer} type="submit">
+            <button className="ask-user-submit" disabled={busy || !answer || !onAnswer} type="submit">
               Submit response
             </button>
-            {onDismiss && <button className="secondary-button" onClick={() => onDismiss(tool.id)} type="button">Dismiss</button>}
+            {onDismiss && (customResponse.trim()
+              ? <ConfirmButton confirmLabel="Confirm dismissal" disabled={busy} message="Dismiss this question without sending your typed response? Queued messages can resume."
+                onConfirm={() => void dismiss()}>Dismiss</ConfirmButton>
+              : <button className="secondary-button" disabled={busy} onClick={() => void dismiss()} title="Close without answering and allow queued messages to continue" type="button">Dismiss</button>)}
           </div>
         )}
       </form>
@@ -1094,10 +1144,8 @@ export function attachmentKindLabel(kind: Attachment['kind']): string {
   }[kind]
 }
 
-/** "Jump to latest" for a transcript the reader has scrolled away from (useChatHistory `following`). It sits in a
- * zero-height sticky row at the end of the scroller's content, so showing it never changes the transcript's height. */
+/** Outside the scroller so even a newly arrived approval or a tall answer form has no actions under this button. */
 export function JumpToLatest({ following, jump }: { following: boolean; jump: () => void }) {
   if (following) return null
-  // The words leave the layout on phones (styles.css), where a centred pill would cover a card's action; the name stays.
   return <div className="jump-to-latest"><button onClick={jump} type="button"><span>Jump to latest</span> <span aria-hidden="true">↓</span></button></div>
 }

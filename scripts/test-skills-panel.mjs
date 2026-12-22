@@ -37,6 +37,7 @@ try {
   const page = await browser.newPage(); page.setDefaultTimeout(15000)
   const origin = 'http://127.0.0.1:' + server.httpServer.address().port
   const requests = [], errors = []
+  let failOwnPage = false
   let mode = 'disabled', status = 'shadow', verdict = null, deleted = false, failDetail = false, failActivation = false, slowDetail = false, goneDetail = false
   const skillMine = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
   let own = [], ownDocument = null, kept = 0
@@ -54,6 +55,7 @@ try {
     const tab = url.searchParams.get('origin'); url.searchParams.delete('origin')
     requests.push({ method, path, body: request.postData(), search: url.search, origin: tab })
     if (path === '/api/skills' && method === 'GET' && tab === 'user') {
+      if (failOwnPage) return route.fulfill({ status: 503, json: { error: 'Mine unavailable' } })
       const listed = own.filter(skill => (!url.searchParams.get('status') || skill.status === url.searchParams.get('status')))
       return route.fulfill({ json: { skills: listed, hasMore: false, nextCursor: null, counts: { active: own.filter(s => s.status === 'active').length, shadow: 0,
         retired: own.filter(s => s.status === 'retired').length }, originCounts: { user: own.length, learned: 2 } } })
@@ -369,8 +371,16 @@ try {
   // Mine: skills written by hand, part by part, never removed automatically.
   deleted = false
   const mineTab = page.getByRole('tab', { name: /^Mine/ }), learnedTab = page.getByRole('tab', { name: /^Learned/ })
+  failOwnPage = true
+  await mineTab.click()
+  await page.getByRole('alert').filter({ hasText: 'Mine unavailable' }).waitFor()
+  assert.equal(await learnedTab.getAttribute('aria-selected'), 'true')
+  failOwnPage = false
   await mineTab.click()
   await page.getByText('You have not written any skills yet.', { exact: true }).waitFor()
+  assert.equal(await page.getByLabel('Search skills').count(), 0, 'a confirmed empty tab has nothing to search')
+  assert.equal(await page.locator('.skill-library-statuses').count(), 0)
+  assert.equal(await page.getByRole('button', { name: 'New skill', exact: true }).isVisible(), true)
   assert.equal(requests.filter(request => request.path === '/api/skills' && request.method === 'GET').at(-1).origin, 'user')
   assert.equal(await page.getByLabel('Skill use across all agents').count(), 0)
   assert.equal(await page.getByRole('button', { name: 'Mine past conversations', exact: true }).count(), 0)
@@ -396,6 +406,11 @@ try {
   await page.waitForFunction(() => document.activeElement?.id === 'skill-form-title')
   assert.equal(requests.some(request => request.method === 'POST' && request.path === '/api/skills'), false)
   await page.getByLabel('Title', { exact: true }).fill('Rotate the build logs')
+  await mineTab.click()
+  assert.equal(await form.isVisible(), true)
+  await page.keyboard.press('ArrowRight')
+  await page.getByRole('button', { name: 'Keep editing', exact: true }).click()
+  assert.equal(await page.getByLabel('Title', { exact: true }).inputValue(), 'Rotate the build logs')
   await page.getByLabel('One-line summary', { exact: true }).fill('Keeps the build disk from filling.')
   await page.getByLabel('When to use it', { exact: true }).fill('The build disk passes 80 percent.')
   await page.getByLabel('Procedure', { exact: true }).fill('Run `logrotate -f /etc/logrotate.conf`.\n\n  Check `df -h`.  ')

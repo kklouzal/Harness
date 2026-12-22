@@ -270,6 +270,11 @@ export function providerSupportsPurpose(
   return true
 }
 
+/** A visible provider can be offered to Chat, scheduled jobs and channel bindings on the same terms. */
+export function isEnabledChatProvider(provider: ProviderRecord, plugins: readonly ProviderPluginDescriptor[]): boolean {
+  return provider.enabled && providerSupportsPurpose(plugins.find(plugin => plugin.type === provider.type), 'chat', provider.useFor)
+}
+
 /**
  * Whether a provider takes chat prompts (the server's ProviderUsage.ServesConversations): one for Embeddings or Reranking
  * only runs no chat template, so its prompt-template compatibility and prompt metrics mean nothing and are not probed.
@@ -345,6 +350,8 @@ export type ProviderDefaultRoleDefinition = {
   badge: string
   /** What the role does without an explicit provider. */
   unset: string
+  /** A missing explicit assignment that still delegates to another role. */
+  fallbackLabel?: string
   /** False when the server offers no route to clear the role (embedding): it can only move to another provider. */
   clearable: boolean
 }
@@ -354,9 +361,9 @@ export const providerDefaultRoles: readonly ProviderDefaultRoleDefinition[] = [
   { role: 'chat', purpose: 'chat', flag: 'isDefaultChat', label: 'New conversations', badge: 'Chat default', clearable: true,
     unset: 'No shared default: each account needs its own Chat preference.' },
   { role: 'compaction', purpose: 'compaction', flag: 'isDefaultCompaction', label: 'Compaction and summaries', badge: 'Compaction default', clearable: true,
-    unset: 'Follows the chat default.' },
+    fallbackLabel: 'Use shared chat default', unset: 'Follows the shared chat default.' },
   { role: 'memory-curator', purpose: 'memoryCurator', flag: 'isDefaultMemoryCurator', label: 'Memory curation', badge: 'Memory curator default', clearable: true,
-    unset: 'Follows compaction, then the chat default.' },
+    fallbackLabel: 'Use compaction default', unset: 'Follows compaction, then the shared chat default.' },
   { role: 'goal-ledger', purpose: 'goalLedger', flag: 'isDefaultGoalLedger', label: 'Goal observation', badge: 'Goal ledger', clearable: true,
     unset: 'Off: goals are not observed.' },
   { role: 'skill-learning', purpose: 'skillLearning', flag: 'isDefaultSkillLearning', label: 'Skill learning', badge: 'Skill learning', clearable: true,
@@ -376,8 +383,23 @@ export const providerDefaultRoles: readonly ProviderDefaultRoleDefinition[] = [
   { role: 'music-generation', purpose: 'musicGeneration', flag: 'isDefaultMusicGeneration', label: 'Music generation', badge: 'Music default', clearable: true,
     unset: 'Off: agents cannot generate music.' },
   { role: 'sound-effect-generation', purpose: 'soundEffectGeneration', flag: 'isDefaultSoundEffectGeneration', label: 'Sound effects', badge: 'Sound-effect default', clearable: true,
-    unset: 'Uses the music default when its type can make sound effects.' },
+    fallbackLabel: 'Use music default if supported', unset: 'Uses the music default when its type can make sound effects.' },
 ]
+
+/** A migrated unavailable role is blocked until explicitly reassigned or cleared.
+ * An unset curator also depends on the compaction role being available. */
+export function defaultRoleEmptyState(definition: ProviderDefaultRoleDefinition, unavailable: readonly string[]) {
+  const blocked = unavailable.includes(providerDefaultRoleServerName(definition.role))
+  const inheritedBlock = definition.role === 'memory-curator' && unavailable.includes('compaction')
+  const unset = inheritedBlock ? 'Compaction is unavailable. Choose a curator or restore compaction.' : definition.unset
+  return {
+    blocked,
+    label: blocked ? 'Unavailable' : definition.fallbackLabel ?? 'None',
+    note: blocked ? 'Its former provider is no longer available. Nothing takes its place until you choose one.' : unset,
+    warning: blocked || inheritedBlock,
+    cleared: definition.fallbackLabel ? `${definition.label} default cleared. ${unset}` : `${definition.label}: no provider. ${unset}`,
+  }
+}
 
 /** The badges of the default roles a provider holds, in the roles' display order. */
 export const providerDefaultRoleBadges = (provider: ProviderRecord): string[] =>

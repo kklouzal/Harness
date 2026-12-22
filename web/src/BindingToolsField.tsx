@@ -3,7 +3,7 @@
 import { useId, useState } from 'react'
 import { bindingDisabledTools, bindingToolsSummary, groupBindingTools, type BindingTool } from './channelManagement.ts'
 
-export function BindingToolsField({ tools, error, retry, disabled, onChange, help, readOnly = false }: {
+export function BindingToolsField({ tools, error, retry, disabled, onChange, help, readOnly = false, requiredForCreation = false }: {
   /** Null until the catalog loads, or when it could not be read (`error`). */
   tools: BindingTool[] | null
   error: string | null
@@ -13,6 +13,7 @@ export function BindingToolsField({ tools, error, retry, disabled, onChange, hel
   onChange: (disabled: string[]) => void
   help?: string
   readOnly?: boolean
+  requiredForCreation?: boolean
 }) {
   const id = useId()
   const [query, setQuery] = useState('')
@@ -28,7 +29,7 @@ export function BindingToolsField({ tools, error, retry, disabled, onChange, hel
   return <fieldset aria-describedby={`${id}-help`} className="channel-binding-tools" disabled={readOnly}>
     <legend>Tools</legend>
     <small id={`${id}-help`}>{help ?? 'Switch off tools this channel’s agent should not have. They are left out of its tool list and refused if it tries them anyway. MCP tools are not listed here: the conversation’s MCP selection controls them.'}</small>
-    {error && <div className="error" role="alert"><span>The tool list could not be read: {error} Saving keeps this binding’s current tools.</span><button onClick={retry} type="button">Retry</button></div>}
+    {error && <div className="error" role="alert"><span>The tool list could not be read: {error} {requiredForCreation ? 'Load the tool list before adding a satellite.' : 'Saving keeps this binding’s current tools.'}</span><button onClick={retry} type="button">Retry</button></div>}
     {!tools && !error && <p className="muted" role="status">Loading tools…</p>}
     {tools && visible && <>
       {tools.length > 1 && <label>Find a tool

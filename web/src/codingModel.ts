@@ -1,6 +1,6 @@
 import type {
   BranchStatus, CheckpointDiffBase, CodingCheckpoint, CodingMode, CodingSnapshot, FileEntry, PendingRewindView, PullRequest,
-  PullRequestChecks, RemoteStorageSettings, StorageKind, StorageLocation, StorageReport, StorageState,
+  ModeResult, PullRequestChecks, RemoteStorageSettings, StorageKind, StorageLocation, StorageReport, StorageState,
 } from './codingApi.ts'
 
 // Pure presentation and state rules of the Coding UI, kept out of the components so they are
@@ -117,7 +117,7 @@ export function writeShowFinished(storage: Pick<Storage, 'setItem'>, shown: bool
   try { storage.setItem(SHOW_FINISHED_KEY, String(shown)) } catch { /* The choice then lasts for this page only. */ }
 }
 
-/** GET /api/runtime `environment`: the caller's execution environment as the server's coordinator holds it. */
+/** GET /api/account/execution `environment`: the caller's execution environment as the server's coordinator holds it. */
 export type ExecutionEnvironment = { state: string; reason: string | null; operatorActionRequired: boolean }
 
 export function decodeExecutionEnvironment(value: unknown): ExecutionEnvironment | null {
@@ -127,6 +127,14 @@ export function decodeExecutionEnvironment(value: unknown): ExecutionEnvironment
   return typeof state === 'string' && (reason === null || typeof reason === 'string') && typeof required === 'boolean'
     ? { state, reason, operatorActionRequired: required } : null
 }
+
+/** Stopped alone is the normal idle state of an on-demand owner. */
+export function executionUnsupported(environment: ExecutionEnvironment | null): boolean {
+  return environment?.state === 'stopped' && environment.reason === 'execution_unsupported'
+}
+
+export const codingUnavailable = 'Project creation is unavailable here'
+export const codingAlternative = 'Creating projects requires a Kubernetes installation. You can still discuss code in Chat.'
 
 /**
  * What a quarantined environment means and who ends it (docs/execution.md "Owner Pods"): Harness admits nothing for
@@ -228,20 +236,28 @@ export const aheadBehindLabel = (ahead: number, behind: number, base: string) =>
 
 /** The mode shown: a confirmed local switch wins until the snapshot reaches its revision. */
 export function effectiveMode(snapshot: Pick<CodingSnapshot, 'mode' | 'modeRevision'>,
-  confirmed: { mode: CodingMode; revision: number } | null): { mode: CodingMode; revision: number } {
+  confirmed: ModeResult | null): ModeResult {
   return confirmed && confirmed.revision > snapshot.modeRevision ? confirmed : { mode: snapshot.mode, revision: snapshot.modeRevision }
+}
+
+/** A switch increments the revision once. An idempotent choice does not.
+ * A newer live observation takes precedence over a delayed HTTP response. */
+export function confirmsModeChange(previous: ModeResult, target: CodingMode, result: ModeResult, observed: ModeResult | null): boolean {
+  return result.mode === target && result.revision - previous.revision === (previous.mode === target ? 0 : 1)
+    && observed !== null && (observed.revision < result.revision || (observed.revision === result.revision && observed.mode === target))
 }
 
 export type ModeSwitch =
   | { status: 'idle' }
   | { status: 'pending'; target: CodingMode; cancelRunning: boolean }
-  | { status: 'jobs'; target: CodingMode; jobs: string[]; terminals: string[] }
+  | { status: 'jobs'; target: CodingMode; revision: number; jobs: string[]; terminals: string[] }
   | { status: 'failed'; target: CodingMode; message: string }
 
 export type ModeSwitchEvent =
   | { type: 'request'; target: CodingMode; cancelRunning?: boolean }
   | { type: 'succeeded' }
-  | { type: 'running_jobs'; jobs: string[]; terminals: string[] }
+  | { type: 'running_jobs'; revision: number; jobs: string[]; terminals: string[] }
+  | { type: 'conversation_changed' }
   | { type: 'failed'; message: string }
   | { type: 'dismiss' }
 
@@ -252,6 +268,7 @@ export type ModeSwitchEvent =
  */
 export function modeSwitchReducer(state: ModeSwitch, event: ModeSwitchEvent): ModeSwitch {
   switch (event.type) {
+    case 'conversation_changed': return { status: 'idle' }
     case 'request':
       if (state.status === 'pending') return state
       return { status: 'pending', target: event.target, cancelRunning: event.cancelRunning === true }
@@ -263,7 +280,7 @@ export function modeSwitchReducer(state: ModeSwitch, event: ModeSwitchEvent): Mo
         ? { status: 'failed', target: state.target, message: event.jobs.length > 0
           ? 'Background commands are still running; switching was refused again.'
           : 'A terminal was opened meanwhile; switching was refused again.' }
-        : { status: 'jobs', target: state.target, jobs: event.jobs, terminals: event.terminals }
+        : { status: 'jobs', target: state.target, revision: event.revision, jobs: event.jobs, terminals: event.terminals }
     case 'failed': return state.status === 'pending' ? { status: 'failed', target: state.target, message: event.message } : state
     case 'dismiss': return state.status === 'pending' ? state : { status: 'idle' }
   }

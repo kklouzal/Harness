@@ -172,6 +172,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                     conversation, run, CancellationToken.None));
                 var current = await ConversationMaintenanceFailures.ReadVersionAsync(connectionString, owner.Id,
                     conversation, scope, "conversation", CancellationToken.None);
+                var priorNotice = Assert.IsType<Guid>(current);
                 await ConversationMaintenanceFailures.ResolveAsync(connectionString, owner.Id, conversation, scope,
                     "conversation", current, CancellationToken.None);
                 await ConversationMaintenanceFailures.RecordAsync(connectionString, owner.Id, conversation, scope,
@@ -180,18 +181,27 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                     conversation, run, CancellationToken.None), record => record.Kind == "conversation");
                 Assert.Equal(1, latest.FailureCount);
                 Assert.Null(latest.ResolvedAt);
+                Assert.NotEqual(priorNotice, latest.FailureId);
 
                 // Only a resolved notice can be dismissed, only by its owner; a later failure starts a new episode.
                 Assert.False(await ConversationMaintenanceFailures.DismissResolvedAsync(connectionString, owner.Id,
-                    conversation, scope, "conversation", CancellationToken.None));
+                    conversation, scope, "conversation", null, CancellationToken.None));
                 current = await ConversationMaintenanceFailures.ReadVersionAsync(connectionString, owner.Id,
                     conversation, scope, "conversation", CancellationToken.None);
+                Assert.Equal(current, latest.FailureId);
                 await ConversationMaintenanceFailures.ResolveAsync(connectionString, owner.Id, conversation, scope,
                     "conversation", current, CancellationToken.None);
                 Assert.False(await ConversationMaintenanceFailures.DismissResolvedAsync(connectionString, Guid.NewGuid(),
-                    conversation, scope, "conversation", CancellationToken.None));
+                    conversation, scope, "conversation", latest.FailureId, CancellationToken.None));
+                // A dismissal from a tab still showing the prior resolution arrives after the next resolution.
+                Assert.False(await ConversationMaintenanceFailures.DismissResolvedAsync(connectionString, owner.Id,
+                    conversation, scope, "conversation", priorNotice, CancellationToken.None));
+                var stillShown = Assert.Single(await ConversationMaintenanceFailures.ReadAsync(connection, null, owner.Id,
+                    conversation, run, CancellationToken.None), record => record.Kind == "conversation");
+                Assert.Equal("resolved", stillShown.State);
+                Assert.Equal(latest.FailureId, stillShown.FailureId);
                 Assert.True(await ConversationMaintenanceFailures.DismissResolvedAsync(connectionString, owner.Id,
-                    conversation, scope, "conversation", CancellationToken.None));
+                    conversation, scope, "conversation", stillShown.FailureId, CancellationToken.None));
                 records = await ConversationMaintenanceFailures.ReadAsync(connection, null, owner.Id,
                     conversation, run, CancellationToken.None);
                 Assert.DoesNotContain(records, record => record.Kind == "conversation");
@@ -202,6 +212,10 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                     conversation, run, CancellationToken.None), record => record.Kind == "conversation");
                 Assert.Equal("failed", latest.State);
                 Assert.Equal(1, latest.FailureCount);
+                await ConversationMaintenanceFailures.ResolveAsync(connectionString, owner.Id, conversation, scope,
+                    "conversation", latest.FailureId, CancellationToken.None);
+                Assert.True(await ConversationMaintenanceFailures.DismissResolvedAsync(connectionString, owner.Id,
+                    conversation, scope, "conversation", null, CancellationToken.None));
             }
             finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
         }

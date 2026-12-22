@@ -53,7 +53,7 @@ type ChatTranscriptProps = {
   /** Reads tool output when a row listed without it opens; stable for the conversation's lifetime. */
   toolOutput: ContentLoader<ToolOutput> | null
   answerQuestion: (executionId: string, content: string) => boolean
-  dismissQuestion: (executionId: string) => void
+  dismissQuestion: ((executionId: string) => Promise<void>) | undefined
   /** A one-step answer for one question (Coding mode's Switch to Build); memoized by the owner. */
   questionAction: QuestionAction | null
   /** The conversation's agent, which labels assistant messages; null shows the role. */
@@ -110,6 +110,7 @@ export const ChatTranscript = memo(function ChatTranscript({
       const questionTool = questionByTerminalMessageId.get(message.id)
       return questionTool ? (
         <UserQuestionCard
+          key={questionTool.id}
           action={questionAction}
           contextLabel={usage}
           interaction={questionTool.id === activeQuestionId
@@ -236,17 +237,21 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assi
   const cronJobId = notice ? cronResultJobId(message) : null
   const attachments = useMemo(() => (message.attachments ?? []).filter((attachment) =>
     !attachment.sourceToolExecutionId || !inlineClips.has(attachment.sourceToolExecutionId)), [message.attachments, inlineClips])
+  const author = notice ? `Harness · ${notice}` : message.role === 'assistant' && assistantName ? assistantName : message.role
+  const time = formatDateTime(message.createdAt)
   return (
     <article data-origin={notice ? 'harness' : undefined} data-role={message.role}>
       <div className="message-header">
-        <span className="message-label"><strong data-initial={message.role === 'assistant' ? assistantInitial(assistantName) : undefined}>
-          {notice ? `Harness · ${notice}` : message.role === 'assistant' && assistantName ? assistantName : message.role}</strong>{usage && <span>{usage}</span>}</span>
+        <div className="message-label">
+          <h3 aria-label={`${author}, ${time}`}><strong data-initial={message.role === 'assistant' ? assistantInitial(assistantName) : undefined}>{author}</strong></h3>
+          {usage && <span>{usage}</span>}
+        </div>
         <span className="message-actions">
-        <CopyButton className="message-copy" label={message.role === 'assistant' ? 'Copy reply as Markdown' : 'Copy message'} text={() => message.content} />
+        {message.content && <CopyButton className="message-copy" label={message.role === 'assistant' ? 'Copy reply as Markdown' : 'Copy message'} text={() => message.content} />}
         {onEdit && !notice && <button className="message-edit" onClick={() => onEdit(message)} type="button"
           title="Edit this message and send it again; it and everything after it are hidden.">Edit</button>}
         </span>
-        <time dateTime={message.createdAt}>{formatDateTime(message.createdAt)}</time>
+        <time dateTime={message.createdAt}>{time}</time>
       </div>
       <MessageBody content={message.content} kind={message.role === 'assistant' ? 'message' : 'plain'} />
       {cronJobId && <CronHistoryLink jobId={cronJobId} />}

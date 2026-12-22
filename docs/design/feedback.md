@@ -45,13 +45,13 @@ of the same viewport. *Mean diff* is the mean absolute per-channel difference (0
 | `getDisplayMedia` with `preferCurrentTab` | Not CSP-bound, exact pixels, but asks permission on every capture, `preferCurrentTab` is Chromium-only, phones have no `getDisplayMedia`, and the tab-sharing bar can change the viewport. In this environment it could not run at all ("Could not start video source", headless and headed with auto-accept), so it could not be verified here. | — | — |
 
 **Selected: html2canvas 1.4.1**, one path. It is the only candidate that renders correctly in both browsers under the
-unchanged CSP, asks no permission, works on phones, and captures nothing outside Harness. Two Harness-specific steps close its gaps:
-each inline SVG icon is painted onto a `<canvas>` of the same size in html2canvas's clone (paths and rounded rectangles with their
-computed fill, stroke, width, caps and joins, which is all Harness icons use), and screen-reader-only text and unfocused skip links
-are left out, as the screen does. The library is pinned, bundled (no CDN) and loaded on first use, so the entry bundle does not grow
-(a separate 199 KB / 47 KB chunk; the smoke asserts it). Its last release is from 2022: no known issue applies to Harness's CSS (no
-`oklch`, `color()` or `color-mix`), and a CSS feature it cannot draw degrades fidelity, not safety. A second path is not justified:
-nothing essential failed to render. Relaxing the CSP (for example `img-src blob:`) was not needed and is not proposed.
+unchanged CSP, asks no permission, works on phones, and captures nothing outside Harness. Harness adapts the rendering in three ways.
+
+- It paints each inline SVG icon onto a canvas of the same size in the clone, using the paths, rounded rectangles and computed fill, stroke, width, caps and joins.
+- It excludes screen-reader-only text and unfocused skip links.
+- The renderer can paint text and field values from closed `<details>` elements. Harness skips hidden subtrees while cloning, keeping only the first direct `<summary>` of each closed disclosure. It removes direct text nodes from closed disclosures in the clone because the element filter never sees them. Open disclosures keep their visible content. The feedback smoke checks the text painted to canvas as well as the image difference, since a small exposed field can be hard to spot in an average across the viewport.
+
+The library is pinned, bundled locally and loaded on first use (a separate 199 KB / 47 KB chunk, checked by the smoke). The CSP stays in force during capture.
 
 Behaviour: the dialog gets a class that hides it and makes its backdrop transparent, two frames pass, the page is rendered at the
 device pixel ratio leaving out the dialog, the class is removed. A PNG over 1 MB is scaled by √(1 MB / size) × 0.95 (at most 0.9) and

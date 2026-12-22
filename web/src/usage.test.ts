@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  cachedShare, callStack, chooseBucket, contiguousRuns, emptyTotals, filterCalls, filteredTotals, foldSeries, formatDuration,
+  hasPricedCalls, hasTokenCounts, cachedShare, callStack, chooseBucket, contiguousRuns, emptyTotals, filterCalls, filteredTotals, foldSeries, formatDuration,
   formatRate, formatShare, formatTokens, formatUsd, mergeStats, niceTicks, parsePricingDraft, pricingDraft, providerPricingPath,
   providerSummaries, purposeLabel, purposeRows, rangeOutlivesRawRows, reportProviders, resolveRange, sortUsers, stackExtents, timeTicks,
   tokenStack, totalTokens, uncachedInputTokens, usageReportPath, usageReportQuery, usageUsersPath,
@@ -161,6 +161,19 @@ test('the accounts table sorts by any column, ties and missing last calls ordere
   assert.deepEqual(sortUsers(rows, 'tokens', true).map((item) => item.displayName), ['Cy', 'Al', 'Bea'])
   assert.deepEqual(sortUsers(rows, 'name', false).map((item) => item.displayName), ['Al', 'Bea', 'Cy'])
   assert.deepEqual(sortUsers(rows, 'last', true).map((item) => item.displayName), ['Bea', 'Al', 'Cy'])
+  assert.deepEqual(sortUsers([...rows].reverse(), 'last', true).map(item => item.displayName), ['Bea', 'Al', 'Cy'])
+  assert.deepEqual(sortUsers([...rows].reverse(), 'last', false).map(item => item.displayName), ['Al', 'Cy', 'Bea'])
+})
+
+test('a measured zero is distinct from no measurements, also with mixed coverage', () => {
+  const missing = totals({ calls: 1, uncountedCalls: 1, unpricedCalls: 1 })
+  const zero = totals({ calls: 1, inputTokens: 0, outputTokens: 0, costUsd: 0 })
+  for (const check of [hasTokenCounts, hasPricedCalls]) {
+    assert.equal(check(missing), false)
+    assert.equal(check(zero), true)
+    assert.equal(check({ ...missing, calls: 2 }), true)
+    assert.equal(check(emptyTotals()), false)
+  }
 })
 
 test('a pricing draft needs every price, each from 0 to 1,000,000 USD per million tokens', () => {

@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { api } from './appApi.ts'
-import { conversationSearchPath, decodeConversationSearch, decodeMessageSearch, messageSearchPath, type ConversationSearchHit, type MessageSearchHit } from './conversationCreation.ts'
+import { conversationSearchPath, decodeConversationSearch, decodeMessageSearch, messageSearchPath, type ConversationSearchHit, type ConversationDirectoryStatus, type MessageSearchHit } from './conversationCreation.ts'
 import { formatDateTime } from './dateTime.ts'
 import type { Agent, Conversation } from './appTypes.ts'
 import { memoryRequestAttentionText, type AttentionPage } from './notifications.ts'
@@ -33,6 +33,7 @@ type ConversationRailProps = {
   /** The agent list could not be read: not the same as having no agent. */
   agentsLoadFailed: boolean
   loadingConversations: boolean
+  directoryStatus: ConversationDirectoryStatus
   /** What a conversation still needs before it can start (chatSetup.ts): shown here on phones, where the rail is the
    * first thing seen; wider screens show it in the content pane, or here too while that pane shows a conversation. */
   setup: ChatSetupNeed | null
@@ -46,6 +47,7 @@ type ConversationRailProps = {
   selectedAgentMutating: boolean
   conversationDeletionAllowed: boolean
   conversationDeletionLabel: string | undefined
+  deletionKey: string
   conversationDeletionMessage: () => string
   conversationTitle: string
   newConversationAgentId: string
@@ -74,14 +76,23 @@ type ConversationRailProps = {
  * streaming and composer typing in the chat owner do not re-render the rail. */
 export const ConversationRail = memo(function ConversationRail({
   agents, conversations, channelConversations, attention, selectedAgent, selectedConversation, selectedConversationId,
-  loadingAgents, agentsLoadFailed, loadingConversations, setup, administrator, openSetup, editConversationTitle, conversationEditStatus, savingConversationId,
+  loadingAgents, agentsLoadFailed, loadingConversations, directoryStatus, setup, administrator, openSetup, editConversationTitle, conversationEditStatus, savingConversationId,
   deletingConversationId, selectedConversationMutating, selectedAgentMutating, conversationDeletionAllowed,
-  conversationDeletionLabel, conversationDeletionMessage, conversationTitle, newConversationAgentId,
+  conversationDeletionLabel, conversationDeletionMessage, deletionKey, conversationTitle, newConversationAgentId,
   creatingConversation, newConversationAgentMutating, setEditConversationTitle, setConversationTitle,
   setNewConversationAgentId, updateConversation, createConversation, createQuickConversation, deleteConversation,
   selectConversation, selectAgent, openChannelConversation, openMemoryStatus, openMessageHit, modeSwitch,
 }: ConversationRailProps) {
   const page = attention.page
+  const duplicateTitles = useMemo(() => {
+    const seen = new Set<string>()
+    const duplicates = new Set<string>()
+    for (const { title } of conversations) {
+      if (seen.has(title)) duplicates.add(title)
+      else seen.add(title)
+    }
+    return duplicates
+  }, [conversations])
   // Badges come from the selected agent's pending set, never from page membership.
   const pendingConversations = useMemo(() => new Set(
     page?.agent?.agentId === selectedAgent?.id ? page?.agent?.pendingConversationIds : []), [page, selectedAgent?.id])
@@ -99,16 +110,38 @@ export const ConversationRail = memo(function ConversationRail({
   return (
     <WorkspaceRail labelledBy="conversations-title">
       <WorkspaceHeader
-        actions={<CountBadge count={conversations.length} label={`${conversations.length} ${conversations.length === 1 ? 'conversation' : 'conversations'}`} />}
+        actions={!loadingConversations && directoryStatus !== 'unavailable' && <CountBadge count={conversations.length} label={`${conversations.length} ${conversations.length === 1 ? 'conversation' : 'conversations'}`} />}
         title="Conversations"
         titleId="conversations-title"
       />
       {modeSwitch}
       <AgentSelector agents={agents} id="chat-agent" loading={loadingAgents} onSelect={selectAgent} selectedAgentId={selectedAgent?.id ?? null} />
       {selectedAgent && providerNeeded && <div className="chat-setup-rail" data-shown={selectedConversation ? 'always' : undefined}><ChatSetupNotice administrator={administrator} headingLevel="h3" need={setup!} open={openSetup} /></div>}
-      {selectedAgent && !providerNeeded && <button aria-label={`New conversation with ${selectedAgent.name}`} className="rail-new-conversation" disabled={creatingConversation || selectedAgentMutating}
-        onClick={createQuickConversation} title="Start a new conversation with this agent. Its first message becomes its title." type="button">
-        <Icon name="plus" /><span>Start a conversation</span></button>}
+      {selectedAgent && !providerNeeded && directoryStatus === 'ready' && <div className="conversation-start">
+        <button className="rail-new-conversation" disabled={loadingConversations || creatingConversation || selectedAgentMutating}
+          onClick={createQuickConversation} title="Start a new conversation with this agent. Its first message becomes its title." type="button">
+          <Icon name="plus" /><span>New conversation</span><span className="compact-new-chat">New chat</span>
+          <span className="visually-hidden"> with {selectedAgent.name}</span>
+        </button>
+        <details className="conversation-controls">
+          <summary aria-label="New conversation options" title="Choose an agent and optional title">
+            <span>Options</span><span>New conversation options</span>
+          </summary>
+          <form className="create-form" onSubmit={createConversation}>
+            {agents.length > 1 && <label>
+              Agent for this chat
+              <select disabled={creatingConversation} required value={newConversationAgentId} onChange={(event) => setNewConversationAgentId(event.target.value)}>
+                {agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
+              </select>
+            </label>}
+            <label>Title (optional)<input disabled={creatingConversation} maxLength={200} placeholder="Uses the first message" value={conversationTitle} onChange={(e) => setConversationTitle(e.target.value)} /></label>
+            <button disabled={!newConversationAgentId || loadingConversations || creatingConversation || newConversationAgentMutating} type="submit">
+              {creatingConversation ? 'Creating…' : 'Create conversation'}
+            </button>
+          </form>
+        </details>
+      </div>}
+      {selectedAgent && <ConversationSearch open={openChannelConversation} openMessage={openMessageHit} selectedConversationId={selectedConversationId} />}
       {approvalTotal > 0 && <>
         <p className="context-label">Needs approval ({approvalTotal})</p>
         <div aria-label="Conversations with device actions waiting for approval" className={workspaceClasses.list}>
@@ -184,20 +217,18 @@ export const ConversationRail = memo(function ConversationRail({
               <button onClick={() => attention.showPage(page.nextCursor)} type="button">Next</button>}
           </div>}
       </>}
-      {selectedAgent && <ConversationSearch open={openChannelConversation} openMessage={openMessageHit} selectedConversationId={selectedConversationId} />}
       {!selectedAgent && (loadingAgents
         ? <p className="muted" role="status">Loading agents…</p>
         : agentsLoadFailed
-          ? <WorkspaceEmptyState description="The agent list could not be read, so no conversation can be shown. Check the connection and reload the page." headingLevel="h3" title="Agents could not be loaded">
-            <button onClick={() => window.location.reload()} type="button">Reload</button>
-          </WorkspaceEmptyState>
+          ? <WorkspaceEmptyState description="The agent list could not be read, so no conversation can be shown. Check your connection and choose Retry loading agents." headingLevel="h3" title="Agents could not be loaded" />
           : <div className="chat-setup-rail"><ChatSetupNotice administrator={administrator} headingLevel="h3" need="agent" open={openSetup} /></div>
       )}
       {selectedAgent && (
         <>
           <div className={workspaceClasses.list}>
             {loadingConversations && <p className="muted" role="status">Loading conversations…</p>}
-            {!loadingConversations && conversations.length === 0 && <p className="muted">No conversations yet.</p>}
+            {directoryStatus === 'unavailable' && <p className="muted" role="status">Conversation list unavailable</p>}
+            {directoryStatus === 'ready' && !loadingConversations && conversations.length === 0 && <p className="muted">No conversations yet.</p>}
             {conversations.map((conversation) => (
               <button
                 aria-current={conversation.id === selectedConversationId ? 'true' : undefined}
@@ -207,7 +238,11 @@ export const ConversationRail = memo(function ConversationRail({
                 onClick={() => selectConversation(conversation.id)}
                 type="button"
               >
-                <strong>{conversation.title}</strong>
+                <strong title={conversation.title}>{conversation.title}</strong>
+                {duplicateTitles.has(conversation.title) && <small className="conversation-distinction">
+                  {conversation.lastActivityAt && <>{formatDateTime(conversation.lastActivityAt)} · </>}
+                  <span title={conversation.id}>#{conversation.id.slice(-6)}</span>
+                </small>}
                 {channelConversations.has(conversation.id) &&
                   <span className="channel-conversation-badge">{channelConversationBadge(channelConversations.get(conversation.id)!)}</span>}
                 {pendingConversations.has(conversation.id) &&
@@ -218,7 +253,8 @@ export const ConversationRail = memo(function ConversationRail({
             ))}
           </div>
           {selectedConversation && <ConversationManageControls
-            conversationId={selectedConversation.id}
+            deletionKey={deletionKey}
+            savedTitle={selectedConversation.title}
             conversationDeletionAllowed={conversationDeletionAllowed}
             conversationDeletionLabel={conversationDeletionLabel}
             conversationDeletionMessage={conversationDeletionMessage}
@@ -231,21 +267,6 @@ export const ConversationRail = memo(function ConversationRail({
             setEditConversationTitle={setEditConversationTitle}
             updateConversation={updateConversation}
           />}
-          {!providerNeeded && <details className="conversation-controls">
-            <summary title="Choose an agent and optional title"><span>New conversation</span> options</summary>
-            <form className="create-form" onSubmit={createConversation}>
-              <label>
-                Agent
-                <select disabled={creatingConversation} required value={newConversationAgentId} onChange={(event) => setNewConversationAgentId(event.target.value)}>
-                  {agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
-                </select>
-              </label>
-              <label>Title<input disabled={creatingConversation} maxLength={200} placeholder="Defaults to the first message" value={conversationTitle} onChange={(e) => setConversationTitle(e.target.value)} /></label>
-              <button disabled={creatingConversation || newConversationAgentMutating} type="submit">
-                {creatingConversation ? 'Creating…' : 'Create conversation'}
-              </button>
-            </form>
-          </details>}
         </>
       )}
     </WorkspaceRail>
@@ -257,7 +278,10 @@ export function ChatSetupNotice({ need, administrator, open, headingLevel = 'h2'
   need: ChatSetupNeed; administrator: boolean; open: (target: ChatSetupTarget) => void; headingLevel?: 'h2' | 'h3'
 }) {
   const copy = chatSetupCopy(need, administrator)
-  return <WorkspaceEmptyState description={copy.description} headingLevel={headingLevel} title={copy.title}>
+  return <WorkspaceEmptyState description={copy.description} headingLevel={headingLevel} title={<>
+    <span className="setup-symbol"><Icon name={need === 'agent' ? 'agent' : 'link'} /></span>
+    {copy.title}
+  </>}>
     <div className="chat-setup-actions">
       {copy.actions.map((action, index) => <button className={index === 0 ? undefined : 'secondary-button'} key={action.target}
         onClick={() => open(action.target)} type="button">{action.label}</button>)}
@@ -278,6 +302,7 @@ function ConversationSearch({ open, openMessage, selectedConversationId }: {
   const search = useRef<HTMLInputElement>(null)
   type Found = { query: string; titles: ConversationSearchHit[] | null; messages: MessageSearchHit[] | null; error: string | null }
   const [found, setFound] = useState<Found | null>(null)
+  const [attempt, setAttempt] = useState(0)
   const text = query.trim()
   useEffect(() => {
     if (!text) { setFound(null); return }
@@ -295,7 +320,7 @@ function ConversationSearch({ open, openMessage, selectedConversationId }: {
         })
     }, 250)
     return () => { window.clearTimeout(timer); controller.abort() }
-  }, [text])
+  }, [text, attempt])
   const current = found?.query === text ? found : null
   const choose = (agentId: string, conversationId: string) => { open(agentId, conversationId); setQuery('') }
   const nothing = current !== null && current.error === null && current.titles?.length === 0 && current.messages?.length === 0
@@ -309,8 +334,13 @@ function ConversationSearch({ open, openMessage, selectedConversationId }: {
       search.current?.focus()
       return
     }
+    if (event.key === 'Enter' && event.target === search.current) {
+      event.preventDefault()
+      event.currentTarget.querySelector<HTMLButtonElement>(`button.${workspaceClasses.row}`)?.click()
+      return
+    }
     if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
-    const hits = event.currentTarget.querySelectorAll('button')
+    const hits = event.currentTarget.querySelectorAll<HTMLButtonElement>(`button.${workspaceClasses.row}`)
     if (!hits.length) return
     event.preventDefault()
     const index = Array.from(hits).indexOf(event.target as HTMLButtonElement)
@@ -319,13 +349,21 @@ function ConversationSearch({ open, openMessage, selectedConversationId }: {
     destination?.focus()
   }}>
     <input aria-label="Search titles and messages of all agents' conversations" maxLength={100} onChange={(event) => setQuery(event.target.value)}
-      placeholder="Search titles and messages" ref={search} type="search" value={query} />
+      placeholder="Search chats" ref={search} title="Search titles and messages across all agents" type="search" value={query} />
     {text && <div aria-label="Search results" className={workspaceClasses.list} role="group">
+      <p className="context-label">Results across all agents</p>
       {!current && <p className="muted" role="status">Searching…</p>}
-      {current?.error && <p className="muted" role="alert">{current.error}</p>}
+      {current?.error && <p className="muted" role="alert">
+        {current.titles ? 'Message search failed.' : current.messages ? 'Title search failed.' : 'Search failed.'} {current.error}{' '}
+        <button className="link-button" type="button" onClick={() => {
+          search.current?.focus()
+          setFound(null)
+          setAttempt(value => value + 1)
+        }}>Retry search</button>
+      </p>}
       {nothing && <p className="muted" role="status">No title or message contains “{text}”.</p>}
       {current && !nothing && !current.error && <span className="visually-hidden" role="status">
-        {current.titles?.length} title matches and {current.messages?.length} message matches. Use the arrow keys to browse.
+        {current.titles?.length} title matches and {current.messages?.length} message matches. Use the arrow keys to browse or Enter to open the first match.
       </span>}
       {current?.titles && current.titles.length > 0 && <p className="context-label">Titles</p>}
       {current?.titles?.map((hit) => <button aria-current={hit.id === selectedConversationId ? 'true' : undefined} className={workspaceClasses.row}
@@ -345,10 +383,11 @@ function ConversationSearch({ open, openMessage, selectedConversationId }: {
 
 /** Rename and delete for the selected conversation; shared by the conversation and project rails. */
 export function ConversationManageControls({
-  conversationId, editConversationTitle, conversationEditStatus, saving, deleting, saveDisabled, conversationDeletionAllowed,
+  deletionKey, savedTitle, editConversationTitle, conversationEditStatus, saving, deleting, saveDisabled, conversationDeletionAllowed,
   conversationDeletionLabel, conversationDeletionMessage, setEditConversationTitle, updateConversation, deleteConversation,
 }: {
-  conversationId: string
+  deletionKey: string
+  savedTitle: string
   editConversationTitle: string
   conversationEditStatus: string | null
   saving: boolean
@@ -361,22 +400,25 @@ export function ConversationManageControls({
   updateConversation: (event: FormEvent) => void
   deleteConversation: () => void
 }) {
+  const changed = editConversationTitle !== savedTitle
   return (
     <details className="conversation-controls">
       <summary title="Rename or delete this conversation">Manage selected</summary>
       <form className="edit-form" onSubmit={updateConversation}>
         <label>Title<input maxLength={200} required value={editConversationTitle} onChange={(e) => setEditConversationTitle(e.target.value)} /></label>
         <div className="form-actions">
-          <button disabled={saveDisabled} type="submit">
+          <button disabled={saveDisabled || !changed || !editConversationTitle.trim()} type="submit">
             {saving ? 'Saving…' : 'Save title'}
           </button>
+          {changed && <button className="secondary-button" disabled={saveDisabled}
+            onClick={() => setEditConversationTitle(savedTitle)} type="button">Reset title</button>}
           {conversationEditStatus && <span role="status">{conversationEditStatus}</span>}
         </div>
         <ConfirmButton
           className="danger-button"
           confirmLabel="Confirm delete"
           disabled={!conversationDeletionAllowed}
-          key={conversationId}
+          key={deletionKey}
           label={conversationDeletionLabel}
           message={conversationDeletionMessage}
           onConfirm={deleteConversation}

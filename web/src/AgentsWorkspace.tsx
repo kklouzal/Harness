@@ -1,6 +1,6 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { Icon } from './icons.tsx'
-import { AgentActiveMemory } from './AgentActiveMemory.tsx'
+import { AgentActiveMemory, type MemoryOverrideDraft } from './AgentActiveMemory.tsx'
 import { AgentInstructionFiles } from './AgentInstructionFiles.tsx'
 import { AGENT_GENDER_OPTIONS, AGENT_STEP_LIMIT_MAX, AGENT_STEP_LIMIT_MIN, AGENT_SYSTEM_PROMPT_MAX_BYTES, agentDraftIsDirty, agentNameTaken, agentPromptPreview, agentSystemPromptBytes, isAgentGender, parseAgentStepLimit } from './agentView.ts'
 import { ApiError, api, jsonRequest } from './appApi.ts'
@@ -29,7 +29,7 @@ import {
   CountBadge,
 } from './AppPrimitives.tsx'
 import type { WorkspaceControls } from './workspaceControls.ts'
-import { useDiscardConfirmation } from './DiscardChangesDialog.tsx'
+import { useDiscardConfirmation, useSessionDraft } from './DiscardChangesDialog.tsx'
 
 // Names need not be unique (the server allows duplicates), but every agent selector lists names only.
 const AGENT_NAME_TAKEN = 'Another agent already has this name. Agent lists show names only, so the two would look the same.'
@@ -62,6 +62,12 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
   // Editor selection stays local: changing it must not navigate the chat owner.
   const [editingAgentId, setEditingAgentId] = useState<string | null>(null)
   const editingAgentIdRef = useRef(editingAgentId)
+  const [memoryOverride, setMemoryOverride] = useState<MemoryOverrideDraft | null>(null)
+  const memoryOverrideRef = useRef<MemoryOverrideDraft | null>(null)
+  function changeOverride(next: MemoryOverrideDraft | null) {
+    memoryOverrideRef.current = next
+    setMemoryOverride(next)
+  }
   const editorGenerationRef = useRef(0)
   const editDraftGenerationRef = useRef(0)
   const createDraftGenerationRef = useRef(0)
@@ -81,6 +87,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
     editDraftGenerationRef.current += 1
     editorGenerationRef.current += 1
     editingAgentIdRef.current = agentId
+    changeOverride(null)
     setEditingAgentId(agentId)
     setEditAgentName(agent?.name ?? '')
     setEditSystemPrompt(agent?.systemPrompt ?? '')
@@ -141,6 +148,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
     const draftGeneration = createDraftGenerationRef.current
     const formGeneration = createFormGenerationRef.current
     const editorGeneration = editDraftGenerationRef.current
+    const preserveEditor = editingAgentDirty
     const submittedName = agentName
     let acknowledged = false
     const clearSubmittedDraft = () => {
@@ -168,6 +176,10 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
         if (createFormGenerationRef.current === formGeneration
             && editDraftGenerationRef.current === editorGeneration) {
           setAgentSearch('')
+          if (preserveEditor || memoryOverrideRef.current) {
+            setAgentEditStatus(`Created “${created.name}”. Your current edits are still open.`)
+            return
+          }
           selectEditingAgent(created)
           const focusGeneration = editDraftGenerationRef.current
           window.requestAnimationFrame(() => {
@@ -257,9 +269,11 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
   /** Whether selecting another agent would discard edits that neither a save holds nor the agent has. */
   function editDraftAtRisk() {
     const saving = savingDraftRef.current
-    return editingAgentDirty && !(saving !== null && saving.agentId === editingAgentIdRef.current
+    return memoryOverrideRef.current !== null || editingAgentDirty && !(saving !== null && saving.agentId === editingAgentIdRef.current
       && saving.draftGeneration === editDraftGenerationRef.current)
   }
+
+  useSessionDraft('Agents', () => Boolean(agentName || systemPrompt) || editDraftAtRisk())
 
   async function deleteAgent() {
     if (!editingAgent) return
@@ -281,6 +295,8 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
         agentId,
         knownAgentConversations,
       )
+      controls.setEditingQueuedTurn(current => current && conversationIds.includes(current.conversationId) ? null : current)
+      controls.setEditingTurn(current => current && conversationIds.includes(current.conversationId) ? null : current)
       setComposerDrafts((current) => removeAgentFromComposerSession(
         { ...composerSessionRef.current, drafts: current }, agentId, knownAgentConversations,
       ).drafts)
@@ -318,7 +334,8 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
 
   if (!active) return null
   return (
-      <WorkspaceFrame
+      <>{discardDialog}<WorkspaceFrame
+      feedback={agentError && <p className="error workspace-feedback" role="alert">{agentError}</p>}
       labelledBy="agents-title"
       railLabel="Agents"
       selectionEmpty={!editingAgent && !loadingAgents}
@@ -405,79 +422,75 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
       )}
     >
       <WorkspaceContent label="Agent editor">
-        {discardDialog}
-        {agentError && <p className="error workspace-feedback" role="alert">{agentError}</p>}
         {editingAgent ? (
-          <>
-            <form aria-labelledby="agent-editor-title" className="content-form" onSubmit={updateAgent}>
-              <WorkspaceHeader
-                titleId="agent-editor-title"
-                title={editingAgent.name}
-                eyebrow="Agent configuration"
-                actions={<>
-                  {/* Chat shows the agent as saved; an unsaved draft stays here (drafts survive switching views). */}
-                  <button className="secondary-button" onClick={() => { selectAgent(editingAgent.id); selectView('chat') }} title={`Open Chat with ${editingAgent.name} selected`} type="button">Open chat</button>
-                  <span className={editingAgentDirty ? 'agent-dirty' : 'agent-saved'} aria-live="polite">
-                    {savingAgentId === editingAgent.id ? 'Saving…' : agentEditStatus ?? (editingAgentDirty ? 'Unsaved changes' : 'Up to date')}
-                  </span>
-                  <button disabled={editingAgentMutating || !editingAgentDirty || editSystemPromptTooLarge || editStepLimitError !== null} type="submit">
-                    {savingAgentId === editingAgent.id ? 'Saving…' : 'Save changes'}
-                  </button>
-                </>}
-              />
-              <WorkspaceBody className="agent-editor-body">
-                <section className={`${workspaceClasses.surface} agent-identity-surface`} aria-labelledby="agent-identity-title">
-                  <WorkspaceSurfaceHeader description="The display name used throughout Harness." title="Identity" titleId="agent-identity-title" />
+          <form aria-labelledby="agent-editor-title" className="content-form" onSubmit={updateAgent}>
+            <WorkspaceHeader
+              titleId="agent-editor-title"
+              title={editingAgent.name}
+              meta={<span className={editingAgentDirty ? 'agent-dirty' : 'agent-saved'} aria-live="polite">
+                {savingAgentId === editingAgent.id ? 'Saving…' : agentEditStatus ?? (editingAgentDirty ? 'Unsaved changes' : 'Up to date')}
+              </span>}
+              actions={<>
+                {/* Chat shows the agent as saved; an unsaved draft stays here (drafts survive switching views). */}
+                <button className="secondary-button" onClick={() => { selectAgent(editingAgent.id); selectView('chat') }} title={`Open Chat with ${editingAgent.name} selected`} type="button">Open chat</button>
+                <button disabled={editingAgentMutating || !editingAgentDirty || editSystemPromptTooLarge || editStepLimitError !== null} type="submit">
+                  {savingAgentId === editingAgent.id ? 'Saving…' : 'Save changes'}
+                </button>
+              </>}
+            />
+            <WorkspaceBody key={editingAgent.id} className="agent-editor-body">
+              <section aria-label="Agent profile" className={`${workspaceClasses.surface} agent-profile`}>
+                <div className="agent-identity-surface">
                   <label htmlFor="edit-agent-name">Agent name <span className="agent-required">required</span></label>
                   <input aria-describedby={editAgentNameTaken ? 'edit-agent-name-taken' : undefined} autoComplete="off" id="edit-agent-name" maxLength={100} required value={editAgentName} onChange={(e) => { editDraftGenerationRef.current += 1; setEditAgentName(e.target.value); setAgentEditStatus(null) }} />
                   {editAgentNameTaken && <small className="agent-name-taken" id="edit-agent-name-taken">{AGENT_NAME_TAKEN}</small>}
-                </section>
-                <section className={`${workspaceClasses.surface} agent-gender-surface`} aria-labelledby="agent-gender-title">
-                  <WorkspaceSurfaceHeader description="Used to tell when people in a voice channel talk about the agent (“she”, “he”) rather than to it." title="Gender" titleId="agent-gender-title" />
-                  <label className="visually-hidden" htmlFor="edit-agent-gender">Gender</label>
-                  <select id="edit-agent-gender" value={editGender ?? ''} onChange={(e) => { editDraftGenerationRef.current += 1; setEditGender(isAgentGender(e.target.value) ? e.target.value : null); setAgentEditStatus(null) }}>
+                </div>
+                <div className="agent-gender-surface">
+                  <label htmlFor="edit-agent-gender">Gender</label>
+                  <select id="edit-agent-gender" aria-describedby="edit-agent-gender-help" value={editGender ?? ''} onChange={(e) => { editDraftGenerationRef.current += 1; setEditGender(isAgentGender(e.target.value) ? e.target.value : null); setAgentEditStatus(null) }}>
                     {AGENT_GENDER_OPTIONS.map((option) => <option key={option.value ?? ''} value={option.value ?? ''}>{option.label}</option>)}
                   </select>
-                </section>
-                <section className={`${workspaceClasses.surface} agent-prompt-surface`} aria-labelledby="agent-prompt-title">
-                  <WorkspaceSurfaceHeader description="These instructions apply to every conversation with this agent and take priority over any conflicting instruction files." meta={`${editSystemPromptBytes.toLocaleString()} / ${AGENT_SYSTEM_PROMPT_MAX_BYTES.toLocaleString()} UTF-8 bytes (${systemPromptLimitKiB} KiB)`} title="System prompt" titleId="agent-prompt-title" />
-                  <label className="visually-hidden" htmlFor="edit-agent-prompt">System prompt instructions</label>
-                  <textarea id="edit-agent-prompt" aria-invalid={editSystemPromptTooLarge} aria-describedby={editSystemPromptTooLarge ? 'edit-agent-prompt-error' : undefined} placeholder="Describe the agent’s role, priorities, tone, and boundaries…" value={editSystemPrompt} onChange={(e) => { editDraftGenerationRef.current += 1; setEditSystemPrompt(e.target.value); setAgentEditStatus(null) }} />
-                  {editSystemPromptTooLarge && <small id="edit-agent-prompt-error" role="alert">System prompt exceeds {systemPromptLimitKiB} KiB of UTF-8 text; shorten it to save.</small>}
-                </section>
-                <AgentInstructionFiles agentId={editingAgent.id} key={`instructions-${editingAgent.id}`} />
-                <section className={`${workspaceClasses.surface} agent-limits-surface`} aria-labelledby="agent-limits-title">
-                  <WorkspaceSurfaceHeader description="Limit how many times Harness can call llama.cpp, vLLM or TensorFold in a new run. The final call asks for a summary and next steps. Harness skips any tools in that reply." title="Run limits" titleId="agent-limits-title" />
-                  <label htmlFor="edit-agent-step-limit">Step limit (provider calls per run)</label>
-                  <input aria-describedby={editStepLimitError ? 'edit-agent-step-limit-error' : 'edit-agent-step-limit-help'} aria-invalid={editStepLimitError !== null} autoComplete="off" id="edit-agent-step-limit" inputMode="numeric" max={AGENT_STEP_LIMIT_MAX} min={AGENT_STEP_LIMIT_MIN} placeholder="No limit" step={1} type="number" value={editStepLimit} onChange={(e) => { editDraftGenerationRef.current += 1; setEditStepLimit(e.target.value); setAgentEditStatus(null) }} />
-                  {editStepLimitError
-                    ? <small id="edit-agent-step-limit-error" role="alert">{editStepLimitError}</small>
-                    : <small id="edit-agent-step-limit-help">Leave blank for no limit.</small>}
-                </section>
-                <AgentActiveMemory agentId={editingAgent.id} agentName={editingAgent.name} key={editingAgent.id} />
-              </WorkspaceBody>
-            </form>
-            <section aria-label={`Delete ${editingAgent.name}`} className="agent-danger-zone">
-              <div>
-                <div>
-                  <strong>Delete this agent</strong>
-                  <p>Removes its conversations and history, its memory (wiki pages and saved memories), its Cron jobs and its channel bindings. Shared skills stay in the Skill Library.</p>
-                  {agentDeletionWarning.unsentWork && <p className="error">{agentDeletionWarning.unsentWork}</p>}
+                  <small id="edit-agent-gender-help">Optional. Helps voice channels tell when people are talking about the agent.</small>
                 </div>
-                <ConfirmButton key={editingAgent.id} className="danger-button" confirmLabel="Confirm delete" disabled={editingAgentMutating}
-                  message={agentDeletionWarning.message} onConfirm={() => void deleteAgent()}>
-                  {deletingAgentId === editingAgent.id ? 'Deleting…' : `Delete ${editingAgent.name}`}
-                </ConfirmButton>
-              </div>
-            </section>
-          </>
+              </section>
+              <section className={`${workspaceClasses.surface} agent-prompt-surface`} aria-labelledby="agent-prompt-title">
+                <WorkspaceSurfaceHeader description="These instructions apply to every conversation with this agent and take priority over any conflicting instruction files." meta={`${editSystemPromptBytes.toLocaleString()} / ${AGENT_SYSTEM_PROMPT_MAX_BYTES.toLocaleString()} UTF-8 bytes (${systemPromptLimitKiB} KiB)`} title="System prompt" titleId="agent-prompt-title" />
+                <label className="visually-hidden" htmlFor="edit-agent-prompt">System prompt instructions</label>
+                <textarea id="edit-agent-prompt" aria-invalid={editSystemPromptTooLarge} aria-describedby={editSystemPromptTooLarge ? 'edit-agent-prompt-error' : undefined} placeholder="Describe the agent’s role, priorities, tone, and boundaries…" value={editSystemPrompt} onChange={(e) => { editDraftGenerationRef.current += 1; setEditSystemPrompt(e.target.value); setAgentEditStatus(null) }} />
+                {editSystemPromptTooLarge && <small id="edit-agent-prompt-error" role="alert">System prompt exceeds {systemPromptLimitKiB} KiB of UTF-8 text; shorten it to save.</small>}
+              </section>
+              <AgentInstructionFiles agentId={editingAgent.id} key={`instructions-${editingAgent.id}`} />
+              <section className={`${workspaceClasses.surface} agent-limits-surface`} aria-labelledby="agent-limits-title">
+                <WorkspaceSurfaceHeader description="Limit how many times Harness can call llama.cpp, vLLM or TensorFold in a new run. The final call asks for a summary and next steps. Harness skips any tools in that reply." title="Run limits" titleId="agent-limits-title" />
+                <label htmlFor="edit-agent-step-limit">Step limit (provider calls per run)</label>
+                <input aria-describedby={editStepLimitError ? 'edit-agent-step-limit-error' : 'edit-agent-step-limit-help'} aria-invalid={editStepLimitError !== null} autoComplete="off" id="edit-agent-step-limit" inputMode="numeric" max={AGENT_STEP_LIMIT_MAX} min={AGENT_STEP_LIMIT_MIN} placeholder="No limit" step={1} type="number" value={editStepLimit} onChange={(e) => { editDraftGenerationRef.current += 1; setEditStepLimit(e.target.value); setAgentEditStatus(null) }} />
+                {editStepLimitError
+                  ? <small id="edit-agent-step-limit-error" role="alert">{editStepLimitError}</small>
+                  : <small id="edit-agent-step-limit-help">Leave blank for no limit.</small>}
+              </section>
+              <AgentActiveMemory openMemoryStatus={controls.openMemoryStatus} agentId={editingAgent.id} agentName={editingAgent.name} key={editingAgent.id} override={memoryOverride} onOverride={changeOverride} />
+              <section aria-label={`Delete ${editingAgent.name}`} className="agent-danger-zone">
+                <div>
+                  <div>
+                    <strong>Delete this agent</strong>
+                    <p>Removes its conversations and history, its memory (wiki pages and saved memories), its Cron jobs and its channel bindings. Shared skills stay in the Skill Library.</p>
+                    {agentDeletionWarning.unsentWork && <p className="error">{agentDeletionWarning.unsentWork}</p>}
+                  </div>
+                  <ConfirmButton key={editingAgent.id} className="danger-button" confirmLabel="Confirm delete" disabled={editingAgentMutating}
+                    message={agentDeletionWarning.message} onConfirm={() => void deleteAgent()}>
+                    {deletingAgentId === editingAgent.id ? 'Deleting…' : `Delete ${editingAgent.name}`}
+                  </ConfirmButton>
+                </div>
+              </section>
+            </WorkspaceBody>
+          </form>
         ) : (
           <WorkspaceEmptyState
-            description={loadingAgents ? 'The editor will be ready shortly.' : agentsLoadFailed ? 'The agent list could not be read. Check the connection and reload the page.' : 'Select an agent or create a new one.'}
+            description={loadingAgents ? 'The editor will be ready shortly.' : agentsLoadFailed ? 'The agent list could not be read. Check your connection and choose Retry loading agents.' : 'Select an agent or create a new one.'}
             title={loadingAgents ? 'Loading agents…' : agentsLoadFailed ? 'Agents could not be loaded' : 'No agent selected'}
           />
         )}
       </WorkspaceContent>
-    </WorkspaceFrame>
+    </WorkspaceFrame></>
   )
 })

@@ -108,12 +108,15 @@ export function EbaySettings({ request = api }: { request?: typeof api }) {
             {data.settings.marketplaces.map(id => <option key={id} value={id}>{ebayMarketplaceLabel(id)}</option>)}
           </select></label>
         <div className="settings-actions">
-          <button type="submit" disabled={!dirty}>Save eBay settings</button>
+          <button className="primary-button" type="submit" disabled={!dirty}>Save eBay settings</button>
           <button type="button" disabled={!data.settings.secretConfigured || dirty} onClick={() => void perform('test')}>Test connection</button>
           <ConfirmButton className="danger" confirmLabel="Confirm removal" disabled={!data.settings.secretConfigured}
             message="Remove the saved eBay keyset and disable ebay_search for all agents? Unsaved changes will not be applied."
             onConfirm={() => void perform('remove')}>Remove keyset</ConfirmButton>
-          <button type="button" onClick={() => { setClientId(''); setClientSecret(''); void perform('load') }}>Reload settings</button>
+          {dirty
+            ? <ConfirmButton confirmLabel="Confirm discard and reload" className="secondary-button"
+              message="Discard your unsaved changes and reload the saved settings?" onConfirm={() => { setClientId(''); setClientSecret(''); void perform('load') }}>Reload settings</ConfirmButton>
+            : <button type="button" onClick={() => void perform('load')}>Reload settings</button>}
         </div>
         <small>Testing obtains a new token and makes one one-result search with the saved keyset, enabled or not. Save changes first.</small>
       </fieldset>

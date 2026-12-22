@@ -2,6 +2,8 @@
 
 A **project** is a git repository that Harness owns for the user on the workspace volume. Each **coding conversation** in a project works on its own branch in its own git worktree; the agent's workspace root is that worktree. Harness records checkpoints while the agent works, commits each turn to the branch, and lets the user (or the agent) restore files to any checkpoint. Merging into the default branch happens only through GitHub pull requests; nothing in Harness merges into or commits to it. Source: [`CodingStore.cs`](../src/Harness.Server/CodingStore.cs), [`CodingService.cs`](../src/Harness.Server/CodingService.cs), [`GitEngine.cs`](../src/Harness.Server/GitEngine.cs), [`CodingRunHooks.cs`](../src/Harness.Server/CodingRunHooks.cs), [`GitTools.cs`](../src/Harness.Server/GitTools.cs), [`CodingOverlay.cs`](../src/Harness.Server/CodingOverlay.cs), [`CodingMaintenance.cs`](../src/Harness.Server/CodingMaintenance.cs).
 
+Coding needs the per-account execution environments provided by the Kubernetes deployment. On a server without execution, such as Compose, the Projects view explains the limitation before you enter repository or storage credentials. You can still use Chat. On Kubernetes, a stopped environment is normal. Looking at the project list leaves it stopped until a task needs it.
+
 ## Layout and git execution
 
 | Path (under the workspace volume) | Content |

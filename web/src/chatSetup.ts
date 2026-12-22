@@ -44,20 +44,20 @@ export type ChatSetupCopy = {
 export function chatSetupCopy(need: ChatSetupNeed, administrator: boolean): ChatSetupCopy {
   if (need === 'agent') return {
     title: 'Create an agent first',
-    description: 'An agent is the assistant you talk to: a name and its instructions. There is none yet, so no conversation can start.',
+    description: 'Give your assistant a name and optional instructions. You can edit them later in Agents.',
     actions: [{ label: 'Go to Agents', target: 'agents' }],
     statusLabel: null,
   }
   if (need === 'provider') return administrator ? {
     title: 'Add a provider first',
-    description: 'Harness has no model server to talk to yet. Add one under Settings → Connections: the first one is used for new conversations. '
-      + 'You can also sign in to your own Codex or Claude Code under Account.',
+    description: 'A provider supplies the model that answers your messages. Add a shared provider in Settings → Connections, '
+      + 'or sign in to your own Codex or Claude Code under Account → Providers.',
     actions: [{ label: 'Add a provider', target: 'connections' }, { label: 'Open Account', target: 'account' }],
     statusLabel: 'No provider',
   } : {
     title: 'No provider yet',
-    description: 'No provider is available to your account, so no conversation can start. Ask an Administrator to add one, '
-      + 'or sign in to your own Codex or Claude Code under Account.',
+    description: 'Ask an Administrator to add a shared provider, '
+      + 'or sign in to your own Codex or Claude Code under Account → Providers.',
     actions: [{ label: 'Open Account', target: 'account' }],
     statusLabel: 'No provider',
   }

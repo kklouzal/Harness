@@ -4,6 +4,7 @@ import {
   releaseChatScrollInput, scrollsUp,
 } from './chatScroll.ts'
 import { revealWindowStart, windowTranscript } from './transcriptWindow.ts'
+import { focusableByScript } from './focusRestore.ts'
 
 type Row = { key: string; kind: string }
 // The row at the scroller's top and its offset in the content; the row element is kept while its scroller is mounted,
@@ -368,5 +369,11 @@ export function useChatHistory<T extends Row>(
     })
   })
 
-  return { rows: window.rows, hasOlder, loadingOlder, olderError, loadOlder, scrollerRef, contentRef, forceBottom, following, reveal }
+  // The explicit jump removes its own button. Only this action should return
+  // keyboard focus to the transcript. Sending a message keeps the composer.
+  const jumpToLatest = () => {
+    focusableByScript(messagesRef.current)?.focus({ preventScroll: true })
+    forceBottom()
+  }
+  return { rows: window.rows, hasOlder, loadingOlder, olderError, loadOlder, scrollerRef, contentRef, forceBottom, jumpToLatest, following, reveal }
 }

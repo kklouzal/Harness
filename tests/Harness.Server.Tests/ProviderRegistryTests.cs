@@ -1076,6 +1076,74 @@ public sealed class ProviderRegistryTests
     }
 
     [PostgreSqlFact]
+    public async Task FeedbackCurationChecksTheDestinationThatTheAdministratorReviewed()
+    {
+        var connectionString = InstanceScope.ConnectionString!;
+        var owner = await InitializeConfiguredAsync(connectionString, "feedback-destination");
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var provider = await CreateProviderAsync(client, "Reviewer", "https://models.lan", "curator", true, 1);
+            var path = $"/api/providers/default-feedback-curation/{provider.Id}";
+            var local = new { provider.Name, provider.Type, provider.Model, provider.BaseUrl, leavesNetwork = false };
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsJsonAsync($"/api/providers/{provider.Id}",
+                Mutation(provider, baseUrl: "https://external.invalid")));
+            var updated = (await ListSharedAsync(client)).Single(item => item.Id == provider.Id);
+            Assert.True(updated.LeavesNetwork);
+            var outside = new { updated.Name, updated.Type, updated.Model, updated.BaseUrl, leavesNetwork = true };
+            foreach (var obsolete in new[] { local, outside with { leavesNetwork = false }, outside with { Model = "other" } })
+            {
+                using var refused = await client.PutAsJsonAsync(path, obsolete);
+                Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
+                var response = await refused.Content.ReadFromJsonAsync<JsonElement>();
+                Assert.Equal("feedback_destination_changed", response.GetProperty("code").GetString());
+                Assert.False((await ListSharedAsync(client)).Single(item => item.Id == provider.Id).IsDefaultFeedbackCuration);
+            }
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsJsonAsync(path, outside));
+            Assert.True((await ListSharedAsync(client)).Single(item => item.Id == provider.Id).IsDefaultFeedbackCuration);
+            var edit = new
+            {
+                updated.Name,
+                updated.Type,
+                updated.Model,
+                updated.RequestTimeoutSeconds,
+                updated.Enabled,
+                updated.DisplayOrder,
+                baseUrl = "https://replacement.invalid/",
+                expectedFeedbackCuration = new { assigned = false, updated.BaseUrl, updated.Model }
+            };
+            using (var stale = await client.PutAsJsonAsync($"/api/providers/{provider.Id}", edit))
+            {
+                Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+                Assert.Equal("feedback_destination_changed", (await stale.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("code").GetString());
+                Assert.Equal(updated.BaseUrl, (await ListSharedAsync(client)).Single(item => item.Id == provider.Id).BaseUrl);
+            }
+            var approved = edit with { expectedFeedbackCuration = edit.expectedFeedbackCuration with { assigned = true } };
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsJsonAsync($"/api/providers/{provider.Id}", approved));
+            // The assignment itself did not change. An older draft must not silently reapply
+            // the old endpoint or model when editing an unrelated field.
+            var renamed = approved with { Name = "Revised", baseUrl = updated.BaseUrl! };
+            foreach (var staleSnapshot in new[] { approved.expectedFeedbackCuration, approved.expectedFeedbackCuration with { BaseUrl = approved.baseUrl, Model = "old" } })
+            {
+                using var stale = await client.PutAsJsonAsync($"/api/providers/{provider.Id}", renamed with { expectedFeedbackCuration = staleSnapshot });
+                Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+                Assert.Equal("feedback_destination_changed", (await stale.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("code").GetString());
+            }
+            var current = (await ListSharedAsync(client)).Single(item => item.Id == provider.Id);
+            Assert.Equal(edit.baseUrl, current.BaseUrl);
+            Assert.Equal(updated.Name, current.Name);
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.DeleteAsync("/api/providers/default-feedback-curation"));
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync(path, null));
+            Assert.True((await ListSharedAsync(client)).Single(item => item.Id == provider.Id).IsDefaultFeedbackCuration);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task ProviderEndpoints_AreOwnershipScoped_EnforceDefaultsReferencesAndCompleteReordering()
     {
         var connectionString = InstanceScope.ConnectionString!;
@@ -2719,7 +2787,9 @@ public sealed class ProviderRegistryTests
         string? Scope = null,
         bool IsPersonalDefaultChat = false,
         string? UseFor = null,
-        bool IsDefaultReranking = false);
+        bool IsDefaultReranking = false,
+        bool LeavesNetwork = false,
+        bool IsDefaultFeedbackCuration = false);
 
     private sealed record SharedProvidersResponse(ProviderResponse[] Providers, string[] UnavailableDefaultRoles);
 

@@ -141,7 +141,7 @@ internal static class AccountAuthentication
         return response.WriteAsync($"""
             <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
             <meta name="color-scheme" content="light dark"><title>{refusal.PageTitle} · Harness</title></head>
-            <body><h1>{refusal.PageTitle}</h1><p>{refusal.PageText}</p><p><a href="/">{(refusal.Status == StatusCodes.Status401Unauthorized ? "Sign in to Harness" : "Open Harness")}</a></p></body></html>
+            <body><main><h1>{refusal.PageTitle}</h1><p>{refusal.PageText}</p><p><a href="/">{(refusal.Status == StatusCodes.Status401Unauthorized ? "Sign in to Harness" : "Open Harness")}</a></p></main></body></html>
             """);
     }
 

@@ -1,4 +1,5 @@
 import { validGoalDelivery } from './goalGuidance.ts'
+import { isQueueVersion } from './serverQueue.ts'
 import { isSkillChips } from './skillChips.ts'
 import { hasServerText, isRecord, isServerTrimmed, isUuid } from './jsonValues.ts'
 import { compareText, sortByTimestampThenId } from './timestampOrder.ts'
@@ -28,16 +29,21 @@ import { MAX_TOOL_OUTPUT_BYTES, withKnownToolOutput } from './toolOutput.ts'
 // run's next tool step, or the next turn if the run ends first). next_turn: it
 // already became the conversation's next turn. restart: the run was cancelled
 // and the client sends the message as the next turn itself.
-export type SteerRunResponse = { disposition: 'steered' | 'pending' | 'next_turn' | 'restart' }
+export type SteerRunResponse = { disposition: 'steered' | 'pending' | 'next_turn' | 'restart'; queueRetained?: boolean }
 
 const steerDispositions = new Set(['steered', 'pending', 'next_turn', 'restart'])
 
 // A successful HTTP response is not proof of any steering disposition.
 // An invalid acknowledgement must retain the original request identity for
 // deliberate reconciliation, never turn the possibly applied write into a send.
-export function decodeSteerRunResponse(value: unknown): SteerRunResponse {
+export function decodeSteerRunResponse(value: unknown, conditional = false): SteerRunResponse {
   if (!isRecord(value) || typeof value.disposition !== 'string' || !steerDispositions.has(value.disposition))
     throw new Error('Steering was acknowledged, but its disposition is invalid. Resolve this attempt before sending it as a new turn.')
+  if (conditional && value.disposition === 'restart') {
+    if (typeof value.queueRetained !== 'boolean')
+      throw new Error('The server did not confirm who holds this message. Retry the same steering request to check.')
+    return { disposition: 'restart', queueRetained: value.queueRetained }
+  }
   return { disposition: value.disposition as SteerRunResponse['disposition'] }
 }
 
@@ -772,7 +778,7 @@ const isPendingSteering = (value: unknown): value is import('./appTypes.ts').Pen
 
 /** One message of the server's queue (ConversationTurnQueueService): text as a turn's, at most six staged files. */
 const isServerQueuedTurn = (value: unknown): value is import('./serverQueue.ts').ServerQueuedTurn => isRecord(value) &&
-  isId(value.id) && isId(value.requestId) && isId(value.runId) && typeof value.content === 'string' &&
+  isId(value.id) && isId(value.requestId) && isId(value.runId) && isQueueVersion(value.queueVersion) && typeof value.content === 'string' &&
   value.content.length > 0 && value.content.length <= COMPOSER_MAX_LENGTH && isTimestamp(value.createdAt) &&
   Array.isArray(value.attachments) && value.attachments.length <= 6 && value.attachments.every(isAttachment) &&
   (value.skills === undefined || isSkillChips(value.skills, 3))
@@ -780,7 +786,8 @@ const isServerQueuedTurn = (value: unknown): value is import('./serverQueue.ts')
 /** `queuedTurns` of the live state: 1 to 20 entries, each once. */
 const isServerQueue = (value: unknown): value is import('./serverQueue.ts').ServerQueuedTurn[] => Array.isArray(value) &&
   value.length >= 1 && value.length <= 20 && value.every(isServerQueuedTurn) &&
-  new Set(value.map((entry) => entry.id)).size === value.length
+  new Set(value.map((entry) => entry.id)).size === value.length &&
+  new Set(value.map((entry) => entry.requestId)).size === value.length
 
 /** A queue route's entry (PUT /queue/{id}). */
 export function decodeServerQueuedTurn(value: unknown): import('./serverQueue.ts').ServerQueuedTurn {
@@ -798,8 +805,11 @@ export function decodeQueueResponse(value: unknown): import('./serverQueue.ts').
 }
 
 /** DELETE /queue/{id}: the staged files the entry held. */
-export function decodeQueueDeletion(value: unknown): string[] {
-  return isRecord(value) && Array.isArray(value.attachmentIds) && value.attachmentIds.every(isId) ? value.attachmentIds : []
+export function decodeQueueDeletion(value: unknown, expected: readonly string[]): string[] {
+  if (!isRecord(value) || !Array.isArray(value.attachmentIds) || value.attachmentIds.length !== expected.length
+    || !value.attachmentIds.every((id, index) => id === expected[index]))
+    throw new Error('The queued message was removed, but the released files could not be verified. Review staged files before removing any.')
+  return value.attachmentIds
 }
 
 export function isConversationState(

@@ -10,7 +10,7 @@ import {
 } from './codingModel.ts'
 import { STORAGE_RECOVERY_POLL_MS, type Loadable } from './codingHooks.ts'
 import { Dialog, SegmentedControl } from './AppPrimitives.tsx'
-import { MessageBody } from './messageBody.ts'
+import { KeyboardScrollable, MessageBody } from './messageBody.ts'
 import { Icon } from './icons.tsx'
 import { formatDateTime } from './dateTime.ts'
 
@@ -61,6 +61,7 @@ export const CodingBar = memo(function CodingBar({
   const [syncOpen, setSyncOpen] = useState(false)
   const syncBusy = syncOutcome?.status === 'busy'
   const syncBlocked = syncDisabledReason({ runActive, plan: mode.mode === 'plan', offline }, snapshot.base)
+    ?? (snapshot.terminals.length ? 'Close the open terminals in Inspector → Terminal before syncing.' : null)
   const [issuesOpen, setIssuesOpen] = useState(false)
   const [planOpen, setPlanOpen] = useState(false)
   const issuesId = useId()
@@ -135,9 +136,10 @@ export const CodingBar = memo(function CodingBar({
         description={<>Branch <code>{snapshot.branch}</code>, {git ? aheadBehindLabel(git.ahead, git.behind, snapshot.base) : `based on ${snapshot.base}`}.</>}
         footer={<>
           <button className="secondary-button" disabled={syncBusy} onClick={() => setSyncOpen(false)} type="button">Cancel</button>
-          <button className="primary-button" data-autofocus disabled={syncBusy} onClick={() => void sync().then(() => setSyncOpen(false))} type="button">
+          <button className="primary-button" data-autofocus disabled={syncBusy || syncBlocked !== null} onClick={() => void sync().then(() => setSyncOpen(false))} type="button">
             {syncBusy ? 'Syncing…' : 'Sync'}</button>
         </>}>
+        {syncBlocked && !syncBusy && <p className="error" role="alert">{syncBlocked}</p>}
         <p>This rebases this conversation’s commits onto the latest <code>{snapshot.base}</code>, so the branch contains everything
           that was added there since it started. A checkpoint records the result.</p>
         <p>If a change here conflicts with <code>{snapshot.base}</code>, nothing is changed: you can then ask the agent to sync and
@@ -157,7 +159,7 @@ export const CodingBar = memo(function CodingBar({
         </div>
       </div>}
       {modeSwitch.status === 'failed' && <div className="coding-notice danger" role="alert">
-        <p>{modeSwitch.target === 'plan' ? 'Plan' : 'Build'} mode was not set: {modeSwitch.message}</p>
+        <p><strong>Switch to {modeSwitch.target === 'plan' ? 'Plan' : 'Build'}</strong> · {modeSwitch.message}</p>
         <div className="coding-notice-actions"><button className="secondary-button" onClick={dismissModeSwitch} type="button">Dismiss</button></div>
       </div>}
       {pending && <p className="visually-hidden" role="status">Switching to {modeSwitch.target === 'plan' ? 'Plan' : 'Build'} mode…</p>}
@@ -167,6 +169,16 @@ export const CodingBar = memo(function CodingBar({
     </section>
   )
 })
+
+/** Preserve the outcome and actions on small screens. Only the supporting details start collapsed. */
+function NoticeDetails({ label, children }: { label: string; children: ReactNode }) {
+  const [compact] = useState(() => typeof globalThis.matchMedia === 'function'
+    && globalThis.matchMedia('(max-width: 720px), (max-height: 480px)').matches)
+  return compact ? <details className="coding-notice-details">
+    <summary>{label}</summary>
+    <KeyboardScrollable as="div" label={label}>{children}</KeyboardScrollable>
+  </details> : children
+}
 
 /** A finished sync: what happened, the conflicted files when it stopped on them, and the hand-over to the agent. */
 function SyncNotice({ outcome, base, dismiss, askAgent }: {
@@ -180,15 +192,17 @@ function SyncNotice({ outcome, base, dismiss, askAgent }: {
   return <div className={`coding-notice sync-notice ${outcome.status === 'conflicts' ? 'attention' : outcome.status === 'failed' ? 'danger' : 'success'}`}
     data-sync={outcome.status} role={failed ? 'alert' : 'status'}>
     <p>{syncOutcomeText(outcome, base)}</p>
-    {conflicts.length > 0 && <ul aria-label="Conflicting files">
-      {conflicts.slice(0, SYNC_CONFLICTS_SHOWN).map(path => <li key={path}><code>{path}</code></li>)}
-      {conflicts.length > SYNC_CONFLICTS_SHOWN && <li>and {conflicts.length - SYNC_CONFLICTS_SHOWN} more</li>}
-    </ul>}
     <div className="coding-notice-actions">
       {outcome.status === 'conflicts' && <button className="primary-button" onClick={askAgent} type="button"
         title="Writes a request in the message box: the agent syncs and resolves the conflicts. Nothing is sent until you send it.">Ask the agent to sync</button>}
       <button className="secondary-button" onClick={dismiss} type="button">Dismiss</button>
     </div>
+    {conflicts.length > 0 && <NoticeDetails label="Conflicting files">
+      <ul aria-label="Conflicting files">
+        {conflicts.slice(0, SYNC_CONFLICTS_SHOWN).map(path => <li key={path}><code>{path}</code></li>)}
+        {conflicts.length > SYNC_CONFLICTS_SHOWN && <li>and {conflicts.length - SYNC_CONFLICTS_SHOWN} more</li>}
+      </ul>
+    </NoticeDetails>}
   </div>
 }
 
@@ -217,13 +231,15 @@ export function StorageOfflineNotice({ storage, check, compact = false }: { stor
     <div className="storage-offline-copy">
       <p><strong>Project storage is offline.</strong> {storage.reason ?? 'The share does not answer.'}</p>
       {/* The inspector's copy is short: the coding bar above it says what waits and when it is checked. */}
-      {!compact && <p className="storage-offline-detail">Runs, rewinds, file views, diffs and pull requests wait until the share answers again;
-        Harness never falls back to local storage. It checks every {STORAGE_RECOVERY_POLL_MS / 1000} seconds{storage.checkedAt
-        ? <>, last at <time dateTime={storage.checkedAt}>{new Date(storage.checkedAt).toLocaleTimeString()}</time></> : null}.</p>}
+      {!compact && <NoticeDetails label="Storage check details">
+        <p className="storage-offline-detail">Runs, rewinds, file views, diffs and pull requests wait until the share answers again.
+          Harness never falls back to local storage. It checks every {STORAGE_RECOVERY_POLL_MS / 1000} seconds{storage.checkedAt
+          ? <>, last at <time dateTime={storage.checkedAt}>{new Date(storage.checkedAt).toLocaleTimeString()}</time></> : null}.</p>
+      </NoticeDetails>}
       {storage.error && <p className="storage-offline-detail">The last check failed: {storage.error}</p>}
     </div>
     <div className="coding-notice-actions">
-      <button aria-busy={storage.checking || undefined} className="secondary-button" onClick={check} type="button">
+      <button aria-busy={storage.checking || undefined} disabled={storage.checking} className="secondary-button" onClick={check} type="button">
         <Icon name="refresh" />{storage.checking ? 'Checking…' : 'Check now'}</button>
     </div>
   </div>
@@ -289,7 +305,7 @@ function PullRequestControl({ snapshot, upstream, pullRequest, error, action, of
   const detailsId = useId()
   const chip = useRef<HTMLButtonElement>(null)
   if (!upstream || upstream.status === 'loading') return null
-  if (upstream.status === 'failed') return <button className="ghost-button" onClick={openSettings} title={upstream.error} type="button">
+  if (upstream.status === 'failed') return <button aria-haspopup="dialog" className="ghost-button" onClick={openSettings} title={upstream.error} type="button">
     <Icon name="warning" /><span>GitHub unavailable</span>
   </button>
   const view = upstream.value
@@ -299,10 +315,12 @@ function PullRequestControl({ snapshot, upstream, pullRequest, error, action, of
   </button>
   const repository = `${view.repositoryOwner}/${view.repositoryName}`
   const known = pullRequest?.state ? pullRequest : null
-  const confirm = <PullRequestDialog action={action} base={view.defaultBranch ?? snapshot.base} branch={snapshot.branch}
+  // GitHub keeps the branch of the first push even if the project's prefix changes.
+  const remote = pullRequest?.remoteBranch ?? (view.branchPrefix ?? view.defaultBranchPrefix) + snapshot.branch.slice('harness/'.length)
+  const confirm = <PullRequestDialog action={action} base={view.defaultBranch ?? snapshot.base} remote={remote} offline={offline}
     close={() => { setDialog(false); dismissError() }} open={openPullRequest}
     kind={known?.state === 'open' ? 'update' : known?.state === 'closed' ? 'reopen' : 'open'}
-    prefix={view.branchPrefix ?? view.defaultBranchPrefix} repository={repository} />
+    repository={repository} />
   if (!known) return <>
     <button aria-haspopup="dialog" className="primary-button pr-open-button" disabled={offline} onClick={() => setDialog(true)}
       title={offline ? 'Pushing needs the repository, which is on the offline share.' : undefined} type="button">
@@ -316,7 +334,10 @@ function PullRequestControl({ snapshot, upstream, pullRequest, error, action, of
   const presentation = pullRequestPresentation(known)
   // CI of the head commit, for an open pull request (a merged or closed one's checks no longer matter here).
   const checks = known.state === 'open' && known.checks ? checksPresentation(known.checks) : null
-  return <div className="pr-control">
+  const closeDetails = () => { setDetailsOpen(false); chip.current?.focus() }
+  return <div className="pr-control" onKeyDown={event => {
+    if (event.key === 'Escape' && detailsOpen && !dialog) { event.stopPropagation(); closeDetails() }
+  }}>
     <button aria-controls={detailsOpen ? detailsId : undefined} aria-expanded={detailsOpen} className={`pr-chip tone-${presentation.tone}`}
       onClick={() => setDetailsOpen(open => !open)} ref={chip} type="button">
       <Icon name="pullRequest" /><span>PR {presentation.label}</span>
@@ -325,12 +346,7 @@ function PullRequestControl({ snapshot, upstream, pullRequest, error, action, of
     {checks && <span className={`tone-badge tone-${checks.tone} pr-checks`} title={checks.detail}>
       {checks.label}<span className="visually-hidden">. {checks.detail}</span>
     </span>}
-    {/* Escape closes the details from inside them; focus goes back to the chip instead of the page. */}
-    {detailsOpen && <div className="pr-popover" id={detailsId} onKeyDown={event => {
-      if (event.key !== 'Escape') return
-      setDetailsOpen(false)
-      chip.current?.focus()
-    }}>
+    {detailsOpen && <div className="pr-popover" id={detailsId}>
       <p className="pr-popover-title"><strong>Pull request #{known.number}</strong> · {repository}</p>
       <p>{presentation.detail}</p>
       <dl className="pr-facts">
@@ -356,31 +372,31 @@ function PullRequestControl({ snapshot, upstream, pullRequest, error, action, of
           Push latest turn</button>}
         {known.state === 'closed' && <button aria-haspopup="dialog" className="secondary-button" disabled={offline} onClick={() => setDialog(true)} type="button">
           Open a new pull request</button>}
+        <button className="ghost-button" onClick={closeDetails} type="button">Close details</button>
       </div>
     </div>}
     {dialog && confirm}
   </div>
 }
 
-function PullRequestDialog({ repository, base, branch, prefix, kind, action, open, close }: {
+function PullRequestDialog({ repository, base, remote, offline, kind, action, open, close }: {
   repository: string
   base: string
-  branch: string
-  prefix: string
+  remote: string
+  offline: boolean
   /** Open a first pull request, open a new one after a close, or push new turns to the open one. */
   kind: 'open' | 'reopen' | 'update'
   action: { busy: boolean; error: string | null } | null
   open: () => Promise<boolean>
   close: () => void
 }) {
-  const remote = prefix + branch.slice('harness/'.length)
   const busy = action?.busy === true
   return <Dialog busy={busy} onClose={close} size="small"
     title={kind === 'update' ? 'Push the latest turn' : kind === 'reopen' ? 'Open a new pull request' : 'Open pull request'}
     description={`On ${repository}, against ${base}.`}
     footer={<>
-      <button className="secondary-button" disabled={busy} onClick={close} type="button">Cancel</button>
-      <button className="primary-button" data-autofocus disabled={busy} onClick={() => void open().then(done => { if (done) close() })} type="button">
+      <button className="secondary-button" data-autofocus disabled={busy} onClick={close} type="button">Cancel</button>
+      <button className="primary-button" disabled={busy || offline} onClick={() => void open().then(done => { if (done) close() })} type="button">
         {busy ? 'Pushing…' : kind === 'update' ? 'Push to the pull request' : 'Push and open pull request'}
       </button>
     </>}>
@@ -390,9 +406,10 @@ function PullRequestDialog({ repository, base, branch, prefix, kind, action, ope
       {' '}Changes not yet committed by a finished turn are not included. Harness never merges: review and merge on GitHub.</p>
     <div className="disclosure-note" role="note">
       <Icon name="warning" />
-      <p><strong>This publishes conversation text to GitHub.</strong> The pull request title is this conversation’s title and its body
-        lists the turn summaries (the first line of each of your requests). Anyone who can read the repository can read them.</p>
+      <p><strong>This publishes conversation text to GitHub.</strong> Anyone who can read the repository can see the conversation title,
+        a link to the conversation and up to 30 recent turn summaries, including the first line of each request.</p>
     </div>
+    {offline && <p className="error" role="alert">Pushing needs the project’s offline share. Wait for it to reconnect.</p>}
     {action?.error && <p className="error" role="alert">{action.error}</p>}
   </Dialog>
 }

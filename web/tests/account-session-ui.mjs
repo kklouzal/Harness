@@ -193,6 +193,7 @@ async function handle(server, route, labels) {
   if (pathname === '/api/admin/providers') return reply({ providers: [], unavailableDefaultRoles: [] })
   if (pathname === '/api/health/live') return reply({ status: 'live' })
   if (pathname === '/api/health/ready') return reply({ status: 'ready', database: 'ready' })
+  if (pathname === '/api/push/configuration' && server.push.failRead) return reply({ error: 'Notification fixture offline.' }, 503)
   if (pathname === '/api/push/configuration') return reply({ available: server.push.available, publicKey: server.push.available ? pushPublicKey : null, reminderSeconds: 900, secureContextRequired: true })
   if (pathname === '/api/push/subscriptions' && method === 'POST') return reply({ id: pushSubscriptionId })
   // The first test push is accepted; by the next, the push service has forgotten the subscription and the server removed it.
@@ -213,6 +214,8 @@ async function handle(server, route, labels) {
     server.account.displayName = request.postDataJSON().displayName
     return empty()
   }
+  if (pathname === '/api/account/password' && method === 'POST')
+    return reply({ error: 'The current password is incorrect.', code: 'PasswordMismatch' }, 400)
   if (pathname === '/api/account/sessions' && method === 'GET') return reply([
     { id: 'eeeeeeee-0000-4000-8000-000000000001', createdAt: stamp, lastInteractiveAt: stamp, absoluteExpiresAt: '2099-01-01T00:00:00Z', clientLabel: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36', current: true },
     { id: 'eeeeeeee-0000-4000-8000-000000000002', createdAt: stamp, lastInteractiveAt: stamp, absoluteExpiresAt: '2099-01-01T00:00:00Z', clientLabel: null, current: false },
@@ -280,6 +283,7 @@ async function handle(server, route, labels) {
       : empty()
   }
   if (pathname === '/api/admin/mail-settings') {
+    if (method === 'GET' && server.failMailRead) return reply({ error: 'Mail fixture offline.' }, 503)
     if (method === 'PUT') {
       const body = request.postDataJSON()
       server.mail = { configured: true, host: body.host, port: body.port, username: body.username, hasPassword: body.password !== null, fromAddress: body.fromAddress }
@@ -436,6 +440,10 @@ try {
     await first.reload()
     await first.getByText('This Harness has no accounts yet.', { exact: false }).waitFor()
     assert.equal(await first.getByText('Forgot your password?', { exact: false }).count(), 0)
+    assert.equal(await first.locator('input').count(), 0, 'No credentials are requested before setup')
+    assert.equal(await first.getByRole('button', { name: 'Sign in', exact: true }).count(), 0)
+    await first.getByRole('button', { name: 'Check setup status' }).click()
+    await first.getByText('Still waiting for the first account.').waitFor()
     // At the narrowest phone width each option stays on one line (a real empty instance at 390 px broke "--" from "bootstrap-admin").
     const wide = first.viewportSize()
     await first.setViewportSize({ width: 320, height: 700 })
@@ -447,7 +455,8 @@ try {
       await first.setViewportSize(wide)
       server.setupRequired = false
     }
-    await first.reload()
+    await first.getByRole('button', { name: 'Check setup status' }).click()
+    await signInForm(first).waitFor()
     // Without mail there is no self-service way back, and the page says who can help instead of offering nothing.
     await first.getByText('Forgot your password? Ask the person who operates this Harness for a recovery link.').waitFor()
     assert.equal(await first.getByRole('button', { name: 'Forgot password?' }).count(), 0)
@@ -455,9 +464,20 @@ try {
 
   await check('a wrong password stays generic, and login admits the account with its token and context', async () => {
     await first.getByLabel('Username').fill('alice')
-    await first.getByLabel('Password').fill('wrong')
+    const password = first.getByLabel('Password', { exact: true })
+    await password.fill('wrong')
+    const show = first.getByRole('button', { name: 'Show password', exact: true })
+    assert.equal(await password.getAttribute('type'), 'password')
+    await show.click()
+    assert.equal(await password.getAttribute('type'), 'text')
+    assert.equal(await password.getAttribute('autocomplete'), 'current-password')
+    await first.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+    await show.waitFor()
+    assert.equal(await password.getAttribute('type'), 'password')
+    await show.click()
     await first.getByRole('button', { name: 'Sign in', exact: true }).click()
     await first.getByRole('alert').filter({ hasText: 'That username and password did not work.' }).waitFor()
+    assert.equal(await password.getAttribute('type'), 'password', 'Submitting masks the field again')
     // The form disabled its controls while it asked: focus returns to the control that had it, not to the top of the page.
     await first.waitForFunction(() => document.activeElement?.textContent === 'Sign in')
     await assertNoLeak(first, accounts.alice.secret, 'UNATTRIBUTED-DRAFT')
@@ -485,6 +505,51 @@ try {
     await second.waitForFunction(() => Object.entries(sessionStorage).some(([key, value]) => key.startsWith('harness:') && value.includes('ALICE-SECRET-DRAFT')))
     const keys = await sessionKeys(second)
     assert.ok(keys.every((key) => key.startsWith(`harness:${instanceId}:${accounts.alice.id}:`)), keys.join())
+  })
+
+  await check('both current-browser sign-out actions protect local work without exposing draft contents', async () => {
+    const before = server.log.filter(entry => entry.pathname === '/api/auth/logout').length
+    await signOutFromAccount(second)
+    const prompt = second.getByRole('dialog', { name: 'Sign out and discard unsaved work?' })
+    await prompt.waitFor()
+    await second.setViewportSize({ width: 390, height: 844 })
+    assert.ok((await prompt.boundingBox()).height < 844, 'a short phone confirmation keeps its buttons next to the warning')
+    await second.setViewportSize({ width: 1400, height: 900 })
+    assert.match(await prompt.innerText(), /1 draft/)
+    assert.doesNotMatch(await prompt.innerText(), /ALICE-SECRET-DRAFT/)
+    assert.equal(await prompt.getByRole('button', { name: 'Stay signed in' }).evaluate(el => el === document.activeElement), true)
+    await second.keyboard.press('Escape')
+    const form = second.getByRole('region', { name: 'Password', exact: true })
+    const current = form.getByLabel('Current password', { exact: true })
+    const next = form.getByLabel('New password', { exact: true })
+    const repeat = form.getByLabel('Repeat the new password', { exact: true })
+    const change = form.getByRole('button', { name: 'Change password', exact: true })
+    const writes = () => server.log.filter(entry => entry.pathname === '/api/account/password').length
+    const proposed = 'local only proposed password'
+    await current.fill('wrong')
+    await next.fill(proposed)
+    await repeat.fill(proposed)
+    await change.click()
+    const warning = second.getByRole('dialog', { name: 'Change password and discard unsaved work?' })
+    await warning.waitFor()
+    assert.match(await warning.innerText(), /1 draft/)
+    assert.doesNotMatch(await warning.innerText(), /ALICE-SECRET-DRAFT|local only|Unsaved changes in Account/)
+    await warning.getByRole('button', { name: 'Stay signed in' }).click()
+    assert.equal(writes(), 0)
+    assert.equal(await next.inputValue(), proposed)
+    await change.click()
+    await warning.getByRole('button', { name: 'Discard and change password' }).click()
+    await form.getByRole('alert').filter({ hasText: 'The current password is incorrect.' }).waitFor()
+    assert.equal(writes(), 1)
+    await current.fill('')
+    await next.fill('')
+    await repeat.fill('')
+    await second.getByRole('button', { name: /^Sessions/ }).click()
+    await second.getByRole('region', { name: 'Active sessions' }).getByRole('button', { name: 'Sign out', exact: true }).click()
+    await prompt.getByRole('button', { name: 'Stay signed in' }).click()
+    assert.equal(server.log.filter(entry => entry.pathname === '/api/auth/logout').length, before)
+    await nav(second, 'Chat').click()
+    assert.equal(await second.locator('#message').inputValue(), 'ALICE-SECRET-DRAFT')
   })
 
   await check('Alice logs out in one tab: both tear down, with drafts, content and requests gone', async () => {
@@ -519,7 +584,7 @@ try {
     await first.goto(`${origin}/#/settings`)
     await first.getByRole('heading', { name: 'Settings requires an Administrator' }).waitFor()
     // It points to every section this User has.
-    await first.getByText('your own work is under Chat, Cron, Agents, Devices, Memory Wiki, Skill Library, Usage and Account.').waitFor()
+    await first.getByText('Your own work is under Chat, Cron, Agents, Devices, Memory Wiki, Skill Library, Usage and Account.').waitFor()
     await first.goto(`${origin}/#/channel-bindings`)
     await first.getByRole('heading', { name: 'Channel Bindings requires an Administrator' }).waitFor()
     assert.equal(await first.locator('[data-view="settings"]').count(), 0, 'No Settings controller is mounted')
@@ -529,8 +594,7 @@ try {
 
   await check('a User reads their own storage in Account, from a reply without the server-wide figures', async () => {
     await nav(first, 'Account').click()
-    // The Account section, not the Usage view's navigation button of the same name.
-    await first.locator('[data-view="account"]').getByRole('button', { name: /^Usage/ }).click()
+    await first.locator('[data-view="account"]').getByRole('button', { name: /^Storage usage/ }).click()
     const usage = first.locator('section[aria-labelledby="account-usage-title"]')
     await usage.getByText('12 · 2.0 KiB', { exact: true }).waitFor()
     const text = (await usage.innerText()).replace(/\s+/g, ' ')
@@ -734,6 +798,16 @@ try {
     await mail.getByRole('button', { name: 'Send test message' }).click()
     await mail.getByText('The mail server accepted a test message for alice@example.test.').waitFor()
     assert.deepEqual(server.mailTests, ['alice@example.test', 'alice@example.test'])
+    server.failMailRead = true
+    await mail.getByLabel('SMTP host').fill('smtp.example')
+    await mail.getByRole('button', { name: 'Save mail settings' }).click()
+    await mail.getByRole('alert').filter({ hasText: 'could not be verified' }).waitFor()
+    assert.equal(await mail.getByRole('button', { name: 'Save mail settings' }).count(), 0)
+    server.failMailRead = false
+    const writes = sent('/api/admin/mail-settings').length
+    await mail.getByRole('button', { name: 'Retry mail settings' }).click()
+    assert.equal(await mail.getByLabel('SMTP host').inputValue(), 'smtp.example')
+    assert.equal(sent('/api/admin/mail-settings').length, writes)
     // Removing the settings takes the Remove button and the test form away: focus goes to the form's first field.
     await mail.getByRole('button', { name: 'Remove' }).click()
     await mail.getByRole('button', { name: 'Confirm remove' }).click()
@@ -852,7 +926,7 @@ try {
   await check('Account saves the person’s own Cloak user id normalized, after a password check, refuses one another account holds, and clears it', async () => {
     await nav(first, 'Account').click()
     const form = first.getByRole('region', { name: 'Cloak user id' })
-    await form.getByText('recognise you in group channels', { exact: false }).waitFor()
+    await form.getByText('recognize your messages in group channels and treat them as owner instructions for memory', { exact: false }).waitFor()
     const field = form.getByLabel('Your Cloak user id')
     const puts = () => server.log.filter((entry) => entry.pathname === '/api/account/cloak-user-id')
     await field.fill('FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF')
@@ -861,7 +935,7 @@ try {
     await form.getByText('already uses that Cloak user id', { exact: false }).waitFor()
     await field.fill('not an id')
     await form.getByRole('button', { name: 'Save Cloak user id' }).click()
-    await form.getByText('32 hexadecimal digits', { exact: false }).waitFor()
+    await form.getByRole('alert').filter({ hasText: '32 hexadecimal digits' }).waitFor()
     assert.equal(puts().length, 1, 'An id that is not one is refused before it is sent')
     server.fresh = false
     await field.fill(' 0F8FAD5B-D9CB-469F-A165-70867728950E ')
@@ -942,7 +1016,7 @@ try {
     assert.equal(await first.getByLabel('Display name').inputValue(), 'Alice Renamed', 'The discarded name is gone')
     // At phone width the rail row that asked is hidden once the dialog closes: focus goes to the pane switch, as after any rail choice.
     await first.setViewportSize({ width: 390, height: 844 })
-    const paneSwitch = first.locator('.workspace-frame[data-view="account"] > .workspace-pane-switch button')
+    const paneSwitch = first.locator('.workspace-frame[data-view="account"] > .workspace-pane-switch > button')
     const onPaneSwitch = () => first.waitForFunction(() => document.activeElement?.closest('.workspace-pane-switch') !== null).catch(() => assert.fail('Focus should be on the pane switch'))
     await first.getByLabel('Display name').fill('Alice Draft')
     for (const leave of ['Escape', 'Discard']) {
@@ -1000,8 +1074,14 @@ try {
     const page = await tab(context, 'push')
     await page.addInitScript(pushStandIn)
     await page.goto(origin + '/#/account')
+    server.push.failRead = true
     await page.getByRole('button', { name: /^Notifications/ }).click()
     const card = page.getByRole('region', { name: 'Desktop notifications' })
+    await card.getByText('Notification fixture offline.').waitFor()
+    assert.equal(await card.getByRole('button', { name: 'Enable desktop notifications' }).count(), 0)
+    server.push.failRead = false
+    await card.getByRole('button', { name: 'Check notification settings again' }).click()
+    await card.getByRole('button', { name: 'Enable desktop notifications' }).waitFor()
     const press = async (control, key = 'Enter') => { await control.focus(); await page.keyboard.press(key) }
     for (const [width, height] of [[1400, 900], [390, 844]]) {
       await page.setViewportSize({ width, height })
@@ -1067,6 +1147,10 @@ try {
       // A password shorter than the rule is refused on the page, with the server's wording, before anything is sent.
       await link.getByLabel('New password', { exact: true }).fill('too short')
       await link.getByLabel('Repeat it').fill('too short')
+      await link.getByRole('button', { name: 'Show repeated password' }).click()
+      assert.equal(await link.getByLabel('Repeat it').getAttribute('type'), 'text')
+      assert.equal(await link.getByLabel('New password', { exact: true }).getAttribute('type'), 'password')
+      await link.getByRole('button', { name: 'Hide repeated password' }).click()
       await link.getByRole('button', { name: action }).click()
       await link.getByRole('alert').filter({ hasText: 'Use at least 15 characters.' }).waitFor()
       assert.deepEqual(server.log.slice(start).filter((entry) => entry.pathname === capabilityPath), [], 'Not sent for a password the rule refuses')
@@ -1082,7 +1166,21 @@ try {
       assert.equal(posted.method, 'POST')
       assert.equal(JSON.parse(posted.body).capability, 'bad-capability')
       assert.equal(posted.search, '')
-      await link.goto(`${origin}/#/${route}/good-capability`)
+      // Pasting a different link can reuse this very document. Neither the password, its Show state
+      // nor the failed redemption belongs to the following account.
+      await link.getByRole('button', { name: 'Show password', exact: true }).click()
+      const rechecked = link.waitForResponse(response => response.url().endsWith('/check')
+        && response.request().postDataJSON()?.capability === 'good-capability')
+      await link.evaluate(route => { location.hash = '#/' + route + '/good-capability' }, route)
+      await rechecked
+      const next = link.getByLabel('New password', { exact: true })
+      await next.waitFor()
+      assert.equal(await next.inputValue(), '')
+      assert.equal(await next.getAttribute('type'), 'password')
+      assert.equal(await link.getByLabel('Repeat it').inputValue(), '')
+      assert.equal(await link.getByRole('alert').count(), 0)
+      assert.equal(await link.evaluate(() => location.hash + location.search), '')
+      assert.equal(server.log.slice(start).filter(entry => entry.pathname === capabilityPath).length, 1)
       await link.reload()
       await link.close()
     })

@@ -66,7 +66,7 @@ try {
         edits=[{id:editId,action:body.action,snippet:body.content.slice(0,240),truncated:body.content.length>240,status:'pending',outcome:null,pagePaths:[],error:null,createdAt:hours(0),updatedAt:hours(0)},...edits]
         return route.fulfill({status:202,json:{id:editId,action:body.action,curationStatus:'pending',searchableNow:body.action==='remember'}})
       }
-      if(pathname===wikiBase+'/history')return route.fulfill({json:{entries:historyEntries,nextCursor:null,retentionDays:30,withdrawnRetentionDays:7}})
+      if(pathname===wikiBase+'/history'||pathname===wikiBase+'/pages/'+pageA+'/history')return route.fulfill({json:{entries:historyEntries,nextCursor:null,retentionDays:30,withdrawnRetentionDays:7}})
       if(pathname===wikiBase+'/history/'+historyId)return route.fulfill({json:{entry:historyEntries.find(entry=>entry.id===historyId),
         markdown:'Primary on host A.\nBackups nightly.',after:'page',afterTitle:'Database',afterMarkdown:'Primary on host B.\nBackups nightly.',currentRevision:9}})
       if(pathname===wikiBase+'/history/'+historyId+'/restore'){
@@ -206,6 +206,16 @@ try {
   assert.equal(await pageRequest.getByRole('radio',{name:'Correct'}).isChecked(),true)
   assert.equal(await pageRequest.getByRole('button',{name:'Send correction',exact:true}).isDisabled(),true)
   await pageRequest.getByRole('textbox',{name:'Correct'}).fill('The primary moved to host B.')
+  const pageHistory=page.locator('details.wiki-page-history')
+  const pageReads=()=>wikiRequests.filter(url=>url.pathname===wikiBase+'/pages/'+pageA+'/history').length
+  assert.equal(pageReads(),0)
+  await pageHistory.locator('summary').click()
+  await pageHistory.getByRole('button',{name:'View change',exact:true}).first().waitFor()
+  assert.equal(pageReads(),1)
+  checks.push('Page history opens on demand for the selected page without losing the correction draft')
+  await statusRow.click()
+  await page.getByRole('button',{name:'Keep editing',exact:true}).click()
+  assert.equal(await pageRequest.getByRole('textbox',{name:'Correct'}).inputValue(),'The primary moved to host B.')
   await pageRequest.getByRole('button',{name:'Send correction',exact:true}).click()
   await pageRequest.getByRole('status').filter({hasText:'Queued.'}).waitFor()
   assert.deepEqual(editWrites.at(-1),{action:'revise',content:'On the Wiki page "Database" (systems/database): The primary moved to host B.'})

@@ -47,7 +47,7 @@ test('an answer to a question that is no longer pending lets go of the question,
 })
 
 const entry = (id: string, requestId: string, content: string) =>
-  ({ id, requestId, runId: 'run-active', content, attachments: [], createdAt: '2026-11-11T10:00:00.000Z' })
+  ({ id, requestId, queueVersion: 'a'.repeat(64), runId: 'run-active', content, attachments: [], createdAt: '2026-11-11T10:00:00.000Z' })
 const activeRun = { id: 'run-active', status: 'running' } as NonNullable<QueuedTurnDispatchEnvironment['activeRun']>
 
 test('a plain message sent during a run is posted to the server queue at once and listed from there', async () => {

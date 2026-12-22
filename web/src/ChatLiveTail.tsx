@@ -89,7 +89,10 @@ const PartialReasoning = memo(function PartialReasoning({ content, expand }: { c
 const PartialAssistant = memo(function PartialAssistant({ content, assistantName }: { content: string; assistantName: string | null }) {
   return (
     <article className="partial-assistant" aria-label="Assistant response in progress">
-      <div className="message-header"><strong data-initial={assistantInitial(assistantName)}>{assistantName ?? 'assistant'}</strong><span>responding…</span></div>
+      <div className="message-header">
+        <h3 aria-label={assistantName ?? 'assistant'}><strong data-initial={assistantInitial(assistantName)}>{assistantName ?? 'assistant'}</strong></h3>
+        <span>responding…</span>
+      </div>
       <StreamingAssistantBody content={content} />
     </article>
   )
@@ -105,13 +108,15 @@ export const GoalLedgerInspector = memo(function GoalLedgerInspector({ goalLedge
 }) {
   const counts = goalLedger.ledger ? goalLedgerCounts(goalLedger.ledger.goals) : null
   const label = goalLedgerStatusLabel(goalLedger)
+  const retryOnActivity = goalLedger.failureHeld && goalLedger.status === 'failed'
+  const summary = retryOnActivity ? 'Retries after new activity' : goalLedger.ledger?.focus
   // Closed, the summary shows the current focus; open, the body shows it (on its goal, and as a sentence when that
   // says more), so the summary shows the counts instead of the same text a third time.
   const [open, setOpen] = useState(false)
   return (
     <details className={`goal-ledger-inspector ${goalLedger.status}`} onToggle={(event) => setOpen(event.currentTarget.open)} open={open}>
       <summary>
-        <span><strong>Goal ledger</strong><small>{(open ? counts : goalLedger.ledger?.focus) ?? 'No goals recorded yet'}</small></span>
+        <span><strong>Goal ledger</strong><small>{(open ? counts : summary) ?? (goalLedger.ledger ? 'No goals recorded yet' : 'No saved goals yet')}</small></span>
         <span>{label}</span>
       </summary>
       <div className="goal-ledger-inspector-body">
@@ -122,8 +127,8 @@ export const GoalLedgerInspector = memo(function GoalLedgerInspector({ goalLedge
           {goalLedger.processedThroughCreatedAt && <span>Covers messages through {formatDateTime(goalLedger.processedThroughCreatedAt)}</span>}
           {goalLedger.providerName && <span>Observed by {goalLedger.providerName}{goalLedger.providerModel ? ` · ${goalLedger.providerModel}` : ''}</span>}
         </div>
-        {goalLedger.error && <p className="error" role="status">{goalLedger.error} {goalLedgerFailureConsequence(goalLedger)}</p>}
         {goalLedgerNotices(goalLedger).map((notice) => <p key={notice} role="status">{notice}</p>)}
+        {goalLedger.error && <p className="error" role="status">{goalLedger.error} {goalLedgerFailureConsequence(goalLedger)}</p>}
         {goalLedger.delivery && <p className="goal-ledger-meta" role="status">
           {goalDeliveryLabel(goalLedger.delivery)} {goalDeliveryUsage(goalLedger.delivery)}
         </p>}

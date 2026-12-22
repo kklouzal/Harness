@@ -1,7 +1,8 @@
-import { useContext, useEffect, useId, useRef, useState, type KeyboardEvent } from 'react'
+import { useId, useRef, useState, type KeyboardEvent } from 'react'
 import { useFocusHandoffOnUnmount } from './cardFocus.ts'
-import { remainingText, useNow } from './answerDeadline.ts'
-import { ApiError, failureText, jsonRequest } from './appApi.ts'
+import { remainingText, useAnswerNow } from './answerDeadline.ts'
+import { failureText } from './appApi.ts'
+import { useCardAnswer } from './CardAnswer.tsx'
 import {
   conversationGrantFolders,
   defaultFolderChoice,
@@ -14,9 +15,7 @@ import {
   readDeviceConfirmationAnswer,
   type DeviceConfirmation,
   type DeviceConfirmationDecision,
-  type DeviceConfirmationStatus,
 } from './deviceProtections.ts'
-import { McpLiveContext } from './mcpLiveActivity.ts'
 
 /** Targets shown before the rest fold under "more". */
 const SHOWN_TARGETS = 4
@@ -28,28 +27,24 @@ const SHOWN_TARGETS = 4
  * (the narrowest approval) preselected.
  */
 export function DeviceConfirmationCard({ confirmation }: { confirmation: DeviceConfirmation }) {
-  const store = useContext(McpLiveContext)
   const id = useId()
-  const [sending, setSending] = useState<DeviceConfirmationDecision | null>(null)
-  const [settled, setSettled] = useState<DeviceConfirmationStatus | null>(null)
   const [requestError, setRequestError] = useState<string | null>(null)
   const [picking, setPicking] = useState(false)
   const scopes = deviceConfirmationScopes(confirmation)
   const [folder, setFolder] = useState<string | null>(() => defaultFolderChoice(scopes.folderChoices))
-  const lifetime = useRef<AbortController | null>(null)
   const card = useRef<HTMLElement>(null)
+  const { sending, status: answerStatus, locked, feedback, submit } = useCardAnswer(
+    'device', confirmation.id, deviceConfirmationPath, deviceConfirmationStatusLabels, card)
   // Settled, the card leaves the transcript: focus it held goes to the next waiting card or the message box.
   useFocusHandoffOnUnmount(card)
   const toggle = useRef<HTMLButtonElement>(null)
-  useEffect(() => {
-    const controller = new AbortController()
-    lifetime.current = controller
-    return () => controller.abort()
-  }, [])
-  const now = useNow()
+  const now = useAnswerNow()
   const remaining = remainingText(confirmation.expiresAt, now)
-  const expired = remaining === 'Expired'
-  const disabled = sending !== null || settled !== null || expired || store === null
+  // A local timer says nothing about an answer already dispatched. Wait for
+  // the server receipt, including when the deadline passes during submission.
+  const expired = !answerStatus && remaining === 'Expired'
+  const retired = locked || expired
+  const disabled = sending !== null || retired
   const headline = deviceConfirmationHeadline(confirmation)
   const titleId = `${id}-title`
   const pickerId = `${id}-folders`
@@ -59,25 +54,11 @@ export function DeviceConfirmationCard({ confirmation }: { confirmation: DeviceC
   const targets = [...new Set(confirmation.findings.flatMap(finding => finding.targets))].filter(target => target !== confirmation.summary)
 
   async function answer(decision: DeviceConfirmationDecision) {
-    const signal = lifetime.current?.signal
-    const conversationId = store?.conversationId()
-    if (!store || !conversationId || !signal || disabled || decision === 'folder' && folder === null) return
-    setSending(decision); setRequestError(null)
-    try {
-      const status = readDeviceConfirmationAnswer(await store.request<unknown>(deviceConfirmationPath(conversationId, confirmation.id),
-        { ...jsonRequest(deviceConfirmationBody(decision, folder)), signal }), confirmation.id, decision)
-      if (signal.aborted) return
-      setSettled(status)
-      setPicking(false)
-      card.current?.focus()
-    } catch (failure) {
-      if (signal.aborted) return
-      setRequestError(failure instanceof ApiError && failure.status === 409
-        ? failureText(failure, 'This request is no longer waiting for an answer.')
-        : failureText(failure, 'The answer was not sent.'))
-    } finally {
-      if (!signal.aborted) setSending(null)
-    }
+    if (disabled || decision === 'folder' && folder === null) return
+    setRequestError(null)
+    const refusal = await submit(decision, deviceConfirmationBody(decision, folder),
+      raw => readDeviceConfirmationAnswer(raw, confirmation.id, decision))
+    if (refusal) setRequestError(failureText(refusal, 'The server refused this answer.'))
   }
 
   const openPicker = (open: boolean) => {
@@ -92,14 +73,14 @@ export function DeviceConfirmationCard({ confirmation }: { confirmation: DeviceC
     openPicker(false)
   }
 
-  const status = settled ? deviceConfirmationStatusLabels[settled] : sending ? 'Sending…' : expired ? 'Expired' : 'Waiting for you'
+  const status = answerStatus ?? (expired ? 'Expired' : 'Waiting for you')
   const severe = headline === 'catastrophic'
-  return <article aria-labelledby={titleId} className={`device-confirmation-card${severe ? ' severe' : ''}${settled || expired ? ' settled' : ''}`}
+  return <article aria-labelledby={titleId} className={`device-confirmation-card${severe ? ' severe' : ''}${retired ? ' settled' : ''}`}
     ref={card} tabIndex={-1}>
     <div className="device-confirmation-header">
       <strong>Device approval</strong>
       <span><span role="status">{status}</span> · <code>{confirmation.toolName}</code>
-        {!settled && !expired && <> · <time dateTime={confirmation.expiresAt}>{remaining}</time></>}</span>
+        {!retired && sending === null && <> · <time dateTime={confirmation.expiresAt}>{remaining}</time></>}</span>
     </div>
     <h3 className="device-confirmation-title" id={titleId}>{deviceActionKindLabels[headline]} on <strong>{confirmation.node}</strong></h3>
     {reasons.length === 1
@@ -107,10 +88,11 @@ export function DeviceConfirmationCard({ confirmation }: { confirmation: DeviceC
       : <ul className="device-confirmation-reason">{reasons.map(reason => <li key={reason}>{reason}</li>)}</ul>}
     <pre className="device-confirmation-summary"><code>{confirmation.summary}</code></pre>
     {targets.length > 0 && <TargetList targets={targets} />}
-    {severe && !settled && !expired && <p className="device-confirmation-warning">This can make the device unusable. Approve only if you meant it.</p>}
+    {severe && !retired && <p className="device-confirmation-warning">This can make the device unusable. Approve only if you meant it.</p>}
     {requestError && <p className="error" role="alert">{requestError}</p>}
-    {expired && !settled && <p className="muted">This request expired; nothing was run.</p>}
-    {!settled && !expired && <div className="device-confirmation-actions">
+    {feedback}
+    {expired && <p className="muted">The time to answer has passed. Check the conversation for the outcome.</p>}
+    {!retired && <div className="device-confirmation-actions">
       <button className="primary-button" disabled={disabled} onClick={() => void answer('once')} type="button">
         {sending === 'once' ? 'Approving…' : 'Approve once'}</button>
       {scopes.conversation && <button aria-describedby={grantId} className="secondary-button" disabled={disabled}
@@ -121,10 +103,10 @@ export function DeviceConfirmationCard({ confirmation }: { confirmation: DeviceC
       <button className="secondary-button" disabled={disabled} onClick={() => void answer('decline')} type="button">
         {sending === 'decline' ? 'Denying…' : 'Deny'}</button>
     </div>}
-    {granted.length > 0 && !settled && !expired && <p className="device-confirmation-grant muted" id={grantId}>
+    {granted.length > 0 && !retired && <p className="device-confirmation-grant muted" id={grantId}>
       For this conversation, deletes inside {granted.map((folder, index) => <span key={folder}>{index > 0 && ', '}<code>{folder}</code></span>)} run
       without asking.</p>}
-    {picking && !settled && !expired && <fieldset className="device-confirmation-folders" disabled={disabled} id={pickerId} onKeyDown={closeOnEscape}>
+    {picking && !retired && <fieldset className="device-confirmation-folders" disabled={disabled} id={pickerId} onKeyDown={closeOnEscape}>
       <legend>Approve deletes inside this folder on {confirmation.node} from now on</legend>
       {scopes.folderChoices.map(choice => <label className="checkbox-label" key={choice}>
         <input checked={folder === choice} name={pickerId} onChange={() => setFolder(choice)} type="radio" value={choice} />

@@ -19,7 +19,7 @@ RUN dotnet publish src/Harness.Server/Harness.Server.csproj -c Release -o /app -
 # tree-sitter-bash for shell deny rules, compiled on the final image's base so the
 # shared object links against the same glibc. Sources are pinned archives verified
 # by size and SHA256 in scripts/build-bash-parser.
-FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS bash-parser
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.16 AS bash-parser
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
 COPY --chmod=0755 scripts/fetch-pinned-archive /src/scripts/fetch-pinned-archive
 COPY --chmod=0755 scripts/build-bash-parser /src/scripts/build-bash-parser
@@ -459,7 +459,7 @@ RUN apt-get -o APT::Update::Error-Mode=any update \
     && rm -rf /var/lib/apt/lists/*
 COPY src/Harness.EsphomeAdapter/bridge.py /opt/harness-esphome/bridge.py
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS final
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.16 AS final
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
 WORKDIR /app
 USER root
