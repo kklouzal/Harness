@@ -106,7 +106,7 @@ run or an unsettled background job.
 | `postgres-data` | Canonical conversations, configuration, attachments, queues, goals, skills and memory. Use PostgreSQL-aware backup/restore. |
 | `workspace-data` | Per-owner trees under `users/`, with a `.harness-backing` marker the server requires before creating one. Agent files, source, build output, private home/temp/tool directories and artifacts. May contain user-provisioned credentials. |
 | `channel-data` | Channel identity, credentials and encryption keys. Preserve account identity and key state together. |
-| `web-search-data` | Web search and eBay settings with their keys, readable by an administrator, not encrypted. |
+| `web-search-data` | Web search settings and key ([not encrypted](web-search.md#persistent-state-and-deployment)). |
 | `tools-data` | Installed language packs. Rebuilt by installing them again. |
 
 Preserve the persistent volumes and credential-bearing state according to the deployment’s backup policy; a copied transcript summary is not a backup of original files or keys.

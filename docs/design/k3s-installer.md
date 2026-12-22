@@ -29,8 +29,9 @@ Each release tag is the source commit's first 12 characters.
 - Five images: `ghcr.io/kklouzal/harness-{server,web,exec-runtime,native-worker,storage-helper}:<tag>`. Each also has a
   moving tag, `stable`, that names the latest release.
 - **Publishing:** the [Release images](../../.github/workflows/release-images.yml) workflow runs
-  `scripts/release-images` for every push to master (a release anyone can name with `--to`) and, for a published
-  GitHub Release, also moves `stable`, which every install and upgrade follows. The script also runs by hand.
+  `scripts/release-images` for every push to master that changes more than documentation (a release anyone can name
+  with `--to`) and, for a published GitHub Release, also moves `stable`, which every install and upgrade follows. The
+  script also runs by hand.
 - The server image carries `/app/deploy/`: the Kustomize base and components, the k3s scripts, `COMMIT` and `RELEASE`.
   A release's manifests travel with its images.
 - **Handoff:** the copy of `harness` someone downloaded may be older than the release it installs. After the platform
