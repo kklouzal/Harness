@@ -38,7 +38,8 @@ internal sealed class OpenAiHttpProviderTurnExecutor(
     bool supportsVideoToolResults = false,
     bool supportsAudioToolResults = false,
     Func<ProviderConfig, CancellationToken, Task<ProviderThinkingProfile>>? resolveProfile = null,
-    bool supportsAssistantContinuation = false) : IProviderTurnExecutor
+    bool supportsAssistantContinuation = false,
+    bool mediaMustBeAdvertised = false) : IProviderTurnExecutor
 {
     public string ProviderType { get; } = providerType;
     public bool SupportsImageToolResults => supportsImageToolResults;
@@ -57,8 +58,8 @@ internal sealed class OpenAiHttpProviderTurnExecutor(
         // Backend transport admission is distinct from loaded-model capability.
         // Explicit native prohibitions preclude that live input; omitted audio facts
         // still require validation of the actual waveform before generation.
-        return new(supportsImageToolResults && profile.SupportsImages != false,
-            supportsVideoToolResults && profile.SupportsVideos != false,
+        return new(supportsImageToolResults && ProviderThinkingProfile.Admits(profile.SupportsImages, mediaMustBeAdvertised),
+            supportsVideoToolResults && ProviderThinkingProfile.Admits(profile.SupportsVideos, mediaMustBeAdvertised),
             profile.ReasoningReplayField is null ? ProviderReasoningReplayPolicy.Unknown : profile.ReplayPolicy,
             Audio: supportsAudioToolResults && profile.SupportsAudio != false, ReasoningEfforts: profile.ToolChatSelections);
     }
@@ -165,6 +166,8 @@ internal abstract class OpenAiCompatibleProviderAdapter(
     protected virtual bool SupportsImages => IsVllm;
     protected virtual bool SupportsVideos => IsVllm;
     protected virtual bool SupportsAudio => IsVllm;
+    // Whether images and video need the server's explicit statement rather than only the absence of a refusal.
+    protected virtual bool MediaMustBeAdvertised => false;
     protected virtual OpenAiChatTelemetryDialect TelemetryDialect => IsVllm
         ? OpenAiChatTelemetryDialect.Vllm : OpenAiChatTelemetryDialect.LlamaCpp;
     protected abstract OpenAiCompatibleRequestOptions CacheOptionsFor(
@@ -185,7 +188,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
             resolveProfile: contextService.ResolveThinkingProfileAsync,
             // vLLM documents continue_final_message. llama.cpp refuses an assistant prefill while thinking is enabled,
             // and TensorFold declares no continuation, so their interrupted turns are regenerated (docs/providers.md).
-            supportsAssistantContinuation: IsVllm);
+            supportsAssistantContinuation: IsVllm, mediaMustBeAdvertised: MediaMustBeAdvertised);
 
     public async Task<HarnessProviderModelSupport> GetModelSupportAsync(
         ProviderConfig provider, CancellationToken cancellationToken)
@@ -193,8 +196,8 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         cancellationToken.ThrowIfCancellationRequested();
         if (provider.Type != ProviderType) throw new ArgumentException("Provider type does not match this adapter.", nameof(provider));
         var profile = await contextService.ResolveThinkingProfileAsync(provider, cancellationToken);
-        return new(SupportsImages && profile.SupportsImages != false,
-            SupportsVideos && profile.SupportsVideos != false,
+        return new(SupportsImages && ProviderThinkingProfile.Admits(profile.SupportsImages, MediaMustBeAdvertised),
+            SupportsVideos && ProviderThinkingProfile.Admits(profile.SupportsVideos, MediaMustBeAdvertised),
             profile.ReasoningReplayField is null ? ProviderReasoningReplayPolicy.Unknown : profile.ReplayPolicy,
             Audio: SupportsAudio && profile.SupportsAudio != false, ReasoningEfforts: profile.ToolChatSelections);
     }
@@ -503,6 +506,9 @@ internal sealed class LlamaCppProviderAdapter(
             () => rerankTransport.RerankAsync(provider, query, documents, cancellationToken),
             "Reranking provider is unavailable.", cancellationToken);
     protected override bool IsVllm => false;
+    protected override bool SupportsImages => true;
+    protected override bool SupportsVideos => true;
+    protected override bool MediaMustBeAdvertised => true;
     protected override OpenAiCompatibleRequestOptions CacheOptionsFor(
         HarnessPromptCaching promptCaching) => promptCaching switch
         {

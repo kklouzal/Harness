@@ -345,6 +345,11 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
         if (metadata is null || provider.Type == ProviderTypes.TensorFold
             && !ValidTensorFoldEnvelope(provider, metadata.RootElement)) return ProviderThinkingProfile.Unknown;
         var profile = ProviderThinkingProfiles.FromMetadata(provider.Type, metadata.RootElement);
+        if (provider.Type == ProviderTypes.LlamaCpp && (profile.SupportsImages == true || profile.SupportsVideos == true)
+            // A sleeping server answers /props but must load its model again to count; reading a catalog must not wake it.
+            && !(metadata.RootElement.TryGetProperty("is_sleeping", out var sleeping) && sleeping.ValueKind == JsonValueKind.True)
+            && !await CountsChatInputAsync(provider, cancellationToken))
+            profile = profile with { SupportsImages = false, SupportsVideos = false };
         // llama.cpp already rendered each level it lists, so only TensorFold's declarations need the render probes.
         if (profile.Selections.Count == 0 || provider.Type != ProviderTypes.TensorFold) return profile;
 
@@ -379,6 +384,33 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
         // not refute an authoritative generation control or collapse its tiers.
         return profile.WithValidatedSelections(stable.ToDictionary(pair => pair.Key,
             pair => pair.Value.Control, StringComparer.Ordinal), toggle);
+    }
+
+    // Media is admitted only where it can be counted: a llama.cpp server older than its chat token counter
+    // loads a vision model but cannot measure a prompt with an image in it. Only an answer decides: when none comes in
+    // time, the server's own statement stands (and the levels read beside it), since a media prompt is counted before
+    // it is generated anyway.
+    private async Task<bool> CountsChatInputAsync(ProviderConfig provider, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var counted = await SendAsync(provider, OpenAiCompatibleContextService.LlamaChatCountEndpoint, new
+            {
+                model = provider.Model,
+                messages = new[] { new { role = "user", content = "Reply briefly." } }
+            }, cancellationToken);
+            return counted is not null && OpenAiCompatibleContextService.TryReadInputTokens(counted.RootElement, out _);
+        }
+        catch (JsonException) { return false; }
+        // llama.cpp reports a request its template refuses as HTTP 500; the server itself is up.
+        catch (HttpRequestException exception) when (exception.StatusCode is { } status)
+        {
+            return (int)status is 429 or >= 502;
+        }
+        catch (Exception exception) when (exception is HttpRequestException or IOException or OperationCanceledException)
+        {
+            return true;
+        }
     }
 
     private static Dictionary<string, object?> ProbePayload(ProviderConfig provider) => new()

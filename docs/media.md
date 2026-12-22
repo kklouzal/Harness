@@ -129,7 +129,9 @@ with a channel event or retained native attachment ID.
 | Pinned Codex tool protocol | Supported with a vision-capable model | Not supported by that protocol. |
 | Supported vLLM multimodal path | Requires an image-capable model and matching tokenizer | Requires a video-capable model and matching tokenizer. |
 | TensorFold CUDA with the owned counting launcher | Requires a vision-enabled model and matching native exact preparation | Requires a video-capable model and matching native exact preparation. |
-| llama.cpp adapter | Visual accounting unverified; not admitted as a supported path | Unsupported. |
+| llama.cpp adapter | Requires a loaded projector (`/props` `modalities.vision: true`) and the server's chat token counter | Requires `modalities.video: true` and the same counter. |
+
+For llama.cpp, Harness counts a prompt that holds an image or video with the server's own `POST /v1/chat/completions/input_tokens`, given the same messages, tools and thinking selection as generation, so media tokens count toward context exactly as the model will see them. A server that does not state a modality, or has no such counter (an older build), has no media path: `media_view` reports `model_lacks_modality`. Harness checks the counter once with a short text prompt when it reads the server's capabilities, except while the server sleeps (`/props` `is_sleeping`), because counting would load its model again; when that check gets no answer, the modality the server states is used, and the count before generation still has to succeed. Media the server cannot decode fails the turn; it is not treated as a provider outage. Raw audio input is not supported on llama.cpp.
 
 The vLLM integration targets its supported multimodal contract, originally documented for 0.27.1+. Actual endpoint/model compatibility still requires validation; no arbitrary future version is presumed equivalent. Tokenization and generation receive the same captured bytes/projection, but backend preprocessing settings can change independently. Frame sampling does not establish that every frame was examined, and this tool does not enable audio-in-video understanding.
 

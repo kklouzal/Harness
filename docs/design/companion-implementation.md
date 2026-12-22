@@ -1356,7 +1356,7 @@ Rules:
 - `media_view`'s description MUST NOT contain a number that varies, since descriptions are in the continuation fingerprint. It says limits follow the model, and the refusal states the actual limit.
 - Selection can change after a file is staged. Re-check at model admission, and compress or refuse as below.
 - A file over the limit is compressed if the result is still usable, and otherwise refused loudly (below). `docs/media.md` currently promises no transcoding, and changes with this.
-- Native Codex and Claude Code accept images only, and llama.cpp admits neither images nor video. On those paths, `desktop_view` saves the capture and reports that the model cannot see it, and the desktop loop is unavailable in practice. Status MUST make that clear rather than let a model act blind.
+- Native Codex and Claude Code accept images only, and llama.cpp admits images and video only when its server states the modality and can count it. Where a model cannot take images, `desktop_view` saves the capture and reports that the model cannot see it, and the desktop loop is unavailable in practice. Status MUST make that clear rather than let a model act blind.
 
 **Compression when a file is over the selected model's limit.** The owner's rule is: compress if still usable, otherwise reject loudly.
 

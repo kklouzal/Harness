@@ -40,6 +40,7 @@ public sealed class ThinkingControlLiveTests(ITestOutputHelper output)
             Assert.True(request.RequestUri!.AbsolutePath.EndsWith("/tokenizer_info", StringComparison.Ordinal)
                 || request.RequestUri.AbsolutePath.EndsWith("/props", StringComparison.Ordinal)
                 || request.RequestUri.AbsolutePath.EndsWith("/tokenize", StringComparison.Ordinal)
+                || request.RequestUri.AbsolutePath.EndsWith("/v1/chat/completions/input_tokens", StringComparison.Ordinal)
                 || request.RequestUri.AbsolutePath.EndsWith("/apply-template", StringComparison.Ordinal));
             return base.SendAsync(request, cancellationToken);
         }

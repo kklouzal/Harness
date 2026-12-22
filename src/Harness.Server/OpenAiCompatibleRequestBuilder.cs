@@ -140,7 +140,9 @@ internal static class OpenAiCompatibleRequestBuilder
         string toolChoice = "auto",
         IReadOnlyList<HarnessToolDefinition>? tools = null,
         ThinkingControl? thinkingControl = null,
-        ProviderThinkingProfile? thinkingProfile = null)
+        ProviderThinkingProfile? thinkingProfile = null,
+        string? model = null,
+        int mediaBudget = HarnessProviderLimits.MaxMediaInputBytes)
     {
         ValidateModelCapabilities(thinkingProfile ?? ProviderThinkingProfile.Unknown, messages,
             tools is null || tools.Count > 0, false, thinkingControl ?? ThinkingControl.Unknown);
@@ -148,9 +150,11 @@ internal static class OpenAiCompatibleRequestBuilder
         {
             ["messages"] = OpenAiChatMessageTranslator.Translate(messages, thinkingProfile)
         };
+        if (model is not null) payload["model"] = model;
         AddForegroundTools(payload, tools ?? HarnessToolCatalog.All, toolChoice, useCachedDefault: true);
         thinkingControl?.Apply(payload, true);
-        return SerializeAndBound(payload, HarnessProviderLimits.MaxConversationRequestBytes);
+        return SerializeAndBound(payload, HarnessProviderLimits.MaxConversationRequestBytes,
+            messages.Any(message => message.HasMediaInput), mediaBudget);
     }
 
     internal static byte[] SerializeVllmTokenizeRequest(
