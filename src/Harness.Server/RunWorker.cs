@@ -1180,27 +1180,29 @@ internal sealed class RunWorker(
         messages = await PrepareGoalInputAsync(goalSession, messages, goalSystemRole, false,
             goalLedgerObserver,
             logger, claim, cancellationToken);
-        PreparedPrompt preparedPrompt;
-        try
+        // Exact counting and completion admission of a request, at the start of the run and at every later boundary: a
+        // provider that is down pauses the run here as its generation call does.
+        async Task<T> OrPauseAsync<T>(Task<T> admission)
         {
-            preparedPrompt = await PreparePromptAsync(
-                provider,
-                messages,
-                HarnessToolChoice.Auto,
-                promptMetrics,
-                runtimeSettingsAccessor,
-                runtimeContextStatusService,
-                providerRuntimeSystemMessage,
-                cancellationToken,
-                claim.ProviderReasoningEffort,
-                null,
-                contextTools.RecordMeasurement, omitGoalProjection: OmitGoalProjectionAsync, replayPolicy: replayPolicy, prepareReasoning: PrepareReasoningAsync,
-                statusSink: context.StatusSink(connectionString, claim));
+            try { return await admission; }
+            catch (Exception exception) when (PreTurnOutage(pauses, provider, exception, cancellationToken) is { } outage)
+            {
+                throw await PauseRunAsync(pauses!, connectionString, claim, provider, outage, ResumeState(pendingPartial), logger, cancellationToken);
+            }
         }
-        catch (Exception exception) when (PreTurnOutage(pauses, provider, exception, cancellationToken) is { } outage)
-        {
-            throw await PauseRunAsync(pauses!, connectionString, claim, provider, outage, ResumeState(pendingPartial), logger, cancellationToken);
-        }
+        var preparedPrompt = await OrPauseAsync(PreparePromptAsync(
+            provider,
+            messages,
+            HarnessToolChoice.Auto,
+            promptMetrics,
+            runtimeSettingsAccessor,
+            runtimeContextStatusService,
+            providerRuntimeSystemMessage,
+            cancellationToken,
+            claim.ProviderReasoningEffort,
+            null,
+            contextTools.RecordMeasurement, omitGoalProjection: OmitGoalProjectionAsync, replayPolicy: replayPolicy, prepareReasoning: PrepareReasoningAsync,
+            statusSink: context.StatusSink(connectionString, claim)));
         messages = preparedPrompt.Messages;
         int? preparedMaxCompletionTokens = preparedPrompt.MaxCompletionTokens;
         var appliedProjectionGeneration = initialProjectionGeneration;
@@ -1285,17 +1287,10 @@ internal sealed class RunWorker(
             }
             else
             {
-                try
-                {
-                    maxCompletionTokens = await CalculateCompletionAdmissionAsync(
-                        provider, messages, toolChoice, promptMetrics,
-                        runtimeSettingsAccessor, cancellationToken, claim.ProviderReasoningEffort,
-                        contextTools.RecordMeasurement, MaintainRequestAsync, replayPolicy: replayPolicy, prepareReasoning: PrepareReasoningAsync);
-                }
-                catch (Exception exception) when (PreTurnOutage(pauses, provider, exception, cancellationToken) is { } outage)
-                {
-                    throw await PauseRunAsync(pauses!, connectionString, claim, provider, outage, ResumeState(pendingPartial), logger, cancellationToken);
-                }
+                maxCompletionTokens = await OrPauseAsync(CalculateCompletionAdmissionAsync(
+                    provider, messages, toolChoice, promptMetrics,
+                    runtimeSettingsAccessor, cancellationToken, claim.ProviderReasoningEffort,
+                    contextTools.RecordMeasurement, MaintainRequestAsync, replayPolicy: replayPolicy, prepareReasoning: PrepareReasoningAsync));
             }
             // A resumed run whose provider can continue the interrupted reply sends it back as the start of this
             // assistant turn (vLLM continue_final_message); any other interruption repeats the identical request and
@@ -1310,18 +1305,11 @@ internal sealed class RunWorker(
                 : null;
             if (continuationMessage is not null)
             {
-                try
-                {
-                    // The continuation's prompt holds the partial reply: admit its own remaining allowance.
-                    maxCompletionTokens = await CalculateCompletionAdmissionAsync(
-                        provider, [.. messages, continuationMessage], toolChoice, promptMetrics,
-                        runtimeSettingsAccessor, cancellationToken, claim.ProviderReasoningEffort,
-                        contextTools.RecordMeasurement, replayPolicy: replayPolicy, prepareReasoning: PrepareReasoningAsync);
-                }
-                catch (Exception exception) when (PreTurnOutage(pauses, provider, exception, cancellationToken) is { } outage)
-                {
-                    throw await PauseRunAsync(pauses!, connectionString, claim, provider, outage, ResumeState(pendingPartial), logger, cancellationToken);
-                }
+                // The continuation's prompt holds the partial reply: admit its own remaining allowance.
+                maxCompletionTokens = await OrPauseAsync(CalculateCompletionAdmissionAsync(
+                    provider, [.. messages, continuationMessage], toolChoice, promptMetrics,
+                    runtimeSettingsAccessor, cancellationToken, claim.ProviderReasoningEffort,
+                    contextTools.RecordMeasurement, replayPolicy: replayPolicy, prepareReasoning: PrepareReasoningAsync));
             }
             var resumedStream = resumePartial is null ? null
                 : new ResumedTurnStream(resumePartial, continuing, deltaBroadcaster, claim);
@@ -1998,7 +1986,7 @@ internal sealed class RunWorker(
                     goalLedgerObserver,
                     logger, claim, cancellationToken)
                 };
-                var refreshed = await PreparePromptAsync(provider, context.Messages,
+                var refreshed = await OrPauseAsync(PreparePromptAsync(provider, context.Messages,
                     HarnessToolChoice.Auto, promptMetrics, runtimeSettingsAccessor,
                     runtimeContextStatusService, providerRuntimeSystemMessage, cancellationToken,
                     claim.ProviderReasoningEffort, null, contextTools.RecordMeasurement, MaintainRequestAsync, OmitGoalProjectionAsync, replayPolicy, PrepareReasoningAsync,
@@ -2019,10 +2007,10 @@ internal sealed class RunWorker(
                 // here would rewrite an earlier user/system envelope and defeat
                 // stable-prefix reuse on every ledger update. Exact whole-input
                 // admission still counts that retained snapshot and new guidance.
-                var refreshed = await PreparePromptAsync(provider, messages, HarnessToolChoice.Auto,
+                var refreshed = await OrPauseAsync(PreparePromptAsync(provider, messages, HarnessToolChoice.Auto,
                     promptMetrics, runtimeSettingsAccessor, null,
                     null, cancellationToken, claim.ProviderReasoningEffort,
-                    null, contextTools.RecordMeasurement, MaintainRequestAsync, OmitGoalProjectionAsync, replayPolicy, PrepareReasoningAsync);
+                    null, contextTools.RecordMeasurement, MaintainRequestAsync, OmitGoalProjectionAsync, replayPolicy, PrepareReasoningAsync));
                 messages = refreshed.Messages;
                 preparedMaxCompletionTokens = refreshed.MaxCompletionTokens;
             }
