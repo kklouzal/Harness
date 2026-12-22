@@ -122,10 +122,12 @@ impl OutputLog {
         true
     }
 
-    /// Reads from `offset`, or from the earliest retained byte if that is later.
+    /// Reads from `offset`, or from the next byte retained if that one is not: the oldest are discarded, and
+    /// bytes the disk refused leave a gap.
     /// Returns the actual start and up to `max` bytes.
     pub fn read(&self, offset: u64, max: usize) -> std::io::Result<(u64, Vec<u8>)> {
-        let start = offset.max(self.earliest());
+        let next = self.segments.iter().find(|s| offset < s.start + s.length).map(|s| s.start);
+        let start = offset.max(next.unwrap_or(self.earliest()));
         let mut out = Vec::with_capacity(max.min(self.total.saturating_sub(start) as usize));
         let mut position = start;
         for segment in &self.segments {
@@ -213,6 +215,24 @@ mod tests {
         assert_eq!(out.total(), 3);
         assert!(out.truncated());
         assert_eq!(out.read(0, 10).unwrap().1, Vec::<u8>::new());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_after_a_gap_the_disk_left_is_still_reached() {
+        let dir = dir();
+        let mut out = OutputLog::new(&dir, "stdout", 8);
+        out.append(b"abc");
+        // The disk refuses what follows, and then recovers.
+        out.file = None;
+        out.dir = dir.join("missing");
+        out.append(b"lost");
+        out.dir = dir.clone();
+        out.append(b"xyz");
+        assert_eq!(out.read(0, 10).unwrap(), (0, b"abc".to_vec()));
+        assert_eq!(out.read(3, 10).unwrap(), (7, b"xyz".to_vec()));
+        assert_eq!(out.read(10, 10).unwrap(), (10, Vec::new()));
+        assert!(out.truncated());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
