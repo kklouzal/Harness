@@ -24,7 +24,7 @@ internal sealed class AccountMailService(
     private string _connectionString => ConfigurationValue.Required(
         configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
     private readonly Channel<AccountMailMessage> _queue = Channel.CreateBounded<AccountMailMessage>(
-        new BoundedChannelOptions(64) { FullMode = BoundedChannelFullMode.DropWrite, SingleReader = true });
+        new BoundedChannelOptions(64) { FullMode = BoundedChannelFullMode.Wait, SingleReader = true });
 
     internal async Task<bool> IsConfiguredAsync(CancellationToken cancellationToken)
     {
