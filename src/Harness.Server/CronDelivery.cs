@@ -341,7 +341,7 @@ internal sealed class CronDeliveryWorker(
                         {
                             outcome = await delivery.DeliverNextAsync(owner, stoppingToken);
                         }
-                        catch (Exception failure) when (failure is NpgsqlException or InvalidOperationException && !stoppingToken.IsCancellationRequested)
+                        catch (Exception failure) when (failure is NpgsqlException or TimeoutException or InvalidOperationException && !stoppingToken.IsCancellationRequested)
                         {
                             // One owner's failed delivery (a constraint, a lost connection) is retried next pass; the others go on.
                             if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(failure, "Scheduled-job delivery failed for one owner; it is retried");
