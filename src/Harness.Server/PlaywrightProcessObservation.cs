@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
+using Harness.Storage;
 using Microsoft.Win32.SafeHandles;
 
 internal enum PlaywrightProcessObservationKind { Unmatched, Gone, Daemon, Unknown }
@@ -24,10 +25,10 @@ internal static class PlaywrightProcessObservationReader
     internal const int MaximumCommandLineBytes = 64 * 1024;
     internal const int MaximumStatBytes = 8192;
     internal const int MaximumWorkingDirectoryBytes = 4096;
-    private const int ODirectory = 0x10000;
-    private const int ONoFollow = 0x20000;
-    private const int OCloexec = 0x80000;
-    private const int OPath = 0x200000;
+    private static readonly int ODirectory = LinuxOpenFlags.Directory;
+    private static readonly int ONoFollow = LinuxOpenFlags.NoFollow;
+    private const int OCloexec = LinuxOpenFlags.CloseOnExec;
+    private const int OPath = LinuxOpenFlags.PathOnly;
     private const int ErrorInterrupted = 4;
     private const int ErrorNotFound = 2;
     private const int ErrorNoProcess = 3;

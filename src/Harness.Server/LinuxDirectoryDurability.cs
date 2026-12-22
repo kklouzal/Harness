@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using Harness.Storage;
 
 // Shared native directory durability boundary. Callers own path admission and
 // publication policy; no descriptor from Synchronize escapes this operation.
@@ -17,13 +18,13 @@ internal static class LinuxDirectoryDurability
     internal static void SynchronizeFileSystem(string path, string context) =>
         OnDirectory(path, context, noFollow: true, SyncFileSystem, "filesystem sync");
 
-    // O_DIRECTORY | O_CLOEXEC (| O_NOFOLLOW). A close failure is reported with,
-    // never instead of, the operation's own failure.
+    // A close failure is reported with, never instead of, the operation's own failure.
     private static void OnDirectory(string path, string context, bool noFollow, Func<int, int> operation, string name)
     {
         if (!OperatingSystem.IsLinux())
             throw new PlatformNotSupportedException("Directory durability requires the supported Linux server.");
-        var descriptor = OpenDirectory(path, 0x10000 | 0x80000 | (noFollow ? 0x20000 : 0));
+        var descriptor = OpenDirectory(path,
+            LinuxOpenFlags.Directory | LinuxOpenFlags.CloseOnExec | (noFollow ? LinuxOpenFlags.NoFollow : 0));
         if (descriptor < 0)
             throw new IOException($"{context} could not be opened for durability.", new Win32Exception(Marshal.GetLastPInvokeError()));
         Exception? failure = null;

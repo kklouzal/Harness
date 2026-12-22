@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using Harness.Storage;
 using Microsoft.Win32.SafeHandles;
 
 namespace Harness.StorageHelper;
@@ -11,7 +12,8 @@ internal static class Native
     private const int AtSymlinkNoFollow = 0x100;
     private const int AtRemoveDirectory = 0x200;
     private const int AtEmptyPath = 0x1000;
-    private const int OpenReadOnlyDirectoryNoFollow = 0x10000 | 0x20000 | 0x80000; // O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC
+    private static readonly int OpenReadOnlyDirectoryNoFollow =
+        LinuxOpenFlags.Directory | LinuxOpenFlags.NoFollow | LinuxOpenFlags.CloseOnExec;
     // Never let metadata reads of local guard directories synchronise with a remote server.
     private const int AtStatxDontSync = 0x4000;
     private const uint StatxBasicStats = 0x7ff;
@@ -133,10 +135,10 @@ internal static class Native
     private const ulong ResolveNoSymbolicLinks = 0x04;
     private const long OpenAt2SystemCall = 437; // The same number on every Linux architecture.
     internal const int OpenReadOnly = 0;
-    internal const int OpenWriteOnly = 1;
-    internal const int OpenCreateExclusive = 0x40 | 0x80; // O_CREAT|O_EXCL
-    internal const int OpenDirectoryFlag = 0x10000;
-    private const int OpenCloseOnExec = 0x80000;
+    internal const int OpenWriteOnly = LinuxOpenFlags.WriteOnly;
+    internal const int OpenCreateExclusive = LinuxOpenFlags.Create | LinuxOpenFlags.Exclusive;
+    internal static readonly int OpenDirectoryFlag = LinuxOpenFlags.Directory;
+    private const int OpenCloseOnExec = LinuxOpenFlags.CloseOnExec;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct OpenHow

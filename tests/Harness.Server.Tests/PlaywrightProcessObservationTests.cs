@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using Harness.Storage;
 using Microsoft.Win32.SafeHandles;
 using Xunit;
 
@@ -202,7 +203,7 @@ public sealed class PlaywrightProcessObservationTests : IClassFixture<Playwright
             $"{id} ({name}) S {parent} " + string.Join(' ', Enumerable.Repeat("0", 17)) + $" {start}\n";
         internal static SafeFileHandle PinDirectory(string path)
         {
-            var descriptor = Open(path, 0x10000 | 0x80000);
+            var descriptor = Open(path, LinuxOpenFlags.Directory | LinuxOpenFlags.CloseOnExec);
             Assert.True(descriptor >= 0, $"Fixture directory open failed with errno {Marshal.GetLastPInvokeError()}.");
             return new((IntPtr)descriptor, ownsHandle: true);
         }

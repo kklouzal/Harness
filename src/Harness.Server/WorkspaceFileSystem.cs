@@ -1,18 +1,19 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using Harness.Storage;
 using Microsoft.Win32.SafeHandles;
 
 internal static class WorkspaceFileSystem
 {
     private const long OpenAt2SystemCall = 437;
-    private const int OWriteOnly = 0x01;
-    private const int OCreate = 0x40;
-    private const int OExclusive = 0x80;
-    private const int ONonBlock = 0x800;
-    private const int ODirectory = 0x10000;
-    private const int ONoFollow = 0x20000;
-    private const int OCloexec = 0x80000;
-    private const int OPath = 0x200000;
+    private const int OWriteOnly = LinuxOpenFlags.WriteOnly;
+    private const int OCreate = LinuxOpenFlags.Create;
+    private const int OExclusive = LinuxOpenFlags.Exclusive;
+    private const int ONonBlock = LinuxOpenFlags.NonBlock;
+    private static readonly int ODirectory = LinuxOpenFlags.Directory;
+    private static readonly int ONoFollow = LinuxOpenFlags.NoFollow;
+    private const int OCloexec = LinuxOpenFlags.CloseOnExec;
+    private const int OPath = LinuxOpenFlags.PathOnly;
     private const uint RenameNoReplace = 0x01;
     private const int AtRemoveDirectory = 0x200;
     private const int AtEmptyPath = 0x1000;

@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using Harness.Storage;
 using Microsoft.Win32.SafeHandles;
 
 /// <summary>
@@ -91,7 +92,8 @@ internal sealed class NativeAuthenticationScopeFile
 
     internal FileStream OpenRead()
     {
-        const int directoryFlags = 0x10000 | 0x80000 | 0x20000 | 0x800;
+        const int commonFlags = LinuxOpenFlags.CloseOnExec | LinuxOpenFlags.NonBlock;
+        var directoryFlags = LinuxOpenFlags.Directory | LinuxOpenFlags.NoFollow | commonFlags;
         using var home = OpenPinnedDirectory(_home, directoryFlags);
         var directoryDescriptor = OpenAt(home, ".harness", directoryFlags);
         if (directoryDescriptor < 0)
@@ -102,7 +104,7 @@ internal sealed class NativeAuthenticationScopeFile
         }
         using var directory = new SafeFileHandle((IntPtr)directoryDescriptor, ownsHandle: true);
         RequireTypeOwnerMode(directory, 0x4000);
-        var fileDescriptor = OpenAt(directory, "authentication-scope.json", 0x80000 | 0x20000 | 0x800);
+        var fileDescriptor = OpenAt(directory, "authentication-scope.json", LinuxOpenFlags.NoFollow | commonFlags);
         if (fileDescriptor < 0)
         {
             var error = Marshal.GetLastPInvokeError();

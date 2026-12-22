@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using Harness.Storage;
 
 internal static class ExecSandbox
 {
@@ -11,8 +12,8 @@ internal static class ExecSandbox
     private const string SetsidPath = "/usr/bin/setsid";
     private const string EnvPath = "/usr/bin/env";
     internal const string DiagnosticsVariable = "DOTNET_EnableDiagnostics";
-    private const int OPath = 0x200000;
-    private const int OCloexec = 0x80000;
+    private const int OPath = LinuxOpenFlags.PathOnly;
+    private const int OCloexec = LinuxOpenFlags.CloseOnExec;
     private const int PrSetNoNewPrivileges = 38;
     private const int PrSetDumpable = 4;
     private const int PrGetDumpable = 3;
