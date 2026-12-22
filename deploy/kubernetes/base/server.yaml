@@ -273,16 +273,6 @@ spec:
               value: "4096"
             - name: Compaction__RecentSummaryTargetCharacters
               value: "8192"
-            - name: GoalLedger__Mode
-              value: active
-            - name: GoalLedger__ProviderType
-              value: llama.cpp
-            - name: GoalLedger__BaseUrl
-              value: SITE-VALUE-REQUIRED
-            - name: GoalLedger__Model
-              value: SITE-VALUE-REQUIRED
-            - name: GoalLedger__RequestTimeoutSeconds
-              value: "120"
             - name: Embeddings__BaseUrl
               value: SITE-VALUE-REQUIRED
             - name: Embeddings__Model

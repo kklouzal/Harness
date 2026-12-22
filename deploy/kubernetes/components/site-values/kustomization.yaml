@@ -394,26 +394,6 @@ replacements:
   - source:
       kind: ConfigMap
       name: harness-site
-      fieldPath: data.GOAL_LEDGER_BASE_URL
-    targets:
-      - select:
-          kind: Deployment
-          name: harness-server
-        fieldPaths:
-          - spec.template.spec.containers.[name=server].env.[name=GoalLedger__BaseUrl].value
-  - source:
-      kind: ConfigMap
-      name: harness-site
-      fieldPath: data.GOAL_LEDGER_MODEL
-    targets:
-      - select:
-          kind: Deployment
-          name: harness-server
-        fieldPaths:
-          - spec.template.spec.containers.[name=server].env.[name=GoalLedger__Model].value
-  - source:
-      kind: ConfigMap
-      name: harness-site
       fieldPath: data.EMBEDDINGS_BASE_URL
     targets:
       - select:
