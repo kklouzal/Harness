@@ -726,8 +726,8 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         {
             var detail = await response.Content.ReadAsStringAsync(cancellationToken);
             if (foregroundCommand && response.StatusCode == System.Net.HttpStatusCode.Conflict
-                && IsClosedForegroundScope(detail))
-                throw new ForegroundDispatchRejectedException(ForegroundExecutionScope.ClosedCommandError);
+                && ForegroundRejection(detail) is { } rejection)
+                throw new ForegroundDispatchRejectedException(rejection);
             if (detail.Length > ExecTool.MaxErrorLength) detail = detail[..ExecTool.MaxErrorLength];
             var failure = $"Execution runtime returned HTTP {(int)response.StatusCode}: {detail}";
             throw availabilityFailure?.Invoke(failure) ?? new InvalidOperationException(failure);
@@ -742,19 +742,19 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
                    : new JsonException("Execution runtime returned an empty cleanup proof."));
     }
 
-    private static bool IsClosedForegroundScope(string detail)
+    private static string? ForegroundRejection(string detail)
     {
         try
         {
             using var document = JsonDocument.Parse(detail);
-            if (document.RootElement.ValueKind != JsonValueKind.Object) return false;
+            if (document.RootElement.ValueKind != JsonValueKind.Object) return null;
             var properties = document.RootElement.EnumerateObject();
             return properties.MoveNext() && properties.Current.NameEquals("error")
                 && properties.Current.Value.ValueKind == JsonValueKind.String
-                && properties.Current.Value.GetString() == ForegroundExecutionScope.ClosedCommandError
-                && !properties.MoveNext();
+                && properties.Current.Value.GetString() is { } error && ForegroundExecutionScope.ProvesNotDispatched(error)
+                && !properties.MoveNext() ? error : null;
         }
-        catch (JsonException) { return false; }
+        catch (JsonException) { return null; }
     }
 
     private async Task EnsureTokenAsync(CancellationToken cancellationToken)

@@ -211,8 +211,8 @@ background work. Closing a run attempt fences late requests before joining its f
 commands and PTYs; detached background jobs remain separately owned. A disconnected
 request, supervisor exit, empty output, or terminal database status is not settlement
 proof. After a provider pause, a resumed run keeps its durable run ID and uses a fresh
-foreground scope. An explicit closed-scope rejection confirms that no command was
-dispatched. An uncertain foreground acknowledgement stops the run; failed cleanup keeps
+foreground scope. An explicit closed-scope or capacity rejection confirms that no
+command was dispatched, and the model is told so. An uncertain foreground acknowledgement stops the run; failed cleanup keeps
 its conversation quarantined rather than continuing into another tool/model call.
 A server stop cancels its runs but still sends each run's scope close, with 10
 seconds left for it (inside the host's 30 s shutdown and the Pod's 40 s grace), so a

@@ -5,6 +5,13 @@ internal sealed record ExecFileRuntimeState(ExecFileFence Fence, bool Resetting,
 internal sealed record ForegroundExecutionScope(Guid AgentId, Guid RunId)
 {
     internal const string ClosedCommandError = "Foreground execution scope is closed; no command was dispatched.";
+    internal const string BusyCommandError =
+        "The execution environment is already running as many foreground commands as it can; no command was dispatched. Run it again when others have finished.";
+    internal const string ExhaustedCommandError =
+        "Execution tracking capacity is exhausted; no command was dispatched. A controlled fenced recovery is required.";
+
+    /// <summary>The refusals that prove a foreground command never started.</summary>
+    internal static bool ProvesNotDispatched(string? error) => error is ClosedCommandError or BusyCommandError or ExhaustedCommandError;
 }
 internal sealed record ExecFileControlRequest(ExecFileFence Fence, Guid? ExecutionId = null);
 internal sealed record ExecFileControlResult(ExecFileFence Fence, bool SettlementConfirmed, Guid? ExecutionId = null, string? Error = null,
@@ -104,10 +111,10 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
                 if (previous.CancelledBeforeDispatch) return previous.Completion.Task;
                 throw new InvalidOperationException("Background execution ID was already registered; command was not replayed.");
             }
-            if (_entries.Count >= _capacity || (scope is null
-                    ? _occupied - _foregroundOccupied >= _activeCapacity
-                    : _foregroundOccupied >= ForegroundCapacity))
-                throw new InvalidOperationException("Background execution tracking capacity is exhausted; no command was dispatched. A controlled fenced recovery is required.");
+            if (scope is not null && _foregroundOccupied >= ForegroundCapacity)
+                throw new InvalidOperationException(ForegroundExecutionScope.BusyCommandError);
+            if (_entries.Count >= _capacity || scope is null && _occupied - _foregroundOccupied >= _activeCapacity)
+                throw new InvalidOperationException(ForegroundExecutionScope.ExhaustedCommandError);
             entry = new(executionId, fence.Generation, runtimeLifetime, scope, caller);
             if (externalSettlement is not null)
                 entry.Process.BindExternalSettlement(externalSettlement, externalPendingLive, externalRetry);
