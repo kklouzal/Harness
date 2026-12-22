@@ -1397,6 +1397,14 @@ internal sealed class ChannelInboxWorker(
         await ChannelVoiceCoalescing.RecordAsync(connection, transaction, route, outcome.RunId!.Value, candidate,
             supersedeId, waiting.Joined, waiting.Ignored, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        if (candidate is not null)
+        {
+            // Durable first; the worker that still executes the cancelled turn stops at its next check. Before the
+            // announcement and the activity record below, which would delay it.
+            if (cancelled?.StartedAt is not null) runCancellation?.Cancel(candidate.RunId);
+            broadcaster.NotifyDurableStateChanged(receipt.OwnerUserId, route.ConversationId);
+            if (cancelled is not null) broadcaster.Complete(receipt.OwnerUserId, route.ConversationId, candidate.RunId);
+        }
         if (chatter is not null && receipt.ConversationKind == "group" && (waiting.Joined.Count > 0 || waiting.Ignored.Count > 0))
             await chatter.AnnounceAsync(receipt.OwnerUserId,
                 [.. waiting.Joined.Select(item => item.EventId), .. waiting.Ignored.Select(item => item.EventId)], cancellationToken);
@@ -1411,13 +1419,6 @@ internal sealed class ChannelInboxWorker(
                     utterances = utterances.Count,
                     cancelledWhileRunning = cancelled?.StartedAt is not null
                 }), CancellationToken.None);
-        if (candidate is not null)
-        {
-            // Durable first; the worker that still executes the cancelled turn stops at its next check.
-            if (cancelled?.StartedAt is not null) runCancellation?.Cancel(candidate.RunId);
-            broadcaster.NotifyDurableStateChanged(receipt.OwnerUserId, route.ConversationId);
-            if (cancelled is not null) broadcaster.Complete(receipt.OwnerUserId, route.ConversationId, candidate.RunId);
-        }
         return outcome;
     }
 
