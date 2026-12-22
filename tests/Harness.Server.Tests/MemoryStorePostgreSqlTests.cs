@@ -1175,6 +1175,8 @@ public sealed partial class MemoryStorePostgreSqlTests
                 await fixture.UpdateDefaultEmbeddingProviderAsync("changed while embedding", 3);
                 release.TrySetResult(); Assert.True(await work);
                 Assert.False(await fixture.MemoryExistsAsync(source));
+                // The job stays: a change taken back before the next pass starts no sweep that would queue it again.
+                Assert.True(await fixture.JobExistsAsync(source));
                 await store.EnqueueBackfillAsync(timeout.Token); Assert.True(await fixture.JobExistsAsync(source));
                 await fixture.PrioritizeJobsAsync(source);
                 Assert.True(await fixture.Store(new EmbeddingHandler(_ => [0, 1, 0])).ProcessNextIndexJobAsync(timeout.Token));

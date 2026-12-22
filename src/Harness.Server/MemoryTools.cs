@@ -668,10 +668,10 @@ internal sealed partial class MemoryStore
         _outages = outages;
     }
 
+    // Set when an index attempt or a query observed a vector width other than the configured one;
+    // MemoryIndexWorker consumes it to verify the served embedding space promptly.
     private int _embeddingSpaceVerificationRequested;
 
-    // Set when an index attempt observed a vector width other than the configured one;
-    // MemoryIndexWorker consumes it to verify the served embedding space promptly.
     /// <summary>Wakes the index worker after a committed change it should index (Wiki passages are queued by trigger).</summary>
     internal void SignalIndex() => _indexWake?.Signal();
 
@@ -1246,8 +1246,12 @@ internal sealed partial class MemoryStore
             if (vectors.Count is < 1 or > HarnessProviderLimits.MaxEmbeddingChunks)
                 throw new ProviderProtocolException("Embedding chunk count was invalid.");
             foreach (var vectorValue in vectors) ProviderResultContract.ValidateEmbedding(vectorValue, provider.Dimensions);
-            await UpsertMemoryAsync(source, job, provider, contentHash, vectors, workToken);
-            await CompleteIndexJobAsync(job, workToken);
+            // A profile that changed meanwhile keeps the job for the current one: the sweep a change starts would queue the
+            // message again, but none starts when the change was taken back before the next pass.
+            if (await UpsertMemoryAsync(source, job, provider, contentHash, vectors, workToken))
+                await CompleteIndexJobAsync(job, workToken);
+            else
+                await DeferIndexJobAsync(job, DateTime.UtcNow, workToken);
             return true;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -1429,7 +1433,8 @@ internal sealed partial class MemoryStore
         { Content = AttachmentIndexProjection.Build(item.Value.Content, attachments.GetValueOrDefault(item.Key) ?? []) });
     }
 
-    private async Task UpsertMemoryAsync(
+    // False when the vectors belong to a profile that is no longer current, or the job's lease was lost.
+    private async Task<bool> UpsertMemoryAsync(
         IndexSource source,
         IndexJob job,
         EmbeddingProviderSnapshot provider,
@@ -1481,9 +1486,9 @@ internal sealed partial class MemoryStore
         {
             lease.Parameters.AddWithValue("source_message_id", job.SourceMessageId);
             lease.Parameters.AddWithValue("lease_id", job.LeaseId);
-            if (await lease.ExecuteScalarAsync(cancellationToken) is not Guid) return;
+            if (await lease.ExecuteScalarAsync(cancellationToken) is not Guid) return false;
         }
-        if (!await EmbeddingIndexProfile.LockCurrentAsync(connection, transaction, provider.Fingerprint, cancellationToken)) return;
+        if (!await EmbeddingIndexProfile.LockCurrentAsync(connection, transaction, provider.Fingerprint, cancellationToken)) return false;
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("memory_id", Guid.NewGuid());
         command.Parameters.AddWithValue("owner_user_id", source.OwnerUserId);
@@ -1516,6 +1521,7 @@ internal sealed partial class MemoryStore
             chunk.Parameters.AddWithValue("embedding", ToVectorLiteral(embeddings[index])); await chunk.ExecuteNonQueryAsync(cancellationToken);
         }
         await transaction.CommitAsync(cancellationToken);
+        return true;
     }
 
     private async Task CompleteIndexJobAsync(IndexJob job, CancellationToken cancellationToken)
