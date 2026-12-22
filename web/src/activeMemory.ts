@@ -57,7 +57,7 @@ export type ActiveMemoryView = ActiveMemorySettingsValues & {
   calibrations: CalibrationRun[]
   /** Channel bindings of this agent with active memory on. Absent from older servers, like nextCalibrationAt. */
   bindingsEnabled?: number
-  /** When the weekly calibration is next due; null while it runs or while active memory is on nowhere for the agent. */
+  /** When the weekly calibration is next due; null while it runs or while active memory is on nowhere for the agent, its voice devices included. */
   nextCalibrationAt?: string | null
   /** When the owner asked for a calibration that has not started yet ("Calibrate now"), else null. Absent from older servers. */
   calibrationRequestedAt?: string | null
@@ -171,7 +171,7 @@ export function nextCalibrationText(view: Pick<ActiveMemoryView, 'enabled' | 'bi
   if (view.calibrations[0]?.status === 'running') return 'A calibration is running now. Its result appears below when it finishes.'
   if (view.calibrationRequestedAt) return 'Calibration requested. It starts as soon as the compaction model is idle, usually within a minute; its result appears below.'
   if (view.nextCalibrationAt === null)
-    return 'Calibration runs weekly while active memory is on for this agent or one of its channel bindings. It is off everywhere, so none is scheduled.'
+    return 'Calibration runs weekly while active memory is on for this agent, one of its channel bindings or one of its voice devices. It is off everywhere, so none is scheduled.'
   const due = Date.parse(view.nextCalibrationAt)
   return due <= now + 3_600_000
     ? 'The next calibration is due: it starts within the hour, once the compaction model is idle.'
