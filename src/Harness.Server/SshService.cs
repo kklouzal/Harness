@@ -164,14 +164,12 @@ internal sealed class SshService(SshStore store, CredentialProtector protector, 
                 var (client, check, failure) = await sessions.ConnectAsync(runtime, probeHost, key, observed =>
                     host.Pin is { } pin ? CryptographicOperations.FixedTimeEquals(observed.Key, pin.Key) || Accepted(observed)
                         : Accepted(observed), cancellationToken);
+                using var connected = client;
                 bool Accepted(SshSessions.HostKeyCheck observed) => acceptFingerprint is not null
                     && CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(observed.Fingerprint!), Encoding.ASCII.GetBytes(acceptFingerprint));
                 var matches = host.Pin is { } current && check.Key is not null && CryptographicOperations.FixedTimeEquals(check.Key, current.Key);
                 if (check.Fingerprint is null)
-                {
-                    client?.Dispose();
                     return new(failure?.Status ?? SshStatuses.SshFailed, null, null, host.Pin is not null, false, null, failure?.Error);
-                }
                 if (!check.Trusted)
                     return new(SshStatuses.HostKeyUnconfirmed, check.Algorithm, check.Fingerprint, host.Pin is not null, false, null,
                         host.Pin is null ? "Confirm this host key fingerprint matches the host's own before trusting it."
@@ -181,24 +179,18 @@ internal sealed class SshService(SshStore store, CredentialProtector protector, 
                 {
                     // A changed pin is the person's explicit acceptance of exactly this key.
                     if (!await store.PinAsync(owner, host.Id, host.Address, host.Port, check.Algorithm!, check.Key!, check.Fingerprint, cancellationToken))
-                    {
-                        client?.Dispose();
                         return new(SshStatuses.Unavailable, check.Algorithm, check.Fingerprint, false, false, null,
                             "The host's address or port changed during the test; test again.");
-                    }
                     pinned = true;
                 }
-                using (client)
+                var auth = failure?.Status == SshStatuses.AuthRefused ? "refused" : client is not null ? "ok" : null;
+                var status = auth == "ok" ? SshStatuses.Ok : failure?.Status ?? SshStatuses.SshFailed;
+                try { await store.RecordOutcomeAsync(owner, host.Id, status, null, null, CancellationToken.None); }
+                catch (Exception exception) when (exception is Npgsql.NpgsqlException or InvalidOperationException)
                 {
-                    var auth = failure?.Status == SshStatuses.AuthRefused ? "refused" : client is not null ? "ok" : null;
-                    var status = auth == "ok" ? SshStatuses.Ok : failure?.Status ?? SshStatuses.SshFailed;
-                    try { await store.RecordOutcomeAsync(owner, host.Id, status, null, null, CancellationToken.None); }
-                    catch (Exception exception) when (exception is Npgsql.NpgsqlException or InvalidOperationException)
-                    {
-                        logger.LogWarning(exception, "Recording an SSH test outcome failed.");
-                    }
-                    return new(status, check.Algorithm, check.Fingerprint, pinned, true, auth, failure?.Error);
+                    logger.LogWarning(exception, "Recording an SSH test outcome failed.");
                 }
+                return new(status, check.Algorithm, check.Fingerprint, pinned, true, auth, failure?.Error);
             }
             finally { gate.Release(); }
         }
@@ -295,7 +287,7 @@ internal sealed class SshSessions(SshProxyRelay relay)
         };
     }
 
-    private static string Bounded(string text) => text.Length <= 300 ? text : text[..300];
+    private static string Bounded(string text) => TextBounds.BoundDiagnostic(text, 300);
 
     // Only the pinned key's family, so a different preference order cannot present a different key of the same host.
     private static void RestrictHostKeyAlgorithms(ConnectionInfo info, string pinnedAlgorithm)

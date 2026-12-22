@@ -48,14 +48,14 @@ internal sealed partial class SshStore(string connectionString)
 
     internal string ConnectionString => connectionString;
 
-    [GeneratedRegex("^[a-z0-9][a-z0-9._-]{0,62}$")]
+    [GeneratedRegex("^[a-z0-9][a-z0-9._-]{0,62}\\z")]
     internal static partial Regex HostNamePattern();
 
-    [GeneratedRegex("^[a-z0-9][a-z0-9._-]{0,31}$")]
+    [GeneratedRegex("^[a-z0-9][a-z0-9._-]{0,31}\\z")]
     internal static partial Regex TagPattern();
 
     // Printable, no whitespace: RouterOS options (admin+ct) and Windows domains (DOMAIN\user) included.
-    [GeneratedRegex(@"^[\x21-\x7e]{1,64}$")]
+    [GeneratedRegex(@"^[\x21-\x7e]{1,64}\z")]
     private static partial Regex UsernamePattern();
 
     internal static SshHostInput Normalize(SshHostInput input)

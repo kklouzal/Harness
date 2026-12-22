@@ -15,6 +15,7 @@ internal sealed class SshProxyRelay(ILogger<SshProxyRelay> logger) : IAsyncDispo
     internal const int MaximumConnections = 64;
     internal static readonly TimeSpan TicketLifetime = TimeSpan.FromSeconds(30);
     internal static readonly TimeSpan HandshakeDeadline = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan AcceptRetryDelay = TimeSpan.FromMilliseconds(100);
 
     private readonly ConcurrentDictionary<string, Ticket> _tickets = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _connections = new(MaximumConnections, MaximumConnections);
@@ -86,6 +87,9 @@ internal sealed class SshProxyRelay(ILogger<SshProxyRelay> logger) : IAsyncDispo
             catch (SocketException exception)
             {
                 logger.LogWarning(exception, "SSH relay accept failed.");
+                // A lasting failure (no file descriptors left) fails every accept at once: retry, but not in a busy loop.
+                try { await Task.Delay(AcceptRetryDelay, stopping); }
+                catch (OperationCanceledException) { return; }
                 continue;
             }
             if (!_connections.Wait(0))
