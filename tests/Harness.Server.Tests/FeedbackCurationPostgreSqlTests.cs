@@ -663,6 +663,10 @@ public sealed class FeedbackCurationPostgreSqlTests
             INSERT INTO feedback_topic_members (feedback_id, topic_id) VALUES (@a, @first), (@b, @second);
             """, ("a", a), ("b", b), ("first", first), ("second", second),
             ("c1", Topic("First topic", a).ToJsonString()), ("c2", Topic("Second topic", b).ToJsonString()));
+        // The second topic's rewrite failed for good; no page shows it once the topic is merged away.
+        await ExecuteAsync(scene.Cs, """
+            INSERT INTO feedback_curation_jobs (id, kind, topic_id, state, attempts, last_error) VALUES (gen_random_uuid(), 'refresh', @second, 'failed', 4, 'Failed.')
+            """, ("second", second));
 
         Assert.Equal("invalid_merge", Assert.IsType<FeedbackCurationStore.TopicAction.Refused>(await scene.Store.MergeTopicsAsync(scene.Admin.Id, first, [first], token)).Code);
         Assert.IsType<FeedbackCurationStore.TopicAction.Done>(await scene.Store.MergeTopicsAsync(scene.Admin.Id, first, [second], token));
@@ -679,6 +683,7 @@ public sealed class FeedbackCurationPostgreSqlTests
         Assert.Equal(1, await scene.PassAsync());
         var merged = (await scene.Store.OpenTopicAsync(scene.Admin.Id, first, token))!;
         Assert.Equal(("Merged topic", 2, false), (merged.Content["title"]!.GetValue<string>(), merged.Version, merged.Stale));
+        Assert.Equal(0, (await scene.Store.CountsAsync(scene.Admin.Id, token)).FailedJobs);
 
         Assert.Equal("invalid_split", Assert.IsType<FeedbackCurationStore.TopicAction.Refused>(
             (await scene.Store.SplitTopicAsync(scene.Admin.Id, first, [a, b], token)).Result).Code);

@@ -222,7 +222,7 @@ counting the attempt. A provider found down (the shared `ProviderOutageTracker`)
 defers the job without counting the attempt; the worker then runs nothing until the outage probe sees the provider answer, and the
 page says *Curation paused*. A request past the provider's own request timeout fails the attempt with that reason. Any other failure
 is retried after 2, 10 and 30 minutes; after 4 attempts the job stays `failed` with
-its error, shown in the thread with **Retry**. A result is written in the same transaction that deletes its job (by lease), so a job
+its error, shown in the thread with **Retry**; a failed rewrite is dropped once its topic is retired. A result is written in the same transaction that deletes its job (by lease), so a job
 withdrawn meanwhile (Mark ready, Decline, Reopen) writes nothing, and a stop leaves it to resume. Every write bumps the submission's
 revision, and the review read returns the revision from the same snapshot as the thread, so an Administrator acting on a thread read
 before a reply landed is refused and reloads.

@@ -580,7 +580,8 @@ internal sealed class FeedbackCurationStore(IConfiguration configuration)
 
     /// <summary>
     /// Makes the durable work visible: a triage job for every submission awaiting review that has none and no triage yet,
-    /// and a running job whose lease lapsed (a stop or crash) back to pending.
+    /// and a running job whose lease lapsed (a stop or crash) back to pending. A failed rewrite of a topic retired since goes:
+    /// no page offers its Retry, so it would be reported as failed for good.
     /// </summary>
     internal async Task<int> EnqueueDueAsync(Guid administrator, CancellationToken cancellationToken)
     {
@@ -588,6 +589,8 @@ internal sealed class FeedbackCurationStore(IConfiguration configuration)
         await using var command = Command(scope, """
             UPDATE feedback_curation_jobs SET state = 'pending', lease_id = NULL, lease_until = NULL, available_at = clock_timestamp()
             WHERE state = 'running' AND lease_until < clock_timestamp();
+            DELETE FROM feedback_curation_jobs j USING feedback_topics t
+            WHERE j.state = 'failed' AND j.topic_id = t.id AND t.retired_at IS NOT NULL;
             INSERT INTO feedback_curation_jobs (id, kind, feedback_id)
             SELECT gen_random_uuid(), 'triage', f.id FROM feedback f
             WHERE f.review_state = 'awaiting_review'
