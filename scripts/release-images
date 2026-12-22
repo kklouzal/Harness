@@ -64,10 +64,18 @@ for role in "${ROLES[@]}"; do
     web) args=(-f web/Dockerfile) ;;
   esac
   echo "building harness-$role:$release"
-  (cd "$build" && docker buildx build --builder default --platform linux/amd64 --push --progress plain \
-    --label "org.opencontainers.image.revision=$commit" --label "org.opencontainers.image.source=https://github.com/kklouzal/Harness" \
-    "${args[@]}" -t "$REGISTRY/harness-$role:$release" .) >"$build/build-$role.log" 2>&1 \
-    || { tail -n 40 "$build/build-$role.log" >&2; echo "harness-$role failed" >&2; exit 1; }
+  # GHCR intermittently answers a push with "unknown blob", for a different image each time. Only that error is
+  # tried again, twice at most: the build is cached, so another attempt just repeats the push.
+  for attempt in 1 2 3; do
+    (cd "$build" && docker buildx build --builder default --platform linux/amd64 --push --progress plain \
+      --label "org.opencontainers.image.revision=$commit" --label "org.opencontainers.image.source=https://github.com/kklouzal/Harness" \
+      "${args[@]}" -t "$REGISTRY/harness-$role:$release" .) >"$build/build-$role.log" 2>&1 && break
+    if (( attempt == 3 )) || ! grep -q '^ERROR: .*unknown blob' "$build/build-$role.log"; then
+      tail -n 40 "$build/build-$role.log" >&2; echo "harness-$role failed" >&2; exit 1
+    fi
+    echo "harness-$role: the registry answered unknown blob (attempt $attempt of 3); pushing again" >&2
+    sleep $(( attempt * 10 ))
+  done
 done
 docker buildx imagetools inspect "$REGISTRY/harness-server:$release" >/dev/null
 echo "pushed $release"
