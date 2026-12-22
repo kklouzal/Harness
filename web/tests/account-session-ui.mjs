@@ -45,8 +45,9 @@ function createServer() {
     takenCloakUserIds: ['ffffffffffffffffffffffffffffffff'],
     mail: { configured: false, host: null, port: null, username: null, hasPassword: false, fromAddress: null },
     mailTests: [],
-    // Web Push: unconfigured unless a check turns it on; `tests` counts test pushes asked of the fixture.
-    push: { available: false, tests: 0 },
+    // Web Push: unconfigured unless a check turns it on; `tests` counts test pushes asked of the fixture and `saved`
+    // holds each saved subscription.
+    push: { available: false, tests: 0, saved: [] },
     log: [],
     bootstrapHttps: null,
     pendingAntiforgeryFailure: false,
@@ -195,7 +196,8 @@ async function handle(server, route, labels) {
   if (pathname === '/api/health/ready') return reply({ status: 'ready', database: 'ready' })
   if (pathname === '/api/push/configuration' && server.push.failRead) return reply({ error: 'Notification fixture offline.' }, 503)
   if (pathname === '/api/push/configuration') return reply({ available: server.push.available, publicKey: server.push.available ? pushPublicKey : null, reminderSeconds: 900, secureContextRequired: true })
-  if (pathname === '/api/push/subscriptions' && method === 'POST') return reply({ id: pushSubscriptionId })
+  if (pathname === '/api/push/subscriptions' && method === 'POST' && server.push.failSave) return reply({ error: 'Subscription fixture offline.' }, 503)
+  if (pathname === '/api/push/subscriptions' && method === 'POST') { server.push.saved.push(request.postDataJSON()); return reply({ id: pushSubscriptionId }) }
   // The first test push is accepted; by the next, the push service has forgotten the subscription and the server removed it.
   if (pathname === `/api/push/subscriptions/${pushSubscriptionId}/test`) return (server.push.tests += 1) === 1 ? empty()
     : reply({ error: 'This browser’s notification subscription has expired. Enable desktop notifications again.', code: 'subscription_expired' }, 410)
@@ -309,12 +311,13 @@ const app = await webAppBuild('harness-account-session-'), { output } = app
  * request grants. Headless Chromium has no push service, so the real one cannot subscribe.
  */
 function pushStandIn() {
-  const stored = '__fixture-push-key'
+  const stored = '__fixture-push-key', issued = '__fixture-push-endpoints'
   const bytes = (text) => Uint8Array.from(atob(text), (character) => character.charCodeAt(0))
+  const endpoint = () => `https://push.fixture.invalid/endpoint-${localStorage.getItem(issued)}`
   const subscription = (key) => ({
-    endpoint: 'https://push.fixture.invalid/endpoint-1', expirationTime: null,
+    endpoint: endpoint(), expirationTime: null,
     options: { userVisibleOnly: true, applicationServerKey: bytes(key).buffer },
-    toJSON: () => ({ endpoint: 'https://push.fixture.invalid/endpoint-1', expirationTime: null, keys: { p256dh: 'fixture-p256dh', auth: 'fixture-auth' } }),
+    toJSON: () => ({ endpoint: endpoint(), expirationTime: null, keys: { p256dh: 'fixture-p256dh', auth: 'fixture-auth' } }),
     unsubscribe: async () => { localStorage.removeItem(stored); return true },
   })
   const registration = {
@@ -327,6 +330,7 @@ function pushStandIn() {
       subscribe: async ({ applicationServerKey }) => {
         const key = btoa(String.fromCharCode(...new Uint8Array(applicationServerKey.buffer ?? applicationServerKey)))
         localStorage.setItem(stored, key)
+        localStorage.setItem(issued, String(Number(localStorage.getItem(issued)) + 1))
         return subscription(key)
       },
     },
@@ -1111,9 +1115,21 @@ try {
     // Disable takes both actions away again.
     await page.keyboard.press('Enter')
     await card.getByText('Enabled in this browser').waitFor()
+    // The push service forgot endpoints 1 and 2: enabling again asks the browser for another one each time.
+    assert.deepEqual([...new Set(server.push.saved.map((saved) => saved.endpoint))], [1, 2, 3].map((number) => `https://push.fixture.invalid/endpoint-${number}`))
     // Enable hands focus on a frame after its buttons appear. A press before that starts a request under the hand-off,
     // which then finds every button disabled and settles on the card: no person presses within that frame.
     await focusOn(page, 'Send test notification')
+    // A choice the server did not take is not shown as made.
+    const failed = card.getByLabel('A turn fails or is cancelled')
+    server.push.failSave = true
+    await press(failed, 'Space')
+    await card.getByText('Subscription fixture offline.').waitFor()
+    assert.equal(await failed.isChecked(), true)
+    server.push.failSave = false
+    await card.getByRole('button', { name: 'Check notification settings again' }).click()
+    await card.getByText('Enabled in this browser').waitFor()
+    assert.equal(await failed.isChecked(), true)
     await press(card.getByRole('button', { name: 'Disable desktop notifications' }))
     await card.getByText('Desktop notifications disabled for this browser.').waitFor()
     await focusOn(page, 'Enable desktop notifications')
