@@ -469,9 +469,9 @@ export function formatRate(value: number, locale?: string): string {
 /** A duration: milliseconds under a second, seconds under a minute, then minutes and seconds. */
 export function formatDuration(ms: number, locale?: string): string {
   if (ms < 1000) return `${Math.round(ms).toLocaleString(locale)} ms`
-  if (ms < 60_000) return `${(ms / 1000).toLocaleString(locale, { maximumFractionDigits: 1 })} s`
-  const minutes = Math.floor(ms / 60_000)
-  return `${minutes} min ${Math.round((ms % 60_000) / 1000)} s`
+  if (ms < 59_950) return `${(ms / 1000).toLocaleString(locale, { maximumFractionDigits: 1 })} s`
+  const seconds = Math.round(ms / 1000)
+  return `${Math.floor(seconds / 60)} min ${seconds % 60} s`
 }
 
 export const formatShare = (share: number | null, locale?: string): string =>
