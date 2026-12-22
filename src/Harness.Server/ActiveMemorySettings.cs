@@ -328,8 +328,8 @@ internal static class ActiveMemoryEndpoints
 
     internal sealed record CalibrationView(Guid Id, string Status, DateTime StartedAt, DateTime? CompletedAt, JsonElement Report);
 
-    // BindingsEnabled: enabled channel bindings of the agent with active memory on (each also keeps calibration running;
-    // a disabled binding receives no message, so it counts for neither).
+    // BindingsEnabled: enabled channel bindings of the agent with active memory on (each also keeps calibration running,
+    // as an enabled voice device with it on does; a disabled binding receives no message, so it counts for neither).
     // NextCalibrationAt: when the weekly job next becomes due (now when it has never run), or null while it is running
     // or while active memory is on nowhere for the agent.
     internal sealed record View(bool Enabled, bool Summarize, bool PastConversations, ProfileView? Profile, UsageView Usage,
@@ -344,20 +344,28 @@ internal static class ActiveMemoryEndpoints
         await using var ownerDb = await OwnerDb.BeginAsync(Connection(configuration), owner, token, System.Data.IsolationLevel.RepeatableRead);
         bool enabled, summarize, past;
         int bindingsEnabled;
-        DateTime? calibrationRequestedAt;
+        bool voiceEnabled;
+        DateTime? calibrationRequestedAt, calibrationDue;
         await using (var settings = new NpgsqlCommand("""
             SELECT active_memory, active_memory_summarize, active_memory_past_conversations,
                 (SELECT count(*)::integer FROM channel_bindings b WHERE b.owner_user_id=@owner AND b.agent_id=@agent AND b.active_memory AND b.enabled),
-                active_memory_calibration_requested_at
+                active_memory_calibration_requested_at,
+                EXISTS (SELECT 1 FROM esphome_voice_devices v WHERE v.owner_user_id=@owner AND v.agent_id=@agent AND v.active_memory AND v.enabled),
+                (SELECT max(c.started_at + CASE WHEN c.status='failed' THEN @failed ELSE @interval END) FROM active_memory_calibrations c
+                 WHERE c.owner_user_id=@owner AND c.agent_id=@agent)
             FROM agents WHERE id=@agent AND owner_user_id=@owner
             """, ownerDb.Connection, ownerDb.Transaction))
         {
             settings.Parameters.AddWithValue("agent", agent);
             settings.Parameters.AddWithValue("owner", owner);
+            settings.Parameters.AddWithValue("failed", ActiveMemoryCalibrationWorker.FailedRetry);
+            settings.Parameters.AddWithValue("interval", ActiveMemoryCalibrationWorker.Interval);
             await using var reader = await settings.ExecuteReaderAsync(token);
             if (!await reader.ReadAsync(token)) return null;
             (enabled, summarize, past, bindingsEnabled) = (reader.GetBoolean(0), reader.GetBoolean(1), reader.GetBoolean(2), reader.GetInt32(3));
             calibrationRequestedAt = reader.IsDBNull(4) ? null : reader.GetDateTime(4);
+            voiceEnabled = reader.GetBoolean(5);
+            calibrationDue = reader.IsDBNull(6) ? null : reader.GetDateTime(6);
         }
         ProfileView? profileView = null;
         if (profile is not null)
@@ -401,10 +409,8 @@ internal static class ActiveMemoryEndpoints
         }
         await ownerDb.CommitAsync(token);
         // The weekly job's own due rule (ActiveMemoryCalibrationWorker.DueAgentsAsync).
-        DateTime? nextCalibration = !enabled && bindingsEnabled == 0 ? null
-            : calibrations.FirstOrDefault() is not { } latest ? DateTime.UtcNow
-            : latest.Status == "running" ? null
-            : latest.StartedAt + (latest.Status == "failed" ? ActiveMemoryCalibrationWorker.FailedRetry : ActiveMemoryCalibrationWorker.Interval);
+        DateTime? nextCalibration = !enabled && bindingsEnabled == 0 && !voiceEnabled || calibrations.FirstOrDefault()?.Status == "running"
+            ? null : calibrationDue ?? DateTime.UtcNow;
         return new(enabled, summarize, past, profileView,
             new(since, outcomes.Values.Sum(), outcomes.GetValueOrDefault(ActiveMemoryOutcomes.Injected), outcomes), calibrations,
             bindingsEnabled, nextCalibration, calibrationRequestedAt);

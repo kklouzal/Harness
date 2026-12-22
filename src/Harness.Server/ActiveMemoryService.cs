@@ -427,7 +427,7 @@ internal sealed partial class ActiveMemoryService(
         if (claim.IsSubagent || claim.CronConversation || claim.DisabledTools.Contains(MemoryTools.SearchName))
             return new(false, false, false, false, false, [], default);
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken);
-        await using var command = new NpgsqlCommand("""
+        await using var command = new NpgsqlCommand($$"""
             SELECT a.id, a.active_memory, a.active_memory_summarize, a.active_memory_past_conversations,
                    b.id IS NOT NULL OR r.esphome_voice_device_id IS NOT NULL,
                    COALESCE(r.esphome_voice_active_memory, b.active_memory, FALSE),
@@ -444,9 +444,14 @@ internal sealed partial class ActiveMemoryService(
                    EXISTS (SELECT 1 FROM team_members task WHERE task.conversation_id = r.conversation_id
                        AND task.owner_user_id = r.owner_user_id),
                    EXISTS (SELECT 1 FROM active_memory_notes note WHERE note.anchor_message_id = @anchor AND note.input_offset = @offset),
+                   -- The previous input the model still has: one hidden by a rewind or cleared from the context took its note along.
                    (SELECT note.source_keys FROM active_memory_notes note
-                    WHERE note.conversation_id = r.conversation_id AND note.owner_user_id = r.owner_user_id
+                    JOIN messages previous ON previous.id = note.anchor_message_id
+                    JOIN execution_scopes scope ON scope.id = note.scope_id
+                    WHERE note.scope_id = r.execution_scope_id AND note.owner_user_id = r.owner_user_id
                       AND NOT (note.anchor_message_id = @anchor AND note.input_offset = @offset)
+                      AND (scope.context_reset_at IS NULL OR previous.created_at > scope.context_reset_at)
+                      AND {{TranscriptVisibility.MessageSql("previous")}}
                     ORDER BY note.created_at DESC LIMIT 1)
             FROM runs r
             JOIN conversations c ON c.id = r.conversation_id AND c.owner_user_id = r.owner_user_id
