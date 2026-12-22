@@ -67,7 +67,7 @@ internal sealed class CronDelivery(
     internal enum Outcome { None, Decided, Deferred }
 
     /// <summary>Decides one ended run of this owner's delivering jobs. Deferred: every undecided run must wait (its web
-    /// origin is mid-turn, or its channel took a scheduled message within the minimum interval), so the caller ends this owner's pass.</summary>
+    /// origin is mid-turn or rewound, or its channel took a scheduled message within the minimum interval), so the caller ends this owner's pass.</summary>
     internal async Task<Outcome> DeliverNextAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
@@ -93,11 +93,13 @@ internal sealed class CronDelivery(
                     ORDER BY previous.created_at DESC, previous.run_id DESC LIMIT 1), FALSE),
                 j.origin_event_id IS NOT NULL AND COALESCE(origin_binding.channel_mode, origin_event.channel_mode, 'voice') = 'voice',
                 j.origin_event_id IS NULL OR {ChannelReachableSql("origin_event", "origin_binding")},
-                -- Must wait: a web origin mid-turn (or holding a team wait), or a channel (the chosen binding or the origin's)
-                -- that took a scheduled message within the minimum interval (Harness has no other rate limit on channel messages).
+                -- Must wait: a web origin mid-turn (or holding a team wait, or with a pending rewind, which a notice run would
+                -- put beyond redo and which would then hide the notice), or a channel (the chosen binding or the origin's) that
+                -- took a scheduled message within the minimum interval (Harness has no other rate limit on channel messages).
                 CASE WHEN j.delivery_binding_id IS NULL AND j.origin_event_id IS NULL
                     THEN EXISTS (SELECT 1 FROM runs busy WHERE busy.conversation_id=origin.id AND busy.owner_user_id=j.owner_user_id AND busy.status IN ('queued','running'))
                         OR EXISTS (SELECT 1 FROM team_waits waiting WHERE waiting.conversation_id=origin.id)
+                        OR {CodingStore.PendingRewindSql("origin.id")}
                     ELSE EXISTS (SELECT 1 FROM channel_outbox recent WHERE recent.source_cron_run_id IS NOT NULL
                         AND recent.owner_user_id=j.owner_user_id AND recent.binding_id=COALESCE(j.delivery_binding_id, origin_event.binding_id)
                         AND recent.created_at > clock_timestamp() - @minimum_interval) END,
@@ -224,7 +226,8 @@ internal sealed class CronDelivery(
         }
         else
         {
-            // A web conversation mid-turn (or a team's root holding a wait a new run would end) takes the notice afterwards.
+            // A web conversation mid-turn (or a team's root holding a wait a new run would end, or one rewound and not yet
+            // continued) takes the notice afterwards.
             if (originBusy) return Outcome.Deferred;
             var notice = $"{NoticeHeader}\nJob ID: {jobId:D}\nPrompt: {preview}\nRan: {YieldUntilTool.FormatUtc(endedAt)}\n\n{body}";
             // A finished run that holds only the notice: the conversation shows it at once and its next turn reads it as
