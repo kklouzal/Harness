@@ -17,11 +17,11 @@ use hyper::body::{Bytes, Incoming};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use rcgen::{BasicConstraints, CertificateParams, CertificateSigningRequestParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, SerialNumber};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -136,7 +136,6 @@ pub struct Session {
 struct Shared {
     root: Ca,
     device_ca: Ca,
-    server_key_pem: String,
     device_ca_generation: i64,
     script: Mutex<Script>,
     observed: Mutex<Observed>,
@@ -148,7 +147,6 @@ struct Shared {
     serial: AtomicU64,
     sessions: mpsc::UnboundedSender<Session>,
     self_url: Mutex<String>,
-    closing: AtomicBool,
 }
 
 pub struct FakeHarness {
@@ -156,7 +154,6 @@ pub struct FakeHarness {
     pub addr: SocketAddr,
     pub url: String,
     pub sessions: tokio::sync::Mutex<mpsc::UnboundedReceiver<Session>>,
-    pub server_chain: Vec<CertificateDer<'static>>,
     pub tls: Arc<rustls::ServerConfig>,
 }
 
@@ -164,14 +161,13 @@ fn pki_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-fn server_tls(root: &Ca, names: Vec<String>) -> (Arc<rustls::ServerConfig>, Vec<CertificateDer<'static>>) {
+fn server_tls(root: &Ca, names: Vec<String>) -> Arc<rustls::ServerConfig> {
     let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut params = CertificateParams::new(names).unwrap();
     params.is_ca = IsCa::ExplicitNoCa;
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     params.serial_number = Some(SerialNumber::from(0x5e_u64));
     let leaf = params.signed_by(&key, &root.issuer()).unwrap();
-    let chain = vec![leaf.der().clone()];
     let mut roots = rustls::RootCertStore::empty();
     roots.add(root.cert.der().clone()).unwrap();
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), pki_provider()).allow_unauthenticated().build().unwrap();
@@ -180,9 +176,9 @@ fn server_tls(root: &Ca, names: Vec<String>) -> (Arc<rustls::ServerConfig>, Vec<
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .with_client_cert_verifier(verifier)
-        .with_single_cert(chain.clone(), private)
+        .with_single_cert(vec![leaf.der().clone()], private)
         .unwrap();
-    (Arc::new(config), chain)
+    Arc::new(config)
 }
 
 impl FakeHarness {
@@ -193,12 +189,11 @@ impl FakeHarness {
     pub async fn start_with_names(names: Vec<String>) -> Self {
         let root = Ca::root("Harness Test Root");
         let device_ca = Ca::issued_by("harness-device-ca", &root);
-        let (tls, chain) = server_tls(&root, names);
+        let tls = server_tls(&root, names);
         let (sessions_tx, sessions_rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
             root,
             device_ca,
-            server_key_pem: String::new(),
             device_ca_generation: 1,
             script: Mutex::new(Script { leaf_seconds: 90 * 86_400, ..Default::default() }),
             observed: Mutex::new(Observed::default()),
@@ -209,13 +204,12 @@ impl FakeHarness {
             serial: AtomicU64::new(1000),
             sessions: sessions_tx,
             self_url: Mutex::new(String::new()),
-            closing: AtomicBool::new(false),
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let url = format!("https://localhost:{}", addr.port());
         *shared.self_url.lock().unwrap() = url.clone();
-        let harness = Self { shared: shared.clone(), addr, url, sessions: tokio::sync::Mutex::new(sessions_rx), server_chain: chain, tls: tls.clone() };
+        let harness = Self { shared: shared.clone(), addr, url, sessions: tokio::sync::Mutex::new(sessions_rx), tls: tls.clone() };
         tokio::spawn(accept_loop(listener, tls, shared));
         harness
     }
@@ -295,10 +289,6 @@ fn error(status: u16, code: &str, retryable: bool) -> Reply {
 
 /// Closes the connection without a response, as a lost answer looks to the client.
 fn lost() -> Reply {
-    panic_free_close()
-}
-
-fn panic_free_close() -> Reply {
     Response::builder().status(StatusCode::OK).header("connection", "close").header("content-length", "999999").body(Full::new(Bytes::new())).unwrap()
 }
 
