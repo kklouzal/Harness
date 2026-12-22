@@ -126,10 +126,12 @@ internal static class SkillOutcomeEndpoints
             return Results.BadRequest(new { error = "Verdict must be keep, not_helpful or null.", code = "invalid_verdict" });
         await using var ownerDb = await OwnerDb.BeginAsync(ConnectionString(configuration), owner, cancellationToken);
         var (connection, transaction) = (ownerDb.Connection, ownerDb.Transaction);
-        // Not helpful sends an Active learned skill back to Learning (no longer delivered); a later recurrence does not
-        // promote it again while the verdict stands. Keep protects it from helpfulness demotion.
+        // Not helpful sends an Active learned skill back to Learning (no longer delivered), from now as a demotion does, so the
+        // retention sweep does not take it for one that never recurred; a later recurrence does not promote it again while the
+        // verdict stands. Keep protects it from helpfulness demotion.
         await using var command = new NpgsqlCommand("""
             UPDATE skills SET owner_verdict=@verdict,owner_verdict_at=CASE WHEN @verdict::text IS NULL THEN NULL ELSE clock_timestamp() END,
+                activated_at=CASE WHEN @verdict='not_helpful' AND status='active' AND origin='learned' THEN clock_timestamp() ELSE activated_at END,
                 status=CASE WHEN @verdict='not_helpful' AND status='active' AND origin='learned' THEN 'shadow' ELSE status END
             WHERE id=@id AND owner_user_id=@owner AND status<>'retired' RETURNING status;
             """, connection, transaction);

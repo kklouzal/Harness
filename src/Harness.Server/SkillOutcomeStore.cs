@@ -299,7 +299,8 @@ internal sealed class SkillOutcomeStore(string connectionString, TimeProvider? t
 
     /// <summary>
     /// Recurrence candidates the matcher could not confirm on its own (a match between SkillProcedure.Candidate and
-    /// Confirmed, or a thin signature), one per Learning skill that has no confirmed recurrence yet, best first: the
+    /// Confirmed, or a thin signature), one per Learning skill that has no confirmed recurrence since its last demotion
+    /// (the rule of <see cref="PromoteRecurredAsync(Guid, Guid?, CancellationToken)"/>) and that the owner did not find not helpful, best first: the
     /// evaluation's library-first check confirms one by calling <see cref="RecordRecurrenceAsync"/> with modelConfirmed
     /// for the same window.
     /// </summary>
@@ -307,12 +308,13 @@ internal sealed class SkillOutcomeStore(string connectionString, TimeProvider? t
         CancellationToken cancellationToken = default)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken);
-        await using var command = new NpgsqlCommand("""
+        await using var command = new NpgsqlCommand($"""
             SELECT DISTINCT ON (o.skill_id) o.skill_id,o.window_key,o.conversation_id,o.run_id,o.observed_at,COALESCE(o.score,0)
-            FROM skill_observations o JOIN skills s ON s.id=o.skill_id AND s.status='shadow'
+            FROM skill_observations o JOIN skills s ON s.id=o.skill_id AND s.status='shadow' AND s.owner_verdict IS DISTINCT FROM 'not_helpful'
             WHERE o.owner_user_id=@owner AND o.kind='recurrence' AND o.confirmation='pending' AND o.conversation_id IS NOT NULL
+              AND o.observed_at>={LastDemotionSql}
               AND NOT EXISTS(SELECT 1 FROM skill_observations c WHERE c.skill_id=o.skill_id AND c.kind='recurrence'
-                  AND c.confirmation<>'pending')
+                  AND c.confirmation<>'pending' AND c.observed_at>={LastDemotionSql})
             ORDER BY o.skill_id,o.score DESC,o.observed_at LIMIT @limit;
             """, ownerDb.Connection);
         command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("limit", Math.Clamp(limit, 1, 100));
@@ -350,17 +352,21 @@ internal sealed class SkillOutcomeStore(string connectionString, TimeProvider? t
         return promoted.Count > 0;
     }
 
+    // Recurrences count from the last demotion of skill s: what promoted it before does not promote it again.
+    private const string LastDemotionSql =
+        "COALESCE((SELECT max(e.at) FROM skill_curator_events e WHERE e.skill_id=s.id AND e.action='demoted'),'-infinity')";
+
     // The one promotion rule, for the post-run pass and the evaluation alike.
     internal static async Task<IReadOnlyList<Guid>> PromoteRecurredAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid owner, Guid? skillId, CancellationToken cancellationToken)
     {
-        await using var promote = new NpgsqlCommand("""
+        await using var promote = new NpgsqlCommand($"""
             UPDATE skills s SET status='active',activated_at=clock_timestamp()
             WHERE s.owner_user_id=@owner AND (@skill::uuid IS NULL OR s.id=@skill) AND s.status='shadow' AND s.origin='learned'
               AND s.retirement_reason IS NULL AND s.owner_verdict IS DISTINCT FROM 'not_helpful'
               AND EXISTS(SELECT 1 FROM user_skill_settings settings WHERE settings.owner_user_id=@owner AND settings.mode='active')
               AND EXISTS(SELECT 1 FROM skill_observations o WHERE o.skill_id=s.id AND o.kind='recurrence' AND o.confirmation<>'pending'
-                  AND o.observed_at>=COALESCE((SELECT max(e.at) FROM skill_curator_events e WHERE e.skill_id=s.id AND e.action='demoted'),'-infinity'))
+                  AND o.observed_at>={LastDemotionSql})
             RETURNING s.id;
             """, connection, transaction);
         promote.Parameters.AddWithValue("owner", owner);
