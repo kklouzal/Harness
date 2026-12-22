@@ -106,6 +106,7 @@ restoring_keeps_waiting_work_from_running_again() {
   expect "as the migration login" ran_sql 'SET ROLE "login";'
   expect "in the machine's time zone" ran_sql "name = 'Europe/Paris'"
   expect "after the data is back" in_order pg_restore 'psql -q -v ON_ERROR_STOP=1 -U postgres -d harness'
+  expect "and before it replaces the live database" test "$(grep -nE 'OLD COMPANION RESET|RENAME TO harness;' "$HARNESS_LIB/sql" | sed 's/^[0-9]*://' | head -n 1)" = 'OLD COMPANION RESET;'
   expect "and before the server starts" in_order 'psql -q -v ON_ERROR_STOP=1 -U postgres -d harness' 'rendered.yaml'
   expect "it says what that means" said 'Everyone signs in again'
 }
@@ -137,21 +138,26 @@ restoring_a_release_without_the_scripts() {
 
 a_fence_that_fails() {
   installed 1
-  kc() { # The restore itself works; only the script fails.
-    printf '%s\n' "$*" >>"$HARNESS_LIB/calls"
-    case "$*" in
-      *pg_restore*|*' -f -'*) cat >/dev/null ;;
-      *'psql'*' -d harness'*) cat >/dev/null; echo refused >&2; return 1 ;;
-      *pg_dump*) printf dump ;;
-      *'get secrets -o json'*) printf '{"items":[]}' ;;
-      *'get secret harness-postgres-'*) printf login | base64 ;;
-      *'exec -i '*) cat >/dev/null ;;
-    esac
-  }
+  refuse='psql -q -v ON_ERROR_STOP=1 -U postgres -d harness_restored' # The restore itself works; only the scripts fail.
   attempt cmd_restore "$BACKUPS/20260101T000000Z-manual"
   expect "the restore fails" test "$result" != 0
-  expect "Harness is not started" refute called 'rendered.yaml'
-  expect "it names the way back" said "restore --as-is $(compgen -G "$BACKUPS/*-before-restore")"
+  expect "the live database is not replaced" refute ran_sql 'RENAME'
+  expect "nor its keys or release" refute called 'apply'
+  expect "the server is started again" test "$(grep -o 'replicas=.' "$HARNESS_LIB/calls" | tail -n 1)" = replicas=1
+  expect "it says so" said 'nothing was changed'
+}
+
+a_restore_that_fails_later() {
+  installed 1
+  local step
+  for step in 'apply --server-side --force-conflicts -f -' 'rendered.yaml' 'rollout status deploy/harness-server'; do
+    refuse=$step; : >"$HARNESS_LIB/calls"; rm -rf "$BACKUPS"/*-before-restore
+    attempt cmd_restore "$BACKUPS/20260101T000000Z-manual"
+    expect "the restore fails at: $step" test "$result" != 0
+    expect "it names the way back after: $step" said "restore --as-is $(compgen -G "$BACKUPS/*-before-restore")"
+    expect "it does not claim that nothing changed" refute said 'nothing was changed'
+    expect "nothing else starts the server" refute called 'replicas=1'
+  done
 }
 
 restoring_onto_another_name() {
@@ -269,7 +275,8 @@ test_case 'restoring the oldest backup keeps it' restoring_the_oldest_backup
 test_case 'a restore keeps waiting work from running again' restoring_keeps_waiting_work_from_running_again
 test_case 'a restore as it is changes nothing in the backup' restoring_as_it_is
 test_case 'a restore to a release without the scripts takes the running one'"'"'s' restoring_a_release_without_the_scripts
-test_case 'a restore whose waiting work cannot be stopped starts nothing' a_fence_that_fails
+test_case 'a restore whose waiting work cannot be stopped changes nothing' a_fence_that_fails
+test_case 'a restore that fails after that names the way back' a_restore_that_fails_later
 test_case 'a restore onto a machine of another name sets up HTTPS for it' restoring_onto_another_name
 test_case 'a failed backup before an upgrade leaves the server running' a_failed_backup_before_an_upgrade
 test_case 'an upgrade backs up, applies and moves on' an_upgrade
