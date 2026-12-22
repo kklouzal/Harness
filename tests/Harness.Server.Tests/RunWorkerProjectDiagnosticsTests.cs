@@ -301,6 +301,31 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Equal(["fmt", ProjectDiagnostics.LanguageServerCheck], whole.Summary.Checks.Select(check => check.Check).OrderBy(name => name, StringComparer.Ordinal));
                 Assert.Equal(new LanguageDiagnosticTotals(0, 0, 0, 1), whole.Summary.Totals);
 
+                // A check whose marker file is missing does not apply: it has no results and does not make the cache out of date.
+                ProjectCheckResult Unmarked(string check) => new("rust", check, "skipped", 0, 0, false, ProjectCheckTotals.Zero, [],
+                    "No Cargo.toml at the root of the worktree.");
+                await File.WriteAllTextAsync(Path.Combine(rig.Worktree, "a.rs"), "a once more\n", token);
+                diagnostics.Checks.Reply = changed => new([Unmarked("clippy"), new("rust", "fmt", "ok", 1, null, false, new(1, 0, 0, 0),
+                    [new ProjectCheckItem("a.rs", 1, 1, "error", "f1", "", null)], ScopedPaths: changed)]);
+                await diagnostics.Executor.AnalyzeAsync(fixture.UserId, conversation, true, false, token);
+                Assert.Equal(["a.rs"], diagnostics.Checks.Calls.Last().Changed);
+                async Task<IReadOnlyList<string>> CurrentCheckMessagesAsync()
+                {
+                    var stored = (await diagnostics.Store.PageAsync(fixture.UserId, conversation, new(null, 3, 50, null), token))!;
+                    var summarized = stored.Summary.Summary.Checks.ToDictionary(check => check.Check);
+                    foreach (var check in stored.Checks.Where(check => check.Check != ProjectDiagnostics.LanguageServerCheck))
+                        Assert.Equal((true, true), (stored.IsCurrent(check), summarized[check.Check].Current));
+                    return stored.Items.Select(item => item.Message).ToArray();
+                }
+                Assert.Equal(["lsp hint", "f1"], await CurrentCheckMessagesAsync());
+                // Once the other marker goes too, that check's earlier results go. A changed name the runtime would refuse as a
+                // path makes this a whole-root run.
+                await File.WriteAllTextAsync(Path.Combine(rig.Worktree, "back\\slash.rs"), "x\n", token);
+                diagnostics.Checks.Reply = _ => new([Unmarked("clippy"), Unmarked("fmt")]);
+                await diagnostics.Executor.AnalyzeAsync(fixture.UserId, conversation, true, false, token);
+                Assert.Null(diagnostics.Checks.Calls.Last().Changed);
+                Assert.Equal(["lsp hint"], await CurrentCheckMessagesAsync());
+
                 // A reply that breaks the contract (an unrequested pack) is refused whole; stored checks are kept.
                 await File.WriteAllTextAsync(Path.Combine(rig.Worktree, "a.rs"), "a again\n", token);
                 diagnostics.Checks.Reply = _ => new([new("go", "vet", "ok", 1, null, false, new(0, 0, 0, 0), [])]);

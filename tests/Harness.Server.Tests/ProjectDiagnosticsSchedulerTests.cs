@@ -293,6 +293,33 @@ public sealed class ProjectDiagnosticsSchedulerTests
     }
 
     [Fact]
+    public async Task ARerunThatAChangeSupersedesIsAnsweredByTheNextAnalysis()
+    {
+        var (scheduler, executor) = await StartAsync(TimeSpan.Zero);
+        using (scheduler)
+        {
+            var worktree = Guid.NewGuid();
+            var run = Guid.NewGuid();
+            executor.Gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            scheduler.Request(Owner, worktree, ProjectAnalysisTrigger.Rerun);
+            await WaitAsync(executor.Started);
+            scheduler.TurnStarted(Owner, run, worktree);
+            scheduler.TurnEnded(run, changedFiles: true);
+            await WaitAsync(executor.Finished);
+            executor.Gate.SetResult();
+            await WaitAsync(executor.Finished);
+            Assert.Equal([(worktree, true), (worktree, true)], executor.Calls);
+            Assert.Equal([worktree, worktree], executor.Reruns);
+            // Answered: a later change is automatic again.
+            scheduler.TurnStarted(Owner, run, worktree);
+            scheduler.TurnEnded(run, changedFiles: true);
+            await WaitAsync(executor.Finished);
+            Assert.Equal((worktree, false), executor.Calls.Last());
+            await scheduler.StopAsync(Token);
+        }
+    }
+
+    [Fact]
     public async Task ForgettingAWorktreeCancelsItsAnalysisAndDropsQueuedWork()
     {
         var (scheduler, executor) = await StartAsync(TimeSpan.FromMilliseconds(200));
