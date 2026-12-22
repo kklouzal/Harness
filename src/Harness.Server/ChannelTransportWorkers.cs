@@ -745,6 +745,14 @@ internal sealed class ChannelInboxWorker(
             {
                 await RecordCleanupFailureAsync(receipt, cleanup, stoppingToken);
             }
+            catch (Exception persistence) when (persistence is NpgsqlException or TimeoutException)
+            {
+                // Left to its lease too: escaping here would end the worker, and with it the server.
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning(persistence,
+                        "The failure of channel inbound event {EventId} could not be recorded; its lease will recover it",
+                        receipt.Id);
+            }
         }
     }
 
@@ -2999,6 +3007,7 @@ internal sealed class ChannelOutboxWorker(
     ILogger<ChannelOutboxWorker> logger) : BackgroundService
 {
     internal const int DispatchConcurrency = 4;
+    private static readonly TimeSpan OutcomeRecordingTime = TimeSpan.FromSeconds(5);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -3091,9 +3100,13 @@ internal sealed class ChannelOutboxWorker(
                 // nothing crossed the wire. An exception provides no such proof.
                 result = new(ChannelSendOutcome.Indeterminate, exception.Message);
             }
-            try { await store.CompleteAsync(item, result, stoppingToken); }
+            // The outcome is known, so a stopping server still records it, for a bounded time: unrecorded, a reply that was
+            // sent, or one that never was, would become "delivery unknown" once its lease ends.
+            using var recording = new CancellationTokenSource();
+            using var bounded = stoppingToken.Register(() => recording.CancelAfter(OutcomeRecordingTime));
+            try { await store.CompleteAsync(item, result, recording.Token); }
             catch (Exception exception) when (
-                exception is NpgsqlException or TimeoutException)
+                exception is NpgsqlException or TimeoutException or OperationCanceledException)
             {
                 // Never redispatch an expired "sending" row: recovery marks it
                 // indeterminate because the frame may already be on the wire.
