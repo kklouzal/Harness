@@ -83,8 +83,7 @@ internal sealed class SubagentStore(
         -- foreign key's cascade from runs).
         CREATE INDEX IF NOT EXISTS subagent_tasks_parent_unreported_idx ON subagent_tasks(parent_conversation_id) WHERE reported_at IS NULL;
         CREATE INDEX IF NOT EXISTS subagent_tasks_parent_run_idx ON subagent_tasks(parent_run_id);
-        -- Tells a conversation's continuation runs (wake deliveries) from the runs that start a turn (harness_team_turn_start,
-        -- memory and skill provenance).
+        -- Tells a conversation's continuation runs (wake deliveries) from the runs that start a turn (memory and skill provenance).
         CREATE INDEX IF NOT EXISTS conversation_wakes_turn_run_idx ON conversation_wakes(delivered_run_id) WHERE delivery_kind='turn';
         """;
 

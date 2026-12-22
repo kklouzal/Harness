@@ -95,7 +95,7 @@ depth class (`SubagentTools.MemberSystemPrompt`).
 | Depth class fixed at creation (below the depth limit then: it keeps `subagent`) | `team_members.delegates`; `HarnessToolCatalog.DelegatingChildTools`; `SubagentTools.MemberSystemPrompt` |
 | Implicit wait: a member's run that ends while its own children are out (or their reports undelivered) reports nothing and waits for all of them | trigger `runs_member_waits_for_children`; `team_waits.on_children`, nullable `tool_execution_id` |
 | An activation stands while every run above it does (a failed, cancelled or stopped ancestor, the root's Stop included, ends the subtree) | `harness_activation_live(run)`: claim, execution authority, reconcile, agent-message and report wakes |
-| Team turn and token use | `harness_team_turn_start(team)` (latest root run not started by a wake), `harness_team_turn_tokens(team)` |
+| Team turn and token use | `harness_team_turn_start(team)` (latest root run not started by Harness itself: a wake batch or a scheduled job's result notice), `harness_team_turn_tokens(team)` |
 | Limits | `subagent_settings.max_depth`, `active_members_per_team`, `messages_per_turn`, `messages_per_activation`, `team_token_budget` |
 
 **Messaging.** `team send` reaches the sender's parent (`parent` or its handle), children (`children` = active ones, or

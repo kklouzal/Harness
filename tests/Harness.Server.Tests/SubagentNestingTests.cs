@@ -403,6 +403,13 @@ public sealed partial class SubagentStoreTests
                 "SELECT content FROM conversation_wakes WHERE kind='subagent' AND source_id=@r", ("r", child.Id)))!, StringComparison.Ordinal);
             var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => f.Create("More work"));
             Assert.Contains("token budget for this turn is used up (51k of 50k tokens)", refused.Message, StringComparison.Ordinal);
+            // Harness opening a turn (here a scheduled job's result notice) continues the turn; only a new one resets the budget.
+            foreach (var (request, used) in new[] { ($"wake:cron-result:{Guid.NewGuid():N}", 51_000L), ("web-turn", 0L) })
+            {
+                await f.Execute("INSERT INTO runs(id,owner_user_id,conversation_id,status,request_id,completed_at) SELECT gen_random_uuid(),owner_user_id,id,'succeeded',@request,clock_timestamp() FROM conversations WHERE id=@conversation",
+                    ("request", request));
+                Assert.Equal(used, await f.Scalar("SELECT harness_team_turn_tokens(@conversation)"));
+            }
         });
     }
 
