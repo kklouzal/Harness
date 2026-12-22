@@ -503,7 +503,7 @@ public sealed class DeploymentConfigurationTests
         Assert.Matches(@"hostPath:\s+path: /srv/harness/workspaces\s+type: Directory\s+name: workspaces\n", renderedHelper);
         Assert.Matches(@"hostPath:\s+path: /srv/harness/workspaces\s+type: Directory\n", Home("PersistentVolume", "harness-workspaces-wk-01"));
         Assert.Matches(@"name: credentials\s+emptyDir:\s+medium: Memory", helper);
-        Assert.Matches(@"image: harness-storage-helper:[0-9a-f]{12}\n", renderedHelper);
+        Assert.Matches(@"image: (ghcr\.io/kklouzal/)?harness-storage-helper:[0-9a-f]{12}\n", renderedHelper);
         Assert.Contains("- storage-helper.yaml", kustomization, StringComparison.Ordinal);
         Assert.Contains("- storage-credentials.yaml", homeKustomization, StringComparison.Ordinal);
         Assert.Contains("- worker-storage.yaml", homeKustomization, StringComparison.Ordinal);
@@ -572,8 +572,8 @@ public sealed class DeploymentConfigurationTests
         Assert.Contains("- execution.yaml", Deploy("kubernetes/base/kustomization.yaml"), StringComparison.Ordinal);
 
         // The image pair the server is told to run is exactly what the admission policy pins (one site.env entry each).
-        Assert.Matches(@"^harness-exec-runtime:[0-9a-f]{12}$", Value("Execution__ExecutionImage"));
-        Assert.Matches(@"^harness-native-worker:[0-9a-f]{12}$", Value("Execution__NativeImage"));
+        Assert.Matches(@"^(ghcr\.io/kklouzal/)?harness-exec-runtime:[0-9a-f]{12}$", Value("Execution__ExecutionImage"));
+        Assert.Matches(@"^(ghcr\.io/kklouzal/)?harness-native-worker:[0-9a-f]{12}$", Value("Execution__NativeImage"));
         Assert.Equal(Value("Execution__ExecutionImage"), PolicyVariable(renderedPolicy, "execImage"));
         Assert.Equal(Value("Execution__NativeImage"), PolicyVariable(renderedPolicy, "nativeImage"));
         Assert.Contains("variables.nativeContainer[0].image == variables.nativeImage", execution, StringComparison.Ordinal);
@@ -693,7 +693,7 @@ public sealed class DeploymentConfigurationTests
         // The web image, running its own configuration.
         var web = Deploy("kubernetes/base/web.yaml");
         Assert.Contains("image: harness-web:", deployment, StringComparison.Ordinal);
-        Assert.Matches(@"image: harness-web:[0-9a-f]{12}\n", Home("Deployment", "harness-companion-proxy"));
+        Assert.Matches(@"image: (ghcr\.io/kklouzal/)?harness-web:[0-9a-f]{12}\n", Home("Deployment", "harness-companion-proxy"));
         Assert.Contains("/etc/nginx/nginx-companion.conf", deployment, StringComparison.Ordinal);
         // Readiness is the plain health port and never depends on the watcher or the server.
         Assert.Matches(@"(?s)readinessProbe:\s+httpGet:\s+path: /healthz\s+port: health", deployment);
@@ -829,7 +829,7 @@ public sealed class DeploymentConfigurationTests
         Assert.DoesNotContain("ApiAccess", cronJob, StringComparison.Ordinal);
         // A mode of the server image.
         Assert.Contains("image: harness-server:", cronJob, StringComparison.Ordinal);
-        Assert.Matches(@"image: harness-server:[0-9a-f]{12}\n", homeCronJob);
+        Assert.Matches(@"image: (ghcr\.io/kklouzal/)?harness-server:[0-9a-f]{12}\n", homeCronJob);
 
         var policy = Kind(rotator, "ValidatingAdmissionPolicy", "harness-root-rotator");
         Assert.Contains("request.userInfo.username == 'system:serviceaccount:harness:harness-root-rotator'", policy, StringComparison.Ordinal);
