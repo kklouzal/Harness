@@ -159,6 +159,9 @@ pub struct App {
     started: Instant,
     trust_document: Mutex<Option<TrustDocument>>,
     trust_refresh_at: Mutex<i64>,
+    /// Held from asking for the trust document to the end of what it changes. Nothing in a document orders it against
+    /// another of the same generation, so this does: an answer that arrives late cannot undo what a newer one changed.
+    trust_turn: tokio::sync::Mutex<()>,
     /// Stop, Resume and a retried save each read and write both the stopped flag and its saved copy.
     stop_transition: Mutex<()>,
     renewal_check_at: Mutex<i64>,
@@ -241,6 +244,7 @@ impl App {
             started: Instant::now(),
             trust_document: Mutex::new(None),
             trust_refresh_at: Mutex::new(0),
+            trust_turn: tokio::sync::Mutex::new(()),
             stop_transition: Mutex::new(()),
             renewal_check_at: Mutex::new(0),
             forced_renewal_retry: Mutex::new((0, 0)),
@@ -610,15 +614,11 @@ impl App {
     }
 
     /// Applies what `welcome` announced (spec 8.6, 18.1).
-    fn on_welcome(self: &Arc<Self>, welcome: &wire::WelcomeFrame) {
+    fn on_welcome(&self, welcome: &wire::WelcomeFrame) {
         let config = self.config.get();
-        if welcome.companion_url != config.companion_url {
-            *self.url_retry_at.lock().expect("url lock") = 0;
-            let this = self.clone();
-            let url = welcome.companion_url.clone();
-            self.runtime.spawn(async move { this.verify_companion_url(&url).await });
-        }
-        if welcome.trust_generation > config.trust_generation {
+        // This session's first pass reads the document, which publishes the same address and generation and is the newer word:
+        // a check of the copy here could end after the address had changed again, and move the device back.
+        if welcome.companion_url != config.companion_url || welcome.trust_generation > config.trust_generation {
             *self.trust_refresh_at.lock().expect("trust lock") = 0;
         }
         // Check at every connect (spec 18.1), unless failed checks are backing off.
@@ -628,16 +628,13 @@ impl App {
     }
 
     /// Verifies the new address with full TLS checks and only then persists it (spec 8.2 step 2).
-    pub async fn verify_companion_url(self: &Arc<Self>, url: &str) {
+    async fn verify_companion_url(&self, url: &str) {
         let config = self.config.get();
         let result: Result<(), Failure> = async {
             let origin = check_origin(url, "https").map_err(|e| Failure::new(codes::SETUP_INVALID, e))?;
-            let (document, _) = machine_trust::fetch(&self.http(), url, &config.instance_id, 0).await?;
-            if document.instance_id != config.instance_id {
-                return Err(Failure::new(codes::WRONG_INSTANCE, "The new address answers for another Harness."));
-            }
+            machine_trust::fetch(&self.http(), url, &config.instance_id, 0).await?;
             let control = control_url_for(&origin);
-            // A second check that finished later must not restart the limit on the first's move.
+            // A Settings import may have brought this address meanwhile, and then it is no new move.
             self.config.update(|c| {
                 if c.companion_url != url {
                     c.companion_url = url.to_string();
@@ -669,6 +666,7 @@ impl App {
 
     /// Fetches the trust document, spools it for the helper and works out what to acknowledge.
     pub async fn refresh_trust(self: &Arc<Self>) {
+        let _turn = self.trust_turn.lock().await;
         let config = self.config.get();
         match machine_trust::fetch(&self.http(), &config.companion_url, &config.instance_id, config.trust_generation).await {
             Ok((document, bytes)) => {
@@ -680,7 +678,6 @@ impl App {
                 let installed = document.highest_step_generation().filter(|g| view.generation.is_some_and(|have| have >= *g));
                 let staged = document.device_ca.staged_generation;
                 let credential_generation = config.credential.as_ref().map(|c| c.device_ca_generation).unwrap_or(0);
-                let new_generation = view.generation.unwrap_or(config.trust_generation).max(config.trust_generation);
                 let active = document.device_ca.active_generation;
                 let move_credential = match (staged, installed) {
                     (Some(g), Some(_)) if g > credential_generation => Some(g),
@@ -691,7 +688,7 @@ impl App {
                     _ => None,
                 };
                 let _ = self.config.update(|c| {
-                    c.trust_generation = new_generation;
+                    c.trust_generation = c.trust_generation.max(view.generation.unwrap_or(0));
                     c.successor_root_acknowledged = installed.or(c.successor_root_acknowledged);
                     if move_credential.is_some() {
                         c.renew_for_device_ca = move_credential;
@@ -704,7 +701,12 @@ impl App {
                 self.send_state(state);
                 self.follow_published_address(&published).await;
             }
-            Err(failure) => self.diag("trust", format!("{}: {}", failure.code, failure.message)),
+            Err(failure) => {
+                self.diag("trust", format!("{}: {}", failure.code, failure.message));
+                // `welcome` may have named what this did not reach, so it does not wait for the hourly refresh.
+                let mut at = self.trust_refresh_at.lock().expect("trust lock");
+                *at = (*at).min(now() + URL_RETRY_SECONDS);
+            }
         }
     }
 
@@ -883,21 +885,14 @@ impl App {
     }
 
     async fn retry_url(self: &Arc<Self>, time: i64) {
-        let pending = self.status.lock().expect("status lock").url_error.clone();
-        let at = *self.url_retry_at.lock().expect("url lock");
-        let Some(text) = pending else { return };
-        if time < at {
+        let _turn = self.trust_turn.lock().await;
+        if self.status.lock().expect("status lock").url_error.is_none() || time < *self.url_retry_at.lock().expect("url lock") {
             return;
         }
         // What is published now, since the name that failed may have been changed since.
         let published = self.trust_document.lock().expect("trust lock").as_ref().map(|d| d.companion_url.clone());
-        match published {
-            Some(url) => self.follow_published_address(&url).await,
-            None => {
-                if let Some((url, _)) = text.split_once(": ") {
-                    self.verify_companion_url(url).await;
-                }
-            }
+        if let Some(url) = published {
+            self.follow_published_address(&url).await;
         }
     }
 

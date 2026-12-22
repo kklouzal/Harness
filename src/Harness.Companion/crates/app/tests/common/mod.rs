@@ -100,6 +100,8 @@ pub struct Script {
     pub announce_url: Option<String>,
     /// Hold the next connection's welcome, after its hello, until this is notified.
     pub hold_welcome: Option<Arc<tokio::sync::Notify>>,
+    /// Hold the next trust document asked of this URL, as it was published then, until this is notified.
+    pub hold_trust: Option<(String, Arc<tokio::sync::Notify>)>,
     /// Published update manifest and payload.
     pub manifest: Option<serde_json::Value>,
     pub payload: Vec<u8>,
@@ -118,6 +120,7 @@ pub struct Observed {
     pub challenge_keys: Vec<String>,
     pub range_requests: Vec<Option<String>>,
     pub manifest_requests: u32,
+    pub trust_held: u32,
     pub connect_client_cert: Vec<bool>,
     pub no_cert_routes_saw_cert: bool,
     pub seen_serials: Vec<String>,
@@ -258,13 +261,8 @@ impl FakeHarness {
     }
 
     pub async fn next_session(&self) -> Session {
-        self.session_within(Duration::from_secs(30)).await.expect("a session within 30 seconds")
-    }
-
-    /// The next session, or None after `within`, for a test that then reports what the device was doing.
-    pub async fn session_within(&self, within: Duration) -> Option<Session> {
         let mut sessions = self.sessions.lock().await;
-        tokio::time::timeout(within, sessions.recv()).await.ok().map(|session| session.expect("sessions channel open"))
+        tokio::time::timeout(Duration::from_secs(30), sessions.recv()).await.expect("a session within 30 seconds").expect("sessions channel open")
     }
 }
 
@@ -321,7 +319,16 @@ async fn route(request: Request<Incoming>, shared: Arc<Shared>, client_cert: boo
         (Method::POST, "/api/companion/enroll") => enroll(request, &shared).await,
         (Method::POST, "/api/companion/certificate-challenges") => challenge(request, &shared).await,
         (Method::POST, "/api/companion/certificate-renewals") => renew(request, &shared).await,
-        (Method::GET, "/api/companion/trust") => trust_document(&shared),
+        (Method::GET, "/api/companion/trust") => {
+            let document = trust_document(&shared);
+            let asked = format!("https://{}", request.headers()["host"].to_str().unwrap());
+            let held = shared.script.lock().unwrap().hold_trust.take_if(|(url, _)| *url == asked);
+            if let Some((_, gate)) = held {
+                shared.observed.lock().unwrap().trust_held += 1;
+                gate.notified().await;
+            }
+            document
+        }
         (Method::GET, "/api/companion/connect") => connect(request, shared, client_cert).await,
         (Method::GET, "/api/companion/updates/manifest") => {
             if !client_cert {

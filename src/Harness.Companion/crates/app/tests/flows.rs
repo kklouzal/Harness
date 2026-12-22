@@ -1226,10 +1226,7 @@ async fn a57a_a_device_that_is_never_idle_still_moves_by_the_limit() {
     assert!(refused.retryable, "the model can wait this out");
 
     app.config.update(|c| c.companion_url_moved_at -= 2 * 3600).unwrap();
-    // Seen once under load and not explained: say what the device was doing.
-    let Some(mut through_new) = harness.session_within(Duration::from_secs(30)).await else {
-        panic!("no session through the moved address within 30 seconds; the device's diagnostics:\n{}", app.diagnostics_text());
-    };
+    let mut through_new = harness.next_session().await;
     passes.abort();
     assert_eq!(through_new.hello.companion_url, moved);
     let ack = through_new.device_state(|s| s.companion_url_ack.is_some()).await;
@@ -1240,6 +1237,79 @@ async fn a57a_a_device_that_is_never_idle_still_moves_by_the_limit() {
     assert_eq!(ended["state"], "cancelled");
     assert!(ended["reason"].as_str().unwrap().contains("connection to Harness was lost"), "{ended}");
     through_new.call_ok("process.start", sh("true"), None).await;
+    app.begin_exit();
+}
+
+/// Harness answered a check before the address changed, and the answer came after a later check had already followed the change:
+/// what it said is old, and must not move the device back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a57a_a_late_answer_cannot_undo_a_newer_address() {
+    let harness = FakeHarness::start().await;
+    let moved = harness.second_listener().await;
+    let (_bed, _fake, app, mut session) = connected(&harness).await;
+    let _job = start_long_job(&mut session).await;
+    let original = app.config.get().companion_url;
+    let answer = std::sync::Arc::new(tokio::sync::Notify::new());
+    harness.script(|s| s.hold_trust = Some((original, answer.clone())));
+    let refresh = |app: &std::sync::Arc<harness_companion::app::App>| {
+        let app = app.clone();
+        tokio::spawn(async move { app.refresh_trust().await })
+    };
+    // The session's own first pass may be the one held here, which is the same case.
+    let earlier = refresh(&app);
+    wait_for("the earlier check's answer to be under way", || harness.observed(|o| o.trust_held) == 1).await;
+
+    let document = published_address(&harness, &moved);
+    harness.script(|s| s.trust_document = Some(document));
+    let mut later = refresh(&app);
+    // Long enough for the later check to finish, if it does not wait for the earlier one.
+    let _ = tokio::time::timeout(Duration::from_secs(1), &mut later).await;
+    answer.notify_one();
+    earlier.await.unwrap();
+    if !later.is_finished() {
+        later.await.unwrap();
+    }
+    app.refresh_trust().await;
+    assert_eq!(app.config.get().companion_url, moved);
+    let moves = app.diagnostics_text().matches("hostname moved to").count();
+    assert_eq!(moves, 1, "the late answer moved the device back in between:\n{}", app.diagnostics_text());
+    app.begin_exit();
+}
+
+/// `welcome` names an address, and it changes again before the device has checked that one. The document its session then reads
+/// is the newer word, however long the address in `welcome` takes to answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a57a_the_address_in_welcome_cannot_undo_a_newer_document() {
+    let harness = FakeHarness::start().await;
+    let (named_by_welcome, newest) = (harness.second_listener().await, harness.second_listener().await);
+    let (_bed, _fake, app, session) = connected(&harness).await;
+    let welcome = std::sync::Arc::new(tokio::sync::Notify::new());
+    harness.script(|s| s.hold_welcome = Some(welcome.clone()));
+    let hellos = harness.observed(|o| o.seen_serials.len());
+    drop(session);
+    wait_for("the next hello", || harness.observed(|o| o.seen_serials.len()) > hellos).await;
+
+    let answer = std::sync::Arc::new(tokio::sync::Notify::new());
+    let document = published_address(&harness, &newest);
+    harness.script(|s| {
+        s.announce_url = Some(named_by_welcome.clone());
+        s.trust_document = Some(document);
+        s.hold_trust = Some((named_by_welcome.clone(), answer.clone()));
+    });
+    welcome.notify_one();
+    let announced = harness.next_session().await;
+    harness.script(|s| s.announce_url = None);
+    // Time for a check of the welcome's address to be asked, if one is made; it must not outlive this session.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(announced);
+    let through_newest = harness.next_session().await;
+    assert_eq!(through_newest.hello.companion_url, newest);
+    answer.notify_one();
+    // Time for a check of the older address to finish, if one is waiting for that answer.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(app.config.get().companion_url, newest);
+    let events = app.diagnostics_text();
+    assert!(!events.contains(&format!("moved to {named_by_welcome}")), "a check of the older address moved the device:\n{events}");
     app.begin_exit();
 }
 
@@ -1264,15 +1334,7 @@ async fn a57a_an_address_changed_back_ends_the_warning_about_it() {
 
     let document = published_address(&harness, &original);
     harness.script(|s| s.trust_document = Some(document));
-    // The session's own first pass may still be checking the old answer, and a later check clears what it leaves.
-    let until = Instant::now() + Duration::from_secs(30);
-    loop {
-        app.refresh_trust().await;
-        if app.settings_snapshot().last_error.is_none() || Instant::now() > until {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    app.refresh_trust().await;
     assert_eq!(app.settings_snapshot().last_error, None);
     let cleared = session.device_state(|s| s.companion_url_ack.is_some()).await;
     assert_eq!(cleared.companion_url_ack.as_deref(), Some(original.as_str()));
