@@ -1177,6 +1177,8 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
                 WHEN m.role='user' AND EXISTS(SELECT 1 FROM conversation_wakes wake
                     WHERE wake.delivered_run_id=m.run_id AND wake.delivery_kind='turn') THEN 'internal_continuation'
                 WHEN m.role='user' AND EXISTS(SELECT 1 FROM cron_job_runs scheduled WHERE scheduled.run_id=m.run_id) THEN 'scheduled_request'
+                WHEN m.role='user' AND EXISTS(SELECT 1 FROM runs notice WHERE notice.id=m.run_id
+                    AND notice.request_id LIKE 'wake:%') THEN 'internal_continuation'
                 WHEN m.role='user' THEN 'user_request'
                 WHEN child.id IS NOT NULL THEN 'delegated_assistant_report'
                 ELSE 'assistant_report' END,

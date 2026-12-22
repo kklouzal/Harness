@@ -236,4 +236,39 @@ public sealed class SkillOutcomePostgreSqlTests
         Assert.Equal(0, await outcomes.AddAliasesAsync(scene.Owner, skill, ["another"]));
         Assert.Equal(SkillOutcomeStore.MaximumAliases, (int)await scene.CountAsync("SELECT count(*) FROM skill_aliases WHERE skill_id=@skill", ("skill", skill)));
     }
+    // A lookup returns the whole procedure, so its stored result is longer than the projection the matcher reads of a call.
+    // Only the user's own next message corrects a use: a turn Harness opened in between says nothing about the method.
+    [PostgreSqlFact]
+    public async Task ALookupOfALongSkillIsAUseAndOnlyTheUsersOwnMessageCorrectsIt()
+    {
+        await using var scene = await SceneAsync("skill-lookup-use");
+        var now = DateTimeOffset.UtcNow;
+        var source = await scene.RunAsync(await scene.ConversationAsync(), "Measure the spectrum bars.", now.AddDays(-3), Procedure());
+        var skill = await LearnedAsync(scene, "active", source.Tools, now.AddDays(-3));
+        var stored = new StoredSkill(skill, 1, new string('0', 64), Measure, SkillContract.Render(Measure) + new string('x', 4000), "evidence_reviewed");
+        async Task<Guid> LookedUpAsync(Guid conversation, DateTimeOffset at)
+        {
+            var run = await scene.RunAsync(conversation, "Measure the bars.", at,
+                [(SkillLookupTool.Name, """{"query":"element bounds"}""", "succeeded"), .. Procedure()]);
+            await ExecuteAsync(scene.Cs, "UPDATE tool_executions SET provider_result_content=@result WHERE id=@id",
+                ("result", SkillLookupTool.Result("matched", [stored])), ("id", run.Tools[0]));
+            return run.Run;
+        }
+        var continued = await scene.ConversationAsync();
+        var clean = await LookedUpAsync(continued, now.AddHours(-5));
+        var wake = await scene.RunAsync(continued, "Do not start another job; always read its output instead.", now.AddHours(-4));
+        await ExecuteAsync(scene.Cs, "UPDATE runs SET request_id='wake:cron-result:' || id WHERE id=@run", ("run", wake.Run));
+        await scene.RunAsync(continued, "Thanks, that is all.", now.AddHours(-3));
+        var answered = await scene.ConversationAsync();
+        var corrected = await LookedUpAsync(answered, now.AddHours(-2));
+        await scene.RunAsync(answered, "No, never use offsetWidth for that.", now.AddHours(-1));
+
+        await Pass(scene).RunOwnerAsync(scene.Owner, CancellationToken.None);
+
+        foreach (var (run, triage) in new[] { (clean, "clean"), (corrected, "learnable") })
+            Assert.Equal("lookup:" + triage, await ScalarAsync<string>(scene.Cs,
+                "SELECT trigger || ':' || triage FROM skill_uses WHERE skill_id=@skill AND run_id=@run", ("skill", skill), ("run", run)));
+        Assert.Equal(0L, await scene.CountAsync("SELECT count(*) FROM skill_observations WHERE skill_id=@skill AND kind='missed'", ("skill", skill)));
+    }
+
 }

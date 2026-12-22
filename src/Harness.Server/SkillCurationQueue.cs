@@ -121,7 +121,7 @@ internal sealed class SkillCurationQueue(string connectionString, SkillOutcomeSt
     private async Task<IReadOnlyList<Learnable>> LearnableAsync(Guid owner, CancellationToken cancellationToken)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken);
-        await using var command = new NpgsqlCommand("""
+        await using var command = new NpgsqlCommand($"""
             WITH items AS (
                 SELECT u.skill_id,u.id AS use_id,u.run_id,q.reason,q.enqueued_at AS at FROM skill_usage_reviews q JOIN skill_uses u ON u.id=q.use_id
                 WHERE q.owner_user_id=@owner AND q.status='queued' AND u.run_id IS NOT NULL
@@ -132,9 +132,7 @@ internal sealed class SkillCurationQueue(string connectionString, SkillOutcomeSt
                   AND NOT EXISTS(SELECT 1 FROM skill_learning_jobs j JOIN runs jr ON jr.execution_scope_id=j.scope_id AND jr.id=o.run_id
                       WHERE j.state->'Usage'->>'SkillId'=o.skill_id::text AND j.state->'Usage'->'Runs' @> jsonb_build_array(o.run_id::text)))
             SELECT i.skill_id,s.active_revision,i.use_id,i.run_id,r.execution_scope_id,i.reason,i.at,
-                (SELECT m.id FROM messages m JOIN runs nr ON nr.id=m.run_id
-                    WHERE m.conversation_id=r.conversation_id AND m.role='user' AND nr.created_at>r.created_at
-                    ORDER BY nr.created_at,m.run_sequence LIMIT 1)
+                {SkillMatchPass.NextUserMessageSql("message.id")}
             FROM items i JOIN skills s ON s.id=i.skill_id AND s.owner_user_id=@owner AND s.origin='learned' AND s.status IN ('active','shadow')
                 AND s.active_revision IS NOT NULL
             JOIN runs r ON r.id=i.run_id AND r.owner_user_id=@owner
