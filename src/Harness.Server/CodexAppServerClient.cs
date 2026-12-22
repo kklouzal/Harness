@@ -1514,7 +1514,6 @@ internal sealed class CodexAppServerRemoteException : CodexAppServerProtocolExce
     private static string BoundMessage(long code, string message)
     {
         var prefix = $"Codex app-server returned error {code}: ";
-        var available = Math.Max(0, CodexAppServerClient.MaxErrorLength - prefix.Length);
-        return prefix + (message.Length <= available ? message : message[..available]);
+        return prefix + TextBounds.Truncate(message, Math.Max(0, CodexAppServerClient.MaxErrorLength - prefix.Length));
     }
 }

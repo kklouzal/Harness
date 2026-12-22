@@ -294,7 +294,7 @@ public sealed class ToolAdvertisingTests
             Func<string, ValueTask>? onReasoningDelta = null, CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested(); Execution = execution;
-            return Task.FromResult(new CodexAppServerResult("thread", "turn", "completed", "Ready", "", []));
+            return Task.FromResult(new CodexAppServerResult("thread", "turn", "completed", "Ready", ""));
         }
     }
 }
