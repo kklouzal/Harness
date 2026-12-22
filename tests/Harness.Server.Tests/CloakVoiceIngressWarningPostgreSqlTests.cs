@@ -1,6 +1,10 @@
 using System.Collections;
+using System.Diagnostics;
+using System.Net;
+using System.Net.Http.Json;
 using System.Reflection;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using Xunit;
 
@@ -30,14 +34,15 @@ public sealed partial class ChannelManagementPostgreSqlTests
         private readonly IDictionary _running;
         private readonly Guid _account;
 
-        internal VoiceIngressObservationRegistration(CloakRuntimeHost host, ChannelAccountContext account)
+        internal VoiceIngressObservationRegistration(CloakRuntimeHost host, ChannelAccountContext account,
+            CloakBridgeProcess? process = null)
         {
             var type = typeof(CloakRuntimeHost);
             var field = Assert.IsAssignableFrom<FieldInfo>(type.GetField("_running", BindingFlags.Instance | BindingFlags.NonPublic));
             _running = Assert.IsAssignableFrom<IDictionary>(field.GetValue(host));
             var record = Assert.IsAssignableFrom<Type>(type.GetNestedType("RunningAccount", BindingFlags.NonPublic));
             var value = Activator.CreateInstance(record, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
-                binder: null, args: [account.Id, 1L, null, account, true, false], culture: null);
+                binder: null, args: [account.Id, 1L, process, account, true, false], culture: null);
             Assert.NotNull(value);
             _account = account.Id;
             _running.Add(_account, value);
@@ -49,6 +54,42 @@ public sealed partial class ChannelManagementPostgreSqlTests
     /// <summary>One of ChannelManagementPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
     public sealed class CloakVoiceIngressWarningPostgreSqlCases
     {
+        [PostgreSqlFact]
+        public async Task AnAccountWhoseCleanupIsUnconfirmedDoesNotHoldUpTheOthers()
+        {
+            await WithVoiceNameFixtureAsync(async fixture =>
+            {
+                await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!);
+                await connection.OpenAsync();
+                var account = await UseCloakContextAccountAsync(connection, fixture.AccountId);
+                // A connection removed from the desired set whose adapter ended without its supervisor's proof.
+                using var response = await fixture.Client.PostAsJsonAsync("/api/channel-accounts", new
+                {
+                    name = "Held cleanup",
+                    type = TestChannelPlugin.Type,
+                    configuration = new { endpoint = "https://channels.example/api/" }
+                });
+                Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+                var held = account with { Id = (await Json(response)).GetProperty("id").GetGuid() };
+                var root = Directory.CreateTempSubdirectory("harness-cloak-held-").FullName;
+                using var proof = new CloakSettlementFile(root);
+                proof.Initialize();
+                using var process = Process.Start(new ProcessStartInfo("true"))!;
+                await process.WaitForExitAsync();
+                var host = fixture.Services.GetRequiredService<CloakRuntimeHost>();
+                using var registration = new VoiceIngressObservationRegistration(host, held,
+                    new CloakBridgeProcess(process, root, _ => Task.CompletedTask, NullLogger.Instance, proof, new MediaMemoryGate()));
+                try
+                {
+                    await host.SynchronizeAsync(default);
+                    Assert.Contains("cleanup is unconfirmed", (await ReadVoiceRuntimeObservationAsync(connection, held.Id)).Warning);
+                    // The other account's start was still attempted; this process cannot launch an adapter and says so.
+                    Assert.NotNull((await ReadVoiceRuntimeObservationAsync(connection, account.Id)).Warning);
+                }
+                finally { Directory.Delete(root, recursive: true); }
+            });
+        }
+
         [PostgreSqlFact]
         public async Task SuccessfulVoiceIngressPersistsOnlyWarningClearAndRetriesAFailedClear()
         {

@@ -991,13 +991,24 @@ internal sealed class CloakBridgeLauncher(
             }, timeout.Token);
         try
         {
-            return await ready.Task.WaitAsync(timeout.Token);
+            return await WaitForVerdictAsync(ready.Task, process.OutputEnded, timeout.Token);
         }
         catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested)
         {
             throw new ChannelAuthenticationUnavailableException(
                 "Cloak authentication timed out.", exception);
         }
+    }
+
+    // A bridge that has stopped reports no verdict later, so its end is an answer too, not a wait for the deadline.
+    // Its last line is handled before its output ends, so a verdict it did give is always seen first.
+    internal static async Task<CloakBridgeIdentity> WaitForVerdictAsync(Task<CloakBridgeIdentity> verdict, Task outputEnded,
+        CancellationToken cancellationToken)
+    {
+        await Task.WhenAny(verdict, outputEnded).WaitAsync(cancellationToken);
+        if (!verdict.IsCompleted)
+            throw new ChannelAuthenticationUnavailableException("The Cloak bridge stopped before it could verify the bot token.");
+        return await verdict;
     }
 
     public async Task<CloakBridgeProcess> StartAsync(
@@ -1182,6 +1193,7 @@ internal sealed class CloakBridgeLauncher(
         value.TryGetProperty("category", out var category)
         && category.ValueKind == JsonValueKind.String
         && category.GetString() is "credentials_rejected" or "sdk_outdated" or "unavailable" or "keystore_persistence_failed"
+            or "media_cleanup_failed"
             ? category.GetString()
             : null;
 
@@ -1265,6 +1277,9 @@ internal sealed partial class CloakBridgeProcess(
 
     internal Task WaitSupervisorReadyAsync(CancellationToken cancellationToken) => settlement.WaitReadyAsync(process, cancellationToken);
     internal bool ProcessSettlementConfirmed => settlement.SettlementConfirmed;
+
+    /// <summary>Completes when the bridge can report nothing more: its output has ended and every line of it was handled.</summary>
+    internal Task OutputEnded => _reader ?? throw new InvalidOperationException("The Cloak bridge's output is not being read yet.");
 
     internal void StartReading()
     {
@@ -2309,28 +2324,45 @@ internal sealed partial class CloakBridgeProcess(
 
     internal async Task WriteAsync(object value, CancellationToken cancellationToken, Action? beforeWrite = null)
     {
-        using var operation = EnterOperation(cancellationToken);
-        cancellationToken = operation.Token;
-        var json = JsonSerializer.Serialize(value);
-        if (Encoding.UTF8.GetByteCount(json) > MaxLineCharacters)
-            throw new ChannelProtocolException("Cloak bridge command exceeded its size limit.");
-        await _writeLock.WaitAsync(cancellationToken);
+        var operation = EnterOperation(cancellationToken);
+        Task? line = null;
         try
         {
-            lock (_gate)
+            var json = JsonSerializer.Serialize(value);
+            if (Encoding.UTF8.GetByteCount(json) > MaxLineCharacters)
+                throw new ChannelProtocolException("Cloak bridge command exceeded its size limit.");
+            await _writeLock.WaitAsync(operation.Token);
+            try
             {
-                if (_disposed || process.HasExited)
-                    throw new ChannelAuthenticationUnavailableException(
-                        "The Cloak adapter bridge is not running.");
-                cancellationToken.ThrowIfCancellationRequested();
-                beforeWrite?.Invoke();
+                lock (_gate)
+                {
+                    if (_disposed || process.HasExited)
+                        throw new ChannelAuthenticationUnavailableException(
+                            "The Cloak adapter bridge is not running.");
+                    operation.Token.ThrowIfCancellationRequested();
+                    beforeWrite?.Invoke();
+                }
+                line = FinishLineAsync(json, operation);
             }
-            await process.StandardInput.WriteLineAsync(json.AsMemory(), cancellationToken);
-            await process.StandardInput.FlushAsync(cancellationToken);
+            finally { if (line is null) _writeLock.Release(); }
+        }
+        finally { if (line is null) operation.Dispose(); }
+        await line.WaitAsync(cancellationToken);
+    }
+
+    // Owns the write lock and the operation until the line is out or the process has ended. A caller that is cancelled
+    // stops waiting, never the line: half a line would run into the next command, and the bridge ends on malformed JSON.
+    private async Task FinishLineAsync(string json, Operation operation)
+    {
+        try
+        {
+            await process.StandardInput.WriteLineAsync(json.AsMemory(), CancellationToken.None);
+            await process.StandardInput.FlushAsync(CancellationToken.None);
         }
         finally
         {
             _writeLock.Release();
+            operation.Dispose();
         }
     }
 

@@ -46,6 +46,92 @@ public sealed partial class ChannelManagementPostgreSqlTests
     /// <summary>One of ChannelManagementPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
     public sealed class ChannelVoiceIngressContextPostgreSqlCases
     {
+        [PostgreSqlFact]
+        public async Task AnUtteranceWhoseFailureCannotBeStoredDoesNotEndTheWorker()
+        {
+            await WithVoiceNameFixtureAsync(async fixture =>
+            {
+                var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+                await using var connection = new NpgsqlConnection(connectionString);
+                await connection.OpenAsync();
+                var account = await UseCloakContextAccountAsync(connection, fixture.AccountId);
+                var root = Directory.CreateTempSubdirectory("harness-voice-outage-").FullName;
+                // Admission reads its authority from a database that is away, and the runtime warning cannot be written either.
+                var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["ConnectionStrings:Postgres"] = "Host=127.0.0.1;Port=1;Username=none;Database=none;Timeout=2;Pooling=false",
+                    ["Channels:Cloak:MediaRootPath"] = root
+                }).Build();
+                var settings = new CloakAdapterSettings(configuration);
+                var spools = new CloakSpoolOwnership(settings);
+                var queue = new ChannelVoiceIngressQueue(settings, spools);
+                using var contexts = new ChannelVoiceContextStore(configuration);
+                var now = DateTime.UtcNow;
+                var sessionId = Guid.NewGuid();
+                contexts.Observe(account, 1, sessionId, new("connected", "voice-name-scope", "voice-outage", now,
+                    [new("speaker", false, false, false, false, false)],
+                    MediaReady: true, MediaState: "duplexReady", CanListen: true, CanSpeak: true));
+                var host = fixture.Services.GetRequiredService<CloakRuntimeHost>();
+                using var registration = new VoiceIngressObservationRegistration(host, account);
+                await CloakRuntimeHost.WriteStatusAsync(connectionString, account, "ready", "test-bot", "Test Bot", null, default);
+                var trigger = $"reject_warning_{Guid.NewGuid():N}";
+                await using (var install = new NpgsqlCommand($"""
+                    CREATE FUNCTION "{trigger}"() RETURNS trigger LANGUAGE plpgsql AS $body$
+                    BEGIN RAISE EXCEPTION 'Injected voice warning persistence failure'; END;
+                    $body$;
+                    CREATE TRIGGER "{trigger}" BEFORE UPDATE ON channel_account_runtime
+                    FOR EACH ROW WHEN (NEW.account_id='{account.Id:D}'::uuid) EXECUTE FUNCTION "{trigger}"();
+                    """, connection))
+                    await install.ExecuteNonQueryAsync();
+                var readiness = new DatabaseInitializationReadiness();
+                readiness.MarkReady();
+                var adapter = new HeldVoiceContextSpeechAdapter("Never transcribed.");
+                using var worker = new ChannelVoiceIngressWorker(queue,
+                    new ProviderSpeechService(new VoiceContextSpeechRegistry(new(Guid.NewGuid(), account.StateNamespace, "Voice outage STT",
+                        adapter.Descriptor.Type, null, "fixture", TimeSpan.FromSeconds(20), true, 0)), new ProviderAdapterCatalog([adapter])),
+                    host, fixture.Services.GetRequiredService<ChannelInboxStore>(), contexts,
+                    new ChannelVoiceContextAuthorization(configuration), readiness,
+                    NullLogger<ChannelVoiceIngressWorker>.Instance, configuration: configuration);
+                try
+                {
+                    var directory = Directory.CreateDirectory(Path.Combine(root, account.Id.ToString("N"))).FullName;
+                    async Task<string> EnqueueAsync()
+                    {
+                        var path = Path.Combine(directory, $"{Guid.NewGuid():D}.wav");
+                        await File.WriteAllBytesAsync(path, WaveAudioValidationTests.Wave());
+                        var key = $"voice:{Guid.NewGuid():D}";
+                        var utterance = new CloakVoiceUtterance(key, key, "voice-name-scope", "voice-outage", "speaker", "Speaker",
+                            path, "audio/wav", now, sessionId, now.AddMilliseconds(-250), now);
+                        Assert.True(contexts.TryCapture(account, utterance, out var token));
+                        Assert.True(queue.TryEnqueue(account, utterance, token));
+                        return path;
+                    }
+                    async Task ConsumedAsync(string path)
+                    {
+                        for (var attempt = 0; attempt < 200 && File.Exists(path) && !worker.ExecuteTask!.IsCompleted; attempt++)
+                            await Task.Delay(50);
+                        Assert.False(File.Exists(path));
+                    }
+                    await worker.StartAsync(default);
+                    await ConsumedAsync(await EnqueueAsync());
+                    // The queue stays open: the next utterance is taken too.
+                    await ConsumedAsync(await EnqueueAsync());
+                    Assert.False(worker.ExecuteTask!.IsCompleted);
+                    Assert.Equal(0, adapter.CallCount);
+                }
+                finally
+                {
+                    await worker.StopAsync(default);
+                    await using var cleanup = new NpgsqlCommand($"""
+                        DROP TRIGGER "{trigger}" ON channel_account_runtime;
+                        DROP FUNCTION "{trigger}"();
+                        """, connection);
+                    await cleanup.ExecuteNonQueryAsync();
+                    Directory.Delete(root, recursive: true);
+                }
+            });
+        }
+
         [PostgreSqlTheory]
         [InlineData("context_only")]
         [InlineData("allowed")]

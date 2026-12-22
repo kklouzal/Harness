@@ -11,7 +11,7 @@ python -I -u bridge.py
 ```
 
 The protocol is UTF-8 JSON Lines over redirected standard input and output.
-The first input is `{"type":"configure","host":"192.168.251.183","port":6053,"encryptionKey":"…"}`.
+The first input is `{"type":"configure","host":"192.168.1.50","port":6053,"encryptionKey":"…"}`.
 `encryptionKey` is a canonical base64-encoded 32-byte Noise key and is never included
 in output. The parent authorizes the endpoint before launching the adapter.
 `continuousListening` is an optional boolean and defaults to `false`.
