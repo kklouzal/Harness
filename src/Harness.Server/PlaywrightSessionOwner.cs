@@ -141,9 +141,7 @@ internal sealed class PlaywrightSessionOwner : IAsyncDisposable
             _process.StartInfo = ExecSandbox.BuildPlaywrightOwnerStartInfo(workspace, session, path,
                 purpose == OwnedBrowserPurpose.MaintenanceClient);
             ExecTool.ApplyEnvironment(_process.StartInfo, workspace);
-            _proof.Starting();
-            try { started = _process.Start(); }
-            finally { _proof.Started(started); }
+            started = _proof.Start();
             if (!started) throw new IOException("Native browser owner could not be started.");
         }
         catch (Exception primaryFailure)

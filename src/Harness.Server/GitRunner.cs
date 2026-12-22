@@ -247,10 +247,7 @@ internal static class GitRunner
         using var timeoutSource = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds));
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutSource.Token);
         cancellationToken.ThrowIfCancellationRequested();
-        owner.Starting();
-        var started = process.Start();
-        owner.Started(started);
-        if (!started)
+        if (!owner.Start())
             return new("execution_failed", null, [], [], false, false, stopwatch.ElapsedMilliseconds,
                 "Git process could not be started.", true);
         var processGroupId = process.Id;
