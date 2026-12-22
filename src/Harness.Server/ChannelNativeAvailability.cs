@@ -124,16 +124,15 @@ internal static class ChannelNativeAvailability
         }
         const string selector = "native_scope_id IS NOT DISTINCT FROM @scope AND native_conversation_id=@conversation AND native_thread_id IS NOT DISTINCT FROM @thread AND enabled";
         await LockBindingsAsync(connection, transaction, owner, account, selector, scope, conversation, thread, token);
-        var metadata = reason != "view_permission_missing";
         var parentPresent = reason != "conversation_unavailable";
         var typeCertified = available || reason is "subconversation_unavailable" or "conversation_type_mismatch";
         var threadCertified = thread is not null && (available || reason == "subconversation_unavailable");
         await using var command = new NpgsqlCommand($"""
             UPDATE channel_bindings SET
-                native_scope_available=CASE WHEN @metadata AND (native_scope_observed_at IS NULL OR native_scope_observed_at<@observed) THEN TRUE ELSE native_scope_available END,
-                native_scope_observed_at=CASE WHEN @metadata AND (native_scope_observed_at IS NULL OR native_scope_observed_at<@observed) THEN @observed ELSE native_scope_observed_at END,
-                native_conversation_available=CASE WHEN @metadata AND (native_conversation_observed_at IS NULL OR native_conversation_observed_at<@observed) THEN @parent_present ELSE native_conversation_available END,
-                native_conversation_observed_at=CASE WHEN @metadata AND (native_conversation_observed_at IS NULL OR native_conversation_observed_at<@observed) THEN @observed ELSE native_conversation_observed_at END,
+                native_scope_available=CASE WHEN native_scope_observed_at IS NULL OR native_scope_observed_at<@observed THEN TRUE ELSE native_scope_available END,
+                native_scope_observed_at=CASE WHEN native_scope_observed_at IS NULL OR native_scope_observed_at<@observed THEN @observed ELSE native_scope_observed_at END,
+                native_conversation_available=CASE WHEN native_conversation_observed_at IS NULL OR native_conversation_observed_at<@observed THEN @parent_present ELSE native_conversation_available END,
+                native_conversation_observed_at=CASE WHEN native_conversation_observed_at IS NULL OR native_conversation_observed_at<@observed THEN @observed ELSE native_conversation_observed_at END,
                 native_subconversation_available=CASE WHEN @thread_certified AND (native_subconversation_observed_at IS NULL OR native_subconversation_observed_at<@observed) THEN @available ELSE native_subconversation_available END,
                 native_subconversation_observed_at=CASE WHEN @thread_certified AND (native_subconversation_observed_at IS NULL OR native_subconversation_observed_at<@observed) THEN @observed ELSE native_subconversation_observed_at END,
                 native_type_matches=CASE WHEN @type_certified AND (native_type_observed_at IS NULL OR native_type_observed_at<@observed) THEN @type_matches ELSE native_type_matches END,
@@ -142,7 +141,6 @@ internal static class ChannelNativeAvailability
             WHERE owner_user_id=@owner AND account_id=@account AND {selector};
             """, connection, transaction);
         AddAddress(command, owner, account, scope, conversation, thread, observedAt);
-        command.Parameters.AddWithValue("metadata", metadata);
         command.Parameters.AddWithValue("parent_present", parentPresent);
         command.Parameters.AddWithValue("type_certified", typeCertified);
         command.Parameters.AddWithValue("thread_certified", threadCertified);

@@ -422,6 +422,24 @@ public sealed partial class ChannelTransportPostgreSqlTests
         await command.ExecuteNonQueryAsync();
     }
 
+    // A reply to the event, still to be presented, without finishing the event.
+    private static async Task EnqueueResponseAsync(string connectionString, Guid eventId, string content)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO channel_outbox (
+                id, owner_user_id, account_id, source_event_id, conversation_kind, native_scope_id, native_conversation_id,
+                native_thread_id, native_target_user_id, native_group_id, content, presentation_pending)
+            SELECT gen_random_uuid(), owner_user_id, account_id, id, conversation_kind, native_scope_id, native_conversation_id,
+                   native_thread_id, CASE WHEN conversation_kind='direct' THEN native_user_id END, native_group_id, @content, TRUE
+            FROM channel_inbound_events WHERE id=@event;
+            """, connection);
+        command.Parameters.AddWithValue("event", eventId);
+        command.Parameters.AddWithValue("content", content);
+        Assert.Equal(1, await command.ExecuteNonQueryAsync());
+    }
+
     private static async Task<bool> IsNullAsync(
         string connectionString,
         string sql,
@@ -2692,8 +2710,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.Equal(2, await ScalarAsync<int>(connectionString,
                     "SELECT count(*)::integer FROM runs WHERE conversation_id=@id", conversation.Id));
 
-                await outbox.EnqueueResponseAsync(owner.Id, deniedId,
-                    "early rejection race probe", CancellationToken.None);
+                await EnqueueResponseAsync(connectionString, deniedId, "early rejection race probe");
                 var racedDelivery = Require(await outbox.ClaimAsync(CancellationToken.None));
                 await outbox.ApplyRejectionAsync(account, racedDelivery.Id, -9,
                     "Cloak rejected the send.", "exact", CancellationToken.None);
@@ -2723,8 +2740,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     CancellationToken.None);
                 var noAuthEventId = await ScalarAsync<Guid>(connectionString,
                     "SELECT id FROM channel_inbound_events WHERE account_id=@id", noAuthAccountId);
-                await outbox.EnqueueResponseAsync(owner.Id, noAuthEventId,
-                    "provider-neutral response", CancellationToken.None);
+                await EnqueueResponseAsync(connectionString, noAuthEventId, "provider-neutral response");
                 var noAuthDelivery = Require(await outbox.ClaimAsync(CancellationToken.None));
                 Assert.Equal(noAuthAccountId, noAuthDelivery.AccountId);
                 Assert.Null(noAuthDelivery.Delivery.Address.ScopeId);

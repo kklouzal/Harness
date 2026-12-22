@@ -314,8 +314,7 @@ internal static class ChannelNativeAvailabilitySchema
         CREATE TRIGGER channel_native_child_fact_projection AFTER INSERT OR UPDATE ON channel_native_child_facts
             FOR EACH ROW EXECUTE FUNCTION harness_refresh_native_child_projection();
         -- A scope fact describes the connection, so it projects onto every owner's bindings there.
-        -- Each owner's bindings are visible only in that owner's transaction: the fact writer
-        -- (ChannelNativeAvailability.ApplyScopePermissionObservationAsync) visits each owner.
+        -- Its writer (harness_record_native_scope_permission) runs without an owner, so this update reaches them all.
         CREATE OR REPLACE FUNCTION harness_refresh_native_scope_projection() RETURNS trigger LANGUAGE plpgsql AS $scope$
         BEGIN
             UPDATE channel_bindings SET native_type_matches=native_type_matches

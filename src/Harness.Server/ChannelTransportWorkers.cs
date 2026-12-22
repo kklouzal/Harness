@@ -1779,41 +1779,6 @@ internal sealed class ChannelOutboxStore(
     private readonly string _presentationSelectSql = BuildPresentationSelectSql(turnChanges);
     private readonly OwnerRotation _rotation = new();
 
-    internal async Task EnqueueResponseAsync(
-        Guid ownerUserId,
-        Guid eventId,
-        string content,
-        CancellationToken cancellationToken)
-    {
-        const string sql = """
-            INSERT INTO channel_outbox (
-                id, owner_user_id, account_id, source_event_id, conversation_kind,
-                native_scope_id, native_conversation_id, native_thread_id,
-                native_target_user_id, native_group_id, content,
-                presentation_pending)
-            SELECT gen_random_uuid(), owner_user_id, account_id, id, conversation_kind,
-                   native_scope_id, native_conversation_id, native_thread_id,
-                   CASE WHEN conversation_kind='direct' THEN native_user_id ELSE NULL END,
-                   native_group_id, @content, true
-            FROM channel_inbound_events WHERE id=@event_id AND owner_user_id=@owner
-            ON CONFLICT DO NOTHING;
-            """;
-        int inserted;
-        await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken))
-        {
-            await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
-            command.Parameters.AddWithValue("event_id", eventId);
-            command.Parameters.AddWithValue("owner", ownerUserId);
-            command.Parameters.AddWithValue("content", content);
-            inserted = await command.ExecuteNonQueryAsync(cancellationToken);
-        }
-        if (inserted == 1)
-        {
-            wakeSignal.Signal();
-            activityWakeSignal.Signal();
-        }
-    }
-
     // Assistant-message rows are inserted atomically by the database trigger.
     // This reconciliation adds the response that has no source message (a
     // terminal failure notice). The claim that follows it prepares and sends both.
@@ -2403,7 +2368,7 @@ internal sealed class ChannelOutboxStore(
     // release do; a statement that locks one row, or skips locked rows (the claim's candidate), waits on no second
     // row. So two of them cannot each hold a row the other waits for. The voice
     // outbox follows the same order (ChannelVoiceOutboxStore.RecoverSql).
-    internal const string ExpireSql = """
+    internal const string ExpireSql = $"""
         WITH locked AS MATERIALIZED (
             SELECT id FROM channel_outbox
             WHERE owner_user_id=@owner
