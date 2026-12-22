@@ -548,7 +548,7 @@ internal sealed class GoalLedgerObserver(
             // The durable drain retries storage outages with backoff. Do not
             // turn a transient database failure into a held interpretation failure.
             if (runId == Guid.Empty && executionScopeId is not null
-                && exception is (Npgsql.NpgsqlException { IsTransient: true } or TimeoutException)) throw;
+                && DatabaseFailure.IsTransient(exception)) throw;
             if (failClosed)
                 throw new GoalLedgerUnavailableException(
                     TextBounds.Truncate(FailureText(exception), 1000), exception);
@@ -761,8 +761,8 @@ internal sealed class GoalLedgerObserver(
 
     // Expected provider/proposal failures keep the existing bounded hold policy.
     // Cancellation and transient storage failures must remain eligible for recovery.
-    internal static bool ShouldHoldFailure(Exception exception) => exception is not
-        (OperationCanceledException or TimeoutException or Npgsql.NpgsqlException { IsTransient: true });
+    internal static bool ShouldHoldFailure(Exception exception) =>
+        exception is not OperationCanceledException && !DatabaseFailure.IsTransient(exception);
 
     private static string FailureText(Exception exception) => exception switch
     {

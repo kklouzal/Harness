@@ -58,6 +58,8 @@ public sealed class EmbeddingChunkContractTests
         var temporary = MemoryIndexFailurePolicy.Classify(interrupted);
         Assert.Equal("storage", temporary.Code); Assert.Equal("transient", temporary.Kind); Assert.True(temporary.Retryable);
         Assert.DoesNotContain("private", temporary.Error);
+        // A PostgreSQL restart ends the connection with a code Npgsql does not call transient.
+        Assert.Equal(temporary, MemoryIndexFailurePolicy.Classify(new PostgresException("terminating connection", "FATAL", "FATAL", "57P01")));
         var permanent = MemoryIndexFailurePolicy.Classify(new PostgresException("private constraint details", "ERROR", "ERROR", "23514"));
         Assert.Equal("unexpected", permanent.Kind); Assert.Equal("index_failure", permanent.Code); Assert.False(permanent.Retryable);
         Assert.DoesNotContain("private", permanent.Error);
