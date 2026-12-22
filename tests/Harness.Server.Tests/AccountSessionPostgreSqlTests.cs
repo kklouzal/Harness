@@ -1104,6 +1104,8 @@ public sealed partial class AccountSessionPostgreSqlTests
             var (_, adminName) = await fixture.AccountAsync(AccountRoles.Administrator);
             using var admin = await fixture.LoggedInAsync(adminName);
             var newName = "n-" + Guid.NewGuid().ToString("N")[..16];
+            using (var refused = await admin.SendAsync(HttpMethod.Post, "/api/admin/accounts", new { username = newName + "\n", displayName = "New", role = AccountRoles.User }))
+                Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
             using var created = await admin.SendAsync(HttpMethod.Post, "/api/admin/accounts", new { username = newName, role = AccountRoles.User });
             var accountId = (await created.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("accountId").GetGuid();
             fixture.Users.Add(accountId);
