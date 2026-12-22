@@ -35,7 +35,7 @@ These guides describe the supplied Harness source, not a future implementation p
 | [Development](development.md) | Repository map, supported toolchain, test isolation, and documentation maintenance. |
 | [HTTP and event API](api.md) | Public route catalogue, request contracts, errors, and SSE integration. |
 
-The implementation specifications behind the larger features, with their decisions and acceptance criteria, are in [`design/`](design/): [native companion](design/companion-implementation.md), [multi-user accounts](design/multi-user-implementation.md), [SSH hosts](design/ssh-implementation.md) and [feedback](design/feedback.md) (with its curation). The guides above are the current contract where the two differ.
+The implementation specifications behind the larger features, with their decisions and acceptance criteria, are in [`design/`](design/): [native companion](design/companion-implementation.md), [multi-user accounts](design/multi-user-implementation.md), [SSH hosts](design/ssh-implementation.md), [subagents](design/subagents.md), [active memory](design/active-memory.md), [device protections](design/device-protections.md), the [single-machine installer](design/k3s-installer.md) and [feedback](design/feedback.md) (with its curation). The guides above are the current contract where the two differ.
 
 To deploy to your own cluster, see the [Kubernetes deployment guide](../deploy/kubernetes/README.md). The [original multi-node site's runbook](../deploy/kubernetes/sites/home/README.md) is a worked example with that site's own paths and addresses. Do not copy its site addresses, image tags, secret names, or old rollout assumptions without verification.
 

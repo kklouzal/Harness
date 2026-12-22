@@ -16,7 +16,7 @@
 | `web/` | React/Vite client and frontend tests. |
 | `tests/` | Deterministic, HTTP, provider, database and execution regression fixtures. |
 | `scripts/` | Checked-in native/UI/test-database helpers. |
-| `deploy/` | Compose initialization and site-specific Kubernetes resources/runbook. |
+| `deploy/` | The web container's NGINX configuration, Compose initialization, the single-machine `harness` command and its overlay, and the Kubernetes base, components, site and runbook. |
 | `docs/` | Maintained guides and route/configuration references. |
 
 Keep the modular monolith. Consolidate concrete identical policies, not merely similar-looking code with different scope, locks, lifetime, credential or failure semantics. Do not edit third-party packages or delete sparse-reference native/ABI members without verifying their external contract. Runtime providers receive compact component instructions and source data, not the documentation corpus.
