@@ -340,7 +340,13 @@ internal sealed class ChannelVoiceIngressWorker(
 
     private async Task ProcessCoreAsync(ChannelVoiceIngressItem item, CancellationToken cancellationToken)
     {
-        cancellationToken.ThrowIfCancellationRequested();
+        if (cancellationToken.IsCancellationRequested)
+        {
+            // Its account stopped while it waited: closing the account cancels a queued utterance just before it leaves
+            // the queue. It is given up; only a server that is stopping ends the worker.
+            if (item.Spool.Token.IsCancellationRequested) return;
+            cancellationToken.ThrowIfCancellationRequested();
+        }
         using var requestLifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var registration = item.Context is null ? null
             : contexts.RegisterSessionCancellation(item.Account, item.Context, requestLifetime);
@@ -477,12 +483,18 @@ internal sealed class ChannelVoiceIngressWorker(
             // Expected account or unaccepted-session retirement. The provider
             // and request callbacks still settle before the exact WAV retires.
         }
-        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+        // Also a failure that coincides with its account's stop.
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested || item.Spool.Token.IsCancellationRequested)
         {
             await RecordUtteranceAsync(item, "failed", null);
+            // What failed the utterance (the database) may fail its warning too. One dropped utterance never ends the
+            // worker: an exception leaving a background service stops the whole server.
             try { await cloak.ReportVoiceIngressAsync(item.Account, succeeded: false, exception.Message); }
             catch (Exception persistence)
-            { throw new AggregateException("Cloak voice admission failed and its owned warning could not be recorded.", exception, persistence); }
+            {
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning(persistence, "The voice warning for Cloak account {AccountId} could not be stored", item.Account.Id);
+            }
             if (logger.IsEnabled(LogLevel.Warning))
                 logger.LogWarning(exception, "Cloak voice utterance could not be admitted for account {AccountId}", item.Account.Id);
         }
