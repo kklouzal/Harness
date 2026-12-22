@@ -332,8 +332,15 @@ public sealed class ProjectStorageTests : IDisposable
             _credentials.UpdateAsync(_project, new("replace", "u", "two\nlines"), TestContext.Current.CancellationToken))).Field);
         Assert.Equal(new SmbCredential("other", "next"), await _credentials.ReadAsync(_project, TestContext.Current.CancellationToken));
 
+        // A process that ended before publishing leaves the password behind; removal takes that too, never another project's.
+        var unpublished = Path.Combine(_root, "credentials", $".{_project:N}.{Guid.NewGuid():N}.tmp");
+        var another = Path.Combine(_root, "credentials", $".{Guid.NewGuid():N}.{Guid.NewGuid():N}.tmp");
+        await File.WriteAllTextAsync(unpublished, "s3cret", TestContext.Current.CancellationToken);
+        await File.WriteAllTextAsync(another, "s3cret", TestContext.Current.CancellationToken);
         Assert.Equal(new SmbCredentialView(false, null, null),
             await _credentials.UpdateAsync(_project, new("remove"), TestContext.Current.CancellationToken));
+        Assert.Equal([another], Directory.GetFiles(Path.Combine(_root, "credentials")));
+        File.Delete(another);
         Assert.Empty(Directory.GetFiles(Path.Combine(_root, "credentials")));
         Assert.Null(await _credentials.ReadAsync(_project, TestContext.Current.CancellationToken));
         await _credentials.RemoveAsync(_project, TestContext.Current.CancellationToken);
