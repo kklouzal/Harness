@@ -1451,9 +1451,9 @@ internal sealed partial class BashCommandAnalyzer
         var options = ReadOptions(arguments, ["-u", "--unset", "-C", "--chdir", "-S", "--split-string", "-a", "--argv0"], out var rest);
         if (options.FirstOrDefault(option => option.Name is "-S" or "--split-string") is { Value: { } code } split)
         {
-            // env splits the string into words, at \_ too, and runs them with the words that follow it.
+            // env splits the string into words, at \_ too, and reads them, options and assignments first, with the words that follow.
             if (code.Literal is { } text) code = ShellWord.FromLiteral(EnvEscape().Replace(text, escape => escape.Value == "\\_" ? " " : escape.Value));
-            AnalyzeCode(scope, [code, .. arguments.Skip(split.Next).Select(QuotedCode)], source, "env -S",
+            AnalyzeCode(scope, [ShellWord.FromLiteral("env"), code, .. arguments.Skip(split.Next).Select(QuotedCode)], source, "env -S",
                 "Run the command directly instead of through env -S.");
             return;
         }

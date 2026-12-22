@@ -433,7 +433,7 @@ public sealed class BashCommandAnalysisTests
         var analysis = Analyze("bash -lc 'git status && sh -c \"rm -rf .\"'; sh -euxc 'a | b' ; eval 'c; d' ; trap 'e' EXIT; env -S 'f g'");
         Assert.Empty(analysis.Opaque);
         Assert.Equal(new[] { "bash -lc git status && sh -c \"rm -rf .\"", "git status", "sh -c rm -rf .", "rm -rf .",
-            "sh -euxc a | b", "a", "b", "eval c; d", "c", "d", "trap e EXIT", "e", "env -S f g", "f g" }, Commands(analysis));
+            "sh -euxc a | b", "a", "b", "eval c; d", "c", "d", "trap e EXIT", "e", "env -S f g", "env f g", "f g" }, Commands(analysis));
         Assert.Contains(analysis.Commands, command => command.Origin.Contains("sh -c in bash -c", StringComparison.Ordinal));
     }
 
@@ -828,6 +828,8 @@ public sealed class BashCommandAnalysisTests
     [InlineData("parallel --header : git push ::: a")]
     [InlineData("env -S sh -c 'git push'")]
     [InlineData("env -S 'git\\_push'")]
+    [InlineData("env -S '-i git push'")]
+    [InlineData("env -S '-u X A=1 git push'")]
     [InlineData("sudo -s sh -c 'git push'")]
     [InlineData("su root -c true -c 'git push'")]
     [InlineData("script -c true -c 'git push' log")]
