@@ -264,15 +264,18 @@ public sealed class CronJobRetirementWorkerTests
         });
     });
 
-    // Removing a job deletes its conversation's runs, wakes and queued channel messages by cascade, in the order the rows were
-    // written. It locks them in their tables' lock orders first, as every other deletion does.
+    // Removing a job deletes its conversation's wakes and queued channel messages by cascade: the wakes as they were written, a
+    // message with its run. It locks them in their tables' lock orders first, as every other deletion does.
     [PostgreSqlTheory]
-    [InlineData("runs", "INSERT INTO runs(id,owner_user_id,conversation_id,status,created_at,completed_at) SELECT @id,owner_user_id,id,'succeeded',@at,@at FROM conversations WHERE id=@conversation")]
-    [InlineData("conversation_wakes", "INSERT INTO conversation_wakes(id,owner_user_id,conversation_id,kind,source_id,content,wake_at) SELECT @id,owner_user_id,id,'runtime',gen_random_uuid(),'Wake',@at FROM conversations WHERE id=@conversation")]
+    [InlineData("conversation_wakes", """
+        INSERT INTO conversation_wakes(id,owner_user_id,conversation_id,kind,source_id,content,wake_at)
+            SELECT @id,owner_user_id,id,'runtime',gen_random_uuid(),'Wake',now()+make_interval(hours => @rank) FROM conversations WHERE id=@conversation
+        """)]
     [InlineData("channel_outbox", """
-        INSERT INTO runs(id,owner_user_id,conversation_id,status,created_at,completed_at) SELECT gen_random_uuid(),owner_user_id,id,'succeeded',@at,@at FROM conversations WHERE id=@conversation;
+        WITH run AS (INSERT INTO runs(id,owner_user_id,conversation_id,status,created_at,completed_at)
+            SELECT gen_random_uuid(),owner_user_id,id,'succeeded',now()-make_interval(hours => @rank),now() FROM conversations WHERE id=@conversation RETURNING id)
         INSERT INTO channel_outbox(id,owner_user_id,account_id,binding_id,source_cron_run_id,conversation_kind,native_scope_id,native_conversation_id,content)
-            SELECT @id,b.owner_user_id,b.account_id,b.id,r.id,'group','server','ops','Result' FROM channel_bindings b JOIN runs r ON r.conversation_id=@conversation AND r.created_at=@at
+            SELECT @id,b.owner_user_id,b.account_id,b.id,run.id,'group','server','ops','Result' FROM channel_bindings b, run
         """)]
     public Task RemovingAJobLocksWhatGoesWithItInLockOrder(string table, string insert) => WithFixtureAsync(async fixture =>
     {
@@ -293,8 +296,8 @@ public sealed class CronJobRetirementWorkerTests
                 await using var row = new NpgsqlCommand(insert, connection);
                 row.Parameters.AddWithValue("id", ids[index]);
                 row.Parameters.AddWithValue("conversation", job.Conversation);
-                row.Parameters.AddWithValue("at", DateTime.UtcNow.AddHours(index - ids.Length));
-                Assert.True(await row.ExecuteNonQueryAsync(fixture.Deadline.Token) > 0);
+                row.Parameters.AddWithValue("rank", index);
+                Assert.Equal(1, await row.ExecuteNonQueryAsync(fixture.Deadline.Token));
             }
 
         await LockOrderAssertions.WaitsInLockOrderAsync(fixture.ConnectionString, table, ids, settled: null, async () =>
