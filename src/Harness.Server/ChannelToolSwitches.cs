@@ -171,7 +171,10 @@ internal sealed class ChannelToolsPolicy : IToolCallPolicy
     {
         if (subject.DisabledTools is not { Count: > 0 } disabled || !disabled.Contains(operation.ToolName)) return ToolPolicyDecision.Allowed;
         // A retrieval tool may be off because the channel is multi-user (MultiUserMemoryLookups), not only by a switch.
-        var error = MultiUserMemoryLookups.IsRetrieval(operation.ToolName)
+        // The ledger may be off for the whole instance (harness_run_tool_exclusions).
+        var error = operation.ToolName == TaskLedgerTool.Name
+            ? $"{operation.ToolName} was not run: the task ledger is off here. Go on without it."
+            : MultiUserMemoryLookups.IsRetrieval(operation.ToolName)
             ? $"{operation.ToolName} was not run: memory lookups are off in this channel. Answer without the agent's memory, or tell the user it is unavailable here."
             : $"{operation.ToolName} was not run: an Administrator switched it off for this channel. Use another tool, or tell the user it is unavailable here.";
         return new(new(PolicyName, error, ModelInputJson.Serialize(new { status = "refused", error, policy = PolicyName })));

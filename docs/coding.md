@@ -103,14 +103,14 @@ An open part is **ready**, **waiting** (for the parts in `after`), **working**, 
 
 **Sent on.** A lead that ends its turn with a final reply while parts could go on and nobody works on them gets a follow-up event (`[Harness task ledger]`) that names these parts and starts its next turn, as a subagent's report does. It is not sent:
 
-- in Plan mode, after a question to the user, or when the turn failed or was stopped;
+- in Plan mode, after a question to the user, or when the turn failed, was stopped or was ended by a limit;
 - while a message of the user waits, a subagent works or has yet to report, a background command runs, a wait is open or another event is due, because that resumes the conversation anyway;
 - when the lead has not changed the ledger since the user's last message, so a question beside the task stays one;
 - after the set number of times in a row without progress (*Settings → Runtime → Task ledger*, default 3; 0 turns this off). One more part done, dropped or blocked is progress. After 50 times since the user's last message it ends in any case.
 
 Stop revokes a follow-up that has not started, and any later turn replaces it.
 
-**Rewind and fork.** Each change is a revision that belongs to the tool call that made it (`task_ledger_revisions`). A rewind hides the call and takes the ledger back with it, and a redo restores both. A fork starts without a ledger.
+**Rewind, fork and Clear context.** Each change is a revision that belongs to the tool call that made it (`task_ledger_revisions`). A rewind hides the call and takes the ledger back with it, and a redo restores both. A fork starts without a ledger. **Clear context** ends the ledger too, so the next task starts without the old one.
 
 **Who has it.** The lead only: not its subagents, not ordinary chats. *Settings → Runtime → Task ledger* turns it off for the instance from each conversation's next turn; the tool, its instructions and the `part` parameter are then absent, and stored ledgers are kept but not shown. A channel binding can switch the `ledger` tool off, and it goes with the `subagent` tool. Native providers (Codex, Claude Code) have the tool, the instructions, the line in a turn that reports start and the follow-up, but no status block; they read the ledger with the tool.
 

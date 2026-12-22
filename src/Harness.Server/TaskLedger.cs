@@ -220,11 +220,15 @@ internal sealed record TaskLedger(string Goal, IReadOnlyList<TaskLedger.Part> Pa
     internal string Describe(IReadOnlyList<SubagentStore.RosterMember> team, int maximum = MaximumDescribedCharacters)
     {
         if (Parts.All(part => part.Closed))
-            return $"Task ledger: finished, {Progress}. The goal was: {Goal}\nA new goal with new parts starts a new ledger.";
+            return $"Task ledger: finished, {Progress}. The goal was: " +
+                $"{(Goal.Length > FinishedGoalCharacters ? TextBounds.Truncate(Goal, FinishedGoalCharacters) + "…" : Goal)}\nA new goal with new parts starts a new ledger.";
         foreach (var detail in new[] { Detail.All, Detail.NotWaiting, Detail.None })
             if (Text(team, detail) is var text && text.Length <= maximum) return text;
         return $"Task ledger. Goal: {Goal}\n{Summary(team)}{Shortened}";
     }
+
+    // A finished ledger stays in every status, so it takes little.
+    private const int FinishedGoalCharacters = 120;
 
     private const string Shortened = "\n(Shortened: ledger without arguments shows everything.)";
 

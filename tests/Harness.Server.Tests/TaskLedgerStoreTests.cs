@@ -353,6 +353,25 @@ public sealed partial class SubagentStoreTests
     });
 
     [PostgreSqlFact]
+    public Task ClearContextEndsTheLedger() => WithWorktrees(async (f, rig) =>
+    {
+        await Ledger(f, TwoParts);
+        Assert.Contains("Task ledger", await LeadStatus(f), StringComparison.Ordinal);
+        const string clear = "UPDATE execution_scopes SET context_reset_at={0} WHERE id=(SELECT execution_scope_id FROM runs WHERE id=@run)";
+        await f.Execute(string.Format(clear, "clock_timestamp()"));
+        Assert.Null(await LedgerView(f));
+        Assert.DoesNotContain("Task ledger", await LeadStatus(f) ?? "", StringComparison.Ordinal);
+        // A rewind to before it takes the reset back, and the ledger with it.
+        await f.Execute(string.Format(clear, "NULL"));
+        Assert.Equal(2, (await LedgerView(f))!.Parts.Count);
+
+        await f.Execute(string.Format(clear, "clock_timestamp()"));
+        await Ledger(f, """{"goal":"Something else.","parts":[{"id":"parser","title":"Another parser"}]}""");
+        var view = (await LedgerView(f))!;
+        Assert.Equal((2L, "Something else.", "Another parser"), (view.Revision, view.Goal, Assert.Single(view.Parts).Title));
+    });
+
+    [PostgreSqlFact]
     public Task OnlyALeadHasALedgerAndOnlyWhileItIsOn() => WithWorktrees(async (f, rig) =>
     {
         async Task<string[]> Excluded(Guid conversation) => (string[])(await f.Scalar("SELECT harness_run_tool_exclusions(@owner,@c)", ("c", conversation)))!;

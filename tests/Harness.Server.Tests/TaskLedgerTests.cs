@@ -67,6 +67,7 @@ public sealed class TaskLedgerTests
         Assert.Equal(4, Apply(finished, """{"goal":"Ship the importer; all tests pass.","parts":[{"id":"page","title":"The page"}]}""").Parts.Count);
         Assert.Equal(3, Apply(finished, """{"goal":"Ship the importer.","parts":[{"id":"report","state":"open"}]}""").Parts.Count);
         Assert.StartsWith("Task ledger: finished, 2 of 2 parts done. The goal was: Ship the importer; all tests pass.", finished.Describe(Nobody));
+        Assert.InRange((finished with { Goal = new string('g', TaskLedger.MaximumGoalCharacters) }).Describe(Nobody).Length, 1, 260);
     }
 
     [Fact]

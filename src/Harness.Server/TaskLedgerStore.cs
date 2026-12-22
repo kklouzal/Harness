@@ -5,7 +5,7 @@ using NpgsqlTypes;
 /// <summary>
 /// Stores the <see cref="TaskLedger"/> of a coding conversation as whole revisions, each made by one tool call of its lead
 /// (the ledger tool, or a subagent call that names a part). A rewind hides a call and with it its revision, so the ledger
-/// goes back with the conversation; a compaction changes nothing here.
+/// goes back with the conversation; a compaction changes nothing here, and Clear context ends the ledger with the history.
 /// </summary>
 internal static class TaskLedgerStore
 {
@@ -47,7 +47,7 @@ internal static class TaskLedgerStore
 
     internal sealed record Stored(TaskLedger Ledger, long Revision, int ClosedParts, DateTime CreatedAt);
 
-    /// <summary>The conversation's ledger as its visible transcript has it, or null.</summary>
+    /// <summary>The conversation's ledger as its visible transcript since the last Clear context has it, or null.</summary>
     internal static async Task<Stored?> ReadAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid conversation,
         CancellationToken token)
     {
@@ -55,6 +55,8 @@ internal static class TaskLedgerStore
             SELECT entry.ledger::text,entry.revision,entry.closed_parts,entry.created_at
             FROM task_ledger_revisions entry JOIN tool_executions source ON source.id=entry.tool_execution_id
             WHERE entry.conversation_id=@conversation AND {TranscriptVisibility.ToolSql("source")}
+              AND NOT EXISTS (SELECT 1 FROM runs run JOIN execution_scopes scope ON scope.id=run.execution_scope_id
+                  WHERE run.id=source.run_id AND scope.context_reset_at>=entry.created_at)
             ORDER BY entry.revision DESC LIMIT 1;
             """, connection, transaction);
         command.Parameters.AddWithValue("conversation", conversation);

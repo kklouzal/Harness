@@ -27,6 +27,8 @@ public sealed class ChannelMultiUserTests
         }
         Assert.Contains("switched it off for this channel", ChannelToolsPolicy.Evaluate(subject, new(ExecTool.Name, "ls", [])).Refusal!.Content,
             StringComparison.Ordinal);
+        Assert.Contains("the task ledger is off here", ChannelToolsPolicy.Evaluate(
+            subject with { DisabledTools = ChannelToolSwitches.Set([TaskLedgerTool.Name]) }, new(TaskLedgerTool.Name, null, [])).Refusal!.Content, StringComparison.Ordinal);
         Assert.Null(ChannelToolsPolicy.Evaluate(subject, new(MemoryTools.EditName, null, [])).Refusal);
     }
 
