@@ -929,6 +929,26 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
 
         [PostgreSqlFact]
+        public async Task ARecordingWhoseDesktopLeaseWasLostAcquiresItOnceMore()
+        {
+            await using var rig = await NodeRigAsync();
+            var acquired = 0;
+            rig.Router.OnCall = (call, _) => call.Method switch
+            {
+                CompanionProtocol.Methods.DesktopAcquire => FakeDeviceRouter.Ok(call, new CompanionAcquireResult($"desktop-{++acquired}", 120)),
+                CompanionProtocol.Methods.RecordingStart => JsonSerializer.SerializeToElement(call.Params).GetProperty("desktop_session_id").GetString() == "desktop-1"
+                    ? new(call.CallId ?? Guid.NewGuid(), "error", null, new(CompanionProtocol.Errors.DesktopSessionInvalid, "ended", false, true), true)
+                    : FakeDeviceRouter.Ok(call, new CompanionRecordingStartResult("rec-1")),
+                _ => FakeDeviceRouter.Ok(call, new { })
+            };
+            var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+            var results = await NodeTurnAsync(rig, claim, [(NodeTools.DesktopRecordName, new { node = "dev-01", action = "start", seconds = 5 })]);
+            Assert.True(results[0].Success, results[0].Content);
+            Assert.Equal("rec-1", (string)JsonNode.Parse(results[0].Content)!["recording_id"]!);
+            Assert.Equal(2, acquired);
+        }
+
+        [PostgreSqlFact]
         public async Task ARecordingIsCappedByTheModelAndAModelWithNoVideoPathGetsAClearReceipt()
         {
             await using var rig = await NodeRigAsync();
