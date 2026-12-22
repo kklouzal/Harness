@@ -864,6 +864,55 @@ public sealed class UpstreamPostgreSqlTests
         Assert.Equal([harness.Seed, upstreamNext], harness.Directory.DefaultBranchUpdates.Select(update => update.Commit));
     }
 
+    // A save that changes the default branch (or the repository) holds the project's gate while it checks the new history.
+    // A scheduled fetch that waited for it must follow the saved settings, not move local main along the old branch.
+    [PostgreSqlFact]
+    public async Task AScheduledFetchThatWaitedForASaveFollowsTheSavedBranch()
+    {
+        await using var harness = await StartAsync();
+        var token = TestContext.Current.CancellationToken;
+        var settings = await ConfigureWithToken(harness);
+        using (var sync = await harness.Client.PostAsync($"/api/projects/{harness.ProjectId}/upstream/sync", null, token))
+            Assert.Equal(HttpStatusCode.OK, sync.StatusCode);
+        FixtureGit.Run(harness.Upstream, "update-ref", "refs/heads/main", FixtureGit.Commit(harness.Upstream, harness.Seed, "main", "main"));
+        var release = FixtureGit.Commit(harness.Upstream, harness.Seed, "release", "release");
+        FixtureGit.Run(harness.Upstream, "update-ref", "refs/heads/release", release);
+        var checking = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var proceed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.Git.Intercept = async _ => { checking.TrySetResult(); await proceed.Task; return false; };
+        var save = Configure(harness, new
+        {
+            expectedRevision = settings.GetProperty("revision").GetInt64(),
+            url = "https://github.com/octo/widgets",
+            defaultBranch = "release",
+            autoUpdatePullRequests = true,
+            fetchIntervalSeconds = 900,
+            credentialAction = "keep"
+        });
+        await checking.Task.WaitAsync(TimeSpan.FromSeconds(30), token);
+
+        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString);
+        await connection.OpenAsync(token);
+        await using (var due = new NpgsqlCommand("UPDATE project_upstreams SET next_fetch_at=clock_timestamp() WHERE project_id=@p", connection))
+        {
+            due.Parameters.AddWithValue("p", harness.ProjectId);
+            await due.ExecuteNonQueryAsync(token);
+        }
+        var work = harness.Service.RunDueWorkAsync(16, token);
+        await using (var claimed = new NpgsqlCommand("SELECT lease_id IS NOT NULL FROM project_upstreams WHERE project_id=@p", connection))
+        {
+            claimed.Parameters.AddWithValue("p", harness.ProjectId);
+            await TestWait.UntilAsync(async () => await claimed.ExecuteScalarAsync(token) is true);
+        }
+        // The claimed fetch has read what it reads before it waits for the gate.
+        await Task.Delay(500, token);
+        proceed.SetResult();
+        await save;
+        await work;
+
+        Assert.Equal(release, FixtureGit.Ref(harness.ProjectRepository, "refs/heads/main"));
+    }
+
     [PostgreSqlFact]
     public async Task AnUpstreamIsSavedOnlyWhenItsDefaultBranchContainsLocalMain()
     {

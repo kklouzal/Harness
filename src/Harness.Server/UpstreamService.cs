@@ -566,12 +566,12 @@ internal sealed class UpstreamService(
             try
             {
                 var project = await directory.FindProjectAsync(lease.OwnerUserId, lease.ProjectId, cancellationToken);
+                using var entered = await EnterAsync(lease.ProjectId, cancellationToken);
+                // Under the gate, as everywhere: a save that held it may have changed the repository, and a fetch from the
+                // previous one would move local main to a history the new one does not have.
                 if (project is not null
                     && await store.GetAsync(lease.OwnerUserId, lease.ProjectId, cancellationToken) is { } upstream)
-                {
-                    using var entered = await EnterAsync(lease.ProjectId, cancellationToken);
                     await SyncCoreAsync(project, upstream, lease.LeaseId, cancellationToken);
-                }
                 else await store.ReleaseFetchAsync(lease, clock.GetUtcNow().Add(FailureBackoff), CancellationToken.None);
             }
             catch (UpstreamException failure)
