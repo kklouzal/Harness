@@ -389,6 +389,9 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
         get { lock (_sync) return _sessions.Count; }
     }
 
+    // How many browsers may be open while the container has the memory it has now.
+    private int RoomForSessions() => _availableMemory() < FreeMemoryForAnotherSession ? SessionsWithoutMemoryCheck : MaximumSessions;
+
     private ulong _lastSlotId;
     private readonly CancellationTokenSource _shutdown = new();
     private readonly Task _sweeper;
@@ -474,8 +477,8 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
                     .Select(candidate => candidate.Session.Length == 0 ? PlaywrightPageTool.DefaultSession : candidate.Session).ToArray();
                 if (own.Length >= MaximumSessionsPerConversation)
                     return ResourceResult(arguments, "resource_limit", $"This conversation already has {MaximumSessionsPerConversation} browser sessions open: {string.Join(", ", own)}. Close one before retrying.");
-                if (_sessions.Count >= MaximumSessions
-                    || _sessions.Count >= SessionsWithoutMemoryCheck && _availableMemory() < FreeMemoryForAnotherSession)
+                // A close starts no browser, so it needs no memory.
+                if (_sessions.Count >= (arguments.Action == "close" ? MaximumSessions : RoomForSessions()))
                     return ResourceResult(arguments, "resource_limit", $"The execution environment has no room for another browser ({_sessions.Count} are open). " +
                         (own.Length > 0 ? $"Close this conversation's session first: {own[0]}."
                             : "None is this conversation's; other agents' unused ones close by themselves. Do other work and retry in a few minutes."));
@@ -1236,7 +1239,7 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
                 terminated.Add(daemon.ProcessId);
         }
 
-        var excess = daemons.Count - terminated.Count - MaximumSessions;
+        var excess = daemons.Count - terminated.Count - RoomForSessions();
         if (excess <= 0) return;
         foreach (var daemon in unmanaged)
         {

@@ -48,7 +48,8 @@ internal sealed record McpRunCatalog(IReadOnlyList<HarnessToolDefinition> Tools,
         var tools = new List<HarnessToolDefinition>(entries.Length);
         await using (var reader = await command.ExecuteReaderAsync(token))
             while (await reader.ReadAsync(token))
-                tools.Add(new(reader.GetString(4), reader.GetString(5), JsonSerializer.Deserialize<JsonElement>(reader.GetString(6)),
+                // Here and not when a definition is pinned: a pinned one never changes, and older ones need it too.
+                tools.Add(new(reader.GetString(4), reader.GetString(5), ProviderFunctionSchema.ForMcp(reader.GetString(6)),
                     // Admission validates every call against the compiled schema before it is sent,
                     // and the server validates it again; nested keywords stay unenforced by decoders.
                     RequiresStrictArguments: false,

@@ -1478,6 +1478,8 @@ public sealed class PlaywrightPageToolTests : IDisposable
         var refused = await Open(conversation, "second");
         Assert.Equal("resource_limit", refused.Status);
         Assert.Contains("Close this conversation's session first: mine.", refused.Error, StringComparison.Ordinal);
+        // Closing starts no browser: it is answered also for a session that is not open.
+        Assert.Equal("succeeded", (await manager.ExecuteAsync(agent, Guid.NewGuid(), Parse("""{"action":"close"}"""), default)).Status);
         available = PlaywrightSessionManager.FreeMemoryForAnotherSession;
         Assert.Equal("succeeded", (await Open(conversation, "second")).Status);
         Assert.Contains("mine, second", (await Open(conversation, "third")).Error, StringComparison.Ordinal);
@@ -1485,6 +1487,32 @@ public sealed class PlaywrightPageToolTests : IDisposable
         while (manager.LiveSessionCount < PlaywrightSessionManager.MaximumSessions)
             Assert.Equal("succeeded", (await Open(Guid.NewGuid(), "other")).Status);
         Assert.Equal("resource_limit", (await Open(Guid.NewGuid(), "other")).Status);
+    }
+
+    [Theory]
+    [InlineData(0L, PlaywrightSessionManager.SessionsWithoutMemoryCheck)]
+    [InlineData(PlaywrightSessionManager.FreeMemoryForAnotherSession, PlaywrightSessionManager.MaximumSessions)]
+    public async Task DirectBrowsersKeepOnlyTheRoomThatTheMemoryLeaves(long available, int room)
+    {
+        var workspaces = new OwnerWorkspace(_workspaceRoot);
+        var now = DateTimeOffset.UtcNow;
+        var daemons = Enumerable.Range(0, PlaywrightSessionManager.MaximumSessions)
+            .Select(index => new PlaywrightDaemonSession(index + 1, workspaces.EnsureAgentWorkspace(Guid.NewGuid()), $"direct-{index}",
+                now - TimeSpan.FromMinutes(index))).ToArray();
+        var terminated = new List<PlaywrightDaemonSession>();
+        await using var manager = new PlaywrightSessionManager(workspaces, startSweeper: false,
+            runner: (_, _, _, _) => throw new InvalidOperationException("No action runs."),
+            listDaemonSessions: () => daemons,
+            terminateDaemon: daemon =>
+            {
+                terminated.Add(daemon);
+                return Task.FromResult(true);
+            },
+            availableMemory: () => available);
+
+        await manager.SweepIdleAsync(now, default);
+
+        Assert.Equal(daemons.Skip(room).Reverse(), terminated); // The oldest first.
     }
 
     [Fact]

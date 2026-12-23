@@ -171,12 +171,24 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
                 {
                     await connection.OpenAsync(token);
+                    // A definition stays as the release that pinned it wrote it; the run gets it without what vLLM refuses.
+                    await using (var older = new NpgsqlCommand("""
+                        UPDATE mcp_tool_definitions SET input_schema='{"type":"object","properties":{"text":
+                            {"type":"string","format":"uri","maxLength":2083}}}' WHERE server_id=@server
+                        """, connection))
+                    {
+                        older.Parameters.AddWithValue("server", server.Id);
+                        Assert.Equal(1, await older.ExecuteNonQueryAsync(token));
+                    }
                     runCatalog = await McpRunCatalog.LoadAsync(connection, null, fixture.UserId, fixture.ConversationId, claim.Id, token);
                     Assert.Contains("Server notes.", await McpRunCatalog.LoadInstructionsAsync(connection, null, fixture.UserId,
                         fixture.ConversationId, null, token), StringComparison.Ordinal);
                 }
                 var runTools = ConversationToolCatalog.WithMcp(HarnessToolCatalog.ForConversation(false, false), runCatalog);
                 Assert.Equal("ref__echo", runTools[^1].Name);
+                var text = runTools[^1].InputSchema.GetProperty("properties").GetProperty("text");
+                Assert.False(text.TryGetProperty("maxLength", out _));
+                Assert.Equal("At most 2083 Unicode characters.", text.GetProperty("description").GetString());
                 var counted = await ConversationToolCatalog.ResolveAsync(false, fixture.ConnectionString, fixture.UserId,
                     fixture.ConversationId, token, claim.Id);
                 var latest = await ConversationToolCatalog.ResolveAsync(false, fixture.ConnectionString, fixture.UserId,
