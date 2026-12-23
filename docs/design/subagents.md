@@ -161,7 +161,9 @@ that cost a model call per turn, could misread the work, and did not know the su
 - **Switched off per run.** `harness_run_tool_exclusions` adds `ledger` to a run's switched-off tools while the setting is off, so
   the prompt, the catalogue and the store agree for the whole run.
 
-## Isolated worktree members (release 4, schema 14)
+## Isolated worktree members
+
+Release 4, schema 14.
 
 Plan section 6. Source:
 [`SubagentWorktrees.cs`](../../src/Harness.Server/SubagentWorktrees.cs) (schema, team side: retirement disposition, reminders,

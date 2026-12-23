@@ -2,7 +2,7 @@ using System.Collections.Concurrent;
 using System.Text.Json;
 
 /// <summary>
-/// Holds the Harness server process's MCP connections (docs/mcp.md#connections), partitioned by consuming
+/// Holds the Harness server process's MCP connections (docs/mcp.md#execution), partitioned by consuming
 /// owner, server and configuration generation (spec 9.3). Each owner has at most one session per server,
 /// private to it: responses, progress, elicitations, resource listings and failures stay there, and
 /// nothing an owner's session sees reaches the registry or another owner. The credential is shared.

@@ -3,7 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
-/// <summary>Connection states reported for an MCP server (docs/mcp.md#connections).</summary>
+/// <summary>Connection states reported for an MCP server (docs/mcp.md#execution).</summary>
 internal static class McpStatus
 {
     /// <summary>The API's status (docs/api.md): failures, retrying or paused, are <c>failed</c>; null until first contact.</summary>

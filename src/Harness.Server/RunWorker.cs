@@ -2763,7 +2763,7 @@ internal sealed class RunWorker(
             return new(received, null, null, null, null, null, null,
                 ArgumentError: ToolCallNormalizer.UnknownToolError(providerLabel, call.Name, resolution));
 
-        // MCP tools are admitted against their compiled advertised schema (docs/mcp.md#admission).
+        // MCP tools are admitted against their compiled advertised schema (docs/mcp.md#execution).
         var schema = tool.Mcp is null ? ToolCallNormalizer.ForegroundSchema(tool.Name) : ToolCallNormalizer.Compile(tool.InputSchema);
         var arguments = ToolCallNormalizer.NormalizeArguments(tool.Name, schema, call.ArgumentsJson);
         var parsed = arguments.Error is null

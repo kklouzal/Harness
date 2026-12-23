@@ -8,7 +8,7 @@ using static Harness.Server.Tests.McpTestServices;
 
 namespace Harness.Server.Tests;
 
-// The SDK adapter against in-process reference servers of each era (docs/mcp.md#connections).
+// The SDK adapter against in-process reference servers of each era (docs/mcp.md#execution).
 public sealed class McpClientIntegrationTests
 {
     private static JsonElement Arguments(object value) => JsonSerializer.SerializeToElement(value);
