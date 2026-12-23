@@ -39,7 +39,7 @@ Everything before it only asks whether there is plenty of room, and uses a bound
 
 The browser's context estimate stays exact. While a run works, it is mostly asked for the prompt that the run has just counted, and then takes that count if it is at most 30 seconds old; the same goes for its own last count, so that typing a draft counts only the draft's prompt.
 
-**Provider metadata.** The served context window is needed with every count. It is read again after 30 seconds, after any failed call to that provider, and when the provider's settings or model change (`ProviderMetadataCache`). TensorFold names its window with every count, so a server that comes back with another one is noticed before the request is admitted. The settings pages and status checks always read it fresh.
+**Provider metadata.** The served context window is needed with every count. It is read again after 30 seconds, after any failed call to that provider, and when the provider's settings or model change (`ProviderMetadataCache`). TensorFold names its window with every count, so a server that comes back with another one is noticed before the request is admitted. The settings pages and status checks always read it fresh; a provider's capability check (`GET /api/providers/{id}/capabilities`) may use the kept one.
 
 ## `context_status`
 

@@ -90,6 +90,8 @@ public sealed class PromptTokenBoundsTests
 
         Assert.Equal(100, bounds.Counted(Same, Tools, counted));
         Assert.Null(bounds.Counted(Same, Tools, longer));
+        // Without its reasoning it is another prompt, with fewer tokens.
+        Assert.Null(bounds.Counted(Same, Tools, [.. counted.Select(message => message.WithoutReasoning())]));
         var most = Assert.NotNull(bounds.UpperBound(Same, Tools, longer));
         // The same prompt rebuilt from the database, with its reasoning left out, or a like tool list: no change.
         Assert.Equal(most, bounds.UpperBound(Same, Tools.ToArray(), [.. counted.Select(message => message.WithSource(Guid.NewGuid()).WithoutReasoning()), longer[^1]]));

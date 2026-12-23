@@ -66,16 +66,16 @@ internal sealed class PromptTokenBounds(TimeProvider? timeProvider = null)
 
     /// <summary>This very prompt's count, when it was made a moment ago.</summary>
     internal int? Counted(Identity identity, IReadOnlyList<HarnessToolDefinition> tools, IReadOnlyList<HarnessMessage> messages) =>
-        Compare(identity, tools, messages, ProviderMetadataCache.Lifetime) is { Messages: 0, Bytes: 0 } same ? same.Tokens : null;
+        Compare(identity, tools, messages, ProviderMetadataCache.Lifetime) is { Same: true } counted ? counted.Tokens : null;
 
     // What this prompt has more than the counted one that it differs from least; null when it is no such prompt with something added.
-    private (int Tokens, int Messages, long Bytes)? Compare(Identity identity, IReadOnlyList<HarnessToolDefinition> tools,
+    private (int Tokens, bool Same, long Bytes)? Compare(Identity identity, IReadOnlyList<HarnessToolDefinition> tools,
         IReadOnlyList<HarnessMessage> messages, TimeSpan lifetime)
     {
         Entry?[] counted;
         lock (_gate) counted = [_entries.GetValueOrDefault((identity.ScopeId, false)), _entries.GetValueOrDefault((identity.ScopeId, true))];
         SentMessage[]? current = null;
-        (int Tokens, int Messages, long Bytes)? least = null;
+        (int Tokens, bool Same, long Bytes)? least = null;
         foreach (var last in counted)
         {
             if (last is null || last.Identity != identity || messages.Count < last.Messages.Length
@@ -83,7 +83,7 @@ internal sealed class PromptTokenBounds(TimeProvider? timeProvider = null)
                 || !HarnessToolCatalog.StructurallyEqual(last.Tools, tools)) continue;
             current ??= Describe(identity, messages);
             if (Added(last.Messages, current, messages) is { } bytes && (least is null || bytes < least.Value.Bytes))
-                least = (last.Tokens, current.Length - last.Messages.Length, bytes);
+                least = (last.Tokens, last.Messages.AsSpan().SequenceEqual(current), bytes);
         }
         return least;
     }
