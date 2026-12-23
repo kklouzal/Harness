@@ -110,6 +110,7 @@ internal sealed class PlaywrightSessionOwner : IAsyncDisposable
     private Pending? _pending;
     private Inspection? _inspection;
     private TaskCompletionSource<bool>? _pausing;
+    private bool _paused;
     private ulong _sequence;
     private bool _closing;
     private bool _settled;
@@ -172,6 +173,13 @@ internal sealed class PlaywrightSessionOwner : IAsyncDisposable
     internal bool SettlementConfirmed
     {
         get { lock (_sync) return _settled; }
+    }
+
+    /// <summary>Whether the browser is stopped, by the native owner's last answer: also one that came after its caller
+    /// gave up.</summary>
+    internal bool IsPaused
+    {
+        get { lock (_sync) return _paused; }
     }
 
     internal string? Diagnostic
@@ -252,6 +260,7 @@ internal sealed class PlaywrightSessionOwner : IAsyncDisposable
             operation?.Register(action.Settlement, () => PendingLive);
             _actionLease = action;
             _pending = pending = new(_sequence);
+            _paused = false; // The native owner continues the browser before it runs a command.
             write = _lastWrite = WriteCommandAsync((byte)PlaywrightOwnerProtocol.Exec, payload);
         }
         await write;
@@ -428,6 +437,7 @@ internal sealed class PlaywrightSessionOwner : IAsyncDisposable
                             throw new IOException("Native browser owner reported an unrequested or invalid pause state.");
                         pausing = expected;
                         _pausing = null;
+                        _paused = paused[0] == 1;
                     }
                     pausing.TrySetResult(paused[0] == 1);
                     continue;
@@ -488,6 +498,7 @@ internal sealed class PlaywrightSessionOwner : IAsyncDisposable
                     _ = pausing.Task.Exception;
                     _pausing = null;
                 }
+                _paused = false; // Without its control the native owner continues and ends the browser.
             }
         }
     }

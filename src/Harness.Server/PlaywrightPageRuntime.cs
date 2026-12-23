@@ -479,6 +479,7 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
                     if (_lastSlotId == ulong.MaxValue)
                         return ResourceResult(arguments, "resource_limit", "Browser ownership identities are exhausted; controlled runtime replacement is required.");
                     entry = new SessionEntry(_timeProvider.GetUtcNow(), ++_lastSlotId);
+                    if (arguments.DefaultIdleMinutes is { } defaultMinutes) entry.IdleLifetime = TimeSpan.FromMinutes(defaultMinutes);
                     _sessions.Add(key, entry);
                 }
             }
@@ -518,7 +519,8 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
             bool resumed;
             lock (_sync)
             {
-                resumed = entry.Paused && entry.Open;
+                // open and close replace or end the page instead of continuing it.
+                resumed = entry.Paused && arguments.Action is not ("open" or "close");
                 entry.Paused = false;
             }
             PlaywrightPageResult result;
@@ -575,10 +577,10 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
                     _ => entry.Recordings
                 };
                 // Once per session: the rule does not change, and every result stays in the conversation.
-                if (resumed && !entry.PauseNoted && arguments.Action != "close")
+                if (resumed && !entry.PauseNoted)
                 {
                     entry.PauseNoted = true;
-                    result = result with { Note = result.Note is null ? PausedNote : $"{result.Note} {PausedNote}" };
+                    result = result with { Note = PausedNote };
                 }
             }
             return result.Status == "timed_out"
@@ -1130,20 +1132,24 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
         {
             var workspace = Path.Combine(_workspaces.RootPath, key.AgentId.ToString("D"));
             var pause = !PlaywrightDirectUse.IsActive(workspace);
-            if (!entry.Gate.Wait(0, CancellationToken.None)) continue; // An action has it.
-            var entered = false;
+            PlaywrightSessionOwner? owner;
+            lock (_sync)
+            {
+                // Checked again: the candidates before this one took time, in which the session may have been used.
+                if (!CanPause(entry)) continue;
+                if (!pause) entry.LastOtherUse = now;
+                if (entry.Paused == pause || pause && !IsConversationIdle(key)) continue;
+                // Counted before its gate is touched: a closed entry's last user disposes the gate.
+                entry.Users++;
+                owner = entry.Owner;
+            }
+            var gateHeld = false;
             try
             {
-                lock (_sync)
-                {
-                    if (!CanPause(entry)) continue;
-                    if (!pause) entry.LastOtherUse = now;
-                    if (entry.Paused == pause) continue;
-                    entry.Users++;
-                    entered = true;
-                }
+                gateHeld = entry.Gate.Wait(0, CancellationToken.None);
+                if (!gateHeld) continue; // An action came first.
                 var paused = _runner is null
-                    ? await entry.Owner!.SetPausedAsync(pause, cancellationToken)
+                    ? await owner!.SetPausedAsync(pause, cancellationToken)
                     : await _setPaused!(workspace, key.Session, pause);
                 lock (_sync)
                 {
@@ -1160,9 +1166,9 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
             }
             finally
             {
-                var dispose = false;
-                if (entered) lock (_sync) dispose = LeaveLocked(key, entry);
-                entry.Gate.Release();
+                bool dispose;
+                lock (_sync) dispose = LeaveLocked(key, entry);
+                if (gateHeld) entry.Gate.Release();
                 if (dispose) entry.Gate.Dispose();
             }
         }
@@ -1436,7 +1442,8 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
         internal Exception? CleanupFailure { get; set; }
         internal bool ControlClosing { get; set; }
         internal TaskCompletionSource? OwnerCreation { get; set; }
-        internal bool Paused { get; set; }
+        /// <summary>A native owner answers for itself; the stored value serves a substituted runner, which has none.</summary>
+        internal bool Paused { get => Owner?.IsPaused ?? field; set; }
         internal bool PauseNoted { get; set; }
         /// <summary>Bits of the running recordings (1 video, 2 trace): they show the page while nobody acts on it.</summary>
         internal int Recordings { get; set; }
@@ -1469,8 +1476,10 @@ internal static class PlaywrightDirectUse
     {
         try
         {
-            return File.ReadAllText(Path.Combine(processRoot, process.ToString(System.Globalization.CultureInfo.InvariantCulture), "cmdline"))
-                .Contains("playwright-cli", StringComparison.Ordinal);
+            // Any process can be named here, and its arguments may be megabytes long; the CLI's own path comes first.
+            using var arguments = File.OpenHandle(Path.Combine(processRoot, process.ToString(System.Globalization.CultureInfo.InvariantCulture), "cmdline"));
+            Span<byte> start = stackalloc byte[512];
+            return start[..RandomAccess.Read(arguments, start, 0)].IndexOf("playwright-cli"u8) >= 0;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return false; }
     }

@@ -405,6 +405,8 @@ public sealed class PlaywrightPageToolTests : IDisposable
         Assert.Throws<ArgumentException>(() => ExecRuntimeHost.ValidatePlaywright(
             new PlaywrightRuntimeRequest(
                 Guid.NewGuid(), Guid.NewGuid(), valid with { Url = "https://example.com" })));
+        Assert.Throws<ArgumentException>(() => ExecRuntimeHost.ValidatePlaywright(
+            new PlaywrightRuntimeRequest(Guid.NewGuid(), Guid.NewGuid(), valid with { DefaultIdleMinutes = 121 })));
 
         var upload = Parse("{\"action\":\"upload\",\"paths\":[\"a.txt\",\"b.txt\"]}");
         ExecRuntimeHost.ValidatePlaywright(new PlaywrightRuntimeRequest(
@@ -554,6 +556,32 @@ public sealed class PlaywrightPageToolTests : IDisposable
         Assert.Equal(["open", "state_load"], actions);
         Assert.Equal("succeeded", (await manager.ExecuteAsync(agent, conversation,
             Parse("{\"action\":\"status\"}"), default)).Status);
+    }
+
+    [Fact]
+    public async Task ASubagentsDefaultIdleTimeAppliesToEverySessionItStartsAndNeverReplacesANamedOne()
+    {
+        static Task<PlaywrightPageResult> Run(string _, Guid __, PlaywrightPageTool.Arguments arguments, CancellationToken ___) =>
+            Task.FromResult(new PlaywrightPageResult("succeeded", arguments.Action, PlaywrightPageTool.SessionLabel(arguments), null, null));
+        await using var manager = new PlaywrightSessionManager(new OwnerWorkspace(_workspaceRoot), startSweeper: false, runner: Run);
+        var conversation = Guid.NewGuid();
+        async Task Act(string json)
+        {
+            var arguments = Parse(json) with { DefaultIdleMinutes = PlaywrightPageTool.SubagentIdleMinutes };
+            var request = new PlaywrightRuntimeRequest(Guid.NewGuid(), conversation, arguments);
+            ExecRuntimeHost.ValidatePlaywright(request);
+            var received = JsonSerializer.Deserialize<PlaywrightRuntimeRequest>(JsonSerializer.Serialize(request, JsonSerializerOptions.Web), JsonSerializerOptions.Web)!;
+            await manager.ExecuteAsync(conversation, conversation, received.Arguments, default);
+        }
+        await Act("{\"action\":\"goto\",\"url\":\"https://example.com\",\"session\":\"default-time\"}");
+        await Act("{\"action\":\"open\",\"idle_minutes\":60,\"session\":\"named-time\"}");
+        await Act("{\"action\":\"state_load\",\"path\":\"auth.json\",\"session\":\"named-time\"}");
+        await manager.SweepIdleAsync(DateTimeOffset.UtcNow + TimeSpan.FromMinutes(9), default);
+        Assert.Equal(2, manager.LiveSessionCount);
+        await manager.SweepIdleAsync(DateTimeOffset.UtcNow + TimeSpan.FromMinutes(11), default);
+        Assert.Equal(1, manager.LiveSessionCount);
+        await manager.SweepIdleAsync(DateTimeOffset.UtcNow + TimeSpan.FromMinutes(61), default);
+        Assert.Equal(0, manager.LiveSessionCount);
     }
 
     [Fact]

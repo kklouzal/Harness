@@ -11,16 +11,18 @@ public sealed class PlaywrightPauseTests : IDisposable
     private readonly Guid _conversation = Guid.NewGuid();
     private readonly List<(string Session, bool Paused)> _changes = [];
     private bool _refuse;
+    private Func<Task>? _whilePausing;
 
     public void Dispose() => Directory.Delete(_root, recursive: true);
 
     private PlaywrightSessionManager Manager() => new(new OwnerWorkspace(_root), startSweeper: false,
         runner: (_, _, arguments, _) => Task.FromResult(new PlaywrightPageResult("succeeded", arguments.Action,
             PlaywrightPageTool.SessionLabel(arguments), null, null)),
-        setPaused: (_, session, paused) =>
+        setPaused: async (_, session, paused) =>
         {
             _changes.Add((session, paused));
-            return Task.FromResult(paused && !_refuse);
+            if (_whilePausing is not null) await _whilePausing();
+            return paused && !_refuse;
         });
 
     private static PlaywrightPageTool.Arguments Parse(string json)
@@ -50,6 +52,35 @@ public sealed class PlaywrightPauseTests : IDisposable
         await manager.PauseIdleAsync(After(2.1), default);
         Assert.Equal([("", true), ("", true)], _changes);
         Assert.Null((await Act(manager, """{"action":"snapshot"}""")).Note);
+    }
+
+    [Fact]
+    public async Task OpeningAnotherPageInAPausedSessionDoesNotCallThatPagePaused()
+    {
+        await using var manager = Manager();
+        await Act(manager, """{"action":"open"}""");
+        await manager.PauseIdleAsync(After(3), default);
+        Assert.Null((await Act(manager, """{"action":"open"}""")).Note);
+        await manager.PauseIdleAsync(After(3), default);
+        Assert.Equal(PlaywrightSessionManager.PausedNote, (await Act(manager, """{"action":"snapshot"}""")).Note);
+    }
+
+    [Theory]
+    [InlineData("snapshot")]
+    [InlineData("close")]
+    public async Task ASessionUsedOrClosedWhileAnotherIsBeingPausedIsLeftAlone(string action)
+    {
+        await using var manager = Manager();
+        var other = Guid.NewGuid();
+        await Act(manager, """{"action":"open","session":"first"}""");
+        await Act(manager, """{"action":"open","session":"second"}""", other);
+        await Task.Delay(20, TestContext.Current.CancellationToken);
+        var before = DateTimeOffset.UtcNow;
+        _whilePausing = () => Act(manager, $$"""{"action":"{{action}}","session":"second"}""", other)
+            .WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        await manager.PauseIdleAsync(before + PlaywrightSessionManager.PauseAfter, default);
+        Assert.Equal([("first", true)], _changes);
+        Assert.Equal(action == "close" ? 1 : 2, manager.LiveSessionCount);
     }
 
     [Fact]

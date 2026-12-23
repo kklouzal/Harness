@@ -10,13 +10,13 @@ Three tools share one managed browser session, split by what the agent is doing 
 
 An action sent to the wrong one of the three is rejected with the name of the tool that has it. All three take the same arguments and run the same way. The browser runs the pinned Playwright CLI and bundled headless Chromium inside the owner's credential-separated execution container ([Owner Pods](execution.md#owner-pods)), so it starts that Pod like other execution work. Firefox, WebKit, headed/desktop control, external-browser attachment and runtime browser installation are not supplied capabilities.
 
-A native session belongs to a conversation; its optional `session` is a short local alias, not a global name. Operations are serialized per session. Limits are two native sessions per conversation and four per owner's execution container. **Idle lifetime defaults to 30 minutes**, for a subagent to 10; `open` and `state_load` accept 1–120 minutes. A one-minute sweep closes eligible idle sessions after their current action settles.
+A native session belongs to a conversation; its optional `session` is a short local alias, not a global name. Operations are serialized per session. Limits are two native sessions per conversation and four per owner's execution container. **Idle lifetime defaults to 30 minutes**, for a subagent's session to 10; `open` and `state_load` accept 1–120 minutes. A one-minute sweep closes eligible idle sessions after their current action settles.
 
 **Unused pages are paused.** An open page keeps animating and polling while the agent thinks, builds or has finished, and rendering without a GPU can take whole CPUs from the owner's other work. When a conversation's sessions have had no action for 2 minutes, Harness stops their browser processes (`SIGSTOP`); memory, page state, cookies and connections stay, and no CPU is used. The next action continues the browser first, and the first such result of a session says so in its `note`. A page is not paused:
 
 - while any session of the same conversation is in use, so two players or two accounts can wait for each other;
 - while a video or trace is recorded;
-- while the agent runs `playwright-cli` itself through exec. Such a command also continues the agent's paused browsers, within about a second.
+- while the agent runs `playwright-cli` itself through exec in its workspace. Such a command also continues the agent's paused browsers, within about a second. (A coding worktree's exec cannot reach these browsers.)
 
 What a page would have done meanwhile has not happened: timers fire late, as after a laptop's sleep, and a server may have dropped its connection. To let a page run for longer, wait in `run_code` (`page.waitForTimeout`) or record it.
 
@@ -31,7 +31,7 @@ When the named session is not open (never opened, closed, idle-expired or lost w
 
 The direct `playwright-cli` command remains available through exec for diagnostics. Use an explicit `-s=<name>` rather than controlling the same managed session through competing paths. Direct sessions are best-effort: a reconciler enforces a 24-hour hard lifetime and prunes oldest unmanaged daemons under aggregate pressure without pressure-pruning managed native sessions. Close diagnostic sessions explicitly.
 
-Two defaults of the image keep an open browser small; together they save about 60 MB of 250 MB. `cli.config.json` turns off Chromium's address bar suggestions, which a windowless browser would preload in a renderer of their own ([`write-cli-config.cjs`](../src/Harness.BrowserRuntime/write-cli-config.cjs) builds it from the pinned Playwright's own switches), and the CLI's Node daemon runs with a small young generation. A workspace's `.playwright/cli.config.json`, `--config`, or an explicit `NODE_OPTIONS` value takes precedence. The full Chromium is used rather than its smaller headless shell, which cannot display PDF files or grant notifications.
+Two defaults of the image keep an open browser small; together they save about 60 MB of 250 MB. `cli.config.json` turns off Chromium's address bar suggestions, which a windowless browser would preload in a renderer of their own ([`write-cli-config.cjs`](../src/Harness.BrowserRuntime/write-cli-config.cjs) builds it from the pinned Playwright's own switches), and the CLI's Node daemon runs with a small young generation. A `.playwright/cli.config.json` in the workspace or in `HOME`, `--config`, or an explicit `NODE_OPTIONS` value takes precedence. The full Chromium is used rather than its smaller headless shell, which cannot display PDF files or grant notifications.
 
 ## Actions and validation
 

@@ -118,7 +118,7 @@ internal static partial class PlaywrightPageTool
         level = new { type = "string", @enum = ConsoleLevels, description = "console: min level." },
         state = new { type = "string", @enum = NetworkStates },
         mobile = new { type = "boolean", @default = false, description = "open: generic mobile emulation." },
-        idle_minutes = new { type = "integer", minimum = 1, maximum = MaximumIdleMinutes, @default = DefaultIdleMinutes, description = "open/state_load idle minutes; a subagent's default is 10." },
+        idle_minutes = new { type = "integer", minimum = 1, maximum = MaximumIdleMinutes, @default = DefaultIdleMinutes, description = $"open/state_load idle minutes; a subagent's default is {SubagentIdleMinutes}." },
         submit = new { type = "boolean", @default = false, description = "fill/type: submit text." },
         full_page = new { type = "boolean", @default = false, description = "screenshot: whole page." },
         high_resolution = new { type = "boolean", @default = false, description = "screenshot: high resolution." },
@@ -236,6 +236,9 @@ internal static partial class PlaywrightPageTool
         // without its scheme), reported once in the tool result. It is not serialized to
         // the execution runtime, which receives and revalidates only the corrected value.
         internal string? Correction { get; init; }
+
+        /// <summary>How long a session that this action starts may stay idle when the model named no time. Set by Harness.</summary>
+        public int? DefaultIdleMinutes { get; init; }
     }
 
     internal static bool TryParseArguments(

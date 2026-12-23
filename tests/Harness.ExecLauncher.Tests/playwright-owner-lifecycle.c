@@ -27,10 +27,34 @@ static DIR *fixture_opendir(const char *path)
     return opendir(path);
 }
 
+static int block_parent(void *unused)
+{
+    (void)unused;
+    FILE *file = fopen("browser-owner-blocker.pid", "w");
+    if (file == NULL || fprintf(file, "%ld", (long)getpid()) < 0 || fclose(file) != 0) _exit(1);
+    for (;;) pause();
+}
+
+// A detached process in uninterruptible sleep: CLONE_VFORK holds it until its
+// child ends. A process waiting for a slow disk behaves the same.
+static void leave_blocked_process(void)
+{
+    static char stack[64 * 1024];
+    pid_t process = fork();
+    if (process == 0) {
+        int null = open("/dev/null", O_RDWR);
+        if (setsid() < 0 || dup2(null, STDOUT_FILENO) < 0 || dup2(null, STDERR_FILENO) < 0
+            || clone(block_parent, stack + sizeof(stack), CLONE_VFORK | SIGCHLD, NULL) < 0) _exit(1);
+        for (;;) pause();
+    }
+    _exit(process < 0 ? 1 : HPO_COMPLETION_SUCCESS);
+}
+
 static int fixture_execv(const char *path, char *const arguments[])
 {
     if (strcmp(path, PLAYWRIGHT_EXECUTABLE) != 0) return execv(path, arguments);
     const char *operation = arguments[3];
+    if (strcmp(operation, "block") == 0) leave_blocked_process();
     const char *script = strcmp(operation, "spawn") == 0
         ? "import os,time; p=os.fork(); "
           "exec('if p == 0:\\n os.setsid(); n=os.open(\"/dev/null\",os.O_RDWR); [os.dup2(n,f) for f in (0,1,2)]; c=os.fork();\\n if c == 0: os.setsid(); time.sleep(120); os._exit(0)\\n open(\"browser-owner-daemon.pid\",\"w\").write(str(os.getpid())); open(\"browser-owner-child.pid\",\"w\").write(str(c)); time.sleep(120); os._exit(0)'); "
@@ -127,6 +151,22 @@ static pid_t read_marker(const char *workspace, const char *name)
     return -1;
 }
 
+// The blocked process keeps the tree from stopping in time. Its own stop was
+// already sent then, and must not take effect once it wakes.
+static int check_blocked_process(int input, int output, const char *workspace, uint64_t id)
+{
+    if (send_command(input, id, "block") != 0 || read_reply(output, id, 0, 1)) return 1;
+    pid_t blocker = read_marker(workspace, "browser-owner-blocker.pid"), blocked, parent;
+    char path[4096], state = '?';
+    if (snprintf(path, sizeof(path), "%s/browser-owner-blocker.pid", workspace) >= (int)sizeof(path)
+        || unlink(path) != 0 || blocker <= 0 || process_info(blocker, &blocked, &state) != 1) return 1;
+    int failed = process_info(blocked, &parent, &state) != 1 || state != 'D';
+    failed |= set_paused(input, output, HPO_PAUSE, 0) || is_stopped(blocker);
+    failed |= kill(blocker, SIGKILL) != 0;
+    do usleep(10000); while (process_info(blocked, &parent, &state) == 1 && state != 'S' && state != 'T');
+    return failed || state != 'S';
+}
+
 static int check_owner(const char *directory, const char *workspace, int close_paused)
 {
     char proof_path[4096];
@@ -180,12 +220,13 @@ static int check_owner(const char *directory, const char *workspace, int close_p
     failed |= is_stopped(daemon) || is_stopped(descendant);
     if (close_paused) failed |= set_paused(input[1], output[0], HPO_PAUSE, 1);
     else {
-        failed |= send_command(input[1], 8, "unexpected") != 0 || read_reply(output[0], 8, 0, 0);
+        failed |= check_blocked_process(input[1], output[0], workspace, 8);
+        failed |= send_command(input[1], 9, "unexpected") != 0 || read_reply(output[0], 9, 0, 0);
         // JSON-looking output plus ordinary exit0 is no terminal program receipt.
         // The daemon remains alive, but a new action must not be dispatched.
         if (daemon > 0) failed |= kill(daemon, 0) != 0;
         failed |= set_paused(input[1], output[0], HPO_PAUSE, 0) || is_stopped(daemon);
-        failed |= send_command(input[1], 9, "reply") != 0;
+        failed |= send_command(input[1], 10, "reply") != 0;
         // A transient error must leave the supervisor in charge until it can
         // positively reap both the detached daemon and its nested child.
         failed |= kill(owner, SIGUSR1) != 0;

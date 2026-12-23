@@ -7,6 +7,8 @@
 // frames or a CLI acknowledgement, establishes whole-session settlement.
 // INSPECT payload=id:u64,pid:u32,start_ticks:u64; AUTHORITY response=id:u64,
 // state:u8. Only a currently pinned direct adopted child can be OWNED.
+// PAUSE and RESUME have no payload; PAUSED response=stopped:u8, the state that
+// now holds. EXEC, CLOSE and the end of input continue a stopped tree first.
 #include <sys/signalfd.h>
 #include "playwright-owner-protocol.h"
 
@@ -244,7 +246,7 @@ static int hpo_descendants(struct hpo_process *table, size_t capacity, size_t *f
 }
 
 // The pinned handle is checked against the listed parent before delivery, so a
-// recycled PID outside this tree is never stopped.
+// recycled PID outside this tree is never stopped. An orphan is this owner's own.
 static int hpo_signal_descendant(const struct hpo_process *item, int signal_number)
 {
     int process = (int)syscall(SYS_pidfd_open, item->pid, 0);
@@ -253,7 +255,7 @@ static int hpo_signal_descendant(const struct hpo_process *item, int signal_numb
     char state;
     int inspected = process_info(item->pid, &parent, &state);
     int result = inspected < 0 ? -1 : 0;
-    if (inspected > 0 && parent == item->parent
+    if (inspected > 0 && (parent == item->parent || parent == getpid())
         && syscall(SYS_pidfd_send_signal, process, signal_number, NULL, 0) != 0 && errno != ESRCH) result = -1;
     close(process);
     return result;
@@ -261,19 +263,25 @@ static int hpo_signal_descendant(const struct hpo_process *item, int signal_numb
 
 // Repeats until one pass finds the whole tree in the wanted state: a process may
 // fork between the listing and its own stop, and a stop is not immediate.
+// Continuing signals every process once, also one that still runs: a process that
+// waits for its disk takes a stop only later, and SIGCONT discards that stop.
+// It also retries a failed pass, because a tree left stopped would hang its user.
 static int hpo_set_paused(int paused)
 {
     static struct hpo_process table[8192];
     const struct timespec delay = { .tv_sec = 0, .tv_nsec = 5000000L };
+    int signal_all = !paused;
     for (int attempt = 0; attempt < 100; attempt++) {
         size_t count = 0, pending = 0;
-        if (hpo_descendants(table, sizeof(table) / sizeof(table[0]), &count) != 0) return -1;
+        int failed = hpo_descendants(table, sizeof(table) / sizeof(table[0]), &count) != 0;
         for (size_t index = 0; index < count; index++) {
-            if ((table[index].state == 'T') == paused) continue;
+            if (!signal_all && (table[index].state == 'T') == paused) continue;
             pending++;
-            if (hpo_signal_descendant(&table[index], paused ? SIGSTOP : SIGCONT) != 0) return -1;
+            failed |= hpo_signal_descendant(&table[index], paused ? SIGSTOP : SIGCONT) != 0;
         }
-        if (pending == 0) return 0;
+        if (failed && paused) return -1;
+        if (!failed && pending == 0) return 0;
+        signal_all &= failed;
         nanosleep(&delay, NULL);
     }
     return -1;
