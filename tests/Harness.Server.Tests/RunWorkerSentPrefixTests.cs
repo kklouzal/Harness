@@ -100,10 +100,12 @@ public sealed partial class RunWorkerPostgreSqlTests
                     bodies.Select(body => body.Split(ExecutionPressureNotice.NoteKey).Length - 1));
                 Assert.Contains(ExecutionPressureNotice.ReadingPrefix, bodies[^1], StringComparison.Ordinal);
 
-                // The stored results have no note; the transcript view shows each once.
+                // The stored results have no note, and the transcript view lists each note once, however often it was sent.
                 Assert.DoesNotContain(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId),
                     tool => tool.ProviderResultContent!.Contains(ExecutionPressureNotice.NoteKey, StringComparison.Ordinal));
                 Assert.Equal(["MemoryAndCpuPressure", "MemoryPressure"], await NotesAsync("SELECT kind FROM tool_result_notes ORDER BY created_at"));
+                Assert.Equal(["tool_addition", "tool_addition"], await NotesAsync(
+                    $"SELECT kind FROM context_injections WHERE label='Tool result: {ExecutionPressureNotice.NoteKey}'"));
             }
             finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
 
