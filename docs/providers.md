@@ -445,7 +445,7 @@ one-slot server, one long coding task would keep every other conversation waitin
   that does not report a number.
 - `RunWorker:MaxConcurrency` (default 64) bounds the whole installation. Its last places (an eighth,
   at most `RunWorker:ConcurrencyPerProvider`) go only to servers below that number, so one large
-  server cannot take them all.
+  server cannot take them all; as many before them go to runs that are not a subagent's.
 
 Harness reads the number in the background, only for a server that already runs
 `RunWorker:ConcurrencyPerProvider` runs, at most every 5 seconds (30 after a failure; llama.cpp's

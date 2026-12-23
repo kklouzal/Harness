@@ -128,9 +128,12 @@ public sealed class RunProviderPlacesTests
         Take(places, provider, 4);
         places.RoomFor(provider, Token);
         await places.SettleAsync();
-        Take(places, provider, 9);
+        // Subagents stop two places earlier, so a lead whose team fills the server still goes on.
+        Take(places, provider, 7, subagent: true);
         Assert.Equal(RunRoom.Any, places.RoomFor(provider, Token));
-        Take(places, provider, 1);
+        Take(places, provider, 1, subagent: true);
+        Assert.Equal(RunRoom.Conversations, places.RoomFor(provider, Token));
+        Take(places, provider, 2);
         Assert.Equal(RunRoom.None, places.RoomFor(provider, Token));
         Assert.Equal(RunRoom.Any, places.RoomFor(Provider(ProviderTypes.LlamaCpp, LlamaUrl), Token));
     }

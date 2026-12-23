@@ -164,6 +164,12 @@ public sealed class TaskLedgerTests
         Assert.Equal("Ledger: 0 of 4 parts done. Ready to start: store. Ended, not merged: parser. Waiting for others: report. Blocked: host.", ledger.Summary(team));
         Assert.Equal(1, Apply(ledger, """{"parts":[{"id":"old","state":"open"}]}""").ClosedParts);
         Assert.Equal(2, ledger.ClosedParts);
+        // A subagent that failed is not at work beside the one that replaced it, nor is one that went on to another part.
+        ledger = ledger.Assign("parser", null, ["parser-2", "parser-3"], 4)!.Value.Ledger.Assign("store", null, ["parser-3"], 5)!.Value.Ledger;
+        team = [Member("parser-1", "failed"), Member("parser-2", "running"), Member("parser-3", "running")];
+        Assert.Contains("\n- parser [working: parser-2] Read", ledger.Describe(team), StringComparison.Ordinal);
+        Assert.Contains("\n- parser [ended, not merged: parser-2] Read",
+            ledger.Describe([team[0], Member("parser-2", "finished", unmerged: true), team[2]]), StringComparison.Ordinal);
     }
 
     [Fact]

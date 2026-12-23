@@ -163,7 +163,7 @@ internal static class TaskLedgerStore
     /// the follow-up and a later run replaces it
     /// (<see cref="ConversationWakeStore.UnsuppressedWakeSql"/>).
     /// </summary>
-    /// <returns>Whether a follow-up was recorded; the caller signals the scheduler after its commit.</returns>
+    /// <returns>Whether a follow-up was recorded. The scheduler is signalled when any run ends.</returns>
     internal static async Task<bool> ContinueAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, RunWorker.RunClaim claim,
         CancellationToken token)
     {
