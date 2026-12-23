@@ -7,7 +7,8 @@ using System.Text.Json.Nodes;
 /// an object schema in which every top-level parameter has exactly one JSON <c>type</c> (the XML
 /// tool-call parsers type arguments only from it), local <c>#/$defs</c> and <c>#/definitions</c>
 /// references are inlined to a bounded depth, and identifiers, comments and definition tables are
-/// removed. Anything that cannot be made safe — a remote or recursive reference, a top-level
+/// removed; length bounds beside a pattern or format, which vLLM refuses, become part of the description.
+/// Anything that cannot be made safe — a remote or recursive reference, a top-level
 /// composition, a parameter whose type cannot be inferred, an oversized or too deeply nested
 /// schema — is a diagnostic, and the tool is then never advertised. Values (enum, const, default,
 /// examples) are data and are never rewritten.
@@ -135,6 +136,7 @@ internal static class McpSchemaNormalizer
                         ? new JsonArray(children.Select(item => Resolve(item, inlining, depth + 1)).ToArray())
                         : inlining.Copy(value);
         }
+        if (copy.ContainsKey("pattern") || copy.ContainsKey("format")) ProviderFunctionSchema.DescribeLength(copy);
     }
 
     private static bool ContainsReference(JsonNode? node) => node switch

@@ -39,7 +39,7 @@ its conversation, so a trigger can always tell a member conversation (`team_memb
    verbatim, without the scheduler preamble other events carry (about 100 tokens saved per activation); its creation
    prompt is its first message exactly.
 3. **Run.** Unchanged run machinery. `ExecutionAuthoritySql` and the claim check the run's **own** activation (parent
-   run failed or cancelled, scope epoch moved, activation time limit).
+   run failed or cancelled, scope epoch moved), and `ExecutionAuthoritySql` its time limit, which counts from the run's start.
 4. **End.** Settlement and reports as in schema 10 (`ReconcileOwnerAsync`), per activation. Silent (reported, no wake):
    an activation that ended with `team wait` (`ended_waiting`), or one its parent cancelled or whose creation was rewound.
 5. **Retirement** (`RetireDueAsync`, same worker): a member with no unsettled or unreported activation, no wait, no

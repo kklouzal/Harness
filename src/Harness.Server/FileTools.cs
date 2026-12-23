@@ -303,8 +303,6 @@ internal static class FileTools
                 expected_sha256 = new
                 {
                     type = "string",
-                    minLength = 64,
-                    maxLength = 64,
                     pattern = "^[0-9a-f]{64}$",
                     description = "Optional: file_read metadata.sha256 copied exactly. Omit if unknown."
                 },
@@ -345,8 +343,6 @@ internal static class FileTools
                 expected_sha256 = new
                 {
                     type = "string",
-                    minLength = 64,
-                    maxLength = 64,
                     pattern = "^[0-9a-f]{64}$",
                     description = "Only to replace: current_sha256 from already_exists or file_read " +
                                   "metadata.sha256. Omit to create."

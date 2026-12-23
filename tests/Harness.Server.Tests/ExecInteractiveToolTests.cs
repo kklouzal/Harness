@@ -702,9 +702,8 @@ public sealed class ExecInteractiveToolTests
                 .GetProperty("maxLength").GetInt32());
         Assert.Equal(0, schema.GetProperty("properties").GetProperty("input")
             .GetProperty("minLength").GetInt32());
-        Assert.Equal(ExecInteractiveTool.MaxInputHexCharacters,
-            schema.GetProperty("properties").GetProperty("input_hex")
-                .GetProperty("maxLength").GetInt32());
+        Assert.Equal("^([0-9A-Fa-f]{2})+$", schema.GetProperty("properties").GetProperty("input_hex")
+            .GetProperty("pattern").GetString());
         Assert.Equal(ExecInteractiveTool.KeyNames, schema.GetProperty("properties").GetProperty("keys")
             .GetProperty("items").GetProperty("enum").EnumerateArray().Select(item => item.GetString()!).ToArray());
         Assert.Contains("no added LF", schema.GetProperty("properties")

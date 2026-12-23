@@ -276,7 +276,7 @@ public sealed class LanguageServerRuntimeTests
             await fixture.Manager.SyncAsync(fixture.Root, pack, "a.fake", "x\n", null, Wait, token);
             var other = new LanguageRoot("agent:other", fixture.Workspaces.EnsureAgentWorkspace(Guid.NewGuid()));
             await fixture.Manager.SyncAsync(other, pack, "b.fake", "x\n", null, Wait, token);
-            Assert.Equal(0.5, fixture.Manager.MemoryPressure());
+            Assert.Equal(0.5, ContainerMemory.Read(cgroup)!.Value.WorkingSetRatio);
             await fixture.Manager.HousekeepAsync();
             Assert.Equal(2, fixture.Manager.Status().Count);
 
@@ -284,18 +284,20 @@ public sealed class LanguageServerRuntimeTests
             // leave plenty) is no pressure: the working set is usage less inactive_file, as the kubelet counts it.
             File.WriteAllText(Path.Combine(cgroup, "memory.current"), "950\n");
             File.WriteAllText(Path.Combine(cgroup, "memory.stat"), "anon 300\nfile 650\nactive_file 100\ninactive_file 550\n");
-            Assert.Equal(0.4, fixture.Manager.MemoryPressure());
+            Assert.Equal(0.4, ContainerMemory.Read(cgroup)!.Value.WorkingSetRatio);
+            Assert.Equal(700, ContainerMemory.Read(cgroup)!.Value.Available);
             await fixture.Manager.HousekeepAsync();
             Assert.Equal(2, fixture.Manager.Status().Count);
 
             // 82 % of the limit: one 0.05 step above the 80 % threshold stops the least recently used idle session.
-            File.WriteAllText(Path.Combine(cgroup, "memory.stat"), "anon 800\nfile 140\nactive_file 10\ninactive_file 130\n");
+            File.WriteAllText(Path.Combine(cgroup, "memory.stat"), "anon 800\nfile 145\nshmem 5\nactive_file 10\ninactive_file 130\n");
             File.WriteAllText(Path.Combine(cgroup, "memory.current"), "950\n");
-            Assert.Equal(0.82, fixture.Manager.MemoryPressure()!.Value, 6);
+            Assert.Equal(0.82, ContainerMemory.Read(cgroup)!.Value.WorkingSetRatio, 6);
+            Assert.Equal(190, ContainerMemory.Read(cgroup)!.Value.Available); // Files in tmpfs cannot be given back.
             await fixture.Manager.HousekeepAsync();
             Assert.Equal("agent:other", Assert.Single(fixture.Manager.Status()).RootKey);
             File.WriteAllText(Path.Combine(cgroup, "memory.max"), "max\n");
-            Assert.Null(fixture.Manager.MemoryPressure());
+            Assert.Null(ContainerMemory.Read(cgroup));
         }
         finally
         {

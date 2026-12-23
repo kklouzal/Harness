@@ -51,7 +51,10 @@ internal sealed record SubagentSettings(
 
     // SQL reading one limit inside any statement (the row always exists: the migration seeds it).
     internal const string ActiveChildrenSql = "(SELECT active_children_per_agent FROM subagent_settings WHERE singleton)";
-    internal const string ActivationIntervalSql = "(SELECT make_interval(mins => activation_minutes) FROM subagent_settings WHERE singleton)";
+    /// <summary>Whether an activation's run is over its time limit. The limit counts from the run's start: a subagent that
+    /// waits for a place at its provider has not worked yet.</summary>
+    internal static string ExpiredSql(string run) =>
+        $"{run}.started_at < clock_timestamp()-(SELECT make_interval(mins => activation_minutes) FROM subagent_settings WHERE singleton)";
     internal const string RetirementIntervalSql = "(SELECT make_interval(mins => retirement_minutes) FROM subagent_settings WHERE singleton)";
     internal const string TeamActiveSql = "(SELECT active_members_per_team FROM subagent_settings WHERE singleton)";
     internal const string TeamTokenBudgetSql = "(SELECT team_token_budget FROM subagent_settings WHERE singleton)";

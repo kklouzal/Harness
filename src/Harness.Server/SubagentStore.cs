@@ -2086,7 +2086,7 @@ internal sealed class SubagentStore(
             // An activation stands while every run above it does (harness_activation_live: a failed, cancelled or stopped
             // ancestor, the root's Stop included, ends the whole subtree), within its time limit and its team's token budget.
             await using var command = new NpgsqlCommand($"""
-                SELECT t.id,CASE WHEN t.created_at < clock_timestamp()-{SubagentSettings.ActivationIntervalSql}
+                SELECT t.id,CASE WHEN {SubagentSettings.ExpiredSql("r")}
                     THEN 'Subagent activation exceeded its time limit.'
                     WHEN NOT {VisibleSql("m")} THEN @rewound
                     WHEN NOT harness_activation_live(t.id) THEN 'Parent run failed, was cancelled, or its execution authority was revoked.'
@@ -2094,7 +2094,7 @@ internal sealed class SubagentStore(
                     t.parent_conversation_id,m.team_conversation_id
                 FROM subagent_tasks t JOIN runs r ON r.id=t.id JOIN team_members m ON m.id=t.member_id
                 WHERE t.owner_user_id=@owner AND t.reported_at IS NULL AND r.status IN ('queued','running')
-                    AND (NOT harness_activation_live(t.id) OR t.created_at < clock_timestamp()-{SubagentSettings.ActivationIntervalSql}
+                    AND (NOT harness_activation_live(t.id) OR {SubagentSettings.ExpiredSql("r")}
                         OR NOT {VisibleSql("m")} OR {OverBudgetSql("m.team_conversation_id")}) LIMIT 64;
                 """, read.Connection);
             command.Parameters.AddWithValue("owner", ownerUserId);

@@ -21,7 +21,7 @@ internal sealed record LanguageRuntimeOptions
     internal int MaximumSessions { get; init; } = 3;
     internal long MemoryBudgetBytes { get; init; } = 1536L << 20;
     internal TimeSpan IdleTimeout { get; init; } = TimeSpan.FromMinutes(60);
-    internal string CgroupDirectory { get; init; } = "/sys/fs/cgroup";
+    internal string CgroupDirectory { get; init; } = ContainerMemory.Directory;
     internal double MemoryPressureRatio { get; init; } = 0.8;
     internal int MaximumProjectCheckItems { get; init; } = LanguagePackProjectChecks.MaximumItemsPerCheck;
     internal int MaximumProjectCheckOutputBytes { get; init; } = 4 << 20;
@@ -467,43 +467,11 @@ internal sealed class LanguageServerManager : IAsyncDisposable
     internal TimeSpan IdleGrace(InstalledLanguagePack pack) =>
         pack.Manifest.LanguageServer.IdleTimeoutMinutes is { } minutes ? TimeSpan.FromMinutes(minutes) : _options.IdleTimeout;
 
-    /// <summary>
-    /// The execution container's cgroup working set as a fraction of its limit: cgroup v2 <c>memory.current</c>
-    /// less the <c>inactive_file</c> page cache of <c>memory.stat</c> (what the kubelet counts as the
-    /// working set; the kernel reclaims inactive cache before it OOM-kills), over <c>memory.max</c>.
-    /// Without a readable <c>memory.stat</c> the whole usage counts. Null without a readable, finite limit.
-    /// </summary>
-    internal double? MemoryPressure()
-    {
-        try
-        {
-            var limit = File.ReadAllText(Path.Combine(_options.CgroupDirectory, "memory.max")).Trim();
-            if (limit == "max" || !long.TryParse(limit, out var maximum) || maximum <= 0) return null;
-            if (!long.TryParse(File.ReadAllText(Path.Combine(_options.CgroupDirectory, "memory.current")).Trim(), out var current))
-                return null;
-            return (double)Math.Max(0, current - InactiveFileBytes()) / maximum;
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return null; }
-    }
-
-    private long InactiveFileBytes()
-    {
-        try
-        {
-            foreach (var line in File.ReadLines(Path.Combine(_options.CgroupDirectory, "memory.stat")))
-                if (line.StartsWith("inactive_file ", StringComparison.Ordinal))
-                    return long.TryParse(line.AsSpan("inactive_file ".Length), System.Globalization.NumberStyles.None,
-                        System.Globalization.CultureInfo.InvariantCulture, out var bytes) ? bytes : 0;
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
-        return 0;
-    }
-
     // Warm idle sessions yield to commands: under cgroup memory pressure the least recently used
     // idle sessions stop, one per pass at most per 0.05 of excess, until the pressure is gone.
     private async Task RelieveMemoryPressureAsync()
     {
-        if (MemoryPressure() is not { } pressure || pressure < _options.MemoryPressureRatio) return;
+        if (ContainerMemory.Read(_options.CgroupDirectory)?.WorkingSetRatio is not { } pressure || pressure < _options.MemoryPressureRatio) return;
         var victims = (int)Math.Ceiling((pressure - _options.MemoryPressureRatio) / 0.05);
         foreach (var session in _sessions.Values.Where(session => !session.InUse).OrderBy(session => session.LastUsed).Take(Math.Max(1, victims)).ToArray())
         {

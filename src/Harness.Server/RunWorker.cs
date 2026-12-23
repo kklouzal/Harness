@@ -778,7 +778,6 @@ internal sealed class RunWorker(
                   AND NOT EXISTS(SELECT 1 FROM subagent_tasks child JOIN team_members child_member ON child_member.id=child.member_id
                       WHERE child.id=r.id AND
                         (NOT harness_activation_live(child.id)
-                         OR child.created_at < clock_timestamp()-{SubagentSettings.ActivationIntervalSql}
                          OR {SubagentStore.OverBudgetSql("child_member.team_conversation_id")}))
                 ORDER BY r.created_at, r.id
                 -- The claim changes no key column, so NO KEY UPDATE: a foreign-key check holding the queued row
@@ -897,7 +896,7 @@ internal sealed class RunWorker(
         AND EXISTS(SELECT 1 FROM users account WHERE account.id=run.owner_user_id AND account.state='active')
         AND {EsphomeVoiceLineage.RunCurrentSql("run")}
         AND NOT EXISTS(SELECT 1 FROM subagent_tasks child WHERE child.id=run.id AND
-                (NOT harness_activation_live(child.id) OR child.created_at < clock_timestamp()-{SubagentSettings.ActivationIntervalSql}))
+                (NOT harness_activation_live(child.id) OR {SubagentSettings.ExpiredSql("run")}))
         AND NOT EXISTS(SELECT 1 FROM cron_job_runs scheduled
             WHERE scheduled.run_id=run.id AND scheduled.cancellation_requested_at IS NOT NULL)
         """;

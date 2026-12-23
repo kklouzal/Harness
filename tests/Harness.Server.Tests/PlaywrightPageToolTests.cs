@@ -761,6 +761,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
         var limited = await manager.ExecuteAsync(
             globalAgent, Guid.NewGuid(), Parse("{\"action\":\"open\"}"), default);
         Assert.Equal("resource_limit", limited.Status);
+        Assert.Contains("None is this conversation's", limited.Error, StringComparison.Ordinal);
 
         var firstAgent = Guid.NewGuid();
         var firstConversation = Guid.NewGuid();
@@ -1447,6 +1448,43 @@ public sealed class PlaywrightPageToolTests : IDisposable
 
         Assert.Equal("succeeded", (await manager.ExecuteAsync(
             agent, Guid.NewGuid(), Parse("{\"action\":\"open\"}"), default)).Status);
+    }
+
+    // Results label the unnamed session "default", so a model names it that way later.
+    [Fact]
+    public void TheNameDefaultMeansTheUnnamedSession()
+    {
+        Assert.Null(Parse("""{"action":"snapshot","session":"default"}""").Session);
+        Assert.Equal("default", PlaywrightPageTool.SessionLabel(Parse("""{"action":"snapshot"}""")));
+        Assert.Equal("defaults", Parse("""{"action":"snapshot","session":"defaults"}""").Session);
+    }
+
+    [Fact]
+    public async Task BrowsersBeyondTheFourthNeedFreeMemory()
+    {
+        static Task<PlaywrightPageResult> Succeed(string _, Guid __, PlaywrightPageTool.Arguments arguments, CancellationToken ___) =>
+            Task.FromResult(new PlaywrightPageResult("succeeded", arguments.Action, PlaywrightPageTool.SessionLabel(arguments), null, null));
+        long? available = PlaywrightSessionManager.FreeMemoryForAnotherSession - 1;
+        await using var manager = new PlaywrightSessionManager(new OwnerWorkspace(_workspaceRoot), startSweeper: false, runner: Succeed,
+            availableMemory: () => available);
+        var agent = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+        async Task<PlaywrightPageResult> Open(Guid owner, string session) =>
+            await manager.ExecuteAsync(agent, owner, Parse($$"""{"action":"open","session":"{{session}}"}"""), default);
+        Assert.Equal("succeeded", (await Open(conversation, "mine")).Status);
+        for (var index = 1; index < PlaywrightSessionManager.SessionsWithoutMemoryCheck; index++)
+            Assert.Equal("succeeded", (await Open(Guid.NewGuid(), "other")).Status);
+
+        var refused = await Open(conversation, "second");
+        Assert.Equal("resource_limit", refused.Status);
+        Assert.Contains("Close this conversation's session first: mine.", refused.Error, StringComparison.Ordinal);
+        available = PlaywrightSessionManager.FreeMemoryForAnotherSession;
+        Assert.Equal("succeeded", (await Open(conversation, "second")).Status);
+        Assert.Contains("mine, second", (await Open(conversation, "third")).Error, StringComparison.Ordinal);
+        available = null; // No limit is known: only the count bounds.
+        while (manager.LiveSessionCount < PlaywrightSessionManager.MaximumSessions)
+            Assert.Equal("succeeded", (await Open(Guid.NewGuid(), "other")).Status);
+        Assert.Equal("resource_limit", (await Open(Guid.NewGuid(), "other")).Status);
     }
 
     [Fact]

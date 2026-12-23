@@ -116,6 +116,55 @@ public sealed class ToolAdvertisingTests
             """{"properties":{"x":{"type":"string","anyOf":[{"type":"integer"}]}}}""")).Error, StringComparison.Ordinal);
     }
 
+    // vLLM builds a grammar from the definitions and answers the whole request with HTTP 400 when one uses what xgrammar
+    // cannot enforce (its has_xgrammar_unsupported_json_features).
+    [Fact]
+    public void NoToolParameterUsesASchemaFeatureThatVllmRefuses()
+    {
+        const System.Reflection.BindingFlags Fields = System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public
+            | System.Reflection.BindingFlags.NonPublic;
+        var declared = typeof(HarnessToolCatalog).Assembly.GetTypes()
+            .Where(type => !type.ContainsGenericParameters)
+            .SelectMany(type => type.GetFields(Fields).Where(field => field.FieldType == typeof(HarnessToolDefinition)))
+            .Select(field => (HarnessToolDefinition)field.GetValue(null)!)
+            .Concat(HarnessToolCatalog.All).Concat(HarnessToolCatalog.ChildTools).ToArray();
+        Assert.Contains(declared, tool => tool.Name == PlaywrightPageTool.InspectName);
+        Assert.Empty(declared.SelectMany(tool => Refused(tool.InputSchema, tool.Name)).Distinct());
+        // An MCP server's tools get the length rule applied.
+        var mcp = McpSchemaNormalizer.Normalize(JsonSerializer.Deserialize<JsonElement>("""
+            {"properties":{"day":{"type":"string","format":"date","maxLength":10,"description":"The day."},
+              "ids":{"type":"array","items":{"$ref":"#/$defs/Id","pattern":"^[a-z]+$"}},"name":{"type":"string","maxLength":9}},
+             "$defs":{"Id":{"type":"string","minLength":2,"maxLength":8}}}
+            """)).Schema!.Value;
+        Assert.Empty(Refused(mcp, "mcp"));
+        var properties = mcp.GetProperty("properties");
+        Assert.Equal("The day. At most 10 Unicode characters.", properties.GetProperty("day").GetProperty("description").GetString());
+        Assert.Equal("Length: 2 to 8 Unicode characters.", properties.GetProperty("ids").GetProperty("items").GetProperty("description").GetString());
+        Assert.Equal(9, properties.GetProperty("name").GetProperty("maxLength").GetInt32());
+
+        static IEnumerable<string> Refused(JsonElement node, string path) => node.ValueKind switch
+        {
+            JsonValueKind.Object => Features(node).Select(feature => $"{path}: {feature}")
+                .Concat(node.EnumerateObject().SelectMany(property => Refused(property.Value, path + "." + property.Name))),
+            JsonValueKind.Array => node.EnumerateArray().SelectMany(item => Refused(item, path)),
+            _ => []
+        };
+        static IEnumerable<string> Features(JsonElement schema)
+        {
+            // A map of properties may name one "pattern" or "contains"; a schema's type is a string.
+            if (!schema.TryGetProperty("type", out var type) || type.ValueKind != JsonValueKind.String) yield break;
+            bool Has(params string[] keywords) => keywords.Any(keyword => schema.TryGetProperty(keyword, out _));
+            if (type.ValueEquals("string") && Has("pattern", "format") && Has("minLength", "maxLength")) yield return "length beside pattern or format";
+            if (type.ValueEquals("string") && schema.TryGetProperty("format", out var format)
+                && format.GetString() is not ("email" or "date" or "time" or "date-time" or "duration" or "ipv4" or "ipv6" or "hostname" or "uuid" or "uri"))
+                yield return "format";
+            if (type.ValueEquals("array") && Has("uniqueItems", "contains", "minContains", "maxContains")) yield return "array constraint";
+            if (Has("multipleOf")) yield return "multipleOf";
+            if (Has("propertyNames", "patternProperties")) yield return "property name constraint";
+            if (schema.TryGetProperty("allOf", out var all) && all.GetArrayLength() > 1) yield return "allOf";
+        }
+    }
+
     private static List<string> OneTypeViolations(IEnumerable<HarnessToolDefinition> catalogue)
     {
         var violations = new List<string>();

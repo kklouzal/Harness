@@ -13,20 +13,24 @@ internal static class ProviderFunctionSchema
         return new(name, description, JsonSerializer.SerializeToElement(schema));
     }
 
+    /// <summary>Moves a string's length bounds into its description.</summary>
+    internal static void DescribeLength(JsonObject schema)
+    {
+        var minimum = schema["minLength"]?.ToJsonString();
+        var maximum = schema["maxLength"]?.ToJsonString();
+        if (minimum is null && maximum is null) return;
+        schema.Remove("minLength");
+        schema.Remove("maxLength");
+        var bound = minimum is not null && maximum is not null
+            ? $"Length: {minimum} to {maximum} Unicode characters."
+            : minimum is not null ? $"At least {minimum} Unicode characters." : $"At most {maximum} Unicode characters.";
+        var description = schema["description"] is { } text && text.GetValueKind() == JsonValueKind.String ? text.GetValue<string>() : null;
+        schema["description"] = string.IsNullOrEmpty(description) ? bound : description + " " + bound;
+    }
+
     private static void Lower(JsonObject schema)
     {
-        var minimum = schema["minLength"]?.GetValue<int>();
-        var maximum = schema["maxLength"]?.GetValue<int>();
-        if (minimum is not null || maximum is not null)
-        {
-            schema.Remove("minLength");
-            schema.Remove("maxLength");
-            var bound = minimum is not null && maximum is not null
-                ? $"Length: {minimum} to {maximum} Unicode characters."
-                : minimum is not null ? $"At least {minimum} Unicode characters." : $"At most {maximum} Unicode characters.";
-            var description = schema["description"]?.GetValue<string>();
-            schema["description"] = string.IsNullOrEmpty(description) ? bound : description + " " + bound;
-        }
+        DescribeLength(schema);
 
         // Traverse schema positions only: enum/const/default/example values are data,
         // and property names can themselves be named minLength or maxLength.

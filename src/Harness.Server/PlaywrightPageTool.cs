@@ -11,6 +11,7 @@ internal static partial class PlaywrightPageTool
     internal const int MaxKeyLength = 128;
     internal const int MaxPatternLength = 4_096;
     internal const int MaxSessionLength = 32;
+    internal const string DefaultSession = "default";
     internal const int DefaultIdleMinutes = 30;
     /// <summary>A subagent works through one task without waiting for a person, and its browser counts against the few
     /// its owner may have open at once.</summary>
@@ -112,7 +113,6 @@ internal static partial class PlaywrightPageTool
         {
             type = "array",
             maxItems = Modifiers.Length,
-            uniqueItems = true,
             items = new { type = "string", @enum = Modifiers }
         },
         level = new { type = "string", @enum = ConsoleLevels, description = "console: min level." },
@@ -128,9 +128,8 @@ internal static partial class PlaywrightPageTool
         session = new
         {
             type = "string",
-            minLength = 1,
-            maxLength = MaxSessionLength,
-            pattern = "^[A-Za-z0-9][A-Za-z0-9_-]*$",
+            // The pattern carries the length too: vLLM refuses a pattern beside minLength or maxLength.
+            pattern = $"^[A-Za-z0-9][A-Za-z0-9_-]{{0,{MaxSessionLength - 1}}}$",
             description = "Browser alias."
         }
     });
@@ -435,6 +434,8 @@ internal static partial class PlaywrightPageTool
                         if (!TryString(property.Value, MaxSessionLength, false, out session)
                             || !SessionPattern().IsMatch(session!))
                             return Fail("playwright_page argument 'session' must start with an ASCII letter or digit and contain only letters, digits, '_' or '-'.");
+                        // Results call the unnamed session "default" (SessionLabel), so that name means it.
+                        if (session == DefaultSession) session = null;
                         break;
                     default:
                         if (actionForFieldErrors is not null)
@@ -876,7 +877,7 @@ internal static partial class PlaywrightPageTool
         else if (IsOutputPathAction(arguments.Action)) yield return new(single, PathAccess.Write);
     }
 
-    internal static string SessionLabel(Arguments arguments) => arguments.Session ?? "default";
+    internal static string SessionLabel(Arguments arguments) => arguments.Session ?? DefaultSession;
 
     internal static object ToProviderPayload(PlaywrightPageResult result, string? argumentCorrection = null,
         PlaywrightWorktreeMirror.Outcome? mirror = null)

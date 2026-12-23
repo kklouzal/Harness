@@ -353,7 +353,11 @@ internal static partial class PlaywrightPageRunner
 internal sealed class PlaywrightSessionManager : IAsyncDisposable
 {
     internal const int MaximumSessionsPerConversation = 2;
-    internal const int MaximumSessions = 4;
+    internal const int MaximumSessions = 8;
+    /// <summary>More browsers than this start only while <see cref="FreeMemoryForAnotherSession"/> remains: a container
+    /// over its memory limit ends with everything in it, and one browser takes about 300 MB.</summary>
+    internal const int SessionsWithoutMemoryCheck = 4;
+    internal const long FreeMemoryForAnotherSession = 2L << 30;
     internal static readonly TimeSpan IdleTimeout = TimeSpan.FromMinutes(PlaywrightPageTool.DefaultIdleMinutes);
     internal static readonly TimeSpan UnmanagedSessionLifetime = TimeSpan.FromHours(24);
     private static readonly TimeSpan SweepInterval = TimeSpan.FromMinutes(1);
@@ -376,6 +380,7 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
     private readonly ILogger? _logger;
     private readonly Action<PlaywrightSessionClosed>? _sessionClosed;
     private readonly Func<string, string, bool, Task<bool>>? _setPaused;
+    private readonly Func<long?> _availableMemory;
     private readonly object _sync = new();
     private readonly Dictionary<SessionKey, SessionEntry> _sessions = [];
 
@@ -413,7 +418,8 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
         Action<PlaywrightSessionClosed>? sessionClosed = null,
         ExecFileFence? admissionFence = null,
         TrackedFileExecutionRegistry? executionScopes = null,
-        Func<string, string, bool, Task<bool>>? setPaused = null)
+        Func<string, string, bool, Task<bool>>? setPaused = null,
+        Func<long?>? availableMemory = null)
     {
         _workspaces = workspaces;
         _timeProvider = timeProvider ?? TimeProvider.System;
@@ -433,6 +439,7 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
         _sessionClosed = sessionClosed;
         // Used only with a substituted runner, as above.
         _setPaused = setPaused;
+        _availableMemory = availableMemory ?? (() => ContainerMemory.Read()?.Available);
         _sweeper = startSweeper ? RepeatAsync(SweepInterval, SweepIdleAsync) : Task.CompletedTask;
         _pauser = startSweeper ? RepeatAsync(PauseInterval, PauseIdleAsync) : Task.CompletedTask;
     }
@@ -461,27 +468,26 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
             {
                 if (arguments.Action == "status")
                     return ClosedStatusResult(arguments);
-                else if (arguments.Action != "close" && !StartsSession(arguments.Action))
+                if (arguments.Action != "close" && !StartsSession(arguments.Action))
                     return ResourceResult(arguments, "failed", MissingSessionError(arguments));
-                else if (_sessions.Count >= MaximumSessions)
-                    return ResourceResult(arguments, "resource_limit", $"The execution runtime already has {MaximumSessions} native browser sessions open. Close an idle session before retrying.");
-                else if (_sessions.Keys.Count(candidate =>
-                        candidate.AgentId == agentId
-                        && candidate.ConversationId == conversationId)
-                    >= MaximumSessionsPerConversation)
-                    return ResourceResult(arguments, "resource_limit", $"This conversation already has {MaximumSessionsPerConversation} native browser sessions open. Close one before retrying.");
-                else
-                {
-                    // Closing a previously untracked daemon owns the same key as
-                    // opening it. Keep unconfirmed cleanup in normal bounded
-                    // accounting; a separate temporary gate could close a newer
-                    // open and then lose the failed cleanup's ownership.
-                    if (_lastSlotId == ulong.MaxValue)
-                        return ResourceResult(arguments, "resource_limit", "Browser ownership identities are exhausted; controlled runtime replacement is required.");
-                    entry = new SessionEntry(_timeProvider.GetUtcNow(), ++_lastSlotId);
-                    if (arguments.DefaultIdleMinutes is { } defaultMinutes) entry.IdleLifetime = TimeSpan.FromMinutes(defaultMinutes);
-                    _sessions.Add(key, entry);
-                }
+                var own = _sessions.Keys.Where(candidate => candidate.AgentId == agentId && candidate.ConversationId == conversationId)
+                    .Select(candidate => candidate.Session.Length == 0 ? PlaywrightPageTool.DefaultSession : candidate.Session).ToArray();
+                if (own.Length >= MaximumSessionsPerConversation)
+                    return ResourceResult(arguments, "resource_limit", $"This conversation already has {MaximumSessionsPerConversation} browser sessions open: {string.Join(", ", own)}. Close one before retrying.");
+                if (_sessions.Count >= MaximumSessions
+                    || _sessions.Count >= SessionsWithoutMemoryCheck && _availableMemory() < FreeMemoryForAnotherSession)
+                    return ResourceResult(arguments, "resource_limit", $"The execution environment has no room for another browser ({_sessions.Count} are open). " +
+                        (own.Length > 0 ? $"Close this conversation's session first: {own[0]}."
+                            : "None is this conversation's; other agents' unused ones close by themselves. Do other work and retry in a few minutes."));
+                // Closing a previously untracked daemon owns the same key as
+                // opening it. Keep unconfirmed cleanup in normal bounded
+                // accounting; a separate temporary gate could close a newer
+                // open and then lose the failed cleanup's ownership.
+                if (_lastSlotId == ulong.MaxValue)
+                    return ResourceResult(arguments, "resource_limit", "Browser ownership identities are exhausted; controlled runtime replacement is required.");
+                entry = new SessionEntry(_timeProvider.GetUtcNow(), ++_lastSlotId);
+                if (arguments.DefaultIdleMinutes is { } defaultMinutes) entry.IdleLifetime = TimeSpan.FromMinutes(defaultMinutes);
+                _sessions.Add(key, entry);
             }
             if (entry.IdleClosing)
                 return ResourceResult(arguments, "failed", "Browser session is closing after being idle. Retry open or state_load after cleanup finishes.");
@@ -1373,7 +1379,7 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
     private void ReportClosed(SessionKey key, string reason) =>
         _sessionClosed?.Invoke(new PlaywrightSessionClosed(
             key.AgentId, key.ConversationId,
-            string.IsNullOrEmpty(key.Session) ? "default" : key.Session,
+            string.IsNullOrEmpty(key.Session) ? PlaywrightPageTool.DefaultSession : key.Session,
             reason, _timeProvider.GetUtcNow()));
 
     // Actions that may create a session: open, state_load (restores into a new one) and
