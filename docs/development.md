@@ -171,7 +171,7 @@ sandboxed git runner (project setup, worktree commit, plan-mode read-only histor
 subcommand/root admission), and deliberately killed supervisor quarantine. Destroying that exact test container
 is required cleanup; it never treats killing a supervisor as child settlement.
 
-`scripts/test-browser-runtime.mjs` uses the same fixture and image to qualify the managed Playwright owner (v2); `HARNESS_TEST_BROWSER_MODE=producer` separately qualifies the pinned producer on a reference image.
+`scripts/test-browser-runtime.mjs` uses the same fixture and image to qualify the managed Playwright owner (v2); `HARNESS_TEST_BROWSER_MODE=producer` separately qualifies the pinned producer on a reference image. `HARNESS_TEST_BROWSER_MODE=pause` qualifies the [pausing of unused pages](browser.md#runtime-and-ownership) and the image's browser defaults; it waits out the real two minutes.
 
 `scripts/test-language-runtime.mjs` uses the same fixture to run the four shipped
 language packs in that image (read-only tools mount, production 2 CPU / 4 GiB limits,

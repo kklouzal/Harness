@@ -1,21 +1,28 @@
 // Managed v2 qualification against a selected immutable matching image.
 // HARNESS_TEST_BROWSER_MODE=producer separately qualifies the pinned producer
 // on a reference image; its results never qualify a managed implementation.
+// HARNESS_TEST_BROWSER_MODE=pause qualifies the pausing of unused browsers and
+// the image's browser defaults; it waits out the real idle time (2 minutes).
 // Only the generated network-none fixture/container/volumes are affected.
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { chown, mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { withRuntimeFixture, runDockerExit } from './runtime-test-fixture.mjs';
 
 let stage = 'setup';
 const bootstrapSource = fileURLToPath(new URL('../src/Harness.BrowserRuntime/owned-cli-client.cjs', import.meta.url));
 const mode = process.env.HARNESS_TEST_BROWSER_MODE ?? 'managed';
-assert.ok(mode === 'managed' || mode === 'producer', 'Browser test mode must be managed or producer');
+assert.ok(['managed', 'producer', 'pause'].includes(mode), 'Browser test mode must be managed, producer or pause');
 await withRuntimeFixture(async fixture => {
   if (mode === 'managed') {
     await qualifyManaged(fixture, value => { stage = value; });
+    return;
+  }
+  if (mode === 'pause') {
+    await qualifyPause(fixture, value => { stage = value; });
     return;
   }
   const { name, workspace, uid, docker, marker } = fixture;
@@ -100,6 +107,98 @@ await withRuntimeFixture(async fixture => {
       'local-early-exit-no-forged-receipt', 'transport-rejection-no-receipt', 'graceful-close'] }));
 }, { stage: () => stage, memory: '2g', cpus: '2', deadlineMs: 240_000,
   bindings: mode === 'producer' ? [{ source: bootstrapSource, target: '/opt/harness-browser/owned-cli-client.cjs' }] : [] });
+
+async function qualifyPause(fixture, setStage) {
+  const { image, name, workspace, uid, docker, request } = fixture;
+  const initial = await request('/v1/file-executions/state');
+  const fence = (await request('/v1/file-executions/reset', { fence: initial.value.fence })).value.fence;
+  // One agent each, since a direct command resumes every browser of its agent.
+  const sessions = [];
+  for (const purpose of ['managed', 'direct', 'closed']) {
+    const agent = randomUUID();
+    for (const relative of ['', '.home', '.tmp', '.playwright']) {
+      const directory = path.join(workspace, agent, relative);
+      await mkdir(directory, { recursive: true }); await chown(directory, uid, uid);
+    }
+    sessions.push({ purpose, agent, conversation: randomUUID() });
+  }
+  const [managed, direct, closed] = sessions;
+  const action = async (session, verb, args = {}) => {
+    const result = await request('/v2/playwright', { agentId: session.agent, runId: randomUUID(),
+      conversationId: session.conversation, fileFence: fence, arguments: { action: verb, ...args } }, 90_000);
+    assert.equal(result.status, 200, JSON.stringify(result.value));
+    assert.equal(result.value.status, 'succeeded', JSON.stringify(result.value));
+    return result.value;
+  };
+  // Every process below one session's native owner, with its state and command line.
+  const listTree = 'import os,json,sys; table={}\n'
+    + 'for value in os.listdir("/proc"):\n'
+    + ' if not value.isdigit(): continue\n'
+    + ' try:\n'
+    + '  stat=open("/proc/"+value+"/stat").read().rsplit(")",1)[1].split(); args=open("/proc/"+value+"/cmdline","rb").read(65537).split(b"\\0")\n'
+    + '  table[int(value)]=(stat[0],int(stat[1]),args)\n'
+    + ' except (FileNotFoundError,ProcessLookupError): pass\n'
+    + 'owned={pid for pid,(_,_,args) in table.items() if b"--playwright-owner" in args and any(sys.argv[1].encode() in item for item in args)}\n'
+    + 'assert len(owned)==1,owned\nroot=set(owned)\n'
+    + 'while True:\n'
+    + ' more={pid for pid,(_,parent,_) in table.items() if parent in owned}-owned\n'
+    + ' if not more: break\n'
+    + ' owned|=more\n'
+    + 'print(json.dumps([{"state":table[pid][0],"command":b" ".join(table[pid][2]).decode("utf8","replace")} for pid in owned-root if table[pid][0]!="Z"]))';
+  const nativeSession = session => `conversation-${session.conversation.replaceAll('-', '')}`;
+  const tree = async session => JSON.parse(await docker(['exec', name, '/usr/bin/python3', '-c', listTree, nativeSession(session)]));
+  const isPaused = async session => (await tree(session)).every(process => process.state === 'T');
+  const cpuSeconds = async () => Number(/^usage_usec (\d+)$/m.exec(await docker(['exec', name, 'cat', '/sys/fs/cgroup/cpu.stat']))[1]) / 1e6;
+  const cpuLoad = async () => { const before = await cpuSeconds(); await delay(4000); return (await cpuSeconds() - before) / 4; };
+
+  setStage('animating pages with the image defaults');
+  const animate = '() => { document.body.innerHTML = "<canvas width=1280 height=720>"; const c = document.querySelector("canvas").getContext("2d");'
+    + ' window.frames_ = 0; const f = () => { for (let i = 0; i < 400; i++) { c.fillStyle = `hsl(${(i + window.frames_) % 360} 80% 50%)`;'
+    + ' c.fillRect(Math.random() * 1280, Math.random() * 720, 90, 90); } window.frames_++; requestAnimationFrame(f); }; f(); return true; }';
+  for (const session of sessions) {
+    await action(session, 'open', { url: 'about:blank' });
+    await action(session, 'evaluate', { code: animate });
+  }
+  const processes = await tree(managed);
+  assert.ok(processes.some(process => process.command.includes('--type=renderer')));
+  assert.ok(!processes.some(process => process.command.includes('--top-chrome-webui')), 'Chromium preloaded its unused address bar pages');
+  assert.ok(!await isPaused(managed));
+  const running = await cpuLoad();
+
+  setStage('unused browsers are paused');
+  const deadline = Date.now() + 150_000;
+  while (!(await Promise.all(sessions.map(isPaused))).every(Boolean)) {
+    assert.ok(Date.now() < deadline, 'Unused browsers were not paused');
+    await delay(2000);
+  }
+  const paused = await cpuLoad();
+  assert.ok(paused < 0.1 && paused < running / 5, `Paused browsers use ${paused} CPUs (${running} before)`);
+
+  setStage('a managed action continues a paused browser');
+  const first = await action(managed, 'evaluate', { code: '() => window.frames_' });
+  assert.match(first.note, /was paused/);
+  await delay(500);
+  const second = await action(managed, 'evaluate', { code: '() => window.frames_' });
+  assert.ok(second.result > first.result, `Animation did not continue: ${first.result}, ${second.result}`);
+  assert.equal(second.note ?? null, null);
+  assert.ok(await isPaused(direct) && await isPaused(closed), 'Another agent\'s browser was resumed');
+
+  setStage('a direct CLI command continues a paused browser');
+  const target = `/workspaces/${direct.agent}`;
+  const answered = await runDockerExit(['exec', '--workdir', target, '--env', `HOME=${target}/.home`, '--env', `TMPDIR=${target}/.tmp`,
+    name, '/usr/local/bin/playwright-cli', '--json', `-s=${nativeSession(direct)}`, 'eval', '() => window.frames_ > 0'], { timeout: 45_000 });
+  assert.equal(answered.exitCode, 0, answered.stderr.toString());
+  assert.equal(JSON.parse(answered.stdout.toString()).result, 'true');
+  assert.ok(!await isPaused(direct));
+
+  setStage('a paused browser closes in an orderly way');
+  assert.ok(await isPaused(closed));
+  const started = Date.now();
+  assert.equal((await action(closed, 'close')).result.processSettlementConfirmed, true);
+  for (const session of [managed, direct]) await action(session, 'close');
+  console.log(JSON.stringify({ image, qualification: 'pause', cpusRunning: Number(running.toFixed(2)), cpusPaused: Number(paused.toFixed(3)),
+    closeMilliseconds: Date.now() - started, passed: ['image-defaults', 'unused-paused', 'managed-action-continues', 'direct-command-continues', 'paused-close'] }));
+}
 
 async function qualifyManaged(fixture, setStage) {
   const { image, name, workspace, uid, docker, request, marker } = fixture;

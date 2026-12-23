@@ -3887,7 +3887,8 @@ internal sealed class RunWorker(
                     context.AgentId,
                     context.Claim.Id,
                     context.Claim.ConversationId,
-                    call.Playwright,
+                    context.Claim.IsSubagent
+                        ? call.Playwright with { DefaultIdleMinutes = PlaywrightPageTool.SubagentIdleMinutes } : call.Playwright,
                     cancellationToken);
                 // The browser runs in the agent workspace; a worktree conversation's tools look in the worktree.
                 var mirror = context.Root.Kind == ExecutionRootKind.Worktree

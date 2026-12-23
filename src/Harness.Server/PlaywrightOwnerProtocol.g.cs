@@ -4,8 +4,11 @@ internal static class PlaywrightOwnerProtocol
     internal const int Exec = 1;
     internal const int Close = 2;
     internal const int Inspect = 3;
+    internal const int Pause = 4;
+    internal const int Resume = 5;
     internal const int Completed = 128;
     internal const int Authority = 129;
+    internal const int Paused = 130;
     internal const int Owned = 1;
     internal const int Foreign = 2;
     internal const int Gone = 0;

@@ -109,6 +109,8 @@ internal sealed class PlaywrightSessionOwner : IAsyncDisposable
     private readonly TaskCompletionSource _ownerSettlement = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private Pending? _pending;
     private Inspection? _inspection;
+    private TaskCompletionSource<bool>? _pausing;
+    private bool _paused;
     private ulong _sequence;
     private bool _closing;
     private bool _settled;
@@ -171,6 +173,13 @@ internal sealed class PlaywrightSessionOwner : IAsyncDisposable
     internal bool SettlementConfirmed
     {
         get { lock (_sync) return _settled; }
+    }
+
+    /// <summary>Whether the browser is stopped, by the native owner's last answer: also one that came after its caller
+    /// gave up.</summary>
+    internal bool IsPaused
+    {
+        get { lock (_sync) return _paused; }
     }
 
     internal string? Diagnostic
@@ -240,7 +249,7 @@ internal sealed class PlaywrightSessionOwner : IAsyncDisposable
                 throw new InvalidOperationException("Native browser owner is closing; no action was sent.");
             if (_failure is not null)
                 throw new IOException("Native browser owner control is unavailable; close the session before retrying.", _failure);
-            if (_pending is not null || _inspection is not null || _actionUnconfirmed)
+            if (_pending is not null || _inspection is not null || _pausing is not null || _actionUnconfirmed)
                 throw new InvalidOperationException(
                     "The preceding browser action is still running or its completion is unconfirmed. " +
                     "No new action was sent. Wait for its actual result or close this session; do not replay the action.");
@@ -251,6 +260,7 @@ internal sealed class PlaywrightSessionOwner : IAsyncDisposable
             operation?.Register(action.Settlement, () => PendingLive);
             _actionLease = action;
             _pending = pending = new(_sequence);
+            _paused = false; // The native owner continues the browser before it runs a command.
             write = _lastWrite = WriteCommandAsync((byte)PlaywrightOwnerProtocol.Exec, payload);
         }
         await write;
@@ -270,7 +280,8 @@ internal sealed class PlaywrightSessionOwner : IAsyncDisposable
         Task write;
         lock (_sync)
         {
-            if (_closing || _failure is not null || _pending is not null || _inspection is not null || _actionUnconfirmed)
+            if (_closing || _failure is not null || _pending is not null || _inspection is not null || _pausing is not null
+                || _actionUnconfirmed)
                 throw new InvalidOperationException("Browser ownership cannot be inspected while its action/control state is unsettled.");
             if (processId <= 0 || _sequence == ulong.MaxValue)
                 throw new ArgumentException("Browser process identity is invalid.");
@@ -283,6 +294,26 @@ internal sealed class PlaywrightSessionOwner : IAsyncDisposable
         }
         await write;
         return await inspection.Completion.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+    }
+
+    /// <summary>Stops or continues the whole browser process tree; answers whether it is stopped now. The next action
+    /// and closing continue it by themselves.</summary>
+    internal async Task<bool> SetPausedAsync(bool paused, CancellationToken token)
+    {
+        await _ready.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+        TaskCompletionSource<bool> pausing;
+        Task write;
+        lock (_sync)
+        {
+            if (_closing || _failure is not null || _pending is not null || _inspection is not null || _pausing is not null
+                || _actionUnconfirmed)
+                throw new InvalidOperationException("A browser cannot be paused or resumed while its action/control state is unsettled.");
+            _pausing = pausing = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            write = _lastWrite = WriteCommandAsync(
+                (byte)(paused ? PlaywrightOwnerProtocol.Pause : PlaywrightOwnerProtocol.Resume), []);
+        }
+        await write;
+        return await pausing.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
     }
 
     internal static byte[] EncodeCommand(ulong id, IReadOnlyList<string> arguments)
@@ -395,6 +426,22 @@ internal sealed class PlaywrightSessionOwner : IAsyncDisposable
                     inspection.Completion.TrySetResult(state);
                     continue;
                 }
+                if (header[0] == PlaywrightOwnerProtocol.Paused && length == 1)
+                {
+                    var paused = new byte[1];
+                    await stream.ReadExactlyAsync(paused);
+                    TaskCompletionSource<bool> pausing;
+                    lock (_sync)
+                    {
+                        if (_pausing is not { } expected || paused[0] > 1)
+                            throw new IOException("Native browser owner reported an unrequested or invalid pause state.");
+                        pausing = expected;
+                        _pausing = null;
+                        _paused = paused[0] == 1;
+                    }
+                    pausing.TrySetResult(paused[0] == 1);
+                    continue;
+                }
                 if (header[0] != PlaywrightOwnerProtocol.Completed
                     || length < PlaywrightOwnerProtocol.ReplyFixedBytes
                     || length > PlaywrightOwnerProtocol.ReplyFixedBytes + PlaywrightOwnerProtocol.MaxStdout + PlaywrightOwnerProtocol.MaxStderr)
@@ -445,6 +492,13 @@ internal sealed class PlaywrightSessionOwner : IAsyncDisposable
                     _ = inspection.Completion.Task.Exception;
                     _inspection = null;
                 }
+                if (_pausing is { } pausing)
+                {
+                    pausing.TrySetException(_failure ?? new IOException("Native browser owner closed during a pause."));
+                    _ = pausing.Task.Exception;
+                    _pausing = null;
+                }
+                _paused = false; // Without its control the native owner continues and ends the browser.
             }
         }
     }
