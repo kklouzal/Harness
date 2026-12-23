@@ -478,6 +478,8 @@ Verify schema 52, both application images, channel admission and Chatter before 
 
 What each recent rollout applied.
 
+The 2026-12-22 rollout of `0eda043f66aa` applied every image: the server, web and native worker of this release only work together. Schema version 59 removes the goal ledger's tables, columns and settings and adds `task_ledger_revisions` and two runtime settings; no other row changes. The server was stopped and a dump taken before it. A schema-58 image refuses a version-59 database: to go back, stop the server, restore that dump (later work is lost) and apply the previous image entries and manifests, which still have the `GoalLedger__*` variables.
+
 The 2026-12-22 web rollout of `4f6a9ca2225f` applied only the web Deployment and its two Services' source annotations: since `ee49b0d4483f` nothing else that runs here changed (the server image differs only in the installer bundle it carries). No stop and no dump: the old Pod serves until the new one is ready. To go back, apply the previous web image entry.
 
 The 2026-12-22 rollout of `ee49b0d4483f` applied every image, the first here from the registry instead of a local import. The schema version stays 58: the server was stopped and a dump taken as a precaution, and the migration only replaces two stored functions and the goal retry triggers. To go back, apply the previous image entries; no database restore is needed.
