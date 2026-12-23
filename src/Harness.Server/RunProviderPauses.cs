@@ -12,7 +12,7 @@ internal sealed class RunPausedException(ProviderOutageSnapshot outage)
 
 /// <summary>
 /// The run side of provider outages: it pauses runs on the shared tracker, resumes them when their provider answers
-/// (spread a little, oldest first; RunWorker's concurrency bounds how many run at once), ends them cleanly when their
+/// (spread a little, oldest first; RunProviderPlaces bounds how many run at once), ends them cleanly when their
 /// provider is disabled, removed or changes model, and keeps the conversations' streams told so the web notice follows.
 /// A run that ends while paused (cancel, Stop, voice stop word, disablement, deletion) has no worker to finish it: its
 /// terminal bookkeeping (coding turn commit, subagent settlement, wakes) is handed to RunWorker's detached settlement.

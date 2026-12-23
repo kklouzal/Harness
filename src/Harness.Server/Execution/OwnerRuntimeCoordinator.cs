@@ -140,7 +140,8 @@ internal sealed class OwnerRuntimeCoordinator(
     private const int FastPolls = 10;
     private static readonly TimeSpan SlowPollInterval = TimeSpan.FromSeconds(2);
     private static TimeSpan PollDelay(int attempt) => attempt < FastPolls ? PollInterval : SlowPollInterval;
-    internal const int MaximumWaitersPerOwner = 32;
+    // A run waits once, for its first tool. All 64 runs an installation executes at once can be one owner's, beside its other work.
+    internal const int MaximumWaitersPerOwner = 64 + 32;
     internal const int MaximumWaiters = 256;
 
     private sealed class Entry(Guid owner)

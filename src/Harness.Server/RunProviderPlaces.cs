@@ -12,8 +12,8 @@
 /// <para>
 /// The number is read in the background and only for a server that already runs <see cref="PerProvider"/> runs, so choosing the
 /// next run never waits for a server; a changed reading wakes the worker that looks for work. A server that stops answering
-/// keeps its last number. <see cref="RunExecutionSettlement"/>'s claim gate and RunWorker's one searching worker serialize
-/// asking for room and taking a place.
+/// keeps its last number while runs execute on it. Only RunWorker's one searching worker asks for room and takes places, so
+/// the room it found is still there when it takes the place.
 /// </para>
 /// </summary>
 internal sealed class RunProviderPlaces(
@@ -83,13 +83,13 @@ internal sealed class RunProviderPlaces(
             _running--;
             server.Running--;
             if (subagent) server.Subagents--;
-            ForgetLocked(key, server, reading: server.Reading is { IsCompleted: false });
+            ForgetLocked(key, server);
         }
     }
 
-    private void ForgetLocked(string key, Server server, bool reading)
+    private void ForgetLocked(string key, Server server)
     {
-        if (server.Running == 0 && !reading) _servers.Remove(key);
+        if (server.Running == 0 && server.Reading is null) _servers.Remove(key);
     }
 
     private static string KeyOf(ProviderConfig provider) => provider.BaseUrl is null
@@ -99,7 +99,7 @@ internal sealed class RunProviderPlaces(
     private void RefreshLocked(string key, Server server, ProviderConfig provider, CancellationToken lifetime)
     {
         if (provider.Type is not (ProviderTypes.TensorFold or ProviderTypes.LlamaCpp) || provider.BaseUrl is null
-            || server.Reading is { IsCompleted: false }
+            || server.Reading is not null
             || server.ReadAt is { } readAt && _clock.GetElapsedTime(readAt) < server.Lifetime) return;
         server.Reading = ReadAsync(key, server, provider, lifetime);
     }
@@ -135,7 +135,8 @@ internal sealed class RunProviderPlaces(
             server.HeldForMemory = reported.HeldForMemory;
             server.ReadAt = _clock.GetTimestamp();
             server.Lifetime = reported.Known ? ReadingLifetime : FailedReadingLifetime;
-            ForgetLocked(key, server, reading: false);
+            server.Reading = null;
+            ForgetLocked(key, server);
         }
         if (numberChanged && logger.IsEnabled(LogLevel.Information))
             logger.LogInformation("Provider {Provider} serves {Requests} requests at once; up to {Runs} runs execute on it",

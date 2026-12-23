@@ -181,6 +181,33 @@ public sealed class RunProviderPlacesTests
         }
     }
 
+    [PostgreSqlFact]
+    public async Task AResumedRunWaitsForAPlaceAndAChangedAddressIsAnotherServer()
+    {
+        await using var scene = await Scene.CreateAsync();
+        var (places, _) = new Servers().Places();
+        var settlement = new RunExecutionSettlement();
+        var held = Take(places, Provider(ProviderTypes.TensorFold, TensorFoldUrl), RunProviderPlaces.DefaultPerProvider);
+        var resumed = await scene.QueueAsync(scene.TensorFold);
+        await scene.ResumeAsync(resumed);
+        Assert.Null(await settlement.ClaimAsync(scene.Cs, () => { }, Token, places: places));
+        // Runs keep the address they were admitted with, so one provider can have runs for two servers.
+        await scene.MoveTensorFoldAsync("http://moved.invalid/");
+        var moved = await scene.QueueAsync(scene.TensorFold);
+        Assert.Equal(moved, await ClaimAsync());
+        Assert.Null(await settlement.ClaimAsync(scene.Cs, () => { }, Token, places: places));
+        held[0].Dispose();
+        // Nothing else waits: the resumed run alone makes its provider one to ask for.
+        Assert.Equal(resumed, await ClaimAsync());
+
+        async Task<Guid> ClaimAsync()
+        {
+            using var execution = Assert.IsType<RunExecutionSettlement.Execution>(await settlement.ClaimAsync(scene.Cs, () => { }, Token, places: places));
+            places.Take(execution.Claim.Provider, execution.Claim.IsSubagent);
+            return execution.Claim.Id;
+        }
+    }
+
     // The reported fault: with one limit for every provider, four runs on one kept its other lanes idle and every other provider waiting.
     [PostgreSqlFact]
     public async Task TheWorkerFillsEveryProviderAtOnce()
@@ -213,7 +240,12 @@ public sealed class RunProviderPlacesTests
             await StartedAsync(ProviderTypes.TensorFold, 9);
         }
         finally { release.Release(100); }
-        while (await scene.CountAsync("queued") + await scene.CountAsync("running") > 0) await Task.Delay(50, Token);
+        var end = DateTime.UtcNow.AddSeconds(30);
+        while (await scene.CountAsync("queued") + await scene.CountAsync("running") > 0)
+        {
+            Assert.True(DateTime.UtcNow < end, await scene.ErrorsAsync());
+            await Task.Delay(50, Token);
+        }
 
         async Task StartedAsync(string type, int count)
         {
@@ -306,6 +338,16 @@ public sealed class RunProviderPlacesTests
                 """ : ""), ("run", run), ("conversation", conversation), ("provider", provider), ("root", _root), ("handle", $"part-{++_members}"));
             return run;
         }
+
+        // The run paused for its provider, which has answered again.
+        internal Task ResumeAsync(Guid run) => ExecuteAsync("""
+            UPDATE runs SET status='running',started_at=clock_timestamp(),provider_wait_since=clock_timestamp(),provider_wait_state='{}',
+                provider_wait_resume_at=clock_timestamp() WHERE id=@run
+            """, ("run", run));
+
+        internal Task MoveTensorFoldAsync(string url) => ExecuteAsync(
+            "UPDATE providers SET base_url=@url,configuration=jsonb_build_object('baseUrl',@url) WHERE id=@provider",
+            ("url", url), ("provider", TensorFold));
 
         internal async Task<long> CountAsync(string status) => (long)(await ScalarAsync("SELECT count(*) FROM runs WHERE status=@status", ("status", status)))!;
 

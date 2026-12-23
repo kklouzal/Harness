@@ -441,16 +441,17 @@ one-slot server, one long coding task would keep every other conversation waitin
 - Subagents may fill a server, but do not keep other runs (people's conversations, the main
   agent's own turns, scheduled runs) waiting behind a whole team: up to
   `RunWorker:ConcurrencyPerProvider` of those start whatever subagents hold.
-- While TensorFold holds a request for memory, no further subagent starts beyond that number.
+- While TensorFold holds a request for memory, its lanes do not count: runs start as on a provider
+  that does not report a number.
 - `RunWorker:MaxConcurrency` (default 64) bounds the whole installation. Its last places (an eighth,
   at most `RunWorker:ConcurrencyPerProvider`) go only to servers below that number, so one large
   server cannot take them all.
 
 Harness reads the number in the background, only for a server that already runs
-`RunWorker:ConcurrencyPerProvider` runs, at most every 5 seconds (30 after a failure); a server
-that stops answering keeps its last number. The log records each change. Within one provider, an
-account's runs start in the order they were queued, except where the first rule above lets a
-later one start.
+`RunWorker:ConcurrencyPerProvider` runs, at most every 5 seconds (30 after a failure; llama.cpp's
+slots every 5 minutes); a server that stops answering keeps its last number while runs execute on
+it. The log records each change. Within one provider, an account's runs start in the order they
+were queued, except where the first rule above lets a later one start.
 
 ### Background admission
 
