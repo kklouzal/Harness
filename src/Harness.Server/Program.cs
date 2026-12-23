@@ -362,6 +362,7 @@ builder.Services.AddHostedService<CompanionLifecycleWorker>();
 builder.Services.AddSingleton(_ => new SseBaselineIdGenerator());
 builder.Services.AddSingleton<RunWorkerWakeSignal>();
 builder.Services.AddSingleton<RunExecutionSettlement>();
+builder.Services.AddSingleton<RunProviderPlaces>();
 builder.Services.AddSingleton<ConversationDeletionSettlement>();
 builder.Services.AddSingleton<ConversationTurnAdmissionService>();
 builder.Services.AddSingleton<ConversationTurnEditService>();
@@ -527,6 +528,7 @@ app.MapGet("/api/runtime", async (IOwnerRuntimes owners, CurrentIdentity identit
         workers = new
         {
             runs = RunWorker.ReadMaxConcurrency(app.Configuration),
+            runs_per_provider = RunProviderPlaces.ReadPerProvider(app.Configuration),
             background_exec = execScheduling.TotalConcurrency,
             background_exec_finite = execScheduling.FiniteConcurrency,
             background_exec_service = execScheduling.ServiceConcurrency,

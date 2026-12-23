@@ -19,8 +19,9 @@ internal sealed class LlamaCppRequestSlotResolver(
         if (!Enum.IsDefined(lane))
             throw new ArgumentOutOfRangeException(nameof(lane));
 
-        var slots = await GetTotalSlotsAsync(provider, cancellationToken);
-        if (slots < 2) return null;
+        // Exactly two slots keep background work off the conversation's cached prefix. Pinned to two of more, runs would leave
+        // the others idle: there llama.cpp chooses among its free slots, by longest shared prefix.
+        if (await GetTotalSlotsAsync(provider, cancellationToken) != 2) return null;
         return lane switch
         {
             HarnessProviderRequestLane.ForegroundConversation => 0,
@@ -29,7 +30,7 @@ internal sealed class LlamaCppRequestSlotResolver(
         };
     }
 
-    private async Task<int> GetTotalSlotsAsync(
+    internal async Task<int> GetTotalSlotsAsync(
         ProviderConfig provider,
         CancellationToken cancellationToken)
     {

@@ -414,6 +414,21 @@ public sealed class ProviderAdapterCatalogTests
         }
     }
 
+    // Pinned to two slots, every further slot of a larger server would stay idle.
+    [Theory]
+    [InlineData(1, null, null)]
+    [InlineData(2, 0, 1)]
+    [InlineData(4, null, null)]
+    public async Task LlamaCppPinsRequestsOnlyOnAServerWithTwoSlots(int slots, int? foreground, int? background)
+    {
+        var resolver = new LlamaCppRequestSlotResolver(new OpenAiCompatibleContextService(
+            new AnyNamedRecordingHttpClientFactory(_ => Task.FromResult(Json($$"""{"total_slots":{{slots}}}""")))));
+        var provider = new ProviderConfig(Guid.NewGuid(), null, "llama.cpp", ProviderTypes.LlamaCpp, new Uri("http://provider.invalid/"),
+            "selected-model", TimeSpan.FromSeconds(30), true, 0);
+        Assert.Equal(foreground, await resolver.ResolveSlotAsync(provider, HarnessProviderRequestLane.ForegroundConversation, CancellationToken.None));
+        Assert.Equal(background, await resolver.ResolveSlotAsync(provider, HarnessProviderRequestLane.BackgroundMaintenance, CancellationToken.None));
+    }
+
     [Fact]
     public async Task LlamaCppSlotDiscoveryAbandonedByItsWaiterIsNotReplayedAsAFailure()
     {

@@ -24,7 +24,8 @@
 | `Companion:ConfirmationTimeoutSeconds` | direct backend key only | how long a [device confirmation](companion.md#device-protections) waits for the owner before the call is refused unrun, integer 30–900 (default 600) |
 | `Accounts:PublicOrigin` | `HARNESS_PUBLIC_ORIGIN` (default `http://localhost:<HARNESS_PORT>`) | the one browser origin: its scheme and port are required of every session, and account links are built from it. `https`, or `http` on a loopback address only |
 | `Database:RuntimeRole` | not set in Compose | the serving login's role, granted table rights without ownership by the schema path so row-level security binds it ([Private data](architecture.md#private-data)) |
-| `RunWorker:MaxConcurrency` | `HARNESS_RUN_WORKER_MAX_CONCURRENCY` | concurrent conversation-run workers, integer 1–64 (default 4); the database still enforces one active run per conversation |
+| `RunWorker:MaxConcurrency` | `HARNESS_RUN_WORKER_MAX_CONCURRENCY` | the most conversation runs that execute at once in the whole installation, integer 1–64 (default 64). What each provider serves usually binds first ([runs at once](providers.md#runs-at-once)); lower it where the server has little memory. The database still enforces one active run per conversation |
+| `RunWorker:ConcurrencyPerProvider` | `HARNESS_RUN_WORKER_CONCURRENCY_PER_PROVIDER` | runs that execute at once on a provider that does not report how many requests it serves, and the least for one that does, integer 1–64 (default 4) |
 | `ExecJobs:FiniteConcurrency` | direct backend key only | finite background slots, integer 1–32, default 2 |
 | `ExecJobs:ServiceConcurrency` | direct backend key only | indefinite-service slots, integer 1–32, default 2; combined concurrency must not exceed 32 |
 | `ExecJobs:MaxQueued` | direct backend key only | installation-wide waiting-job capacity, integer 1–4096, default 64 |
