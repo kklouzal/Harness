@@ -480,7 +480,7 @@ Verify schema 52, both application images, channel admission and Chatter before 
 
 What each recent rollout applied.
 
-The 2026-12-22 rollout of `ed4d39d1198c` applied every image: the server and the execution runtime of this release share the browser limits, and the native worker the browser pausing. The schema version stays 59 and no migration runs; the server was stopped and a dump taken as a precaution. Each provider now runs as many turns at once as its server reports places for, at least `RunWorker:ConcurrencyPerProvider`. To go back, apply the previous image entries; no database restore is needed.
+The 2026-12-22 rollout of `ed4d39d1198c` applied every image: the server and the execution runtime of this release share the browser limits, and the execution runtime pauses unused browsers. The schema version stays 59 and no migration runs; the server was stopped and a dump taken as a precaution. Each provider now runs as many turns at once as its server reports places for, at least `RunWorker:ConcurrencyPerProvider`. To go back, apply the previous image entries; no database restore is needed.
 
 The 2026-12-22 rollout of `0eda043f66aa` applied every image: the server, web and native worker of this release only work together. Schema version 59 removes the goal ledger's tables, columns and settings and adds `task_ledger_revisions` and two runtime settings; no other row changes. The server was stopped and a dump taken before it. A schema-58 image refuses a version-59 database: to go back, stop the server, restore that dump (later work is lost) and apply the previous image entries and manifests, which still have the `GoalLedger__*` variables.
 
