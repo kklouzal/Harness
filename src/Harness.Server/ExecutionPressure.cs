@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Text;
 
 internal sealed record ExecutionPressure(
     ulong MemoryBytes, ulong MemoryLimitBytes, long MemoryEpisode,
@@ -123,7 +122,10 @@ internal sealed class ExecutionPressureSampler(Func<string, string?> read, TimeP
     }
 }
 
-/// <summary>Best-effort, per-run delivery. Passive access never acquires or starts a runtime.</summary>
+/// <summary>
+/// Best-effort, per-run delivery as a note on a tool result (<see cref="ToolResultNotes"/>). Passive access never acquires or
+/// starts a runtime.
+/// </summary>
 internal sealed class ExecutionPressureNotice(IOwnerRuntimes? owners, Guid owner)
 {
     private IExecRuntime? _runtime;
@@ -131,10 +133,17 @@ internal sealed class ExecutionPressureNotice(IOwnerRuntimes? owners, Guid owner
     private long _cpu;
     private bool _unsupported;
 
-    internal sealed record Candidate(IExecRuntime Runtime, long MemoryEpisode, long CpuEpisode, string Text);
+    // The notes stay in the context, so each subject has a bound per run and window: a model told this often gains nothing more.
+    internal const int MaximumNotesPerSubject = 8;
 
-    internal async Task<Candidate?> ReadAsync(CancellationToken cancellationToken)
+    internal sealed record Candidate(IExecRuntime Runtime, long MemoryEpisode, long CpuEpisode, ToolResultNoteKind Kind, string Text);
+
+    /// <summary>The note due now, or null. <paramref name="sent"/>: the run's notes in this window.</summary>
+    internal async Task<Candidate?> ReadAsync(IReadOnlyList<ToolResultNoteKind> sent, CancellationToken cancellationToken)
     {
+        var memoryAllowed = sent.Count(kind => kind is ToolResultNoteKind.MemoryPressure or ToolResultNoteKind.MemoryAndCpuPressure) < MaximumNotesPerSubject;
+        var cpuAllowed = sent.Count(kind => kind is ToolResultNoteKind.CpuPressure or ToolResultNoteKind.MemoryAndCpuPressure) < MaximumNotesPerSubject;
+        if (!memoryAllowed && !cpuAllowed) return null;
         var runtime = owners?.TryRunning(owner);
         if (!ReferenceEquals(runtime, _runtime))
         {
@@ -155,18 +164,19 @@ internal sealed class ExecutionPressureNotice(IOwnerRuntimes? owners, Guid owner
         if (!ReferenceEquals(runtime, owners?.TryRunning(owner))) return null;
         if (pressure is null) { _unsupported = true; return null; }
 
-        string? notice = null;
-        if (pressure.MemoryEpisode > _memory)
+        // The note stays on this result in later requests, so it says when it was true.
+        string? memory = null, cpu = null;
+        if (memoryAllowed && pressure.MemoryEpisode > _memory)
         {
-            notice = FormattableString.Invariant(
+            memory = FormattableString.Invariant(
                 $"Harness local execution container (shared by this account) memory pressure: about {pressure.MemoryBytes / 1_048_576} MiB working set against a {pressure.MemoryLimitBytes / 1_048_576} MiB limit. Close unused Playwright sessions with playwright_page close and inspect or cancel unneeded background jobs with exec_history and exec_cancel when those tools are available. Avoid overlapping memory-heavy work.");
         }
-        if (pressure.CpuEpisode > _cpu)
-        {
-            var cpu = FormattableString.Invariant($"Harness execution CPU quota throttled {pressure.ThrottledPeriodsPercent}% of recently sampled bandwidth periods. Reduce parallel work if possible.");
-            notice = notice is null ? cpu : notice + " " + cpu;
-        }
-        return notice is null ? null : new Candidate(runtime, pressure.MemoryEpisode, pressure.CpuEpisode, notice);
+        if (cpuAllowed && pressure.CpuEpisode > _cpu)
+            cpu = FormattableString.Invariant($"Harness execution CPU quota throttled {pressure.ThrottledPeriodsPercent}% of recently sampled bandwidth periods. Reduce parallel work if possible.");
+        if (memory is null && cpu is null) return null;
+        return new Candidate(runtime, pressure.MemoryEpisode, pressure.CpuEpisode,
+            memory is null ? ToolResultNoteKind.CpuPressure : cpu is null ? ToolResultNoteKind.MemoryPressure : ToolResultNoteKind.MemoryAndCpuPressure,
+            ReadingPrefix + string.Join(' ', new[] { memory, cpu }.OfType<string>()));
     }
 
     internal bool IsCurrent(Candidate candidate) => ReferenceEquals(candidate.Runtime, owners?.TryRunning(owner));
@@ -179,13 +189,5 @@ internal sealed class ExecutionPressureNotice(IOwnerRuntimes? owners, Guid owner
     }
 
     internal const string NoteKey = "harness_execution_pressure";
-
-    // property: also a lead's reminder (CodingLead.ReminderKey), sent the same way.
-    internal static string Decorate(string content, string? notice, int maximumBytes, string property = NoteKey)
-    {
-        if (notice is null || Encoding.UTF8.GetByteCount(content) > maximumBytes - Encoding.UTF8.GetByteCount(notice) - 128)
-            return content;
-        var decorated = ToolCallNormalizer.WithNote(content, notice, property);
-        return Encoding.UTF8.GetByteCount(decorated) <= maximumBytes ? decorated : content;
-    }
+    internal const string ReadingPrefix = "Reading taken with this result; it may have changed since. ";
 }

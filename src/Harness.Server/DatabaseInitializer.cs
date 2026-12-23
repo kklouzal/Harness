@@ -3442,7 +3442,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 59;
+    internal const int SchemaVersion = 60;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3648,7 +3648,7 @@ internal sealed class DatabaseInitializer(
         await using (var visibility = new NpgsqlCommand(TranscriptVisibility.SchemaSql, connection, transaction))
             await visibility.ExecuteNonQueryAsync(cancellationToken);
         await DenyRuleStore.MigrateAsync(connection, transaction, cancellationToken);
-        foreach (var schema in new[] { SkillStore.SchemaSql, SkillContextSession.SchemaSql, RuntimeStatusFrames.SchemaSql, NodeFrames.SchemaSql, ProjectInstructions.SchemaSql, SkillLearningStore.SchemaSql, MemoryWikiEnhancements.SchemaSql, CodingSchema.SchemaSql, UpstreamStore.SchemaSql, CodingSchema.UpstreamForeignKeysSql, SideQuestionService.SchemaSql, LanguagePackStore.SchemaSql, McpSchema.SchemaSql, ChannelVoiceCoalescing.SchemaSql, ProjectDiagnosticsStore.SchemaSql, CompactedHistoryPayload.SchemaSql, ChannelVoiceActivityLog.SchemaSql, ChannelKnownNames.SchemaSql, CompanionSchema.SchemaSql, SshSchema.SchemaSql, ChannelToolSwitches.SchemaSql })
+        foreach (var schema in new[] { SkillStore.SchemaSql, SkillContextSession.SchemaSql, RuntimeStatusFrames.SchemaSql, ToolResultNotes.SchemaSql, NodeFrames.SchemaSql, ProjectInstructions.SchemaSql, SkillLearningStore.SchemaSql, MemoryWikiEnhancements.SchemaSql, CodingSchema.SchemaSql, UpstreamStore.SchemaSql, CodingSchema.UpstreamForeignKeysSql, SideQuestionService.SchemaSql, LanguagePackStore.SchemaSql, McpSchema.SchemaSql, ChannelVoiceCoalescing.SchemaSql, ProjectDiagnosticsStore.SchemaSql, CompactedHistoryPayload.SchemaSql, ChannelVoiceActivityLog.SchemaSql, ChannelKnownNames.SchemaSql, CompanionSchema.SchemaSql, SshSchema.SchemaSql, ChannelToolSwitches.SchemaSql })
         {
             await using var skillSchema = new NpgsqlCommand(schema, connection, transaction);
             await skillSchema.ExecuteNonQueryAsync(cancellationToken);

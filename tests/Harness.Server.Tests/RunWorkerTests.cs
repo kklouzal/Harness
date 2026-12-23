@@ -848,7 +848,7 @@ public sealed partial class RunWorkerPostgreSqlTests
     {
         internal Func<CancellationToken, Task<ExecTool.ExecResult>>? ExecutionOverride { get; init; }
         internal Func<Guid, CancellationToken, Task>? CloseScopeOverride { get; init; }
-        internal ExecutionPressure? Pressure { get; init; }
+        internal ExecutionPressure? Pressure { get; set; }
         public Task<ExecutionPressure?> GetExecutionPressureAsync(CancellationToken cancellationToken) => Task.FromResult(Pressure);
         internal List<Guid> CommandScopes { get; } = [];
         private readonly HashSet<Guid> _closedScopes = [];

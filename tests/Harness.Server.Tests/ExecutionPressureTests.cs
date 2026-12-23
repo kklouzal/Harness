@@ -43,12 +43,16 @@ public sealed class ExecutionPressureTests
     public void StructuredPressureNoticePreservesTheToolResultAndItsCorrection()
     {
         const string content = """{"status":"succeeded","harness_note":"Tool name corrected.","value":3}""";
-        var decorated = ExecutionPressureNotice.Decorate(content, "Pressure notice", 1024);
-        using var json = JsonDocument.Parse(decorated);
+        var noted = ToolResultNotes.Render(content, ToolResultNoteKind.CpuPressure, "Pressure notice", 1024);
+        using var json = JsonDocument.Parse(noted);
         Assert.Equal("Tool name corrected.", json.RootElement.GetProperty("harness_note").GetString());
         Assert.Equal("Pressure notice", json.RootElement.GetProperty("harness_execution_pressure").GetString());
         Assert.Equal(3, json.RootElement.GetProperty("value").GetInt32());
-        Assert.Same(content, ExecutionPressureNotice.Decorate(content, "Pressure notice", 20));
-        Assert.Same(decorated, ExecutionPressureNotice.Decorate(decorated, "Other notice", 1024));
+        Assert.Same(content, ToolResultNotes.Render(content, ToolResultNoteKind.CpuPressure, "Pressure notice", 20));
+        Assert.Same(noted, ToolResultNotes.Render(noted, ToolResultNoteKind.MemoryPressure, "Other notice", 1024));
+        // A summarized pair replaced the result the note was about.
+        var summary = HarnessTranscript.SummaryResultContent("Listed the files.");
+        Assert.Same(summary, ToolResultNotes.Render(summary, ToolResultNoteKind.CpuPressure, "Pressure notice"));
+        Assert.Equal("plain\n\n[Reminder]", ToolResultNotes.Render("plain", ToolResultNoteKind.LeadReminder, "Reminder"));
     }
 }

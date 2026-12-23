@@ -84,7 +84,7 @@ public sealed class RawAudioInputTests
         Assert.Same(audio, original[2].WithContent("same evidence").Audio);
         Assert.Equal(2, HarnessReasoningReplay.LastUserBoundary(original));
         var projected = original.Select(message => message.HasMediaInput
-            ? HarnessMessage.ToolResult(message.ToolCallId!, message.Content!) : message).ToList();
+            ? HarnessMessage.ToolResult(message.ToolCallId!, message.Content!).WithSource(message.SourceMessageId!.Value) : message).ToList();
         MediaViewTool.PreservePendingMedia(original, projected);
         Assert.Same(audio, projected[2].Audio);
         MediaViewTool.ReleaseMedia(projected);

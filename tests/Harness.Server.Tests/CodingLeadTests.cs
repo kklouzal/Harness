@@ -151,28 +151,36 @@ public sealed partial class SubagentStoreTests
     {
         const int first = CodingLeadReminder.FirstAfter;
         var reminder = new CodingLeadReminder(f.ConnectionString, f.Parent, 0);
-        Assert.Null(await reminder.ReadAsync(first - 1, f.Token));
-        Assert.Equal(CodingLead.Reminder(first), await reminder.ReadAsync(first, f.Token));
+        // The run's notes in its window, as its context holds them.
+        var notes = new List<ToolResultNoteKind> { ToolResultNoteKind.CpuPressure };
+        void Deliver(int sequence)
+        {
+            reminder.Delivered(sequence);
+            notes.Add(ToolResultNoteKind.LeadReminder);
+        }
+        Assert.Null(await reminder.ReadAsync(notes, first - 1, f.Token));
+        Assert.Equal(CodingLead.Reminder(first), await reminder.ReadAsync(notes, first, f.Token));
         // Due until it was delivered; then after twice as many calls, then four times, then no more in this run.
-        Assert.NotNull(await reminder.ReadAsync(first + 1, f.Token));
-        reminder.Delivered(first);
-        Assert.Null(await reminder.ReadAsync(3 * first - 1, f.Token));
-        Assert.NotNull(await reminder.ReadAsync(3 * first, f.Token));
-        reminder.Delivered(3 * first);
-        Assert.NotNull(await reminder.ReadAsync(7 * first, f.Token));
-        reminder.Delivered(7 * first);
-        Assert.Null(await reminder.ReadAsync(1000 * first, f.Token));
+        Assert.NotNull(await reminder.ReadAsync(notes, first + 1, f.Token));
+        Deliver(first);
+        Assert.Null(await reminder.ReadAsync(notes, 3 * first - 1, f.Token));
+        Assert.NotNull(await reminder.ReadAsync(notes, 3 * first, f.Token));
+        Deliver(3 * first);
+        Assert.NotNull(await reminder.ReadAsync(notes, 7 * first, f.Token));
+        Deliver(7 * first);
+        Assert.Null(await reminder.ReadAsync(notes, 1000 * first, f.Token));
 
+        notes.Clear();
         // Using the subagent tool, or a subagent at work when it falls due, starts the count again.
         reminder = new(f.ConnectionString, f.Parent, 0);
         reminder.Observe(ExecTool.Name, 5);
         reminder.Observe(SubagentTools.SubagentName, 10);
-        Assert.Null(await reminder.ReadAsync(first + 9, f.Token));
+        Assert.Null(await reminder.ReadAsync(notes, first + 9, f.Token));
         var child = await f.Create();
-        Assert.Null(await reminder.ReadAsync(first + 10, f.Token));
+        Assert.Null(await reminder.ReadAsync(notes, first + 10, f.Token));
         await f.Complete(child, "Done.");
-        Assert.Null(await reminder.ReadAsync(2 * first + 9, f.Token));
-        Assert.NotNull(await reminder.ReadAsync(2 * first + 10, f.Token));
+        Assert.Null(await reminder.ReadAsync(notes, 2 * first + 9, f.Token));
+        Assert.NotNull(await reminder.ReadAsync(notes, 2 * first + 10, f.Token));
 
         // The calls made beside a subagent that has ended by then do not count either.
         async Task<int> Calls(int count)
@@ -184,8 +192,8 @@ public sealed partial class SubagentStoreTests
         reminder = new(f.ConnectionString, f.Parent, await Calls(0));
         await Calls(10);
         await f.Complete(child, "Done.");
-        Assert.Null(await reminder.ReadAsync(await Calls(first - 1), f.Token));
-        Assert.Equal(CodingLead.Reminder(first), await reminder.ReadAsync(await Calls(1), f.Token));
+        Assert.Null(await reminder.ReadAsync(notes, await Calls(first - 1), f.Token));
+        Assert.Equal(CodingLead.Reminder(first), await reminder.ReadAsync(notes, await Calls(1), f.Token));
     });
 
     [PostgreSqlFact]

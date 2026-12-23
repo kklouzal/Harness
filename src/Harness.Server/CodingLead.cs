@@ -48,8 +48,8 @@ internal static class CodingLead
     internal const string ReportLedgerRule = "Mark each part you checked and merged done in the ledger.";
 
     internal static string Reminder(int calls) =>
-        $"You have made {calls} tool calls with no subagent at work. You are the lead: give the independent parts that remain to " +
-        "subagents now, with what you have learned in their prompts. If only one small piece is left, finish it yourself.";
+        $"When this result came, you had made {calls} tool calls with no subagent at work. You are the lead: give the independent " +
+        "parts that remain to subagents, with what you have learned in their prompts. If only one small piece is left, finish it yourself.";
 
     // The key of the note on a tool result (ToolCallNormalizer.WithNote).
     internal const string ReminderKey = "harness_lead_reminder";
@@ -116,9 +116,9 @@ internal static class CodingLead
 /// <summary>
 /// One run's reminder to a lead that works alone: after <see cref="FirstAfter"/> of its own tool calls since it last used the
 /// subagent tool and since the last of its subagents stopped working, then after twice as many each time, at most
-/// <see cref="Maximum"/> per run. It is sent once, on the latest tool result of one request, and not stored (like
-/// <see cref="ExecutionPressureNotice"/>), so it neither repeats in the context nor shows in the user's message; a run
-/// resumed after a provider outage counts afresh.
+/// <see cref="Maximum"/> per run and context window. It is a note on the latest tool result (<see cref="ToolResultNotes"/>),
+/// where it stays; it is no part of the stored result. A run resumed after a provider outage counts its calls afresh, but not
+/// the reminders its context still holds.
 /// </summary>
 internal sealed class CodingLeadReminder(string connectionString, RunWorker.RunClaim claim, int toolSequence)
 {
@@ -127,7 +127,6 @@ internal sealed class CodingLeadReminder(string connectionString, RunWorker.RunC
     internal const int Maximum = 3;
 
     private int _since = toolSequence;
-    private int _sent;
 
     /// <summary>Counts from here again: the lead used the subagent tool.</summary>
     internal void Observe(string toolName, int sequence)
@@ -135,22 +134,19 @@ internal sealed class CodingLeadReminder(string connectionString, RunWorker.RunC
         if (toolName == SubagentTools.SubagentName) _since = sequence;
     }
 
-    /// <summary>The reminder due before the next request, or null.</summary>
-    internal async Task<string?> ReadAsync(int sequence, CancellationToken token)
+    /// <summary>The reminder due before the next request, or null. <paramref name="notes"/>: the run's notes in this window.</summary>
+    internal async Task<string?> ReadAsync(IReadOnlyList<ToolResultNoteKind> notes, int sequence, CancellationToken token)
     {
-        if (_sent >= Maximum || sequence - _since < FirstAfter << _sent) return null;
+        var sent = notes.Count(kind => kind == ToolResultNoteKind.LeadReminder);
+        if (sent >= Maximum || sequence - _since < FirstAfter << sent) return null;
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, token);
         var roster = await SubagentStore.RosterAsync(ownerDb.Connection, ownerDb.Transaction, claim.ConversationId, token);
         // Calls made beside a working subagent do not count: the lead was not working alone.
         _since = roster.Any(member => member.Working) ? sequence
             : _since + await SubagentStore.CallsBesideSubagentsAsync(ownerDb.Connection, ownerDb.Transaction, claim, _since, token);
         var calls = sequence - _since;
-        return calls < FirstAfter << _sent ? null : CodingLead.Reminder(calls);
+        return calls < FirstAfter << sent ? null : CodingLead.Reminder(calls);
     }
 
-    internal void Delivered(int sequence)
-    {
-        _since = sequence;
-        _sent++;
-    }
+    internal void Delivered(int sequence) => _since = sequence;
 }

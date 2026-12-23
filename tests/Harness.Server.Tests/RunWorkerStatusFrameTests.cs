@@ -215,7 +215,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 {
                     await connection.OpenAsync();
                     var frame = Assert.Single(await RuntimeStatusFrames.LoadAsync(connection, null, scope, "window", CancellationToken.None));
-                    Assert.Equal(new RuntimeStatusFrame(input, false, "second"), frame);
+                    Assert.Equal(new RuntimeStatusFrame(input, false, "second", RunId: claim.Id), frame);
                     await using var cancel = new NpgsqlCommand("UPDATE runs SET status='cancelled', completed_at=clock_timestamp() WHERE id=@run", connection);
                     cancel.Parameters.AddWithValue("run", claim.Id);
                     await cancel.ExecuteNonQueryAsync();

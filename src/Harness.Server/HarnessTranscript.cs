@@ -496,6 +496,7 @@ internal sealed record HarnessMessage
 
     internal HarnessMessage WithoutReasoning() => this with { ReasoningContent = null };
     internal HarnessMessage WithoutMedia() => this with { Image = null, Video = null, Audio = null };
+    internal HarnessMessage WithMediaOf(HarnessMessage other) => this with { Image = other.Image, Video = other.Video, Audio = other.Audio };
 
     internal HarnessMessage WithReasoningSource(HarnessReasoningReference? reference)
     {

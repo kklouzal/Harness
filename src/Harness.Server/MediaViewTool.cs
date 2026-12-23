@@ -99,11 +99,13 @@ internal static class MediaViewTool
     {
         foreach (var message in source.Where(message => message.HasMediaInput))
         {
+            // The text is the target's own: a note on this result (ToolResultNotes) ends with the window it was sent in.
             var index = target.FindIndex(candidate => candidate.Kind == HarnessMessageKind.ToolResult
-                && candidate.ToolCallId == message.ToolCallId && candidate.Content == message.Content);
+                && candidate.ToolCallId == message.ToolCallId && candidate.SourceMessageId == message.SourceMessageId
+                && candidate.Content?.StartsWith(HarnessTranscript.SummaryResultPrefix, StringComparison.Ordinal) == false);
             if (index < 0)
                 throw new ProviderProtocolException("Context maintenance lost an unconsumed media tool result.");
-            target[index] = message;
+            target[index] = target[index].WithMediaOf(message);
         }
     }
 

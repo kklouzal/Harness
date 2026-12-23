@@ -28,7 +28,8 @@ internal static partial class ContextInjectionExtractor
 
     // Model-facing fields a tool result carries that are not the tool's own output.
     private static readonly string[] ToolResultAdditions =
-        ["project_instructions", "harness_note", "note", "path_note", "coding_invariant_violations", "diagnostics"];
+        ["project_instructions", "harness_note", ExecutionPressureNotice.NoteKey, CodingLead.ReminderKey, "note", "path_note",
+            "coding_invariant_violations", "diagnostics"];
 
     /// <summary>
     /// Every part of <paramref name="messages"/> that is not the visible text of its source row.
@@ -162,7 +163,8 @@ internal static partial class ContextInjectionExtractor
 
     private static void ToolResult(string sent, string stored, Guid tool, List<ContextInjection> result)
     {
-        var correctionNote = false;
+        // Harness's own notes are the only difference to the stored result, so the whole result is not reported again.
+        var noted = false;
         if (sent.TrimStart().StartsWith('{'))
         {
             try
@@ -172,7 +174,7 @@ internal static partial class ContextInjectionExtractor
                     foreach (var name in ToolResultAdditions)
                         if (document.RootElement.TryGetProperty(name, out var value) && value.ValueKind != JsonValueKind.Null)
                         {
-                            correctionNote |= name == "harness_note";
+                            noted |= name is "harness_note" or ExecutionPressureNotice.NoteKey or CodingLead.ReminderKey;
                             result.Add(new("tool_addition", $"Tool result: {name}", ToolResultCarrier,
                                 ContextInjectionAnchor.Tool, tool, "after", value.ToString()));
                         }
@@ -190,7 +192,7 @@ internal static partial class ContextInjectionExtractor
             result.Add(new("tool_addition", LabelOf(line, "Tool result note"), ToolResultCarrier,
                 ContextInjectionAnchor.Tool, tool, "after", line));
         }
-        if (string.Equals(sent, stored, StringComparison.Ordinal) || correctionNote) return;
+        if (string.Equals(sent, stored, StringComparison.Ordinal) || noted) return;
         // Retention can leave no stored result (empty here), and every text starts with an empty one.
         if (stored.Length > 0 && sent.StartsWith(stored, StringComparison.Ordinal))
         {
