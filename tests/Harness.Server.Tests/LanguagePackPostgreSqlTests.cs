@@ -410,7 +410,7 @@ public sealed class LanguagePackPostgreSqlTests
             await using (var connection = new NpgsqlConnection(ConnectionString))
             {
                 await connection.OpenAsync(token);
-                var overlay = await CodingOverlay.LoadAsync(connection, null, conversationId, token);
+                var overlay = await CodingOverlay.LoadAsync(connection, null, conversationId, null, token);
                 Assert.Contains("- Fake: Run the fake build with make.", CodingOverlay.Block(overlay!));
             }
 
@@ -473,7 +473,7 @@ public sealed class LanguagePackPostgreSqlTests
             await using (var connection = new NpgsqlConnection(ConnectionString))
             {
                 await connection.OpenAsync(token);
-                var overlay = await CodingOverlay.LoadAsync(connection, null, conversationId, token);
+                var overlay = await CodingOverlay.LoadAsync(connection, null, conversationId, null, token);
                 Assert.DoesNotContain("Language packs here", CodingOverlay.Block(overlay!));
             }
             await manager.StopAsync(CancellationToken.None);

@@ -863,7 +863,8 @@ internal sealed class ConversationWakeStore(
 
         var runId = Guid.NewGuid();
         var member = await IsMemberAsync(connection, transaction, conversationId, cancellationToken);
-        var content = BatchContent(wakes, member);
+        var content = BatchContent(wakes, member,
+            await LeadLinesAsync(connection, transaction, ownerUserId, conversationId, null, wakes, member, cancellationToken));
         await using (var queue = new NpgsqlCommand("""
             INSERT INTO runs (
                 id, owner_user_id, conversation_id, request_id, status,
@@ -1023,7 +1024,8 @@ internal sealed class ConversationWakeStore(
             return null;
         }
 
-        var content = BatchContent(wakes, claim.IsSubagent);
+        var content = BatchContent(wakes, claim.IsSubagent,
+            await LeadLinesAsync(connection, transaction, claim.OwnerUserId, claim.ConversationId, claim.Id, wakes, claim.IsSubagent, cancellationToken));
         var addition = BoundaryAddition(content);
         await ConversationInputMutation.MarkAppendAsync(
             connection, transaction, "internal_wake", string.Join(',', wakes.Select(wake => wake.Id)), cancellationToken);
@@ -1120,9 +1122,15 @@ internal sealed class ConversationWakeStore(
         return await command.ExecuteScalarAsync(token) is true;
     }
 
+    // With subagent reports, a coding conversation's main agent also reads who is still at work and what to do next (CodingLead).
+    private static Task<string?> LeadLinesAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid ownerUserId, Guid conversation,
+        Guid? runId, IReadOnlyList<ConversationWakeRecord> wakes, bool member, CancellationToken token) =>
+        member || !wakes.Any(wake => wake.Kind == "subagent") ? Task.FromResult<string?>(null)
+            : CodingLead.ReportLinesAsync(connection, transaction, ownerUserId, conversation, runId, token);
+
     // A subagent member's events are its team's messages (its task prompt first) and its wait's timeout: delivered as
     // they are, without the events header that an agent's other events carry.
-    internal static string BatchContent(IReadOnlyList<ConversationWakeRecord> wakes, bool member)
+    internal static string BatchContent(IReadOnlyList<ConversationWakeRecord> wakes, bool member, string? leadLines = null)
     {
         if (member && wakes.All(wake => wake.Kind is "agent_message" or "team_wait"))
             return string.Join("\n\n---\n\n", wakes.Select(wake => wake.Content));
@@ -1133,7 +1141,7 @@ internal sealed class ConversationWakeStore(
         return $"[Harness events: {wakes.Count} ready; oldest ready {Time(wakes.Min(w => w.WakeAt))}; assembled {Time(DateTime.UtcNow)}]\n" +
                "Events can arrive late while the conversation is busy; none is dropped.\n\n" +
                string.Join("\n\n---\n\n", wakes.Select(wake => wake.Content)) +
-               "\n\nHandle relevant events together; do not merely acknowledge them.";
+               "\n\nHandle relevant events together; do not merely acknowledge them." + (leadLines is null ? "" : "\n" + leadLines);
     }
 
     internal static bool FitsActiveUserMessage(long existingBytes, string content) =>

@@ -70,7 +70,20 @@ Coding conversations receive the base catalogue plus three tools (a subagent chi
 
 Language packs add `diagnostics` and `code_navigate`; in coding conversations Harness also analyses the whole worktree on demand, sends a small `[Harness project diagnostics]` frame at a turn's input when the problems changed, and serves the cache through `diagnostics` with `scope: "project"` ([Project-wide diagnostics](language-packs.md#project-wide-diagnostics)).
 
-The overlay also appends one system-prompt block (`[Harness coding mode]`: project, branch, base, the git tools, the pull-request route and that the Playwright tools run in the agent workspace while their saved files are copied into the worktree under `.playwright-cli/`, [Browser files in coding conversations](browser.md#browser-files-in-coding-conversations)). It is applied by `CodingOverlay.EffectiveSystemPrompt` at every prompt assembly, so the continuation fingerprint hashes exactly what the model receives. The block names no mode.
+The overlay also appends one system-prompt block (`[Harness coding mode]`: project, branch, base, the git tools, the pull-request route and that the Playwright tools run in the agent workspace while their saved files are copied into the worktree under `.playwright-cli/`, [Browser files in coding conversations](browser.md#browser-files-in-coding-conversations)). The main agent's block also gives it [the lead role](#the-main-agent-leads). The block is applied by `CodingOverlay.EffectiveSystemPrompt` at every prompt assembly, so the continuation fingerprint hashes exactly what the model receives. The block names no mode.
+
+### The main agent leads
+
+In a coding conversation the main agent is the **lead**: it keeps the whole picture and owns the result, and its [subagents](execution.md#subagents) do the work. The `subagent` tool describes what can be done; the lead role says whose job it is, at the four moments the main agent decides how to work ([`CodingLead.cs`](../src/Harness.Server/CodingLead.cs)):
+
+| Moment | What the main agent reads |
+|---|---|
+| Always: the `[Harness coding mode]` block | Its role and working cycle: understand, split the work and hand out all independent parts at once (with `isolation: worktree` for parts that edit files at the same time), oversee, integrate and check, start the next part, finish only when the whole task is done and checked. A question or one small change it does itself. |
+| The start of a turn: the `[Harness context status]` block | The rule in one sentence, and its subagents by state (*Working*, *Ended, not merged*, *Finished*, *Failed or cancelled*; at most 32, those at work or with unmerged work first). A compaction during the turn writes it anew, so a long turn keeps a current view of its team. |
+| Subagent reports, at an idle or a working lead | After the reports: the same line about its subagents, any that wait for its reply, and to check the reported work, merge what is ready and start the next part. |
+| A long stretch of its own tool calls | After 25 calls since it last used `subagent` and since the last of its subagents stopped working: a `harness_lead_reminder` note on the latest tool result, then after 50 and 100 more calls, at most three in a turn. Like a [pressure note](execution.md#owner-pods) it is sent on one request and not stored. |
+
+The role belongs to the conversation's own agent. A subagent, shared or isolated, works on its own task, ordinary chats have no lead, and a channel binding whose tool switches turn `subagent` off has none either, because the role would ask for a tool the agent does not have. Native providers (Codex, Claude Code) receive no status block, and a report that steers their running turn comes without the closing lines; they read the role, the reminder and, in a turn that reports start, those lines. The subagent limits in Settings → Runtime apply unchanged.
 
 ## Plan mode
 

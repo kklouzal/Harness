@@ -120,22 +120,7 @@ public sealed class SubagentWorktreeLiveScenarioTests(ITestOutputHelper output)
                 new { content = request, requestId = "worktree-live" }, token))
                 Assert.Equal(System.Net.HttpStatusCode.Accepted, admitted.StatusCode);
 
-            // Done when nothing is queued or running and no wake can start a run, for a quiet interval.
-            var deadline = DateTime.UtcNow.AddMinutes(15);
-            var quietSince = (DateTime?)null;
-            while (DateTime.UtcNow < deadline)
-            {
-                await Task.Delay(TimeSpan.FromSeconds(3), token);
-                var busy = await ScalarAsync<bool>(cs, $"""
-                    SELECT EXISTS(SELECT 1 FROM runs WHERE status IN ('queued','running'))
-                        OR EXISTS(SELECT 1 FROM subagent_tasks WHERE reported_at IS NULL)
-                        OR EXISTS(SELECT 1 FROM conversation_wakes wake WHERE wake.delivered_at IS NULL AND wake.wake_at <= clock_timestamp()
-                            AND {ConversationWakeStore.AutonomousWakeSql})
-                    """, token);
-                if (busy) { quietSince = null; continue; }
-                quietSince ??= DateTime.UtcNow;
-                if (DateTime.UtcNow - quietSince > TimeSpan.FromSeconds(12)) break;
-            }
+            await QuietAsync(cs, TimeSpan.FromMinutes(15), token);
             await RecordAsync(cs, root.ConversationId, token);
             SubagentLiveScenarioTests.Record(output, $"Provider {live.Label}; wall {(DateTime.UtcNow - started).TotalSeconds:F0} s");
             verify(coding.Worktree((await coding.Store.GetBranchAsync(owner.Id, root.ConversationId, token))!).ServerPath);
@@ -146,6 +131,27 @@ public sealed class SubagentWorktreeLiveScenarioTests(ITestOutputHelper output)
             foreach (var file in Directory.EnumerateFiles(managed, "*", SearchOption.AllDirectories)) File.SetAttributes(file, FileAttributes.Normal);
             Directory.Delete(managed, recursive: true);
         }
+    }
+
+    /// <summary>Waits until nothing is queued or running and no wake can start a run, for a quiet interval; false at the limit.</summary>
+    internal static async Task<bool> QuietAsync(string cs, TimeSpan limit, CancellationToken token)
+    {
+        var deadline = DateTime.UtcNow + limit;
+        var quietSince = (DateTime?)null;
+        while (DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(3), token);
+            var busy = await ScalarAsync<bool>(cs, $"""
+                SELECT EXISTS(SELECT 1 FROM runs WHERE status IN ('queued','running'))
+                    OR EXISTS(SELECT 1 FROM subagent_tasks WHERE reported_at IS NULL)
+                    OR EXISTS(SELECT 1 FROM conversation_wakes wake WHERE wake.delivered_at IS NULL AND wake.wake_at <= clock_timestamp()
+                        AND {ConversationWakeStore.AutonomousWakeSql})
+                """, token);
+            if (busy) { quietSince = null; continue; }
+            quietSince ??= DateTime.UtcNow;
+            if (DateTime.UtcNow - quietSince > TimeSpan.FromSeconds(12)) return true;
+        }
+        return false;
     }
 
     // Per conversation: activations, provider turns that called tools, tokens (each run's sum over all its provider calls, so
@@ -204,7 +210,7 @@ public sealed class SubagentWorktreeLiveScenarioTests(ITestOutputHelper output)
 
     // Git as ManagedGitRuntime runs it, and exec in the same Landlock sandbox policy a worktree root gets (writable worktree,
     // read-only elsewhere), in this process: the members check their edits with commands, as they would in an owner's Pod.
-    private sealed class SandboxedRuntime(WorkspaceSettings workspaces) : IExecRuntime
+    internal sealed class SandboxedRuntime(WorkspaceSettings workspaces) : IExecRuntime
     {
         private readonly ManagedGitRuntime _git = new(workspaces);
         public ExecFileFence? FileExecutionFence => _git.FileExecutionFence;

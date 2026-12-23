@@ -456,7 +456,7 @@ internal sealed class ToolPairCompactionMaintenance(
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken, System.Data.IsolationLevel.RepeatableRead);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
-        var codingOverlay = await CodingOverlay.LoadAsync(connection, transaction, conversationId, cancellationToken);
+        var codingOverlay = await CodingOverlay.LoadAsync(connection, transaction, conversationId, triggerRunId, cancellationToken);
         var mcpInstructions = await McpRunCatalog.LoadInstructionsAsync(connection, transaction, ownerUserId, conversationId,
             triggerRunId, cancellationToken);
         var multiUserChannel = await MultiUserChannel.LoadAsync(connection, transaction, ownerUserId, conversationId,

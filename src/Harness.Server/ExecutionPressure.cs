@@ -178,11 +178,14 @@ internal sealed class ExecutionPressureNotice(IOwnerRuntimes? owners, Guid owner
         _cpu = Math.Max(_cpu, candidate.CpuEpisode);
     }
 
-    internal static string Decorate(string content, string? notice, int maximumBytes)
+    internal const string NoteKey = "harness_execution_pressure";
+
+    // property: also a lead's reminder (CodingLead.ReminderKey), sent the same way.
+    internal static string Decorate(string content, string? notice, int maximumBytes, string property = NoteKey)
     {
         if (notice is null || Encoding.UTF8.GetByteCount(content) > maximumBytes - Encoding.UTF8.GetByteCount(notice) - 128)
             return content;
-        var decorated = ToolCallNormalizer.WithNote(content, notice, "harness_execution_pressure");
+        var decorated = ToolCallNormalizer.WithNote(content, notice, property);
         return Encoding.UTF8.GetByteCount(decorated) <= maximumBytes ? decorated : content;
     }
 }

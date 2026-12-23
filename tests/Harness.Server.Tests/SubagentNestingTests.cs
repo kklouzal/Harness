@@ -26,7 +26,7 @@ public sealed partial class SubagentStoreTests
         await f.Store.BoardAsync(caller, await f.Tool(caller, "team"), new(SubagentTools.Board, Message: message, Wake: wake, ReplyTo: replyTo), f.Token);
 
     private static async Task<string?> TeamLines(Fixture f, RunWorker.RunClaim claim) =>
-        (await SubagentStore.TeamStatusAsync(f.ConnectionString, claim, f.Token))?.Lines;
+        (await SubagentStore.TeamStatusAsync(f.ConnectionString, claim, false, f.Token))?.Lines;
 
     [PostgreSqlFact]
     public async Task SiblingsMessageEachOtherUnderTheirSharedParentsAuthority()
@@ -103,10 +103,10 @@ public sealed partial class SubagentStoreTests
             Assert.Contains($"Board #1 {alpha.Handle}: Found the race in the cache layer.", lines, StringComparison.Ordinal);
             Assert.Contains($"Board #2 {beta.Handle} (re #1): Confirmed; it also hits the writer.", lines, StringComparison.Ordinal);
             await SubagentStore.RecordDigestAsync(f.ConnectionString, f.Parent,
-                (await SubagentStore.TeamStatusAsync(f.ConnectionString, f.Parent, f.Token))!, f.Token);
+                (await SubagentStore.TeamStatusAsync(f.ConnectionString, f.Parent, false, f.Token))!, f.Token);
             Assert.Null(await TeamLines(f, f.Parent));
             // The author's own post and the reply pushed to it are not digested again.
-            Assert.Null(await TeamLines(f, alphaClaim));
+            Assert.Equal($"You are {alpha.Handle}. Your siblings: {beta.Handle}: Beta part (working).", await TeamLines(f, alphaClaim));
 
             // Reading: new posts once (not one's own), then the latest; a thread by its first post.
             using (var read = JsonDocument.Parse(await Board(f, betaClaim)))

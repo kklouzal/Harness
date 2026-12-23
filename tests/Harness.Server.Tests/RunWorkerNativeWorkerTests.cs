@@ -48,6 +48,32 @@ public sealed partial class RunWorkerPostgreSqlTests
             finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
         }
 
+        // The same reminder a lead gets through the deferred loop (RunWorkerCodingCases), on the native callback's result.
+        [PostgreSqlFact]
+        public async Task ANativeLeadThatWorksAloneIsRemindedOnceInItsToolResult()
+        {
+            Assert.SkipWhen(!OperatingSystem.IsLinux() || !File.Exists(ExecSandbox.GitExecutable), "Sandboxed git needs Linux Landlock and /usr/bin/git.");
+            var (fixture, worker, adapter) = await NativeRunRigAsync();
+            await using var ownedWorker = worker;
+            try
+            {
+                using var rig = await CodingRigAsync(fixture);
+                worker.ScriptCodexToolCalls([.. Enumerable.Range(0, CodingLeadReminder.FirstAfter + 1)
+                    .Select(_ => (FileTools.ListName, (object)new { path = "." }))]);
+                var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+                await ExecuteClaimedRunAsync(fixture.ConnectionString, null, rig.Workspaces, null, claim,
+                    providerTurnExecutor: adapter, providerNativeContinuation: adapter, execRuntime: rig.Runtime,
+                    providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution,
+                    executionRoots: rig.Roots, coding: rig.Hooks);
+
+                var tools = await ReadToolExecutions(fixture.ConnectionString, fixture.RunId);
+                Assert.Equal(CodingLeadReminder.FirstAfter + 1, tools.Length);
+                Assert.DoesNotContain(tools, tool => tool.ProviderResultContent?.Contains(CodingLead.ReminderKey, StringComparison.Ordinal) == true);
+                Assert.Equal(2, File.ReadAllText(worker.CodexRequestLog).Split(CodingLead.ReminderKey).Length);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
         [PostgreSqlFact]
         public async Task ANativeRunDispatchesItsToolsOnTheServerAndRecordsTheirReceipts()
         {

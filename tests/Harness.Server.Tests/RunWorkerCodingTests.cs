@@ -97,6 +97,49 @@ public sealed partial class RunWorkerPostgreSqlTests
     /// <summary>One of RunWorkerPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
     public sealed class RunWorkerCodingCases
     {
+        // The lead's role is in the prompt, its rule in the turn's status, and after a long stretch of its own calls one request
+        // carries the reminder, which is not stored (CodingLead).
+        [PostgreSqlFact]
+        public async Task ALeadThatWorksAloneIsRemindedOnOneRequestOnly()
+        {
+            Assert.SkipWhen(!OperatingSystem.IsLinux() || !File.Exists(ExecSandbox.GitExecutable), "Sandboxed git needs Linux Landlock and /usr/bin/git.");
+            var fixture = await CreateFixture();
+            var token = TestContext.Current.CancellationToken;
+            try
+            {
+                using var rig = await CodingRigAsync(fixture);
+                var bodies = new List<string>();
+                object List(int index) => FunctionCall(index, $"list-{bodies.Count}-{index}", FileTools.ListName, new { path = "." });
+                using var client = new HttpClient(new StubHandler(async request =>
+                {
+                    bodies.Add(await request.Content!.ReadAsStringAsync());
+                    return bodies.Count switch
+                    {
+                        1 => Sse(HttpStatusCode.OK, ToolCallsStream([.. Enumerable.Range(0, CodingLeadReminder.FirstAfter - 1).Select(List)])),
+                        2 or 3 => Sse(HttpStatusCode.OK, ToolCallsStream([List(0)])),
+                        _ => Sse(HttpStatusCode.OK, TextStream("Done."))
+                    };
+                }));
+                var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+                await ExecuteClaimedRunAsync(fixture.ConnectionString, null, rig.Workspaces, client, claim,
+                    providerContextService: CreateProviderContextService(contextMaximum: 65_536), execRuntime: rig.Runtime,
+                    executionRoots: rig.Roots, coding: rig.Hooks, runtimeContextStatusService: new RuntimeContextStatusService(),
+                    providerRuntimeSystemMessage: new RuntimeStatusCapability(true));
+                Assert.Equal(4, bodies.Count);
+                using (var first = JsonDocument.Parse(bodies[0]))
+                {
+                    var messages = first.RootElement.GetProperty("messages").EnumerateArray().Select(message => message.GetProperty("content").ToString()).ToArray();
+                    Assert.Contains(CodingLead.Role.ReplaceLineEndings("\n"), messages[0], StringComparison.Ordinal);
+                    Assert.Contains(messages, content => content.Contains(CodingLead.TurnRule, StringComparison.Ordinal));
+                }
+                Assert.Equal([false, false, true, false], bodies.Select(body => body.Contains(CodingLead.ReminderKey, StringComparison.Ordinal)));
+                Assert.Contains($"You have made {CodingLeadReminder.FirstAfter} tool calls with no subagent at work.", bodies[2], StringComparison.Ordinal);
+                Assert.DoesNotContain(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId),
+                    tool => tool.ProviderResultContent?.Contains(CodingLead.ReminderKey, StringComparison.Ordinal) == true);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
         [PostgreSqlFact]
         public async Task ForkedCodingConversationsAreToldWhereTheyStartedOnTheirFirstTurnOnly()
         {

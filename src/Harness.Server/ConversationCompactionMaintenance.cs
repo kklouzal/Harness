@@ -670,7 +670,7 @@ internal sealed class ConversationCompactionMaintenance(
             ? await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken, System.Data.IsolationLevel.RepeatableRead) : null;
         var connection = ownedTransaction?.Connection ?? transaction!.Connection!;
         var snapshot = ownedTransaction?.Transaction ?? transaction!;
-        var codingOverlay = await CodingOverlay.LoadAsync(connection, snapshot, conversationId, cancellationToken);
+        var codingOverlay = await CodingOverlay.LoadAsync(connection, snapshot, conversationId, triggerRunId, cancellationToken);
         var mcpInstructions = await McpRunCatalog.LoadInstructionsAsync(connection, snapshot, ownerUserId, conversationId,
             triggerRunId, cancellationToken);
         var multiUserChannel = await MultiUserChannel.LoadAsync(connection, snapshot, ownerUserId, conversationId,

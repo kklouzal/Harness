@@ -242,7 +242,7 @@ internal sealed class ConversationContextService(
             omitForScope = scopeReader.GetBoolean(1);
         }
         var payloadOmit = omitCompactedPayloads ?? omitForScope;
-        var codingOverlay = await CodingOverlay.LoadAsync(connection, transaction, conversationId, cancellationToken);
+        var codingOverlay = await CodingOverlay.LoadAsync(connection, transaction, conversationId, resumeRunId, cancellationToken);
         var mcpInstructions = await McpRunCatalog.LoadInstructionsAsync(connection, transaction, ownerUserId, conversationId,
             resumeRunId, cancellationToken);
         var multiUserChannel = await MultiUserChannel.LoadAsync(connection, transaction, ownerUserId, conversationId,

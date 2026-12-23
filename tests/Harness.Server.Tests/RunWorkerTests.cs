@@ -1364,6 +1364,9 @@ public sealed partial class RunWorkerPostgreSqlTests
             CallCount++;
             return Task.FromResult(supported);
         }
+
+        public Task<bool> ProbeRuntimeSystemMessageAsync(ProviderConfig provider, IReadOnlyList<HarnessToolDefinition> tools,
+            CancellationToken cancellationToken) => ProbeRuntimeSystemMessageAsync(provider, cancellationToken);
     }
 
     private sealed class DelegateTurnExecutor(
