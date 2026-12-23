@@ -174,7 +174,7 @@ When a shared HTTP model provider (llama.cpp, vLLM, TensorFold) stops answering,
 
 **A paused run.** It stays `running` (its conversation stays busy, so a new message steers or queues exactly as for a running turn), but no worker holds it: the worker records `runs.provider_wait_since` and the pause state (`provider_wait_state`: the loop's counters, accumulated usage and the interrupted call's partial output) and lets the run go. Its interactive terminal sessions close and its owner-Pod lease is released, exactly as at the end of a run, because a pause can last hours and neither survives a restart; its coding turn is not committed and a subagent is not settled, because it has not ended. A restart leaves paused runs waiting (startup recovery fails only runs that were executing), restores their outages with the recorded schedule, and resumes a paused run whose outage record is already gone.
 
-**Resume.** When the probe succeeds, each run paused for that provider becomes claimable again (`provider_wait_resume_at`), oldest first and spread 250 ms apart (at most 5 s); the worker pool's concurrency bounds how many run at once. A resumed run skips start-of-run maintenance and passive notices (they are not a new turn), rebuilds its context from durable history (its completed tool groups, frames and input are already there) and continues with its counters (step limit, corrections, output-limit recoveries, usage). Its first call is the interrupted one:
+**Resume.** When the probe succeeds, each run paused for that provider becomes claimable again (`provider_wait_resume_at`), oldest first and spread 250 ms apart (at most 5 s); the provider's [places](#runs-at-once) bound how many run at once. A resumed run skips start-of-run maintenance and passive notices (they are not a new turn), rebuilds its context from durable history (its completed tool groups, frames and input are already there) and continues with its counters (step limit, corrections, output-limit recoveries, usage). Its first call is the interrupted one:
 
 | Interrupted with | Resumed as |
 |---|---|
@@ -394,10 +394,10 @@ list.
 ### Server statistics
 
 Harness reads TensorFold's statistics snapshot, `GET /v1/stats` at the server root (schema
-version 1), for two purposes: the System status menu and background admission (below). The
-reader is pull-only; no timer polls the server. Concurrent readers of one server share a single
-request with a 2-second deadline and a 64 KiB response limit, and a result is reused for a time
-that depends on what it showed:
+version 1), for three purposes: the System status menu, background admission (below) and the
+number of [runs at once](#runs-at-once). The reader is pull-only; no timer polls the server.
+Concurrent readers of one server share a single request with a 2-second deadline and a 64 KiB
+response limit, and a result is reused for a time that depends on what it showed:
 
 | Result | Meaning | Reused for |
 |---|---|---|
@@ -421,6 +421,37 @@ independent, advisory readings, not one atomic snapshot, and TensorFold's own ad
 authoritative. They are volatile operator state: Harness neither stores them nor adds them to
 the agent's runtime status block. The System status menu shows them for the default chat
 provider and rereads provider status each time the menu opens, with the time of the reading.
+
+### Runs at once
+
+Each model server has its own places for conversation runs ([`RunProviderPlaces.cs`](../src/Harness.Server/RunProviderPlaces.cs)),
+so runs queued for one provider never hold up another's. Provider entries with the same type and
+base URL are one server and share its places; each Codex and Claude Code provider has its own.
+
+| Provider | Runs at once |
+|---|---|
+| TensorFold | the lanes its statistics report (`limits.lanes`) |
+| llama.cpp | the slots `/props` reports (`total_slots`) |
+| vLLM, Codex, Claude Code | `RunWorker:ConcurrencyPerProvider` (default 4): they do not report a number |
+
+`RunWorker:ConcurrencyPerProvider` is also the least a reporting server gets. A run is not always
+generating, and a server with fewer lanes or slots queues the rest itself; with one run on a
+one-slot server, one long coding task would keep every other conversation waiting.
+
+- Subagents may fill a server, but do not keep other runs (people's conversations, the main
+  agent's own turns, scheduled runs) waiting behind a whole team: up to
+  `RunWorker:ConcurrencyPerProvider` of those start whatever subagents hold.
+- While TensorFold holds a request for memory, its lanes do not count: runs start as on a provider
+  that does not report a number.
+- `RunWorker:MaxConcurrency` (default 64) bounds the whole installation. Its last places (an eighth,
+  at most `RunWorker:ConcurrencyPerProvider`) go only to servers below that number, so one large
+  server cannot take them all; as many before them go to runs that are not a subagent's.
+
+Harness reads the number in the background, only for a server that already runs
+`RunWorker:ConcurrencyPerProvider` runs, at most every 5 seconds (30 after a failure; llama.cpp's
+slots every 5 minutes); a server that stops answering keeps its last number while runs execute on
+it. The log records each change. Within one provider, an account's runs start in the order they
+were queued, except where the first rule above lets a later one start.
 
 ### Background admission
 
@@ -604,7 +635,7 @@ provider entries when models need different overrides. Leave these fields blank 
 
 Stable agent instructions and tool definitions are kept ahead of evolving history. Runtime status and skill information are projected through the appropriate supported carrier, not inserted into stored user text.
 
-llama.cpp receives its native prefix-reuse preference. Harness discovers `total_slots` from `/props`; with at least two slots it pins main conversations to `id_slot: 0` and compaction, memory, skill-learning, and subagent generation to `id_slot: 1`. `cache_prompt` controls reuse within the selected slot and never provides slot isolation. vLLM cache behavior is engine-owned; Harness does not invent llama.cpp fields for it. Codex owns Responses cache keys and native settings; the app-server protocol does not expose arbitrary cache TTL/breakpoint controls to Harness. Keep the actual provider’s cache settings and metrics consistent with its version. Instance-specific launch fixes are historical records, not universal client parameters.
+llama.cpp receives its native prefix-reuse preference. Harness discovers `total_slots` from `/props`; with exactly two slots it pins main conversations to `id_slot: 0` and compaction, memory, skill-learning, and subagent generation to `id_slot: 1`, so background work leaves the conversation's cached prefix alone. With more, it names no slot: pinned to two, runs would leave the others idle, and llama.cpp itself picks a free slot by the longest shared prefix. `cache_prompt` controls reuse within the selected slot and never provides slot isolation. vLLM cache behavior is engine-owned; Harness does not invent llama.cpp fields for it. Codex owns Responses cache keys and native settings; the app-server protocol does not expose arbitrary cache TTL/breakpoint controls to Harness. Keep the actual provider’s cache settings and metrics consistent with its version. Instance-specific launch fixes are historical records, not universal client parameters.
 
 Cache-read/write and prompt/completion counts are recorded only where the provider reports them or the adapter has an exact documented translation. Cached tokens still occupy context. An absent metric is unknown, not zero. Prefix reuse is an optimization, not a correctness boundary or a reason to retain private/incorrect content indefinitely.
 

@@ -96,10 +96,12 @@ RUN apt-get -o APT::Update::Error-Mode=any update \
     && npm install --global --ignore-scripts --registry=https://registry.npmjs.org "npm@${NPM_VERSION}" \
     && test "$(npm --version)" = "${NPM_VERSION}"
 COPY src/Harness.BrowserRuntime/package.json src/Harness.BrowserRuntime/package-lock.json ./
-COPY src/Harness.BrowserRuntime/owned-cli-client.cjs ./owned-cli-client.cjs
+COPY src/Harness.BrowserRuntime/owned-cli-client.cjs src/Harness.BrowserRuntime/write-cli-config.cjs ./
 RUN npm ci --ignore-scripts --omit=dev \
     && ./node_modules/.bin/esbuild --version \
     && ./node_modules/.bin/playwright install --no-shell chromium \
+    && node write-cli-config.cjs \
+    && rm write-cli-config.cjs \
     && npm cache clean --force \
     && harness-record-container-packages apt \
     && rm -rf /var/lib/apt/lists/*

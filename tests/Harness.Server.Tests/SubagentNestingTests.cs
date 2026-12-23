@@ -362,7 +362,7 @@ public sealed partial class SubagentStoreTests
         {
             var (_, leaf) = await TwoLevels(f);
             using var root = f.Broadcaster.Subscribe(f.Parent.OwnerUserId, f.Parent.ConversationId)!;
-            await f.Execute("UPDATE subagent_tasks SET created_at=clock_timestamp()-interval '1 day' WHERE id=@leaf", ("leaf", leaf.Id));
+            await f.Execute("UPDATE runs SET status='running',started_at=clock_timestamp()-interval '1 day' WHERE id=@leaf", ("leaf", leaf.Id));
             await f.Store.ReconcileAsync(f.Token);
             Assert.Equal("cancelled", (await RunAndReason(f, leaf.Id)).Status);
             Assert.True(root.DurableStateChanges.TryRead(out _));

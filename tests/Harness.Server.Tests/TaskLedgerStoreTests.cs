@@ -274,7 +274,7 @@ public sealed partial class SubagentStoreTests
     });
 
     [PostgreSqlFact]
-    public Task AStopOrALaterTurnRevokesTheFollowUp() => WithWorktrees(async (f, rig) =>
+    public Task AStopALaterTurnOrClearContextRevokesTheFollowUp() => WithWorktrees(async (f, rig) =>
     {
         await Ledger(f, TwoParts);
         Assert.NotNull(await EndTurn(f));
@@ -287,41 +287,58 @@ public sealed partial class SubagentStoreTests
         Assert.Equal(1, await f.AutonomousWakes(f.Parent.ConversationId));
         await f.Execute("UPDATE execution_scopes SET autonomous_epoch=autonomous_epoch+1 WHERE conversation_id=@conversation");
         Assert.Equal(0, await f.AutonomousWakes(f.Parent.ConversationId));
+
+        await f.NextParentRun();
+        await Ledger(f, """{"parts":[{"id":"parser","note":"Go on"}]}""");
+        Assert.NotNull(await EndTurn(f));
+        Assert.Equal(1, await f.AutonomousWakes(f.Parent.ConversationId));
+        await f.Execute("UPDATE execution_scopes SET context_reset_at=clock_timestamp() WHERE conversation_id=@conversation");
+        Assert.Equal(0, await f.AutonomousWakes(f.Parent.ConversationId));
     });
 
     // A status that exceeds its frame fails the run: everything a lead's can hold, at its longest.
     [PostgreSqlFact]
-    public Task TheLargestLedgerAndTeamFitTheStatusFrame() => WithSettings("active_children_per_agent=16,active_members_per_team=64", async f =>
+    public Task TheLargestLedgerAndTeamFitTheStatusFrame() => WithSettings("active_children_per_agent=16,active_members_per_team=64,team_token_budget=50000000", async f =>
     {
-        static string Id(int index) => $"{index:D2}-" + new string('p', TaskLedger.MaximumIdCharacters - 3);
-        var posts = new List<RunWorker.RunClaim>();
         for (var index = 0; index < SubagentStore.MaximumListed; index++)
         {
-            var child = await f.Create($"Part {index} " + new string('t', SubagentTools.MaxTitleCharacters - 10));
-            if (index < SubagentStore.MaximumListed - 16)
-            {
-                await f.Complete(child, "Done.");
-                continue;
-            }
+            var child = await f.Create(new string((char)('a' + index % 26), SubagentTools.MaxTitleCharacters));
+            Assert.Equal(SubagentSchema.MaximumHandleCharacters, child.Handle!.Length);
             var claim = await f.Running(child);
-            if (posts.Count < SubagentStore.MaximumDigestPosts) posts.Add(claim);
+            if (index <= SubagentStore.MaximumDigestPosts) await Board(f, claim, "word" + string.Concat(Enumerable.Repeat(" word", 199)));
             await f.Send(claim, "parent", "Which one?");
             await f.Wait(claim);
+            await f.Complete(child, "Waiting."); // One that waits holds no slot, so all may wait for the lead at once.
         }
-        foreach (var claim in posts) await Board(f, claim, "word" + string.Concat(Enumerable.Repeat(" word", 199)));
-        var handles = (string[])(await f.Scalar("SELECT array_agg(handle ORDER BY created_at) FROM team_members WHERE parent_conversation_id=@conversation"))!;
-        Assert.Equal(SubagentStore.MaximumListed, handles.Length);
-        var text = new string('x', TaskLedger.MaximumTextCharacters);
-        var ledger = TaskLedger.Apply(null, new string('g', TaskLedger.MaximumGoalCharacters), [.. Enumerable.Range(0, TaskLedger.MaximumParts).Select(index =>
-            new TaskLedger.Change(Id(index), new string('t', TaskLedger.MaximumTitleCharacters), text, null, null, text))], []);
-        for (var index = 0; index < handles.Length; index++) ledger = ledger.Assign(Id(index), null, [handles[index]], index + 2)!.Value.Ledger;
-        await f.Execute("INSERT INTO task_ledger_revisions(tool_execution_id,owner_user_id,conversation_id,revision,closed_parts,ledger) VALUES(@tool,@owner,@conversation,1,0,@ledger::jsonb)",
-            ("tool", await f.Tool(f.Parent, TaskLedgerTool.Name)), ("ledger", ledger.Serialize()));
-        var lines = (await LeadStatus(f))!;
-        Assert.Equal(SubagentStore.MaximumDigestPosts, lines.Split("\nBoard #").Length - 1);
-        Assert.Contains("Team: waiting for your reply: ", lines, StringComparison.Ordinal);
-        var status = RuntimeContextStatusService.WithTeam(new RuntimeContextStatusService().Create(1_000_000, 2_000_000, tools: HarnessToolCatalog.All), lines);
-        Assert.True(status.Length <= RuntimeStatusFrames.MaximumContentLength, $"The status has {status.Length} characters, {lines.Length} of them the team's.");
+        await using var connection = await f.Open();
+        var roster = await SubagentStore.RosterAsync(connection, null, f.Parent.ConversationId, f.Token);
+        Assert.Equal(SubagentStore.MaximumListed, roster.Count);
+        // The most details that a ledger alone still shows in full, then the most parts.
+        TaskLedger Largest(int parts, int characters)
+        {
+            var text = characters == 0 ? null : new string('x', characters);
+            static string Id(int index) => $"{index:D2}-" + new string('p', TaskLedger.MaximumIdCharacters - 3);
+            var ledger = TaskLedger.Apply(null, new string('g', TaskLedger.MaximumGoalCharacters), [.. Enumerable.Range(0, parts).Select(index =>
+                new TaskLedger.Change(Id(index), new string('t', TaskLedger.MaximumTitleCharacters), text, null, null, text))], []);
+            for (var index = 0; index < roster.Count; index++) ledger = ledger.Assign(Id(index % parts), null, [roster[index].Handle], index + 2)!.Value.Ledger;
+            return ledger;
+        }
+        var full = Enumerable.Range(0, TaskLedger.MaximumTextCharacters + 1).Select(characters => Largest(8, characters))
+            .Last(ledger => ledger.Describe(roster, int.MaxValue).Length <= TaskLedger.MaximumDescribedCharacters);
+        Assert.InRange(full.Describe(roster).Length, TaskLedger.MaximumDescribedCharacters - 16, TaskLedger.MaximumDescribedCharacters);
+        foreach (var (ledger, revision) in new[] { (full, 1), (Largest(TaskLedger.MaximumParts, TaskLedger.MaximumTextCharacters), 2) })
+        {
+            await f.Execute("INSERT INTO task_ledger_revisions(tool_execution_id,owner_user_id,conversation_id,revision,closed_parts,ledger) VALUES(@tool,@owner,@conversation,@revision,0,@ledger::jsonb)",
+                ("tool", await f.Tool(f.Parent, TaskLedgerTool.Name)), ("revision", (long)revision), ("ledger", ledger.Serialize()));
+            var lines = (await LeadStatus(f))!;
+            Assert.Equal(SubagentStore.MaximumDigestPosts, lines.Split("\nBoard #").Length - 1);
+            Assert.Contains("\nTask ledger", lines, StringComparison.Ordinal);
+            Assert.Contains("\nBoard: 1 more new posts ", lines, StringComparison.Ordinal);
+            Assert.Contains("\nTeam: waiting for your reply: ", lines, StringComparison.Ordinal);
+            var status = RuntimeContextStatusService.WithTeam(new RuntimeContextStatusService().Create(1_000_000, 2_000_000,
+                new("128.25 vCPU", "1023.99 GiB", "4194304 pids", new(Guid.NewGuid(), DateTimeOffset.UtcNow)), HarnessToolCatalog.All), lines);
+            Assert.True(status.Length <= RuntimeStatusFrames.MaximumContentLength, $"The status has {status.Length} characters, {lines.Length} of them the team's.");
+        }
     });
 
     // Every upgrade runs all schema steps again, over the events there are.

@@ -83,9 +83,8 @@ internal static class ExecInteractiveTool
                 input_hex = new
                 {
                     type = "string",
-                    minLength = 2,
-                    maxLength = MaxInputHexCharacters,
-                    pattern = "^[0-9A-Fa-f]+$",
+                    // No minLength or maxLength: vLLM refuses them beside a pattern.
+                    pattern = "^([0-9A-Fa-f]{2})+$",
                     description = "Exact hex bytes for other keys/bytes; not with input, raw or keys."
                 },
                 raw = new

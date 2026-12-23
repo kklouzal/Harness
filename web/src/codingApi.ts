@@ -1286,7 +1286,7 @@ export function terminalInputBody(bytes: Uint8Array): { data: string } {
   return { data: btoa(binary) }
 }
 
-// Project-wide diagnostics (docs/api.md#project-diagnostics) ---------------------------------
+// Project-wide diagnostics (docs/api.md) ---------------------------------
 
 /** ProjectDiagnosticsEndpoints.MaximumLimit: the most problems one page may carry. */
 const MAX_PROBLEMS_PAGE = 500

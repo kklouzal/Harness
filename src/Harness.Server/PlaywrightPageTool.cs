@@ -11,7 +11,11 @@ internal static partial class PlaywrightPageTool
     internal const int MaxKeyLength = 128;
     internal const int MaxPatternLength = 4_096;
     internal const int MaxSessionLength = 32;
+    internal const string DefaultSession = "default";
     internal const int DefaultIdleMinutes = 30;
+    /// <summary>A subagent works through one task without waiting for a person, and its browser counts against the few
+    /// its owner may have open at once.</summary>
+    internal const int SubagentIdleMinutes = 10;
     internal const int MaximumIdleMinutes = 120;
     internal const int MaxPathLength = 4_096;
     internal const int MaximumPaths = 8;
@@ -109,13 +113,12 @@ internal static partial class PlaywrightPageTool
         {
             type = "array",
             maxItems = Modifiers.Length,
-            uniqueItems = true,
             items = new { type = "string", @enum = Modifiers }
         },
         level = new { type = "string", @enum = ConsoleLevels, description = "console: min level." },
         state = new { type = "string", @enum = NetworkStates },
         mobile = new { type = "boolean", @default = false, description = "open: generic mobile emulation." },
-        idle_minutes = new { type = "integer", minimum = 1, maximum = MaximumIdleMinutes, @default = DefaultIdleMinutes, description = "open/state_load idle minutes." },
+        idle_minutes = new { type = "integer", minimum = 1, maximum = MaximumIdleMinutes, @default = DefaultIdleMinutes, description = $"open/state_load idle minutes; a subagent's default is {SubagentIdleMinutes}." },
         submit = new { type = "boolean", @default = false, description = "fill/type: submit text." },
         full_page = new { type = "boolean", @default = false, description = "screenshot: whole page." },
         high_resolution = new { type = "boolean", @default = false, description = "screenshot: high resolution." },
@@ -125,9 +128,8 @@ internal static partial class PlaywrightPageTool
         session = new
         {
             type = "string",
-            minLength = 1,
-            maxLength = MaxSessionLength,
-            pattern = "^[A-Za-z0-9][A-Za-z0-9_-]*$",
+            // The pattern carries the length too: vLLM refuses a pattern beside minLength or maxLength.
+            pattern = $"^[A-Za-z0-9][A-Za-z0-9_-]{{0,{MaxSessionLength - 1}}}$",
             description = "Browser alias."
         }
     });
@@ -233,6 +235,9 @@ internal static partial class PlaywrightPageTool
         // without its scheme), reported once in the tool result. It is not serialized to
         // the execution runtime, which receives and revalidates only the corrected value.
         internal string? Correction { get; init; }
+
+        /// <summary>How long a session that this action starts may stay idle when the model named no time. Set by Harness.</summary>
+        public int? DefaultIdleMinutes { get; init; }
     }
 
     internal static bool TryParseArguments(
@@ -429,6 +434,8 @@ internal static partial class PlaywrightPageTool
                         if (!TryString(property.Value, MaxSessionLength, false, out session)
                             || !SessionPattern().IsMatch(session!))
                             return Fail("playwright_page argument 'session' must start with an ASCII letter or digit and contain only letters, digits, '_' or '-'.");
+                        // Results call the unnamed session "default" (SessionLabel), so that name means it.
+                        if (session == DefaultSession) session = null;
                         break;
                     default:
                         if (actionForFieldErrors is not null)
@@ -870,7 +877,7 @@ internal static partial class PlaywrightPageTool
         else if (IsOutputPathAction(arguments.Action)) yield return new(single, PathAccess.Write);
     }
 
-    internal static string SessionLabel(Arguments arguments) => arguments.Session ?? "default";
+    internal static string SessionLabel(Arguments arguments) => arguments.Session ?? DefaultSession;
 
     internal static object ToProviderPayload(PlaywrightPageResult result, string? argumentCorrection = null,
         PlaywrightWorktreeMirror.Outcome? mirror = null)

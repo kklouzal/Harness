@@ -116,6 +116,73 @@ public sealed class ToolAdvertisingTests
             """{"properties":{"x":{"type":"string","anyOf":[{"type":"integer"}]}}}""")).Error, StringComparison.Ordinal);
     }
 
+    // vLLM builds a grammar from the definitions and answers the whole request with HTTP 400 when one uses what xgrammar
+    // cannot enforce (its has_xgrammar_unsupported_json_features).
+    [Fact]
+    public void NoToolParameterUsesASchemaFeatureThatVllmRefuses()
+    {
+        const System.Reflection.BindingFlags Fields = System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public
+            | System.Reflection.BindingFlags.NonPublic;
+        var declared = typeof(HarnessToolCatalog).Assembly.GetTypes()
+            .Where(type => !type.ContainsGenericParameters)
+            .SelectMany(type => type.GetFields(Fields).Where(field => field.FieldType == typeof(HarnessToolDefinition)))
+            .Select(field => (HarnessToolDefinition)field.GetValue(null)!)
+            .Concat(HarnessToolCatalog.All).Concat(HarnessToolCatalog.ChildTools).ToArray();
+        Assert.Contains(declared, tool => tool.Name == PlaywrightPageTool.InspectName);
+        Assert.Empty(declared.SelectMany(tool => Refused(tool.InputSchema, tool.Name)).Distinct());
+        // A run's MCP tools say it in words instead, whatever part of the schema has it; a parameter may be named like a keyword.
+        var mcp = ProviderFunctionSchema.ForMcp(McpSchemaNormalizer.Normalize(JsonSerializer.Deserialize<JsonElement>("""
+            {"properties":{"day":{"type":"string","format":"date","maxLength":10,"description":"The day."},
+              "id":{"$ref":"#/$defs/Id","description":"The item."},"name":{"type":"string","maxLength":9},
+              "file":{"type":"string","format":"path","minLength":1},"step":{"type":["integer","null"],"multipleOf":5},
+              "tags":{"type":"array","uniqueItems":true,"items":{"type":"string","pattern":"^a","minLength":2}},
+              "env":{"type":"object","patternProperties":{"^[A-Z]+$":{"type":"string"}},"additionalProperties":false},
+              "sizes":{"type":"array","items":{"type":["number","null"],"multipleOf":0.5}},
+              "both":{"type":"object","allOf":[{"required":["a"]},{"required":["b"]}]},
+              "pattern":{"type":"string","default":"minLength"},"minLength":{"type":"integer","enum":[1,2]}},
+             "$defs":{"Id":{"type":"string","pattern":"^[a-z]+$","minLength":2,"maxLength":8}}}
+            """)).Schema!.Value.GetRawText());
+        Assert.Empty(Refused(mcp, "mcp"));
+        JsonElement Parameter(string name) => mcp.GetProperty("properties").GetProperty(name);
+        string? Description(string name) => Parameter(name).GetProperty("description").GetString();
+        Assert.Equal("The day. At most 10 Unicode characters.", Description("day"));
+        Assert.Equal("The item. Length: 2 to 8 Unicode characters.", Description("id"));
+        Assert.Equal(9, Parameter("name").GetProperty("maxLength").GetInt32());
+        Assert.Equal("format: \"path\".", Description("file"));
+        Assert.Equal(1, Parameter("file").GetProperty("minLength").GetInt32());
+        Assert.Equal("multipleOf: 5.", Description("step"));
+        Assert.Equal("uniqueItems: true.", Description("tags"));
+        Assert.Equal("At least 2 Unicode characters.", Parameter("tags").GetProperty("items").GetProperty("description").GetString());
+        Assert.Equal("multipleOf: 0.5.", Parameter("sizes").GetProperty("items").GetProperty("description").GetString());
+        Assert.Equal("additionalProperties: false. patternProperties: {\"^[A-Z]+$\":{\"type\":\"string\"}}.", Description("env"));
+        Assert.False(Parameter("env").TryGetProperty("additionalProperties", out _));
+        Assert.StartsWith("allOf: [", Description("both"), StringComparison.Ordinal);
+        Assert.Equal("""{"type":"string","default":"minLength"}""", Parameter("pattern").GetRawText());
+        Assert.Equal("""{"type":"integer","enum":[1,2]}""", Parameter("minLength").GetRawText());
+
+        static IEnumerable<string> Refused(JsonElement node, string path) => node.ValueKind switch
+        {
+            JsonValueKind.Object => Features(node).Select(feature => $"{path}: {feature}")
+                .Concat(node.EnumerateObject().SelectMany(property => Refused(property.Value, path + "." + property.Name))),
+            JsonValueKind.Array => node.EnumerateArray().SelectMany(item => Refused(item, path)),
+            _ => []
+        };
+        static IEnumerable<string> Features(JsonElement schema)
+        {
+            // A map of properties may name one "pattern" or "contains"; a schema's type is a string.
+            if (!schema.TryGetProperty("type", out var type) || type.ValueKind != JsonValueKind.String) yield break;
+            bool Has(params string[] keywords) => keywords.Any(keyword => schema.TryGetProperty(keyword, out _));
+            if (type.ValueEquals("string") && Has("pattern", "format") && Has("minLength", "maxLength")) yield return "length beside pattern or format";
+            if (type.ValueEquals("string") && schema.TryGetProperty("format", out var format)
+                && format.GetString() is not ("email" or "date" or "time" or "date-time" or "duration" or "ipv4" or "ipv6" or "hostname" or "uuid" or "uri"))
+                yield return "format";
+            if (type.ValueEquals("array") && Has("uniqueItems", "contains", "minContains", "maxContains")) yield return "array constraint";
+            if (Has("multipleOf")) yield return "multipleOf";
+            if (Has("propertyNames", "patternProperties")) yield return "property name constraint";
+            if (schema.TryGetProperty("allOf", out var all) && all.GetArrayLength() > 1) yield return "allOf";
+        }
+    }
+
     private static List<string> OneTypeViolations(IEnumerable<HarnessToolDefinition> catalogue)
     {
         var violations = new List<string>();

@@ -1278,6 +1278,8 @@ internal static class ExecRuntimeHost
         if (!PlaywrightPageTool.TryParseArguments(serialized, out var normalized, out var error)
             || !PlaywrightPageTool.Equivalent(normalized!, request.Arguments))
             throw new ArgumentException(error ?? "Playwright runtime arguments are not normalized.");
+        if (request.Arguments.DefaultIdleMinutes is < 1 or > PlaywrightPageTool.MaximumIdleMinutes)
+            throw new ArgumentException("Playwright default idle minutes are out of range.");
     }
 }
 

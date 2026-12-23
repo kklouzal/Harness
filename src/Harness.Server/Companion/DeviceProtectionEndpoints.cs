@@ -1,4 +1,4 @@
-// Device protections' owner routes (docs/api.md#device-protections): a device's approved folders and the answer to a pending
+// Device protections' owner routes (docs/companion.md#device-protections): a device's approved folders and the answer to a pending
 // confirmation. Each acts on the signed-in account's own devices and conversations; another account's look like ones that
 // do not exist.
 internal static class DeviceProtectionEndpoints

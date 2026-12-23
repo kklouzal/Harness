@@ -33,7 +33,7 @@ export const subagentLimits: {
   { key: 'creationsPerRun', label: 'Subagents created per parent run', unit: 'agents', minimum: 1, maximum: 128,
     help: 'Queued ones included. Default 32.' },
   { key: 'activationMinutes', label: 'Activation time limit', unit: 'min', minimum: 5, maximum: 240,
-    help: 'One run of a subagent (its start, or one resumption) is cancelled after this long. Default 60.' },
+    help: 'One run of a subagent (its start, or one resumption) is cancelled this long after it starts; waiting in the queue does not count. Default 60.' },
   { key: 'retirementMinutes', label: 'Retire after inactivity', unit: 'min', minimum: 5, maximum: 1440,
     help: 'A finished, failed or cancelled subagent retires this long after its last activity: it can no longer be continued and leaves the team list. Its transcript stays. Default 60.' },
   { key: 'waitTimeoutMinutes', label: 'Longest wait', unit: 'min', minimum: 1, maximum: 1440,

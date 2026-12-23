@@ -3,8 +3,11 @@
 #define HPO_EXEC 1
 #define HPO_CLOSE 2
 #define HPO_INSPECT 3
+#define HPO_PAUSE 4
+#define HPO_RESUME 5
 #define HPO_COMPLETED 128
 #define HPO_AUTHORITY 129
+#define HPO_PAUSED 130
 #define HPO_OWNED 1
 #define HPO_FOREIGN 2
 #define HPO_GONE 0

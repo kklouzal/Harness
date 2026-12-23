@@ -38,7 +38,7 @@ internal sealed class RunExecutionSettlement
 
     internal async Task<Execution?> ClaimAsync(
         string connectionString, Action released, CancellationToken cancellationToken = default,
-        Action? capacityBlocked = null)
+        Action? capacityBlocked = null, RunProviderPlaces? places = null)
     {
         // Serialize only selection and registration, never active execution or cleanup.
         while (true)
@@ -66,7 +66,7 @@ internal sealed class RunExecutionSettlement
                 if (capacity is null)
                 {
                     var claim = await RunWorker.ClaimAsync(connectionString, cancellationToken, excluded,
-                        deletingAgents, deletingRoots, _claimRotation);
+                        deletingAgents, deletingRoots, _claimRotation, places);
                     if (claim is null) return null;
                     var execution = new Execution(this, claim, released);
                     lock (_conversations)

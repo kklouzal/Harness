@@ -1,7 +1,7 @@
 using System.Globalization;
 
 /// <summary>
-/// The Problems view API (docs/api.md#project-diagnostics): the cached project diagnostics of a coding
+/// The Problems view API (docs/api.md): the cached project diagnostics of a coding
 /// conversation's worktree, and a re-run request that only queues an analysis (never waits for it).
 /// </summary>
 internal static class ProjectDiagnosticsEndpoints

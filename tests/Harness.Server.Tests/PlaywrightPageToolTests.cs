@@ -405,6 +405,8 @@ public sealed class PlaywrightPageToolTests : IDisposable
         Assert.Throws<ArgumentException>(() => ExecRuntimeHost.ValidatePlaywright(
             new PlaywrightRuntimeRequest(
                 Guid.NewGuid(), Guid.NewGuid(), valid with { Url = "https://example.com" })));
+        Assert.Throws<ArgumentException>(() => ExecRuntimeHost.ValidatePlaywright(
+            new PlaywrightRuntimeRequest(Guid.NewGuid(), Guid.NewGuid(), valid with { DefaultIdleMinutes = 121 })));
 
         var upload = Parse("{\"action\":\"upload\",\"paths\":[\"a.txt\",\"b.txt\"]}");
         ExecRuntimeHost.ValidatePlaywright(new PlaywrightRuntimeRequest(
@@ -554,6 +556,32 @@ public sealed class PlaywrightPageToolTests : IDisposable
         Assert.Equal(["open", "state_load"], actions);
         Assert.Equal("succeeded", (await manager.ExecuteAsync(agent, conversation,
             Parse("{\"action\":\"status\"}"), default)).Status);
+    }
+
+    [Fact]
+    public async Task ASubagentsDefaultIdleTimeAppliesToEverySessionItStartsAndNeverReplacesANamedOne()
+    {
+        static Task<PlaywrightPageResult> Run(string _, Guid __, PlaywrightPageTool.Arguments arguments, CancellationToken ___) =>
+            Task.FromResult(new PlaywrightPageResult("succeeded", arguments.Action, PlaywrightPageTool.SessionLabel(arguments), null, null));
+        await using var manager = new PlaywrightSessionManager(new OwnerWorkspace(_workspaceRoot), startSweeper: false, runner: Run);
+        var conversation = Guid.NewGuid();
+        async Task Act(string json)
+        {
+            var arguments = Parse(json) with { DefaultIdleMinutes = PlaywrightPageTool.SubagentIdleMinutes };
+            var request = new PlaywrightRuntimeRequest(Guid.NewGuid(), conversation, arguments);
+            ExecRuntimeHost.ValidatePlaywright(request);
+            var received = JsonSerializer.Deserialize<PlaywrightRuntimeRequest>(JsonSerializer.Serialize(request, JsonSerializerOptions.Web), JsonSerializerOptions.Web)!;
+            await manager.ExecuteAsync(conversation, conversation, received.Arguments, default);
+        }
+        await Act("{\"action\":\"goto\",\"url\":\"https://example.com\",\"session\":\"default-time\"}");
+        await Act("{\"action\":\"open\",\"idle_minutes\":60,\"session\":\"named-time\"}");
+        await Act("{\"action\":\"state_load\",\"path\":\"auth.json\",\"session\":\"named-time\"}");
+        await manager.SweepIdleAsync(DateTimeOffset.UtcNow + TimeSpan.FromMinutes(9), default);
+        Assert.Equal(2, manager.LiveSessionCount);
+        await manager.SweepIdleAsync(DateTimeOffset.UtcNow + TimeSpan.FromMinutes(11), default);
+        Assert.Equal(1, manager.LiveSessionCount);
+        await manager.SweepIdleAsync(DateTimeOffset.UtcNow + TimeSpan.FromMinutes(61), default);
+        Assert.Equal(0, manager.LiveSessionCount);
     }
 
     [Fact]
@@ -733,6 +761,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
         var limited = await manager.ExecuteAsync(
             globalAgent, Guid.NewGuid(), Parse("{\"action\":\"open\"}"), default);
         Assert.Equal("resource_limit", limited.Status);
+        Assert.Contains("None is this conversation's", limited.Error, StringComparison.Ordinal);
 
         var firstAgent = Guid.NewGuid();
         var firstConversation = Guid.NewGuid();
@@ -1419,6 +1448,71 @@ public sealed class PlaywrightPageToolTests : IDisposable
 
         Assert.Equal("succeeded", (await manager.ExecuteAsync(
             agent, Guid.NewGuid(), Parse("{\"action\":\"open\"}"), default)).Status);
+    }
+
+    // Results label the unnamed session "default", so a model names it that way later.
+    [Fact]
+    public void TheNameDefaultMeansTheUnnamedSession()
+    {
+        Assert.Null(Parse("""{"action":"snapshot","session":"default"}""").Session);
+        Assert.Equal("default", PlaywrightPageTool.SessionLabel(Parse("""{"action":"snapshot"}""")));
+        Assert.Equal("defaults", Parse("""{"action":"snapshot","session":"defaults"}""").Session);
+    }
+
+    [Fact]
+    public async Task BrowsersBeyondTheFourthNeedFreeMemory()
+    {
+        static Task<PlaywrightPageResult> Succeed(string _, Guid __, PlaywrightPageTool.Arguments arguments, CancellationToken ___) =>
+            Task.FromResult(new PlaywrightPageResult("succeeded", arguments.Action, PlaywrightPageTool.SessionLabel(arguments), null, null));
+        long? available = PlaywrightSessionManager.FreeMemoryForAnotherSession - 1;
+        await using var manager = new PlaywrightSessionManager(new OwnerWorkspace(_workspaceRoot), startSweeper: false, runner: Succeed,
+            availableMemory: () => available);
+        var agent = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+        async Task<PlaywrightPageResult> Open(Guid owner, string session) =>
+            await manager.ExecuteAsync(agent, owner, Parse($$"""{"action":"open","session":"{{session}}"}"""), default);
+        Assert.Equal("succeeded", (await Open(conversation, "mine")).Status);
+        for (var index = 1; index < PlaywrightSessionManager.SessionsWithoutMemoryCheck; index++)
+            Assert.Equal("succeeded", (await Open(Guid.NewGuid(), "other")).Status);
+
+        var refused = await Open(conversation, "second");
+        Assert.Equal("resource_limit", refused.Status);
+        Assert.Contains("Close this conversation's session first: mine.", refused.Error, StringComparison.Ordinal);
+        // Closing starts no browser: it is answered also for a session that is not open.
+        Assert.Equal("succeeded", (await manager.ExecuteAsync(agent, Guid.NewGuid(), Parse("""{"action":"close"}"""), default)).Status);
+        available = PlaywrightSessionManager.FreeMemoryForAnotherSession;
+        Assert.Equal("succeeded", (await Open(conversation, "second")).Status);
+        Assert.Contains("mine, second", (await Open(conversation, "third")).Error, StringComparison.Ordinal);
+        available = null; // No limit is known: only the count bounds.
+        while (manager.LiveSessionCount < PlaywrightSessionManager.MaximumSessions)
+            Assert.Equal("succeeded", (await Open(Guid.NewGuid(), "other")).Status);
+        Assert.Equal("resource_limit", (await Open(Guid.NewGuid(), "other")).Status);
+    }
+
+    [Theory]
+    [InlineData(0L, PlaywrightSessionManager.SessionsWithoutMemoryCheck)]
+    [InlineData(PlaywrightSessionManager.FreeMemoryForAnotherSession, PlaywrightSessionManager.MaximumSessions)]
+    public async Task DirectBrowsersKeepOnlyTheRoomThatTheMemoryLeaves(long available, int room)
+    {
+        var workspaces = new OwnerWorkspace(_workspaceRoot);
+        var now = DateTimeOffset.UtcNow;
+        var daemons = Enumerable.Range(0, PlaywrightSessionManager.MaximumSessions)
+            .Select(index => new PlaywrightDaemonSession(index + 1, workspaces.EnsureAgentWorkspace(Guid.NewGuid()), $"direct-{index}",
+                now - TimeSpan.FromMinutes(index))).ToArray();
+        var terminated = new List<PlaywrightDaemonSession>();
+        await using var manager = new PlaywrightSessionManager(workspaces, startSweeper: false,
+            runner: (_, _, _, _) => throw new InvalidOperationException("No action runs."),
+            listDaemonSessions: () => daemons,
+            terminateDaemon: daemon =>
+            {
+                terminated.Add(daemon);
+                return Task.FromResult(true);
+            },
+            availableMemory: () => available);
+
+        await manager.SweepIdleAsync(now, default);
+
+        Assert.Equal(daemons.Skip(room).Reverse(), terminated); // The oldest first.
     }
 
     [Fact]

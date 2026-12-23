@@ -12,7 +12,7 @@ public sealed partial class SubagentStoreTests
             "UPDATE runs SET status='cancelled',completed_at=clock_timestamp() WHERE id=@run",
             "UPDATE runs SET status='failed',completed_at=clock_timestamp() WHERE id=@run",
             "UPDATE execution_scopes SET autonomous_epoch=autonomous_epoch+1 WHERE id=(SELECT execution_scope_id FROM runs WHERE id=@run)",
-            "UPDATE subagent_tasks SET created_at=clock_timestamp()-interval '61 minutes' WHERE id=@child"
+            "UPDATE runs SET started_at=clock_timestamp()-interval '61 minutes' WHERE id=@child"
         })
         {
             await WithStore(async f =>

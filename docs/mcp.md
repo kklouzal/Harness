@@ -142,6 +142,8 @@ The model-facing name is `sanitize(server) + "__" + sanitize(tool)`, where `sani
 - local `#/$defs/…` and `#/definitions/…` references are inlined (sibling keywords kept, at most eight nested references); remote references are never fetched and, like recursive references and `$dynamicRef`, make the tool non-advertisable; `$schema`, `$id`, `$anchor`, `$comment` and the definition tables are removed;
 - the raw schema and what it expands to while references are inlined are limited to 256 KiB, the result to 64 KiB, nesting to 32 levels and 200 parameters; a schema that repeats a property name is refused; `required` must name declared parameters.
 
+When a run loads its tools, `ProviderFunctionSchema.ForMcp` moves the constraints that make vLLM refuse a whole request into the description beside them: a string's length bounds beside a `pattern` or `format`, a `format` its grammar does not know, `uniqueItems`, `contains`, `multipleOf`, `propertyNames`, `patternProperties` and an `allOf` of several schemas. This applies to tools pinned by an earlier release too, and the server still checks what it asked for.
+
 A tool that fails has `schemaError` set and is never advertised; other tools of the server are unaffected. Descriptions are bounded to 10,000 characters and labelled `[MCP server '<name>'; third-party description]`. MCP tools are sent with `RequiresStrictArguments: false` (Harness admission validates them before any request, and the server validates them again); the definition rules of [Development](development.md#model-facing-tool-discovery) otherwise apply unchanged. Each tool carries an approximate token estimate (UTF-8 bytes of its advertised definition / 4) shown per tool and per server.
 
 ## Selection

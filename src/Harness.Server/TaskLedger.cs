@@ -243,7 +243,14 @@ internal sealed record TaskLedger(string Goal, IReadOnlyList<TaskLedger.Part> Pa
         foreach (var part in Parts.Where(part => !part.Closed))
         {
             var state = StateOf(part, team);
-            var agents = string.Join(", ", part.Agents.Select(agent => agent.Handle).Where(handle => team.Any(member => member.Handle == handle)));
+            // Only those the state is about: not one that failed, beside the subagent that replaced it.
+            var shown = state switch
+            {
+                Working => Current(part, team).Where(member => member.Working),
+                Unmerged => team.Where(member => member.Unmerged),
+                _ => team
+            };
+            var agents = string.Join(", ", part.Agents.Select(agent => agent.Handle).Where(handle => shown.Any(member => member.Handle == handle)));
             var waits = part.After.Where(id => Parts.Any(other => other.Id == id && !other.Closed)).ToArray();
             text.Append($"\n- {part.Id} [").Append(state switch
             {

@@ -1746,12 +1746,13 @@ internal sealed class SubagentStore(
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, token);
         var lines = new List<string>();
+        IReadOnlyList<RosterMember> members = [];
+        TaskLedger? tasks = null;
         if (lead)
         {
-            var members = await RosterAsync(ownerDb.Connection, ownerDb.Transaction, claim.ConversationId, token);
-            var stored = ledger ? await TaskLedgerStore.ReadAsync(ownerDb.Connection, ownerDb.Transaction, claim.ConversationId, token) : null;
-            lines.Add(CodingLead.TurnRule + (ledger && stored is null ? " " + CodingLead.StartLedgerRule : ""));
-            if (stored is not null) lines.Add(stored.Ledger.Describe(members));
+            members = await RosterAsync(ownerDb.Connection, ownerDb.Transaction, claim.ConversationId, token);
+            tasks = ledger ? (await TaskLedgerStore.ReadAsync(ownerDb.Connection, ownerDb.Transaction, claim.ConversationId, token))?.Ledger : null;
+            lines.Add(CodingLead.TurnRule + (ledger && tasks is null ? " " + CodingLead.StartLedgerRule : ""));
             if (CodingLead.RosterLine(members) is { } roster) lines.Add(roster);
         }
         if (claim.IsSubagent && await SiblingsAsync(ownerDb.Connection, ownerDb.Transaction, claim.ConversationId, token) is { Siblings.Count: > 0 } known)
@@ -1771,7 +1772,7 @@ internal sealed class SubagentStore(
         {
             AddParent(command, claim);
             await using var reader = await command.ExecuteReaderAsync(token);
-            if (!await reader.ReadAsync(token)) return lines.Count == 0 ? null : new(string.Join('\n', lines), null);
+            if (!await reader.ReadAsync(token)) return Status(null);
             (team, waiting, used, budget) = (reader.GetGuid(0), reader.GetFieldValue<string[]>(1), reader.GetInt64(2), reader.GetInt64(3));
         }
         var posts = new List<BoardPost>();
@@ -1806,8 +1807,19 @@ internal sealed class SubagentStore(
         if (fresh > posts.Count) lines.Add($"Board: {fresh - posts.Count} more new posts " +
             $"({(claim.IsSubagent ? SubagentTools.TeamName : SubagentTools.SubagentName)} board reads them).");
         if (budget > 0) lines.Add($"Team tokens this turn: {Compact(used)} of the {Compact(budget)} budget.");
-        return lines.Count == 0 ? null : new(string.Join('\n', lines), posts.Count == 0 ? null : posts[^1].Number);
+        return Status(posts.Count == 0 ? null : posts[^1].Number);
+
+        // The ledger, after the rule, takes the room that the other lines leave.
+        TeamStatus? Status(int? boardThrough)
+        {
+            if (tasks is not null)
+                lines.Insert(1, tasks.Describe(members, Math.Min(TaskLedger.MaximumDescribedCharacters, MaximumLeadCharacters - lines.Sum(line => line.Length + 1))));
+            return lines.Count == 0 ? null : new(string.Join('\n', lines), boardThrough);
+        }
     }
+
+    // A lead's lines leave this much of the status frame's bound, which a status may not exceed, to the lines about the run.
+    private const int MaximumLeadCharacters = RuntimeStatusFrames.MaximumContentLength - 1_200;
 
     private static string OneLine(string text, int maximum) =>
         TextBounds.Ellipsize(string.Join(' ', text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)), maximum);
@@ -2086,7 +2098,7 @@ internal sealed class SubagentStore(
             // An activation stands while every run above it does (harness_activation_live: a failed, cancelled or stopped
             // ancestor, the root's Stop included, ends the whole subtree), within its time limit and its team's token budget.
             await using var command = new NpgsqlCommand($"""
-                SELECT t.id,CASE WHEN t.created_at < clock_timestamp()-{SubagentSettings.ActivationIntervalSql}
+                SELECT t.id,CASE WHEN {SubagentSettings.ExpiredSql("r")}
                     THEN 'Subagent activation exceeded its time limit.'
                     WHEN NOT {VisibleSql("m")} THEN @rewound
                     WHEN NOT harness_activation_live(t.id) THEN 'Parent run failed, was cancelled, or its execution authority was revoked.'
@@ -2094,7 +2106,7 @@ internal sealed class SubagentStore(
                     t.parent_conversation_id,m.team_conversation_id
                 FROM subagent_tasks t JOIN runs r ON r.id=t.id JOIN team_members m ON m.id=t.member_id
                 WHERE t.owner_user_id=@owner AND t.reported_at IS NULL AND r.status IN ('queued','running')
-                    AND (NOT harness_activation_live(t.id) OR t.created_at < clock_timestamp()-{SubagentSettings.ActivationIntervalSql}
+                    AND (NOT harness_activation_live(t.id) OR {SubagentSettings.ExpiredSql("r")}
                         OR NOT {VisibleSql("m")} OR {OverBudgetSql("m.team_conversation_id")}) LIMIT 64;
                 """, read.Connection);
             command.Parameters.AddWithValue("owner", ownerUserId);

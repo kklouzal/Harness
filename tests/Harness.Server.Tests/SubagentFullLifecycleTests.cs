@@ -204,16 +204,23 @@ public sealed partial class SubagentStoreTests
     }
 
     [PostgreSqlFact]
-    public async Task ExpiredQueuedChildCannotBeClaimedAndReportsItsDeadlineWithoutExecution()
+    public async Task TheTimeLimitCountsAChildsWorkAndNotItsTimeInTheQueue()
     {
         await WithStore(async f =>
         {
             var child = await f.Create();
             await f.Execute("UPDATE subagent_tasks SET created_at=clock_timestamp()-interval '2 hours' WHERE id=@child", ("child", child.Id));
-            Assert.Null(await RunWorker.ClaimAsync(f.ConnectionString, f.Token));
+            await f.Store.ReconcileAsync(f.Token);
+            Assert.Equal("queued", await f.Scalar("SELECT status FROM runs WHERE id=@child", ("child", child.Id)));
+            Assert.Equal(child.Id, (await RunWorker.ClaimAsync(f.ConnectionString, f.Token))!.Id);
+            await f.Store.ReconcileAsync(f.Token);
+            Assert.Equal("running", await f.Scalar("SELECT status FROM runs WHERE id=@child", ("child", child.Id)));
+
+            await f.Execute("UPDATE runs SET started_at=clock_timestamp()-interval '61 minutes' WHERE id=@child", ("child", child.Id));
             await f.Store.ReconcileAsync(f.Token);
             Assert.Equal("cancelled", await f.Scalar("SELECT status FROM runs WHERE id=@child", ("child", child.Id)));
-            Assert.Equal(DBNull.Value, await f.Scalar("SELECT started_at FROM runs WHERE id=@child", ("child", child.Id)));
+            await f.Store.SettleAsync(f.Parent.OwnerUserId, child.Id, f.Token);
+            await f.Store.ReconcileAsync(f.Token);
             Assert.Contains("time limit", (string)(await f.Scalar("SELECT cancellation_reason FROM subagent_tasks WHERE id=@child", ("child", child.Id)))!);
             Assert.Equal(1L, await f.WakeCount(child.Id));
             var report = Assert.Single((await f.Status(child.Handle)).EnumerateArray());

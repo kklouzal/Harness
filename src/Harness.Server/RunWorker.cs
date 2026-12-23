@@ -17,6 +17,7 @@ internal sealed class RunWorker(
     IProviderRegistryReader providerRegistry,
     RunCancellationCoordinator cancellationCoordinator,
     RunExecutionSettlement settlement,
+    RunProviderPlaces places,
     RunSteeringCoordinator steeringCoordinator,
     ConversationWakeStore conversationWakeStore,
     ConversationWakeSignal conversationWakeSignal,
@@ -64,6 +65,7 @@ internal sealed class RunWorker(
         ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
     private readonly int _maxConcurrency = ReadMaxConcurrency(configuration);
     private readonly RunExecutionSettlement _settlement = settlement;
+    private readonly SemaphoreSlim _search = new(1, 1);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -109,6 +111,7 @@ internal sealed class RunWorker(
                 Exception? settlementFailure = null;
                 try { await OwnedTaskSettlement.CancelAndJoinAsync(workersLifetime, workers, workerFailure); }
                 catch (Exception exception) { settlementFailure = exception; }
+                await places.SettleAsync();
                 try { await _settlement.DrainRetirementsAsync(); }
                 catch (Exception exception)
                 {
@@ -135,37 +138,15 @@ internal sealed class RunWorker(
     {
         while (!stoppingToken.IsCancellationRequested)
         {
-            RunExecutionSettlement.Execution? claimed;
-            try
-            {
-                claimed = await _settlement.ClaimAsync(_connectionString, wakeSignal.Signal, stoppingToken,
-                    capacityBlocked: () => logger.LogWarning(
-                        "Run admission is waiting because all {GuardCapacity} foreground cleanup guards are occupied; verified outstanding cleanup or controlled server/runtime recovery is required, and no guard was evicted",
-                        RunExecutionSettlement.MaximumConversationGuards));
-            }
-            catch (Exception exception) when (!stoppingToken.IsCancellationRequested && exception is NpgsqlException or TimeoutException)
-            {
-                // Nothing was claimed (ClaimCommit), so queued runs stay queued. Only this step outlives a database error: ending
-                // the worker would stop the server and every active run. A failure to record a claimed run's end below still
-                // does that, because the run would stay running without an executor until the next start recovers it.
-                if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Queued runs could not be claimed; trying again");
-                await Task.Delay(IdlePollInterval, stoppingToken);
-                continue;
-            }
+            var (claimed, claimedPlace) = await NextRunAsync(stoppingToken);
             using var execution = claimed;
-            if (execution is null)
-            {
-                await wakeSignal.WaitAsync(IdlePollInterval, stoppingToken);
-                continue;
-            }
+            using var place = claimedPlace;
             var claim = execution.Claim;
             pauses?.Claimed(claim.Id);
             // Lazy: acquired by the run's first tool that needs the runtime, kept until its resources close.
             var runtime = new RetainedExecRuntime(ownerRuntimes, claim.OwnerUserId, OwnerRuntimePurpose.Run, execution.Identity.ForegroundScopeId);
             var paused = false;
 
-            // A single admission signal may represent several queued conversations.
-            wakeSignal.Signal();
             deltaBroadcaster.NotifyDurableStateChanged(
                 claim.OwnerUserId, claim.ConversationId);
             NotifySubagentParent(deltaBroadcaster, claim);
@@ -269,6 +250,8 @@ internal sealed class RunWorker(
                 NotifySubagentParent(deltaBroadcaster, claim);
                 steeringCoordinator.Complete(claim.Id);
                 activityTracker.Complete(claim.Id);
+                // Its provider is free for another run from here; the cleanup below does not use it.
+                place.Dispose();
                 // Pending steering may have become the conversation's next queued turn.
                 wakeSignal.Signal();
                 if (claim.CronConversation) cronJobWakeSignal.Signal();
@@ -292,6 +275,38 @@ internal sealed class RunWorker(
                 if (paused) deltaBroadcaster.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
             }
         }
+    }
+
+    // One idle worker looks for the next run and the others wait here for their turn, so idle workers cost no queries. The
+    // worker that finds a run lets the next one look at once: a single admission signal may represent several queued runs.
+    private async Task<(RunExecutionSettlement.Execution Execution, IDisposable Place)> NextRunAsync(CancellationToken stoppingToken)
+    {
+        await _search.WaitAsync(stoppingToken);
+        try
+        {
+            while (true)
+            {
+                try
+                {
+                    if (await _settlement.ClaimAsync(_connectionString, wakeSignal.Signal, stoppingToken,
+                            capacityBlocked: () => logger.LogWarning(
+                                "Run admission is waiting because all {GuardCapacity} foreground cleanup guards are occupied; verified outstanding cleanup or controlled server/runtime recovery is required, and no guard was evicted",
+                                RunExecutionSettlement.MaximumConversationGuards), places) is { } execution)
+                        return (execution, places.Take(execution.Claim.Provider, execution.Claim.IsSubagent));
+                }
+                catch (Exception exception) when (!stoppingToken.IsCancellationRequested && exception is NpgsqlException or TimeoutException)
+                {
+                    // Nothing was claimed (ClaimCommit), so queued runs stay queued. Only this step outlives a database error: ending
+                    // the worker would stop the server and every active run. A failure to record a claimed run's end still
+                    // does that, because the run would stay running without an executor until the next start recovers it.
+                    if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Queued runs could not be claimed; trying again");
+                    await Task.Delay(IdlePollInterval, stoppingToken);
+                    continue;
+                }
+                await wakeSignal.WaitAsync(IdlePollInterval, stoppingToken);
+            }
+        }
+        finally { _search.Release(); }
     }
 
     // paused: the run waits for its provider. Its interactive sessions close and its owner-Pod lease is released (a pause
@@ -511,12 +526,14 @@ internal sealed class RunWorker(
             await command.ExecuteNonQueryAsync(token);
         }, runId, logger, cancellationToken);
 
-    internal static int ReadMaxConcurrency(IConfiguration configuration)
+    /// <summary>The runs that may execute at once in the whole installation, whatever the providers offer (RunProviderPlaces).</summary>
+    internal static int ReadMaxConcurrency(IConfiguration configuration) => ReadConcurrency(configuration, "RunWorker:MaxConcurrency", 64);
+
+    internal static int ReadConcurrency(IConfiguration configuration, string key, int fallback)
     {
-        var value = configuration["RunWorker:MaxConcurrency"] ?? "4";
+        if (configuration[key] is not { } value) return fallback;
         if (!int.TryParse(value, out var parsed) || parsed is < 1 or > 64)
-            throw new InvalidOperationException(
-                "Configuration 'RunWorker:MaxConcurrency' must be an integer from 1 to 64.");
+            throw new InvalidOperationException($"Configuration '{key}' must be an integer from 1 to 64.");
         return parsed;
     }
 
@@ -635,14 +652,16 @@ internal sealed class RunWorker(
 
     // One claim per call. The rotation hands the next free worker to the next owner with due work,
     // whatever another owner has queued, within the existing worker count. An owner's runs keep their
-    // FIFO order. Only active accounts start work (spec 8.3), and only those with a queued run are visited.
+    // FIFO order among those whose provider has a place for them (places; null: every run has one). Only
+    // active accounts start work (spec 8.3), and only those with a queued run are visited.
     internal static async Task<RunClaim?> ClaimAsync(
         string connectionString,
         CancellationToken cancellationToken = default,
         Guid[]? unsettledConversations = null,
         Guid[]? deletingAgents = null,
         Guid[]? deletingConversationRoots = null,
-        OwnerRotation? rotation = null)
+        OwnerRotation? rotation = null,
+        RunProviderPlaces? places = null)
     {
         rotation ??= new();
         foreach (var ownerUserId in rotation.Order(await AccountDirectory.OwnersWithQueuedRunsAsync(connectionString, cancellationToken)))
@@ -651,7 +670,7 @@ internal sealed class RunWorker(
             try
             {
                 claim = await ClaimForOwnerAsync(connectionString, ownerUserId, cancellationToken,
-                    unsettledConversations, deletingAgents, deletingConversationRoots);
+                    unsettledConversations, deletingAgents, deletingConversationRoots, places);
             }
             catch
             {
@@ -671,8 +690,24 @@ internal sealed class RunWorker(
         CancellationToken cancellationToken,
         Guid[]? unsettledConversations,
         Guid[]? deletingAgents,
-        Guid[]? deletingConversationRoots)
+        Guid[]? deletingConversationRoots,
+        RunProviderPlaces? places = null)
     {
+        // A provider first seen by the claim itself is not in this list and waits for the next look, which its admission signalled.
+        const string waitingSql = """
+            SELECT DISTINCT ON (provider_id, provider_base_url) provider_id, owner_user_id, provider_name, provider_type,
+                   provider_base_url, provider_model, provider_request_timeout_seconds
+            FROM runs
+            WHERE owner_user_id=@owner
+              AND (status='queued' OR status='running' AND provider_wait_since IS NOT NULL AND provider_wait_resume_at <= clock_timestamp());
+            """;
+        // Whether the run's provider has a place for it: any run, or only one that is not a subagent's.
+        const string roomSql = """
+            (@all_providers OR EXISTS (
+                SELECT 1 FROM unnest(@room_providers::uuid[], @room_urls::text[], @room_any::boolean[]) AS room(provider_id, base_url, any_run)
+                WHERE room.provider_id=r.provider_id AND room.base_url IS NOT DISTINCT FROM r.provider_base_url
+                  AND (room.any_run OR NOT EXISTS (SELECT 1 FROM team_members WHERE conversation_id=r.conversation_id))))
+            """;
         var sql = $"""
             -- Holds the account row until this claim commits, so a disablement either waits for it and then finds the run
             -- to cancel, or committed first and this claims nothing (spec 16.3).
@@ -704,6 +739,7 @@ internal sealed class RunWorker(
                       SELECT 1 FROM ancestors WHERE id=ANY(@deleting_roots)))
                   AND r.status = 'running' AND r.provider_wait_since IS NOT NULL
                   AND r.provider_wait_resume_at <= clock_timestamp()
+                  AND {roomSql}
                   AND {EsphomeVoiceLineage.RunCurrentSql("r")}
                 ORDER BY r.created_at, r.id
                 FOR NO KEY UPDATE OF r SKIP LOCKED
@@ -730,6 +766,7 @@ internal sealed class RunWorker(
                       )
                       SELECT 1 FROM ancestors WHERE id=ANY(@deleting_roots)))
                   AND r.status = 'queued' AND NOT EXISTS (SELECT 1 FROM resumed)
+                  AND {roomSql}
                   AND {EsphomeVoiceLineage.RunCurrentSql("r")}
                   -- Channel-originated work starts only while the route that admitted it is live (spec 10.3).
                   AND (r.channel_origin_event_id IS NULL OR EXISTS (
@@ -741,7 +778,6 @@ internal sealed class RunWorker(
                   AND NOT EXISTS(SELECT 1 FROM subagent_tasks child JOIN team_members child_member ON child_member.id=child.member_id
                       WHERE child.id=r.id AND
                         (NOT harness_activation_live(child.id)
-                         OR child.created_at < clock_timestamp()-{SubagentSettings.ActivationIntervalSql}
                          OR {SubagentStore.OverBudgetSql("child_member.team_conversation_id")}))
                 ORDER BY r.created_at, r.id
                 -- The claim changes no key column, so NO KEY UPDATE: a foreign-key check holding the queued row
@@ -793,8 +829,30 @@ internal sealed class RunWorker(
             """;
 
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, ownerUserId, cancellationToken);
+        var room = new List<(Guid Provider, string? Url, bool Any)>();
+        if (places is not null)
+        {
+            await using var waiting = new NpgsqlCommand(waitingSql, ownerDb.Connection, ownerDb.Transaction);
+            waiting.Parameters.AddWithValue("owner", ownerUserId);
+            await waiting.PrepareAsync(cancellationToken);
+            await using (var providers = await waiting.ExecuteReaderAsync(cancellationToken))
+                while (await providers.ReadAsync(cancellationToken))
+                {
+                    var url = providers.IsDBNull(4) ? null : providers.GetString(4);
+                    var provider = new ProviderConfig(providers.GetGuid(0), providers.GetGuid(1), providers.GetString(2), providers.GetString(3),
+                        url is null ? null : new Uri(url), providers.GetString(5), TimeSpan.FromSeconds(providers.GetInt32(6)),
+                        Enabled: true, DisplayOrder: 0);
+                    if (places.RoomFor(provider, cancellationToken) is var found and not RunRoom.None)
+                        room.Add((provider.Id, url, found == RunRoom.Any));
+                }
+            if (room.Count == 0) return null;
+        }
         await using var command = new NpgsqlCommand(sql, ownerDb.Connection, ownerDb.Transaction);
         command.Parameters.AddWithValue("owner", ownerUserId);
+        command.Parameters.AddWithValue("all_providers", places is null);
+        command.Parameters.AddWithValue("room_providers", NpgsqlDbType.Array | NpgsqlDbType.Uuid, room.Select(item => item.Provider).ToArray());
+        command.Parameters.AddWithValue("room_urls", NpgsqlDbType.Array | NpgsqlDbType.Text, room.Select(item => item.Url).ToArray());
+        command.Parameters.AddWithValue("room_any", NpgsqlDbType.Array | NpgsqlDbType.Boolean, room.Select(item => item.Any).ToArray());
         command.Parameters.AddWithValue("unsettled_conversations",
             NpgsqlDbType.Array | NpgsqlDbType.Uuid, unsettledConversations ?? []);
         command.Parameters.AddWithValue("deleting_agents",
@@ -838,7 +896,7 @@ internal sealed class RunWorker(
         AND EXISTS(SELECT 1 FROM users account WHERE account.id=run.owner_user_id AND account.state='active')
         AND {EsphomeVoiceLineage.RunCurrentSql("run")}
         AND NOT EXISTS(SELECT 1 FROM subagent_tasks child WHERE child.id=run.id AND
-                (NOT harness_activation_live(child.id) OR child.created_at < clock_timestamp()-{SubagentSettings.ActivationIntervalSql}))
+                (NOT harness_activation_live(child.id) OR {SubagentSettings.ExpiredSql("run")}))
         AND NOT EXISTS(SELECT 1 FROM cron_job_runs scheduled
             WHERE scheduled.run_id=run.id AND scheduled.cancellation_requested_at IS NOT NULL)
         """;
@@ -951,17 +1009,7 @@ internal sealed class RunWorker(
             providerPromptMetrics = new ConversationPromptMetrics(providerPromptMetrics, () => toolCatalog.Tools);
         if (providerRuntimeSystemMessage is not null && dynamicCatalog)
             providerRuntimeSystemMessage = new ConversationRuntimeSystemMessage(providerRuntimeSystemMessage, () => toolCatalog.Tools);
-        var provider = new ProviderConfig(
-            claim.ProviderId,
-            claim.OwnerUserId,
-            claim.ProviderName,
-            claim.ProviderType,
-            claim.ProviderBaseUrl,
-            claim.ProviderModel,
-            claim.ProviderRequestTimeout,
-            Enabled: true,
-            DisplayOrder: 0,
-            ConfigurationJson: claim.ProviderConfigurationJson);
+        var provider = claim.Provider;
         var usesNativeContinuation = (providerCapabilities & ProviderCapabilities.NativeContinuation) != 0;
         var usesInlineTools = (providerCapabilities & ProviderCapabilities.InlineToolExecution) != 0;
         async Task<string> ReadContinuationScopeAsync()
@@ -2715,7 +2763,7 @@ internal sealed class RunWorker(
             return new(received, null, null, null, null, null, null,
                 ArgumentError: ToolCallNormalizer.UnknownToolError(providerLabel, call.Name, resolution));
 
-        // MCP tools are admitted against their compiled advertised schema (docs/mcp.md#admission).
+        // MCP tools are admitted against their compiled advertised schema (docs/mcp.md#execution).
         var schema = tool.Mcp is null ? ToolCallNormalizer.ForegroundSchema(tool.Name) : ToolCallNormalizer.Compile(tool.InputSchema);
         var arguments = ToolCallNormalizer.NormalizeArguments(tool.Name, schema, call.ArgumentsJson);
         var parsed = arguments.Error is null
@@ -3838,7 +3886,8 @@ internal sealed class RunWorker(
                     context.AgentId,
                     context.Claim.Id,
                     context.Claim.ConversationId,
-                    call.Playwright,
+                    context.Claim.IsSubagent
+                        ? call.Playwright with { DefaultIdleMinutes = PlaywrightPageTool.SubagentIdleMinutes } : call.Playwright,
                     cancellationToken);
                 // The browser runs in the agent workspace; a worktree conversation's tools look in the worktree.
                 var mirror = context.Root.Kind == ExecutionRootKind.Worktree
@@ -7185,6 +7234,9 @@ internal sealed class RunWorker(
         // A subagent child's team: the conversation at its root (team_members.team_conversation_id).
         Guid? TeamConversationId = null)
     {
+        // The provider as snapshotted at admission.
+        internal ProviderConfig Provider => new(ProviderId, OwnerUserId, ProviderName, ProviderType, ProviderBaseUrl, ProviderModel,
+            ProviderRequestTimeout, Enabled: true, DisplayOrder: 0, ConfigurationJson: ProviderConfigurationJson);
         internal DateTime? CronWrapUpAt => ScheduledRunTimeLimit.WrapUpAt(CronDeadline, CronMaxRunSeconds);
         // The run's provider calls in usage statistics: a subagent member's, a cron job's or ordinary chat.
         internal ProviderCallAttribution UsageAttribution => ProviderCallAttribution.For(OwnerUserId,
