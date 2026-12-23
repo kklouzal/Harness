@@ -69,6 +69,7 @@ test('the follow-ups in a row are said with their limit, and that they end at it
   assert.equal(text(2, 3), 'Harness sent the agent back to work 2 times in a row, of at most 3.')
   assert.equal(text(3, 3), 'Harness sent the agent back to work 3 times in a row, of at most 3. It will not do so again until a part is finished or you write.')
   assert.equal(text(1, 1), 'Harness sent the agent back to work once, of at most 1. It will not do so again until a part is finished or you write.')
-  // A limit lowered since, or set to never.
+  // A limit lowered since, or set to never: then no part and no message brings it back.
   assert.equal(text(4, 2), 'Harness sent the agent back to work 4 times in a row. It will not do so again until a part is finished or you write.')
+  assert.equal(text(2, 0), 'Harness sent the agent back to work 2 times in a row.')
 })

@@ -394,10 +394,10 @@ list.
 ### Server statistics
 
 Harness reads TensorFold's statistics snapshot, `GET /v1/stats` at the server root (schema
-version 1), for two purposes: the System status menu and background admission (below). The
-reader is pull-only; no timer polls the server. Concurrent readers of one server share a single
-request with a 2-second deadline and a 64 KiB response limit, and a result is reused for a time
-that depends on what it showed:
+version 1), for three purposes: the System status menu, background admission (below) and the
+number of [runs at once](#runs-at-once). The reader is pull-only; no timer polls the server.
+Concurrent readers of one server share a single request with a 2-second deadline and a 64 KiB
+response limit, and a result is reused for a time that depends on what it showed:
 
 | Result | Meaning | Reused for |
 |---|---|---|
