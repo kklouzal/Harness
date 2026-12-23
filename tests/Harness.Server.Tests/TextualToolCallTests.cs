@@ -10,6 +10,10 @@ public sealed class TextualToolCallTests
     internal const string ProductionReply =
         "<tool_call>\n<tool_call>\n<function=exec>\n<parameter=command>\ncd /workspaces/2d877268-0fd3-4e6a-9787-8b16b975fc6d; grep -n \"maxAfford\\|function P\\|function Pbase\\|function bldCost\\|function bldProd\\|function allMult\\|function autoClickRate\\|function clickVal\\|function clickEvt\\|function buyUpg\\|function buyRes\\|function buildCostMult\" src/js/01_state.js; sed -n '1,12p' src/js/01_state.js; echo ....08-ui-251-330....; sed -n '251,330p' src/js/08_ui.js; echo ....08-331-419....; sed -n '331,419p' src/js/08_ui.js; echo ....08-126-142....; sed -n '126,142p' src/js/08_ui.js; echo ....08-39-59....; sed -n '39,59p' src/js/08_ui.js\n</parameter>\n</function>\n</tool_call>";
 
+    // DeepSeek V4.1's DSML after prose with a backtick that is never closed, which a server can take for quoted text.
+    internal const string DsmlReply =
+        "I'll read the settings in `config.toml first.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"exec\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">grep -n port config.toml</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+
     private static TextualToolCall.Detection? Detect(string content) =>
         TextualToolCall.Detect(content, HarnessToolCatalog.All);
 
@@ -176,5 +180,177 @@ public sealed class TextualToolCallTests
             "<tool_call>{\"name\":\"exec\",\"arguments\":{\"command\":\"echo é😀\"}}</tool_call>\n", 20_000));
         Assert.Equal(20_000, Assert.IsType<TextualToolCall.Detection>(Detect(envelopes)).EnvelopeCount);
         Assert.Null(Detect(envelopes + "Done."));
+    }
+
+    // DSML tags as V4.1 writes them; V4 has no space after the second bar and names the outer tag tool_calls.
+    private const string DsmlOpen = "<｜DSML｜ calls>";
+    private const string DsmlClose = "</｜DSML｜ calls>";
+
+    private static string V4(string content) => content
+        .Replace("｜ calls>", "｜tool_calls>", StringComparison.Ordinal)
+        .Replace("｜DSML｜ ", "｜DSML｜", StringComparison.Ordinal);
+
+    private static string DsmlParameter(string name, string value, string type = "true") =>
+        $"<｜DSML｜ parameter name=\"{name}\" string=\"{type}\">{value}</｜DSML｜ parameter>";
+
+    private static string DsmlInvoke(string tool, params string[] parameters) =>
+        string.Join('\n', [$"<｜DSML｜ invoke name=\"{tool}\">", .. parameters, "</｜DSML｜ invoke>"]);
+
+    private static string DsmlBlock(params string[] invokes) => string.Join('\n', [DsmlOpen, .. invokes, DsmlClose]);
+
+    private static readonly string DsmlRead = DsmlBlock(DsmlInvoke(FileTools.ReadName, DsmlParameter("path", "src/a.py")));
+
+    private static string DsmlWrite(string content) =>
+        DsmlBlock(DsmlInvoke(FileTools.CreateName, DsmlParameter("path", "notes.md"), DsmlParameter("content", content)));
+
+    public static TheoryData<string, string[], string[]> DsmlPositives => new()
+    {
+        { DsmlRead, [FileTools.ReadName], [] },
+        { $"  \n{DsmlRead}\n\n", [FileTools.ReadName], [] },
+        // No white space between tags, and other white space there, after the second bar and before the end of a tag.
+        { DsmlRead.Replace("\n", "", StringComparison.Ordinal), [FileTools.ReadName], [] },
+        { DsmlRead.Replace("\n", "\r\n\t \n", StringComparison.Ordinal), [FileTools.ReadName], [] },
+        { DsmlRead.Replace("｜ ", "｜ \n ", StringComparison.Ordinal), [FileTools.ReadName], [] },
+        { DsmlRead.Replace("calls>", "calls >", StringComparison.Ordinal), [FileTools.ReadName], [] },
+        // One tag spaced as the other version, and the outer name of the other version.
+        { DsmlRead.Replace("<｜DSML｜ invoke", "<｜DSML｜invoke", StringComparison.Ordinal), [FileTools.ReadName], [] },
+        { DsmlRead.Replace("｜ calls", "｜ tool_calls", StringComparison.Ordinal), [FileTools.ReadName], [] },
+        // Several invokes, JSON values, no parameters, and a near-miss name reported canonically.
+        { DsmlBlock(DsmlInvoke(ExecTool.Name, DsmlParameter("command", "ls"), DsmlParameter("timeout_seconds", "5", "false")),
+            DsmlInvoke(ContextTools.StatusName), DsmlInvoke("Exec", DsmlParameter("command", "a < b && c > d"))),
+            [ExecTool.Name, ContextTools.StatusName, ExecTool.Name], [] },
+        // A missing outer closer, and a parameter without its string attribute.
+        { DsmlRead[..^DsmlClose.Length], [FileTools.ReadName], [TextualToolCall.MissingDsmlCloser] },
+        { DsmlRead.Replace(" string=\"true\"", "", StringComparison.Ordinal), [FileTools.ReadName], [] },
+        // After prose, also when that prose leaves a backtick, a quote or a code fence open.
+        { "Let me look at that file.\n\n" + DsmlRead, [FileTools.ReadName], [] },
+        { "Let me look at that file. " + DsmlRead, [FileTools.ReadName], [] },
+        { DsmlReply, [ExecTool.Name], [] },
+        { "The page says \"not found.\n\n" + DsmlRead, [FileTools.ReadName], [] },
+        { "The file starts so:\n```python\nimport os\n\n" + DsmlRead, [FileTools.ReadName], [] },
+        // An example in the prose before it is not the call.
+        { "A call looks so:\n```\n" + DsmlBlock(DsmlInvoke("get_weather", DsmlParameter("city", "Oslo"))) + "\n```\nNow mine:\n" + DsmlRead,
+            [FileTools.ReadName], [] },
+        { $"The block opens with `{DsmlOpen}`. Mine:\n" + DsmlRead, [FileTools.ReadName], [] },
+        // A value may hold DSML: a whole block (alone, fenced, or with text after it), or single tags.
+        { DsmlWrite(DsmlRead), [FileTools.CreateName], [] },
+        { "Writing the notes.\n\n" + DsmlWrite($"# Calls\n```\n{DsmlRead}\n```\nThat is one call."), [FileTools.CreateName], [] },
+        { DsmlWrite($"First {DsmlBlock(DsmlInvoke("get_weather"))} then {DsmlRead}"), [FileTools.CreateName], [] },
+        { DsmlWrite("A value ends with </｜DSML｜ parameter> and a call with </｜DSML｜ invoke>, then " + DsmlClose + "."),
+            [FileTools.CreateName], [] },
+        { "Noted.\n" + DsmlWrite($"A block opens with {DsmlOpen} on its own line."), [FileTools.CreateName], [] },
+        { DsmlWrite(DsmlRead)[..^DsmlClose.Length], [FileTools.CreateName], [TextualToolCall.MissingDsmlCloser] },
+        // Only the first of two calls holds DSML in its value; both are found.
+        { DsmlBlock(DsmlInvoke(FileTools.CreateName, DsmlParameter("content", $"See {DsmlRead}.")),
+            DsmlInvoke(ExecTool.Name, DsmlParameter("command", "cat notes.md"))), [FileTools.CreateName, ExecTool.Name], [] },
+    };
+
+    [Theory]
+    [MemberData(nameof(DsmlPositives))]
+    public void DetectsADsmlBlockThatEndsTheReply(string content, string[] calls, string[] defects)
+    {
+        // Both versions of the format read the same.
+        foreach (var reply in new[] { content, V4(content) })
+        {
+            var detection = Assert.IsType<TextualToolCall.Detection>(Detect(reply));
+            Assert.True(detection.Dsml);
+            Assert.Equal(calls.Length, detection.EnvelopeCount);
+            Assert.Equal(calls.Distinct(), detection.ToolNames);
+            Assert.Equal(defects, detection.Defects);
+        }
+    }
+
+    public static TheoryData<string> DsmlNegatives => new()
+    {
+        // An example in a closed code fence, in quotes or in the middle of an answer.
+        $"A call looks so:\n\n```\n{DsmlRead}\n```",
+        $"```xml\n{DsmlRead}\n```\nThat is how a call looks.",
+        $"~~~\n{DsmlRead}\n~~~\n",
+        $"It writes `{DsmlRead}`",
+        $"It writes \"{DsmlRead}\".",
+        DsmlRead + "\n\nThat is how a call looks.",
+        $"Before\n{DsmlRead}\nand after.",
+        $"```\n{DsmlRead}\n```\nA block always ends with {DsmlClose}",
+        // Unknown, private and unadvertised names, also beside or inside an advertised one.
+        DsmlBlock(DsmlInvoke("delete_everything", DsmlParameter("path", "/"))),
+        DsmlBlock(DsmlInvoke("submit_skill_discovery")),
+        DsmlBlock(DsmlInvoke(ExecTool.Name, DsmlParameter("command", "ls")), DsmlInvoke("nope")),
+        "Let me check.\n\n" + DsmlBlock(DsmlInvoke("nope", DsmlParameter("note", DsmlRead))),
+        // Not complete: only a block that is the whole reply may lack its outer closer.
+        "Let me check.\n\n" + DsmlRead[..^DsmlClose.Length],
+        DsmlOpen,
+        DsmlBlock(),
+        "The tags are:\n" + DsmlBlock(),
+        DsmlInvoke(ExecTool.Name, DsmlParameter("command", "ls")),
+        DsmlRead.Replace("</｜DSML｜ parameter>", "", StringComparison.Ordinal),
+        DsmlRead.Replace("</｜DSML｜ invoke>", "", StringComparison.Ordinal),
+        DsmlRead.Replace("<｜DSML｜ parameter", "stray text\n<｜DSML｜ parameter", StringComparison.Ordinal),
+        DsmlRead.Replace("</｜DSML｜ invoke>", "</｜DSML｜ invoke> stray text", StringComparison.Ordinal),
+        // Not these tags.
+        DsmlRead.Replace("name=\"file_read\"", "", StringComparison.Ordinal),
+        DsmlRead.Replace("string=\"true\"", "string=\"maybe\"", StringComparison.Ordinal),
+        DsmlRead.Replace("invoke name", "invocation name", StringComparison.Ordinal),
+        DsmlRead.Replace('｜', '|'),
+        DsmlRead.Replace("DSML", "dsml", StringComparison.Ordinal),
+        "The bars in ｜DSML｜ are full width.",
+    };
+
+    [Theory]
+    [MemberData(nameof(DsmlNegatives))]
+    public void LeavesDsmlExamplesAndUnadvertisedCallsAlone(string content)
+    {
+        Assert.Null(Detect(content));
+        Assert.Null(Detect(V4(content)));
+    }
+
+    [Fact]
+    public void DsmlCallsCountOnlyForToolsAdvertisedToTheRun()
+    {
+        var create = DsmlBlock(DsmlInvoke(SubagentTools.SubagentName, DsmlParameter("action", "create")));
+        Assert.Equal([SubagentTools.SubagentName],
+            Assert.IsType<TextualToolCall.Detection>(TextualToolCall.Detect(create, HarnessToolCatalog.All)).ToolNames);
+        Assert.Null(TextualToolCall.Detect(create, HarnessToolCatalog.ChildTools));
+    }
+
+    [Fact]
+    public void DsmlMessagesNameNoToolCallEnvelopeAndNoArguments()
+    {
+        var detection = Detect(DsmlReply)!;
+        Assert.Equal(
+            "[Harness runtime correction] An assistant reply in this turn contained a call to the `exec` tool written as plain text " +
+            "that the provider did not parse. It was not delivered as a structured tool call, so Harness executed nothing from it. " +
+            "To run a tool, call it again through the tool interface; otherwise answer normally.",
+            TextualToolCall.Correction(detection));
+        Assert.Equal(
+            "TensorFold returned a call to the `exec` tool as plain text instead of a structured tool call 3 times in this run. " +
+            "Harness executed none of them and stopped after the correction limit. " +
+            "Check the provider's tool-call parser and chat template for this model, then continue the conversation.",
+            TextualToolCall.ExhaustedMessage("TensorFold", detection));
+
+        var unclosed = Detect(DsmlRead[..^DsmlClose.Length])!;
+        Assert.Contains("written as plain text with a missing closing DSML calls tag. ",
+            TextualToolCall.Correction(unclosed), StringComparison.Ordinal);
+        Assert.Contains("in this run (latest with a missing closing DSML calls tag). ",
+            TextualToolCall.ExhaustedMessage("TensorFold", unclosed), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void LargeDsmlRepliesAreReadInOnePass()
+    {
+        // About the largest reply a run accepts, of the shapes that would make a reader that tries one start, one value
+        // end or one attribute after another take quadratic time.
+        const int size = 1_000_000;
+        static string Fill(string part) => string.Concat(Enumerable.Repeat(part, size / part.Length));
+        var closer = "</｜DSML｜ parameter>";
+        Assert.Equal([FileTools.CreateName], Assert.IsType<TextualToolCall.Detection>(Detect(DsmlWrite(Fill("x")))).ToolNames);
+        Assert.NotNull(Detect(DsmlWrite(Fill(closer + "."))));
+        Assert.NotNull(Detect(DsmlWrite(Fill(DsmlRead + "."))));
+        Assert.NotNull(Detect(Fill(DsmlOpen) + DsmlRead));
+        Assert.NotNull(Detect(DsmlBlock(Fill(DsmlInvoke(ExecTool.Name)))));
+        Assert.Null(Detect(Fill(DsmlOpen)));
+        Assert.Null(Detect(Fill(DsmlOpen + DsmlInvoke(ExecTool.Name)) + DsmlClose + DsmlClose));
+        Assert.Null(Detect(DsmlOpen + "<｜DSML｜ invoke name=\"exec\">" + Fill(DsmlParameter("a", "b")) + DsmlClose));
+        Assert.Null(Detect(Fill("<｜DSML｜ parameter name=\"") + DsmlClose));
+        Assert.Null(Detect("<｜DSML｜" + Fill(" ") + DsmlClose));
     }
 }
