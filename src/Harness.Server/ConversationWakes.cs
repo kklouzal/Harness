@@ -80,10 +80,12 @@ internal sealed class ConversationWakeStore(
                         WHEN 'team_notice' THEN (SELECT authority_run_id FROM team_notices WHERE id=wake.source_id)
                         WHEN 'ledger' THEN wake.source_id
                     END
-                    -- Sent when that run ended with work left (TaskLedgerStore.ContinueAsync); whatever runs next replaces it.
-                    AND (wake.kind <> 'ledger' OR NOT EXISTS (SELECT 1 FROM runs later
-                        WHERE later.conversation_id=wake.conversation_id AND later.owner_user_id=wake.owner_user_id
-                          AND later.created_at > wake_origin.created_at))
+                    -- Sent when that run ended with work left (TaskLedgerStore.ContinueAsync); whatever runs next replaces it,
+                    -- and Clear context ends the ledger it is about.
+                    AND (wake.kind <> 'ledger' OR ((wake_scope.context_reset_at >= wake.created_at) IS NOT TRUE
+                        AND NOT EXISTS (SELECT 1 FROM runs later
+                            WHERE later.conversation_id=wake.conversation_id AND later.owner_user_id=wake.owner_user_id
+                              AND later.created_at > wake_origin.created_at)))
                     -- A member's job notice stands while the activation that started the job does (a Stop of the root
                     -- revokes the whole team); true for any other conversation's run.
                     AND (wake.kind <> 'exec_job' OR harness_activation_live(wake_origin.id)))

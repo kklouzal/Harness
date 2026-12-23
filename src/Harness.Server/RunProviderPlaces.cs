@@ -48,11 +48,14 @@ internal sealed class RunProviderPlaces(
         lock (_gate)
         {
             if (!_servers.TryGetValue(key, out var server) || server.Running < PerProvider) return RunRoom.Any;
-            // The installation's last places are for servers that run fewer, so one large server cannot take them all.
-            if (_running >= _maximum - Math.Min(PerProvider, _maximum / 8)) return RunRoom.None;
+            // The installation's last places are for servers that run fewer, so one large server cannot take them all, and as
+            // many before them are for runs that are not a subagent's.
+            var last = Math.Min(PerProvider, _maximum / 8);
+            if (_running >= _maximum - last) return RunRoom.None;
             RefreshLocked(key, server, provider, lifetime);
-            if (server.Running < Math.Max(server.Reported ?? 0, PerProvider) && !server.HeldForMemory) return RunRoom.Any;
-            return server.Running - server.Subagents < PerProvider ? RunRoom.Conversations : RunRoom.None;
+            var free = server.Running < Math.Max(server.Reported ?? 0, PerProvider) && !server.HeldForMemory;
+            if (free && _running < _maximum - 2 * last) return RunRoom.Any;
+            return free || server.Running - server.Subagents < PerProvider ? RunRoom.Conversations : RunRoom.None;
         }
     }
 
