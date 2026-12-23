@@ -52,7 +52,8 @@ internal sealed class RunWorker(
     SshService? ssh = null,
     RunProviderPauses? pauses = null,
     ActiveMemoryService? activeMemory = null,
-    EbayService? ebay = null) : BackgroundService
+    EbayService? ebay = null,
+    PromptTokenBounds? promptBounds = null) : BackgroundService
 {
     internal const int MaxAssistantContentBytes = HarnessProviderLimits.MaxAssistantContentBytes;
     internal const int MaxReasoningContentBytes = HarnessProviderLimits.MaxReasoningContentBytes;
@@ -206,7 +207,7 @@ internal sealed class RunWorker(
                     voiceOutboxWakeSignal: voiceWakeSignal, webFetch: webFetch, executionRoots: executionRoots,
                     notificationBroadcaster: notificationBroadcaster, toolPolicy: toolPolicy, coding: coding,
                     languageTools: languageTools, mcpTools: mcpTools, nodeTools: nodeTools, ssh: ssh, pauses: pauses,
-                    activeMemory: activeMemory, ownerRuntimes: ownerRuntimes, ebay: ebay);
+                    activeMemory: activeMemory, ownerRuntimes: ownerRuntimes, ebay: ebay, promptBounds: promptBounds);
                 deltaBroadcaster.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -972,7 +973,8 @@ internal sealed class RunWorker(
         RunProviderPauses? pauses = null,
         ActiveMemoryService? activeMemory = null,
         IOwnerRuntimes? ownerRuntimes = null,
-        EbayService? ebay = null)
+        EbayService? ebay = null,
+        PromptTokenBounds? promptBounds = null)
     {
         // A paused run the tracker could not let continue (its provider was disabled, removed or changed model) ends
         // here, its interrupted output saved exactly as a failure saves partial output, before anything is sent.
@@ -1192,6 +1194,9 @@ internal sealed class RunWorker(
         var promptMetrics = providerPromptMetrics
             ?? throw new UnsupportedProviderCapabilityException(
                 provider.Type, nameof(IProviderPromptMetricsCapability));
+        var bounds = new RunPromptBounds(promptBounds ?? new(),
+            PromptTokenBounds.Identity.From(context.ScopeId, provider, claim.ProviderReasoningEffort, replayPolicy),
+            () => toolCatalog.Tools, conversationCompactionMaintenance is null ? null : conversationCompactionMaintenance.IsUnderPressure);
         if (skillSession is not null)
             messages = await PrepareSkillsAsync(skillSession, messages, logger, claim.Id, cancellationToken);
         var guidanceSystemRole = await GuidanceSystemRoleAsync(provider, runtimeContextStatusService, providerRuntimeSystemMessage, cancellationToken);
@@ -1216,9 +1221,11 @@ internal sealed class RunWorker(
             cancellationToken,
             claim.ProviderReasoningEffort,
             contextTools.RecordMeasurement, replayPolicy: replayPolicy, prepareReasoning: PrepareReasoningAsync,
-            statusSink: context.StatusSink(connectionString, claim)));
+            statusSink: context.StatusSink(connectionString, claim), bounds: bounds));
         messages = preparedPrompt.Messages;
         int? preparedMaxCompletionTokens = preparedPrompt.MaxCompletionTokens;
+        // The last boundary offered new skill guidance, which the next request's admission may still drop.
+        var newGuidance = false;
         var lastAutomaticAttemptSequence = -1;
 
         async Task<PreparedPrompt?> MaintainRequestAsync(
@@ -1250,7 +1257,7 @@ internal sealed class RunWorker(
                 promptMetrics, runtimeSettingsAccessor, runtimeContextStatusService,
                 providerRuntimeSystemMessage, cancellationToken, claim.ProviderReasoningEffort,
                 contextTools.RecordMeasurement, replayPolicy: replayPolicy, prepareReasoning: PrepareReasoningAsync,
-                statusSink: context.StatusSink(connectionString, claim));
+                statusSink: context.StatusSink(connectionString, claim), bounds: bounds);
             messages = refreshed.Messages;
             return refreshed;
         }
@@ -1262,9 +1269,11 @@ internal sealed class RunWorker(
         // The latest tool result of a completed group whose next request has not been sent: the one that can still get a note.
         Guid? noteReceipt = null;
 
-        // At most one note, decided once per group right before the request that first carries it. It then stays in messages,
-        // recorded (ToolResultNotes), so a retry and every later request repeat the same bytes. Returns the reply's allowance.
-        async Task<int> AddToolResultNoteAsync(Guid receipt, int maxCompletionTokens)
+        // At most one note, decided once per group for the request that first carries it. It then stays in messages, recorded
+        // (ToolResultNotes), so a retry and every later request repeat the same bytes. counted: the reply's allowance of a prompt
+        // that was counted without the note, which is counted again with it and gives the new allowance; null: the prompt has
+        // room for a note and is counted afterwards. Returns the note that was added, if any.
+        async Task<NotedToolResult?> AddToolResultNoteAsync(Guid receipt, int? counted)
         {
             var sent = ToolResultNotes.SentBy(claim.Id, context.Frames);
             if (await pressureNotices.ReadAsync(sent, cancellationToken) is { } pressure
@@ -1279,20 +1288,24 @@ internal sealed class RunWorker(
                 leadReminder.Delivered(toolSequence);
                 return besideReminder;
             }
-            return maxCompletionTokens;
+            return null;
 
-            async Task<int?> TryAddAsync(ToolResultNoteKind kind, string text, Func<bool>? isCurrent = null)
+            async Task<NotedToolResult?> TryAddAsync(ToolResultNoteKind kind, string text, Func<bool>? isCurrent = null)
             {
                 if (await TryProjectToolNoteAsync(messages, receipt, kind, text, provider, promptMetrics, toolCatalog.Tools,
-                        runtimeSettingsAccessor, claim.ProviderReasoningEffort, replayPolicy, maxCompletionTokens, cancellationToken)
+                        runtimeSettingsAccessor, claim.ProviderReasoningEffort, replayPolicy, counted, cancellationToken)
                         is not { } noted
                     || isCurrent?.Invoke() == false
                     || !await ToolResultNotes.RecordAsync(connectionString, claim, context.ScopeId, context.StatusWindow, receipt,
                         kind, text, cancellationToken)) return null;
                 messages[noted.Index] = noted.Message;
                 context = context with { Frames = [.. context.Frames, ToolResultNotes.Frame(claim.Id, receipt, kind, text)] };
-                contextTools.RecordMeasurement(noted.PromptTokens, noted.MaximumTokens, noted.ReservedTokens);
-                return noted.MaxCompletionTokens;
+                if (noted.Admission is { } admission)
+                {
+                    bounds.Record(messages, admission.PromptTokens);
+                    contextTools.RecordMeasurement(admission.PromptTokens, admission.MaximumTokens, admission.ReservedTokens);
+                }
+                return noted;
             }
         }
 
@@ -1324,11 +1337,36 @@ internal sealed class RunWorker(
             }
             else
             {
-                maxCompletionTokens = await OrPauseAsync(CalculateCompletionAdmissionAsync(
-                    provider, messages, toolChoice, promptMetrics,
-                    runtimeSettingsAccessor, cancellationToken, claim.ProviderReasoningEffort,
-                    contextTools.RecordMeasurement, MaintainRequestAsync, replayPolicy: replayPolicy, prepareReasoning: PrepareReasoningAsync));
+                // With plenty of room the note joins its result first, so the step's one count includes it.
+                if (noteReceipt is { } early && !stepLimitNoticeSent
+                    && await HasRoomForNoteAsync(messages, bounds, promptMetrics, provider, runtimeSettingsAccessor, cancellationToken))
+                {
+                    noteReceipt = null;
+                    await AddToolResultNoteAsync(early, null);
+                }
+                if (newGuidance)
+                {
+                    // Append only new guidance; retained skill fragments stay stable. Refreshing runtime status
+                    // here would rewrite an earlier user/system envelope and defeat
+                    // stable-prefix reuse on every delivery. Exact whole-input
+                    // admission still counts that retained snapshot and new guidance.
+                    var refreshed = await OrPauseAsync(PreparePromptAsync(provider, messages, toolChoice,
+                        promptMetrics, runtimeSettingsAccessor, null,
+                        null, cancellationToken, claim.ProviderReasoningEffort,
+                        contextTools.RecordMeasurement, MaintainRequestAsync, replayPolicy, PrepareReasoningAsync, bounds: bounds));
+                    messages = refreshed.Messages;
+                    maxCompletionTokens = refreshed.MaxCompletionTokens;
+                }
+                else
+                {
+                    maxCompletionTokens = await OrPauseAsync(CalculateCompletionAdmissionAsync(
+                        provider, messages, toolChoice, promptMetrics,
+                        runtimeSettingsAccessor, cancellationToken, claim.ProviderReasoningEffort,
+                        contextTools.RecordMeasurement, MaintainRequestAsync, replayPolicy: replayPolicy, prepareReasoning: PrepareReasoningAsync,
+                        bounds: bounds));
+                }
             }
+            newGuidance = false;
             // A resumed run whose provider can continue the interrupted reply sends it back as the start of this
             // assistant turn (vLLM continue_final_message); any other interruption repeats the identical request and
             // the reply is regenerated. Either way the partial already shown stays on screen (ResumedTurnStream).
@@ -1380,7 +1418,8 @@ internal sealed class RunWorker(
                 if (noteReceipt is { } receipt && !stepLimitNoticeSent)
                 {
                     noteReceipt = null;
-                    maxCompletionTokens = await AddToolResultNoteAsync(receipt, maxCompletionTokens);
+                    if (await AddToolResultNoteAsync(receipt, maxCompletionTokens) is { Admission: { } admission })
+                        maxCompletionTokens = admission.MaxCompletionTokens;
                 }
                 // Before the provider's timeout and foreground activity start, which describe its call alone.
                 contextInjections.CaptureRequest(messages, toolCatalog.Tools);
@@ -1967,7 +2006,7 @@ internal sealed class RunWorker(
                     HarnessToolChoice.Auto, promptMetrics, runtimeSettingsAccessor,
                     runtimeContextStatusService, providerRuntimeSystemMessage, cancellationToken,
                     claim.ProviderReasoningEffort, contextTools.RecordMeasurement, MaintainRequestAsync, replayPolicy, PrepareReasoningAsync,
-                    context.StatusSink(connectionString, claim)));
+                    context.StatusSink(connectionString, claim), bounds));
                 messages = refreshed.Messages;
                 preparedMaxCompletionTokens = refreshed.MaxCompletionTokens;
             }
@@ -1976,17 +2015,7 @@ internal sealed class RunWorker(
                 if (skillSession is not null)
                     messages = await PrepareSkillsAsync(skillSession, messages, logger, claim.Id,
                         cancellationToken, atBoundary: true, systemRole: guidanceSystemRole);
-                if (!messages.Any(message => message.OptionalSkill)) continue;
-                // Append only new guidance; retained skill fragments stay stable. Refreshing runtime status
-                // here would rewrite an earlier user/system envelope and defeat
-                // stable-prefix reuse on every delivery. Exact whole-input
-                // admission still counts that retained snapshot and new guidance.
-                var refreshed = await OrPauseAsync(PreparePromptAsync(provider, messages, HarnessToolChoice.Auto,
-                    promptMetrics, runtimeSettingsAccessor, null,
-                    null, cancellationToken, claim.ProviderReasoningEffort,
-                    contextTools.RecordMeasurement, MaintainRequestAsync, replayPolicy, PrepareReasoningAsync));
-                messages = refreshed.Messages;
-                preparedMaxCompletionTokens = refreshed.MaxCompletionTokens;
+                newGuidance = messages.Any(message => message.OptionalSkill);
             }
         }
     }
@@ -5316,7 +5345,8 @@ internal sealed class RunWorker(
         Func<IReadOnlyList<HarnessMessage>, ContextRequestMeasurement, Task<PreparedPrompt?>>? maintainContext = null,
         ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Unknown,
         Func<List<HarnessMessage>, CancellationToken, Task>? prepareReasoning = null,
-        RuntimeStatusSink? statusSink = null)
+        RuntimeStatusSink? statusSink = null,
+        RunPromptBounds? bounds = null)
     {
         HarnessReasoningReplay.ProjectMessages(messages, replayPolicy);
         DropOptionalSkillsForTransport(messages, replayPolicy: replayPolicy);
@@ -5329,106 +5359,134 @@ internal sealed class RunWorker(
                 "utf8_bytes", null, false)) is { } transportCompacted)
             return transportCompacted;
         EnsureContextContentBudget(messages, replayPolicy);
-        var metadata = ProviderResultContract.Validate(
-            await promptMetrics.GetOrchestrationMetadataAsync(provider, cancellationToken));
-        if (metadata.Capability.ContextMaximum is not int contextMaximum)
-            throw new ProviderContextUnavailableException(
-                "Provider context metadata was unavailable.");
+        var contextMaximum = await ReadContextMaximumAsync(promptMetrics, provider, cancellationToken);
         var reservedHeadroom = (await (runtimeSettingsAccessor
                 ?? throw new InvalidOperationException("Runtime settings are unavailable."))
             .GetAsync(cancellationToken)).ReservedCompletionTokens;
         var measurementOptions = new HarnessPromptMeasurementOptions(reasoningEffort);
+        DropOptionalSkillsForTransport(messages, replayPolicy: replayPolicy);
+        // Status is always a recorded frame at its run's input; there is no
+        // unrecorded form. A run whose input already carries its frame in this
+        // window (reload, checkpoint, restart) reuses it: no new text or counts.
+        var statusDue = runtimeContextStatusService is not null
+            && providerRuntimeSystemMessage is not null
+            && !(statusSink ?? throw new InvalidOperationException(
+                "Runtime status requires its run's frame recorder.")).Recorded;
+        var skillAllowance = Math.Min(4096, contextMaximum * 8L / 100);
+        // With plenty of room nothing below can drop guidance, compact or refuse the prompt, so it needs no count of its own:
+        // the status joins with an estimate, and the only count is of the prompt that is sent.
+        var roomy = bounds is not null && bounds.HasRoom(messages, contextMaximum, reservedHeadroom)
+            && (!messages.Any(message => message.OptionalSkill)
+                || messages.Where(message => message.Kind == HarnessMessageKind.SkillGuidance).Sum(PromptTokenBounds.RenderedBytes) <= skillAllowance)
+            && (!statusDue || await AddStatusAsync(null));
+        int? maintenanceTokens = null;
+        long? baseTokens = null;
+        if (!roomy && messages.Any(message => message.OptionalSkill))
+        {
+            // Before the prompt's own count, so that the last one is of what is sent.
+            baseTokens = await CountPromptAsync(messages.Where(message => message.Kind != HarnessMessageKind.SkillGuidance).ToList());
+            // Reuse this count only when its projection is also the exact
+            // maintenance base, which keeps already delivered skills.
+            if (maintainContext is not null)
+                maintenanceTokens = messages.Any(message => message.Kind == HarnessMessageKind.SkillGuidance && !message.OptionalSkill)
+                    ? await CountPromptAsync(messages.Where(message => !message.OptionalSkill).ToList()) : (int)baseTokens;
+        }
+        var promptTokenCount = await CountPromptAsync(messages);
+        while (baseTokens is { } withoutGuidance && messages.Any(message => message.OptionalSkill)
+            && ((long)promptTokenCount + reservedHeadroom >= contextMaximum || promptTokenCount - withoutGuidance > skillAllowance))
+        {
+            messages.RemoveAt(messages.FindLastIndex(message => message.OptionalSkill));
+            promptTokenCount = await CountPromptAsync(messages);
+        }
+        contextMaximum = await ReadContextMaximumAsync(promptMetrics, provider, cancellationToken);
+        var maintenanceMessages = messages;
+        if (maintenanceTokens is not null && messages.Any(message => message.OptionalSkill))
+            maintenanceMessages = messages.Where(message => !message.OptionalSkill).ToList();
+        else maintenanceTokens = promptTokenCount;
+        if (maintainContext is not null
+            && await maintainContext(maintenanceMessages, new ContextRequestMeasurement(0, default,
+                maintenanceTokens.Value, contextMaximum, "tokens", reservedHeadroom, true)) is { } compacted)
+            return compacted;
+        var maxCompletionTokens = CalculateCompletionAdmission(
+            contextMaximum, promptTokenCount, reservedHeadroom);
+        if (!roomy && statusDue && await AddStatusAsync(promptTokenCount))
+            maxCompletionTokens = CalculateCompletionAdmission(contextMaximum, promptTokenCount, reservedHeadroom);
+
+        bounds?.Record(messages, promptTokenCount);
+        recordMeasurement?.Invoke(promptTokenCount, contextMaximum, reservedHeadroom);
+        return new PreparedPrompt(messages, maxCompletionTokens);
+
         async Task<int> CountPromptAsync(IReadOnlyList<HarnessMessage> input)
         {
             var prepared = input as List<HarnessMessage> ?? input.ToList();
             if (prepareReasoning is not null) await prepareReasoning(prepared, cancellationToken);
-            return await promptMetrics.CountPromptTokensAsync(
-                provider, prepared, toolChoice, HarnessToolCatalog.All, measurementOptions, cancellationToken);
+            return ProviderResultContract.ValidatePromptTokenCount(await promptMetrics.CountPromptTokensAsync(
+                provider, prepared, toolChoice, HarnessToolCatalog.All, measurementOptions, cancellationToken));
         }
-        DropOptionalSkillsForTransport(messages, replayPolicy: replayPolicy);
-        var promptTokenCount = ProviderResultContract.ValidatePromptTokenCount(
-            await CountPromptAsync(messages));
-        int? optionalFreePromptTokens = null;
-        if (messages.Any(message => message.OptionalSkill))
+
+        // Puts the run's status into messages. counted: the exact size of the prompt without it, which then is counted again with
+        // it; null: the prompt has plenty of room and was not counted. False when it was not added.
+        async Task<bool> AddStatusAsync(int? counted)
         {
-            var withoutGuidance = messages.Where(message => message.Kind != HarnessMessageKind.SkillGuidance).ToList();
-            var baseTokens = ProviderResultContract.ValidatePromptTokenCount(
-                await CountPromptAsync(withoutGuidance));
-            // Reuse this count only when its projection is also the exact
-            // maintenance base, which keeps already delivered skills.
-            if (!messages.Any(message => message.Kind == HarnessMessageKind.SkillGuidance && !message.OptionalSkill))
-                optionalFreePromptTokens = baseTokens;
-            var allowance = Math.Min(4096, contextMaximum * 8L / 100);
-            while (messages.Any(message => message.OptionalSkill)
-                && ((long)promptTokenCount + reservedHeadroom >= contextMaximum || promptTokenCount - baseTokens > allowance))
-            {
-                messages.RemoveAt(messages.FindLastIndex(message => message.OptionalSkill));
-                promptTokenCount = ProviderResultContract.ValidatePromptTokenCount(
-                    await CountPromptAsync(messages));
-            }
-        }
-        var maintenanceMessages = messages;
-        var maintenanceTokens = promptTokenCount;
-        if (maintainContext is not null && messages.Any(message => message.OptionalSkill))
-        {
-            maintenanceMessages = messages.Where(message => !message.OptionalSkill).ToList();
-            maintenanceTokens = optionalFreePromptTokens ?? ProviderResultContract.ValidatePromptTokenCount(
-                await CountPromptAsync(maintenanceMessages));
-        }
-        if (maintainContext is not null
-            && await maintainContext(maintenanceMessages, new ContextRequestMeasurement(0, default,
-                maintenanceTokens, contextMaximum, "tokens", reservedHeadroom, true)) is { } compacted)
-            return compacted;
-        var maxCompletionTokens = CalculateCompletionAdmission(
-            contextMaximum, promptTokenCount, reservedHeadroom);
-        // Status is always a recorded frame at its run's input; there is no
-        // unrecorded form. A run whose input already carries its frame in this
-        // window (reload, checkpoint, restart) reuses it: no new text or counts.
-        if (runtimeContextStatusService is not null
-            && providerRuntimeSystemMessage is not null
-            && !(statusSink ?? throw new InvalidOperationException(
-                "Runtime status requires its run's frame recorder.")).Recorded)
-        {
-            var useSystemRole = await runtimeContextStatusService.IsSupportedAsync(
-                provider, providerRuntimeSystemMessage, cancellationToken);
+            var useSystemRole = await runtimeContextStatusService!.IsSupportedAsync(
+                provider, providerRuntimeSystemMessage!, cancellationToken);
+            if ((counted ?? bounds!.Estimate(messages)) is not { } promptTokens) return false;
             var status = await runtimeContextStatusService.CreateAsync(
-                statusSink.OwnerUserId, promptTokenCount, contextMaximum, cancellationToken,
-                providerRuntimeSystemMessage.RuntimeSystemMessageTools, statusSink.MultiUserChannel);
+                statusSink!.OwnerUserId, promptTokens, contextMaximum, cancellationToken,
+                providerRuntimeSystemMessage!.RuntimeSystemMessageTools, statusSink.MultiUserChannel, estimated: counted is null);
             var team = await statusSink.ReadTeamAsync(cancellationToken);
             if (team is not null) status = RuntimeContextStatusService.WithTeam(status, team.Lines);
             if (statusSink.ScheduleLine is { } schedule) status = RuntimeContextStatusService.WithTeam(status, schedule);
-            if (RuntimeStatusFrames.TryProject(
-                    messages, status, useSystemRole, statusSink.AnchorMessageId, out var projected, replayPolicy))
-            {
-                var projectedPromptTokenCount = ProviderResultContract.ValidatePromptTokenCount(
-                    await CountPromptAsync(projected));
-                // Record before sending, so later rebuilds render exactly what was
-                // admitted. Lost run authority sends no status; admission then rejects.
-                if ((long)contextMaximum - projectedPromptTokenCount - reservedHeadroom >= 1
-                    && await statusSink.TryRecordAsync(useSystemRole, status, cancellationToken))
-                {
-                    // Its board digest is now part of the run's recorded input: those posts are read.
-                    if (team is not null) await statusSink.RecordTeamAsync(team, cancellationToken);
-                    messages = projected;
-                    promptTokenCount = projectedPromptTokenCount;
-                    maxCompletionTokens = CalculateCompletionAdmission(
-                        contextMaximum, projectedPromptTokenCount, reservedHeadroom);
-                }
-            }
+            if (!RuntimeStatusFrames.TryProject(
+                    messages, status, useSystemRole, statusSink.AnchorMessageId, out var projected, replayPolicy)) return false;
+            var projectedTokens = counted is null ? (int?)null : await CountPromptAsync(projected);
+            if (projectedTokens is { } withStatus
+                    ? (long)contextMaximum - withStatus - reservedHeadroom < 1
+                    : !bounds!.HasRoom(projected, contextMaximum, reservedHeadroom)) return false;
+            // Record before sending, so later rebuilds render exactly what was
+            // admitted. Lost run authority sends no status; admission then rejects.
+            if (!await statusSink.TryRecordAsync(useSystemRole, status, cancellationToken)) return false;
+            // Its board digest is now part of the run's recorded input: those posts are read.
+            if (team is not null) await statusSink.RecordTeamAsync(team, cancellationToken);
+            messages = projected;
+            if (projectedTokens is { } tokens) promptTokenCount = tokens;
+            return true;
         }
-
-        recordMeasurement?.Invoke(promptTokenCount, contextMaximum, reservedHeadroom);
-        return new PreparedPrompt(messages, maxCompletionTokens);
     }
 
-    private readonly record struct NotedToolResult(int Index, HarnessMessage Message, int PromptTokens, int MaximumTokens,
-        int ReservedTokens, int MaxCompletionTokens);
+    private static async Task<int> ReadContextMaximumAsync(IProviderPromptMetricsCapability metrics, ProviderConfig provider,
+        CancellationToken cancellationToken) =>
+        ProviderResultContract.Validate(await metrics.GetOrchestrationMetadataAsync(provider, cancellationToken)).Capability.ContextMaximum
+            ?? throw new ProviderContextUnavailableException("Provider context metadata was unavailable.");
+
+    // Admission is null for a note that joins a prompt before its count.
+    private readonly record struct NotedToolResult(int Index, HarnessMessage Message, NotedAdmission? Admission);
+    private readonly record struct NotedAdmission(int PromptTokens, int MaximumTokens, int ReservedTokens, int MaxCompletionTokens);
+
+    // Whether a note of any size can join this prompt without a count of its own. A provider that cannot be asked is met, and
+    // handled, by the request's admission.
+    private static async Task<bool> HasRoomForNoteAsync(IReadOnlyList<HarnessMessage> messages, RunPromptBounds bounds,
+        IProviderPromptMetricsCapability metrics, ProviderConfig provider, IRuntimeSettingsAccessor? settings, CancellationToken cancellationToken)
+    {
+        if (settings is null) return false;
+        try
+        {
+            return bounds.HasRoom(messages, await ReadContextMaximumAsync(metrics, provider, cancellationToken),
+                (await settings.GetAsync(cancellationToken)).ReservedCompletionTokens, ToolResultNotes.MaximumRenderedBytes);
+        }
+        catch (Exception error) when (IsProviderReadFailure(error, cancellationToken)) { return false; }
+    }
+
+    private static bool IsProviderReadFailure(Exception error, CancellationToken cancellationToken) =>
+        error is ProviderUnavailableException or ProviderContextUnavailableException
+            or ProviderProtocolException or HttpRequestException or IOException or TimeoutException
+        || error is OperationCanceledException && !cancellationToken.IsCancellationRequested;
 
     private static async Task<NotedToolResult?> TryProjectToolNoteAsync(
         IReadOnlyList<HarnessMessage> messages, Guid toolExecutionId, ToolResultNoteKind kind, string note, ProviderConfig provider,
         IProviderPromptMetricsCapability metrics, IReadOnlyList<HarnessToolDefinition> tools,
         IRuntimeSettingsAccessor? settings, string? reasoningEffort,
-        ProviderReasoningReplayPolicy replayPolicy, int admittedCompletionTokens, CancellationToken cancellationToken)
+        ProviderReasoningReplayPolicy replayPolicy, int? admittedCompletionTokens, CancellationToken cancellationToken)
     {
         if (settings is null) return null;
         var index = -1;
@@ -5445,6 +5503,7 @@ internal sealed class RunWorker(
         projected[index] = messages[index].WithContent(noted);
         if (HarnessTranscript.MeasureUtf8(projected, replayPolicy) > HarnessProviderLimits.MaxConversationContextContentBytes)
             return null;
+        if (admittedCompletionTokens is not { } admitted) return new(index, projected[index], null);
 
         // Optional telemetry may never cause context compaction, exhaust the
         // provider budget, or turn a healthy base prompt into a provider outage.
@@ -5452,19 +5511,16 @@ internal sealed class RunWorker(
         deadline.CancelAfter(TimeSpan.FromSeconds(1));
         try
         {
-            var metadata = ProviderResultContract.Validate(await metrics.GetOrchestrationMetadataAsync(provider, deadline.Token));
-            if (metadata.Capability.ContextMaximum is not int maximum) return null;
+            var maximum = await ReadContextMaximumAsync(metrics, provider, deadline.Token);
             var count = ProviderResultContract.ValidatePromptTokenCount(await metrics.CountPromptTokensAsync(
                 provider, projected, HarnessToolChoice.Auto, tools,
                 new HarnessPromptMeasurementOptions(reasoningEffort), deadline.Token));
             var reserved = (await settings.GetAsync(deadline.Token)).ReservedCompletionTokens;
             var available = (long)maximum - count - reserved;
             return available < 1 ? null
-                : new(index, projected[index], count, maximum, reserved, (int)Math.Min(admittedCompletionTokens, available));
+                : new(index, projected[index], new(count, maximum, reserved, (int)Math.Min(admitted, available)));
         }
-        catch (Exception error) when (error is ProviderUnavailableException or ProviderContextUnavailableException
-            or ProviderProtocolException or HttpRequestException or IOException or TimeoutException
-            || error is OperationCanceledException && !cancellationToken.IsCancellationRequested)
+        catch (Exception error) when (IsProviderReadFailure(error, cancellationToken))
         {
             return null;
         }
@@ -5481,7 +5537,8 @@ internal sealed class RunWorker(
         Action<int, int, int>? recordMeasurement = null,
         Func<IReadOnlyList<HarnessMessage>, ContextRequestMeasurement, Task<PreparedPrompt?>>? maintainContext = null,
         ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Unknown,
-        Func<List<HarnessMessage>, CancellationToken, Task>? prepareReasoning = null)
+        Func<List<HarnessMessage>, CancellationToken, Task>? prepareReasoning = null,
+        RunPromptBounds? bounds = null)
     {
         HarnessReasoningReplay.ProjectMessages(messages, replayPolicy);
         if (maintainContext is not null
@@ -5490,11 +5547,6 @@ internal sealed class RunWorker(
                 "utf8_bytes", null, false)) is { } transportCompacted)
             return transportCompacted.MaxCompletionTokens;
         EnsureContextContentBudget(messages, replayPolicy);
-        var metadata = ProviderResultContract.Validate(
-            await promptMetrics.GetOrchestrationMetadataAsync(provider, cancellationToken));
-        if (metadata.Capability.ContextMaximum is not int contextMaximum)
-            throw new ProviderContextUnavailableException(
-                "Provider context metadata was unavailable.");
         var measurementOptions = new HarnessPromptMeasurementOptions(reasoningEffort);
         async Task<int> CountPromptAsync(IReadOnlyList<HarnessMessage> input)
         {
@@ -5503,23 +5555,28 @@ internal sealed class RunWorker(
             return await promptMetrics.CountPromptTokensAsync(
                 provider, prepared, toolChoice, HarnessToolCatalog.All, measurementOptions, cancellationToken);
         }
-        var promptTokenCount = ProviderResultContract.ValidatePromptTokenCount(
-            await CountPromptAsync(messages));
         var reservedHeadroom = (await (runtimeSettingsAccessor
                 ?? throw new InvalidOperationException("Runtime settings are unavailable."))
             .GetAsync(cancellationToken)).ReservedCompletionTokens;
         var maintenanceMessages = messages;
-        var maintenanceTokens = promptTokenCount;
-        if (maintainContext is not null && messages.Any(message => message.OptionalSkill))
+        int? maintenanceTokens = null;
+        if (maintainContext is not null && messages.Any(message => message.OptionalSkill)
+            && bounds?.HasRoom(messages, await ReadContextMaximumAsync(promptMetrics, provider, cancellationToken), reservedHeadroom) != true)
         {
+            // Before the prompt's own count, so that the last one is of what is sent.
             maintenanceMessages = messages.Where(message => !message.OptionalSkill).ToList();
             maintenanceTokens = ProviderResultContract.ValidatePromptTokenCount(
                 await CountPromptAsync(maintenanceMessages));
         }
+        var promptTokenCount = ProviderResultContract.ValidatePromptTokenCount(
+            await CountPromptAsync(messages));
+        // After the count, whose reply can name a newer window than the metadata read before it.
+        var contextMaximum = await ReadContextMaximumAsync(promptMetrics, provider, cancellationToken);
         if (maintainContext is not null
             && await maintainContext(maintenanceMessages, new ContextRequestMeasurement(0, default,
-                maintenanceTokens, contextMaximum, "tokens", reservedHeadroom, true)) is { } compacted)
+                maintenanceTokens ?? promptTokenCount, contextMaximum, "tokens", reservedHeadroom, true)) is { } compacted)
             return compacted.MaxCompletionTokens;
+        bounds?.Record(messages, promptTokenCount);
         var admitted = CalculateCompletionAdmission(contextMaximum, promptTokenCount, reservedHeadroom);
         recordMeasurement?.Invoke(promptTokenCount, contextMaximum, reservedHeadroom);
         return admitted;

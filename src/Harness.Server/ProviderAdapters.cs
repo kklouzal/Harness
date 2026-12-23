@@ -158,6 +158,8 @@ internal abstract class OpenAiCompatibleProviderAdapter(
             Minimum: 1, Maximum: (int)MediaLimits.ModelCeilingBytes)
     ];
 
+    private readonly ProviderMetadataCache _metadata = new();
+
     public abstract ProviderPluginDescriptor Descriptor { get; }
     public string ProviderType => Descriptor.Type;
     protected abstract bool IsVllm { get; }
@@ -277,7 +279,24 @@ internal abstract class OpenAiCompatibleProviderAdapter(
             : contextService.GetMetadataAsync(provider, cancellationToken),
         $"{Descriptor.DisplayName} context metadata is unavailable.", cancellationToken);
 
-    public virtual async Task<ProviderMetadata> GetOrchestrationMetadataAsync(
+    // Read before every count of a run, so it is kept for a short time (ProviderMetadataCache).
+    public Task<ProviderMetadata> GetOrchestrationMetadataAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
+        _metadata.GetAsync(provider, ReadOrchestrationMetadataAsync, cancellationToken);
+
+    // A provider that failed a call may come back with another model or window: its next admission reads the metadata again.
+    private protected async Task<T> ForgetMetadataOnFailureAsync<T>(ProviderConfig provider, Task<T> call)
+    {
+        try { return await call; }
+        catch
+        {
+            _metadata.Forget(provider);
+            throw;
+        }
+    }
+
+    private protected void ObservedContextMaximum(ProviderConfig provider, int contextMaximum) => _metadata.Observed(provider, contextMaximum);
+
+    protected virtual async Task<ProviderMetadata> ReadOrchestrationMetadataAsync(
         ProviderConfig provider,
         CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(
         () => IsVllm
@@ -297,13 +316,13 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         IReadOnlyList<HarnessMessage> messages,
         HarnessToolChoice toolChoice,
         IReadOnlyList<HarnessToolDefinition> tools,
-        CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(
+        CancellationToken cancellationToken) => await ForgetMetadataOnFailureAsync(provider, OpenAiCompatibleFailureBoundary.InvokeAsync(
         () => IsVllm
             ? contextService.CountVllmPromptTokensAsync(
                 provider, messages, ToolChoiceWireValue(toolChoice), cancellationToken, tools)
             : contextService.CountPromptTokensAsync(
                 provider, messages, ToolChoiceWireValue(toolChoice), cancellationToken, tools),
-        $"{Descriptor.DisplayName} prompt counting is unavailable.", cancellationToken);
+        $"{Descriptor.DisplayName} prompt counting is unavailable.", cancellationToken));
 
     public virtual async Task<int> CountPromptTokensAsync(
         ProviderConfig provider,
@@ -316,7 +335,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         ArgumentNullException.ThrowIfNull(options);
         if (options.ThinkingTokenBudget is < -1) throw new ArgumentOutOfRangeException(nameof(options));
         // llama/vLLM budgets constrain decoding, not template rendering.
-        return await OpenAiCompatibleFailureBoundary.InvokeAsync(
+        return await ForgetMetadataOnFailureAsync(provider, OpenAiCompatibleFailureBoundary.InvokeAsync(
             () => IsVllm
                 ? contextService.CountVllmPromptTokensAsync(
                     provider, messages, ToolChoiceWireValue(toolChoice), cancellationToken,
@@ -324,7 +343,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
                 : contextService.CountPromptTokensAsync(
                     provider, messages, ToolChoiceWireValue(toolChoice), cancellationToken,
                     tools, options.ReasoningEffort),
-            $"{Descriptor.DisplayName} prompt counting is unavailable.", cancellationToken);
+            $"{Descriptor.DisplayName} prompt counting is unavailable.", cancellationToken));
     }
 
     public virtual async Task<bool> ProbeRuntimeSystemMessageAsync(
@@ -414,7 +433,8 @@ internal abstract class OpenAiCompatibleProviderAdapter(
 
     private Task<T> RecordedAsync<T>(ProviderConfig provider, ProviderCallAttribution? attribution, string operation,
         Func<Task<T>> call, Func<T, (ProviderCallTokens?, HarnessProviderMetrics?)> read, CancellationToken cancellationToken) =>
-        callRecorder is null ? call() : callRecorder.ObserveAsync(provider, attribution, operation, call, read, cancellationToken);
+        ForgetMetadataOnFailureAsync(provider,
+            callRecorder is null ? call() : callRecorder.ObserveAsync(provider, attribution, operation, call, read, cancellationToken));
 
     public async Task<HarnessTurnResult> CompleteChatAsync(
         ProviderConfig provider,

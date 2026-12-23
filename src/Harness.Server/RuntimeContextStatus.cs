@@ -20,12 +20,13 @@ internal sealed class RuntimeContextStatusService(
 
     internal async Task<string> CreateAsync(
         Guid ownerUserId, int promptTokens, int contextMaximum,
-        CancellationToken cancellationToken, IReadOnlyList<HarnessToolDefinition>? tools = null, bool multiUserChannel = false)
+        CancellationToken cancellationToken, IReadOnlyList<HarnessToolDefinition>? tools = null, bool multiUserChannel = false,
+        bool estimated = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
         // Passive: reports what a running Pod says, and starting one for a status line would defeat idle stop.
         var runtime = ownerRuntimes?.TryRunning(ownerUserId);
-        if (runtime is null) return Create(promptTokens, contextMaximum, ExecutionResourceBudget.Unknown, tools, multiUserChannel);
+        if (runtime is null) return Create(promptTokens, contextMaximum, ExecutionResourceBudget.Unknown, tools, multiUserChannel, estimated);
         Task<ExecutionResourceBudget> snapshot;
         lock (budgetGate)
         {
@@ -42,7 +43,7 @@ internal sealed class RuntimeContextStatusService(
         }
         // Cancellation of one run does not cancel a shared, independently bounded read.
         var budget = await snapshot.WaitAsync(cancellationToken);
-        return Create(promptTokens, contextMaximum, budget, tools, multiUserChannel);
+        return Create(promptTokens, contextMaximum, budget, tools, multiUserChannel, estimated);
     }
 
     private async Task<ExecutionResourceBudget> ReadBudgetAsync(IExecRuntime execRuntime)
@@ -129,7 +130,9 @@ internal sealed class RuntimeContextStatusService(
         int contextMaximum,
         ExecutionResourceBudget? executionBudget = null,
         IReadOnlyList<HarnessToolDefinition>? tools = null,
-        bool multiUserChannel = false)
+        bool multiUserChannel = false,
+        // promptTokens comes from the last count and the text added since, not from a count of this prompt.
+        bool estimated = false)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(promptTokens);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(contextMaximum);
@@ -143,7 +146,7 @@ internal sealed class RuntimeContextStatusService(
             (budget is { Cpu: "unknown", Memory: "unknown", Pids: "unknown" } ? ""
                 : $"Exec cgroup: {budget.Cpu} / {budget.Memory} / {budget.Pids} (visible shared limits, not free).\n") +
             (budget.Runtime is null ? "" : $"Exec runtime started: {budget.Runtime.StartedAt:O}; earlier live jobs/sessions do not survive restart.\n") +
-            $"Context utilization: {promptTokens.ToString("N0", CultureInfo.InvariantCulture)} / " +
+            $"Context utilization: {(estimated ? "about " : "")}{promptTokens.ToString("N0", CultureInfo.InvariantCulture)} / " +
             $"{contextMaximum.ToString("N0", CultureInfo.InvariantCulture)} tokens " +
             $"({percentage.ToString("0.0", CultureInfo.InvariantCulture)}%)\n" +
             ToolUseNudge(tools, multiUserChannel) +

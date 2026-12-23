@@ -22,7 +22,8 @@ internal sealed class ConversationCompactionMaintenance(
     ProviderAdapterCatalog providerAdapters,
     ProviderCompactionService compactionService,
     AssistantDeltaBroadcaster deltaBroadcaster,
-    ILogger<ConversationCompactionMaintenance> logger)
+    ILogger<ConversationCompactionMaintenance> logger,
+    PromptTokenBounds? promptBounds = null)
 {
     private const string InterruptedError =
         "Conversation compaction was interrupted before it completed.";
@@ -222,11 +223,19 @@ internal sealed class ConversationCompactionMaintenance(
                         return new("not_needed", "The provider context capacity is unavailable.");
                     contextMaximum = maximum;
                 }
+                // Automatic maintenance at a run's start mostly finds plenty of room, which the
+                // last request's count and what was added since show without another count.
+                var identity = PromptTokenBounds.Identity.From(loaded.ScopeId, contextProvider, loaded.ReasoningEffort, loaded.ReplayPolicy);
+                if (!manual && boundaryMeasurement is null
+                    && promptBounds?.UpperBound(identity, effectiveTools, canonicalBefore)
+                        < ConversationCompactionPlanner.TriggerTokens(contextMaximum, settings.TriggerPercentage))
+                    return await FinishAsync(new("not_needed", "Usage is below the automatic maintenance threshold."));
                 // The boundary request includes live media and transient runtime
                 // metadata. Compare canonical durable projections on both sides
                 // so removing that transient content cannot masquerade as savings.
                 currentUsage = ProviderResultContract.ValidatePromptTokenCount(
                     await CountPromptAsync(canonicalBefore));
+                promptBounds?.Record(identity, effectiveTools, canonicalBefore, currentUsage);
             }
             else
             {

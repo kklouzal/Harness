@@ -796,7 +796,9 @@ public sealed partial class RunWorkerPostgreSqlTests
         SshService? ssh = null,
         RunProviderPauses? pauses = null,
         ActiveMemoryService? activeMemory = null,
-        IOwnerRuntimes? ownerRuntimes = null)
+        IOwnerRuntimes? ownerRuntimes = null,
+        ConversationCompactionMaintenance? conversationCompactionMaintenance = null,
+        PromptTokenBounds? promptBounds = null)
     {
         if (claim.ProviderType is ProviderTypes.LlamaCpp or ProviderTypes.Vllm)
             claim = claim with { ProviderConfigurationJson = ThinkingTestConfiguration.WithBooleanControl(claim.ProviderConfigurationJson) };
@@ -835,13 +837,13 @@ public sealed partial class RunWorkerPostgreSqlTests
             cancellationToken, memoryStore, memoryWikiStore, memoryEditQueue,
             toolPairCompactionMaintenance, maintenanceAsOf, execJobStore, logger,
             runtimeSettingsAccessor, providerDisplayName, nativeContinuation,
-            execRuntime ?? new InProcessExecRuntime(root => root.Kind == ExecRootDescriptor.AgentKind ? workspaceSettings.EnsureAgentWorkspace(root.OwnerUserId, root.AgentId) : throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.NoRuntime, "This test has no worktree runtime.")), null, runtimeContextStatusService, providerRuntimeSystemMessage,
+            execRuntime ?? new InProcessExecRuntime(root => root.Kind == ExecRootDescriptor.AgentKind ? workspaceSettings.EnsureAgentWorkspace(root.OwnerUserId, root.AgentId) : throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.NoRuntime, "This test has no worktree runtime.")), conversationCompactionMaintenance, runtimeContextStatusService, providerRuntimeSystemMessage,
             cronJobStore, providerRegistry, cronJobWakeSignal, timeProvider,
             conversationWakeStore: conversationWakeStore,
             assistantAttachments: assistantAttachments, cloakTools: cloakTools,
             voiceOutboxWakeSignal: voiceOutboxWakeSignal, toolPolicy: toolPolicy, executionRoots: executionRoots,
             coding: coding, mcpTools: mcpTools, nodeTools: nodeTools, ssh: ssh, pauses: pauses, activeMemory: activeMemory,
-            ownerRuntimes: ownerRuntimes);
+            ownerRuntimes: ownerRuntimes, promptBounds: promptBounds);
     }
 
     private sealed class RecordingExecRuntime(WorkspaceSettings workspaces) : IExecRuntime

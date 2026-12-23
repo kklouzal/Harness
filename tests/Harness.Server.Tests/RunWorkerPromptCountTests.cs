@@ -1,0 +1,319 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging.Abstractions;
+using Npgsql;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+// What a run asks its provider before each chat request (docs/context.md#counts-per-step), against the real TensorFold adapter:
+// one exact count, of the prompt it then sends, and metadata only when it is due.
+public sealed partial class RunWorkerPostgreSqlTests
+{
+    /// <summary>A TensorFold server that records its calls and counts a prompt as a quarter of its bytes.</summary>
+    private sealed class CountingServer(Func<int, string> reply) : IHttpClientFactory
+    {
+        internal const string Count = "count";
+        internal const string Metadata = "metadata";
+        internal const string Chat = "chat";
+        internal const string Probe = "probe";
+        private readonly List<(string Kind, string? Body)> _calls = [];
+        private int _chats;
+        internal int Window { get; set; } = 1_000_000;
+        internal bool FailNextChat { get; set; }
+        internal Func<int, Task>? OnChat { get; set; }
+
+        internal (string Kind, string? Body)[] Take()
+        {
+            lock (_calls)
+            {
+                (string, string?)[] taken = [.. _calls];
+                _calls.Clear();
+                return taken;
+            }
+        }
+
+        public HttpClient CreateClient(string name) => new(new StubHandler(AnswerAsync));
+
+        private async Task<HttpResponseMessage> AnswerAsync(HttpRequestMessage request)
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            var body = request.Content is null ? null : await request.Content.ReadAsStringAsync();
+            var kind = path.EndsWith("/v1/chat/completions", StringComparison.Ordinal) ? Chat
+                : path.EndsWith("/v1/tokenize", StringComparison.Ordinal) ? body!.Contains("\"return_prompt\"", StringComparison.Ordinal) ? Probe : Count
+                : path.EndsWith("/v1/models", StringComparison.Ordinal) || path.EndsWith("/health", StringComparison.Ordinal) ? Metadata
+                : throw new InvalidOperationException($"Unexpected request {path}.");
+            lock (_calls) _calls.Add((kind, body));
+            switch (kind)
+            {
+                case Chat when FailNextChat:
+                    FailNextChat = false;
+                    return new(HttpStatusCode.ServiceUnavailable);
+                case Chat:
+                    if (OnChat is not null) await OnChat(_chats + 1);
+                    return Sse(HttpStatusCode.OK, reply(++_chats));
+                case Metadata:
+                    return TensorFoldTestHttpClientFactory.Json(path.EndsWith("/health", StringComparison.Ordinal)
+                        ? JsonSerializer.Serialize(new { ok = true, backend = "tensorfold", context_length = Window })
+                        : """{"data":[{"id":"test-model"}]}""");
+                default:
+                    return TensorFoldTestHttpClientFactory.Json(JsonSerializer.Serialize(new
+                    {
+                        count = Tokens(body!),
+                        model = "test-model",
+                        context_length = Window,
+                        harness_tokenizer_version = 1,
+                        prompt = body
+                    }));
+            }
+        }
+
+        internal static int Tokens(string body) => Encoding.UTF8.GetByteCount(Prompt(body)) / 4;
+
+        // What the server renders: the tools, if any (a summary has none), and the messages.
+        internal static string Prompt(string body)
+        {
+            using var json = JsonDocument.Parse(body);
+            return (json.RootElement.TryGetProperty("tools", out var tools) ? tools.GetRawText() : "") + json.RootElement.GetProperty("messages").GetRawText();
+        }
+    }
+
+    // One conversation on a TensorFold provider, with the services a deployed run has.
+    private sealed class CountingRun(Fixture fixture, CountingServer server)
+    {
+        private readonly TensorFoldProviderAdapter _adapter = CreateTensorFoldTransportAdapter(server);
+        private readonly RuntimeContextStatusService _status = new();
+        internal PromptTokenBounds Bounds { get; } = new();
+        internal RecordingExecRuntime Runtime { get; } = new(Workspace(fixture));
+
+        internal static async Task<CountingRun> CreateAsync(Fixture fixture, CountingServer server)
+        {
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync(TestContext.Current.CancellationToken);
+            await using var command = new NpgsqlCommand("""
+                UPDATE providers SET type='tensorfold', configuration=@configuration::jsonb WHERE id=(SELECT provider_id FROM runs WHERE id=@run);
+                UPDATE runs SET provider_type='tensorfold', provider_configuration=@configuration::jsonb WHERE id=@run;
+                """, connection);
+            command.Parameters.AddWithValue("configuration", ThinkingTestConfiguration.Boolean);
+            command.Parameters.AddWithValue("run", fixture.RunId);
+            await command.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
+            return new(fixture, server);
+        }
+
+        internal async Task ExecuteAsync(CompactionPolicySettings? policy = null)
+        {
+            policy ??= new();
+            var configuration = Configuration(fixture.ConnectionString);
+            var adapters = new ProviderAdapterCatalog([_adapter]);
+            var summaries = new ProviderCompactionService(policy, new ProviderRegistryStore(configuration), adapters);
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), null, (await RunWorker.ClaimAsync(fixture.ConnectionString))!,
+                deltaBroadcaster: broadcaster, providerTurnExecutor: _adapter.TurnExecutor, providerPromptMetrics: _adapter,
+                providerCapabilities: _adapter.Descriptor.Capabilities, providerDisplayName: "TensorFold", runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(64),
+                runtimeContextStatusService: _status, providerRuntimeSystemMessage: _adapter, execRuntime: Runtime, ownerRuntimes: new TestOwnerRuntimes(Runtime),
+                timeProvider: new RetryDelayTimeProvider(),
+                toolPairCompactionMaintenance: new(configuration, policy, adapters, summaries, NullLogger<ToolPairCompactionMaintenance>.Instance, broadcaster, Bounds),
+                conversationCompactionMaintenance: new(configuration, policy, new StaticRuntimeSettingsAccessor(64), adapters, summaries, broadcaster,
+                    NullLogger<ConversationCompactionMaintenance>.Instance, Bounds),
+                promptBounds: Bounds);
+        }
+
+        internal Task<ConversationContextEstimate?> EstimateAsync(string? draft = null)
+        {
+            var adapters = new ProviderAdapterCatalog([_adapter]);
+            return new ConversationContextService(Configuration(fixture.ConnectionString), adapters, new(adapters), Bounds)
+                .EstimateAsync(fixture.ConversationId, fixture.UserId, draft, TestContext.Current.CancellationToken);
+        }
+
+        internal async Task QueueAsync(string text)
+        {
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync(TestContext.Current.CancellationToken);
+            await using var command = new NpgsqlCommand("""
+                INSERT INTO runs (id, owner_user_id, conversation_id, status) VALUES (@run, @owner, @conversation, 'queued');
+                INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
+                VALUES (gen_random_uuid(), @owner, @conversation, @run, 0, 'user', @text);
+                """, connection);
+            command.Parameters.AddWithValue("run", Guid.NewGuid());
+            command.Parameters.AddWithValue("owner", fixture.UserId);
+            command.Parameters.AddWithValue("conversation", fixture.ConversationId);
+            command.Parameters.AddWithValue("text", text);
+            await command.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
+        }
+
+        private static IConfiguration Configuration(string connectionString) => new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = connectionString }).Build();
+    }
+
+    /// <summary>One of RunWorkerPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
+    public sealed class RunWorkerPromptCountCases
+    {
+        private static string Command(int call, string command = "printf x") =>
+            ToolStream($"call-{call}", ExecTool.Name, JsonSerializer.Serialize(new { command }));
+
+        // Each chat request with the calls before it, in order.
+        private static List<(string Chat, (string Kind, string? Body)[] Before)> Steps((string Kind, string? Body)[] calls)
+        {
+            var steps = new List<(string, (string, string?)[])>();
+            var before = new List<(string, string?)>();
+            foreach (var call in calls)
+                if (call.Kind == CountingServer.Chat)
+                {
+                    steps.Add((call.Body!, [.. before]));
+                    before.Clear();
+                }
+                else before.Add(call);
+            Assert.Empty(before);
+            return steps;
+        }
+
+        private static void AssertCountsOnlyWhatItSends((string Chat, (string Kind, string? Body)[] Before) step)
+        {
+            var (kind, body) = Assert.Single(step.Before);
+            Assert.Equal(CountingServer.Count, kind);
+            Assert.Equal(CountingServer.Prompt(step.Chat), CountingServer.Prompt(body!));
+        }
+
+        [PostgreSqlFact]
+        public async Task EveryStepCountsExactlyOnceOnThePromptItSends()
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                var server = new CountingServer(chat => chat is 4 or 6 ? TextStream("Done.") : Command(chat));
+                var run = await CountingRun.CreateAsync(fixture, server);
+                // Pressure during the first two results: the first gets a note, the second none, for the reading is much the same.
+                run.Runtime.Pressure = new(3_600_000_000, 4_294_967_296, 1, 65, 1);
+                await run.ExecuteAsync();
+
+                var steps = Steps(server.Take());
+                Assert.Equal(4, steps.Count);
+                // Nothing was counted before this conversation's first request: maintenance counts it once, and the request with the
+                // run's status is the second. The probe tells, once per provider, where a status may stand.
+                Assert.Equal([CountingServer.Metadata, CountingServer.Metadata, CountingServer.Count, CountingServer.Probe, CountingServer.Count],
+                    steps[0].Before.Select(call => call.Kind));
+                Assert.Equal(CountingServer.Prompt(steps[0].Chat), CountingServer.Prompt(steps[0].Before[^1].Body!));
+                Assert.All(steps.Skip(1), AssertCountsOnlyWhatItSends);
+                Assert.Contains(ExecutionPressureNotice.NoteKey, steps[1].Chat, StringComparison.Ordinal);
+                Assert.Equal(2, steps[3].Chat.Split(ExecutionPressureNotice.NoteKey).Length);
+                AssertEachStartsWithTheOneBefore([.. steps.Select(step => step.Chat)]);
+
+                // The next run of the conversation starts from the last count.
+                run.Runtime.Pressure = null;
+                await run.QueueAsync("And then?");
+                await run.ExecuteAsync();
+                var next = Steps(server.Take());
+                Assert.Equal(2, next.Count);
+                Assert.All(next, AssertCountsOnlyWhatItSends);
+                Assert.Contains("Context utilization: about ", next[0].Chat, StringComparison.Ordinal);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        // Too little room for the bound: a note is counted without and with it as before. Compaction is considered at the request whose
+        // exact count reaches the trigger, not at the one before, which the bound alone would put past it.
+        [PostgreSqlFact]
+        public async Task NearTheTriggerTheExactCountsDecide()
+        {
+            const string Large = "printf 'a%.0s' $(seq 12000)";
+            async Task<List<(string Chat, (string Kind, string? Body)[] Before)>> RunAsync(int window)
+            {
+                var fixture = await CreateFixture();
+                try
+                {
+                    var server = new CountingServer(chat => chat switch { 1 => Command(1), 2 or 3 => Command(chat, Large), _ => TextStream("Done.") }) { Window = window };
+                    var run = await CountingRun.CreateAsync(fixture, server);
+                    run.Runtime.Pressure = new(3_600_000_000, 4_294_967_296, 1, 65, 1);
+                    await run.ExecuteAsync();
+                    return Steps(server.Take());
+                }
+                finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+            }
+            static int[] Counts((string Chat, (string Kind, string? Body)[] Before) step) =>
+                [.. step.Before.Where(call => call.Kind == CountingServer.Count).Select(call => CountingServer.Tokens(call.Body!))];
+
+            var roomy = await RunAsync(1_000_000);
+            Assert.All(roomy.Skip(1), AssertCountsOnlyWhatItSends);
+            var (third, fourth) = (CountingServer.Tokens(roomy[2].Chat), CountingServer.Tokens(roomy[3].Chat));
+            var window = (third + fourth) / 2 * 10 / 7;
+            var near = await RunAsync(window);
+            Assert.Equal(4, near.Count);
+            // The runs differ in the status's figures only.
+            Assert.All(roomy.Zip(near), pair => Assert.InRange(CountingServer.Tokens(pair.First.Chat) - CountingServer.Tokens(pair.Second.Chat), -8, 8));
+
+            var noted = Counts(near[1]);
+            Assert.Equal(2, noted.Length);
+            Assert.True(noted[0] < noted[1]);
+            Assert.Contains(ExecutionPressureNotice.NoteKey, near[1].Chat, StringComparison.Ordinal);
+            Assert.True(CountingServer.Tokens(near[1].Chat) + Large.Length + 12_000 > window * 7 / 10);
+            AssertCountsOnlyWhatItSends(near[2]);
+            // Compaction measures what it could take out of the fourth.
+            Assert.True(Counts(near[3]).Length > 1);
+        }
+
+        [PostgreSqlFact]
+        public async Task AFailedRequestReadsTheMetadataAgainAndADifferentWindowIsUsedAtOnce()
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                CountingServer server = null!;
+                server = new CountingServer(chat =>
+                {
+                    if (chat == 1) server.FailNextChat = true;
+                    if (chat == 3) server.Window = 500_000;
+                    return chat == 4 ? TextStream("Done.") : Command(chat);
+                });
+                var run = await CountingRun.CreateAsync(fixture, server);
+                await run.ExecuteAsync();
+                var steps = Steps(server.Take());
+                Assert.Equal(5, steps.Count); // The second request was sent twice.
+                AssertCountsOnlyWhatItSends(steps[1]);
+                Assert.Empty(steps[2].Before);
+                // The failure, and then a count that names another window, each have the metadata read once more.
+                Assert.Equal([CountingServer.Metadata, CountingServer.Metadata, CountingServer.Count], steps[3].Before.Select(call => call.Kind));
+                Assert.Equal([CountingServer.Count, CountingServer.Metadata, CountingServer.Metadata], steps[4].Before.Select(call => call.Kind));
+                Assert.Equal(500_000, (await run.EstimateAsync())!.ContextMaximum);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        [PostgreSqlFact]
+        public async Task TheContextEstimateIsExactAndReusesTheRunsCountOfTheSamePrompt()
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                var server = new CountingServer(chat => chat == 3 ? TextStream("Done.") : Command(chat));
+                var run = await CountingRun.CreateAsync(fixture, server);
+                var estimates = 0;
+                server.OnChat = async _ =>
+                {
+                    // The browser asks right after each tool result, while the next request is under way.
+                    var request = server.Take().Last(call => call.Kind == CountingServer.Chat).Body!;
+                    var estimate = (await run.EstimateAsync())!;
+                    Assert.Equal(CountingServer.Tokens(request), estimate.CurrentPromptTokens);
+                    Assert.Empty(server.Take());
+                    estimates++;
+                };
+                await run.ExecuteAsync();
+                Assert.Equal(3, estimates);
+                server.Take();
+
+                // The finished conversation has one message more than its last request.
+                var idle = (await run.EstimateAsync())!;
+                var counted = Assert.Single(server.Take(), call => call.Kind == CountingServer.Count);
+                Assert.Equal(CountingServer.Tokens(counted.Body!), idle.CurrentPromptTokens);
+                // Asked again, only a draft needs a count.
+                Assert.Equal(idle, await run.EstimateAsync());
+                Assert.Empty(server.Take());
+                var draft = (await run.EstimateAsync("What about this?"))!;
+                Assert.Equal(CountingServer.Tokens(Assert.Single(server.Take()).Body!), draft.PromptTokens);
+                Assert.Equal(idle.CurrentPromptTokens, draft.CurrentPromptTokens);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+    }
+}

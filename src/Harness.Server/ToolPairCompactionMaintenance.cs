@@ -13,7 +13,8 @@ internal sealed class ToolPairCompactionMaintenance(
     ProviderAdapterCatalog providerAdapters,
     ProviderCompactionService compactionService,
     ILogger<ToolPairCompactionMaintenance> logger,
-    AssistantDeltaBroadcaster? deltaBroadcaster = null)
+    AssistantDeltaBroadcaster? deltaBroadcaster = null,
+    PromptTokenBounds? promptBounds = null)
 {
     internal const int MaxSummaryAttemptsPerMaintenance = 4;
 
@@ -74,6 +75,7 @@ internal sealed class ToolPairCompactionMaintenance(
             {
                 phase = "measurement";
                 var measurementOptions = new HarnessPromptMeasurementOptions(loaded.ReasoningEffort);
+                var identity = PromptTokenBounds.Identity.From(loaded.ScopeId, loaded.Provider, loaded.ReasoningEffort, loaded.ReplayPolicy);
                 async Task<int> CountPromptAsync(IReadOnlyList<HarnessMessage> input)
                 {
                     var prepared = input as List<HarnessMessage> ?? input.ToList();
@@ -90,15 +92,22 @@ internal sealed class ToolPairCompactionMaintenance(
                 protectedSuffix = ConversationCompactionPlanner.EffectiveProtectedSuffix(
                     settings.ProtectedSuffixTokens, contextMaximum);
 
-                // Below the trigger nothing is summarized, so one exact count of the
-                // current context decides it; per-atom weights cost one tokenizer request
+                // Below the trigger nothing is summarized, so the last request's count and what
+                // was added since decide it, or one exact count of the
+                // current context; per-atom weights cost one tokenizer request
                 // per message and two per pair. A context beyond the request content
                 // bound cannot be counted whole and is planned from those weights.
                 var current = CurrentTranscript(loaded);
+                var trigger = ConversationCompactionPlanner.TriggerTokens(contextMaximum, settings.TriggerPercentage);
+                async Task<int> CountCurrentAsync()
+                {
+                    var tokens = ProviderResultContract.ValidatePromptTokenCount(await CountPromptAsync(current));
+                    promptBounds?.Record(identity, effectiveTools, current, tokens);
+                    return tokens;
+                }
                 if (HarnessTranscript.MeasureUtf8(current, loaded.ReplayPolicy)
                         <= HarnessProviderLimits.MaxConversationContextContentBytes
-                    && ProviderResultContract.ValidatePromptTokenCount(await CountPromptAsync(current))
-                        < ConversationCompactionPlanner.TriggerTokens(contextMaximum, settings.TriggerPercentage))
+                    && (promptBounds?.UpperBound(identity, effectiveTools, current) < trigger || await CountCurrentAsync() < trigger))
                 {
                     await ConversationMaintenanceFailures.ResolveAsync(_connectionString, ownerUserId,
                         conversationId, loaded.ScopeId, "toolPair", previousFailure, cancellationToken);

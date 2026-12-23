@@ -166,7 +166,7 @@ public sealed class ContextEstimateEndpointTests
             Assert.Equal(14, currentOnly.PromptTokens);
             Assert.Equal(14, currentOnly.CurrentPromptTokens);
             Assert.Equal(0, currentOnly.CandidateMessageTokens);
-            AssertEstimateCalls(handler.Requests[currentOnlyStart..], exactCounts: 1);
+            AssertEstimateCalls(handler.Requests[currentOnlyStart..], readsMetadata: true, exactCounts: 1);
 
             var candidateStart = handler.Requests.Count;
             using var response = await ownerClient.PostAsJsonAsync(
@@ -181,7 +181,8 @@ public sealed class ContextEstimateEndpointTests
             Assert.Equal(19, estimate.PromptTokens);
             Assert.Equal(5, estimate.CandidateMessageTokens);
             Assert.Equal(81, estimate.AvailableTokens);
-            AssertEstimateCalls(handler.Requests[candidateStart..], exactCounts: 2);
+            // The metadata and the stored context's count are a moment old: only the draft needs a call.
+            AssertEstimateCalls(handler.Requests[candidateStart..], readsMetadata: false, exactCounts: 1);
             Assert.Contains(handler.AppliedMessages, messages => messages.SequenceEqual(new[]
             {
                 ("system", HarnessTranscript.WithCompactionAwareness("Exact system")),
@@ -227,18 +228,20 @@ public sealed class ContextEstimateEndpointTests
 
     private static void AssertEstimateCalls(
         IReadOnlyList<(HttpMethod Method, string Path)> requests,
+        bool readsMetadata,
         int exactCounts)
     {
-        Assert.Equal(2 + (exactCounts * 2), requests.Count);
+        var metadata = readsMetadata ? 2 : 0;
+        Assert.Equal(metadata + (exactCounts * 2), requests.Count);
         Assert.Equal(
-            ["/prefix/props", "/prefix/v1/models"],
-            requests.Take(2).Select(x => x.Path).Order());
-        Assert.All(requests.Take(2), request => Assert.Equal(HttpMethod.Get, request.Method));
+            readsMetadata ? ["/prefix/props", "/prefix/v1/models"] : [],
+            requests.Take(metadata).Select(x => x.Path).Order());
+        Assert.All(requests.Take(metadata), request => Assert.Equal(HttpMethod.Get, request.Method));
         Assert.Equal(
             Enumerable.Range(0, exactCounts)
                 .SelectMany(_ => new[] { "/prefix/apply-template", "/prefix/tokenize" }),
-            requests.Skip(2).Select(x => x.Path));
-        Assert.All(requests.Skip(2), request => Assert.Equal(HttpMethod.Post, request.Method));
+            requests.Skip(metadata).Select(x => x.Path));
+        Assert.All(requests.Skip(metadata), request => Assert.Equal(HttpMethod.Post, request.Method));
     }
 
     [PostgreSqlFact]
