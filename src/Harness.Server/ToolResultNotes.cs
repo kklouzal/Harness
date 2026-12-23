@@ -16,6 +16,8 @@ internal enum ToolResultNoteKind { MemoryPressure, CpuPressure, MemoryAndCpuPres
 internal static class ToolResultNotes
 {
     internal const int MaximumContentLength = 2_048;
+    // More than any note adds to a prompt, inside a result that is JSON itself and in a template that escapes it again.
+    internal const int MaximumRenderedBytes = 8 * MaximumContentLength;
 
     internal const string SchemaSql = """
         CREATE TABLE IF NOT EXISTS tool_result_notes (

@@ -45,15 +45,17 @@ internal sealed class TensorFoldProviderAdapter(
         contextService.ListModelsAsync(provider, cancellationToken);
     public override Task<ProviderMetadata> GetMetadataAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
         contextService.GetMetadataAsync(provider, cancellationToken);
-    public override Task<ProviderMetadata> GetOrchestrationMetadataAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
+    protected override Task<ProviderMetadata> ReadOrchestrationMetadataAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
         contextService.GetOrchestrationMetadataAsync(provider, cancellationToken);
     public override Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
         HarnessToolChoice toolChoice, IReadOnlyList<HarnessToolDefinition> tools, CancellationToken cancellationToken) =>
-        contextService.CountPromptTokensAsync(provider, messages, toolChoice, tools, cancellationToken);
+        ForgetMetadataOnFailureAsync(provider, contextService.CountPromptTokensAsync(provider, messages, toolChoice, tools, cancellationToken,
+            servedContext: maximum => ObservedContextMaximum(provider, maximum)));
     public override Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
         HarnessToolChoice toolChoice, IReadOnlyList<HarnessToolDefinition> tools,
         HarnessPromptMeasurementOptions options, CancellationToken cancellationToken) =>
-        contextService.CountPromptTokensAsync(provider, messages, toolChoice, tools, cancellationToken, options.ReasoningEffort, options.ThinkingTokenBudget);
+        ForgetMetadataOnFailureAsync(provider, contextService.CountPromptTokensAsync(provider, messages, toolChoice, tools, cancellationToken,
+            options.ReasoningEffort, options.ThinkingTokenBudget, maximum => ObservedContextMaximum(provider, maximum)));
     public override Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
         CancellationToken cancellationToken) => contextService.CountPlainPromptTokensAsync(provider, messages, null, cancellationToken);
     public override Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,

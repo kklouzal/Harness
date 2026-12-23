@@ -296,6 +296,7 @@ builder.Services.AddSingleton<ChannelMcpElicitationPresenter>();
 builder.Services.AddSingleton<IMcpElicitationObserver>(sp => sp.GetRequiredService<ChannelMcpElicitationPresenter>());
 builder.Services.AddSingleton<IDeviceConfirmationObserver>(sp => sp.GetRequiredService<ChannelMcpElicitationPresenter>());
 builder.Services.AddSingleton<ProviderCompactionService>();
+builder.Services.AddSingleton<PromptTokenBounds>();
 builder.Services.AddSingleton<ConversationContextService>();
 builder.Services.AddSingleton<ToolPairCompactionMaintenance>();
 builder.Services.AddSingleton<ConversationCompactionMaintenance>();

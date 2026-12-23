@@ -212,7 +212,12 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
                 ("owner", f.Owner), ("agent", f.Agent));
         // TensorFold restarted with another profile: its advertised context (thinking caps, admission) is part of the input.
         // (32,769 keeps every derived thinking budget, so only the advertised context differs.)
-        if (change == "context_changed") handler.ContextLength = 32769;
+        // A new worker reads the metadata as this one would once what it read has expired (ProviderMetadataCache).
+        if (change == "context_changed")
+        {
+            handler.ContextLength = 32769;
+            worker = SemanticWorker(f, handler);
+        }
         await f.Sql(change == "requeued"
             ? "UPDATE memory_write_candidates SET available_at=clock_timestamp(), attempts=0 WHERE id=@id"
             : "UPDATE memory_write_candidates SET available_at=clock_timestamp() WHERE id=@id", ("id", request));

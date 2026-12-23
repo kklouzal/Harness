@@ -3,7 +3,8 @@ using Npgsql;
 internal sealed class ConversationContextService(
     IConfiguration configuration,
     ProviderAdapterCatalog providerAdapters,
-    ProviderPluginDescriptorCatalog providerPlugins)
+    ProviderPluginDescriptorCatalog providerPlugins,
+    PromptTokenBounds? promptBounds = null)
 {
     internal async Task<ConversationContextEstimate?> EstimateAsync(
         Guid conversationId,
@@ -18,8 +19,15 @@ internal sealed class ConversationContextService(
             return null;
         }
 
-        var currentPromptTokens = await CountAsync(prepared,
-            await ProjectAsync(prepared, null, ownerUserId, conversationId, cancellationToken), cancellationToken);
+        // An open conversation asks after every tool result, mostly for the prompt its run has just counted.
+        var current = await ProjectAsync(prepared, null, ownerUserId, conversationId, cancellationToken);
+        var identity = PromptTokenBounds.Identity.From(prepared.Loaded.ScopeId, prepared.Loaded.Provider,
+            prepared.Loaded.ReasoningEffort, prepared.Loaded.ReplayPolicy);
+        if (promptBounds?.Counted(identity, prepared.Tools, current) is not { } currentPromptTokens)
+        {
+            currentPromptTokens = await CountAsync(prepared, current, cancellationToken);
+            promptBounds?.Record(identity, prepared.Tools, current, currentPromptTokens, beside: true);
+        }
         var promptTokens = candidateUserMessage is null
             ? currentPromptTokens
             : await CountAsync(prepared,
@@ -74,7 +82,8 @@ internal sealed class ConversationContextService(
         var effectiveTools = await ConversationToolCatalog.ResolveAsync(loaded.IsSubagent, configuration.GetConnectionString("Postgres")!,
             ownerUserId, conversationId, cancellationToken, resumeRunId, loaded.Delegates);
         var capability = ProviderResultContract.Validate(
-            await adapter!.GetMetadataAsync(loaded.Provider, cancellationToken)).Capability;
+            // The exact count that follows is the compatibility check, so no probe of its own.
+            await adapter!.GetOrchestrationMetadataAsync(loaded.Provider, cancellationToken)).Capability;
         if (capability.ContextMaximum is not int contextMaximum)
         {
             var providerLabel = providerPlugins.TryGet(loaded.Provider.Type, out var descriptor)

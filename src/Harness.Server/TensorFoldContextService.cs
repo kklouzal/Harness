@@ -62,7 +62,7 @@ internal sealed class TensorFoldContextService(
     internal async Task<ProviderMetadata> GetOrchestrationMetadataAsync(
         ProviderConfig provider, CancellationToken cancellationToken)
     {
-        // Both reads precede every exact count of a provider step, so they share one round trip. The catalog's
+        // Both reads precede a provider step's admission (ProviderMetadataCache), so they share one round trip. The catalog's
         // outcome (its failure, or the configured model's absence) keeps precedence over the health read's, as
         // when the reads were sequential.
         var modelsRead = SendAsync(provider, "v1/models", null, cancellationToken);
@@ -90,7 +90,8 @@ internal sealed class TensorFoldContextService(
     internal async Task<int> CountPromptTokensAsync(
         ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
         HarnessToolChoice toolChoice, IReadOnlyList<HarnessToolDefinition> tools,
-        CancellationToken cancellationToken, string? reasoningEffort = null, int? thinkingTokenBudget = null)
+        CancellationToken cancellationToken, string? reasoningEffort = null, int? thinkingTokenBudget = null,
+        Action<int>? servedContext = null)
     {
         if (thinkingTokenBudget is < -1) throw new ArgumentOutOfRangeException(nameof(thinkingTokenBudget));
         var profile = await thinkingDiscovery.ResolveProfileAsync(provider, cancellationToken);
@@ -106,7 +107,7 @@ internal sealed class TensorFoldContextService(
             }, tools: tools, thinkingControl: control,
             thinkingTokenBudget: thinkingTokenBudget, thinkingTokenBudgetFieldName: "thinking_budget",
             thinkingProfile: profile, providerType: provider.Type, omitTokenIds: true);
-        return await CountAsync(provider, payload, cancellationToken, messages.Any(message => message.HasMediaInput));
+        return await CountAsync(provider, payload, cancellationToken, messages.Any(message => message.HasMediaInput), servedContext);
     }
 
     internal async Task<int> CountPlainPromptTokensAsync(
@@ -172,8 +173,9 @@ internal sealed class TensorFoldContextService(
         return firstIndex >= 0 && lateIndex > firstIndex && toolIndex > lateIndex;
     }
 
+    // servedContext: told the context window this reply names, which can be newer than metadata read earlier.
     private async Task<int> CountAsync(ProviderConfig provider, byte[] payload,
-        CancellationToken cancellationToken, bool visualInput = false)
+        CancellationToken cancellationToken, bool visualInput = false, Action<int>? servedContext = null)
     {
         using var document = await SendAsync(provider, "v1/tokenize", payload, cancellationToken,
             promptMeasurement: true, visualInput: visualInput);
@@ -187,6 +189,7 @@ internal sealed class TensorFoldContextService(
             || !root.TryGetProperty("count", out var count) || count.ValueKind != JsonValueKind.Number
             || !count.TryGetInt32(out var result) || result < 0)
             throw new ProviderContextDiagnosticException("TensorFold tokenize response has no valid non-negative integer count.");
+        servedContext?.Invoke(maximum);
         return result;
     }
 
