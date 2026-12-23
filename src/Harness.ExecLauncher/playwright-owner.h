@@ -200,6 +200,94 @@ static pid_t hpo_start(const char *workspace, char **arguments, int signals, int
     return child;
 }
 
+struct hpo_process { pid_t pid; pid_t parent; char state; int owned; };
+
+// Every live descendant of this owner, from one /proc pass. The kernel reparents
+// orphans to this subreaper, so the parent links always lead back to it.
+static int hpo_descendants(struct hpo_process *table, size_t capacity, size_t *found)
+{
+    DIR *directory = opendir("/proc");
+    if (directory == NULL) return -1;
+    size_t count = 0;
+    int failed = 0;
+    while (!failed) {
+        errno = 0;
+        struct dirent *entry = readdir(directory);
+        if (entry == NULL) { failed = errno != 0; break; }
+        char *end = NULL;
+        long value = strtol(entry->d_name, &end, 10);
+        if (end == entry->d_name || *end != '\0' || value <= 0 || value > INT32_MAX) continue;
+        struct hpo_process item = { .pid = (pid_t)value };
+        int inspected = process_info(item.pid, &item.parent, &item.state);
+        if (inspected == 0 || (inspected > 0 && item.state == 'Z')) continue;
+        if (inspected < 0 || count == capacity) { failed = 1; break; }
+        table[count++] = item;
+    }
+    closedir(directory);
+    if (failed) return -1;
+    pid_t owner = getpid();
+    size_t owned = 0;
+    for (int changed = 1; changed;) {
+        changed = 0;
+        for (size_t index = 0; index < count; index++) {
+            if (table[index].owned) continue;
+            int descends = table[index].parent == owner;
+            for (size_t parent = 0; !descends && parent < count; parent++)
+                descends = table[parent].owned && table[parent].pid == table[index].parent;
+            if (descends) { table[index].owned = 1; owned++; changed = 1; }
+        }
+    }
+    size_t kept = 0;
+    for (size_t index = 0; index < count; index++) if (table[index].owned) table[kept++] = table[index];
+    *found = owned;
+    return 0;
+}
+
+// The pinned handle is checked against the listed parent before delivery, so a
+// recycled PID outside this tree is never stopped.
+static int hpo_signal_descendant(const struct hpo_process *item, int signal_number)
+{
+    int process = (int)syscall(SYS_pidfd_open, item->pid, 0);
+    if (process < 0) return errno == ESRCH ? 0 : -1;
+    pid_t parent;
+    char state;
+    int inspected = process_info(item->pid, &parent, &state);
+    int result = inspected < 0 ? -1 : 0;
+    if (inspected > 0 && parent == item->parent
+        && syscall(SYS_pidfd_send_signal, process, signal_number, NULL, 0) != 0 && errno != ESRCH) result = -1;
+    close(process);
+    return result;
+}
+
+// Repeats until one pass finds the whole tree in the wanted state: a process may
+// fork between the listing and its own stop, and a stop is not immediate.
+static int hpo_set_paused(int paused)
+{
+    static struct hpo_process table[8192];
+    const struct timespec delay = { .tv_sec = 0, .tv_nsec = 5000000L };
+    for (int attempt = 0; attempt < 100; attempt++) {
+        size_t count = 0, pending = 0;
+        if (hpo_descendants(table, sizeof(table) / sizeof(table[0]), &count) != 0) return -1;
+        for (size_t index = 0; index < count; index++) {
+            if ((table[index].state == 'T') == paused) continue;
+            pending++;
+            if (hpo_signal_descendant(&table[index], paused ? SIGSTOP : SIGCONT) != 0) return -1;
+        }
+        if (pending == 0) return 0;
+        nanosleep(&delay, NULL);
+    }
+    return -1;
+}
+
+static int hpo_reply_paused(int paused)
+{
+    unsigned char reply[6];
+    reply[0] = HPO_PAUSED;
+    hpo_put32(reply + 1, 1);
+    reply[5] = (unsigned char)paused;
+    return hpo_write(reply, sizeof(reply));
+}
+
 static int hpo_settle_children(void)
 {
     const struct timespec delay = { .tv_sec = 0, .tv_nsec = SESSION_SHUTDOWN_DELAY_NANOSECONDS };
@@ -244,6 +332,7 @@ static int run_playwright_owner(const char *workspace, const char *session_argum
     int failed = hpo_write(hello, sizeof(hello)) != 0;
     int closing = failed;
     int action_unconfirmed = 0;
+    int paused = 0;
     while (!closing && !stop_requested) {
         if (child > 0) {
             siginfo_t observed = { 0 };
@@ -278,6 +367,18 @@ static int run_playwright_owner(const char *workspace, const char *session_argum
             if (received != (ssize_t)sizeof(header)) { failed = 1; break; }
             uint32_t length = hpo_u32(header + 1);
             if (header[0] == HPO_CLOSE && length == 0) break;
+            if (!maintenance && (header[0] == HPO_PAUSE || header[0] == HPO_RESUME) && length == 0) {
+                if (header[0] == HPO_PAUSE && !paused && child < 0 && !action_unconfirmed) {
+                    paused = hpo_set_paused(1) == 0;
+                    // A partly stopped tree is no usable state: let all of it run.
+                    if (!paused && hpo_set_paused(0) != 0) { failed = 1; break; }
+                } else if (header[0] == HPO_RESUME && paused) {
+                    if (hpo_set_paused(0) != 0) { failed = 1; break; }
+                    paused = 0;
+                }
+                if (hpo_reply_paused(paused) != 0) { failed = 1; break; }
+                continue;
+            }
             if (!maintenance && header[0] == HPO_INSPECT && length == 20 && child < 0) {
                 if (read_exact(STDIN_FILENO, payload, length) != (ssize_t)length) { failed = 1; break; }
                 uint64_t inspected_id = hpo_u64(payload);
@@ -296,6 +397,10 @@ static int run_playwright_owner(const char *workspace, const char *session_argum
                 || read_exact(STDIN_FILENO, payload, length) != (ssize_t)length
                 || hpo_decode(payload, length, previous_id, session_argument, &id, arguments) != 0) { failed = 1; break; }
             if (maintenance && (arguments[4] != NULL || strcmp(arguments[3], "close") != 0)) { failed = 1; break; }
+            if (paused) {
+                if (hpo_set_paused(0) != 0) { failed = 1; break; }
+                paused = 0;
+            }
             previous_id = id;
             output_length = diagnostics_length = 0;
             output_overflow = diagnostics_overflow = 0;
@@ -311,6 +416,8 @@ static int run_playwright_owner(const char *workspace, const char *session_argum
             while (read(signals, &notification, sizeof(notification)) == (ssize_t)sizeof(notification)) { }
         }
     }
+    // A stopped process would leave its SIGTERM pending until it is killed.
+    if (paused) (void)hpo_set_paused(0);
     // Only this owner can acknowledge its complete tree, including detached
     // daemons/Chromium and children adopted after an earlier CLI process exited.
     int settled = hpo_settle_children();

@@ -13,12 +13,14 @@ static DIR *fixture_opendir(const char *path);
 #undef opendir
 #undef execv
 
-static int fail_first_process_scan;
+static volatile sig_atomic_t fail_next_process_scan;
+
+static void fail_next_scan(int signal_number) { (void)signal_number; fail_next_process_scan = 1; }
 
 static DIR *fixture_opendir(const char *path)
 {
-    if (fail_first_process_scan && strcmp(path, "/proc") == 0) {
-        fail_first_process_scan = 0;
+    if (fail_next_process_scan && strcmp(path, "/proc") == 0) {
+        fail_next_process_scan = 0;
         errno = EIO;
         return NULL;
     }
@@ -92,6 +94,22 @@ static int inspect_owner(int input, int output, uint64_t id, pid_t process, uint
         || hpo_u64(reply + 5) != id || reply[13] != expected;
 }
 
+static int set_paused(int input, int output, unsigned char kind, unsigned char expected)
+{
+    unsigned char frame[5] = { kind, 0, 0, 0, 0 };
+    if (write_all(input, frame, sizeof(frame)) != 0) return 1;
+    unsigned char reply[6];
+    return read_exact(output, reply, sizeof(reply)) != (ssize_t)sizeof(reply)
+        || reply[0] != HPO_PAUSED || hpo_u32(reply + 1) != 1 || reply[5] != expected;
+}
+
+static int is_stopped(pid_t process)
+{
+    pid_t parent;
+    char state = '?';
+    return process_info(process, &parent, &state) == 1 && state == 'T';
+}
+
 static pid_t read_marker(const char *workspace, const char *name)
 {
     char path[4096];
@@ -109,7 +127,7 @@ static pid_t read_marker(const char *workspace, const char *name)
     return -1;
 }
 
-static int check_owner(const char *directory, const char *workspace)
+static int check_owner(const char *directory, const char *workspace, int close_paused)
 {
     char proof_path[4096];
     if (snprintf(proof_path, sizeof(proof_path), "%s/browser-proof", directory) >= (int)sizeof(proof_path)) return 1;
@@ -125,11 +143,9 @@ static int check_owner(const char *directory, const char *workspace)
         proof_fd = proof;
         proof_owner = getpid();
         if (chdir(workspace) != 0) _exit(90);
-        // A transient error must leave the supervisor in charge until it can
-        // positively reap both the detached daemon and its nested child.
-        fail_first_process_scan = 1;
+        signal(SIGUSR1, fail_next_scan);
         int result = run_playwright_owner(workspace, "-s=fixture", 0);
-        _exit(fail_first_process_scan ? 91 : result);
+        _exit(fail_next_process_scan ? 91 : result);
     }
     close(input[0]); close(output[1]);
     int failed = 0;
@@ -151,15 +167,37 @@ static int check_owner(const char *directory, const char *workspace)
     failed |= inspect_owner(input[1], output[0], 3, daemon, daemon_start + 1, HPO_FOREIGN);
     failed |= inspect_owner(input[1], output[0], 4, getpid(), caller_start, HPO_FOREIGN);
     failed |= send_command(input[1], 5, "reply") != 0 || read_reply(output[0], 5, 0, 1);
-    failed |= send_command(input[1], 6, "overflow") != 0 || read_reply(output[0], 6, 1, 1);
-    failed |= send_command(input[1], 7, "unexpected") != 0 || read_reply(output[0], 7, 0, 0);
-    // JSON-looking output plus ordinary exit0 is no terminal program receipt.
-    // The daemon remains alive, but a new action must not be dispatched.
-    if (daemon > 0) failed |= kill(daemon, 0) != 0;
-    failed |= send_command(input[1], 8, "reply") != 0;
+    // A pause stops the detached daemon and its child in a session of its own.
+    failed |= set_paused(input[1], output[0], HPO_PAUSE, 1) || !is_stopped(daemon) || !is_stopped(descendant);
+    failed |= set_paused(input[1], output[0], HPO_RESUME, 0) || is_stopped(daemon) || is_stopped(descendant);
+    // A tree that cannot be stopped as a whole keeps running.
+    failed |= kill(owner, SIGUSR1) != 0 || set_paused(input[1], output[0], HPO_PAUSE, 0)
+        || is_stopped(daemon) || is_stopped(descendant);
+    // An action never meets a stopped browser: it continues the tree first.
+    failed |= set_paused(input[1], output[0], HPO_PAUSE, 1);
+    failed |= inspect_owner(input[1], output[0], 6, daemon, daemon_start, HPO_OWNED) || !is_stopped(daemon);
+    failed |= send_command(input[1], 7, "overflow") != 0 || read_reply(output[0], 7, 1, 1);
+    failed |= is_stopped(daemon) || is_stopped(descendant);
+    if (close_paused) failed |= set_paused(input[1], output[0], HPO_PAUSE, 1);
+    else {
+        failed |= send_command(input[1], 8, "unexpected") != 0 || read_reply(output[0], 8, 0, 0);
+        // JSON-looking output plus ordinary exit0 is no terminal program receipt.
+        // The daemon remains alive, but a new action must not be dispatched.
+        if (daemon > 0) failed |= kill(daemon, 0) != 0;
+        failed |= set_paused(input[1], output[0], HPO_PAUSE, 0) || is_stopped(daemon);
+        failed |= send_command(input[1], 9, "reply") != 0;
+        // A transient error must leave the supervisor in charge until it can
+        // positively reap both the detached daemon and its nested child.
+        failed |= kill(owner, SIGUSR1) != 0;
+    }
+    struct timespec closing, closed;
+    failed |= clock_gettime(CLOCK_MONOTONIC, &closing) != 0;
     close(input[1]); // Exact owned-control EOF is shutdown, not PID-based signaling.
     int status;
-    failed |= waitpid(owner, &status, 0) != owner || !WIFEXITED(status) || WEXITSTATUS(status) != 125;
+    failed |= waitpid(owner, &status, 0) != owner || !WIFEXITED(status)
+        || WEXITSTATUS(status) != (close_paused ? 0 : 125);
+    // Continued first, a paused tree ends on SIGTERM instead of waiting for the later SIGKILL.
+    failed |= clock_gettime(CLOCK_MONOTONIC, &closed) != 0 || (close_paused && closed.tv_sec - closing.tv_sec > 1);
     unsigned char settled = 0;
     failed |= pread(proof, &settled, 1, 0) != 1 || settled != 1;
     if (daemon > 0) { errno = 0; failed |= kill(daemon, 0) != -1 || errno != ESRCH; }
@@ -212,5 +250,5 @@ int main(int argc, char **argv)
 {
     if (argc != 3) return 1;
     alarm(20);
-    return check_clone_reap_authority() || check_owner(argv[1], argv[2]);
+    return check_clone_reap_authority() || check_owner(argv[1], argv[2], 0) || check_owner(argv[1], argv[2], 1);
 }

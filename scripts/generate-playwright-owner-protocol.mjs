@@ -5,7 +5,7 @@ const source = new URL('../src/Harness.ExecLauncher/playwright-owner-protocol.h'
 const target = new URL('../src/Harness.Server/PlaywrightOwnerProtocol.g.cs', import.meta.url);
 assert.ok(process.argv.slice(2).every(value => value === '--check'), 'Only --check is supported');
 const definitions = [...(await readFile(source, 'utf8')).matchAll(/^#define HPO_([A-Z_]+) ([0-9]+|"[A-Za-z-]+")$/gm)];
-assert.equal(definitions.length, 19, 'Protocol definition changed; review every wire field and consumer');
+assert.equal(definitions.length, 22, 'Protocol definition changed; review every wire field and consumer');
 const fields = definitions.map(([, name, value]) => {
   const managedName = name.toLowerCase().split('_').map(part => part[0].toUpperCase() + part.slice(1)).join('');
   if (value.startsWith('"')) return `    internal const string ${managedName} = ${value};`;

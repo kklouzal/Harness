@@ -12,6 +12,9 @@ internal static partial class PlaywrightPageTool
     internal const int MaxPatternLength = 4_096;
     internal const int MaxSessionLength = 32;
     internal const int DefaultIdleMinutes = 30;
+    /// <summary>A subagent works through one task without waiting for a person, and its browser counts against the few
+    /// its owner may have open at once.</summary>
+    internal const int SubagentIdleMinutes = 10;
     internal const int MaximumIdleMinutes = 120;
     internal const int MaxPathLength = 4_096;
     internal const int MaximumPaths = 8;
@@ -115,7 +118,7 @@ internal static partial class PlaywrightPageTool
         level = new { type = "string", @enum = ConsoleLevels, description = "console: min level." },
         state = new { type = "string", @enum = NetworkStates },
         mobile = new { type = "boolean", @default = false, description = "open: generic mobile emulation." },
-        idle_minutes = new { type = "integer", minimum = 1, maximum = MaximumIdleMinutes, @default = DefaultIdleMinutes, description = "open/state_load idle minutes." },
+        idle_minutes = new { type = "integer", minimum = 1, maximum = MaximumIdleMinutes, @default = DefaultIdleMinutes, description = "open/state_load idle minutes; a subagent's default is 10." },
         submit = new { type = "boolean", @default = false, description = "fill/type: submit text." },
         full_page = new { type = "boolean", @default = false, description = "screenshot: whole page." },
         high_resolution = new { type = "boolean", @default = false, description = "screenshot: high resolution." },

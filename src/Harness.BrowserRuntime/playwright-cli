@@ -20,7 +20,18 @@ export PLAYWRIGHT_MCP_BROWSER="${PLAYWRIGHT_MCP_BROWSER:-chromium}"
 # container profile. The outer non-root container and Landlock sandbox remain
 # the execution boundary.
 export PLAYWRIGHT_MCP_SANDBOX="${PLAYWRIGHT_MCP_SANDBOX:-false}"
+# Written by write-cli-config.cjs. A workspace's own .playwright/cli.config.json or --config takes its place.
+export PLAYWRIGHT_MCP_CONFIG="${PLAYWRIGHT_MCP_CONFIG:-/opt/harness-browser/cli.config.json}"
+# Every open session keeps a Node daemon; a small young generation saves about 25 MB (40 MB after large snapshots)
+# of it for a few milliseconds of CPU per action. A caller's own option comes later and wins.
+export NODE_OPTIONS="--max-semi-space-size=1${NODE_OPTIONS:+ $NODE_OPTIONS}"
 if [ "${HARNESS_PLAYWRIGHT_OWNED_CLI:-}" = "1" ]; then
     exec /usr/local/bin/node /opt/harness-browser/owned-cli-client.cjs "$@"
 fi
+# Harness pauses browsers that nobody uses. This process keeps its ID when it becomes the CLI, and the marker tells
+# Harness to keep the agent's browsers running until it ends (PlaywrightDirectUse).
+for marker in "$harness_workspace"/.playwright/direct-*; do
+    [ -e "/proc/${marker##*-}" ] || rm -f -- "$marker"
+done
+true > "$harness_workspace/.playwright/direct-$$"
 exec /usr/local/bin/node /opt/harness-browser/node_modules/@playwright/cli/playwright-cli.js "$@"
