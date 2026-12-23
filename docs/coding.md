@@ -99,7 +99,7 @@ A call names only what changes; without arguments it reads the whole ledger. An 
 
 An open part is **ready**, **waiting** (for the parts in `after`), **working**, **unmerged** (ended, its branch not merged) or **ended** (for the lead to check). These states are computed from the team at every reading and are not stored, so they cannot go stale.
 
-**Where the lead reads it.** The status block at the start of a turn shows the ledger, and a compaction during the turn writes it anew. It takes at most 4,000 characters: of a large ledger the details of closed and waiting parts are left out first, then those of all parts, and at last only the ids are left, by state. Reports of subagents end with one line on what is ready, unmerged, waiting and blocked. The tool's own result is that line too.
+**Where the lead reads it.** The status block at the start of a turn shows the ledger, and a compaction during the turn writes it anew. Closed parts are listed by id only. It takes at most 4,000 characters: of a large ledger the title, `done_when` and note of waiting parts are left out first, then those of all parts, and at last only the ids are left, by state. Once every part is closed, one short note with the start of the goal takes its place. Reports of subagents end with one line on what is ready, unmerged, waiting and blocked. The tool's own result is that line too.
 
 **Sent on.** A lead that ends its turn with a final reply while parts could go on and nobody works on them gets a follow-up event (`[Harness task ledger]`) that names these parts and starts its next turn, as a subagent's report does. It is not sent:
 

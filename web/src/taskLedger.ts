@@ -115,7 +115,9 @@ export function taskLedgerContinuationText({ continuations, maximumContinuations
   Pick<TaskLedger, 'continuations' | 'maximumContinuations'>): string | null {
   if (continuations === 0) return null
   const sent = `Harness sent the agent back to work ${continuations === 1 ? 'once' : `${continuations} times in a row`}`
-  // A limit lowered since, or set to never, says nothing about the times already counted.
+  // Set to never since: neither a finished part nor a message brings it back.
+  if (maximumContinuations === 0) return `${sent}.`
+  // A limit lowered since says nothing about the times already counted.
   if (maximumContinuations < continuations) return `${sent}. It will not do so again until a part is finished or you write.`
   const limited = `${sent}, of at most ${maximumContinuations}${continuations === 1 && maximumContinuations > 1 ? ' times in a row' : ''}.`
   return continuations < maximumContinuations ? limited : `${limited} It will not do so again until a part is finished or you write.`

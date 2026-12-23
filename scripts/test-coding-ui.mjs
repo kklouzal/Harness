@@ -4050,6 +4050,13 @@ try {
       assert.deepEqual(line.slice(0, 2), ['1 of 7 done', '1 needs you'], 'what the user must decide is never cut off')
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
       await shot(`task-ledger-${size}-${theme}-closed`)
+      const column = await page.locator('.workspace-content').evaluate(element => {
+        element.scrollTop = element.scrollHeight
+        const cut = element.querySelector('.subagent-list').getBoundingClientRect().bottom - element.getBoundingClientRect().bottom
+        element.scrollTop = 0
+        return { cut, scrolls: getComputedStyle(element).overflowY, transcript: element.querySelector('.messages').getBoundingClientRect().height }
+      })
+      assert.ok(column.transcript >= 80 && column.scrolls === 'auto' && column.cut <= 0, `the transcript keeps a strip and the subagents can be reached: ${JSON.stringify(column)}`)
       await summary.click()
       await partsOf(page).first().waitFor()
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
