@@ -95,6 +95,8 @@ Sign-in always starts from the owner's own empty or existing home. Nothing reads
 
 **Pressure notices.** A supported execution runtime samples its own cgroup while it runs. At a tool boundary, Harness may add a short `harness_execution_pressure` note to the provider-facing tool receipt. The notice describes the owner container's memory working set and quota throttling as a reading taken with that result, and suggests actions available through the conversation's tools. It carries no other conversation's job IDs or session names. Deferred requests count the projected input before sending, and native providers receive the notice with their tool callback. The stored tool receipt never contains it; the note is kept beside it ([below](#requests-start-with-what-was-sent)), at most eight per subject (memory, CPU) in one run and context window. A warning is advisory, as an in-flight allocation can exhaust the limit before the next tool boundary. Comparable CPU bandwidth periods diagnose quota throttling. They do not measure CPU utilization or impose new admission limits.
 
+**Storage limits.** The workspace PV's declared capacity is not a quota, and Harness claims no per-user hard disk limit: an owner's shell writes are bounded only by the shared filesystem. A nested remote share or the native-state root has no bound from it either. Project quotas would need configuring and testing on the backing filesystem first. Encryption at rest and a per-Pod process limit are likewise not provided.
+
 ### Requests start with what was sent
 
 A provider reuses its cached prompt only up to the first difference, so each request of a run starts with exactly the messages and tools of the one before it, a retried or resumed request included. A note on a tool result (a pressure notice, or a lead's [reminder](coding.md#the-main-agent-leads)) therefore stays there once it was sent. It is recorded before that request (`tool_result_notes`, [`ToolResultNotes.cs`](../src/Harness.Server/ToolResultNotes.cs)) as a [frame](context.md#context_status) whose anchor is the tool call, and every rebuild of the context (a refresh, a checkpoint without a compaction, a restart, the conversation's next run) renders the same bytes. Like the other frames it belongs to the context window: a compaction, or another provider, model or effort, drops it, and a summarized tool pair has none.
@@ -110,8 +112,6 @@ What still changes messages that were already sent:
 | The tool list | An owner event during the run, such as a language pack installed, a node or SSH host added, or a channel bound or unbound | The tools come first in the prompt, so nothing is reused. |
 | A withdrawn skill | Its deletion, or its source's removal | Its guidance is no longer sent. |
 | A continued partial reply | A resumed run on a provider that can continue a reply | The partial is the last message of that one request; the next has the whole reply. |
-
-**Storage limits.** The workspace PV's declared capacity is not a quota, and Harness claims no per-user hard disk limit: an owner's shell writes are bounded only by the shared filesystem. A nested remote share or the native-state root has no bound from it either. Project quotas would need configuring and testing on the backing filesystem first. Encryption at rest and a per-Pod process limit are likewise not provided.
 
 ## Nodes
 
