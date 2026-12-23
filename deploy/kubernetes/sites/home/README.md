@@ -325,6 +325,8 @@ This site moved off the Harness-managed Ingress on 2026-11-04, and the Ingress m
 
 The nodes pull the images from the registry without a pull secret. Pull them before stopping the server, so the outage does not include the download: the server, `exec-runtime`, `native-worker` and storage-helper images on `k8s-wk-01`, the server image on the rotator's node, and the web image on every node that may run a web proxy. For an unpublished build, use the server Dockerfile’s default `final` stage for the server, its `exec-runtime` and `native-worker` targets for the two containers of an owner Pod, and `web/Dockerfile` for the web image; then save, copy, and import the images with `ctr -n k8s.io images import`, and verify the imports on every eligible node. Exact transfer commands depend on operator access and are intentionally not automated here.
 
+An owner Pod of the previous release keeps its images: the new server adopts it when both releases speak the same protocol versions, and the owner moves to the new images only after it has stopped for idleness. To move at once, while nothing runs in it, delete the Pod (`kubectl -n harness-execution delete pod <name>`); its open browsers and terminals end. The coordinator proves the end within a minute, and the next tool call starts a Pod with the new images.
+
 The 2026-10-18 storage cleanup
 removed 1,362 unused image references and six verified import archives,
 with an observed 245.94 GiB increase in available space across the three nodes.
@@ -477,6 +479,8 @@ Verify schema 52, both application images, channel admission and Chatter before 
 ## Release notes
 
 What each recent rollout applied.
+
+The 2026-12-22 rollout of `ed4d39d1198c` applied every image: the server and the execution runtime of this release share the browser limits, and the execution runtime pauses unused browsers. The schema version stays 59 and no migration runs; the server was stopped and a dump taken as a precaution. Each provider now runs as many turns at once as its server reports places for, at least `RunWorker:ConcurrencyPerProvider`. To go back, apply the previous image entries; no database restore is needed.
 
 The 2026-12-22 rollout of `0eda043f66aa` applied every image: the server, web and native worker of this release only work together. Schema version 59 removes the goal ledger's tables, columns and settings and adds `task_ledger_revisions` and two runtime settings; no other row changes. The server was stopped and a dump taken before it. A schema-58 image refuses a version-59 database: to go back, stop the server, restore that dump (later work is lost) and apply the previous image entries and manifests, which still have the `GoalLedger__*` variables.
 
