@@ -25,8 +25,8 @@ public sealed partial class SubagentStoreTests
         {
             await using var connection = await f.Open();
             var overlay = await CodingOverlay.LoadAsync(connection, null, conversation, run, f.Token);
-            Assert.Equal(overlay!.Lead, CodingOverlay.Block(overlay).Contains(CodingLead.Role, StringComparison.Ordinal));
-            Assert.Equal(overlay.Lead, await CodingLead.AppliesAsync(connection, null, f.Parent.OwnerUserId, conversation, run, f.Token));
+            Assert.Equal(overlay!.Lead, CodingOverlay.Block(overlay).Contains(CodingLead.RoleWithLedger, StringComparison.Ordinal));
+            Assert.Equal(overlay.Lead, (await CodingLead.ReadAsync(connection, null, f.Parent.OwnerUserId, conversation, run, f.Token)).Lead);
             return overlay.Lead;
         }
         Assert.True(await Leads(f.Parent.ConversationId, f.Parent.Id));
@@ -43,7 +43,7 @@ public sealed partial class SubagentStoreTests
     [PostgreSqlFact]
     public Task ALeadsTurnStartsWithItsRuleAndItsTeamAndReportsEndWithBoth() => WithWorktrees(async (f, rig) =>
     {
-        async Task<string?> Lines(bool lead = true) => (await SubagentStore.TeamStatusAsync(f.ConnectionString, f.Parent, lead, f.Token))?.Lines;
+        async Task<string?> Lines(bool lead = true) => (await SubagentStore.TeamStatusAsync(f.ConnectionString, f.Parent, lead, false, f.Token))?.Lines;
         Assert.Equal(CodingLead.TurnRule, await Lines());
         Assert.Null(await Lines(lead: false));
 

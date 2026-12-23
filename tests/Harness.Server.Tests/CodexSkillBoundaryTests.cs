@@ -10,12 +10,12 @@ public sealed partial class CodexAppServerClientTests
     [InlineData(false, true)]
     [InlineData(true, false)]
     [InlineData(true, true)]
-    public async Task SkillOnlyAndCombinedNoticesUseOneExistingSteerAfterTheRealToolReply(bool includeGoals, bool reject)
+    public async Task SkillOnlyAndCombinedNoticesUseOneExistingSteerAfterTheRealToolReply(bool combined, bool reject)
     {
         var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var settled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var skill = SkillBoundaryProjectionTests.Skill();
-        var body = (includeGoals ? "[Harness goal update] Keep verification pending.\n\n" : "") + SkillContextSession.Render(skill);
+        var body = (combined ? "[Harness runtime notice] Keep verification pending.\n\n" : "") + SkillContextSession.Render(skill);
         var calls = 0;
         var factory = RuntimeFactory(async process =>
         {
@@ -54,14 +54,14 @@ public sealed partial class CodexAppServerClientTests
             await process.ServerLifetime;
         });
         await using var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
-        var transport = new GoalGuidanceTransport((_, _) => { ready.TrySetResult(); return Task.CompletedTask; }, _ =>
+        var transport = new GuidanceTransport((_, _) => { ready.TrySetResult(); return Task.CompletedTask; }, _ =>
         {
             calls++;
-            return Task.FromResult<GoalGuidanceOffer?>(new(body, _ => Task.FromResult(true),
+            return Task.FromResult<GuidanceOffer?>(new(body, _ => Task.FromResult(true),
                 (accepted, _) => { settled.TrySetResult(accepted); return Task.CompletedTask; }));
         }, _ => throw new InvalidOperationException("No compaction was requested or reported."));
         var result = await runtime.ExecuteOrderedAsync(CodexAppServerLaunchOptions.Default, ClientInfo,
-            new CodexAppServerExecution("Task", GoalGuidance: transport),
+            new CodexAppServerExecution("Task", Guidance: transport),
             (_, _, _) => Task.FromResult(new CodexAppServerProtocol.DynamicToolCallResponse(
                 [CodexAppServerProtocol.DynamicToolCallOutputContentItem.FromText("Actual tool result")], true)),
             TimeSpan.FromSeconds(10), cancellationToken: TestContext.Current.CancellationToken);

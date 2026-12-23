@@ -80,10 +80,41 @@ In a coding conversation the main agent is the **lead**: it keeps the whole pict
 |---|---|
 | Always: the `[Harness coding mode]` block | Its role and working cycle: understand, split the work and hand out all independent parts at once (with `isolation: worktree` for parts that edit files at the same time), oversee, integrate and check, start the next part, finish only when the whole task is done and checked. A question or one small change it does itself. |
 | The start of a turn: the `[Harness context status]` block | The rule in one sentence, and its subagents by state (*Working*, *Ended, not merged*, *Finished*, *Failed or cancelled*; at most 32, those at work or with unmerged work first). A compaction during the turn writes it anew, so a long turn keeps a current view of its team. |
-| Subagent reports, at an idle or a working lead | After the reports: the same line about its subagents, any that wait for its reply, and to check the reported work, merge what is ready and start the next part. |
+| Subagent reports, at an idle or a working lead | After the reports: where its [task ledger](#the-task-ledger) stands, the same line about its subagents, any that wait for its reply, and to check the reported work, merge what is ready and start the next part. |
 | A long stretch of its own tool calls | After 25 calls since it last used `subagent` and since the last of its subagents stopped working: a `harness_lead_reminder` note on the latest tool result, then after 50 and 100 more calls, at most three in a turn. Like a [pressure note](execution.md#owner-pods) it is sent on one request and not stored. |
 
 The role belongs to the conversation's own agent. A subagent, shared or isolated, works on its own task, ordinary chats have no lead, and a channel binding whose tool switches turn `subagent` off has none either, because the role would ask for a tool the agent does not have. Native providers (Codex, Claude Code) receive no status block, and a report that steers their running turn comes without the closing lines; they read the role, the reminder and, in a turn that reports start, those lines. The subagent limits in Settings → Runtime apply unchanged.
+
+### The task ledger
+
+The lead keeps the parts of its task in a **task ledger** ([`TaskLedger.cs`](../src/Harness.Server/TaskLedger.cs), [`TaskLedgerStore.cs`](../src/Harness.Server/TaskLedgerStore.cs)), so a long task does not depend on what a summary of its history kept. No other model writes it: the lead writes what needs judgement, and Harness adds the facts it has anyway.
+
+| Written by the lead (`ledger` tool) | Added by Harness when the ledger is read |
+|---|---|
+| `goal`: the whole task and when it is done | Which subagents have a part and whether they work |
+| `parts`: `id`, `title`, `done_when`, `after` (parts it needs first), `note`; at most 40 | Whether an ended subagent's work is not merged |
+| `state`: `open`, `done`, `blocked` (only the user can help; the note says with what), `dropped` | Which open parts are ready, and which wait for others |
+
+A call names only what changes; without arguments it reads the whole ledger. An impossible change is refused with its reason and changes nothing. So is an untrue one: a part cannot become `done` while its subagent works on it or its branch is not merged (a parked branch of a retired subagent does not hold it up, because only the user can delete that one). `subagent create` and `send` name the part they are for with `part`; a new subagent whose title is that of an open part nobody has gets it without. When every part is closed, a new goal with new parts starts a new ledger.
+
+An open part is **ready**, **waiting** (for the parts in `after`), **working**, **unmerged** (ended, its branch not merged) or **ended** (for the lead to check). These states are computed from the team at every reading and are not stored, so they cannot go stale.
+
+**Where the lead reads it.** The status block at the start of a turn shows the ledger, and a compaction during the turn writes it anew. It takes at most 4,000 characters: of a large ledger the details of closed and waiting parts are left out first, then those of all parts, and at last only the ids are left, by state. Reports of subagents end with one line on what is ready, unmerged, waiting and blocked. The tool's own result is that line too.
+
+**Sent on.** A lead that ends its turn with a final reply while parts could go on and nobody works on them gets a follow-up event (`[Harness task ledger]`) that names these parts and starts its next turn, as a subagent's report does. It is not sent:
+
+- in Plan mode, after a question to the user, or when the turn failed, was stopped or was ended by a limit;
+- while a message of the user waits, a subagent works or has yet to report, a background command runs, a wait is open or another event is due, because that resumes the conversation anyway;
+- when the lead has not changed the ledger since the user's last message, so a question beside the task stays one;
+- after the set number of times in a row without progress (*Settings → Runtime → Task ledger*, default 3; 0 turns this off). One more part done, dropped or blocked is progress. After 50 times since the user's last message it ends in any case.
+
+Stop revokes a follow-up that has not started, and any later turn replaces it.
+
+**Rewind, fork and Clear context.** Each change is a revision that belongs to the tool call that made it (`task_ledger_revisions`). A rewind hides the call and takes the ledger back with it, and a redo restores both. A fork starts without a ledger. **Clear context** ends the ledger too, so the next task starts without the old one.
+
+**Who has it.** The lead only: not its subagents, not ordinary chats. *Settings → Runtime → Task ledger* turns it off for the instance from each conversation's next turn; the tool, its instructions and the `part` parameter are then absent, and stored ledgers are kept but not shown. A channel binding can switch the `ledger` tool off, and it goes with the `subagent` tool. Native providers (Codex, Claude Code) have the tool, the instructions, the line in a turn that reports start and the follow-up, but no status block; they read the ledger with the tool.
+
+The web shows the ledger above the transcript: one line with what is done and what needs attention, which opens to the goal and the parts ([snapshot field `taskLedger`](api.md#the-task-ledger)).
 
 ## Plan mode
 

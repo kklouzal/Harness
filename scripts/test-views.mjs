@@ -117,7 +117,7 @@ const providerId = '22222222-2222-4222-8222-222222222222'
 const provider = { id: providerId, name: 'Fixture provider', type: 'fixture', baseUrl: null, model: 'fixture-model', requestTimeoutSeconds: 60,
   enabled: true, displayOrder: 0, embeddingDimensions: null, configuration: {}, isDefaultChat: true, isDefaultCompaction: false,
   isDefaultMemoryCurator: false, isDefaultEmbedding: false, isDefaultSpeechToText: false, isDefaultTextToSpeech: false,
-  isDefaultImageGeneration: false, isDefaultGoalLedger: false, isDefaultSkillLearning: false }
+  isDefaultImageGeneration: false, isDefaultSkillLearning: false }
 const providerPlugin = { type: 'fixture', displayName: 'Fixture', capabilities: 0, capabilityNames: ['chat'], supportedPurposes: ['chat'], configurationFields: [] }
 const catalog = { providerId, providerType: 'fixture', availability: 'available', error: null, models: [{ id: 'fixture-model', name: null,
   displayName: 'Fixture model', description: null, contextMaximum: 8192, supportedReasoningEfforts: null, defaultReasoningEffort: null,
@@ -1383,7 +1383,7 @@ try {
   runs: [{ id: cronRunId, ownerUserId: 'fixture-user', conversationId: cronConversation, status: 'succeeded', createdAt: '2026-10-01T16:00:00Z',
     startedAt: '2026-10-01T16:00:02Z', completedAt: '2026-10-01T16:03:00Z', error: null, promptTokens: null, completionTokens: null, totalTokens: null,
     cachedPromptTokens: null, cacheWritePromptTokens: null, providerId, providerName: 'Fixture provider', providerModel: 'fixture-model', providerReasoningEffort: null }],
-  reasoningMessages: [], toolExecutions: [], execJobs: [], interactiveSessions: [], compactions: [], goalLedger: null, maintenanceFailures: [] }
+  reasoningMessages: [], toolExecutions: [], execJobs: [], interactiveSessions: [], compactions: [], taskLedger: null, maintenanceFailures: [] }
   // A run that ended by asking the user (ask_user): the job conversation's pending question, which only Run history shows.
   const cronQuestionTool = { id: '77777777-7777-4777-8777-777777777701', ownerUserId: 'fixture-user', agentId, conversationId: cronConversation, runId: cronRunId,
     sequence: 1, runSequence: 1, providerCallId: 'call-ask', providerTurnId: null, providerToolName: 'ask_user', command: 'ask_user', status: 'succeeded',

@@ -65,7 +65,6 @@ internal sealed record RunResponse(
     string ProviderName,
     string ProviderModel,
     string? ProviderReasoningEffort,
-    string? GoalLedgerError,
     // Why Harness ended the run early, beyond its status: "step_limit" or null.
     string? StopReason,
     // True for a turn Harness started itself (a timer, a background job's notice, a subagent's report: ConversationWakes),
@@ -74,11 +73,11 @@ internal sealed record RunResponse(
     // Set while the run is paused for its provider (docs/providers.md#provider-outages); omitted otherwise.
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] RunProviderWait? ProviderWait = null)
 {
-    /// <summary>The wake flag of the run row aliased <paramref name="alias"/>: column offset + 20 of every run reader.
+    /// <summary>The wake flag of the run row aliased <paramref name="alias"/>: column offset + 19 of every run reader.
     /// A wake turn is known by its request ID (ConversationWakes writes <c>wake:…</c>; ContextInjections reads the same).</summary>
     internal static string WakeSql(string alias) => $"COALESCE({alias}.request_id LIKE 'wake:%', FALSE)";
 
-    // The run's pause, as one JSON column read after the wake flag (column offset + 21) by the readers that show it.
+    // The run's pause, as one JSON column read after the wake flag (column offset + 20) by the readers that show it.
     internal const string ProviderWaitSql = """
         CASE WHEN runs.provider_wait_since IS NULL THEN NULL ELSE jsonb_build_object(
             'since', runs.provider_wait_since,
@@ -111,10 +110,9 @@ internal sealed record RunResponse(
         reader.GetString(offset + 16),
         reader.IsDBNull(offset + 17) ? null : reader.GetString(offset + 17),
         reader.IsDBNull(offset + 18) ? null : reader.GetString(offset + 18),
-        reader.IsDBNull(offset + 19) ? null : reader.GetString(offset + 19),
-        reader.GetBoolean(offset + 20),
-        reader.FieldCount > offset + 21 && !reader.IsDBNull(offset + 21)
-            ? ReadProviderWait(reader.GetString(offset + 21), settlement,
+        reader.GetBoolean(offset + 19),
+        reader.FieldCount > offset + 20 && !reader.IsDBNull(offset + 20)
+            ? ReadProviderWait(reader.GetString(offset + 20), settlement,
                 reader.GetGuid(offset + 1), reader.GetGuid(offset + 2), reader.GetGuid(offset)) : null);
 
     private static RunProviderWait? ReadProviderWait(string json, RunExecutionSettlement? settlement,

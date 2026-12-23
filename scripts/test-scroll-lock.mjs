@@ -103,7 +103,7 @@ const id = (prefix, n) => `${prefix}-0000-4000-8000-${String(n).padStart(12, '0'
 const at = (n, seconds) => new Date(Date.UTC(2026, 9, 1) + n * 60_000 + seconds * 1000).toISOString()
 const paragraph = 'The transcript records validated results with enough detail to compare the proposed change against its baseline.'
 const run = (conversationId, runId, n, status) => ({ id: runId, ownerUserId: owner, conversationId, status, createdAt: at(n, 0),
-  startedAt: at(n, 0), completedAt: status === 'running' ? null : at(n, 30), error: null, goalLedgerError: null, promptTokens: null,
+  startedAt: at(n, 0), completedAt: status === 'running' ? null : at(n, 30), error: null, promptTokens: null,
   completionTokens: null, totalTokens: null, cachedPromptTokens: null, cacheWritePromptTokens: null, providerMetrics: null,
   providerId: 'provider-a', providerName: 'Fixture provider', providerModel: 'fixture-model', providerReasoningEffort: null })
 const tool = (conversationId, runId, toolId, n, k, sequence) => ({ id: toolId, ownerUserId: owner, agentId, conversationId, runId, sequence: k,
@@ -128,7 +128,7 @@ const snapshot = (data) => {
   const complete = data.messages.length <= 50 && data.runs.length <= 100 && data.tools.length <= 100
   return { conversationId: data.conversationId, agentId, messages: data.messages.slice(-50), runs: data.runs.slice(-100),
     reasoningMessages: data.reasoning, toolExecutions: data.tools.slice(-100).map(toolRow), execJobs: [], interactiveSessions: [],
-    compactions: [], goalLedger: null, coverage: { messagesComplete: complete, reasoningComplete: true, runsComplete: complete,
+    compactions: [], taskLedger: null, coverage: { messagesComplete: complete, reasoningComplete: true, runsComplete: complete,
       toolsComplete: complete, compactionsComplete: true, historyComplete: complete } }
 }
 // The server's history windows over whole runs (FeatureEndpoints.HistoryWindow): the newest runs holding at most 200 items,
@@ -155,12 +155,12 @@ function historyRoute(data, tail, url) {
 }
 const settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600,
   interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000,
-  goalLedgerMaxTokens: 16384, goalLedgerMode: 'disabled', goalLedgerEnableThinking: false, compactionEnableThinking: false,
-  goalLedgerPromptCaching: true, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
+  compactionEnableThinking: false,
+  taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
 const provider = { id: 'provider-a', name: 'Fixture provider', type: 'tensorfold', baseUrl: 'http://fixture/v1', model: 'fixture-model',
   requestTimeoutSeconds: 60, enabled: true, displayOrder: 0, embeddingDimensions: null, configuration: { baseUrl: 'http://fixture/v1' },
   isDefaultChat: true, isDefaultCompaction: false, isDefaultMemoryCurator: false, isDefaultEmbedding: false,
-  isDefaultSpeechToText: false, isDefaultTextToSpeech: false, isDefaultImageGeneration: false, isDefaultGoalLedger: false,
+  isDefaultSpeechToText: false, isDefaultTextToSpeech: false, isDefaultImageGeneration: false,
   isDefaultSkillLearning: false, credential: { configured: false, kind: 'none', username: null } }
 
 // Fetch-based event streams become fake sources the script drives.

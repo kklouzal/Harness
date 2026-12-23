@@ -14,7 +14,7 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
     private readonly ConcurrentDictionary<ConversationKey, Hub> _hubs = new();
     private readonly object _hubLifecycleGate = new();
     private readonly Action? _beforeIdleHubRemoval;
-    private readonly DurableConversationChangeSignals? _changes;
+    private readonly MemoryIndexWakeSignal? _indexWake;
     private int _disposed;
 
     /// <summary>The voice side's view of running replies (ChannelVoiceLiveReplies); calls are cheap and never block.</summary>
@@ -24,9 +24,9 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
     {
     }
 
-    public AssistantDeltaBroadcaster(DurableConversationChangeSignals changes)
+    public AssistantDeltaBroadcaster(MemoryIndexWakeSignal indexWake)
     {
-        _changes = changes;
+        _indexWake = indexWake;
     }
 
     internal AssistantDeltaBroadcaster(Action beforeIdleHubRemoval)
@@ -113,11 +113,12 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
         }
     }
 
-    // Callers notify after their commit, so a stream that reloads sees the change; the background workers woken here
-    // read it the same way.
+    // Callers notify after their commit, so a stream that reloads sees the change; the memory index worker woken here
+    // reads it the same way. That worker serves a signal no sooner than its former poll interval after its last idle pass
+    // (CoalescingWakeSignal.WaitIdleAsync), so a busy conversation costs it no more than polling did.
     internal void NotifyDurableStateChanged(Guid ownerUserId, Guid conversationId, Guid? toolExecutionId = null)
     {
-        _changes?.Signal();
+        _indexWake?.Signal();
         if (_hubs.TryGetValue(new(ownerUserId, conversationId), out var hub))
             hub.NotifyDurableStateChanged(toolExecutionId);
         SpeechTap?.Changed(ownerUserId, conversationId);
@@ -767,20 +768,4 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
     }
 
     internal readonly record struct ConversationKey(Guid OwnerUserId, Guid ConversationId);
-}
-
-/// <summary>
-/// Wakes the background workers whose work derives from conversations' durable state: goal evidence (messages, tool
-/// rows, run terminal transitions) and memory index jobs (messages and their attachments, which triggers enqueue).
-/// Every such change is announced through <see cref="AssistantDeltaBroadcaster.NotifyDurableStateChanged"/> after its
-/// commit, which raises these. The workers serve a signal no sooner than their former poll interval after their last
-/// idle pass (CoalescingWakeSignal.WaitIdleAsync), so a busy conversation costs them no more than polling did.
-/// </summary>
-internal sealed class DurableConversationChangeSignals(GoalLedgerWakeSignal goals, MemoryIndexWakeSignal index)
-{
-    internal void Signal()
-    {
-        goals.Signal();
-        index.Signal();
-    }
 }

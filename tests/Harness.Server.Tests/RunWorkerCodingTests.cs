@@ -129,7 +129,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 using (var first = JsonDocument.Parse(bodies[0]))
                 {
                     var messages = first.RootElement.GetProperty("messages").EnumerateArray().Select(message => message.GetProperty("content").ToString()).ToArray();
-                    Assert.Contains(CodingLead.Role.ReplaceLineEndings("\n"), messages[0], StringComparison.Ordinal);
+                    Assert.Contains(CodingLead.RoleWithLedger.ReplaceLineEndings("\n"), messages[0], StringComparison.Ordinal);
                     Assert.Contains(messages, content => content.Contains(CodingLead.TurnRule, StringComparison.Ordinal));
                 }
                 Assert.Equal([false, false, true, false], bodies.Select(body => body.Contains(CodingLead.ReminderKey, StringComparison.Ordinal)));

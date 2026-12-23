@@ -5,7 +5,7 @@ import { decodeClientBootstrap } from './clientBootstrap.ts'
 
 const valid = {
   instanceId: '99999999-0000-4000-8000-000000000000',
-  contextSettings: { revision: 3, goalLedgerMode: 'disabled' },
+  contextSettings: { revision: 3 },
   languagePacks: [{ id: 'rust', language: 'Rust' }],
   https: {
     hostname: 'harness.example', httpsUrl: 'https://harness.example/', roots: [{ generation: 1, sha256: 'aa' }],
@@ -24,7 +24,7 @@ test('the safe projection decodes, with or without HTTPS facts', () => {
 
 test('anything else in the projection is refused rather than guessed', () => {
   for (const change of [
-    { instanceId: 'x' }, { contextSettings: { revision: -1, goalLedgerMode: 'disabled' } }, { contextSettings: { revision: 1, goalLedgerMode: 'other' } },
+    { instanceId: 'x' }, { contextSettings: { revision: -1 } }, { contextSettings: null },
     { languagePacks: [{ id: 'x' }] }, { devices: { registered: 1 } },
     { https: { ...valid.https, trust: { ...valid.https.trust, phase: 'unknown' } } }, { https: { ...valid.https, roots: [{ generation: 'a', sha256: 'b' }] } },
   ]) assert.throws(() => decodeClientBootstrap({ ...valid, ...change }), /invalid start-up/, JSON.stringify(change))

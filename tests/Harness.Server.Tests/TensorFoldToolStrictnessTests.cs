@@ -128,8 +128,8 @@ public sealed class TensorFoldToolStrictnessTests
     [Fact]
     public void PrivateSubmissionFunctionsAndJsonCompletionsStillRequireEnforcement()
     {
-        HarnessFunctionDefinition[] functions = [PersistentGoalLedgerContract.SubmissionFunction, GoalProgressSummary.Function,
-            SkillLearningContract.DiscoveryFunction, SkillLearningWorker.DistillationFunction, SkillLearningContract.ReviewFunction];
+        HarnessFunctionDefinition[] functions = [SkillLearningContract.DiscoveryFunction, SkillLearningWorker.DistillationFunction,
+            SkillLearningContract.ReviewFunction, SkillUsageReview.Function];
         foreach (var function in functions)
         {
             using var payload = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializePlainChatRequest("model",

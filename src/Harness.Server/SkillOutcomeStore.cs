@@ -2,7 +2,7 @@ using System.Text.Json;
 using Npgsql;
 using NpgsqlTypes;
 
-/// <summary>How a skill reached a run (docs/goals-and-skills.md "Delivery timing").</summary>
+/// <summary>How a skill reached a run (docs/skills.md "Delivery timing").</summary>
 internal enum SkillTrigger { Task, JustInTime, Attached, Lookup }
 
 /// <summary>Deterministic triage of one use (design revision 4): clean → a success record; learnable → one batched

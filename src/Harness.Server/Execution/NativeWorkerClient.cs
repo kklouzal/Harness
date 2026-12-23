@@ -6,7 +6,7 @@ using System.Text.Json;
 /// <summary>The authenticated, typed bridge to one generation's native-provider worker over its Unix socket.</summary>
 internal sealed class NativeWorkerClient : INativeWorkerClient, IDisposable
 {
-    internal const int ProtocolVersion = 3;
+    internal const int ProtocolVersion = 4;
     private readonly HttpClient _client;
     private readonly string _tokenPath;
     private string? _token;
@@ -264,7 +264,7 @@ internal sealed class NativeTurnPump
     private readonly HashSet<string> _seenStarts = new(StringComparer.Ordinal);
     private readonly HashSet<string> _seenCalls = new(StringComparer.Ordinal);
     private readonly Dictionary<long, CancellationTokenSource> _running = [];
-    private readonly Dictionary<Guid, GoalGuidanceOffer> _offers = [];
+    private readonly Dictionary<Guid, GuidanceOffer> _offers = [];
     private readonly Dictionary<Guid, RunSteeringInstruction> _steered = [];
     private readonly List<Task> _callbacks = [];
     // What the worker streamed since the server last accepted output: all a lost stream can still persist.
@@ -311,10 +311,9 @@ internal sealed class NativeTurnPump
                 Reasoning: _request.ReasoningDeltaCallback is not null,
                 Subagent: _request.SubagentActivityCallback is not null,
                 Output: _request.OutputCompletedCallback is not null,
-                Composition: _request.ToolCompositionCallback is not null,
                 Usage: _request.UsageUpdatedCallback is not null,
                 Steering: _request.Steering is not null,
-                Goal: _request.GoalGuidance is not null),
+                Guidance: _request.Guidance is not null),
             _request.SamplingSeed);
         var bytes = JsonSerializer.SerializeToUtf8Bytes(start, NativeBridgeJson.Options);
         if (bytes.Length > NativeBridgeLimits.MaxTurnRequestBytes)
@@ -528,10 +527,6 @@ internal sealed class NativeTurnPump
                 var activity = frame.Subagent ?? throw Violation("A subagent frame named no activity.");
                 await EventAsync(() => subagent(activity));
                 break;
-            case NativeFrameTypes.Composition when _request.ToolCompositionCallback is { } composition:
-                var composing = frame.Flag ?? throw Violation("A composition frame had no value.");
-                await EventAsync(() => composition(composing));
-                break;
             case NativeFrameTypes.Usage when _request.UsageUpdatedCallback is { } usage:
                 ValidateUsage(frame.Usage);
                 await EventAsync(() => { usage(frame.Usage!); return ValueTask.CompletedTask; });
@@ -550,30 +545,30 @@ internal sealed class NativeTurnPump
             case NativeFrameTypes.Cancel:
                 CancelCallback(frame.Target ?? throw Violation("A cancel frame named no target."));
                 break;
-            case NativeFrameTypes.GoalStarted when _request.GoalGuidance is { } goal:
-                Dispatch(frame.Seq, async token => { await goal.Started(Text(frame), token); return new NativeTurnReply(frame.Seq); });
+            case NativeFrameTypes.GuidanceStarted when _request.Guidance is { } guidance:
+                Dispatch(frame.Seq, async token => { await guidance.Started(Text(frame), token); return new NativeTurnReply(frame.Seq); });
                 break;
-            case NativeFrameTypes.GoalPrepare when _request.GoalGuidance is { } goal:
+            case NativeFrameTypes.GuidancePrepare when _request.Guidance is { } guidance:
                 Dispatch(frame.Seq, async token =>
                 {
-                    if (await goal.Prepare(token) is not { } offer) return new NativeTurnReply(frame.Seq);
+                    if (await guidance.Prepare(token) is not { } offer) return new NativeTurnReply(frame.Seq);
                     var id = Guid.NewGuid();
                     lock (_offers) _offers.Add(id, offer);
                     return new NativeTurnReply(frame.Seq, OfferId: id, OfferContent: offer.Content);
                 });
                 break;
-            case NativeFrameTypes.GoalBeforeSend when _request.GoalGuidance is not null:
+            case NativeFrameTypes.GuidanceBeforeSend when _request.Guidance is not null:
                 var beforeSend = Offer(frame);
                 Dispatch(frame.Seq, async token => new NativeTurnReply(frame.Seq, Flag: await beforeSend.BeforeSend(token)));
                 break;
-            case NativeFrameTypes.GoalSettled when _request.GoalGuidance is not null:
+            case NativeFrameTypes.GuidanceSettled when _request.Guidance is not null:
                 var settled = Offer(frame);
-                var accepted = frame.Flag ?? throw Violation("A goal settlement had no outcome.");
+                var accepted = frame.Flag ?? throw Violation("A guidance settlement had no outcome.");
                 lock (_offers) _offers.Remove(frame.Id!.Value);
                 Dispatch(frame.Seq, async token => { await settled.Settled(accepted, token); return new NativeTurnReply(frame.Seq); });
                 break;
-            case NativeFrameTypes.GoalCompacted when _request.GoalGuidance is { } goal:
-                Dispatch(frame.Seq, async token => { await goal.Compacted(token); return new NativeTurnReply(frame.Seq); });
+            case NativeFrameTypes.GuidanceCompacted when _request.Guidance is { } guidance:
+                Dispatch(frame.Seq, async token => { await guidance.Compacted(token); return new NativeTurnReply(frame.Seq); });
                 break;
             case NativeFrameTypes.Steering when _request.Steering is not null:
                 RunSteeringInstruction? instruction;
@@ -589,11 +584,11 @@ internal sealed class NativeTurnPump
 
     private static string Text(NativeFrame frame) => frame.Text ?? "";
 
-    private GoalGuidanceOffer Offer(NativeFrame frame)
+    private GuidanceOffer Offer(NativeFrame frame)
     {
-        GoalGuidanceOffer? offer = null;
+        GuidanceOffer? offer = null;
         if (frame.Id is { } id) lock (_offers) _offers.TryGetValue(id, out offer);
-        return offer ?? throw Violation("A native worker named an unknown goal offer.");
+        return offer ?? throw Violation("A native worker named an unknown guidance offer.");
     }
 
     // A consumer's failure ends the turn with that failure as the cause, the way it would in-process.

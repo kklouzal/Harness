@@ -628,7 +628,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
   const sentQuestionIds = useMemo(() => question.sentId === null ? NO_IDS : new Set([question.sentId]), [question.sentId])
   const stop = subject.stop && activeRun ? { run: stopRun, busy: stopRequest?.runId === activeRun.id && stopRequest.error === null,
     error: stopRequest?.runId === activeRun.id ? stopRequest.error : null } : null
-  const providerActivity = providerActivityText({ activeRun, goalAnalysisActive: false, providerProgress,
+  const providerActivity = providerActivityText({ activeRun, providerProgress,
     otherActivityVisible: reasoningText !== null || assistantText !== null || visibleToolCallStarts.length > 0 || Boolean(pendingCompaction)
       || pausedRun !== null
       || Boolean(activeRun && toolExecutions.some(tool => tool.runId === activeRun.id && (tool.status === 'pending' || tool.status === 'running'))) })

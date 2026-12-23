@@ -9,7 +9,6 @@ public sealed partial class AccountingTupleSchemaPostgreSqlTests
 {
     private static readonly string[] CanonicalNames = [
         "runs_token_usage_check", "runs_provider_context_usage_check",
-        "conversation_goal_ledger_updates_usage_check", "conversation_goal_ledger_updates_provider_snapshot_check",
         "memory_consolidation_page_state_embedding_shape_check", "memory_consolidation_page_state_chunk_shape_check"];
 
     private static async Task RejectAsync(Fixture fixture, string sql, string constraint)
@@ -22,7 +21,7 @@ public sealed partial class AccountingTupleSchemaPostgreSqlTests
     private sealed class Fixture(
         string baseConnectionString, string schema, NpgsqlConnection connection,
         IConfiguration configuration, Guid owner, Guid agent, Guid conversation,
-        Guid run, Guid message, Guid page, Guid goal) : IAsyncDisposable
+        Guid run, Guid message, Guid page) : IAsyncDisposable
     {
         internal IConfiguration Configuration { get; } = configuration;
 
@@ -46,17 +45,12 @@ public sealed partial class AccountingTupleSchemaPostgreSqlTests
                 var owner = await TestDatabase.InitializeAsync(settings);
                 await connection.OpenAsync();
                 fixture = new(baseString, schema, connection, settings, owner.Id,
-                    Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+                    Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
                 await fixture.ExecuteAsync("""
                     INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Accounting','Policy');
                     INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Accounting');
                     INSERT INTO runs(id,owner_user_id,conversation_id,status,completed_at) VALUES(@run,@owner,@conversation,'succeeded',clock_timestamp());
                     INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(@message,@owner,@conversation,'user','Actual source query');
-                    INSERT INTO conversation_goal_ledger_updates(
-                        id,owner_user_id,conversation_id,revision,status,isolated,source_message_id,
-                        source_message_created_at,prompt_version,schema_version,started_at)
-                    SELECT @goal,@owner,@conversation,1,'pending',false,@message,created_at,1,1,clock_timestamp()
-                    FROM messages WHERE id=@message;
                     INSERT INTO agent_memory_wiki_pages(id,owner_user_id,agent_id,path,title,markdown)
                     VALUES(@page,@owner,@agent,'accounting','Accounting','Actual source page');
                     INSERT INTO memory_consolidation_page_state(
@@ -79,14 +73,13 @@ public sealed partial class AccountingTupleSchemaPostgreSqlTests
             }
         }
 
-        internal async Task WriteUsageAsync(string table, int mask)
+        internal async Task WriteRunUsageAsync(int mask)
         {
             await using var command = Command(
-                $"UPDATE {table} SET prompt_tokens=@prompt,completion_tokens=@completion,total_tokens=@total WHERE id=" + (table == "runs" ? "@run" : "@goal"));
-            var type = table == "runs" ? NpgsqlDbType.Bigint : NpgsqlDbType.Integer;
-            command.Parameters.Add("prompt", type).Value = (mask & 1) == 0 ? DBNull.Value : table == "runs" ? (object)1L : 1;
-            command.Parameters.Add("completion", type).Value = (mask & 2) == 0 ? DBNull.Value : table == "runs" ? (object)2L : 2;
-            command.Parameters.Add("total", type).Value = (mask & 4) == 0 ? DBNull.Value : table == "runs" ? (object)3L : 3;
+                "UPDATE runs SET prompt_tokens=@prompt,completion_tokens=@completion,total_tokens=@total WHERE id=@run");
+            command.Parameters.Add("prompt", NpgsqlDbType.Bigint).Value = (mask & 1) == 0 ? DBNull.Value : 1L;
+            command.Parameters.Add("completion", NpgsqlDbType.Bigint).Value = (mask & 2) == 0 ? DBNull.Value : 2L;
+            command.Parameters.Add("total", NpgsqlDbType.Bigint).Value = (mask & 4) == 0 ? DBNull.Value : 3L;
             await command.ExecuteNonQueryAsync();
         }
 
@@ -106,7 +99,7 @@ public sealed partial class AccountingTupleSchemaPostgreSqlTests
 
         internal async Task<Dictionary<string, uint>> ReadCanonicalOidsAsync()
         {
-            await using var command = Command("SELECT conname,oid FROM pg_constraint WHERE conrelid=ANY(ARRAY['runs'::regclass,'conversation_goal_ledger_updates'::regclass,'memory_consolidation_page_state'::regclass]) AND conname=ANY(@names)");
+            await using var command = Command("SELECT conname,oid FROM pg_constraint WHERE conrelid=ANY(ARRAY['runs'::regclass,'memory_consolidation_page_state'::regclass]) AND conname=ANY(@names)");
             command.Parameters.AddWithValue("names", CanonicalNames);
             var result = new Dictionary<string, uint>(StringComparer.Ordinal);
             await using var reader = await command.ExecuteReaderAsync();
@@ -132,7 +125,7 @@ public sealed partial class AccountingTupleSchemaPostgreSqlTests
         private NpgsqlCommand Command(string sql)
         {
             var command = new NpgsqlCommand(sql, connection);
-            foreach (var (name, value) in new[] { ("owner", owner), ("agent", agent), ("conversation", conversation), ("run", run), ("message", message), ("page", page), ("goal", goal) })
+            foreach (var (name, value) in new[] { ("owner", owner), ("agent", agent), ("conversation", conversation), ("run", run), ("message", message), ("page", page) })
                 command.Parameters.AddWithValue(name, value);
             return command;
         }
@@ -162,7 +155,7 @@ public sealed partial class AccountingTupleSchemaPostgreSqlTests
             for (var mask = 1; mask < 7; mask++)
             {
                 var failure = await Assert.ThrowsAsync<PostgresException>(() =>
-                    fixture.WriteUsageAsync("runs", mask));
+                    fixture.WriteRunUsageAsync(mask));
                 Assert.Equal(PostgresErrorCodes.CheckViolation, failure.SqlState);
                 Assert.Equal("runs_token_usage_check", failure.ConstraintName);
             }
@@ -181,41 +174,6 @@ public sealed partial class AccountingTupleSchemaPostgreSqlTests
             await fixture.ExecuteAsync("UPDATE runs SET provider_context_tokens=8193,provider_context_maximum_tokens=8192 WHERE id=@run");
             await fixture.ExecuteAsync("UPDATE runs SET provider_context_tokens=NULL,provider_context_maximum_tokens=NULL WHERE id=@run");
             Assert.True(await fixture.ScalarAsync<bool>("SELECT prompt_tokens IS NULL AND completion_tokens IS NULL AND total_tokens IS NULL AND provider_context_tokens IS NULL AND provider_context_maximum_tokens IS NULL FROM runs WHERE id=@run"));
-        }
-
-        [PostgreSqlFact]
-        public async Task DirectGoalWritesKeepUnknownDistinctFromCompleteKnownUsageAndProviderIdentity()
-        {
-            await using var fixture = await Fixture.CreateAsync();
-            for (var mask = 1; mask < 7; mask++)
-            {
-                var failure = await Assert.ThrowsAsync<PostgresException>(() =>
-                    fixture.WriteUsageAsync("conversation_goal_ledger_updates", mask));
-                Assert.Equal(PostgresErrorCodes.CheckViolation, failure.SqlState);
-                Assert.Equal("conversation_goal_ledger_updates_usage_check", failure.ConstraintName);
-            }
-            await fixture.ExecuteAsync("UPDATE conversation_goal_ledger_updates SET prompt_tokens=0,completion_tokens=0,total_tokens=0 WHERE id=@goal");
-            await fixture.ExecuteAsync("UPDATE conversation_goal_ledger_updates SET prompt_tokens=1,completion_tokens=2,total_tokens=3 WHERE id=@goal");
-            await RejectAsync(fixture, "UPDATE conversation_goal_ledger_updates SET total_tokens=4 WHERE id=@goal", "conversation_goal_ledger_updates_usage_check");
-            await fixture.ExecuteAsync("UPDATE conversation_goal_ledger_updates SET prompt_tokens=NULL,completion_tokens=NULL,total_tokens=NULL WHERE id=@goal");
-            await RejectAsync(fixture, """
-                UPDATE conversation_goal_ledger_updates SET provider_id=@run,provider_name='Known',
-                    provider_type='codex',provider_model='model',provider_request_timeout_seconds=NULL
-                WHERE id=@goal
-                """, "conversation_goal_ledger_updates_provider_snapshot_check");
-            await fixture.ExecuteAsync("""
-                UPDATE conversation_goal_ledger_updates SET provider_id=@run,provider_name='Known',
-                    provider_type='codex',provider_model='model',provider_request_timeout_seconds=30
-                WHERE id=@goal
-                """);
-            // Provider IDs in receipts are historical facts, not live-registry FKs;
-            // native non-HTTP providers deliberately have no base URL.
-            Assert.True(await fixture.ScalarAsync<bool>("SELECT provider_base_url IS NULL AND provider_request_timeout_seconds=30 FROM conversation_goal_ledger_updates WHERE id=@goal"));
-            await fixture.ExecuteAsync("""
-                UPDATE conversation_goal_ledger_updates SET provider_id=NULL,provider_name=NULL,
-                    provider_type=NULL,provider_model=NULL,provider_request_timeout_seconds=NULL
-                WHERE id=@goal
-                """);
         }
 
         [PostgreSqlFact]
@@ -276,8 +234,8 @@ public sealed partial class AccountingTupleSchemaPostgreSqlTests
             await RejectAsync(fixture, "UPDATE runs SET prompt_tokens=1,completion_tokens=NULL,total_tokens=NULL WHERE id=@run", "runs_token_usage_check");
             await RejectAsync(fixture, "UPDATE runs SET provider_context_tokens=1,provider_context_maximum_tokens=NULL WHERE id=@run", "runs_provider_context_usage_check");
             var first = await fixture.ReadCanonicalOidsAsync();
-            Assert.Equal(6, first.Count);
-            Assert.True(await fixture.ScalarAsync<bool>("SELECT bool_and(convalidated) FROM pg_constraint WHERE conrelid=ANY(ARRAY['runs'::regclass,'conversation_goal_ledger_updates'::regclass,'memory_consolidation_page_state'::regclass]) AND conname=ANY(@names)", ("names", CanonicalNames)));
+            Assert.Equal(4, first.Count);
+            Assert.True(await fixture.ScalarAsync<bool>("SELECT bool_and(convalidated) FROM pg_constraint WHERE conrelid=ANY(ARRAY['runs'::regclass,'memory_consolidation_page_state'::regclass]) AND conname=ANY(@names)", ("names", CanonicalNames)));
             Assert.True(await fixture.ScalarAsync<bool>("SELECT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='memory_consolidation_page_state'::regclass AND conname='owned_operator_check')"));
             _ = await TestDatabase.InitializeAsync(fixture.Configuration);
             Assert.Equal(first.OrderBy(pair => pair.Key), (await fixture.ReadCanonicalOidsAsync()).OrderBy(pair => pair.Key));
@@ -317,8 +275,6 @@ public sealed partial class AccountingTupleSchemaPostgreSqlTests
         [PostgreSqlTheory]
         [InlineData("runs_token_usage_check", "runs", "UPDATE runs SET prompt_tokens=1,completion_tokens=NULL,total_tokens=NULL WHERE id=@run")]
         [InlineData("runs_provider_context_usage_check", "runs", "UPDATE runs SET provider_context_tokens=1,provider_context_maximum_tokens=NULL WHERE id=@run")]
-        [InlineData("conversation_goal_ledger_updates_usage_check", "conversation_goal_ledger_updates", "UPDATE conversation_goal_ledger_updates SET prompt_tokens=1,completion_tokens=NULL,total_tokens=NULL WHERE id=@goal")]
-        [InlineData("conversation_goal_ledger_updates_provider_snapshot_check", "conversation_goal_ledger_updates", "UPDATE conversation_goal_ledger_updates SET provider_id=@run,provider_name='Known',provider_type='codex',provider_model='model',provider_request_timeout_seconds=NULL WHERE id=@goal")]
         [InlineData("memory_consolidation_page_state_embedding_shape_check", "memory_consolidation_page_state", "UPDATE memory_consolidation_page_state SET embedding='[1,2,3]'::public.vector,embedding_provider='provider',embedding_model='model',embedding_dimensions=NULL,embedding_revision=1 WHERE page_id=@page")]
         [InlineData("memory_consolidation_page_state_chunk_shape_check", "memory_consolidation_page_state", "UPDATE memory_consolidation_page_state SET chunk_offset=1,chunk_keep_page_id=@page,chunk_keep_revision=NULL,chunk_snapshot_revision=1 WHERE page_id=@page")]
         public async Task MalformedRetainedTupleFailsMigrationAtomicallyWithoutCoercion(string constraint, string table, string mutation)
@@ -328,13 +284,13 @@ public sealed partial class AccountingTupleSchemaPostgreSqlTests
             await fixture.ExecuteAsync($"ALTER TABLE {table} DROP CONSTRAINT {constraint}; ALTER TABLE {table} ADD CONSTRAINT {constraint} CHECK(TRUE)");
             await fixture.ExecuteAsync(mutation);
             var malformed = await fixture.ScalarAsync<string>(
-                $"SELECT row_to_json(source)::text FROM {table} source WHERE " + (table == "runs" ? "id=@run" : table == "conversation_goal_ledger_updates" ? "id=@goal" : "page_id=@page"));
+                $"SELECT row_to_json(source)::text FROM {table} source WHERE " + (table == "runs" ? "id=@run" : "page_id=@page"));
             var failure = await Assert.ThrowsAsync<PostgresException>(() => TestDatabase.InitializeAsync(fixture.Configuration));
             Assert.Equal(PostgresErrorCodes.CheckViolation, failure.SqlState);
             // PostgreSQL can identify the relation in its safe named diagnostic.
             Assert.Contains(constraint, failure.Message, StringComparison.Ordinal);
             Assert.Equal(malformed, await fixture.ScalarAsync<string>(
-                $"SELECT row_to_json(source)::text FROM {table} source WHERE " + (table == "runs" ? "id=@run" : table == "conversation_goal_ledger_updates" ? "id=@goal" : "page_id=@page")));
+                $"SELECT row_to_json(source)::text FROM {table} source WHERE " + (table == "runs" ? "id=@run" : "page_id=@page")));
             Assert.True(await fixture.ScalarAsync<bool>(
                 "SELECT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid=@table::regclass AND conname=@constraint AND pg_get_constraintdef(oid)='CHECK (true)')",
                 ("table", table), ("constraint", constraint)));

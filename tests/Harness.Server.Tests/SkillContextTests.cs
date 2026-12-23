@@ -7,18 +7,18 @@ namespace Harness.Server.Tests;
 public sealed class SkillContextTests
 {
     [Fact]
-    public void ImmediateTaskPrecedesLargeGoalContextWithinTheScalarBudget()
+    public void ImmediateTaskPrecedesLargeOperationContextWithinTheScalarBudget()
     {
         const string task = "Validate the zebra archive";
-        var query = SkillContextSession.RetrievalQuery(task, new string('g', 4000));
+        var query = SkillContextSession.RetrievalQuery(task, new string('o', 4000));
         Assert.StartsWith(task + "\n", query);
         Assert.Equal(1024, query.EnumerateRunes().Count());
         var fullTask = string.Concat(Enumerable.Repeat("😀", 1024));
-        var withGoal = SkillContextSession.RetrievalQuery(fullTask, "current operation");
-        Assert.Equal(1024, withGoal.EnumerateRunes().Count());
-        Assert.StartsWith("😀", withGoal);
-        Assert.EndsWith("\ncurrent operation", withGoal);
-        Assert.Equal("older goal", SkillContextSession.RetrievalQuery("", "older goal"));
+        var withOperation = SkillContextSession.RetrievalQuery(fullTask, "current operation");
+        Assert.Equal(1024, withOperation.EnumerateRunes().Count());
+        Assert.StartsWith("😀", withOperation);
+        Assert.EndsWith("\ncurrent operation", withOperation);
+        Assert.Equal("file_read note.txt", SkillContextSession.RetrievalQuery("", "file_read note.txt"));
         Assert.Equal(task, SkillContextSession.RetrievalQuery(task, null));
     }
 
@@ -193,13 +193,13 @@ public sealed class SkillContextTests
             SkillContextSession Session(string window = "test") => new(cs, store, claim, agent, scope, window, "zebra archive");
             var source = new[] { HarnessMessage.User(evidence).WithSource(anchor) };
             var rejected = Session();
-            var proposed = await rejected.PrepareAsync(source, null, token);
+            var proposed = await rejected.PrepareAsync(source, token);
             Assert.True(Assert.Single(proposed, message => message.Skill is not null).OptionalSkill);
             await store.SetModeAsync(owner.Id, SkillMode.Shadow, token);
             Assert.DoesNotContain(await rejected.SubmitAsync(proposed, token), message => message.Skill is not null);
             await store.SetModeAsync(owner.Id, SkillMode.Active, token);
             var accepted = Session();
-            var outgoing = await accepted.SubmitAsync(await accepted.PrepareAsync(source, null, token), token);
+            var outgoing = await accepted.SubmitAsync(await accepted.PrepareAsync(source, token), token);
             Assert.False(Assert.Single(outgoing, message => message.Skill is not null).OptionalSkill);
             await accepted.AcceptAsync(token);
             await accepted.AcceptAsync(token);
@@ -208,13 +208,13 @@ public sealed class SkillContextTests
             Assert.Equal(1L, await count.ExecuteScalarAsync(token));
             // Recreating a session for the same run does not manufacture a use.
             var rebuilt = Session();
-            await rebuilt.SubmitAsync(await rebuilt.PrepareAsync(source, null, token), token);
+            await rebuilt.SubmitAsync(await rebuilt.PrepareAsync(source, token), token);
             await rebuilt.AcceptAsync(token);
             Assert.Equal(1L, await count.ExecuteScalarAsync(token));
             await using var protection = new NpgsqlCommand("SELECT needed_run_id FROM skill_context_deliveries WHERE scope_id=@scope AND skill_id=@skill", connection);
             protection.Parameters.AddWithValue("scope", scope); protection.Parameters.AddWithValue("skill", skill.Id);
             Assert.IsType<DBNull>(await protection.ExecuteScalarAsync(token));
-            await rebuilt.SubmitAsync(await rebuilt.PrepareAsync(source, null, token), token);
+            await rebuilt.SubmitAsync(await rebuilt.PrepareAsync(source, token), token);
             Assert.IsType<DBNull>(await protection.ExecuteScalarAsync(token));
 
             var nextRun = Guid.NewGuid();
@@ -231,12 +231,12 @@ public sealed class SkillContextTests
             var nextClaim = claim with { Id = nextRun };
             claim = nextClaim; // Subsequent dispatch and outage checks belong to the live run.
             var carried = new SkillContextSession(cs, store, nextClaim, agent, scope, "test", "unrelated astronomy telescope");
-            await carried.SubmitAsync(await carried.PrepareAsync(source, null, token), token);
+            await carried.SubmitAsync(await carried.PrepareAsync(source, token), token);
             await carried.AcceptAsync(token);
             Assert.Equal(1L, await count.ExecuteScalarAsync(token));
             Assert.IsType<DBNull>(await protection.ExecuteScalarAsync(token));
             var reselected = new SkillContextSession(cs, store, nextClaim, agent, scope, "test", "zebra archive");
-            await reselected.SubmitAsync(await reselected.PrepareAsync(source, null, token), token);
+            await reselected.SubmitAsync(await reselected.PrepareAsync(source, token), token);
             Assert.Equal(nextRun, await protection.ExecuteScalarAsync(token));
             await accepted.ReleaseAsync(token); // A settled older run cannot release a newer dispatch.
             Assert.Equal(nextRun, await protection.ExecuteScalarAsync(token));
@@ -244,7 +244,7 @@ public sealed class SkillContextTests
             Assert.IsType<DBNull>(await protection.ExecuteScalarAsync(token));
             Assert.Equal(2L, await count.ExecuteScalarAsync(token));
             var failedDispatch = new SkillContextSession(cs, store, nextClaim, agent, scope, "test", "zebra archive");
-            await failedDispatch.SubmitAsync(await failedDispatch.PrepareAsync(source, null, token), token);
+            await failedDispatch.SubmitAsync(await failedDispatch.PrepareAsync(source, token), token);
             Assert.Equal(nextRun, await protection.ExecuteScalarAsync(token));
             await failedDispatch.ReleaseAsync(token);
             await failedDispatch.ReleaseAsync(token);
@@ -258,12 +258,12 @@ public sealed class SkillContextTests
                 try
                 {
                     var optionalOutage = new SkillContextSession(cs, new SkillStore(constrained), claim, agent, scope, "test", "zebra archive");
-                    var failure = await Assert.ThrowsAsync<SkillSelectionUnavailableException>(() => optionalOutage.PrepareAsync(source, null, token));
+                    var failure = await Assert.ThrowsAsync<SkillSelectionUnavailableException>(() => optionalOutage.PrepareAsync(source, token));
                     var preserved = Assert.Single(failure.Messages, message => message.Skill is not null);
                     Assert.False(preserved.OptionalSkill);
                     Assert.Equal(outgoing[0].Content, preserved.Content);
                     var replayOutage = new SkillContextSession(constrained, store, claim, agent, scope, "test", "zebra archive");
-                    var replayFailure = await Record.ExceptionAsync(() => replayOutage.PrepareAsync(source, null, token));
+                    var replayFailure = await Record.ExceptionAsync(() => replayOutage.PrepareAsync(source, token));
                     var unavailable = Assert.IsType<ProviderContextUnavailableException>(replayFailure);
                     Assert.True(unavailable.InnerException is NpgsqlException or TimeoutException);
                 }
@@ -278,7 +278,7 @@ public sealed class SkillContextTests
                 try
                 {
                     var modeOutage = new SkillContextSession(cs, new SkillStore(stalledMode), claim, agent, scope, "test", "zebra archive");
-                    var failure = await Assert.ThrowsAsync<SkillSelectionUnavailableException>(() => modeOutage.PrepareAsync(source, null, token));
+                    var failure = await Assert.ThrowsAsync<SkillSelectionUnavailableException>(() => modeOutage.PrepareAsync(source, token));
                     Assert.IsAssignableFrom<OperationCanceledException>(failure.InnerException);
                     Assert.Equal(outgoing[0].Content, Assert.Single(failure.Messages, message => message.Skill is not null).Content);
                 }
@@ -287,7 +287,7 @@ public sealed class SkillContextTests
 
             await store.SetModeAsync(owner.Id, SkillMode.Disabled, token);
             var replay = Session();
-            var replayed = await replay.SubmitAsync(await replay.PrepareAsync(source, null, token), token);
+            var replayed = await replay.SubmitAsync(await replay.PrepareAsync(source, token), token);
             Assert.Equal(outgoing[0].Content, replayed[0].Content);
             Assert.Single(replayed, message => message.Skill is not null);
             await replay.AcceptAsync(token);
@@ -305,7 +305,7 @@ public sealed class SkillContextTests
             // Publication changes the catalog version; prepare a fresh selection
             // rather than submitting a proposal captured before that change.
             replay = Session();
-            replayed = await replay.SubmitAsync(await replay.PrepareAsync(source, null, token), token);
+            replayed = await replay.SubmitAsync(await replay.PrepareAsync(source, token), token);
             await using (var reorderTime = new NpgsqlCommand("""
                 UPDATE skill_context_deliveries SET created_at=CASE WHEN skill_id=@first
                     THEN clock_timestamp() ELSE clock_timestamp()-interval '1 day' END WHERE scope_id=@scope;

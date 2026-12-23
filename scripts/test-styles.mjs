@@ -191,7 +191,7 @@ try {
     for (const surface of surfaces) need(resolve('outlineColor', 'var(--color-accent-soft)'), token(surface), 3, `focus ring on ${surface}`)
     // Status, reasoning and usage text on any surface; tool-call and code text on their own backgrounds; the terminal.
     for (const text of ['color-success', 'color-ready', 'color-attention', 'color-failure', 'color-warning', 'color-info', 'color-danger', 'color-error-text',
-      'color-reasoning', 'color-cache-text', 'color-goal-review', 'color-positive-text', 'color-job-terminated'])
+      'color-reasoning', 'color-cache-text', 'color-positive-text', 'color-job-terminated'])
       for (const surface of surfaces) need(token(text), token(surface), 4.5, `${text} on ${surface}`)
     for (const [text, background] of [['color-tool-heading', 'color-tool-bg'], ['color-tool-code', 'color-tool-bg'], ['color-tool-error-text', 'color-tool-bg'],
       ['color-code-help', 'color-inset'], ['color-code-inline', 'color-surface-raised'], ['color-job-terminated', 'color-job-terminated-bg'],

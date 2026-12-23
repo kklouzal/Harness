@@ -27,10 +27,6 @@ public sealed class ToolPairAccountingTests
     public Task NativeMaintenanceCountsSummariesInsteadOfRetainedRawPayloads() =>
         CheckAsync(assistantBytes: 1, resultBytes: 5_000, expectedSummaries: 1, native: true);
 
-    [PostgreSqlFact]
-    public Task ActiveLedgerIsCountedOnceAsGuidanceWithoutAnActiveCompaction() =>
-        CheckAsync(assistantBytes: 1, resultBytes: 100, expectedSummaries: 0, ledger: true);
-
     // Below the trigger the one window is the whole current context; above it the
     // per-pair call and pair windows follow that count.
     [PostgreSqlTheory]
@@ -137,7 +133,7 @@ public sealed class ToolPairAccountingTests
 
     private static async Task CheckAsync(
         int assistantBytes, int resultBytes, int expectedSummaries,
-        bool native = false, bool ledger = false, bool malformed = false, int triggerPercentage = 70)
+        bool native = false, bool malformed = false, int triggerPercentage = 70)
     {
         var connectionString = InstanceScope.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
@@ -152,9 +148,8 @@ public sealed class ToolPairAccountingTests
             var adapters = new ProviderAdapterCatalog([plugin, new NativePlugin()]);
             var policy = new CompactionPolicySettings(triggerPercentage, 10, 16);
             var service = new ProviderCompactionService(policy, registry, adapters);
-            var settings = new GoalLedgerSettings(GoalLedgerRolloutMode.Active, new HashSet<Guid>(), new HashSet<Guid>());
             var maintenance = new ToolPairCompactionMaintenance(configuration, policy, adapters, service,
-                NullLogger<ToolPairCompactionMaintenance>.Instance, settings);
+                NullLogger<ToolPairCompactionMaintenance>.Instance);
             var conversation = Guid.NewGuid();
             var activeRun = Guid.NewGuid();
             await using var connection = new NpgsqlConnection(connectionString);
@@ -209,15 +204,6 @@ public sealed class ToolPairAccountingTests
                 await command.ExecuteNonQueryAsync();
             }
 
-            const string marker = "Unique ledger accounting requirement";
-            if (ledger)
-            {
-                var store = new GoalLedgerStore(configuration);
-                var attempt = await store.BeginAsync(owner.Id, conversation, activeRun, false, null, CancellationToken.None);
-                await store.ApplyAsync(attempt, owner.Id, conversation,
-                    GoalLedgerTestDelta.ForLedger(attempt, new GoalLedger(marker, [new(marker, "active", [])])), null, CancellationToken.None);
-            }
-
             await maintenance.MaintainConversationAsync(owner.Id, conversation,
                 native ? provider with { Type = "native-accounting" } : provider,
                 DateTime.UtcNow, CancellationToken.None);
@@ -256,31 +242,6 @@ public sealed class ToolPairAccountingTests
                 Assert.Equal(new string('r', resultBytes), reader.GetString(1));
                 Assert.Equal("malformed_arguments", reader.GetString(2));
                 Assert.True(reader.IsDBNull(3));
-            }
-            if (ledger)
-            {
-                var occupancy = Assert.Single(plugin.Counted, messages => messages.Any(message =>
-                    message.Kind == HarnessMessageKind.GoalGuidance));
-                var guidance = Assert.Single(occupancy, message => message.Kind == HarnessMessageKind.GoalGuidance);
-                Assert.Contains(marker, guidance.Content, StringComparison.Ordinal);
-                Assert.False(guidance.GoalSystemRole);
-                Assert.Contains(GoalGuidance.ForProvider(occupancy), message =>
-                    message.Kind == HarnessMessageKind.User
-                    && message.Content!.Contains(marker, StringComparison.Ordinal));
-                Assert.Contains(plugin.Counted, messages => messages.Any(message =>
-                    message.Kind == HarnessMessageKind.User
-                    && message.Content!.Contains("latest request", StringComparison.Ordinal)
-                    && !message.Content.Contains(marker, StringComparison.Ordinal)));
-                plugin.Counted.Clear();
-                await using var edit = new NpgsqlCommand("""
-                    UPDATE messages SET content='Edited source' WHERE run_id=@run AND role='user';
-                    """, connection);
-                edit.Parameters.AddWithValue("run", activeRun);
-                await edit.ExecuteNonQueryAsync();
-                await maintenance.MaintainConversationAsync(owner.Id, conversation, provider,
-                    DateTime.UtcNow, CancellationToken.None);
-                Assert.DoesNotContain(plugin.Counted, messages => messages.Any(message =>
-                    message.Content?.Contains(marker, StringComparison.Ordinal) == true));
             }
         }
         finally

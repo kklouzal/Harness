@@ -13,7 +13,7 @@ export type SettingsSectionEntry = {
 export const settingsRailSections = [
   { section: 'connections', label: 'Connections', hint: 'Default providers and HTTPS', keywords: 'providers default roles https certificate models speech embeddings browser trust tls hostname companion' },
   { section: 'accounts', label: 'Accounts', hint: 'Sign-ins, roles and audit', keywords: 'users sign-ins roles audit invitations mail password recovery email smtp network' },
-  { section: 'runtime', label: 'Runtime', hint: 'Context and command limits', keywords: 'context headroom timeouts goal ledger subagents limits devices captures sessions terminals tokens summaries commands retention' },
+  { section: 'runtime', label: 'Runtime', hint: 'Context and command limits', keywords: 'context headroom timeouts subagents limits devices captures sessions terminals tokens summaries commands retention task ledger' },
   { section: 'web-search', label: 'Web Search', hint: 'Brave API key and search defaults', keywords: 'brave api key' },
   { section: 'ebay', label: 'eBay', hint: 'Listing search keyset', keywords: 'ebay shopping listings buy keyset client id secret' },
   { section: 'rules', label: 'Rules', hint: 'Tool, shell and path deny rules', keywords: 'deny tool shell path guardrails allow block command policy' },

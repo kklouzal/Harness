@@ -513,9 +513,8 @@ internal sealed class NativeTurnSession : IAsyncDisposable
             Steering: callbacks.Steering ? new BridgedSteering(_steering) : null,
             ContextCheckpointResume: start.ContextCheckpointResume,
             OutputCompletedCallback: callbacks.Output ? OnOutputAsync : null,
-            ToolCompositionCallback: callbacks.Composition ? composing => EventAsync(next => new(next, NativeFrameTypes.Composition, Flag: composing)) : null,
             UsageUpdatedCallback: callbacks.Usage ? usage => Volatile.Write(ref _pendingUsage, usage) : null,
-            GoalGuidance: callbacks.Goal ? GoalTransport() : null,
+            Guidance: callbacks.Guidance ? BridgedGuidance() : null,
             RequestLane: start.RequestLane,
             ContinuationScope: start.ContinuationScope,
             SamplingSeed: start.SamplingSeed);
@@ -531,17 +530,17 @@ internal sealed class NativeTurnSession : IAsyncDisposable
     private Task OnOutputAsync(IReadOnlyList<HarnessOutputItem> output, CancellationToken token) =>
         RequestAsync(next => new(next, NativeFrameTypes.Output, Output: output), token);
 
-    private GoalGuidanceTransport GoalTransport() => new(
-        (threadId, token) => RequestAsync(next => new(next, NativeFrameTypes.GoalStarted, Text: threadId), token),
+    private GuidanceTransport BridgedGuidance() => new(
+        (threadId, token) => RequestAsync(next => new(next, NativeFrameTypes.GuidanceStarted, Text: threadId), token),
         async token =>
         {
-            var reply = await RequestAsync(next => new(next, NativeFrameTypes.GoalPrepare), token);
+            var reply = await RequestAsync(next => new(next, NativeFrameTypes.GuidancePrepare), token);
             if (reply.OfferId is not { } offer) return null;
-            return new GoalGuidanceOffer(reply.OfferContent ?? throw new ProviderProtocolException("The server offered goal guidance with no content."),
-                async inner => (await RequestAsync(next => new(next, NativeFrameTypes.GoalBeforeSend, Id: offer), inner)).Flag == true,
-                (accepted, inner) => RequestAsync(next => new(next, NativeFrameTypes.GoalSettled, Id: offer, Flag: accepted), inner));
+            return new GuidanceOffer(reply.OfferContent ?? throw new ProviderProtocolException("The server offered guidance with no content."),
+                async inner => (await RequestAsync(next => new(next, NativeFrameTypes.GuidanceBeforeSend, Id: offer), inner)).Flag == true,
+                (accepted, inner) => RequestAsync(next => new(next, NativeFrameTypes.GuidanceSettled, Id: offer, Flag: accepted), inner));
         },
-        token => RequestAsync(next => new(next, NativeFrameTypes.GoalCompacted), token));
+        token => RequestAsync(next => new(next, NativeFrameTypes.GuidanceCompacted), token));
 
     internal async Task CompleteAsync(HarnessTurnResult? result, Exception? failure)
     {

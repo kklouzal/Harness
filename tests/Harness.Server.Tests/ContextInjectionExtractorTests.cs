@@ -86,10 +86,10 @@ public sealed class ContextInjectionExtractorTests
     {
         var items = Extract([
             HarnessMessage.User("Hello").WithSource(Input),
-            HarnessMessage.GoalGuidance("[Harness goal update]\nDone: x"),
+            HarnessMessage.Guidance("[Harness runtime notice]\nDone: x"),
             HarnessMessage.SkillGuidance("[Harness procedural guidance: a]\nSteps"),
         ], "Hello");
-        Assert.Equal(["Harness goal update", "Harness procedural guidance: a"], items.Select(item => item.Label));
+        Assert.Equal(["Harness runtime notice", "Harness procedural guidance: a"], items.Select(item => item.Label));
     }
 
     // The real header is longer than a block label, so a delivered skill is named by its title instead.

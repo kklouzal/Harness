@@ -7,20 +7,20 @@ public sealed class CompactionPublicationGuardTests
     [Fact]
     public void FingerprintTracksCountedPromptControlAndEpochNotUnrenderedTime()
     {
-        var first = new[] { HarnessMessage.User("real"), HarnessMessage.GoalGuidance("goal", true,
-            createdAt: DateTimeOffset.UnixEpoch) };
-        var later = new[] { HarnessMessage.User("real"), HarnessMessage.GoalGuidance("goal", true,
-            createdAt: DateTimeOffset.UnixEpoch.AddDays(1)) };
+        var reference = new SkillGuidanceReference(Guid.NewGuid(), 1, Guid.NewGuid(), CreatedAt: DateTimeOffset.UnixEpoch);
+        HarnessMessage[] first = [HarnessMessage.User("real"), HarnessMessage.Guidance("notice", true), HarnessMessage.SkillGuidance("skill", reference)];
+        HarnessMessage[] later = [first[0], first[1], HarnessMessage.SkillGuidance("skill",
+            reference with { CreatedAt = DateTimeOffset.UnixEpoch.AddDays(1) })];
         var hash = CompactionPublicationGuard.PromptFingerprint(first, 1, "high");
         Assert.Equal(hash, CompactionPublicationGuard.PromptFingerprint(later, 1, "high"));
         Assert.NotEqual(hash, CompactionPublicationGuard.PromptFingerprint(first, 2, "high"));
         Assert.NotEqual(hash, CompactionPublicationGuard.PromptFingerprint(first, 1, "none"));
         Assert.NotEqual(hash, CompactionPublicationGuard.PromptFingerprint(
-            [HarnessMessage.User("steered"), first[1]], 1, "high"));
+            [HarnessMessage.User("steered"), first[1], first[2]], 1, "high"));
         Assert.NotEqual(hash, CompactionPublicationGuard.PromptFingerprint(
-            [first[0], HarnessMessage.GoalGuidance("goal", false)], 1, "high"));
+            [first[0], HarnessMessage.Guidance("notice", false), first[2]], 1, "high"));
         Assert.NotEqual(hash, CompactionPublicationGuard.PromptFingerprint(
-            [first[0], HarnessMessage.GoalGuidance("updated goal", true)], 1, "high"));
+            [first[0], HarnessMessage.Guidance("updated notice", true), first[2]], 1, "high"));
         Assert.NotEqual(CompactionPublicationGuard.PromptFingerprint(
             [first[0], HarnessMessage.SkillGuidance("old skill body")], 1),
             CompactionPublicationGuard.PromptFingerprint(

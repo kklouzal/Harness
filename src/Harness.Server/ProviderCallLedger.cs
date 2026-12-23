@@ -10,6 +10,7 @@ internal enum ProviderCallPurpose
     SideQuestion,
     Compaction,
     ToolCompaction,
+    // Stored rows only: no call has these purposes any more.
     GoalLedger,
     GoalSummary,
     SkillLearning,

@@ -170,13 +170,13 @@ internal sealed record SkillRevisionIdentity(Guid Id, int Revision, string Conte
 internal static class SkillContextProjection
 {
     // Summarizer filtering and Core accounting happen before this last transport
-    // projection. Reuse the goal carrier's grouping so mixed skill/goal advice
-    // still becomes exactly one live user input on a resumed native thread.
+    // projection. The guidance carrier's grouping makes mixed advice exactly one
+    // live user input on a resumed native thread.
     internal static IReadOnlyList<HarnessMessage> ForProvider(IReadOnlyList<HarnessMessage> messages)
     {
         if (!messages.Any(message => message.Kind == HarnessMessageKind.SkillGuidance)) return messages;
-        return GoalGuidance.ForProvider(messages.Select(message => message.Kind == HarnessMessageKind.SkillGuidance
-            ? HarnessMessage.GoalGuidance(message.Content!, message.Skill?.SystemRole == true)
+        return GuidanceMessages.ForProvider(messages.Select(message => message.Kind == HarnessMessageKind.SkillGuidance
+            ? HarnessMessage.Guidance(message.Content!, message.Skill?.SystemRole == true)
             : message).ToArray());
     }
 }

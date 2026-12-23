@@ -52,7 +52,7 @@ internal sealed class CodexProviderAdapter(
         []);
 
     public string ProviderType => ProviderTypes.Codex;
-    public bool SupportsGoalGuidance => true;
+    public bool SupportsGuidance => true;
     public bool SupportsImageToolResults => true;
 
     public async Task<HarnessProviderModelSupport> GetModelSupportAsync(
@@ -377,9 +377,8 @@ internal sealed class CodexProviderAdapter(
                     : (output, token) => request.OutputCompletedCallback(
                         output.Select(item => new HarnessOutputItem(item.Reasoning, item.Text)).ToArray(),
                         token),
-                ToolCompositionCallback: request.ToolCompositionCallback,
                 UsageUpdatedCallback: request.UsageUpdatedCallback,
-                GoalGuidance: request.GoalGuidance);
+                Guidance: request.Guidance);
 
         async Task<CodexAppServerProtocol.DynamicToolCallResponse> HandleOrderedAsync(
             CodexAppServerProtocol.DynamicToolCallParams call,
@@ -476,8 +475,8 @@ internal static class CodexMessageTranslator
         HarnessTranscript.Validate(messages);
         // Native guidance is always user-role input, never forged assistant or
         // developer authority. Merge beside the actual live user copy where possible.
-        messages = GoalGuidance.ForProvider(SkillContextProjection.ForProvider(messages))
-            .Select(message => message.Kind == HarnessMessageKind.GoalGuidance
+        messages = GuidanceMessages.ForProvider(SkillContextProjection.ForProvider(messages))
+            .Select(message => message.Kind == HarnessMessageKind.Guidance
                 ? HarnessMessage.User(message.Content!) : message).ToArray();
         if (contextCheckpointResume && resumedThread)
             throw new InvalidOperationException(

@@ -1,13 +1,10 @@
-import { validGoalDelivery } from './goalGuidance.ts'
 import { isQueueVersion } from './serverQueue.ts'
 import { isSkillChips } from './skillChips.ts'
-import { hasServerText, isRecord, isServerTrimmed, isUuid } from './jsonValues.ts'
+import { hasServerText, isRecord, isServerTrimmed } from './jsonValues.ts'
 import { compareText, sortByTimestampThenId } from './timestampOrder.ts'
-import { hasGoalParentCycle, validGoalReferences } from './goalReferences.ts'
 import type {
   Attachment as SnapshotAttachment,
   ConversationCompaction as SnapshotConversationCompaction,
-  ConversationGoalLedger as SnapshotConversationGoalLedger,
   ExecJob as SnapshotExecJob,
   InteractiveSession as SnapshotInteractiveSession,
   Message as SnapshotMessage,
@@ -19,6 +16,7 @@ import type {
 import { isProviderMetrics } from './providerTelemetry.ts'
 import { isExecJobBase, isExecJobScheduling } from './execJobScheduling.ts'
 import { isMaintenanceFailures } from './maintenanceFailures.ts'
+import { isTaskLedger } from './taskLedger.ts'
 import { isCodingSnapshot } from './codingApi.ts'
 import { isSubagentList } from './subagents.ts'
 import { isDeviceConfirmationList } from './deviceProtections.ts'
@@ -375,7 +373,7 @@ type ValidConversationState = {
   execJobs: SnapshotExecJob[]
   interactiveSessions: SnapshotInteractiveSession[]
   compactions: SnapshotConversationCompaction[]
-  goalLedger: SnapshotConversationGoalLedger | null
+  taskLedger: import('./taskLedger.ts').TaskLedger | null
   maintenanceFailures?: import('./appTypes.ts').MaintenanceFailure[]
   coverage?: import('./appTypes.ts').ConversationLiveCoverage
   targetedHistoryInvalidation?: true
@@ -440,11 +438,6 @@ export function isConversationCompaction(compaction: unknown, conversationId: st
     (!compaction.active || compaction.status === 'succeeded')
 }
 
-const goalLedgerStatuses = new Set(['pending', 'succeeded', 'failed'])
-const goalStates = new Set(['active', 'paused', 'satisfied', 'cancelled'])
-const goalDetailKinds = new Set([
-  'constraint', 'acceptance', 'progress', 'blocker', 'question', 'dependency',
-])
 const isId = (value: unknown): value is string => typeof value === 'string' && value.length > 0
 const isNullableString = (value: unknown): value is string | null =>
   value === null || typeof value === 'string'
@@ -454,75 +447,6 @@ const isNullableTimestamp = (value: unknown): value is string | null =>
   value === null || isTimestamp(value)
 const isNullableInteger = (value: unknown): value is number | null =>
   value === null || (typeof value === 'number' && Number.isInteger(value))
-
-const isBoundedTrimmedText = (value: unknown, maximum: number): value is string => {
-  if (typeof value !== 'string' || !hasServerText(value) || !isServerTrimmed(value)) return false
-  // Ledger schema limits count Unicode scalars, not UTF-16 code units.
-  let characters = 0
-  for (const _character of value) {
-    if (++characters > maximum) return false
-  }
-  return true
-}
-
-const isGoalLedger = (value: unknown): value is SnapshotConversationGoalLedger | null => {
-  if (value === null) return true
-  if (!isRecord(value) || !validGoalDelivery(value.delivery) || !isId(value.updateId) ||
-      !Number.isSafeInteger(value.attemptRevision) || (value.attemptRevision as number) < 1 ||
-      typeof value.status !== 'string' || !goalLedgerStatuses.has(value.status) ||
-      typeof value.isolated !== 'boolean' || !isId(value.attemptSourceMessageId) ||
-      !isTimestamp(value.attemptSourceCreatedAt) || !isNullableString(value.error) ||
-      !isTimestamp(value.startedAt) || !isNullableTimestamp(value.completedAt) ||
-      !isNullableString(value.providerName) || !isNullableString(value.providerModel) ||
-      !isNullableInteger(value.revision) || typeof value.catchUpPending !== 'boolean' ||
-      typeof value.failureHeld !== 'boolean' ||
-      !(value.processedThroughMessageId === null || isId(value.processedThroughMessageId)) ||
-      !isNullableTimestamp(value.processedThroughCreatedAt) ||
-      ((value.processedThroughMessageId === null) !==
-        (value.processedThroughCreatedAt === null)) ||
-      ((value.revision === null) !== (value.ledger === null))) return false
-  if (value.failureHeld && !value.catchUpPending) return false
-  if (value.status === 'pending' && (value.error !== null || value.completedAt !== null) ||
-      value.status === 'failed' && (value.error === null || value.completedAt === null) ||
-      value.status === 'succeeded' && (value.error !== null || value.completedAt === null)) return false
-  if (value.ledger === null) return true
-  if (isRecord(value.ledger) && value.ledger.version === 3) {
-    const ledger = value.ledger
-    const uuid = (id: unknown): id is string => isUuid(id) && id !== '00000000-0000-0000-0000-000000000000'
-    if (!uuid(ledger.scopeId) || !isBoundedTrimmedText(ledger.focus, 1000) ||
-        !(ledger.primaryGoalId == null || uuid(ledger.primaryGoalId)) ||
-        !(ledger.historyAvailable === undefined || typeof ledger.historyAvailable === 'boolean') ||
-        !Array.isArray(ledger.goals) || ledger.goals.length > 128 ||
-        new TextEncoder().encode(JSON.stringify(ledger)).length > 1_048_576) return false
-    const parents = new Map<string, string | null>()
-    const detailIds = new Set<string>()
-    for (const goal of ledger.goals) {
-      if (!isRecord(goal) || !validGoalReferences(goal) || !uuid(goal.id) || parents.has(goal.id) ||
-          !(goal.parentId == null || uuid(goal.parentId)) ||
-          !(goal.supportPending === undefined || typeof goal.supportPending === 'boolean') ||
-          !isBoundedTrimmedText(goal.outcome, 49_152) || typeof goal.state !== 'string' ||
-          !goalStates.has(goal.state) || !Array.isArray(goal.details)) return false
-      parents.set(goal.id, goal.parentId ?? null)
-      for (const detail of goal.details) {
-        if (!isRecord(detail) || !uuid(detail.id) || detailIds.has(detail.id) ||
-            typeof detail.kind !== 'string' || !goalDetailKinds.has(detail.kind) ||
-            !isBoundedTrimmedText(detail.text, 49_152)) return false
-        detailIds.add(detail.id)
-      }
-    }
-    if (hasGoalParentCycle(parents)) return false
-    return true
-  }
-  if (isRecord(value.ledger) && value.ledger.version !== undefined && value.ledger.version !== 0) return false
-  if (!isRecord(value.ledger) || !isBoundedTrimmedText(value.ledger.focus, 500) ||
-      !Array.isArray(value.ledger.goals) || value.ledger.goals.length < 1 ||
-      value.ledger.goals.length > 32) return false
-  return value.ledger.goals.every((goal) => isRecord(goal) &&
-    isBoundedTrimmedText(goal.outcome, 500) && typeof goal.state === 'string' &&
-    goalStates.has(goal.state) && Array.isArray(goal.details) && goal.details.length <= 8 &&
-    goal.details.every((detail) => isRecord(detail) && typeof detail.kind === 'string' &&
-      goalDetailKinds.has(detail.kind) && isBoundedTrimmedText(detail.text, 500)))
-}
 
 const isUserQuestion = (value: unknown): boolean => {
   if (!isRecord(value) || !isId(value.id) || !isServerTrimmed(value.id) ||
@@ -828,7 +752,7 @@ export function isConversationState(
       !Array.isArray(value.messages) || !Array.isArray(value.runs) ||
       !Array.isArray(value.reasoningMessages) || !Array.isArray(value.toolExecutions) ||
       !Array.isArray(value.execJobs) || !Array.isArray(value.interactiveSessions) ||
-      !Array.isArray(value.compactions) || !isGoalLedger(value.goalLedger) ||
+      !Array.isArray(value.compactions) || !isTaskLedger(value.taskLedger) ||
       ('maintenanceFailures' in value && !isMaintenanceFailures(value.maintenanceFailures)) ||
       ('coverage' in value && !isConversationLiveCoverage(value.coverage)) ||
       ('targetedHistoryInvalidation' in value && (value.targetedHistoryInvalidation !== true || !('coverage' in value))) ||

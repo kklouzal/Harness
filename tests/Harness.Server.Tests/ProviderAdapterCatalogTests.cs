@@ -644,9 +644,9 @@ public sealed class ProviderAdapterCatalogTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task VllmAdapter_BoundsToolCompositionToArgumentStreamEvenOnFailure(bool malformed)
+    public async Task VllmAdapter_ReportsAStartedToolCallOnceEvenWhenItsArgumentStreamFails(bool malformed)
     {
-        var composition = new List<bool>();
+        var started = new List<HarnessToolCallStart>();
         var factory = new RecordingHttpClientFactory(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
         {
             Content = new StringContent(
@@ -661,14 +661,9 @@ public sealed class ProviderAdapterCatalogTests
             new Uri("http://provider.invalid/"), "model", TimeSpan.FromSeconds(30), true, 0, ConfigurationJson: ThinkingTestConfiguration.Boolean);
         Task<HarnessTurnResult> ExecuteAsync() => adapter.CompleteChatAsync(provider,
             new HarnessTurnRequest([HarnessMessage.User("hello")], provider.Model, MaxCompletionTokens: 128,
-                ToolCallStartedCallback: _ =>
+                ToolCallStartedCallback: call =>
                 {
-                    Assert.Equal(new[] { true }, composition);
-                    return ValueTask.CompletedTask;
-                },
-                ToolCompositionCallback: active =>
-                {
-                    composition.Add(active);
+                    started.Add(call);
                     return ValueTask.CompletedTask;
                 }), CancellationToken.None);
 
@@ -676,7 +671,7 @@ public sealed class ProviderAdapterCatalogTests
             await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamProtocolException>(ExecuteAsync);
         else
             Assert.Single((await ExecuteAsync()).ToolCalls);
-        Assert.Equal(new[] { true, false }, composition);
+        Assert.Equal(new HarnessToolCallStart("call-1", "lookup"), Assert.Single(started));
     }
 
     private static OpenAiCompatibleContextService CreateContextService() =>

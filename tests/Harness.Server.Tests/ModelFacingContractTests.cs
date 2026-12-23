@@ -10,7 +10,7 @@ namespace Harness.Server.Tests;
 public sealed class ModelFacingContractTests
 {
     [Fact]
-    public void StableInstructionRemainsBoundedAndDoesNotInvalidateOlderGoalsByOmission()
+    public void StableInstructionRemainsBoundedAndDoesNotInvalidateOlderRequirementsByOmission()
     {
         var text = HarnessTranscript.CompactionAwarenessInstruction;
         Assert.InRange(Encoding.UTF8.GetByteCount(text), 1, 384);
@@ -54,79 +54,15 @@ public sealed class ModelFacingContractTests
     }
 
     [Fact]
-    public void GoalGuidanceDoesNotRequestAnAcknowledgementOrRepeatingCompletedActions()
-    {
-        Assert.Contains("not a new user request", GoalGuidance.Instruction);
-        Assert.Contains("Only the identified values", GoalGuidance.Instruction);
-        Assert.Contains("without acknowledging this notice or repeating completed actions", GoalGuidance.Instruction);
-        Assert.Contains("set_focus with goalRef=null", GoalLedgerObserver.SystemPrompt);
-        Assert.Contains("preserve valid goals whose execution is deferred", GoalLedgerObserver.SystemPrompt);
-    }
-
-    [Fact]
-    public void CorrectionCarriesTheWholeRejectedProposalAndTreatsItAsUnappliedData()
-    {
-        const string proposal = "{\"decision\":\"apply\",\"operations\":[{\"op\":\"revise_goal\",\"outcome\":\"Keep justified work\"},{\"op\":\"revise_detail\",\"text\":\"overlong progress\"}]}";
-        var original = new[] { HarnessMessage.Instruction("Original observer policy."), HarnessMessage.User("Original ledger and evidence.") };
-        var violation = new GoalLedgerTextLengthViolation("$.operations[1].text", 1200, 1024, 600);
-        var result = GoalLedgerObserver.CreateCorrectionPrompt(original, proposal, "Shorten the detail.", violation);
-        Assert.Equal(original.Length + 1, result.Count);
-        Assert.Same(original[0], result[0]);
-        Assert.Same(original[1], result[1]);
-        var feedback = result[^1].Content!;
-        Assert.Contains("none of its operations was applied", feedback);
-        Assert.Contains("including still-justified operations", feedback);
-        Assert.Contains("not saved state", feedback);
-        using var data = JsonDocument.Parse(feedback[(feedback.IndexOf('\n') + 1)..]);
-        Assert.Equal(proposal, data.RootElement.GetProperty("rejectedProposal").GetString());
-        Assert.Equal("Shorten the detail.", data.RootElement.GetProperty("validationError").GetString());
-        Assert.Equal(1200, data.RootElement.GetProperty("lengthViolation").GetProperty("actualCharacters").GetInt32());
-        Assert.Equal(1024, data.RootElement.GetProperty("lengthViolation").GetProperty("maximumCharacters").GetInt32());
-    }
-
-    [Theory]
-    [InlineData("[]")]
-    [InlineData("{}")]
-    [InlineData("not JSON")]
-    [InlineData("{\"detailRefs\":[}")]
-    public void SummaryArgumentErrorsIdentifyTheRequiredObjectNotABareArray(string input)
-    {
-        var error = Assert.Throws<GoalSummaryRequestException>(() => GoalProgressSummary.Parse(input));
-        Assert.Contains("JSON object", error.Message);
-        Assert.Contains("detailRefs", error.Message);
-    }
-
-    [Theory]
-    [InlineData(1024, false, 1)]
-    [InlineData(1025, true, 2)]
-    [InlineData(2049, true, 3)]
-    public void SummaryFeedbackRetainsExactCapacityAndNeverClaimsAnAppliedEdit(int size, bool split, int minimum)
-    {
-        var selection = GoalProgressSummary.Select(GoalProgressSummaryTests.State(), ["d2", "d3"]);
-        var summary = new string('x', size);
-        var result = GoalProgressSummary.Success(selection, summary);
-        using var json = JsonDocument.Parse(GoalProgressSummary.SerializeResult(result, 1, cached: false));
-        Assert.Equal(summary, json.RootElement.GetProperty("summary").GetString());
-        Assert.Equal(size, json.RootElement.GetProperty("characterCount").GetInt32());
-        Assert.Equal(split, json.RootElement.GetProperty("splitRequired").GetBoolean());
-        Assert.Equal(minimum, json.RootElement.GetProperty("minimumEntriesByCharacterCount").GetInt32());
-        Assert.Equal(2, json.RootElement.GetProperty("maximumSuggestedEntries").GetInt32());
-        Assert.False(json.RootElement.GetProperty("ledgerChanged").GetBoolean());
-        Assert.Contains("Above 2048", GoalProgressSummary.Function.Description);
-        if (size > 2048) Assert.Contains("leave the originals unchanged", result.Note);
-    }
-
-    [Fact]
     public void PrivateFunctionsAreNotIntroducedIntoTheForegroundOrChildCatalog()
     {
         Assert.Equal(32, HarnessToolCatalog.All.Count);
-        Assert.DoesNotContain(HarnessToolCatalog.All, tool => tool.Name == GoalProgressSummary.Name || tool.Name.StartsWith("submit_", StringComparison.Ordinal));
+        Assert.DoesNotContain(HarnessToolCatalog.All, tool => tool.Name.StartsWith("submit_", StringComparison.Ordinal));
         // A member loses subagent, yield_until and ask_user, and gains team.
         Assert.Equal(HarnessToolCatalog.All.Count - 2, HarnessToolCatalog.ChildTools.Count);
         Assert.DoesNotContain(HarnessToolCatalog.ChildTools, tool => tool.Name is YieldUntilTool.Name or AskUserTool.Name or SubagentTools.SubagentName);
         Assert.Contains(HarnessToolCatalog.ChildTools, tool => tool.Name == SubagentTools.TeamName);
         Assert.Contains(HarnessToolCatalog.ChildTools, tool => tool.Name == SkillLookupTool.Name);
-        Assert.Equal(new[] { "detailRefs" }, GoalProgressSummary.Function.Parameters.GetProperty("required").EnumerateArray().Select(value => value.GetString()));
     }
 
     [Fact]
@@ -161,21 +97,18 @@ public sealed class ModelFacingContractTests
     public void SummariesRetainOutcomeProvenanceWithoutReceivingManagedGuidanceBodies()
     {
         var source = new RecentConversationSummarySource([
-            HarnessMessage.User("Keep the user requirement and quoted [Harness goal update] text."),
-            HarnessMessage.GoalGuidance("MANAGED_GOAL_PRIVATE_BODY"),
+            HarnessMessage.User("Keep the user requirement and quoted [Harness runtime notice] text."),
+            HarnessMessage.Guidance("MANAGED_RUNTIME_PRIVATE_BODY"),
             HarnessMessage.SkillGuidance("MANAGED_SKILL_PRIVATE_BODY"),
             HarnessMessage.Assistant("The launch was accepted; task verification remains pending.")]);
         var messages = ProviderCompactionService.BuildRecentConversationMessages(source, 1024);
         var text = string.Join("\n", messages.Select(message => message.Content));
         Assert.Contains("Keep the user requirement", text);
         Assert.Contains("task verification remains pending", text);
-        Assert.DoesNotContain("MANAGED_GOAL_PRIVATE_BODY", text);
+        Assert.DoesNotContain("MANAGED_RUNTIME_PRIVATE_BODY", text);
         Assert.DoesNotContain("MANAGED_SKILL_PRIVATE_BODY", text);
         Assert.Contains("Accepted or queued work is not completed work", ProviderCompactionService.RecentConversationSystemContract);
         Assert.Contains("uncertain side effects", ProviderCompactionService.SystemContract);
-        // The private progress consolidator still receives its intentionally selected progress.
-        var selected = GoalProgressSummary.Select(GoalProgressSummaryTests.State(), ["d2"]);
-        Assert.Contains(selected.Details[0].Text, GoalProgressSummary.CreatePrompt(selected)[1].Content);
     }
 
     [Theory]

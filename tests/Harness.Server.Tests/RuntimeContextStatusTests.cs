@@ -452,7 +452,7 @@ public sealed class RuntimeContextStatusTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task RunAdmissionKeepsTypedGoalGuidanceSeparateFromRuntimeStatus(
+    public async Task RunAdmissionKeepsTypedSkillGuidanceSeparateFromRuntimeStatus(
         bool supportsSystemRole)
     {
         var status = new RuntimeContextStatusService();
@@ -460,6 +460,7 @@ public sealed class RuntimeContextStatusTests
         var messages = new List<HarnessMessage>
         {
             HarnessMessage.Instruction("policy"),
+            HarnessMessage.SkillGuidance("[Harness procedural guidance: a]\nSteps", new(Guid.NewGuid(), 1, Guid.NewGuid())),
             HarnessMessage.User("current question").WithSource(Guid.NewGuid())
         };
 
@@ -468,28 +469,23 @@ public sealed class RuntimeContextStatusTests
             Provider(), messages, HarnessToolChoice.Auto, metrics,
             new StaticRuntimeSettingsAccessor(50), status, capability,
             CancellationToken.None,
-            statusSink: Sink(messages),
-            goalLedgerProjection: new GoalLedgerProjection(
-                "[Harness goal ledger revision 3]\nCurrent focus: finish",
-                3));
+            statusSink: Sink(messages));
 
         Assert.Equal("current question", messages[^1].Content);
         Assert.Equal(2, metrics.CountCalls);
         Assert.Equal(supportsSystemRole ? 1 : 0, prepared.Messages.Count(item =>
             item.Kind == HarnessMessageKind.RuntimeInstruction));
-        var goal = Assert.Single(prepared.Messages, message => message.Kind == HarnessMessageKind.GoalGuidance);
-        Assert.Contains("[Harness goal ledger revision 3]", goal.Content, StringComparison.Ordinal);
-        Assert.Equal(supportsSystemRole, goal.GoalSystemRole);
+        Assert.Same(messages[1], Assert.Single(prepared.Messages, message => message.Kind == HarnessMessageKind.SkillGuidance));
         var statusEnvelope = supportsSystemRole
             ? prepared.Messages.Single(item => item.Kind == HarnessMessageKind.RuntimeInstruction)
                 .Content
             : prepared.Messages[^1].Content;
         Assert.Contains("[Harness context status]", statusEnvelope, StringComparison.Ordinal);
         if (supportsSystemRole)
-            Assert.DoesNotContain("[Harness goal ledger revision 3]", statusEnvelope,
+            Assert.DoesNotContain("[Harness procedural guidance: a]", statusEnvelope,
                 StringComparison.Ordinal);
         Assert.Equal(1, prepared.Messages.Count(item =>
-            item.Content?.Contains("[Harness goal ledger revision 3]", StringComparison.Ordinal)
+            item.Content?.Contains("[Harness procedural guidance: a]", StringComparison.Ordinal)
                 == true));
     }
 

@@ -247,13 +247,9 @@ internal static class AccountDirectory
         ReadAsync(connectionString, "SELECT id FROM harness_owners_with_pending_wakes() AS id ORDER BY id", cancellationToken);
 
     /// <summary>
-    /// The same for the goal-pending, memory-index and subagent workers: active owners with goal evidence an observation
-    /// may take up, active owners with index jobs that are not quarantined, and owners in any state with an unreported
-    /// subagent or a job notice in a subagent's conversation. Each is a superset of the owners whose pass finds work.
+    /// The same for the memory-index and subagent workers: active owners with index jobs that are not quarantined, and
+    /// owners in any state with an unreported subagent or a job notice in a subagent's conversation. Each is a superset of the owners whose pass finds work.
     /// </summary>
-    internal static Task<IReadOnlyList<Guid>> OwnersWithGoalEvidenceAsync(string connectionString, CancellationToken cancellationToken) =>
-        ReadAsync(connectionString, "SELECT id FROM harness_owners_with_goal_evidence() AS id ORDER BY id", cancellationToken);
-
     internal static Task<IReadOnlyList<Guid>> OwnersWithMemoryIndexJobsAsync(string connectionString, CancellationToken cancellationToken) =>
         ReadAsync(connectionString, "SELECT id FROM harness_owners_with_memory_index_jobs() AS id ORDER BY id", cancellationToken);
 

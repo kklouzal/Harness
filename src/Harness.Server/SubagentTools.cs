@@ -24,7 +24,8 @@ internal static partial class SubagentTools
     // Wake: null when the call left it out (send wakes by default, a board reply does not).
     internal sealed record Arguments(string Action, string? Title = null, string? Prompt = null,
         IReadOnlyList<string>? Handles = null, string? ReasoningEffort = null, string? Message = null, bool? Wake = null,
-        bool WaitForAll = false, int? TimeoutMinutes = null, int? ReplyTo = null, string? Isolation = null, bool DiscardUnmerged = false);
+        bool WaitForAll = false, int? TimeoutMinutes = null, int? ReplyTo = null, string? Isolation = null, bool DiscardUnmerged = false,
+        string? Part = null);
 
     // A member's fixed system block, one constant text per depth class (it may delegate or not), so its prefix is cached
     // across members and activations. Both share every line but the third.
@@ -111,6 +112,13 @@ internal static partial class SubagentTools
         SubagentDefinition.WithProperties(("isolation", new { type = "string" }), ("discard_unmerged", new { type = "boolean" })).InputSchema,
         RequiresStrictArguments: false);
 
+    // The root of a coding conversation with a task ledger (TaskLedger) names the part a subagent gets, when it creates one
+    // (or by the part's title) and when it gives a finished one more to do: the ledger then follows that subagent.
+    internal static readonly HarnessToolDefinition LedgerSubagentDefinition = new(SubagentName,
+        CodingSubagentDefinition.Description + " part: the ledger part a create or send is for.",
+        CodingSubagentDefinition.WithProperties(("part", new { type = "string" })).InputSchema,
+        RequiresStrictArguments: false);
+
     // A member's messaging tool (members without subagent of their own have only this one; a delegating member has both).
     internal static readonly HarnessToolDefinition TeamDefinition = new(TeamName,
         "send message to parent, children (active ones) or handles; wakes an idle agent unless wake is " +
@@ -131,15 +139,16 @@ internal static partial class SubagentTools
     private static string Recipients(string name) => name == SubagentName ? "handles" : "to";
 
     private static IEnumerable<string> Applicable(string name, string action) =>
-        ActionProperties[action].Select(property => property == "to" ? Recipients(name) : property);
+        ActionProperties[action].Where(property => name == SubagentName || property != "part")
+            .Select(property => property == "to" ? Recipients(name) : property);
 
     private static readonly Dictionary<string, string[]> ActionProperties = new(StringComparer.Ordinal)
     {
-        [Create] = ["title", "prompt", "reasoning_effort", "isolation"],
+        [Create] = ["title", "prompt", "reasoning_effort", "isolation", "part"],
         [Status] = ["handles"],
         [Cancel] = ["handles"],
         [Retire] = ["handles", "discard_unmerged"],
-        [Send] = ["to", "message", "wake"],
+        [Send] = ["to", "message", "wake", "part"],
         [Board] = ["to", "message", "wake", "reply_to"],
         [Wait] = ["to", "for", "timeout"],
     };
@@ -164,7 +173,7 @@ internal static partial class SubagentTools
         }
         string[] allowed = name == SubagentName
             ? ["action", "title", "prompt", "handles", "message", "reply_to", "wake", "for", "timeout", "reasoning_effort", "isolation",
-                "discard_unmerged"]
+                "discard_unmerged", "part"]
             : ["action", "to", "message", "reply_to", "wake", "for", "timeout"];
         if (!AttachmentToolJson.TryParseObject(json, name, allowed, out var document, out error))
             return false;
@@ -219,7 +228,8 @@ internal static partial class SubagentTools
                 if (!TryText(root, "title", MaxTitleCharacters, true, out var title, out error)
                     || !TryText(root, "prompt", MaxPromptCharacters, true, out var prompt, out error)
                     || !TryText(root, "reasoning_effort", 100, false, out var effort, out error)
-                    || !TryText(root, "isolation", 20, false, out var isolation, out error))
+                    || !TryText(root, "isolation", 20, false, out var isolation, out error)
+                    || !TryPart(root, out var part, out error))
                     return false;
                 if (isolation is not (null or SubagentWorktrees.Shared or SubagentWorktrees.Worktree))
                 {
@@ -227,7 +237,7 @@ internal static partial class SubagentTools
                     return false;
                 }
                 arguments = new(Create, title, prompt, ReasoningEffort: effort,
-                    Isolation: isolation == SubagentWorktrees.Worktree ? isolation : null);
+                    Isolation: isolation == SubagentWorktrees.Worktree ? isolation : null, Part: part);
                 return true;
             case Status:
             case Cancel:
@@ -268,8 +278,8 @@ internal static partial class SubagentTools
                             { ["action"] = Send, [recipients] = string.Join(",", to), ["message"] = "..." }) + ".";
                     return false;
                 }
-                if (!TryWake(root, out var wake, out error)) return false;
-                arguments = new(Send, Handles: to, Message: message, Wake: wake);
+                if (!TryWake(root, out var wake, out error) || !TryPart(root, out var given, out error)) return false;
+                arguments = new(Send, Handles: to, Message: message, Wake: wake, Part: given);
                 return true;
             case Board:
                 // With a message it posts (replying to reply_to); without one it reads (new posts, or the reply_to thread).
@@ -407,6 +417,16 @@ internal static partial class SubagentTools
         }
         addresses = items;
         return true;
+    }
+
+    private static bool TryPart(JsonElement root, out string? part, out string? error)
+    {
+        part = error = null;
+        if (!root.TryGetProperty("part", out var value) || value.ValueKind == JsonValueKind.Null
+            || value.ValueKind == JsonValueKind.String && string.IsNullOrWhiteSpace(value.GetString())) return true;
+        if (TaskLedgerTool.TryId(value, out part)) return true;
+        error = "part must be the id of one part of the ledger, for example parser.";
+        return false;
     }
 
     private static bool TryText(JsonElement root, string property, int maximum, bool required, out string? text, out string? error)

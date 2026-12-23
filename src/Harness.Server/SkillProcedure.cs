@@ -2,7 +2,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 
 /// <summary>
-/// One completed tool call as the procedure matcher sees it (docs/goals-and-skills.md "Procedure signatures"): its
+/// One completed tool call as the procedure matcher sees it (docs/skills.md "Procedure signatures"): its
 /// tool, its core (the tool with its action, the program a command runs first, or the kind of file it touches), every
 /// feature the call shows, the identifiers its arguments name, and whether it failed with which error words.
 /// Deterministic and bounded: a call contributes at most <see cref="SkillProcedure.MaximumIdentifiers"/> identifiers.
@@ -95,7 +95,7 @@ internal static partial class SkillProcedure
     {
         SkillLookupTool.Name, SkillSaveTool.Name, "context_status", "context_compact", "memory_search", "memory_get", "memory_list",
         "memory_edit", "memory_write", "exec_status", "exec_history", "exec_cancel", "subagent_status", "subagent_wait",
-        "cron_list", "ask_user",
+        "cron_list", "ask_user", TaskLedgerTool.Name,
     };
 
     private static readonly HashSet<string> ShellTools = new(StringComparer.Ordinal) { "exec", "exec_background", "exec_interactive" };

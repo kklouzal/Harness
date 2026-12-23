@@ -1,4 +1,3 @@
-using System.Text.Json;
 using Npgsql;
 using Xunit;
 
@@ -7,7 +6,7 @@ namespace Harness.Server.Tests;
 public sealed class ConversationInputProvenanceTests
 {
     [PostgreSqlFact]
-    public async Task AppendOriginsSurviveFragmentsAndHistoricalExpansionButDoNotAuthorizeLaterEdits()
+    public async Task AppendOriginsSurviveFragmentsButDoNotAuthorizeLaterEdits()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var token = TestContext.Current.CancellationToken;
@@ -46,41 +45,35 @@ public sealed class ConversationInputProvenanceTests
                 await transaction.CommitAsync(token);
             }
             Assert.Equal(0L, await Sql("SELECT evidence_epoch FROM execution_scopes WHERE conversation_id=@conversation"));
-            var store = new GoalLedgerStore(configuration);
-            Task<GoalLedgerObservationSource> Begin() => store.BeginAsync(owner.Id, conversation, run, false, null, token);
-            var first = await Begin();
-            var firstEvent = Assert.Single(first.Events);
-            Assert.Equal(new GoalLedgerInputSpan(7, 80007, "internal_wake"), Assert.Single(firstEvent.Origins));
-            Assert.True(first.HasMoreEvents);
-            await store.ApplyAsync(first, owner.Id, conversation, GoalLedgerTestDelta.Empty, null, token);
-            var next = await Begin();
-            var nextEvent = Assert.Single(next.Events);
-            Assert.Equal(firstEvent.Content.EnumerateRunes().Count(), nextEvent.Offset);
-            Assert.Equal(firstEvent.Origins, nextEvent.Origins);
-            await store.ApplyAsync(next, owner.Id, conversation, GoalLedgerTestDelta.Empty, null, token);
-            await Sql("""
-                INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content)
-                    VALUES(gen_random_uuid(),@owner,@conversation,@run,1,'assistant','Current progress');
-                """);
-            var current = await Begin();
-            var expanded = await store.ExpandAsync(current, owner.Id, conversation,
-                new PersistentGoalContextRequestException([message.ToString()], null), token);
-            var historical = Assert.Single(expanded.ContextEvidence);
-            Assert.Equal(firstEvent.Origins, historical.Origins);
-            Assert.Equal(current.InputCursor, expanded.InputCursor);
-            using var payload = JsonDocument.Parse(GoalLedgerObserver.CreatePayload(expanded.PreviousLedger,
-                expanded.Events, false, expanded.PersistentState, expanded.ContextEvidence));
-            Assert.Equal("internal_wake", payload.RootElement.GetProperty("contextEvidence")[0]
-                .GetProperty("origins")[0].GetProperty("origin").GetString());
-            await Assert.ThrowsAsync<GoalLedgerUnavailableException>(() => store.ExpandAsync(expanded, owner.Id,
-                conversation, new PersistentGoalContextRequestException([message.ToString()], null), token));
+            Assert.Equal("7:80007:internal_wake", await Sql(
+                "SELECT start_offset || ':' || end_offset || ':' || origin FROM conversation_input_appends WHERE message_id=@message"));
+            var scope = Assert.IsType<Guid>(await Sql("SELECT execution_scope_id FROM runs WHERE id=@run"));
+            async Task<string> Read(int offset, bool project = true)
+            {
+                await using var transaction = await connection.BeginTransactionAsync(token);
+                var source = await SkillLearningStore.ReadSourceAsync(connection, transaction, scope,
+                    new("message", message, DateTime.UtcNow, ""), token, offset, project);
+                return source!.Value.Content;
+            }
+            // The text the server appended is no evidence of what the person asked for, in the first fragment or in a
+            // later one, whose spans count from its own start.
+            Assert.Equal("user_request: α🙂Start", await Read(0));
+            Assert.Equal("user_request: ", await Read(8192));
+            Assert.StartsWith("user_request: α🙂Startwww", await Read(0, project: false));
+            await using (var transaction = await connection.BeginTransactionAsync(token))
+            {
+                await ConversationInputMutation.MarkAppendAsync(connection, transaction, "user_steering", "test-steering", token);
+                await Sql("UPDATE messages SET content=content||' Also count them.' WHERE id=@message", transaction);
+                await transaction.CommitAsync(token);
+            }
+            Assert.Equal(0L, await Sql("SELECT evidence_epoch FROM execution_scopes WHERE conversation_id=@conversation"));
+            Assert.Equal("user_request:  Also count them.", await Read(80007));
             // An ordinary prefix-extending edit is still a correction. The earlier
             // transaction's append identity must never leak into this mutation.
             await Sql("UPDATE messages SET content=content||' corrected' WHERE id=@message");
             Assert.Equal(1L, await Sql("SELECT evidence_epoch FROM execution_scopes WHERE conversation_id=@conversation"));
             Assert.Equal(0L, await Sql("SELECT count(*) FROM conversation_input_appends WHERE message_id=@message"));
-            await Assert.ThrowsAsync<InvalidOperationException>(() => store.ApplyAsync(expanded, owner.Id,
-                conversation, GoalLedgerTestDelta.Empty, null, token));
+            Assert.StartsWith("user_request: α🙂Startwww", await Read(0));
         }
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
     }

@@ -458,11 +458,14 @@ internal sealed class SubagentStore(
                     agentId, arguments.Title!, fork.Commit, null, token, branch, fork.SourceConversationId))
                 throw new InvalidOperationException("The project is not ready for an isolated subagent; nothing was created.");
         }
+        var (part, note) = await TaskLedgerStore.AssignAsync(connection, transaction, parent, toolId, arguments.Part, arguments.Title, [handle], token);
         var content = JsonSerializer.Serialize(new
         {
             handle,
+            part,
             state = occupied < settings.ActiveChildrenPerAgent && teamOccupied < settings.ActiveMembersPerTeam ? "starting" : "queued",
-            branch
+            branch,
+            note
         }, ModelInputJson.EscapedWithoutNulls);
         await CompleteToolAsync(connection, transaction, parent, toolId, content, token);
         await transaction.CommitAsync(token);
@@ -534,6 +537,20 @@ internal sealed class SubagentStore(
             taken.Parameters.AddWithValue("handle", handle);
             if (await taken.ExecuteScalarAsync(token) is not true) return handle;
         }
+    }
+
+    /// <summary>The lead's ledger tool (<see cref="TaskLedgerStore.ApplyAsync"/>), under the lock its subagent calls take.</summary>
+    internal async Task<string> LedgerAsync(RunWorker.RunClaim lead, Guid toolId, TaskLedgerTool.Arguments arguments, CancellationToken token)
+    {
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, lead.OwnerUserId, token);
+        await LockSelfAsync(ownerDb.Connection, ownerDb.Transaction, lead, token);
+        if (!(await CodingLead.ReadAsync(ownerDb.Connection, ownerDb.Transaction, lead.OwnerUserId, lead.ConversationId, lead.Id, token)).Ledger)
+            throw new InvalidOperationException("This conversation has no task ledger. Nothing was changed.");
+        var content = await TaskLedgerStore.ApplyAsync(ownerDb.Connection, ownerDb.Transaction, lead, toolId, arguments, token);
+        await CompleteToolAsync(ownerDb.Connection, ownerDb.Transaction, lead, toolId, content, token);
+        await ownerDb.Transaction.CommitAsync(token);
+        broadcaster.NotifyDurableStateChanged(lead.OwnerUserId, lead.ConversationId);
+        return content;
     }
 
     // ---- subagent status ----
@@ -1062,6 +1079,8 @@ internal sealed class SubagentStore(
         var result = new Dictionary<string, object?>
         {
             ["sent"] = recipients.Select(recipient => recipient.Label).ToArray(),
+            ["part"] = arguments.Part is null ? null : (await TaskLedgerStore.AssignAsync(connection, transaction, sender, toolId, arguments.Part,
+                null, [.. recipients.Select(recipient => recipient.Label)], token)).Part,
             ["held"] = wakes ? null : recipients.Where(recipient => recipient.Idle).Select(recipient => recipient.Label).ToArray() is { Length: > 0 } held
                 ? held : null,
             ["not_sent"] = skipped.Count == 0 ? null : skipped,
@@ -1717,20 +1736,23 @@ internal sealed class SubagentStore(
     /// waiting for its reply, one digest line per new board post (not its own, not one pushed to it; at most
     /// <see cref="MaximumDigestPosts"/>, then a count), and the team's token use when a budget is set. Appended to a frame
     /// that is recorded with the run's input and replayed unchanged, so provider prefix caches keep hitting and no call is
-    /// added. A coding conversation's main agent (<paramref name="lead"/>, <see cref="CodingLead"/>) also gets its turn's rule
-    /// and its subagents by state, with or without a team; also in a run its subagents' reports started, whose status is
+    /// added. A coding conversation's main agent (<paramref name="lead"/>, <see cref="CodingLead"/>) also gets its turn's rule,
+    /// its <see cref="TaskLedger"/> (<paramref name="ledger"/>) and its subagents by state, with or without a team; also in a run its subagents' reports started, whose status is
     /// written anew after a compaction, when the team line in its input is out of date. A subagent gets its own handle and its siblings (<see cref="SiblingsAsync"/>). Null when there is nothing
     /// to say. Read-only: the caller advances the read position (<see cref="RecordDigestAsync"/>) once the frame is recorded.
     /// </summary>
-    internal static async Task<TeamStatus?> TeamStatusAsync(string connectionString, RunWorker.RunClaim claim, bool lead, CancellationToken token)
+    internal static async Task<TeamStatus?> TeamStatusAsync(string connectionString, RunWorker.RunClaim claim, bool lead, bool ledger,
+        CancellationToken token)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, token);
         var lines = new List<string>();
         if (lead)
         {
-            lines.Add(CodingLead.TurnRule);
-            if (CodingLead.RosterLine(await RosterAsync(ownerDb.Connection, ownerDb.Transaction, claim.ConversationId, token)) is { } roster)
-                lines.Add(roster);
+            var members = await RosterAsync(ownerDb.Connection, ownerDb.Transaction, claim.ConversationId, token);
+            var stored = ledger ? await TaskLedgerStore.ReadAsync(ownerDb.Connection, ownerDb.Transaction, claim.ConversationId, token) : null;
+            lines.Add(CodingLead.TurnRule + (ledger && stored is null ? " " + CodingLead.StartLedgerRule : ""));
+            if (stored is not null) lines.Add(stored.Ledger.Describe(members));
+            if (CodingLead.RosterLine(members) is { } roster) lines.Add(roster);
         }
         if (claim.IsSubagent && await SiblingsAsync(ownerDb.Connection, ownerDb.Transaction, claim.ConversationId, token) is { Siblings.Count: > 0 } known)
             lines.Add($"You are {known.Self}. Your siblings: {string.Join("; ", known.Siblings)}.");
@@ -1794,17 +1816,18 @@ internal sealed class SubagentStore(
         $"Team: waiting for your reply: {string.Join(", ", handles)} (answer with subagent send).";
 
     /// <summary>
-    /// A live subagent of a conversation: its state (as the team list gives it), whether its branch has unmerged work, and
-    /// whether it waits for its parent's reply.
+    /// A live subagent of a conversation, or a retired one whose branch is parked with unmerged work: its state (as the team
+    /// list gives it), whether its branch has unmerged work, and whether it waits for its parent's reply.
     /// </summary>
     internal sealed record RosterMember(string Handle, string State, bool Unmerged, bool AwaitsReply = false)
     {
         internal bool Working => State is "queued" or "running" or "waiting";
+        internal bool Retired => State == "retired";
     }
 
     /// <summary>
-    /// The conversation's own subagents that are not retired, oldest first, at most <see cref="MaximumListed"/>: when more
-    /// exist, those at work are kept first, then those with unmerged work, then the newest.
+    /// The conversation's own subagents that are not retired or left unmerged work, oldest first, at most
+    /// <see cref="MaximumListed"/>: when more exist, those at work are kept first, then those with unmerged work, then the newest.
     /// </summary>
     internal static async Task<IReadOnlyList<RosterMember>> RosterAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction,
         Guid conversation, CancellationToken token)
@@ -1812,10 +1835,10 @@ internal sealed class SubagentStore(
         await using var command = new NpgsqlCommand($"""
             WITH live AS (
                 SELECT m.handle,{StateSql("m")} AS state,
-                    COALESCE(member_branch.status='active' AND member_branch.unmerged IS NOT NULL,FALSE) AS unmerged,
+                    COALESCE(member_branch.status IN ('active','parked') AND member_branch.unmerged IS NOT NULL,FALSE) AS unmerged,
                     {WaitingForSql("m")} AS waiting_for,m.created_at,m.id
                 FROM team_members m {LatestActivationSql("m")} {SubagentWorktrees.BranchJoinSql("m")}
-                WHERE m.parent_conversation_id=@conversation AND m.retired_at IS NULL AND {VisibleSql("m")}
+                WHERE m.parent_conversation_id=@conversation AND (m.retired_at IS NULL OR member_branch.status='parked') AND {VisibleSql("m")}
             ), listed AS (
                 SELECT * FROM live
                 ORDER BY (state IN ('queued','running','waiting')) DESC,unmerged DESC,created_at DESC,id DESC LIMIT {MaximumListed})

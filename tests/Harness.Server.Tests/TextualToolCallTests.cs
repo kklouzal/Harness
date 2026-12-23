@@ -72,7 +72,7 @@ public sealed class TextualToolCallTests
         "```\n<tool_call>{\"name\":\"exec\",\"arguments\":{}}</tool_call>\n```",
         // Unknown, private and unadvertised names.
         "<tool_call>\n<function=delete_everything>\n<parameter=path>\n/\n</parameter>\n</function>\n</tool_call>",
-        "<tool_call>{\"name\":\"submit_goal_delta\",\"arguments\":{}}</tool_call>",
+        "<tool_call>{\"name\":\"submit_skill_discovery\",\"arguments\":{}}</tool_call>",
         "<tool_call>\n<function=exec>\n</function>\n</tool_call>\n<tool_call>\n<function=nope>\n</function>\n</tool_call>",
         // Not one of the two envelope shapes, or not complete.
         "<tool_call>",

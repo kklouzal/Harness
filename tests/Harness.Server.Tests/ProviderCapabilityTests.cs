@@ -49,7 +49,7 @@ public sealed class ProviderCapabilityTests
     public void UseForNarrowsAProvidersPurposesToItsFamily_OnlyOnTypesServingBoth()
     {
         ProviderPurpose[] conversation = [ProviderPurpose.Chat, ProviderPurpose.Compaction, ProviderPurpose.MemoryCurator,
-            ProviderPurpose.GoalLedger, ProviderPurpose.SkillLearning];
+            ProviderPurpose.SkillLearning];
         foreach (var descriptor in new[] { LlamaCppProviderAdapter.PluginDescriptor, VllmProviderAdapter.PluginDescriptor })
         {
             Assert.True(descriptor.OffersUseFor);
@@ -132,13 +132,11 @@ public sealed class ProviderCapabilityTests
         Assert.True(LlamaCppProviderAdapter.PluginDescriptor.TypeSupports(ProviderPurpose.Chat));
         Assert.True(LlamaCppProviderAdapter.PluginDescriptor.TypeSupports(ProviderPurpose.Compaction));
         Assert.True(LlamaCppProviderAdapter.PluginDescriptor.TypeSupports(ProviderPurpose.Embedding));
-        Assert.True(LlamaCppProviderAdapter.PluginDescriptor.TypeSupports(ProviderPurpose.GoalLedger));
         Assert.True(LlamaCppProviderAdapter.PluginDescriptor.TypeSupports(ProviderPurpose.SkillLearning));
 
         Assert.True(CodexProviderAdapter.PluginDescriptor.TypeSupports(ProviderPurpose.Chat));
         Assert.False(CodexProviderAdapter.PluginDescriptor.TypeSupports(ProviderPurpose.Compaction));
         Assert.False(CodexProviderAdapter.PluginDescriptor.TypeSupports(ProviderPurpose.Embedding));
-        Assert.False(CodexProviderAdapter.PluginDescriptor.TypeSupports(ProviderPurpose.GoalLedger));
         Assert.False(CodexProviderAdapter.PluginDescriptor.TypeSupports(ProviderPurpose.SkillLearning));
         Assert.True(CodexProviderAdapter.PluginDescriptor.Supports(
             ProviderCapabilities.NativeContinuation));
@@ -175,7 +173,6 @@ public sealed class ProviderCapabilityTests
         };
         Assert.False(textOnly.TypeSupports(ProviderPurpose.MemoryCurator));
         Assert.False(textOnly.TypeSupports(ProviderPurpose.Compaction));
-        Assert.False(textOnly.TypeSupports(ProviderPurpose.GoalLedger));
         Assert.False(textOnly.TypeSupports(ProviderPurpose.SkillLearning));
 
         var speech = new ProviderPluginDescriptor(
@@ -204,14 +201,14 @@ public sealed class ProviderCapabilityTests
     }
 
     [Fact]
-    public void GoalPurposeRequiresPrivateFunctionSubmissionRatherThanJsonOutputAlone()
+    public void SkillLearningRequiresPrivateFunctionSubmissionRatherThanJsonOutputAlone()
     {
         var descriptor = new ProviderPluginDescriptor("structured", "Structured",
             ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion |
             ProviderCapabilities.StructuredOutput, []);
-        Assert.False(descriptor.TypeSupports(ProviderPurpose.GoalLedger));
+        Assert.False(descriptor.TypeSupports(ProviderPurpose.SkillLearning));
         descriptor = descriptor with { Capabilities = descriptor.Capabilities | ProviderCapabilities.FunctionSubmission };
-        Assert.True(descriptor.TypeSupports(ProviderPurpose.GoalLedger));
+        Assert.True(descriptor.TypeSupports(ProviderPurpose.SkillLearning));
         Assert.Contains("functionSubmission", descriptor.CapabilityNames);
         Assert.Equal(ProviderCapabilities.FunctionSubmission,
             ProviderPluginDescriptor.KnownCapabilities & ProviderCapabilities.FunctionSubmission);

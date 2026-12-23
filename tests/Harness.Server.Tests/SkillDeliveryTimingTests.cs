@@ -30,10 +30,10 @@ public sealed partial class SkillEvidenceRegressionTests
         var session = f.Session("just-in-time");
         // The task names nothing of it, and one step is no prefix.
         var first = AddBoundary(f.Input, await Boundary(f, 1), 1);
-        Assert.DoesNotContain(await session.PrepareAsync(first, null, f.Token, atBoundary: true), m => m.Skill is not null);
+        Assert.DoesNotContain(await session.PrepareAsync(first, f.Token, atBoundary: true), m => m.Skill is not null);
         // The second step begins the procedure: delivered before the next model request.
         var second = AddBoundary(first, await Boundary(f, 2, "file_search"), 2, "file_search");
-        var prepared = await session.PrepareAsync(second, null, f.Token, atBoundary: true);
+        var prepared = await session.PrepareAsync(second, f.Token, atBoundary: true);
         Assert.Equal(skill.Id, Assert.Single(prepared, m => m.OptionalSkill).Skill!.SkillId);
         await session.SubmitAsync(prepared, f.Token);
         await session.AcceptAsync(f.Token);
@@ -50,12 +50,12 @@ public sealed partial class SkillEvidenceRegressionTests
             Kiwi with { Title = "List zebra archive members", Summary = "Lists the zebra archive before extracting it." });
         var session = f.Session("nominated");
         // The task's words select it, but nothing has begun its procedure yet.
-        Assert.DoesNotContain(await session.PrepareAsync(f.Input, "zebra archive", f.Token), m => m.OptionalSkill);
+        Assert.DoesNotContain(await session.PrepareAsync(f.Input, f.Token), m => m.OptionalSkill);
         var other = AddBoundary(f.Input, await Boundary(f, 1, "exec"), 1, "exec");
-        Assert.DoesNotContain(await session.PrepareAsync(other, null, f.Token, atBoundary: true), m => m.OptionalSkill);
+        Assert.DoesNotContain(await session.PrepareAsync(other, f.Token, atBoundary: true), m => m.OptionalSkill);
         // Its first step: a third of its procedure, enough for a skill the task selected (not for any other).
         var begun = AddBoundary(other, await Boundary(f, 2), 2);
-        var prepared = await session.PrepareAsync(begun, null, f.Token, atBoundary: true);
+        var prepared = await session.PrepareAsync(begun, f.Token, atBoundary: true);
         Assert.Equal(skill.Id, Assert.Single(prepared, m => m.OptionalSkill).Skill!.SkillId);
         await session.SubmitAsync(prepared, f.Token);
         await session.AcceptAsync(f.Token);

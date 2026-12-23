@@ -13,11 +13,8 @@ internal sealed class ToolPairCompactionMaintenance(
     ProviderAdapterCatalog providerAdapters,
     ProviderCompactionService compactionService,
     ILogger<ToolPairCompactionMaintenance> logger,
-    GoalLedgerSettings? goalLedgerSettings = null,
-    RuntimeContextStatusService? runtimeContextStatusService = null,
     AssistantDeltaBroadcaster? deltaBroadcaster = null)
 {
-    private readonly RuntimeContextStatusService roleSupport = runtimeContextStatusService ?? new();
     internal const int MaxSummaryAttemptsPerMaintenance = 4;
 
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
@@ -58,12 +55,6 @@ internal sealed class ToolPairCompactionMaintenance(
                 _connectionString, ownerUserId, conversationId, loaded.ScopeId, "toolPair", cancellationToken);
             var effectiveTools = await ConversationToolCatalog.ResolveAsync(loaded.IsSubagent, _connectionString,
                 ownerUserId, conversationId, cancellationToken, triggerRunId, loaded.Delegates);
-            if (loaded.GoalFrames.Count == 0 && loaded.GoalLedger is not null)
-                loaded = loaded with
-                {
-                    GoalSystemRole = await GoalGuidance.UseSystemRoleAsync(
-                    contextProvider, providerAdapters, roleSupport, cancellationToken, effectiveTools)
-                };
             if (!loaded.Tools.Any(tool => tool.PairSummary is null
                                          && tool.Status is not ("pending" or "running")))
             {
@@ -383,7 +374,7 @@ internal sealed class ToolPairCompactionMaintenance(
                    cc.id, cc.cutoff_kind, cc.cutoff_source_id, cc.content, cc.recent_content,
                    cc.context_tokens_before, cc.context_tokens_after,
                    cc.context_maximum_tokens, cc.protected_suffix_rendered_tokens,
-                   cc.context_usage_unit, gl.revision, gl.ledger::text, scope.id,
+                   cc.context_usage_unit, scope.id,
                    CASE WHEN @scope_run IS NULL THEN c.reasoning_effort ELSE (
                        SELECT provider_reasoning_effort FROM runs selected_run
                        WHERE selected_run.id=@scope_run AND selected_run.owner_user_id=c.owner_user_id
@@ -402,18 +393,6 @@ internal sealed class ToolPairCompactionMaintenance(
                AND cc.owner_user_id = c.owner_user_id
                AND cc.conversation_id = c.id
                AND cc.status = 'succeeded'
-            LEFT JOIN LATERAL (
-                SELECT revision, ledger
-                FROM conversation_goal_ledger_updates
-                WHERE owner_user_id=c.owner_user_id AND conversation_id=c.id
-                  AND status='succeeded' AND execution_scope_id=scope.id
-                  AND evidence_version=scope.evidence_epoch
-                  AND (observation_cursor IS NOT NULL OR source_content_sha256=(
-                      SELECT sha256(convert_to(content, 'UTF8')) FROM messages
-                      WHERE id=source_message_id AND owner_user_id=c.owner_user_id
-                        AND conversation_id=c.id))
-                ORDER BY revision DESC LIMIT 1
-            ) gl ON {GoalLedgerSettings.ActiveSql}
             WHERE c.id = @conversation_id AND c.owner_user_id = @owner_user_id;
 
             SELECT m.id, m.run_id, m.run_sequence, m.role,
@@ -467,24 +446,17 @@ internal sealed class ToolPairCompactionMaintenance(
         command.Parameters.AddWithValue("conversation_id", conversationId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("include_reasoning", replayPolicy != ProviderReasoningReplayPolicy.Unknown);
-        GoalLedgerSettings.AddActiveParameters(command, goalLedgerSettings, ownerUserId, conversationId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
-        var isSubagent = !reader.IsDBNull(17);
-        var delegates = isSubagent && reader.GetBoolean(17);
+        var isSubagent = !reader.IsDBNull(15);
+        var delegates = isSubagent && reader.GetBoolean(15);
         var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(0), isSubagent, codingOverlay, mcpInstructions,
             multiUserChannel, delegates, voiceBinding && !isSubagent);
-        var scopeId = reader.GetGuid(14);
-        var effort = reader.IsDBNull(15) ? null : reader.GetString(15);
-        var agentId = reader.GetGuid(16);
+        var scopeId = reader.GetGuid(12);
+        var effort = reader.IsDBNull(13) ? null : reader.GetString(13);
+        var agentId = reader.GetGuid(14);
         var activeRunId = reader.IsDBNull(1) ? (Guid?)null : reader.GetGuid(1);
         var activeCompaction = ActiveConversationCompaction.Read(reader, 2);
-        GoalLedgerProjection? goalLedger = null;
-        if (!reader.IsDBNull(12) && !reader.IsDBNull(13))
-        {
-            var revision = reader.GetInt64(12);
-            goalLedger = GoalLedgerProjection.From(GoalLedgerContract.ParseStored(reader.GetString(13)), revision);
-        }
 
         var messages = new List<LoadedMessage>();
         await reader.NextResultAsync(cancellationToken);
@@ -557,8 +529,6 @@ internal sealed class ToolPairCompactionMaintenance(
         if (messages.Any(message => message.PayloadOmitted) || tools.Any(tool => tool.PayloadOmitted))
             throw new InvalidOperationException("Tool-pair maintenance retained a row that was loaded without its payload.");
         await reader.DisposeAsync();
-        var state = await GoalGuidanceStore.ReadAsync(connection, transaction, ownerUserId, scopeId, cancellationToken);
-        var frames = GoalGuidance.Retained(state, contextProvider, effort, systemPrompt, activeCompaction?.Id);
         var window = SkillContextSession.WindowKey(activeCompaction?.Id, contextProvider, effort);
         var skills = await SkillContextSession.LoadRetainedAsync(_connectionString, ownerUserId, agentId, scopeId,
             window, cancellationToken, connection, transaction,
@@ -566,7 +536,7 @@ internal sealed class ToolPairCompactionMaintenance(
         var statusFrames = await RuntimeStatusFrames.LoadAsync(connection, transaction, scopeId, window, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return new LoadedConversation(systemPrompt, activeCompaction, contextProvider, activeRunId, messages, tools,
-            goalLedger, frames, false, skills, effort, scopeId, isSubagent, replayPolicy, statusFrames, delegates);
+            skills, effort, scopeId, isSubagent, replayPolicy, statusFrames, delegates);
     }
 
     internal static async Task<bool> PersistSummaryAndInvalidateContinuationAsync(
@@ -641,28 +611,7 @@ internal sealed class ToolPairCompactionMaintenance(
               AND provider_pair_summary IS NOT NULL
               AND provider_pair_compacted_at IS NOT NULL
               AND raw_payload_retired_at IS NULL
-              AND @as_of >= provider_pair_compacted_at + interval '120 days'
-              -- Keep a partially consumed tool representation stable until the
-              -- observer finishes it. At most one event per ledger scope is pinned.
-              AND NOT EXISTS (
-                  SELECT 1 FROM conversation_goal_ledger_updates gl
-                  WHERE gl.owner_user_id=@owner_user_id AND gl.conversation_id=@conversation_id
-                    AND gl.status='pending'
-                    AND gl.observation_cursor->>'Id'=tool_executions.id::text
-                    AND (gl.observation_cursor->>'Kind')::int=1
-                    AND gl.execution_scope_id=(SELECT execution_scope_id FROM runs WHERE id=tool_executions.run_id)
-                    AND gl.evidence_version=(SELECT evidence_epoch FROM execution_scopes
-                        WHERE id=gl.execution_scope_id AND owner_user_id=@owner_user_id)
-                    AND (gl.observation_cursor->>'Offset')::int
-                        < (gl.observation_cursor->>'TotalCharacters')::int)
-              AND NOT EXISTS (
-                  SELECT 1 FROM goal_ledgers ledger JOIN execution_scopes scope ON scope.id=ledger.scope_id
-                  WHERE scope.id=(SELECT execution_scope_id FROM runs WHERE id=tool_executions.run_id)
-                    AND scope.owner_user_id=@owner_user_id AND ledger.accepted_epoch=scope.evidence_epoch
-                    AND ledger.observation_cursor->>'Id'=tool_executions.id::text
-                    AND (ledger.observation_cursor->>'Kind')::int=1
-                    AND (ledger.observation_cursor->>'Offset')::int
-                        < (ledger.observation_cursor->>'TotalCharacters')::int);
+              AND @as_of >= provider_pair_compacted_at + interval '120 days';
             """;
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
@@ -745,12 +694,11 @@ internal sealed class ToolPairCompactionMaintenance(
     // The durable context the trigger is defined over, projected as conversation
     // compaction measures it. Unbounded here: the caller applies the request bound.
     private static List<HarnessMessage> CurrentTranscript(LoadedConversation loaded) =>
-        GoalGuidance.Current(SkillContextSession.Project(RuntimeStatusFrames.Project(
-                HarnessTranscript.CreateConversation(loaded.SystemPrompt, loaded.ActiveCompaction,
-                    DurableMessages(loaded.Messages), DurableTools(loaded.Tools),
-                    maximumContentBytes: int.MaxValue, replayPolicy: loaded.ReplayPolicy),
-                loaded.StatusFrames), loaded.Skills),
-            loaded.GoalFrames, loaded.GoalLedger, loaded.GoalSystemRole);
+        SkillContextSession.Project(RuntimeStatusFrames.Project(
+            HarnessTranscript.CreateConversation(loaded.SystemPrompt, loaded.ActiveCompaction,
+                DurableMessages(loaded.Messages), DurableTools(loaded.Tools),
+                maximumContentBytes: int.MaxValue, replayPolicy: loaded.ReplayPolicy),
+            loaded.StatusFrames), loaded.Skills);
 
     private static IReadOnlyList<HarnessMessage> OccupancyBaseTranscript(LoadedConversation loaded)
     {
@@ -760,13 +708,7 @@ internal sealed class ToolPairCompactionMaintenance(
         result.AddRange(loaded.StatusFrames.Select(frame => HarnessMessage.User(frame.Content)));
         // A planning-only user anchor keeps the late-system form valid. It is
         // counted conservatively here, not stored or sent to the summarizer.
-        if (loaded.GoalFrames.Count > 0 || loaded.GoalLedger is not null || loaded.Skills.Count > 0)
-        {
-            result.Add(HarnessMessage.User("Continue the current task."));
-            if (loaded.GoalFrames.Count > 0)
-                result.AddRange(loaded.GoalFrames.Select(frame => GoalGuidance.Message(frame)));
-            else result = GoalGuidance.WithSnapshot(result, loaded.GoalLedger, loaded.GoalSystemRole);
-        }
+        if (loaded.Skills.Count > 0) result.Add(HarnessMessage.User("Continue the current task."));
         return SkillContextSession.ReserveRebuild(result, loaded.Skills);
     }
 
@@ -794,7 +736,6 @@ internal sealed class ToolPairCompactionMaintenance(
         string SystemPrompt, ActiveConversationCompaction? ActiveCompaction,
         ProviderConfig Provider, Guid? ActiveRunId,
         IReadOnlyList<LoadedMessage> Messages, IReadOnlyList<LoadedTool> Tools,
-        GoalLedgerProjection? GoalLedger, IReadOnlyList<GoalGuidanceFrame> GoalFrames, bool GoalSystemRole,
         IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)> Skills,
         string? ReasoningEffort, Guid ScopeId, bool IsSubagent, ProviderReasoningReplayPolicy ReplayPolicy,
         IReadOnlyList<RuntimeStatusFrame> StatusFrames, bool Delegates = false);

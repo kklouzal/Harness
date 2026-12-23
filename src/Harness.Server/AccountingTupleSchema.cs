@@ -3,7 +3,7 @@ internal static class AccountingTupleSchema
     // Current tuple definitions live here once. NULL means wholly unknown,
     // not a zero counter or a partially known identity. The initializer applies
     // this inside its existing transaction before readiness/publication.
-    internal static readonly string Sql = $$"""
+    internal const string Sql = """
         CREATE TEMPORARY TABLE expected_run_accounting_checks (
             prompt_tokens bigint, completion_tokens bigint, total_tokens bigint,
             provider_context_tokens bigint, provider_context_maximum_tokens bigint,
@@ -16,24 +16,6 @@ internal static class AccountingTupleSchema
                 (provider_context_tokens IS NULL AND provider_context_maximum_tokens IS NULL)
                 OR (provider_context_tokens IS NOT NULL AND provider_context_maximum_tokens IS NOT NULL
                     AND provider_context_tokens >= 0 AND provider_context_maximum_tokens > 0))
-        ) ON COMMIT DROP;
-        CREATE TEMPORARY TABLE expected_goal_accounting_checks (
-            prompt_tokens integer, completion_tokens integer, total_tokens integer,
-            provider_id uuid, provider_name text, provider_type text, provider_base_url text,
-            provider_model text, provider_request_timeout_seconds integer,
-            CONSTRAINT conversation_goal_ledger_updates_usage_check CHECK (
-                (prompt_tokens IS NULL AND completion_tokens IS NULL AND total_tokens IS NULL)
-                OR (prompt_tokens IS NOT NULL AND completion_tokens IS NOT NULL AND total_tokens IS NOT NULL
-                    AND prompt_tokens >= 0 AND completion_tokens >= 0
-                    AND total_tokens = prompt_tokens + completion_tokens)),
-            CONSTRAINT conversation_goal_ledger_updates_provider_snapshot_check CHECK (
-                (provider_id IS NULL AND provider_name IS NULL AND provider_type IS NULL
-                    AND provider_base_url IS NULL AND provider_model IS NULL
-                    AND provider_request_timeout_seconds IS NULL)
-                OR (provider_id IS NOT NULL AND provider_name IS NOT NULL
-                    AND provider_type IS NOT NULL AND provider_model IS NOT NULL
-                    AND provider_request_timeout_seconds IS NOT NULL
-                    AND provider_request_timeout_seconds BETWEEN 1 AND {{DatabaseInitializer.MaxRequestTimeoutSecondsSql}}))
         ) ON COMMIT DROP;
         CREATE TEMPORARY TABLE expected_wiki_tuple_checks (
             embedding public.vector, embedding_provider text, embedding_model text,
@@ -72,7 +54,6 @@ internal static class AccountingTupleSchema
                        pg_get_constraintdef(canonical.oid, true) AS definition
                 FROM (VALUES
                     ('runs', 'expected_run_accounting_checks'),
-                    ('conversation_goal_ledger_updates', 'expected_goal_accounting_checks'),
                     ('memory_consolidation_page_state', 'expected_wiki_tuple_checks')
                 ) mapping(target, template)
                 JOIN pg_constraint canonical ON canonical.conrelid=mapping.template::regclass

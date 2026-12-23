@@ -37,7 +37,7 @@ public sealed class SkillLearningEvalLiveTests(ITestOutputHelper output)
             var origin = item.GetProperty("origin").GetString()!;
             if (kind == "message")
             {
-                var spans = item.GetProperty("spans").Deserialize<GoalLedgerInputSpan[]>(new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+                var spans = item.GetProperty("spans").Deserialize<MessageInputSpan[]>(new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
                 text = SkillLearningStore.ExcludeInternalAppends(text, spans);
             }
             var id = new Guid(index++, 0, 0, new byte[8]);

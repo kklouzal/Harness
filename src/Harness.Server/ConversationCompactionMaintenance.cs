@@ -22,11 +22,8 @@ internal sealed class ConversationCompactionMaintenance(
     ProviderAdapterCatalog providerAdapters,
     ProviderCompactionService compactionService,
     AssistantDeltaBroadcaster deltaBroadcaster,
-    ILogger<ConversationCompactionMaintenance> logger,
-    GoalLedgerSettings? goalLedgerSettings = null,
-    RuntimeContextStatusService? runtimeContextStatusService = null)
+    ILogger<ConversationCompactionMaintenance> logger)
 {
-    private readonly RuntimeContextStatusService roleSupport = runtimeContextStatusService ?? new();
     private const string InterruptedError =
         "Conversation compaction was interrupted before it completed.";
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
@@ -161,10 +158,6 @@ internal sealed class ConversationCompactionMaintenance(
                 audioTools: configurationSnapshot.AudioTools, delegates: loaded.Delegates, ownWorktree: ownWorktree,
                 ebayTools: configurationSnapshot.EbayTools),
                 configurationSnapshot.DisabledTools), configurationSnapshot.Mcp);
-            var goalSystemRole = loaded.GoalLedger is not null && await GoalGuidance.UseSystemRoleAsync(
-                contextProvider, providerAdapters, roleSupport, cancellationToken, effectiveTools);
-            var goalFrames = GoalGuidance.Retained(loaded.GoalState, contextProvider,
-                loaded.ReasoningEffort, loaded.SystemPrompt, loaded.ActiveCompaction?.Id);
             var projected = ConversationCompactionProjection.Apply(
                 loaded.Messages, loaded.Tools, loaded.ActiveCompaction);
             var groups = ConversationCompactionProjection.BuildGroups(
@@ -200,9 +193,9 @@ internal sealed class ConversationCompactionMaintenance(
             var canonicalBefore = byteAnalysis
                 ? CreateMaintenanceTranscript(
                     HarnessTranscript.CreateConversation(loaded.SystemPrompt, loaded.ActiveCompaction, [], []),
-                    groups, loaded.GoalLedger, goalFrames, goalSystemRole, loaded.Skills, loaded.ReplayPolicy, loaded.StatusFrames)
+                    groups, loaded.Skills, loaded.ReplayPolicy, loaded.StatusFrames)
                 : CreateProjectedTranscript(loaded.SystemPrompt, loaded.ActiveCompaction,
-                    projected.Messages, projected.Tools, loaded.GoalLedger, goalFrames, goalSystemRole, loaded.Skills, loaded.ReplayPolicy,
+                    projected.Messages, projected.Tools, loaded.Skills, loaded.ReplayPolicy,
                     loaded.StatusFrames);
             var countedContextFingerprint = CompactionPublicationGuard.PromptFingerprint(
                 canonicalBefore, loaded.EvidenceEpoch, loaded.ReasoningEffort);
@@ -426,14 +419,13 @@ internal sealed class ConversationCompactionMaintenance(
             var compactedTranscript = byteAnalysis
                 ? CreateMaintenanceTranscript(
                     HarnessTranscript.CreateConversation(loaded.SystemPrompt,
-                        archiveResult.Content, recentResult.Content, [], []), retainedGroups, loaded.GoalLedger, systemRole: goalSystemRole, replayPolicy: loaded.ReplayPolicy)
+                        archiveResult.Content, recentResult.Content, [], []), retainedGroups, replayPolicy: loaded.ReplayPolicy)
                 : CreateProjectedTranscript(
                 loaded.SystemPrompt,
                 archiveResult.Content,
                 recentResult.Content,
                 retainedGroups.SelectMany(group => group.Messages).DistinctBy(message => message.Id).ToArray(),
-                retainedGroups.SelectMany(group => group.Tools).ToArray(),
-                loaded.GoalLedger, systemRole: goalSystemRole, replayPolicy: loaded.ReplayPolicy);
+                retainedGroups.SelectMany(group => group.Tools).ToArray(), replayPolicy: loaded.ReplayPolicy);
             compactedTranscript = SkillContextSession.ReserveRebuild(compactedTranscript, loaded.Skills);
             var contextUsageAfter = hasExactMetrics
                 ? ProviderResultContract.ValidatePromptTokenCount(
@@ -456,12 +448,12 @@ internal sealed class ConversationCompactionMaintenance(
             var withReceipt = byteAnalysis
                 ? CreateMaintenanceTranscript(
                     HarnessTranscript.CreateConversation(loaded.SystemPrompt, candidateCompaction, [], []),
-                    retainedGroups, loaded.GoalLedger, systemRole: goalSystemRole, replayPolicy: loaded.ReplayPolicy)
+                    retainedGroups, replayPolicy: loaded.ReplayPolicy)
                 : CreateProjectedTranscript(
                 loaded.SystemPrompt,
                 candidateCompaction,
                 retainedGroups.SelectMany(group => group.Messages).DistinctBy(message => message.Id).ToArray(),
-                retainedGroups.SelectMany(group => group.Tools).ToArray(), loaded.GoalLedger, systemRole: goalSystemRole, replayPolicy: loaded.ReplayPolicy);
+                retainedGroups.SelectMany(group => group.Tools).ToArray(), replayPolicy: loaded.ReplayPolicy);
             withReceipt = SkillContextSession.ReserveRebuild(withReceipt, loaded.Skills);
             var actualUsageAfter = hasExactMetrics
                 ? ProviderResultContract.ValidatePromptTokenCount(
@@ -511,7 +503,7 @@ internal sealed class ConversationCompactionMaintenance(
                 compactedGroups.Length,
                 sourceDigest,
                 contextProvider, configurationFingerprint, countedContextFingerprint,
-                CompactionPublicationGuard.SettingsFingerprint(currentRuntimeSettings), goalSystemRole, byteAnalysis,
+                CompactionPublicationGuard.SettingsFingerprint(currentRuntimeSettings), byteAnalysis,
                 cancellationToken);
             committedOutcome = new("compacted", "Compaction committed; rebuild the provider context before resuming generation. Usage after includes the receipt.",
                 pendingId, currentUsage, actualUsageAfter, usageUnit, cutoffGroup.Kind,
@@ -601,7 +593,7 @@ internal sealed class ConversationCompactionMaintenance(
                    cc.context_tokens_before, cc.context_tokens_after,
                    cc.context_maximum_tokens, cc.protected_suffix_rendered_tokens,
                    cc.context_usage_unit,
-                   gl.revision, gl.ledger::text, cc.completed_at,
+                   cc.completed_at,
                    -- A member's delegates flag (its depth class); NULL for a conversation that is no member.
                    (SELECT task.delegates FROM team_members task
                        WHERE task.conversation_id=c.id AND task.owner_user_id=c.owner_user_id),
@@ -617,18 +609,6 @@ internal sealed class ConversationCompactionMaintenance(
                AND cc.owner_user_id = c.owner_user_id
                AND cc.conversation_id = c.id
                AND cc.status = 'succeeded'
-            LEFT JOIN LATERAL (
-                SELECT revision, ledger
-                FROM conversation_goal_ledger_updates
-                WHERE owner_user_id=c.owner_user_id AND conversation_id=c.id
-                  AND status='succeeded' AND execution_scope_id=scope.id
-                  AND evidence_version=scope.evidence_epoch
-                  AND (observation_cursor IS NOT NULL OR source_content_sha256=(
-                      SELECT sha256(convert_to(content, 'UTF8')) FROM messages
-                      WHERE id=source_message_id AND owner_user_id=c.owner_user_id
-                        AND conversation_id=c.id))
-                ORDER BY revision DESC LIMIT 1
-            ) gl ON {GoalLedgerSettings.ActiveSql}
             WHERE c.id = @conversation_id AND c.owner_user_id = @owner_user_id;
 
             SELECT m.id, m.run_id, m.run_sequence, m.role,
@@ -682,25 +662,18 @@ internal sealed class ConversationCompactionMaintenance(
         command.Parameters.AddWithValue("conversation_id", conversationId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("include_reasoning", replayPolicy != ProviderReasoningReplayPolicy.Unknown);
-        GoalLedgerSettings.AddActiveParameters(command, goalLedgerSettings, ownerUserId, conversationId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
-        var isSubagent = !reader.IsDBNull(14);
-        var delegates = isSubagent && reader.GetBoolean(14);
-        var scopeId = reader.GetGuid(15);
-        var effort = reader.IsDBNull(16) ? null : reader.GetString(16);
-        var agentId = reader.GetGuid(17);
-        var evidenceEpoch = reader.GetInt64(18);
+        var isSubagent = !reader.IsDBNull(12);
+        var delegates = isSubagent && reader.GetBoolean(12);
+        var scopeId = reader.GetGuid(13);
+        var effort = reader.IsDBNull(14) ? null : reader.GetString(14);
+        var agentId = reader.GetGuid(15);
+        var evidenceEpoch = reader.GetInt64(16);
         var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(0), isSubagent, codingOverlay, mcpInstructions,
             multiUserChannel, delegates, voiceBinding && !isSubagent);
         var active = ActiveConversationCompaction.Read(reader, 1);
-        var compactedAt = reader.IsDBNull(13) ? (DateTime?)null : reader.GetDateTime(13);
-        GoalLedgerProjection? goalLedger = null;
-        if (!reader.IsDBNull(11) && !reader.IsDBNull(12))
-        {
-            var revision = reader.GetInt64(11);
-            goalLedger = GoalLedgerProjection.From(GoalLedgerContract.ParseStored(reader.GetString(12)), revision);
-        }
+        var compactedAt = reader.IsDBNull(11) ? (DateTime?)null : reader.GetDateTime(11);
 
         var messages = new List<HarnessDurableMessage>();
         await reader.NextResultAsync(cancellationToken);
@@ -717,7 +690,6 @@ internal sealed class ConversationCompactionMaintenance(
         messages = replayHistory.Messages.ToList();
         tools = replayHistory.Tools.ToList();
         await reader.DisposeAsync();
-        var goalState = await GoalGuidanceStore.ReadAsync(connection, snapshot, ownerUserId, scopeId, cancellationToken);
         IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)> skills = [];
         IReadOnlyList<RuntimeStatusFrame> statusFrames = [];
         if (contextProvider is not null)
@@ -730,7 +702,7 @@ internal sealed class ConversationCompactionMaintenance(
             statusFrames = await RuntimeStatusFrames.LoadAsync(connection, snapshot, scopeId, window, cancellationToken);
         }
         if (ownedTransaction is not null) await ownedTransaction.CommitAsync(cancellationToken);
-        return new LoadedConversation(systemPrompt, active, messages, tools, goalLedger, isSubagent, goalState, effort, skills, scopeId, evidenceEpoch, replayPolicy,
+        return new LoadedConversation(systemPrompt, active, messages, tools, isSubagent, effort, skills, scopeId, evidenceEpoch, replayPolicy,
             statusFrames, delegates);
     }
 
@@ -742,7 +714,6 @@ internal sealed class ConversationCompactionMaintenance(
     private static List<HarnessMessage> CreateMaintenanceTranscript(
         IReadOnlyList<HarnessMessage> prefix,
         IReadOnlyList<ConversationHistoryGroup> groups,
-        GoalLedgerProjection? goalLedger = null, IReadOnlyList<GoalGuidanceFrame>? frames = null, bool systemRole = false,
         IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)>? skills = null,
         ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Unknown,
         IReadOnlyList<RuntimeStatusFrame>? statusFrames = null)
@@ -777,7 +748,6 @@ internal sealed class ConversationCompactionMaintenance(
         }
         result = RuntimeStatusFrames.Project(result, statusFrames ?? []);
         result = SkillContextSession.Project(result, skills ?? []);
-        result = GoalGuidance.Current(result, frames ?? [], goalLedger, systemRole);
         bytes = HarnessTranscript.MeasureUtf8(result, replayPolicy);
         RequireBounded();
         return result;
@@ -788,16 +758,15 @@ internal sealed class ConversationCompactionMaintenance(
         ActiveConversationCompaction? compaction,
         IReadOnlyList<HarnessDurableMessage> messages,
         IReadOnlyList<HarnessDurableToolExecution> tools,
-        GoalLedgerProjection? goalLedger, IReadOnlyList<GoalGuidanceFrame>? frames = null, bool systemRole = false,
         IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)>? skills = null,
         ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Unknown,
         IReadOnlyList<RuntimeStatusFrame>? statusFrames = null)
     {
         var transcript = RuntimeStatusFrames.Project(HarnessTranscript.CreateConversation(
             systemPrompt, compaction, messages, tools, replayPolicy: replayPolicy), statusFrames ?? []);
-        var projected = GoalGuidance.Current(SkillContextSession.Project(transcript, skills ?? []), frames ?? [], goalLedger, systemRole);
+        var projected = SkillContextSession.Project(transcript, skills ?? []);
         if (HarnessTranscript.MeasureUtf8(projected, replayPolicy) > HarnessProviderLimits.MaxConversationContextContentBytes)
-            throw new ProviderContextUnavailableException("Goal guidance exceeded the provider transcript limit.");
+            throw new ProviderContextUnavailableException("Skill guidance exceeded the provider transcript limit.");
         return projected;
     }
 
@@ -807,15 +776,14 @@ internal sealed class ConversationCompactionMaintenance(
         string recentContent,
         IReadOnlyList<HarnessDurableMessage> messages,
         IReadOnlyList<HarnessDurableToolExecution> tools,
-        GoalLedgerProjection? goalLedger, IReadOnlyList<GoalGuidanceFrame>? frames = null, bool systemRole = false,
         IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)>? skills = null,
         ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Unknown)
     {
         var transcript = HarnessTranscript.CreateConversation(
             systemPrompt, archiveContent, recentContent, messages, tools, replayPolicy: replayPolicy);
-        var projected = GoalGuidance.Current(SkillContextSession.Project(transcript, skills ?? []), frames ?? [], goalLedger, systemRole);
+        var projected = SkillContextSession.Project(transcript, skills ?? []);
         if (HarnessTranscript.MeasureUtf8(projected, replayPolicy) > HarnessProviderLimits.MaxConversationContextContentBytes)
-            throw new ProviderContextUnavailableException("Goal guidance exceeded the provider transcript limit.");
+            throw new ProviderContextUnavailableException("Skill guidance exceeded the provider transcript limit.");
         return projected;
     }
 
@@ -931,7 +899,7 @@ internal sealed class ConversationCompactionMaintenance(
         int sourceGroupCount,
         string expectedSourceDigest,
         ProviderConfig contextProvider, string expectedConfiguration, string expectedContext,
-        string expectedSettings, bool goalSystemRole, bool byteAnalysis,
+        string expectedSettings, bool byteAnalysis,
         CancellationToken cancellationToken)
     {
         const string sql = """
@@ -991,15 +959,13 @@ internal sealed class ConversationCompactionMaintenance(
             ownerUserId, conversationId, contextProvider.Id, cancellationToken, transaction, triggerRunId);
         // Instance settings, on their own connection: no private row, and the fingerprint above holds them FOR SHARE.
         var settings = await runtimeSettings.GetAsync(cancellationToken);
-        var frames = GoalGuidance.Retained(current.GoalState, contextProvider,
-            current.ReasoningEffort, current.SystemPrompt, current.ActiveCompaction?.Id);
         var currentGroups = ConversationCompactionProjection.BuildGroups(projected.Messages, projected.Tools, triggerRunId);
         var canonicalCurrent = byteAnalysis
             ? CreateMaintenanceTranscript(HarnessTranscript.CreateConversation(current.SystemPrompt,
-                current.ActiveCompaction, [], []), currentGroups, current.GoalLedger, frames, goalSystemRole, current.Skills, current.ReplayPolicy,
+                current.ActiveCompaction, [], []), currentGroups, current.Skills, current.ReplayPolicy,
                 current.StatusFrames)
             : CreateProjectedTranscript(current.SystemPrompt, current.ActiveCompaction,
-                projected.Messages, projected.Tools, current.GoalLedger, frames, goalSystemRole, current.Skills, current.ReplayPolicy,
+                projected.Messages, projected.Tools, current.Skills, current.ReplayPolicy,
                 current.StatusFrames);
         if (configuration.Fingerprint != expectedConfiguration
             || CompactionPublicationGuard.SettingsFingerprint(settings) != expectedSettings
@@ -1151,8 +1117,7 @@ internal sealed class ConversationCompactionMaintenance(
         ActiveConversationCompaction? ActiveCompaction,
         IReadOnlyList<HarnessDurableMessage> Messages,
         IReadOnlyList<HarnessDurableToolExecution> Tools,
-        GoalLedgerProjection? GoalLedger,
-        bool IsSubagent, GoalGuidanceState? GoalState, string? ReasoningEffort,
+        bool IsSubagent, string? ReasoningEffort,
         IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)> Skills, Guid ScopeId, long EvidenceEpoch,
         ProviderReasoningReplayPolicy ReplayPolicy, IReadOnlyList<RuntimeStatusFrame> StatusFrames, bool Delegates = false);
 

@@ -33,7 +33,7 @@ public sealed partial class SubagentStoreTests
                 Assert.Equal(1L, reader.GetInt64(4));
                 // The task prompt is the first message exactly: no scheduler preamble.
                 Assert.Equal("Inspect the assigned boundary and report evidence.", reader.GetString(5));
-                Assert.True(reader.GetBoolean(6)); // Provider continuation and goal state stay isolated.
+                Assert.True(reader.GetBoolean(6)); // Provider continuation stays isolated.
             }
             var nested = await f.Running(child);
             var tool = await f.Tool(nested);

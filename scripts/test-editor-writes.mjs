@@ -23,7 +23,7 @@ const provider = { id: ids.provider, name: 'Fixture provider', type: 'fixture', 
   requestTimeoutSeconds: 60, enabled: true, displayOrder: 0, embeddingDimensions: null, configuration: {},
   isDefaultChat: true, isDefaultCompaction: false, isDefaultMemoryCurator: false, isDefaultEmbedding: false,
   isDefaultSpeechToText: false, isDefaultTextToSpeech: false, isDefaultImageGeneration: false,
-  isDefaultGoalLedger: false, isDefaultSkillLearning: false, credential: { configured: false, kind: 'none', username: null } }
+  isDefaultSkillLearning: false, credential: { configured: false, kind: 'none', username: null } }
 const providerPlugin = { type: 'fixture', displayName: 'Fixture', capabilities: 0, capabilityNames: ['chat'],
   supportedPurposes: ['chat'], configurationFields: [] }
 const catalog = { providerId: ids.provider, providerType: 'fixture', availability: 'available', error: null,
@@ -54,8 +54,8 @@ const initialCron = { id: ids.cron, ownerUserId: 'fixture-user', agentId: ids.ag
   providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, lastRun: null }
 const initialSettings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120,
   backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000,
-  recentSummaryTargetCharacters: 8000, goalLedgerMaxTokens: 16384, goalLedgerMode: 'shadow',
-  goalLedgerEnableThinking: false, compactionEnableThinking: false, goalLedgerPromptCaching: true,
+  recentSummaryTargetCharacters: 8000,
+  compactionEnableThinking: false, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3,
   compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
 let server, browser
 // Scenarios run concurrently, each in its own browser context with its own fixture state; results keep their order.
@@ -234,9 +234,6 @@ async function runScenario(index, name, view, body, configure = () => {}) {
     if (p === '/api/settings/subagents') return json({ activeChildrenPerAgent: 4, creationsPerRun: 32, activationMinutes: 60,
       retirementMinutes: 60, waitTimeoutMinutes: 60, maxDepth: 1, activeMembersPerTeam: 8, messagesPerTurn: 200, messagesPerActivation: 20,
       teamTokenBudget: 0, revision: 0 })
-    if (p === '/api/goal-ledger/status') return json({ mode: 'shadow', observes: true, activeForAll: false,
-      canaryConversationCount: 0, canaryOwnerCount: 0, providerConfigured: false, providerEligible: false,
-      providerId: null, providerName: null, providerModel: null })
     if (p === '/api/settings') {
       if (method === 'PUT') {
         const { expectedRevision, ...values } = request.postDataJSON()
@@ -305,7 +302,6 @@ async function runScenario(index, name, view, body, configure = () => {}) {
       if (tail === 'execution-scopes') return json(state.scopeValues[p.split('/')[3]] ?? { selectionRequired: false, scopes: [] })
       if (tail === 'context-estimate') return json({ contextMaximum: 131072, promptTokens: 100,
         currentPromptTokens: 100, candidateMessageTokens: 0, availableTokens: 130972 })
-      if (tail === 'goals') return json({ goals: [], nextCursor: null, scopeId: ids.conversation })
       // The header's MCP control reads the conversation's (here empty) MCP selection.
       if (tail === 'mcp' && method === 'GET') return json({ readOnly: false, servers: [], totals: { enabledTools: 0, tokenEstimate: 0 } })
     }
@@ -1330,7 +1326,7 @@ try {
     await page.locator('#message').fill('Keep my chosen context and draft')
     state.scopeValues[ids.conversation] = {}
     const snapshot = { conversationId: ids.conversation, agentId: ids.agent, messages: [], reasoningMessages: [],
-      toolExecutions: [], execJobs: [], interactiveSessions: [], compactions: [], goalLedger: null, runs: [{
+      toolExecutions: [], execJobs: [], interactiveSessions: [], compactions: [], taskLedger: null, runs: [{
         id: freshScopeId, ownerUserId: 'fixture-user', conversationId: ids.conversation, status: 'succeeded',
         createdAt: stamp, startedAt: stamp, completedAt: stamp, error: null, promptTokens: null, completionTokens: null,
         totalTokens: null, cachedPromptTokens: null, cacheWritePromptTokens: null, providerMetrics: null,

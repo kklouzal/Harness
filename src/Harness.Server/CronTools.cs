@@ -53,7 +53,7 @@ internal static class CronTools
                 deliver = new { type = "boolean", description = "false keeps replies in the Cron view instead of posting them here." },
                 max_run_duration_seconds = new { type = "integer", description = $"Run deadline {CronSchedule.MinimumRunDurationSeconds}..{CronSchedule.MaximumRunDurationSeconds} whole seconds, not the schedule interval. create default 3600; edit omission preserves the current value." },
                 isolated = new { type = "boolean", description = "create default false; true gives each occurrence separate context. edit omission preserves the current value." },
-                one_shot = new { type = "boolean", description = "create default false; true removes job/history after terminal work, execution cleanup, continuations and pending goal observations settle. edit omission preserves the current value." }
+                one_shot = new { type = "boolean", description = "create default false; true removes job/history after terminal work, execution cleanup and continuations settle. edit omission preserves the current value." }
             },
             required = new[] { "action" },
             additionalProperties = false

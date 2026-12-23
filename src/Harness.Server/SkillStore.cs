@@ -301,7 +301,7 @@ internal sealed class SkillStore
             FOR EACH ROW EXECUTE FUNCTION invalidate_corrected_skills();
         """;
 
-    // Schema 27 (docs/goals-and-skills.md "Your own skills"): a skill the owner writes has origin 'user', no creation
+    // Schema 27 (docs/skills.md "Your own skills"): a skill the owner writes has origin 'user', no creation
     // agent (the owner wrote it; agent_id stays the provenance of learned skills only) and never a shadow status, and
     // each of its revisions is 'user_authored'. message_skill_attachments binds up to twelve skills to a user message
     // (three per send; steering appended to a turn's message adds its own); a queued or steering request carries its
@@ -691,7 +691,7 @@ internal sealed class SkillStore
     }
 
     /// <summary>
-    /// The skills automatic selection weighs (docs/goals-and-skills.md "Selection and placement"): every active, unexpired
+    /// The skills automatic selection weighs (docs/skills.md "Selection and placement"): every active, unexpired
     /// skill of the owner's while the mode is Active, at its current revision, with its learned aliases, stored
     /// procedure signature (null until the maintenance pass derives it) and whether it was learned. Empty in any other
     /// mode. One identity per identical body, as retrieval keeps.

@@ -12,75 +12,32 @@ public sealed class RuntimeControlPostgreSqlTests
         await using var fixture = await Fixture.CreateAsync();
         await TestDatabase.InitializeAsync(fixture.Configuration);
         var initial = await fixture.Store.GetAsync();
-        var updated = await Save(fixture.Store, initial, "active", true, true);
+        var updated = await Save(fixture.Store, initial, thinking: true, caching: false);
         Assert.NotNull(updated);
         await TestDatabase.InitializeAsync(fixture.Configuration);
         var restarted = await fixture.Store.GetAsync();
         Assert.Equal(updated, restarted);
-        var configuredDisabled = new GoalLedgerSettings(GoalLedgerRolloutMode.Disabled, new HashSet<Guid>(), new HashSet<Guid>());
-        Assert.Equal("active", configuredDisabled.Resolve(restarted).WireMode);
         var oldClient = await Save(fixture.Store, restarted);
         Assert.NotNull(oldClient);
-        Assert.Equal("active", oldClient.GoalLedgerMode);
-        Assert.True(oldClient.GoalLedgerEnableThinking);
         Assert.True(oldClient.CompactionEnableThinking);
-        Assert.Null(await Save(fixture.Store, initial, "shadow", false, false));
+        Assert.False(oldClient.CompactionPromptCaching);
+        Assert.Null(await Save(fixture.Store, initial, thinking: false, caching: true));
         Assert.Equal(oldClient, await fixture.Store.GetAsync());
-        var disabled = await Save(fixture.Store, oldClient, "disabled", false, false);
+        var disabled = await Save(fixture.Store, oldClient, thinking: false, caching: true);
         Assert.NotNull(disabled);
-        Assert.Equal("disabled", disabled.GoalLedgerMode);
-        Assert.False(disabled.GoalLedgerEnableThinking);
         Assert.False(disabled.CompactionEnableThinking);
-        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => Save(fixture.Store, disabled, "invalid"));
-        var error = await Assert.ThrowsAsync<PostgresException>(() => fixture.ExecuteAsync("UPDATE runtime_settings SET goal_ledger_mode='invalid'"));
+        Assert.True(disabled.CompactionPromptCaching);
+        var error = await Assert.ThrowsAsync<PostgresException>(() => fixture.ExecuteAsync("UPDATE runtime_settings SET reserved_completion_tokens=0"));
         Assert.Equal(PostgresErrorCodes.CheckViolation, error.SqlState);
         Assert.Equal(disabled, await fixture.Store.GetAsync());
     }
 
-    [PostgreSqlFact]
-    public async Task ContextSqlMatchesModeResolutionAndConfiguredCanariesWithinOneConnection()
-    {
-        await using var fixture = await Fixture.CreateAsync();
-        await TestDatabase.InitializeAsync(fixture.Configuration);
-        var owner = Guid.NewGuid();
-        var conversation = Guid.NewGuid();
-        var deployment = new GoalLedgerSettings(GoalLedgerRolloutMode.ActiveCanary,
-            new HashSet<Guid> { owner }, new HashSet<Guid> { conversation });
-        await using var connection = new NpgsqlConnection(fixture.ConnectionString);
-        await connection.OpenAsync();
-        // This expression is embedded by all three context/compaction readers.
-        // A one-connection pool also prevents a hidden nested runtime-store read.
-        foreach (var mode in new string?[] { null, "disabled", "shadow", "activeCanary", "active" })
-        {
-            await using (var set = new NpgsqlCommand("UPDATE runtime_settings SET goal_ledger_mode=@mode", connection))
-            {
-                set.Parameters.Add("mode", NpgsqlTypes.NpgsqlDbType.Text).Value = (object?)mode ?? DBNull.Value;
-                await set.ExecuteNonQueryAsync();
-            }
-            foreach (var configured in new[] { deployment, deployment with { Mode = GoalLedgerRolloutMode.Disabled }, deployment with { Mode = GoalLedgerRolloutMode.Active } })
-                foreach (var identity in new[] { (owner, Guid.NewGuid()), (Guid.NewGuid(), conversation), (Guid.NewGuid(), Guid.NewGuid()) })
-                {
-                    var expected = configured.Resolve(new RuntimeSettings(4096, 900, 3600, 3, 4096, 8192, 0, GoalLedgerMode: mode))
-                        .IsActive(identity.Item1, identity.Item2);
-                    await using var query = new NpgsqlCommand($"SELECT {GoalLedgerSettings.ActiveSql}", connection);
-                    GoalLedgerSettings.AddActiveParameters(query, configured, identity.Item1, identity.Item2);
-                    Assert.Equal(expected, await query.ExecuteScalarAsync());
-                }
-            await using var unavailable = new NpgsqlCommand($"SELECT {GoalLedgerSettings.ActiveSql}", connection);
-            GoalLedgerSettings.AddActiveParameters(unavailable, null, owner, conversation);
-            Assert.Equal(false, await unavailable.ExecuteScalarAsync());
-        }
-        Assert.Single(deployment.CanaryOwnerIds);
-        Assert.Single(deployment.CanaryConversationIds);
-    }
-
     private static Task<RuntimeSettings?> Save(RuntimeSettingsStore store, RuntimeSettings current,
-        string? mode = null, bool? goalThinking = null, bool? compactionThinking = null) =>
+        bool? thinking = null, bool? caching = null) =>
         store.UpdateAsync(current.ReservedCompletionTokens, current.ForegroundExecTimeoutSeconds,
             current.BackgroundExecTimeoutSeconds, current.InteractiveSessionLimit,
             current.ArchiveSummaryTargetCharacters, current.RecentSummaryTargetCharacters,
-            current.GoalLedgerMaxTokens, current.Revision,
-            goalLedgerMode: mode, goalLedgerEnableThinking: goalThinking, compactionEnableThinking: compactionThinking);
+            current.Revision, compactionEnableThinking: thinking, compactionPromptCaching: caching);
 
     private sealed class Fixture(string schema, string connectionString) : IAsyncDisposable
     {

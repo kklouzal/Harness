@@ -276,8 +276,7 @@ public sealed class ProviderRegistryTests
                     FROM pg_constraint
                     WHERE connamespace = current_schema()::regnamespace
                       AND conname IN ('providers_request_timeout_seconds_check', 'runs_provider_snapshot_check',
-                                      'conversation_compactions_provider_snapshot_check',
-                                      'conversation_goal_ledger_updates_provider_snapshot_check')
+                                      'conversation_compactions_provider_snapshot_check')
                     ORDER BY conname
                     """, connection);
                 await using var reader = await command.ExecuteReaderAsync();
@@ -289,7 +288,7 @@ public sealed class ProviderRegistryTests
 
             // Reinstall each check exactly as the earlier 600-second schema defined it.
             var current = await ReadBoundedChecksAsync();
-            Assert.Equal(4, current.Length);
+            Assert.Equal(3, current.Length);
             foreach (var check in current)
             {
                 Assert.Equal(1, check.Definition.Split(currentBound).Length - 1);
@@ -909,14 +908,13 @@ public sealed class ProviderRegistryTests
 
             await AssertStatusAsync(HttpStatusCode.NoContent,
                 client.PutAsync($"/api/admin/providers/default-chat/{created.Id}", null));
-            foreach (var purpose in new[] { "compaction", "memory-curator", "goal-ledger", "skill-learning" })
+            foreach (var purpose in new[] { "compaction", "memory-curator", "skill-learning" })
                 await AssertStatusAsync(HttpStatusCode.NoContent,
                     client.PutAsync($"/api/providers/default-{purpose}/{created.Id}", null));
             var selected = Assert.Single(await ListSharedAsync(client), provider => provider.Id == created.Id);
             Assert.True(selected.IsDefaultChat);
             Assert.True(selected.IsDefaultCompaction);
             Assert.True(selected.IsDefaultMemoryCurator);
-            Assert.True(selected.IsDefaultGoalLedger);
             Assert.True(selected.IsDefaultSkillLearning);
 
             await AssertStatusAsync(HttpStatusCode.Conflict,
@@ -1172,7 +1170,7 @@ public sealed class ProviderRegistryTests
             await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync($"/api/providers/default-chat/{third.Id}", null));
             await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/admin/providers/default-chat/{second.Id}", null));
             await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/providers/default-compaction/{second.Id}", null));
-            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/providers/default-goal-ledger/{second.Id}", null));
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/providers/default-skill-learning/{second.Id}", null));
             await AssertStatusAsync(HttpStatusCode.NotFound, client.PutAsync($"/api/providers/default-memory-curator/{Guid.NewGuid()}", null));
             await AssertStatusAsync(HttpStatusCode.NotFound, client.PutAsync($"/api/providers/default-memory-curator/{foreign.Id}", null));
             await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync($"/api/providers/default-memory-curator/{third.Id}", null));
@@ -1181,21 +1179,9 @@ public sealed class ProviderRegistryTests
             var defaults = await ListSharedAsync(client);
             Assert.True(defaults.Single(p => p.Id == second.Id).IsDefaultChat);
             Assert.True(defaults.Single(p => p.Id == second.Id).IsDefaultCompaction);
-            Assert.True(defaults.Single(p => p.Id == second.Id).IsDefaultGoalLedger);
+            Assert.True(defaults.Single(p => p.Id == second.Id).IsDefaultSkillLearning);
             Assert.True(defaults.Single(p => p.Id == second.Id).IsDefaultMemoryCurator);
             Assert.False(defaults.Single(p => p.Id == original.Id).IsDefaultMemoryCurator);
-            using (var goalStatus = await client.GetAsync("/api/goal-ledger/status"))
-            {
-                Assert.Equal(HttpStatusCode.OK, goalStatus.StatusCode);
-                using var document = JsonDocument.Parse(
-                    await goalStatus.Content.ReadAsStringAsync());
-                Assert.Equal("disabled", document.RootElement.GetProperty("mode").GetString());
-                Assert.False(document.RootElement.GetProperty("observes").GetBoolean());
-                Assert.True(document.RootElement.GetProperty("providerEligible").GetBoolean());
-                Assert.Equal(second.Id,
-                    document.RootElement.GetProperty("providerId").GetGuid());
-            }
-
             // The refusal names the roles the provider holds and where to move them.
             using (var disableDefault = await client.PutAsJsonAsync($"/api/providers/{second.Id}", Mutation(second, enabled: false)))
             {
@@ -1203,7 +1189,7 @@ public sealed class ProviderRegistryTests
                 using var body = JsonDocument.Parse(await disableDefault.Content.ReadAsStringAsync());
                 var refusal = body.RootElement.GetProperty("error").GetString()!;
                 Assert.Contains("This provider is the default for ", refusal);
-                Assert.Contains("goal observation", refusal);
+                Assert.Contains("skill learning", refusal);
                 Assert.Contains("Settings → Connections → Default providers before disabling it.", refusal);
             }
             await AssertStatusAsync(HttpStatusCode.Conflict, client.DeleteAsync($"/api/providers/{second.Id}"));
@@ -1212,7 +1198,7 @@ public sealed class ProviderRegistryTests
             await AssertStatusAsync(HttpStatusCode.NotFound, client.PutAsJsonAsync($"/api/providers/{foreign.Id}", Mutation(foreign, name: "Taken")));
 
             await AssertStatusAsync(HttpStatusCode.NoContent, client.DeleteAsync("/api/providers/default-compaction"));
-            await AssertStatusAsync(HttpStatusCode.NoContent, client.DeleteAsync("/api/providers/default-goal-ledger"));
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.DeleteAsync("/api/providers/default-skill-learning"));
             await AssertStatusAsync(HttpStatusCode.NoContent, client.DeleteAsync("/api/providers/default-memory-curator"));
             defaults = await ListSharedAsync(client);
             Assert.DoesNotContain(defaults, provider => provider.IsDefaultMemoryCurator);
@@ -1331,7 +1317,6 @@ public sealed class ProviderRegistryTests
             Assert.Equal(EmbeddingIndexProfile.AttemptFingerprint(provider), EmbeddingIndexProfile.AttemptFingerprint(chosen));
             Assert.Equal(HarnessToolCatalog.ContinuationFingerprint(provider, "scope", "system"),
                 HarnessToolCatalog.ContinuationFingerprint(chosen, "scope", "system"));
-            Assert.Equal(GoalGuidance.Key(provider, null, "instructions", null, null), GoalGuidance.Key(chosen, null, "instructions", null, null));
             Assert.Equal(SkillContextSession.WindowKey(null, provider, null), SkillContextSession.WindowKey(null, chosen, null));
         }
         // Everything else still counts.
@@ -1419,7 +1404,7 @@ public sealed class ProviderRegistryTests
             await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsJsonAsync($"/api/conversations/{conversation.Id}/provider-selection",
                 new { providerId = embeddings.Id, model = embeddings.Model, reasoningEffort = (string?)null }));
             await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync($"/api/providers/default-chat/{embeddings.Id}", null));
-            foreach (var role in new[] { "chat", "compaction", "memory-curator", "goal-ledger", "skill-learning" })
+            foreach (var role in new[] { "chat", "compaction", "memory-curator", "skill-learning" })
                 await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync(
                     role == "chat" ? $"/api/admin/providers/default-chat/{embeddings.Id}" : $"/api/providers/default-{role}/{embeddings.Id}", null));
             await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync($"/api/providers/default-embedding/{conversational.Id}", null));
@@ -1428,7 +1413,7 @@ public sealed class ProviderRegistryTests
             var reranking = await CreateAsync("Reranking", new { baseUrl = "https://rerank.invalid", useFor = "reranking" });
             Assert.Equal("reranking", reranking.UseFor);
             await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync($"/api/conversations/{conversation.Id}/provider/{reranking.Id}", null));
-            foreach (var role in new[] { "chat", "compaction", "memory-curator", "goal-ledger", "skill-learning", "embedding" })
+            foreach (var role in new[] { "chat", "compaction", "memory-curator", "skill-learning", "embedding" })
                 await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync(
                     role == "chat" ? $"/api/admin/providers/default-chat/{reranking.Id}" : $"/api/providers/default-{role}/{reranking.Id}", null));
             await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync($"/api/providers/default-chat/{reranking.Id}", null));
@@ -1723,7 +1708,7 @@ public sealed class ProviderRegistryTests
             await AssertStatusAsync(HttpStatusCode.NotFound,
                 client.PutAsync($"/api/admin/providers/default-chat/{codex.Id}", null));
 
-            foreach (var purpose in new[] { "compaction", "memory-curator", "goal-ledger", "skill-learning" })
+            foreach (var purpose in new[] { "compaction", "memory-curator", "skill-learning" })
             {
                 await AssertStatusAsync(HttpStatusCode.NotFound,
                     client.PutAsync($"/api/providers/default-{purpose}/{codex.Id}", null));
@@ -1812,12 +1797,12 @@ public sealed class ProviderRegistryTests
             await AssertStatusAsync(HttpStatusCode.NotFound, client.PutAsync($"/api/providers/default-skill-learning/{foreign.Id}", null));
             await AssertStatusAsync(HttpStatusCode.NotFound, client.PutAsync($"/api/providers/default-skill-learning/{Guid.NewGuid()}", null));
             await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync($"/api/providers/default-skill-learning/{disabled.Id}", null));
-            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/providers/default-goal-ledger/{original.Id}", null));
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/providers/default-memory-curator/{original.Id}", null));
             await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/providers/default-skill-learning/{skills.Id}", null));
             IProviderRegistryReader registry = new ProviderRegistryStore(configuration);
             Assert.Equal(skills.Id, (await registry.GetDefaultSkillLearningAsync(owner.Id, CancellationToken.None))!.Id);
             Assert.Equal(skills.Id, (await registry.GetDefaultSkillLearningAsync(other.Id, CancellationToken.None))!.Id);
-            Assert.Equal(original.Id, (await registry.GetDefaultGoalLedgerAsync(owner.Id, CancellationToken.None))!.Id);
+            Assert.Equal(original.Id, (await registry.GetDefaultMemoryCuratorAsync(owner.Id, CancellationToken.None))!.Id);
             var list = await ListSharedAsync(client);
             Assert.True(list.Single(p => p.Id == skills.Id).IsDefaultSkillLearning);
             Assert.False(list.Single(p => p.Id == original.Id).IsDefaultSkillLearning);
@@ -1827,7 +1812,7 @@ public sealed class ProviderRegistryTests
             await DatabaseInitializer.MigrateAsync(configuration);
             await TestDatabase.InitializeAsync(configuration);
             Assert.Null(await registry.GetDefaultSkillLearningAsync(owner.Id, CancellationToken.None));
-            Assert.Equal(original.Id, (await registry.GetDefaultGoalLedgerAsync(owner.Id, CancellationToken.None))!.Id);
+            Assert.Equal(original.Id, (await registry.GetDefaultMemoryCuratorAsync(owner.Id, CancellationToken.None))!.Id);
             Assert.DoesNotContain(await ListSharedAsync(client), p => p.IsDefaultSkillLearning);
             await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsJsonAsync($"/api/providers/{skills.Id}", Mutation(skills, enabled: false)));
             await AssertStatusAsync(HttpStatusCode.NoContent, client.DeleteAsync($"/api/providers/{skills.Id}"));
@@ -2781,7 +2766,6 @@ public sealed class ProviderRegistryTests
         bool IsDefaultEmbedding,
         bool IsDefaultSpeechToText,
         bool IsDefaultTextToSpeech,
-        bool IsDefaultGoalLedger,
         bool IsDefaultImageGeneration,
         bool IsDefaultSkillLearning,
         string? Scope = null,

@@ -35,7 +35,6 @@ export type ProviderRecord = {
   isDefaultFeedbackCuration: boolean
   /** Whether its address is outside the local network (the server's FeedbackCurationProvider.LeavesNetwork); shared view only. */
   leavesNetwork: boolean
-  isDefaultGoalLedger: boolean
   isDefaultSkillLearning: boolean
   /** The shared catalog's credential view; null in the consumer view (GET /api/providers), which does not report it. */
   credential: ProviderCredential | null
@@ -106,7 +105,7 @@ const baseUseForValues = ['conversations', 'embeddings', 'both'] as const
 /** A provider's Use for setting (the server's ProviderUsage). */
 export type ProviderUseFor = typeof providerUseForValues[number]
 /** The conversation family: chat and the background work that runs on a chat model. */
-const conversationPurposes: readonly ProviderPurpose[] = ['chat', 'compaction', 'memoryCurator', 'goalLedger', 'skillLearning', 'feedbackCuration']
+const conversationPurposes: readonly ProviderPurpose[] = ['chat', 'compaction', 'memoryCurator', 'skillLearning', 'feedbackCuration']
 
 export type ProviderPluginDescriptor = {
   type: string
@@ -117,7 +116,7 @@ export type ProviderPluginDescriptor = {
   configurationFields: ProviderConfigurationFieldDescriptor[]
 }
 
-type ProviderPurpose = 'chat' | 'goalLedger' | 'skillLearning' | 'compaction' | 'memoryCurator' | 'embedding'
+type ProviderPurpose = 'chat' | 'skillLearning' | 'compaction' | 'memoryCurator' | 'embedding'
   | 'speechToText' | 'textToSpeech' | 'imageGeneration' | 'musicGeneration' | 'soundEffectGeneration' | 'reranking'
   | 'feedbackCuration'
 type ProviderCapabilityName =
@@ -325,7 +324,7 @@ export function providerStatusRequestIsCurrent(
 
 /** Default-role selection routes: PUT `/api/providers/default-<role>/<id>` selects; DELETE
  * `/api/providers/default-<role>` clears roles that have no implicit fallback requirement. */
-export type DefaultProviderRole = 'chat' | 'compaction' | 'embedding' | 'goal-ledger' | 'image-generation'
+export type DefaultProviderRole = 'chat' | 'compaction' | 'embedding' | 'image-generation'
   | 'memory-curator' | 'skill-learning' | 'speech-to-text' | 'text-to-speech' | 'music-generation' | 'sound-effect-generation'
   | 'reranking' | 'feedback-curation'
 
@@ -364,8 +363,6 @@ export const providerDefaultRoles: readonly ProviderDefaultRoleDefinition[] = [
     fallbackLabel: 'Use shared chat default', unset: 'Follows the shared chat default.' },
   { role: 'memory-curator', purpose: 'memoryCurator', flag: 'isDefaultMemoryCurator', label: 'Memory curation', badge: 'Memory curator default', clearable: true,
     fallbackLabel: 'Use compaction default', unset: 'Follows compaction, then the shared chat default.' },
-  { role: 'goal-ledger', purpose: 'goalLedger', flag: 'isDefaultGoalLedger', label: 'Goal observation', badge: 'Goal ledger', clearable: true,
-    unset: 'Off: goals are not observed.' },
   { role: 'skill-learning', purpose: 'skillLearning', flag: 'isDefaultSkillLearning', label: 'Skill learning', badge: 'Skill learning', clearable: true,
     unset: 'Off: no skills are learned.' },
   { role: 'feedback-curation', purpose: 'feedbackCuration', flag: 'isDefaultFeedbackCuration', label: 'Feedback curation', badge: 'Feedback curation', clearable: true,
@@ -534,7 +531,7 @@ export function decodeVisibleProviders(value: unknown, plugins: ProviderPluginDe
     if (!plugin) throw new Error('Provider registry returned an unsupported type.')
     if (record.scope !== 'instance' && record.scope !== 'personal') throw new Error('Provider scope is invalid.')
     const flags = ['enabled', 'isDefaultChat', 'isDefaultCompaction', 'isDefaultMemoryCurator', 'isDefaultEmbedding', 'isDefaultSpeechToText',
-      'isDefaultTextToSpeech', 'isDefaultImageGeneration', 'isDefaultGoalLedger', 'isDefaultSkillLearning'] as const
+      'isDefaultTextToSpeech', 'isDefaultImageGeneration', 'isDefaultSkillLearning'] as const
     if (flags.some((flag) => typeof record[flag] !== 'boolean')) throw new Error('Provider state is invalid.')
     if (!Number.isInteger(record.requestTimeoutSeconds) || (record.requestTimeoutSeconds as number) < 1
         || (record.requestTimeoutSeconds as number) > MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS) throw new Error('Provider timeout is invalid.')
@@ -564,7 +561,6 @@ export function decodeVisibleProviders(value: unknown, plugins: ProviderPluginDe
       isDefaultReranking: false,
       isDefaultFeedbackCuration: false,
       leavesNetwork: false,
-      isDefaultGoalLedger: record.isDefaultGoalLedger as boolean,
       isDefaultSkillLearning: record.isDefaultSkillLearning as boolean,
       credential: null,
     }
@@ -619,7 +615,6 @@ export function decodeProviders(
     const isDefaultReranking = record.isDefaultReranking ?? false
     const isDefaultFeedbackCuration = record.isDefaultFeedbackCuration ?? false
     const leavesNetwork = record.leavesNetwork ?? false
-    const isDefaultGoalLedger = record.isDefaultGoalLedger ?? false
     const isDefaultSkillLearning = record.isDefaultSkillLearning ?? false
     if (embeddingDimensions !== null && (!Number.isInteger(embeddingDimensions)
         || (embeddingDimensions as number) < 1 || (embeddingDimensions as number) > 4096)) {
@@ -651,7 +646,6 @@ export function decodeProviders(
         || typeof isDefaultReranking !== 'boolean'
         || typeof isDefaultFeedbackCuration !== 'boolean'
         || typeof leavesNetwork !== 'boolean'
-        || typeof isDefaultGoalLedger !== 'boolean'
         || typeof isDefaultSkillLearning !== 'boolean') {
       throw new Error('Provider state is invalid.')
     }
@@ -680,7 +674,6 @@ export function decodeProviders(
       isDefaultReranking,
       isDefaultFeedbackCuration,
       leavesNetwork,
-      isDefaultGoalLedger,
       isDefaultSkillLearning,
       credential: decodeProviderCredential(record.credential, plugin),
     }
@@ -950,7 +943,7 @@ function uniqueBoundedStrings(value: unknown[], label: string): string[] {
 
 function decodePurposes(value: unknown[]): ProviderPurpose[] {
   const allowed = new Set<ProviderPurpose>([
-    'chat', 'goalLedger', 'skillLearning', 'compaction', 'memoryCurator', 'embedding', 'speechToText', 'textToSpeech',
+    'chat', 'skillLearning', 'compaction', 'memoryCurator', 'embedding', 'speechToText', 'textToSpeech',
     'imageGeneration', 'musicGeneration', 'soundEffectGeneration', 'reranking', 'feedbackCuration',
   ])
   const purposes = uniqueBoundedStrings(value, 'supported purpose')

@@ -8,7 +8,7 @@
 /// active memory on (owner, 2026-11-10). Past-conversation recall still never uses multi-user conversations as sources.
 ///
 /// The retrieval tools join the run's switched-off tools (<see cref="ChannelToolSwitches"/>): a run takes the union at
-/// claim (<c>harness_run_tool_exclusions</c>), so the catalog leaves them out, <see cref="ChannelToolsPolicy"/> refuses
+/// claim (<c>harness_run_channel_exclusions</c>), so the catalog leaves them out, <see cref="ChannelToolsPolicy"/> refuses
 /// them at dispatch, active memory (which needs memory_search) stays off, and a subagent child takes its parent run's
 /// set through <c>harness_run_disabled_tools</c>; since schema 34 the child is also judged by its team's root conversation
 /// (<see cref="TeamRootSql"/>), which the skill-learning checks read directly.
@@ -23,7 +23,7 @@ internal static class MultiUserMemoryLookups
 
     internal static bool IsRetrieval(string toolName) => RetrievalTools.Contains(toolName, StringComparer.Ordinal);
 
-    // Schema 12. harness_run_tool_exclusions wraps harness_run_disabled_tools rather than changing it, so a child still
+    // Schema 12. harness_run_channel_exclusions wraps harness_run_disabled_tools rather than changing it, so a child still
     // resolves through its parent run's stored set (which already holds the union) and the helper keeps one owner.
     internal static readonly string SchemaSql = $$"""
         ALTER TABLE channel_bindings ADD COLUMN IF NOT EXISTS allow_memory_lookups boolean NOT NULL DEFAULT FALSE;
@@ -60,7 +60,7 @@ internal static class MultiUserMemoryLookups
 
         -- What a run of the conversation takes at claim: the binding's switched-off tools, plus the memory retrieval tools
         -- when lookups are blocked (each name once, switched-off tools first).
-        CREATE OR REPLACE FUNCTION harness_run_tool_exclusions(p_owner uuid, p_conversation uuid)
+        CREATE OR REPLACE FUNCTION harness_run_channel_exclusions(p_owner uuid, p_conversation uuid)
             RETURNS text[] LANGUAGE sql STABLE AS $body$
             SELECT CASE WHEN harness_memory_lookups_blocked(p_owner, p_conversation)
                 THEN disabled || ARRAY(SELECT name FROM unnest(ARRAY['{{string.Join("','", RetrievalTools)}}']::text[])

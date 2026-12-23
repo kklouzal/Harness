@@ -37,10 +37,10 @@ export function hasTerminalRunError<T extends { status: string; error: string | 
 export function terminalRunErrorTitle(status: SequencedRunError['status']): string {
   return status === 'failed' ? 'Run failed' : status === 'cancelled' ? 'Run cancelled' : 'Run cleanup issue'
 }
-export function hasRunDiagnostic<T extends { status: string; error: string | null; goalLedgerError?: string | null; stopReason?: string | null }>(
+export function hasRunDiagnostic<T extends { status: string; error: string | null; stopReason?: string | null }>(
   run: T,
 ): run is T & { status: SequencedRunError['status'] } {
-  return hasTerminalRunError(run) || Boolean(run.goalLedgerError) || isStepLimitedRun(run)
+  return hasTerminalRunError(run) || isStepLimitedRun(run)
 }
 export type SequencedCompaction = {
   id: string
@@ -215,15 +215,20 @@ const harnessNotices: readonly (readonly [string, string])[] = [
   // RunWorker's recovery wake: a server stop or restart interrupted the previous turn, and this one continues it by itself.
   ['[Harness run interrupted]', 'Resumed after interruption'],
   [CRON_RESULT_HEADER, 'Scheduled job result'],
+  ['[Harness task ledger]', 'Task ledger'],
 ]
+// Events delivered together open with their count and one explanation (ConversationWakes.BatchContent), then each in full.
+const EVENTS_PREAMBLE = /^\[Harness events: [^\n]*\n[^\n]*\n\n/
 
 /** What a turn-opening user message is when Harness wrote it: the opening message of a wake run (`run.wake`, set by
- * the server for exactly those turns), named after its header ("Harness notice" for one this page does not know).
+ * the server for exactly those turns), named after its header, or the first event's ("Harness notice" for one this page
+ * does not know).
  * Null for a person's own text, whatever it opens with. The transcript labels a notice as Harness's and offers no Edit. */
 export function harnessNoticeLabel(message: { role: string; runSequence: number | null; content: string },
   run: { wake?: boolean } | null | undefined): string | null {
   if (message.role !== 'user' || message.runSequence !== 0 || run?.wake !== true) return null
-  return harnessNotices.find(([header]) => message.content.startsWith(header))?.[1] ?? 'Harness notice'
+  const notice = message.content.replace(EVENTS_PREAMBLE, '')
+  return harnessNotices.find(([header]) => notice.startsWith(header))?.[1] ?? 'Harness notice'
 }
 
 /** The job a "Scheduled job result" notice reports (CronDelivery writes "Job ID: <uuid>" on its second line), or null.

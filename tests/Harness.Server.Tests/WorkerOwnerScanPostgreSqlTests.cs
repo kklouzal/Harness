@@ -112,7 +112,7 @@ public sealed class WorkerOwnerScanPostgreSqlTests
         Assert.InRange(waiting.Delay, TimeSpan.FromSeconds(3) - TimeSpan.FromMilliseconds(1), TimeSpan.FromSeconds(3));
     }
 
-    // Schema 5's listers: the goal-pending, memory-index, subagent and device-job
+    // Schema 5's listers: the memory-index, subagent and device-job
     // passes visit only the owners these name. Each names every owner its pass can find work for, in the account states
     // that pass serves, and no idle owner.
     [PostgreSqlFact]
@@ -131,11 +131,9 @@ public sealed class WorkerOwnerScanPostgreSqlTests
                 -- The message's index job, due (not quarantined).
                 UPDATE memory_index_jobs SET quarantined_at=NULL,failure_kind=NULL,failure_code=NULL WHERE owner_user_id=@owner;
                 """);
-        // The idle owner's subagent is reported and has no notice, its evidence is observed and its index job done.
+        // The idle owner's subagent is reported and has no notice, and its index job is done.
         await fixture.SubagentAsync(idle, reported: true, notice: false);
         await fixture.SqlAsync(idle, """
-            UPDATE goal_ledgers SET observed_generation=dirty_generation
-                WHERE scope_id IN (SELECT id FROM execution_scopes WHERE owner_user_id=@owner);
             DELETE FROM memory_index_jobs WHERE owner_user_id=@owner;
             """);
         // The busy owner's subagent is reported but live (resumable, retiring later), and a background job's notice in its
@@ -160,7 +158,6 @@ public sealed class WorkerOwnerScanPostgreSqlTests
         await fixture.DisableAsync(disabled);
 
         var cs = fixture.ConnectionString;
-        Assert.Equal(new[] { busy }, await AccountDirectory.OwnersWithGoalEvidenceAsync(cs, token));
         Assert.Equal(new[] { busy }, await AccountDirectory.OwnersWithMemoryIndexJobsAsync(cs, token));
         // The subagent pass retires the busy owner's live member later and reports the disabled owner's; the wake scheduler's
         // pass delivers the member's job notice (its lister names every active owner with an undelivered wake).

@@ -17,7 +17,7 @@ internal static class RowLevelSecurity
         "channel_conversation_rotations", "channel_native_child_facts", "channel_outbox", "channel_voice_activity",
         "channel_voice_outbox", "channel_voice_supersedes", "coding_conversations", "coding_diagnostics", "coding_terminals",
         "companion_device_calls", "companion_device_outputs", "companion_devices", "companion_enrollments", "companion_issuances",
-        "companion_renewal_challenges", "context_injections", "conversation_compactions", "conversation_goal_ledger_updates",
+        "companion_renewal_challenges", "context_injections", "conversation_compactions",
         "conversation_maintenance_failures", "conversation_node_state", "conversation_rewinds", "conversation_wakes",
         "conversations", "cron_job_runs", "cron_jobs", "device_action_confirmations", "device_approved_folders", "esphome_voice_devices", "exec_jobs", "execution_scopes", "mcp_account_credentials", "mcp_conversation_servers",
         "mcp_conversation_tools", "mcp_elicitations", "memory_consolidation_embedding_chunks", "memory_consolidation_page_state",
@@ -32,7 +32,7 @@ internal static class RowLevelSecurity
         "active_memory_calibrations", "team_members", "team_messages", "team_message_deliveries",
         "team_waits", "team_board_reads", "team_notices",
         "skill_signatures", "skill_aliases", "skill_uses", "skill_usage_reviews", "skill_observations",
-        "skill_curator_state", "skill_curator_events", "channel_chatter_history", "channel_sidechat_scores",
+        "skill_curator_state", "skill_curator_events", "channel_chatter_history", "channel_sidechat_scores", "task_ledger_revisions",
     ];
 
     // Table, its foreign key column, parent table, parent key column.
@@ -45,10 +45,6 @@ internal static class RowLevelSecurity
         ("project_diagnostic_checks", "conversation_id", "project_branches", "conversation_id"),
         ("project_diagnostic_items", "conversation_id", "project_branches", "conversation_id"),
         ("coding_frames", "scope_id", "execution_scopes", "id"),
-        ("goal_guidance_contexts", "scope_id", "execution_scopes", "id"),
-        ("goal_ledgers", "scope_id", "execution_scopes", "id"),
-        ("goal_nodes", "scope_id", "execution_scopes", "id"),
-        ("goal_history", "scope_id", "execution_scopes", "id"),
         ("node_frames", "scope_id", "execution_scopes", "id"),
         ("ssh_frames", "scope_id", "execution_scopes", "id"),
         ("project_diagnostic_frames", "scope_id", "execution_scopes", "id"),
@@ -85,7 +81,7 @@ internal static class RowLevelSecurity
         "harness_schema_version", "harness_schema_migrations", "runtime_settings", "subagent_settings", "channel_account_runtime", "channel_accounts",
         "channel_native_scope_permissions", "command_templates", "companion_instances", "language_pack_installations",
         "mcp_credentials", "mcp_oauth_flows", "mcp_server_prompts", "mcp_server_tools", "mcp_servers", "mcp_tool_definitions",
-        "provider_registry_imports", "provider_maintenance_requests", "provider_retirements", "provider_outages", "channel_projection_checkpoints", "user_execution_runtimes", "web_push_endpoint_claims",
+        "provider_registry_imports", "provider_retirements", "provider_outages", "channel_projection_checkpoints", "user_execution_runtimes", "web_push_endpoint_claims",
         // Reached before an owner is known (spec 10.2): opaque native addresses and IDs, no private content.
         "channel_routes", "channel_route_tombstones", "channel_event_receipts", "channel_topology_events",
         "channel_connection_maintenance",

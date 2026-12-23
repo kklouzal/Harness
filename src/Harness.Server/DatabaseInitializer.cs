@@ -52,20 +52,13 @@ internal sealed class DatabaseInitializer(
             updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp()
         );
 
-        ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS goal_ledger_mode text
-            CONSTRAINT runtime_settings_goal_ledger_mode_check
-            CHECK (goal_ledger_mode IN ('disabled', 'shadow', 'activeCanary', 'active'));
-        ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS goal_ledger_enable_thinking boolean NOT NULL DEFAULT FALSE;
         ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS compaction_enable_thinking boolean NOT NULL DEFAULT FALSE;
-        ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS goal_ledger_prompt_caching boolean NOT NULL DEFAULT TRUE;
         ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS compaction_prompt_caching boolean NOT NULL DEFAULT TRUE;
         ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS memory_prompt_caching boolean NOT NULL DEFAULT TRUE;
         ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS device_capture_retention_days integer NOT NULL DEFAULT 7
             CONSTRAINT runtime_settings_device_capture_retention_check CHECK (device_capture_retention_days BETWEEN 1 AND 365);
         ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS skill_learning_prompt_caching boolean NOT NULL DEFAULT TRUE;
         ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS prompt_caching_semantics_version smallint NOT NULL DEFAULT 1;
-        ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS goal_ledger_max_tokens integer NOT NULL DEFAULT 16384
-            CONSTRAINT runtime_settings_goal_ledger_max_tokens_check CHECK (goal_ledger_max_tokens BETWEEN 1 AND 131072);
         DO $$ BEGIN
             ALTER TABLE runtime_settings ADD CONSTRAINT runtime_settings_summary_target_order_check
                 CHECK (recent_summary_target_characters >= archive_summary_target_characters);
@@ -165,7 +158,6 @@ internal sealed class DatabaseInitializer(
         CREATE TABLE IF NOT EXISTS provider_defaults (
             owner_user_id uuid REFERENCES users (id) ON DELETE CASCADE,
             default_chat_provider_id uuid,
-            default_goal_ledger_provider_id uuid,
             default_compaction_provider_id uuid,
             default_memory_curator_provider_id uuid,
             default_embedding_provider_id uuid,
@@ -179,7 +171,6 @@ internal sealed class DatabaseInitializer(
         CREATE TABLE IF NOT EXISTS provider_registry_imports (
             singleton boolean PRIMARY KEY DEFAULT TRUE CHECK (singleton),
             chat_imported boolean NOT NULL DEFAULT FALSE,
-            goal_ledger_imported boolean NOT NULL DEFAULT FALSE,
             compaction_imported boolean NOT NULL DEFAULT FALSE,
             embedding_imported boolean NOT NULL DEFAULT FALSE,
             imported_at timestamp with time zone NOT NULL DEFAULT clock_timestamp()
@@ -1124,94 +1115,29 @@ internal sealed class DatabaseInitializer(
             ON messages (run_id, run_sequence)
             WHERE run_id IS NOT NULL AND role = 'assistant';
 
-        CREATE TABLE IF NOT EXISTS conversation_goal_ledger_updates (
-            id uuid PRIMARY KEY,
-            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
-            conversation_id uuid NOT NULL,
-            run_id uuid,
-            revision bigint NOT NULL CHECK (revision > 0),
-            status text NOT NULL CHECK (status IN ('pending', 'succeeded', 'failed')),
-            isolated boolean NOT NULL,
-            source_message_id uuid NOT NULL,
-            source_message_created_at timestamp with time zone NOT NULL,
-            provider_id uuid,
-            provider_name text,
-            provider_type text,
-            provider_base_url text,
-            provider_model text,
-            provider_request_timeout_seconds integer,
-            provider_configuration jsonb NOT NULL DEFAULT '{}'::jsonb,
-            prompt_version integer NOT NULL CHECK (prompt_version > 0),
-            schema_version integer NOT NULL CHECK (schema_version > 0),
-            ledger jsonb,
-            prompt_tokens integer,
-            completion_tokens integer,
-            total_tokens integer,
-            error text,
-            created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
-            started_at timestamp with time zone NOT NULL,
-            completed_at timestamp with time zone,
-            CONSTRAINT conversation_goal_ledger_updates_conversation_fkey
-                FOREIGN KEY (conversation_id, owner_user_id)
-                REFERENCES conversations (id, owner_user_id) ON DELETE CASCADE,
-            CONSTRAINT conversation_goal_ledger_updates_run_fkey
-                FOREIGN KEY (run_id, owner_user_id, conversation_id)
-                REFERENCES runs (id, owner_user_id, conversation_id) ON DELETE CASCADE,
-            CONSTRAINT conversation_goal_ledger_updates_source_fkey
-                FOREIGN KEY (source_message_id, owner_user_id, conversation_id)
-                REFERENCES messages (id, owner_user_id, conversation_id) ON DELETE CASCADE,
-            CONSTRAINT conversation_goal_ledger_updates_result_check CHECK (
-                (status='pending' AND ledger IS NULL AND error IS NULL AND completed_at IS NULL)
-                OR
-                (status='succeeded' AND ledger IS NOT NULL AND error IS NULL
-                 AND completed_at IS NOT NULL)
-                OR
-                (status='failed' AND ledger IS NULL AND error IS NOT NULL
-                 AND completed_at IS NOT NULL)),
-            UNIQUE (conversation_id, revision)
-        );
-
-        ALTER TABLE conversation_goal_ledger_updates
-            ADD COLUMN IF NOT EXISTS source_content_sha256 bytea;
-        CREATE INDEX IF NOT EXISTS conversation_goal_ledger_updates_run_idx
-            ON conversation_goal_ledger_updates (run_id);
-        ALTER TABLE conversation_goal_ledger_updates
-            ADD COLUMN IF NOT EXISTS observation_cursor jsonb,
-            ADD COLUMN IF NOT EXISTS evidence_version bigint NOT NULL DEFAULT 0,
-            ADD COLUMN IF NOT EXISTS execution_scope_id uuid,
-            ADD COLUMN IF NOT EXISTS base_progress_revision bigint NOT NULL DEFAULT 0,
-            ADD COLUMN IF NOT EXISTS operations jsonb,
-            ADD COLUMN IF NOT EXISTS rejected_proposals jsonb NOT NULL DEFAULT '[]'::jsonb;
-        ALTER TABLE conversations
-            ADD COLUMN IF NOT EXISTS goal_ledger_evidence_version bigint NOT NULL DEFAULT 0;
+        -- The evidence order skill learning reads: when each message and tool result last changed, always after the
+        -- conversation's fence, the newest evidence a learning job has frozen. The names are historic: a goal ledger
+        -- introduced them, and renaming live columns would gain nothing.
         ALTER TABLE messages
             ADD COLUMN IF NOT EXISTS goal_ledger_changed_at timestamp with time zone;
         ALTER TABLE tool_executions
             ADD COLUMN IF NOT EXISTS goal_ledger_changed_at timestamp with time zone;
-        CREATE INDEX IF NOT EXISTS messages_goal_ledger_observation_idx
-            ON messages (conversation_id, (COALESCE(goal_ledger_changed_at,created_at)), id)
-            WHERE role IN ('user','assistant');
-
         ALTER TABLE conversations ADD COLUMN IF NOT EXISTS goal_evidence_fence timestamptz;
-        UPDATE conversations c SET goal_evidence_fence=observed.at
-            FROM (SELECT gl.conversation_id, max((gl.observation_cursor->>'At')::timestamptz) AS at
-                FROM conversation_goal_ledger_updates gl GROUP BY gl.conversation_id) observed
-            WHERE observed.conversation_id=c.id AND observed.at IS NOT NULL AND c.goal_evidence_fence IS NULL;
         CREATE OR REPLACE FUNCTION goal_ledger_evidence_timestamp(
             owner_id uuid, target_conversation_id uuid, candidate timestamp with time zone)
         RETURNS timestamp with time zone LANGUAGE plpgsql AS $$
         DECLARE
             observed_through timestamp with time zone;
         BEGIN
-            -- Observation takes FOR UPDATE: it must wait for every evidence writer
+            -- A learning job takes FOR UPDATE: it must wait for every evidence writer
             -- to commit. KEY SHARE remains compatible with cancellation's ordinary
             -- conversation UPDATE, avoiding a tool-row/conversation lock inversion.
             PERFORM 1 FROM conversations
             WHERE id=target_conversation_id AND owner_user_id=owner_id FOR KEY SHARE;
             SELECT goal_evidence_fence INTO observed_through FROM conversations
             WHERE id=target_conversation_id AND owner_user_id=owner_id;
-            -- Include pending snapshots: evidence arriving during generation must
-            -- remain after that snapshot even when supplied timestamps are older.
+            -- Evidence arriving after a job froze its snapshot must remain after
+            -- that snapshot even when supplied timestamps are older.
             RETURN GREATEST(candidate, observed_through + interval '1 microsecond');
         END;
         $$;
@@ -1243,9 +1169,6 @@ internal sealed class DatabaseInitializer(
             BEFORE UPDATE OF completed_at ON tool_executions FOR EACH ROW
             WHEN (OLD.completed_at IS NULL AND NEW.completed_at IS NOT NULL)
             EXECUTE FUNCTION stamp_inserted_goal_ledger_evidence();
-        CREATE INDEX IF NOT EXISTS tool_executions_goal_ledger_changed_observation_idx
-            ON tool_executions (conversation_id, (COALESCE(goal_ledger_changed_at,completed_at)), id)
-            WHERE completed_at IS NOT NULL;
 
         CREATE TABLE IF NOT EXISTS conversation_input_appends (
             id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -1262,7 +1185,6 @@ internal sealed class DatabaseInitializer(
         DECLARE
             origin text := current_setting('harness.input_origin',true);
             receipt text := current_setting('harness.input_receipt',true);
-            changed_count integer;
         BEGIN
             NEW.goal_ledger_changed_at=goal_ledger_evidence_timestamp(
                 NEW.owner_user_id,NEW.conversation_id,clock_timestamp());
@@ -1279,35 +1201,6 @@ internal sealed class DatabaseInitializer(
                 SET evidence_epoch=evidence_epoch+1,provider_continuation_id=NULL,
                     provider_continuation_fingerprint=NULL,active_compaction_id=NULL
                 WHERE id=NEW.execution_scope_id AND owner_user_id=NEW.owner_user_id;
-                WITH affected AS (
-                    SELECT scope_id,id,jsonb_set(jsonb_set(payload,'{supportPending}','true'::jsonb),'{details}',
-                        COALESCE((SELECT jsonb_agg(CASE
-                            WHEN NOT COALESCE((detail->>'retracted')::boolean,FALSE)
-                                AND NOT COALESCE((detail->>'supportPending')::boolean,FALSE)
-                                AND detail @> jsonb_build_object('evidenceRefs',jsonb_build_array(NEW.id::text))
-                            THEN jsonb_set(jsonb_set(detail,'{supportPending}','true'::jsonb),
-                                '{revision}',to_jsonb((detail->>'revision')::bigint+1))
-                            ELSE detail END ORDER BY ordinal)
-                            FROM jsonb_array_elements(payload->'details') WITH ORDINALITY AS d(detail,ordinal)),
-                            '[]'::jsonb)) AS corrected
-                    FROM goal_nodes WHERE scope_id=NEW.execution_scope_id
-                        AND (payload->>'origin'='imported'
-                            OR payload @> jsonb_build_object('evidenceRefs',jsonb_build_array(NEW.id::text))
-                            OR payload @> jsonb_build_object('intentEvidenceRefs',jsonb_build_array(NEW.id::text))
-                            OR payload @> jsonb_build_object('details',jsonb_build_array(
-                                jsonb_build_object('retracted',FALSE,'evidenceRefs',jsonb_build_array(NEW.id::text)))))
-                ), changed AS (
-                    UPDATE goal_nodes node SET payload=jsonb_set(affected.corrected,
-                        '{revision}',to_jsonb((node.payload->>'revision')::bigint+1))
-                    FROM affected WHERE node.scope_id=affected.scope_id AND node.id=affected.id
-                        AND node.payload IS DISTINCT FROM affected.corrected
-                    RETURNING node.scope_id,node.id,node.payload
-                ) INSERT INTO goal_history(scope_id,goal_id,revision,payload)
-                    SELECT scope_id,id,(payload->>'revision')::bigint,payload FROM changed;
-                GET DIAGNOSTICS changed_count=ROW_COUNT;
-                IF changed_count>0 THEN
-                    UPDATE goal_ledgers SET semantic_revision=semantic_revision+1 WHERE scope_id=NEW.execution_scope_id;
-                END IF;
             END IF;
             RETURN NEW;
         END;
@@ -1317,12 +1210,6 @@ internal sealed class DatabaseInitializer(
             BEFORE UPDATE OF content ON messages FOR EACH ROW
             WHEN (OLD.content IS DISTINCT FROM NEW.content)
             EXECUTE FUNCTION invalidate_edited_goal_ledger_evidence();
-
-        -- The latest succeeded observation of a scope (GoalGuidanceStore, every guided turn).
-        CREATE INDEX IF NOT EXISTS conversation_goal_ledger_updates_scope_succeeded_idx
-            ON conversation_goal_ledger_updates (execution_scope_id, revision DESC)
-            WHERE status='succeeded';
-
 
         CREATE TABLE IF NOT EXISTS conversation_compactions (
             id uuid PRIMARY KEY,
@@ -3555,7 +3442,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 58;
+    internal const int SchemaVersion = 59;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3734,14 +3621,10 @@ internal sealed class DatabaseInitializer(
             await startupIndexes.ExecuteNonQueryAsync(cancellationToken);
         await using (var skillProvider = new NpgsqlCommand(SkillLearningProviderMigrationSql, connection, transaction))
             await skillProvider.ExecuteNonQueryAsync(cancellationToken);
-        await using (var goalWarnings = new NpgsqlCommand(GoalLedgerRunWarnings.SchemaSql, connection, transaction))
-            await goalWarnings.ExecuteNonQueryAsync(cancellationToken);
         await using (var stepLimit = new NpgsqlCommand(RunStepLimit.SchemaSql, connection, transaction))
             await stepLimit.ExecuteNonQueryAsync(cancellationToken);
         await using (var steering = new NpgsqlCommand(RunSteeringStore.SchemaSql, connection, transaction))
             await steering.ExecuteNonQueryAsync(cancellationToken);
-        await using (var goalRejections = new NpgsqlCommand(GoalLedgerStore.RejectedProposalConstraintSql, connection, transaction))
-            await goalRejections.ExecuteNonQueryAsync(cancellationToken);
         await using (var subagents = new NpgsqlCommand(SubagentStore.SchemaSql, connection, transaction))
             await subagents.ExecuteNonQueryAsync(cancellationToken);
         await ExecutionScopes.MigrateAsync(connection, transaction, cancellationToken);
@@ -3762,21 +3645,23 @@ internal sealed class DatabaseInitializer(
             await subagentScopes.ExecuteNonQueryAsync(cancellationToken);
         await using (var contextInjections = new NpgsqlCommand(ContextInjectionStore.SchemaSql, connection, transaction))
             await contextInjections.ExecuteNonQueryAsync(cancellationToken);
-        await using (var goals = new NpgsqlCommand(PersistentGoalStore.SchemaSql, connection, transaction))
-            await goals.ExecuteNonQueryAsync(cancellationToken);
-        // The legacy goal migration reads messages through the rewind visibility predicate, so the
-        // visibility columns must exist before it runs on a database upgraded from before rewinds.
         await using (var visibility = new NpgsqlCommand(TranscriptVisibility.SchemaSql, connection, transaction))
             await visibility.ExecuteNonQueryAsync(cancellationToken);
-        await PersistentGoalStore.MigrateAsync(connection, transaction, cancellationToken);
         await DenyRuleStore.MigrateAsync(connection, transaction, cancellationToken);
-        foreach (var schema in new[] { SkillStore.SchemaSql, SkillContextSession.SchemaSql, RuntimeStatusFrames.SchemaSql, NodeFrames.SchemaSql, ProjectInstructions.SchemaSql, SkillLearningStore.SchemaSql, GoalGuidanceStore.SchemaSql, MemoryWikiEnhancements.SchemaSql, CodingSchema.SchemaSql, UpstreamStore.SchemaSql, CodingSchema.UpstreamForeignKeysSql, SideQuestionService.SchemaSql, LanguagePackStore.SchemaSql, McpSchema.SchemaSql, ChannelVoiceCoalescing.SchemaSql, ProjectDiagnosticsStore.SchemaSql, CompactedHistoryPayload.SchemaSql, ChannelVoiceActivityLog.SchemaSql, ChannelKnownNames.SchemaSql, CompanionSchema.SchemaSql, SshSchema.SchemaSql, ChannelToolSwitches.SchemaSql })
+        foreach (var schema in new[] { SkillStore.SchemaSql, SkillContextSession.SchemaSql, RuntimeStatusFrames.SchemaSql, NodeFrames.SchemaSql, ProjectInstructions.SchemaSql, SkillLearningStore.SchemaSql, MemoryWikiEnhancements.SchemaSql, CodingSchema.SchemaSql, UpstreamStore.SchemaSql, CodingSchema.UpstreamForeignKeysSql, SideQuestionService.SchemaSql, LanguagePackStore.SchemaSql, McpSchema.SchemaSql, ChannelVoiceCoalescing.SchemaSql, ProjectDiagnosticsStore.SchemaSql, CompactedHistoryPayload.SchemaSql, ChannelVoiceActivityLog.SchemaSql, ChannelKnownNames.SchemaSql, CompanionSchema.SchemaSql, SshSchema.SchemaSql, ChannelToolSwitches.SchemaSql })
         {
             await using var skillSchema = new NpgsqlCommand(schema, connection, transaction);
             await skillSchema.ExecuteNonQueryAsync(cancellationToken);
         }
         await RemoteRoots.MigrateAsync(connection, transaction, cancellationToken);
         await CommandTemplateStore.MigrateAsync(connection, transaction, cancellationToken);
+        // Schema 59: the goal ledger goes (LegacyGoalLedgerSchema); a fresh database (0) never had one. Before
+        // ProviderScopeMigration, which completes it.
+        if (installedVersion is > 0 and < 59)
+        {
+            await using var goalLedger = new NpgsqlCommand(LegacyGoalLedgerSchema.RemoveSql, connection, transaction);
+            await goalLedger.ExecuteNonQueryAsync(cancellationToken);
+        }
         await ProviderScopeMigration.ApplyAsync(connection, transaction, cancellationToken);
         await using (var providerCredential = new NpgsqlCommand(ProviderCredentialSql, connection, transaction))
             await providerCredential.ExecuteNonQueryAsync(cancellationToken);
@@ -3966,6 +3851,9 @@ internal sealed class DatabaseInitializer(
         // Schema 58: a voice utterance's emphasis markup beside its plain transcript (docs/channels.md#voice-emphasis).
         await using (var contentMarkup = new NpgsqlCommand(SpeechEmphasisMarkup.SchemaSql, connection, transaction))
             await contentMarkup.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 59: the task ledger of a coding conversation (TaskLedgerStore.SchemaSql), after schema 58's step.
+        await using (var taskLedger = new NpgsqlCommand(TaskLedgerStore.SchemaSql, connection, transaction))
+            await taskLedger.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);

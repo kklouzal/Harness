@@ -77,9 +77,6 @@ internal static class SubagentWorktreeSchema
         );
         CREATE INDEX IF NOT EXISTS team_notices_conversation_idx ON team_notices (conversation_id);
         CREATE INDEX IF NOT EXISTS team_notices_authority_idx ON team_notices (authority_run_id);
-        ALTER TABLE conversation_wakes DROP CONSTRAINT IF EXISTS conversation_wakes_kind_check;
-        ALTER TABLE conversation_wakes ADD CONSTRAINT conversation_wakes_kind_check
-            CHECK (kind IN ('exec_job','timer','runtime','subagent','agent_message','team_wait','team_notice'));
         """;
 }
 

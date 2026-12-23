@@ -74,13 +74,13 @@ try {
     exitCode: 0, requestedAt: stamp, startedAt: stamp, completedAt: stamp, question: null }
   let tools = [tool]
   const run = (id = currentRunId, status = runStatus) => ({ id, ownerUserId: owner, conversationId, status, createdAt: id === 'run-a' ? stamp : '2026-10-06T00:00:02Z', startedAt: id === 'run-a' ? stamp : '2026-10-06T00:00:02Z',
-    completedAt: status === 'running' ? null : id === 'run-a' ? stamp : '2026-10-06T00:00:03Z', error: null, goalLedgerError: null, promptTokens: null, completionTokens: null,
+    completedAt: status === 'running' ? null : id === 'run-a' ? stamp : '2026-10-06T00:00:03Z', error: null, promptTokens: null, completionTokens: null,
     totalTokens: null, cachedPromptTokens: null, cacheWritePromptTokens: null, providerMetrics: null,
     providerId: id === 'run-a' ? providerId : codexProviderId, providerName: id === 'run-a' ? 'Fixture provider' : 'Fixture Codex', providerModel: 'fixture-model', providerReasoningEffort: null })
   const currentRuns = () => currentRunId === 'run-a' ? [run()] : [run('run-a', 'succeeded'), run()]
   let maintenanceFailures = [], attempts = [], boundaries = [], liveCompactions = []
   const snapshot = () => ({ conversationId, agentId, messages, runs: currentRuns(), reasoningMessages: [], toolExecutions: tools,
-    execJobs: [], interactiveSessions: [], compactions: liveCompactions, goalLedger: null, maintenanceFailures })
+    execJobs: [], interactiveSessions: [], compactions: liveCompactions, taskLedger: null, maintenanceFailures })
   const emit = async () => {
     const value = snapshot()
     assert.equal(isConversationState(value, conversationId), true, 'Every emitted fixture uses the actual strict conversation-state decoder')
@@ -93,14 +93,14 @@ try {
     if (await discard.isVisible().catch(() => false)) await discard.click()
   }
   const settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4,
-    archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, goalLedgerMaxTokens: 16384, goalLedgerMode: 'disabled', goalLedgerEnableThinking: false,
-    compactionEnableThinking: false, goalLedgerPromptCaching: true, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
+    archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000,
+    compactionEnableThinking: false, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
   const plugin = { type: 'tensorfold', displayName: 'TensorFold', capabilities: 1, capabilityNames: ['health', 'modelCatalog'], supportedPurposes: ['chat'], configurationFields: [
     { key: 'baseUrl', label: 'Base URL', kind: 'httpUrl', required: true, helpText: null, minimum: null, maximum: null, maximumLength: 2000, projectionName: 'baseUrl' },
   ] }
   const provider = { id: providerId, name: 'Fixture provider', type: 'tensorfold', baseUrl: 'http://fixture/v1', model: 'fixture-model', requestTimeoutSeconds: 60,
     enabled: true, displayOrder: 0, embeddingDimensions: null, configuration: { baseUrl: 'http://fixture/v1' }, isDefaultChat: true, isDefaultCompaction: false,
-    isDefaultMemoryCurator: false, isDefaultEmbedding: false, isDefaultSpeechToText: false, isDefaultTextToSpeech: false, isDefaultImageGeneration: false, isDefaultGoalLedger: false, isDefaultSkillLearning: false,
+    isDefaultMemoryCurator: false, isDefaultEmbedding: false, isDefaultSpeechToText: false, isDefaultTextToSpeech: false, isDefaultImageGeneration: false, isDefaultSkillLearning: false,
     credential: { configured: true, kind: 'basic', username: 'fixture-admin' } }
   const codexPlugin = { type: 'codex', displayName: 'Codex', configurationFields: [], supportedPurposes: ['chat'],
     capabilities: [0, 1, 2, 4, 5, 9, 10, 11, 13, 14, 15, 18].reduce((mask, bit) => mask | 1 << bit, 0),
@@ -208,7 +208,6 @@ try {
       return route.fulfill({ json: httpsStatus })
     }
     if (pathname === '/api/settings') return route.fulfill({ json: settings })
-    if (pathname === '/api/goal-ledger/status') return route.fulfill({ json: { mode: 'disabled', observes: false, activeForAll: false, canaryOwnerCount: 0, canaryConversationCount: 0, providerConfigured: false, providerEligible: false, providerId: null, providerName: null, providerModel: null } })
     if (pathname === '/api/provider/status') return route.fulfill({ json: { provider: 'Fixture', model: 'fixture-model', status: 'reachable', contextMaximum: 8192, contextCapabilityStatus: 'available', compatibilityStatus: 'compatible', reservedCompletionTokens: 4096, exactPromptCountingStatus: 'not_probed' } })
     if (pathname === '/api/health/live') return route.fulfill({ json: { status: 'live' } })
     if (pathname === '/api/health/ready') return route.fulfill({ json: { status: 'ready', database: 'ready' } })

@@ -839,7 +839,7 @@ test('elicitation decoding rejects unknown values, out-of-bound fields and misma
 
 test('conversation snapshots accept an optional valid mcpElicitations section only', () => {
   const state = { conversationId: id(5), agentId: 'agent-a', messages: [], reasoningMessages: [], runs: [], toolExecutions: [],
-    execJobs: [], interactiveSessions: [], compactions: [], goalLedger: null }
+    execJobs: [], interactiveSessions: [], compactions: [], taskLedger: null }
   assert.equal(isConversationState(state, id(5)), true)
   assert.equal(isConversationState({ ...state, mcpElicitations: [formRequest(), urlRequest({ id: id(33) })] }, id(5)), true)
   assert.equal(isConversationState({ ...state, mcpElicitations: [formRequest({ message: '' })] }, id(5)), false)

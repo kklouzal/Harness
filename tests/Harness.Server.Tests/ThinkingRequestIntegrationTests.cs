@@ -52,20 +52,6 @@ public sealed class ThinkingRequestIntegrationTests
             ReasoningEffort: "on"), CancellationToken.None);
         CheckRequests(enabled: true);
         requests.Clear();
-        await new GoalLedgerTokenBudget(provider, adapter, 100, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance,
-            measurementOptions: measurementOptions)
-            .MeasureAsync("Ledger guidance", "Continue", CancellationToken.None);
-        var ledgerMeasurements = requests.Where(item => type == ProviderTypes.Vllm
-            ? item.Path == "/tokenize" : item.Path == "/apply-template").ToArray();
-        Assert.Equal(2, ledgerMeasurements.Length);
-        foreach (var measurement in ledgerMeasurements)
-        {
-            var value = (topLevel && type != ProviderTypes.Vllm ? measurement.Body
-                : measurement.Body.GetProperty("chat_template_kwargs")).GetProperty(keyword);
-            if (topLevel) Assert.Equal("high", value.GetString());
-            else Assert.True(value.GetBoolean());
-        }
-        requests.Clear();
         var options = new HarnessTextCompletionOptions(false);
         await adapter.CountPlainPromptTokensAsync(provider, messages, options, CancellationToken.None);
         await adapter.CompleteNonStreamingAsync(provider, messages, 100, null, 4096, HarnessPromptCaching.PreferReuse, options, CancellationToken.None);

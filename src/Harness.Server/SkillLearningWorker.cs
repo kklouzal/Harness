@@ -217,7 +217,7 @@ internal sealed class SkillLearningWorker(
             {
                 case "discovery":
                     {
-                        // Discovery evaluates flagged windows only (docs/goals-and-skills.md, "Detection"): a user's request, a
+                        // Discovery evaluates flagged windows only (docs/skills.md, "Detection"): a user's request, a
                         // window holding an error then a fix, carried needs, or the audit sample. A skipped window keeps its
                         // reason in its state.
                         if (job.State.Flag is null && job.State.Unresolved.Length == 0
@@ -477,7 +477,7 @@ internal sealed class SkillLearningWorker(
     private async Task<bool> CanLearnAsync(Guid owner, CancellationToken token) =>
         await providers.GetDefaultSkillLearningAsync(owner, token) is { } provider && CanLearnWith(provider, adapters);
 
-    // Not worth a skill (docs/goals-and-skills.md, "What is worth a skill"); shared by discovery and distillation.
+    // Not worth a skill (docs/skills.md, "What is worth a skill"); shared by discovery and distillation.
     // A window Dreaming flagged as holding a prose method (role-play, writing, research, planning) is judged as a method, not
     // as tool work: facts, descriptions and lone preferences stay memory; a method the user shaped, stated or accepted counts.
     private const string NotProseSkills = "Not worth a skill: small talk or greetings; facts about people, characters, places, settings or the world (memory keeps those); a character's or persona's description; a lone preference about tone or format; a single answer, summary, story or analysis that shows no method reusable on another task of its kind; the agent's own context, memory or reply habits; plans never carried out.";
@@ -843,7 +843,7 @@ internal sealed class SkillLearningWorker(
         return result;
     }
 
-    // Deterministic admission of discovered routines before any distillation call (docs/goals-and-skills.md, "What is
+    // Deterministic admission of discovered routines before any distillation call (docs/skills.md, "What is
     // worth a skill"). A routine its own discoverer classifies as one of the non-skill kinds, or that cites no tool or job
     // execution, cannot become a skill: the learner can verify an outcome only from execution evidence.
     // A skill the user asked for (skill_save) is the user's decision: worthiness and execution evidence are not required, so

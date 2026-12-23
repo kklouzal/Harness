@@ -42,8 +42,7 @@ import { MAX_CREDENTIAL_TOKEN } from './httpCredential.ts'
 import { providerModelLabel } from './providerSelection.ts'
 import { providerDeletionBlocker, providerDeletionConsequences } from './providerDeletion.ts'
 import { reservePercentage } from './runtimeSettings.ts'
-import { goalLedgerDeploymentSummary } from './goalLedgerStatus.ts'
-import type { GoalLedgerDeploymentStatus, HttpsCompanionStatus, HttpsTrustStatus } from './appTypes.ts'
+import type { HttpsCompanionStatus, HttpsTrustStatus } from './appTypes.ts'
 import { rootCertificatePath, transitionRootGeneration, trustPhaseLabels } from './httpsAutomation.ts'
 import { api } from './appApi.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
@@ -523,7 +522,6 @@ function ProviderDetailCard({ settings, provider }: { settings: SettingsControll
   const hasHealth = providerSupports(plugin, 'health')
   const supports = (purpose: Parameters<typeof providerSupportsPurpose>[1]) => providerSupportsPurpose(plugin, purpose, provider.useFor)
   const supportsChat = supports('chat')
-  const supportsGoalLedger = supports('goalLedger')
   const supportsSkillLearning = supports('skillLearning')
   const supportsCompaction = supports('compaction')
   const supportsMemoryCurator = supports('memoryCurator')
@@ -565,9 +563,6 @@ function ProviderDetailCard({ settings, provider }: { settings: SettingsControll
     <div className="provider-detail-actions">
       {hasHealth && <button aria-label={`Refresh status for ${provider.name}`} disabled={providerMutation !== null} onClick={() => void refreshRegistryProviderStatus(provider.id)} type="button">Refresh status</button>}
       {supportsChat && <button disabled={!provider.enabled || provider.isDefaultChat || providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('chat', provider.id), 'PUT', `default-chat:${provider.id}`, 'Default chat provider saved.')} type="button">Set chat default</button>}
-      {supportsGoalLedger && (provider.isDefaultGoalLedger
-        ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('goal-ledger'), 'DELETE', 'clear-goal-ledger', 'Goal-ledger observer provider cleared.')} type="button">Clear goal ledger</button>
-        : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('goal-ledger', provider.id), 'PUT', `default-goal-ledger:${provider.id}`, 'Goal-ledger observer provider saved.')} type="button">Set goal ledger</button>)}
       {supportsSkillLearning && (provider.isDefaultSkillLearning
         ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('skill-learning'), 'DELETE', 'clear-skill-learning', 'Skill-learning provider cleared.')} type="button">Clear skill learning</button>
         : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('skill-learning', provider.id), 'PUT', `default-skill-learning:${provider.id}`, 'Skill-learning provider saved.')} type="button">Set skill learning</button>)}
@@ -778,38 +773,32 @@ function CompanionHttpsStatus({ companion, trust }: { companion: HttpsCompanionS
 }
 
 function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
-  const { goalLedgerDeployment, goalLedgerDeploymentError, providerStatus, runtimeSettings,
+  const { providerStatus, runtimeSettings,
     saveRuntimeSettings, setSettingsArchiveSummaryCharacters, setSettingsBackgroundExecSeconds,
     setSettingsCompactionEnableThinking, setSettingsCompactionPromptCaching, setSettingsError,
-    setSettingsForegroundExecSeconds, setSettingsGoalLedgerEnableThinking, setSettingsGoalLedgerMaxTokens,
-    setSettingsGoalLedgerMode, setSettingsGoalLedgerPromptCaching, setSettingsInteractiveSessionLimit,
+    setSettingsForegroundExecSeconds, setSettingsInteractiveSessionLimit,
     setSettingsMemoryPromptCaching, setSettingsPercentage, setSettingsRecentSummaryCharacters,
     setSettingsSkillLearningPromptCaching, setSettingsStatus, setSettingsTokens, settingsArchiveError,
     settingsArchiveSummaryCharacters, settingsBackgroundError, settingsBackgroundExecSeconds,
     settingsCompactionEnableThinking, settingsCompactionPromptCaching, settingsError, settingsForegroundError,
-    settingsForegroundExecSeconds, settingsGoalLedgerEnableThinking, settingsGoalLedgerError,
-    settingsGoalLedgerMaxTokens, settingsGoalLedgerMode, settingsGoalLedgerPromptCaching,
-    settingsInteractiveError, settingsInteractiveSessionLimit, settingsLoading, settingsMemoryPromptCaching,
+    settingsForegroundExecSeconds, settingsInteractiveError, settingsInteractiveSessionLimit, settingsLoading, settingsMemoryPromptCaching,
     settingsPercentage, settingsRecentError, settingsRecentSummaryCharacters, settingsSaving,
     settingsSkillLearningPromptCaching, settingsStatus, settingsTokenError, settingsTokens,
     updateSettingsPercentage, markRuntimeSettingsDraftChanged, settingsDirty, discardRuntimeSettingsDraft,
-    settingsDeviceCaptureRetentionDays, setSettingsDeviceCaptureRetentionDays, settingsDeviceCaptureError } = settings
-  // The goal ledger's deployment in words (goalLedgerDeploymentSummary), with a warning when observation cannot run.
-  const goalLedgerStatus = goalLedgerDeployment
-    ? <GoalLedgerDeployment status={goalLedgerDeployment} />
-    : goalLedgerDeploymentError ? <p className="muted" role="status">Goal-ledger status is unavailable: {goalLedgerDeploymentError}</p> : null
+    settingsDeviceCaptureRetentionDays, setSettingsDeviceCaptureRetentionDays, settingsDeviceCaptureError,
+    settingsTaskLedgerEnabled, setSettingsTaskLedgerEnabled, settingsTaskLedgerContinuations, setSettingsTaskLedgerContinuations,
+    settingsTaskLedgerError } = settings
   return (
     <form aria-busy={settingsLoading} aria-labelledby="runtime-settings-title" className={`${workspaceClasses.surface} ${workspaceClasses.form} settings-form`} noValidate onSubmit={saveRuntimeSettings}>
       <WorkspaceSurfaceHeader description="For every account. Saved values apply to new model calls, summaries, commands and terminals." meta="Instance-wide" title="Runtime settings" titleId="runtime-settings-title" />
     {settingsLoading && !runtimeSettings && <p className="muted" role="status">Loading settings…</p>}
     {settingsError && <p className="error" role="alert">{settingsError}</p>}
     {settingsError && !settingsLoading && !runtimeSettings && <button type="button" onClick={keepFocusInSection(() => settings.loadRuntimeSettings())}>Retry runtime settings</button>}
-    {!settingsLoading && !runtimeSettings && goalLedgerStatus}
     {runtimeSettings && <>
       <SettingsShortcuts targets={{
         'runtime-summary': 'Summaries', 'runtime-command': 'Commands and terminals',
         ...(runtimeSettings.deviceCaptureRetentionDays !== undefined && { 'runtime-devices': 'Device captures' }),
-        'runtime-goals': 'Goal ledger', 'runtime-cache': 'Prompt cache', 'runtime-actions': 'Save or discard',
+        'runtime-task-ledger': 'Task ledger', 'runtime-cache': 'Prompt cache', 'runtime-actions': 'Save or discard',
         'runtime-skills': 'Dynamic skills', 'subagent-settings-title': 'Subagent limits',
       }} />
       <div onChangeCapture={markRuntimeSettingsDraftChanged} style={{ display: 'contents' }}>
@@ -827,7 +816,7 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
       <fieldset className="settings-timeouts">
         <legend id="runtime-summary">Conversation summary slots</legend>
         <label><input checked={settingsCompactionEnableThinking} disabled={settingsSaving} onChange={(event) => { setSettingsCompactionEnableThinking(event.target.checked); setSettingsError(null); setSettingsStatus(null) }} type="checkbox" /> Request thinking for summarization and compaction</label>
-        <small>Also applies to goal-progress summaries. Used when the selected provider supports thinking; it can increase latency and consume response capacity.</small>
+        <small>Used when the selected provider supports thinking; it can increase latency and consume response capacity.</small>
         <label htmlFor="settings-archive-summary-characters">Archive summary target</label>
         <div className="settings-input-suffix"><input aria-describedby={settingsArchiveError ? 'settings-archive-summary-characters-error' : undefined} aria-invalid={Boolean(settingsArchiveError)} id="settings-archive-summary-characters" min="512" max="32768" step="1" type="number" value={settingsArchiveSummaryCharacters} onChange={(event) => { setSettingsArchiveSummaryCharacters(event.target.value); setSettingsError(null); setSettingsStatus(null) }} /><span>chars</span></div>
         {settingsArchiveError && <small className="field-error" id="settings-archive-summary-characters-error">{settingsArchiveError}</small>}
@@ -860,30 +849,19 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
         <small id="settings-device-capture-retention-days-help">Screenshots and recordings an agent takes of a registered computer, and their previews, are deleted after this long. 1–365 days. Default: 7.</small>
       </fieldset>}
       <fieldset className="settings-timeouts">
-        <legend id="runtime-goals">Goal ledger</legend>
-        {goalLedgerStatus}
-        <label htmlFor="settings-goal-ledger-mode">Goal-ledger mode</label>
-        <select id="settings-goal-ledger-mode" disabled={settingsSaving} value={settingsGoalLedgerMode} onChange={(event) => { setSettingsGoalLedgerMode(event.target.value as GoalLedgerDeploymentStatus['mode']); setSettingsError(null); setSettingsStatus(null) }}>
-          <option value="disabled">Disabled</option>
-          <option value="shadow">Shadow: observe without new guidance</option>
-          <option value="active">Active: observe and guide</option>
-          {runtimeSettings.goalLedgerMode === 'activeCanary' && <option value="activeCanary">Active for configured canaries</option>}
-        </select>
-        <small>Applies across this Harness installation after saving. Disabling or returning to Shadow stops new guidance; it does not erase guidance already present in conversation history.</small>
-        <label><input checked={settingsGoalLedgerEnableThinking} disabled={settingsSaving} onChange={(event) => { setSettingsGoalLedgerEnableThinking(event.target.checked); setSettingsError(null); setSettingsStatus(null) }} type="checkbox" /> Request thinking for goal-ledger analysis</label>
-        <small>Used when the goal provider supports thinking. It can increase latency and consume response capacity.</small>
-        <label htmlFor="settings-goal-ledger-max-tokens">Goal ledger token target</label>
-        <div className="settings-input-suffix"><input aria-describedby={settingsGoalLedgerError ? 'settings-goal-ledger-max-tokens-help settings-goal-ledger-max-tokens-error' : 'settings-goal-ledger-max-tokens-help'} aria-invalid={Boolean(settingsGoalLedgerError)} id="settings-goal-ledger-max-tokens" min="1" max="131072" step="1" type="number" value={settingsGoalLedgerMaxTokens} onChange={(event) => { setSettingsGoalLedgerMaxTokens(event.target.value); setSettingsError(null); setSettingsStatus(null) }} /><span>tokens</span></div>
-        <small id="settings-goal-ledger-max-tokens-help">How large the goal guidance given to the model may be; it can run up to 25% over before it is cut. Default: 16,384. Codex and Claude Code cannot count tokens exactly, so for them the same number limits UTF-8 bytes.</small>
-        {settingsGoalLedgerError && <small className="field-error" id="settings-goal-ledger-max-tokens-error">{settingsGoalLedgerError}</small>}
+        <legend id="runtime-task-ledger">Task ledger</legend>
+        <label><input aria-describedby="settings-task-ledger-help" checked={settingsTaskLedgerEnabled} disabled={settingsSaving} onChange={(event) => { setSettingsTaskLedgerEnabled(event.target.checked); setSettingsError(null); setSettingsStatus(null) }} type="checkbox" /> Task ledger</label>
+        <small id="settings-task-ledger-help">In coding conversations, the main agent keeps a list of the task’s parts: what is done, who works on what and what comes next. You see it above the messages.</small>
+        <label htmlFor="settings-task-ledger-continuations">Send the lead on, times in a row</label>
+        <input aria-describedby={settingsTaskLedgerError ? 'settings-task-ledger-continuations-help settings-task-ledger-continuations-error' : 'settings-task-ledger-continuations-help'} aria-invalid={Boolean(settingsTaskLedgerError)} id="settings-task-ledger-continuations" min="0" max="20" step="1" type="number" value={settingsTaskLedgerContinuations} onChange={(event) => { setSettingsTaskLedgerContinuations(event.target.value); setSettingsError(null); setSettingsStatus(null) }} />
+        {settingsTaskLedgerError && <small className="field-error" id="settings-task-ledger-continuations-error">{settingsTaskLedgerError}</small>}
+        <small id="settings-task-ledger-continuations-help">The lead is that main agent. When it stops with parts it could go on with and nobody is working, Harness sends it back to work, at most this many times in a row without progress. This uses tokens without a new message from you. 0 never does it. 0–20. Default: 3.</small>
       </fieldset>
       <fieldset className="settings-timeouts">
         <legend id="runtime-cache">Background prompt-prefix reuse</legend>
         <p className="muted">Main conversation requests always request prefix reuse. On a llama.cpp server with at least two advertised slots, Harness pins main conversations to slot 0 and background generation to slot 1. These controls affect reuse within the background lane; disabling one does not reserve or protect a server slot. Providers with engine-wide automatic prefix caching, such as vLLM and TensorFold, may not support a per-request opt-out.</p>
         <label><input checked={settingsCompactionPromptCaching} disabled={settingsSaving} onChange={(event) => { setSettingsCompactionPromptCaching(event.target.checked); setSettingsError(null); setSettingsStatus(null) }} type="checkbox" /> Reuse summarization and compaction prefixes</label>
-        <small>Includes conversation, tool-pair, and goal-progress summaries.</small>
-        <label><input checked={settingsGoalLedgerPromptCaching} disabled={settingsSaving} onChange={(event) => { setSettingsGoalLedgerPromptCaching(event.target.checked); setSettingsError(null); setSettingsStatus(null) }} type="checkbox" /> Reuse goal-ledger prefixes</label>
-        <small>Enabled by default; llama.cpp background work remains on its dedicated lane.</small>
+        <small>Includes conversation and tool-pair summaries.</small>
         <label><input checked={settingsMemoryPromptCaching} disabled={settingsSaving} onChange={(event) => { setSettingsMemoryPromptCaching(event.target.checked); setSettingsError(null); setSettingsStatus(null) }} type="checkbox" /> Reuse Memory Wiki prefixes</label>
         <small>Includes curation, durable-memory extraction, and wiki maintenance.</small>
         <label><input checked={settingsSkillLearningPromptCaching} disabled={settingsSaving} onChange={(event) => { setSettingsSkillLearningPromptCaching(event.target.checked); setSettingsError(null); setSettingsStatus(null) }} type="checkbox" /> Reuse skill-learning prefixes</label>
@@ -966,16 +944,4 @@ function StorageGovernanceCard({ settings }: { settings: SettingsController }) {
         </>}
     </section>
   )
-}
-
-function GoalLedgerDeployment({ status }: { status: GoalLedgerDeploymentStatus }) {
-  const summary = goalLedgerDeploymentSummary(status)
-  return <section className="goal-ledger-deployment" aria-labelledby="goal-ledger-deployment-title">
-    <div>
-      <strong id="goal-ledger-deployment-title">Now in effect</strong>
-      <span className={`status-chip${status.mode === 'disabled' ? '' : status.providerEligible ? ' reachable' : ' unavailable'}`}>{summary.chip}</span>
-    </div>
-    <p>{summary.description}</p>
-    <small className={summary.blocked ? 'goal-ledger-blocked' : undefined} role={summary.blocked ? 'alert' : undefined}>{summary.provider}</small>
-  </section>
 }

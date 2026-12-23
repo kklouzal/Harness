@@ -55,16 +55,6 @@ public sealed class RuntimeSettingsTests
     }
 
     [Fact]
-    public void GoalLedgerBudgetHasBoundedTokenDomainAndDefault()
-    {
-        Assert.Equal(16384, new RuntimeSettings(4096, 900, 3600, 3, 4096, 8192, 0).GoalLedgerMaxTokens);
-        RuntimeSettingsStore.ValidateGoalLedgerMaxTokens(1);
-        RuntimeSettingsStore.ValidateGoalLedgerMaxTokens(131072);
-        Assert.Throws<ArgumentOutOfRangeException>(() => RuntimeSettingsStore.ValidateGoalLedgerMaxTokens(0));
-        Assert.Throws<ArgumentOutOfRangeException>(() => RuntimeSettingsStore.ValidateGoalLedgerMaxTokens(131073));
-    }
-
-    [Fact]
     public void BackgroundPromptReuseDefaultsOnAndCanBeDisabledPerWorkload()
     {
         var settings = new RuntimeSettings(4096, 900, 3600, 3, 4096, 8192, 0);
@@ -73,7 +63,6 @@ public sealed class RuntimeSettingsTests
 
         settings = settings with
         {
-            GoalLedgerPromptCaching = false,
             CompactionPromptCaching = false,
             MemoryPromptCaching = false,
             SkillLearningPromptCaching = false
@@ -94,20 +83,20 @@ public sealed class RuntimeSettingsTests
         var store = new RuntimeSettingsStore(configuration);
         var original = await store.GetAsync();
         var value = original.ReservedCompletionTokens == 2048 ? 2049 : 2048;
-        var updated = await store.UpdateAsync(value, 1200, 7200, 5, 2048, 4096, 12000, original.Revision,
-            deviceCaptureRetentionDays: 30);
+        var updated = await store.UpdateAsync(value, 1200, 7200, 5, 2048, 4096, original.Revision,
+            deviceCaptureRetentionDays: 30, taskLedgerEnabled: false, taskLedgerMaximumContinuations: 0);
         Assert.NotNull(updated);
         var persisted = await store.GetAsync();
         Assert.Equal(value, persisted.ReservedCompletionTokens);
-        Assert.Equal(12000, persisted.GoalLedgerMaxTokens);
         Assert.Equal(1200, persisted.ForegroundExecTimeoutSeconds);
         Assert.Equal(7200, persisted.BackgroundExecTimeoutSeconds);
         Assert.Equal(5, persisted.InteractiveSessionLimit);
         Assert.Equal(2048, persisted.ArchiveSummaryTargetCharacters);
         Assert.Equal(4096, persisted.RecentSummaryTargetCharacters);
         Assert.Equal(30, persisted.DeviceCaptureRetentionDays);
+        Assert.Equal((false, 0), (persisted.TaskLedgerEnabled, persisted.TaskLedgerMaximumContinuations));
         Assert.Equal(original.Revision + 1, persisted.Revision);
-        Assert.Null(await store.UpdateAsync(value + 1, 1201, 7201, 4, 4096, 8192, 14000, original.Revision));
+        Assert.Null(await store.UpdateAsync(value + 1, 1201, 7201, 4, 4096, 8192, original.Revision));
         Assert.Equal(persisted, await store.GetAsync());
     }
 }

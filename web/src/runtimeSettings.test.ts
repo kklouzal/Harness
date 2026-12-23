@@ -7,9 +7,9 @@ import {
   validateExecTimeoutSeconds,
   validateInteractiveSessionLimit,
   validateReservedCompletionTokens,
-  validateGoalLedgerMaxTokens,
   validateDeviceCaptureRetentionDays,
   validateSummaryTargetCharacters,
+  validateTaskLedgerContinuations,
 } from './runtimeSettings.ts'
 
 test('reserve conversion follows live provider context', () => {
@@ -47,23 +47,22 @@ test('summary character targets use the durable server bounds', () => {
   assert.match(validateSummaryTargetCharacters(32_769, 'recent')!, /32,768/)
 })
 
-test('goal ledger token budget accepts only bounded whole tokens', () => {
-  for (const value of [1, 16384, 131072]) assert.equal(validateGoalLedgerMaxTokens(value), null)
-  for (const value of [0, -1, 131073, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
-    assert.match(validateGoalLedgerMaxTokens(value)!, /whole number/)
-  }
+test('the lead is sent on a whole number of times from 0 to 20', () => {
+  for (const times of [0, 3, 20]) assert.equal(validateTaskLedgerContinuations(times), null)
+  for (const times of [-1, 21, 2.5, Number.NaN]) assert.match(validateTaskLedgerContinuations(times)!, /from 0 to 20/)
 })
 
 const storedSettings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 900, backgroundExecTimeoutSeconds: 3600,
   interactiveSessionLimit: 3, archiveSummaryTargetCharacters: 4096, recentSummaryTargetCharacters: 8192, revision: 7,
-  goalLedgerMaxTokens: 16384, goalLedgerMode: 'activeCanary', goalLedgerEnableThinking: false, compactionEnableThinking: true,
-  goalLedgerPromptCaching: true, compactionPromptCaching: true, memoryPromptCaching: false, skillLearningPromptCaching: true }
+  taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, compactionEnableThinking: true, compactionPromptCaching: true, memoryPromptCaching: false, skillLearningPromptCaching: true }
 
-test('runtime settings decode the resolved wire mode and values within the server write bounds', () => {
+test('runtime settings decode values within the server write bounds', () => {
   assert.deepEqual(decodeRuntimeSettings({ ...storedSettings, extra: 1 }), storedSettings)
-  for (const invalid of [{ goalLedgerMode: null }, { goalLedgerMode: 'active-canary' }, { interactiveSessionLimit: 9 },
+  for (const invalid of [{ interactiveSessionLimit: 9 },
     { reservedCompletionTokens: 0 }, { archiveSummaryTargetCharacters: 511 }, { revision: -1 }, { revision: 2 ** 53 },
-    { memoryPromptCaching: 'true' }, { backgroundExecTimeoutSeconds: 604_801 }, { goalLedgerMaxTokens: 131_073 }])
+    { memoryPromptCaching: 'true' }, { backgroundExecTimeoutSeconds: 604_801 },
+    { taskLedgerEnabled: undefined }, { taskLedgerEnabled: 1 }, { taskLedgerMaximumContinuations: undefined },
+    { taskLedgerMaximumContinuations: -1 }, { taskLedgerMaximumContinuations: 21 }, { taskLedgerMaximumContinuations: 2.5 }])
     assert.throws(() => decodeRuntimeSettings({ ...storedSettings, ...invalid }), /Runtime settings returned an invalid response/, JSON.stringify(invalid))
 })
 

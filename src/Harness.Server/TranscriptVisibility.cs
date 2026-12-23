@@ -7,7 +7,7 @@ using NpgsqlTypes;
 // only its prefix (runs.visible_through_sequence), and later run-less messages are hidden
 // individually (messages.transcript_hidden_by). Rows are never deleted: the UI shows hidden
 // rows collapsed, while every model-facing reader (provider context, estimates, compaction
-// and pair summarizers, goal and skill learners, memory recall and dreaming) filters them
+// and pair summarizers, the skill learner, memory recall and dreaming) filters them
 // with these predicates before ConversationCompactionProjection.Apply.
 internal static class TranscriptVisibility
 {
@@ -71,17 +71,16 @@ internal static class TranscriptVisibility
     /// Makes a rewind final inside the admitting transaction, which already holds the
     /// conversation row lock and has refused active runs and pending compactions. Hides the
     /// later transcript, rolls the active compaction back to the newest one whose cutoff is still
-    /// visible, clears the native continuation, resets the goal ledger (evidence epoch), revokes
+    /// visible, clears the native continuation, advances the evidence epoch, revokes
     /// autonomous follow-ups (autonomous epoch), drops skill deliveries anchored in hidden rows,
     /// unfinished Dream pages with a hidden member (with their uncurated candidates) and
     /// pending questions asked in hidden runs (in any scope). Violated rewind invariants throw; the caller's transaction then rolls back whole.
     /// A <see cref="PendingConversationRewind.Supersede"/> rewind (a voice turn replaced by the combined
     /// turn that carries its utterances, <see cref="ChannelVoiceCoalescing"/>) hides only its target,
     /// which must be the conversation's latest run and must not have run a tool with side effects. Rows
-    /// that turn did not write stay as they are: later run-less messages (owner notes) stay visible, the
-    /// goal ledger is kept (the evidence epoch still advances, as at a context reset, so an observation
-    /// in flight cannot accept the hidden rows; the hidden user text returns verbatim in the combined
-    /// turn), and the autonomous epoch is kept, so earlier turns' wakes and background jobs are not revoked.
+    /// that turn did not write stay as they are: later run-less messages (owner notes) stay visible
+    /// (the evidence epoch still advances, as at a context reset; the hidden user text returns verbatim in
+    /// the combined turn), and the autonomous epoch is kept, so earlier turns' wakes and background jobs are not revoked.
     /// </summary>
     internal static async Task ApplyAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, Guid ownerUserId,
@@ -258,7 +257,7 @@ internal static class TranscriptVisibility
         var kept = chain.FindIndex(item => item.Valid);
         if (kept >= 0) activeCompactionId = chain[kept].Id;
         var removed = kept < 0 ? chain : chain.Take(kept).ToList();
-        // A rolled-back context reset no longer bounds goal evidence; the newest reset still in
+        // A rolled-back context reset no longer bounds the evidence; the newest reset still in
         // the chain (or none) does. Each reset recorded its compaction and scope in one statement.
         var resetChanged = removed.Any(item => item.Reset);
         var resetAt = kept < 0 ? null : chain.Skip(kept).FirstOrDefault(item => item.Reset).CompletedAt;
@@ -272,8 +271,6 @@ internal static class TranscriptVisibility
                 evidence_epoch=evidence_epoch+1,
                 autonomous_epoch=autonomous_epoch+CASE WHEN @supersede THEN 0 ELSE 1 END
             WHERE id=@scope;
-
-            DELETE FROM goal_ledgers WHERE scope_id=@scope AND NOT @supersede;
 
             -- An unfinished Dream page with a member hidden now is invalidated at once, as a content
             -- change is: its uncurated candidates are discarded (BEFORE DELETE trigger) before the

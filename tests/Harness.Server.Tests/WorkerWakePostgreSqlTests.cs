@@ -6,7 +6,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-// The subagent, goal-pending and memory-index workers wait for wake signals, with a long idle fallback poll. Each test
+// The subagent and memory-index workers wait for wake signals, with a long idle fallback poll. Each test
 // here sets that fallback to an hour, so the work it creates is picked up only through the signal (or the active
 // cadence) under test: on the code before the signals, where nothing signals, each one times out.
 internal static class WorkerWake
@@ -89,206 +89,6 @@ public sealed partial class SubagentStoreTests
     }
 }
 
-public sealed partial class GoalLedgerDynamicWorkerTests
-{
-    private static MutableRuntimeSettingsAccessor ActiveMode() =>
-        new() { Value = new(4096, 900, 3600, 3, 4096, 8192, 0, GoalLedgerMode: "active") };
-
-    private static async Task<object?> ScalarAsync(string connectionString, string sql, CancellationToken token)
-    {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
-        await using var command = new NpgsqlCommand(sql, connection);
-        return await command.ExecuteScalarAsync(token);
-    }
-
-    private static async Task<string> DiagnoseAsync(Fixture fixture, CancellationToken token) =>
-        $"Attempts: {await fixture.AttemptDiagnosticsAsync(token)}; ledgers: " + await ScalarAsync(fixture.ConnectionString,
-            "SELECT string_agg(dirty_generation||'/'||observed_generation||'/'||failed_generation, ', ') FROM goal_ledgers", token);
-
-    private const string HoldPendingEvidenceSql = "UPDATE goal_ledgers SET failed_generation=dirty_generation WHERE dirty_generation>observed_generation";
-
-    // Durable conversation changes reach the worker through the broadcaster's notice (DurableConversationChangeSignals).
-    [PostgreSqlFact]
-    public async Task AConversationChangeNoticeWakesTheIdleWorker()
-    {
-        await using var fixture = await Fixture.CreateAsync();
-        using var worker = fixture.CreateWorker(ActiveMode(), TimeProvider.System, idleFallback: WorkerWake.NeverPoll);
-        var token = TestContext.Current.CancellationToken;
-        await worker.StartAsync(token);
-        try
-        {
-            await WorkerWake.UntilAsync(async () => fixture.Plugin.Calls == 1 && await fixture.PendingAsync(token) is null, "the initial evidence", token);
-            await Task.Delay(WorkerWake.Settle, token);
-            var conversation = (Guid)(await ScalarAsync(fixture.ConnectionString, """
-                INSERT INTO messages(id,owner_user_id,conversation_id,role,content)
-                SELECT gen_random_uuid(),owner_user_id,conversation_id,'user','Also add the tests.' FROM messages LIMIT 1
-                RETURNING conversation_id;
-                """, token))!;
-            fixture.Broadcaster.NotifyDurableStateChanged(fixture.Owner, conversation);
-            await WorkerWake.UntilAsync(() => Task.FromResult(fixture.Plugin.Calls == 2), "the new message's evidence", token, () => DiagnoseAsync(fixture, token));
-        }
-        finally { await worker.StopAsync(CancellationToken.None); }
-    }
-
-    // A global provider change re-arms each owner's held evidence through ProviderMaintenanceWorker, which signals.
-    [PostgreSqlFact]
-    public async Task AGlobalProviderRetryWakesTheIdleWorkerForReArmedEvidence()
-    {
-        await using var fixture = await Fixture.CreateAsync();
-        var token = TestContext.Current.CancellationToken;
-        await ScalarAsync(fixture.ConnectionString, HoldPendingEvidenceSql, token);
-        using var worker = fixture.CreateWorker(ActiveMode(), TimeProvider.System, idleFallback: WorkerWake.NeverPoll);
-        await worker.StartAsync(token);
-        try
-        {
-            await Task.Delay(WorkerWake.Settle, token);
-            Assert.Equal(0, fixture.Plugin.Calls);
-            await ScalarAsync(fixture.ConnectionString, "INSERT INTO provider_maintenance_requests(provider_id) VALUES(NULL) ON CONFLICT DO NOTHING", token);
-            using var broadcaster = new AssistantDeltaBroadcaster();
-            await new ProviderMaintenanceWorker(fixture.Configuration,
-                new ProviderRetirementProcessor(fixture.Configuration, broadcaster, NullLogger<ProviderRetirementProcessor>.Instance),
-                new DatabaseInitializationReadiness(), NullLogger<ProviderMaintenanceWorker>.Instance, fixture.Wake).RetryGoalsAsync(token);
-            await WorkerWake.UntilAsync(() => Task.FromResult(fixture.Plugin.Calls == 1), "the re-armed evidence", token, () => DiagnoseAsync(fixture, token));
-        }
-        finally { await worker.StopAsync(CancellationToken.None); }
-    }
-
-    // A change made while a pass is visiting the owners renews the request: settling that pass keeps it, so the owners
-    // are visited again under the newer configuration.
-    [PostgreSqlFact]
-    public async Task AProviderChangeMadeDuringAMaintenancePassIsVisitedAgain()
-    {
-        await using var fixture = await Fixture.CreateAsync();
-        var token = TestContext.Current.CancellationToken;
-        const string request = "SELECT harness_request_provider_maintenance(NULL)::text";
-        const string pending = "SELECT count(*) FROM provider_maintenance_requests";
-        await PostgresTestSupport.RunProviderMaintenanceAsync(fixture.Configuration, token);
-        await ScalarAsync(fixture.ConnectionString, HoldPendingEvidenceSql, token);
-        await ScalarAsync(fixture.ConnectionString, request, token);
-
-        // The pass waits for the owner's ledger row, which this transaction holds.
-        await using var holder = new NpgsqlConnection(fixture.ConnectionString);
-        await holder.OpenAsync(token);
-        await using var held = await holder.BeginTransactionAsync(token);
-        await using (var hold = new NpgsqlCommand("SELECT count(*) FROM (SELECT 1 FROM goal_ledgers FOR UPDATE) ledger", holder, held))
-            Assert.NotEqual(0L, await hold.ExecuteScalarAsync(token));
-        var pass = PostgresTestSupport.RunProviderMaintenanceAsync(fixture.Configuration, token);
-        await using (var blocked = new NpgsqlCommand(
-            "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid<>pg_backend_pid() AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))", holder, held))
-            await WorkerWake.UntilAsync(async () => await blocked.ExecuteScalarAsync(token) is true, "the pass to reach the ledger", token);
-        await ScalarAsync(fixture.ConnectionString, request, token);
-        await held.CommitAsync(token);
-        await pass;
-
-        Assert.Equal(1L, await ScalarAsync(fixture.ConnectionString, pending, token));
-        await PostgresTestSupport.RunProviderMaintenanceAsync(fixture.Configuration, token);
-        Assert.Equal(0L, await ScalarAsync(fixture.ConnectionString, pending, token));
-    }
-
-    // A goal runtime-setting edit (the Settings store, the serving role in the instance context) re-arms held evidence
-    // the same way: row-level security hides every ledger from its trigger, so the edit records the maintenance request,
-    // whose owner-scoped retry then signals. Before, the trigger's own UPDATE matched no row and nothing woke.
-    [PostgreSqlFact]
-    public async Task ARuntimeGoalSettingEditReArmsHeldEvidenceThroughProviderMaintenanceAndWakesTheIdleWorker()
-    {
-        await using var fixture = await Fixture.CreateAsync();
-        var token = TestContext.Current.CancellationToken;
-        // Settles the request the fixture's default-provider change left, which would re-arm the evidence by itself.
-        await PostgresTestSupport.RunProviderMaintenanceAsync(fixture.Configuration, token);
-        await ScalarAsync(fixture.ConnectionString, HoldPendingEvidenceSql, token);
-        using var worker = fixture.CreateWorker(ActiveMode(), TimeProvider.System, idleFallback: WorkerWake.NeverPoll);
-        await worker.StartAsync(token);
-        try
-        {
-            await Task.Delay(WorkerWake.Settle, token);
-            Assert.Equal(0, fixture.Plugin.Calls);
-            Assert.Equal(0L, await ScalarAsync(fixture.ConnectionString, "SELECT count(*) FROM provider_maintenance_requests", token));
-            var settings = new RuntimeSettingsStore(fixture.Configuration);
-            var current = await settings.GetAsync(token);
-            Assert.NotNull(await PersistentGoalStorePostgreSqlTests.Save(settings,
-                current with { GoalLedgerMaxTokens = current.GoalLedgerMaxTokens - 1 }, token));
-            using var broadcaster = new AssistantDeltaBroadcaster();
-            await new ProviderMaintenanceWorker(fixture.Configuration,
-                new ProviderRetirementProcessor(fixture.Configuration, broadcaster, NullLogger<ProviderRetirementProcessor>.Instance),
-                new DatabaseInitializationReadiness(), NullLogger<ProviderMaintenanceWorker>.Instance, fixture.Wake).RetryGoalsAsync(token);
-            await WorkerWake.UntilAsync(() => Task.FromResult(fixture.Plugin.Calls == 1), "the re-armed evidence", token, () => DiagnoseAsync(fixture, token));
-        }
-        finally { await worker.StopAsync(CancellationToken.None); }
-    }
-
-    // Evidence the provider-load gate deferred sits before its owner's rotation cursor. The pass after the recheck
-    // delay scans past the cursor and finds nothing, so it rescans at the active interval, not the idle fallback.
-    [PostgreSqlFact]
-    public async Task EvidenceDeferredByProviderLoadIsRescannedAtTheActiveIntervalAfterTheRecheck()
-    {
-        await using var fixture = await Fixture.CreateAsync(ProviderTypes.TensorFold);
-        var snapshot = """{"schema_version":1,"limits":{"lanes":4},"load":{"requests_running":0,"requests_waiting":1}}""";
-        var clock = new TensorFoldServerStatsTests.ManualClock();
-        var stats = new TensorFoldServerStatsTests.Handler(_ => TensorFoldServerStatsTests.Json(snapshot));
-        var gate = new BackgroundProviderLoadGate(new TensorFoldServerStatsReader(stats,
-            NullLogger<TensorFoldServerStatsReader>.Instance, clock), NullLogger<BackgroundProviderLoadGate>.Instance, clock);
-        var time = new GoalLedgerRefreshSessionTests.ManualTimeProvider();
-        using var worker = fixture.CreateWorker(ActiveMode(), time, gate, WorkerWake.NeverPoll);
-        var token = TestContext.Current.CancellationToken;
-        await worker.StartAsync(token);
-        try
-        {
-            await WaitUntil(() => Task.FromResult(time.Due == BackgroundProviderLoadGate.RecheckDelay), token);
-            Assert.Equal(0, fixture.Plugin.Calls);
-            snapshot = """{"schema_version":1,"limits":{"lanes":4},"load":{"requests_running":0,"requests_waiting":0}}""";
-            clock.Advance(BackgroundProviderLoadGate.RecheckDelay);
-            time.Advance(BackgroundProviderLoadGate.RecheckDelay);
-            await WaitUntil(() => Task.FromResult(time.Due is not null && time.Due > BackgroundProviderLoadGate.RecheckDelay), token);
-            Assert.Equal(BackgroundProviderLoadGate.RecheckDelay + GoalLedgerPendingWorker.ActiveInterval, time.Due);
-            time.Advance(GoalLedgerPendingWorker.ActiveInterval);
-            await WaitUntil(() => Task.FromResult(fixture.Plugin.Calls == 1), token);
-        }
-        finally { await worker.StopAsync(CancellationToken.None); }
-    }
-
-    // Evidence waiting only for its conversation's run keeps the active cadence: the run's end, here a bare update with
-    // no signal (as from a trigger), is picked up within it.
-    [PostgreSqlFact]
-    public async Task EvidenceBlockedByAnActiveRunIsObservedAfterAnUnsignalledRunEnd()
-    {
-        await using var fixture = await Fixture.CreateAsync();
-        var token = TestContext.Current.CancellationToken;
-        var run = Guid.NewGuid();
-        await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
-        {
-            await connection.OpenAsync(token);
-            await using var insert = new NpgsqlCommand("""
-                INSERT INTO runs(id,owner_user_id,conversation_id,status,provider_id,provider_name,provider_type,
-                    provider_base_url,provider_model,provider_request_timeout_seconds,provider_configuration)
-                SELECT @run,m.owner_user_id,m.conversation_id,'queued',p.id,p.name,p.type,p.base_url,p.model,p.request_timeout_seconds,'{}'::jsonb
-                FROM (SELECT owner_user_id,conversation_id FROM messages LIMIT 1) m
-                JOIN providers p ON p.id=@provider;
-                """, connection);
-            insert.Parameters.AddWithValue("run", run);
-            insert.Parameters.AddWithValue("provider", fixture.ProviderId);
-            Assert.Equal(1, await insert.ExecuteNonQueryAsync(token));
-        }
-        Assert.Null(await fixture.PendingAsync(token));
-        using var worker = fixture.CreateWorker(ActiveMode(), TimeProvider.System, idleFallback: WorkerWake.NeverPoll);
-        await worker.StartAsync(token);
-        try
-        {
-            await Task.Delay(WorkerWake.Settle, token);
-            Assert.Equal(0, fixture.Plugin.Calls);
-            await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
-            {
-                await connection.OpenAsync(token);
-                await using var end = new NpgsqlCommand("UPDATE runs SET status='cancelled',completed_at=clock_timestamp() WHERE id=@run", connection);
-                end.Parameters.AddWithValue("run", run);
-                await end.ExecuteNonQueryAsync(token);
-            }
-            await WorkerWake.UntilAsync(() => Task.FromResult(fixture.Plugin.Calls == 1), "the unblocked evidence", token, () => DiagnoseAsync(fixture, token));
-        }
-        finally { await worker.StopAsync(CancellationToken.None); }
-    }
-}
-
 public sealed class MemoryIndexWorkerWakeTests
 {
     private sealed class NoHttp : IHttpClientFactory
@@ -308,9 +108,8 @@ public sealed class MemoryIndexWorkerWakeTests
         var store = new MemoryStore(configuration, new ProviderRegistryStore(configuration), adapters);
         var guard = new EmbeddingSpaceGuard(schema.ConnectionString, adapters, NullLogger<EmbeddingSpaceGuard>.Instance, TimeProvider.System);
         var readiness = new DatabaseInitializationReadiness(); readiness.MarkReady();
-        using var goals = new GoalLedgerWakeSignal();
         using var wake = new MemoryIndexWakeSignal();
-        using var broadcaster = new AssistantDeltaBroadcaster(new DurableConversationChangeSignals(goals, wake));
+        using var broadcaster = new AssistantDeltaBroadcaster(wake);
         using var worker = new MemoryIndexWorker(store, guard, readiness, NullLogger<MemoryIndexWorker>.Instance, wake)
         {
             IdleFallback = WorkerWake.NeverPoll
@@ -377,9 +176,9 @@ public sealed class MemoryIndexWorkerWakeTests
 
 public sealed class WorkerWakeEndpointTests
 {
-    // The server's broadcaster raises both workers' signals on a conversation's durable change: here a run-less message.
+    // The server's broadcaster raises the worker's signal on a conversation's durable change: here a run-less message.
     [PostgreSqlFact]
-    public async Task ARunLessMessageSignalsTheGoalAndIndexWorkers()
+    public async Task ARunLessMessageSignalsTheIndexWorker()
     {
         var cs = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, $"wake-message-{Guid.NewGuid():N}", "Wake message"));
@@ -389,14 +188,11 @@ public sealed class WorkerWakeEndpointTests
             await using var factory = new DatabaseApplicationFactory(cs, owner);
             using var client = factory.CreateClient();
             var conversation = await PostgresTestSupport.CreateConversation(client);
-            var goals = factory.Services.GetRequiredService<GoalLedgerWakeSignal>();
             var index = factory.Services.GetRequiredService<MemoryIndexWakeSignal>();
-            await goals.WaitAsync(TimeSpan.Zero, token);
             await index.WaitAsync(TimeSpan.Zero, token);
             using var message = await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/messages",
                 new { content = "Note this for later." }, token);
             message.EnsureSuccessStatusCode();
-            Assert.True(await goals.WaitAsync(TimeSpan.Zero, token));
             Assert.True(await index.WaitAsync(TimeSpan.Zero, token));
         }
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }

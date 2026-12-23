@@ -77,6 +77,7 @@ const isNullableTimestamp = (value: unknown): value is string | null => value ==
 const isId = (value: unknown): value is string => typeof value === 'string' && value.length > 0
 /** The server's handle shape (SubagentTools.IsHandle): a lowercase slug ending in the team's number. */
 const HANDLE = /^[a-z][a-z0-9-]{0,22}[0-9]$/
+export const isSubagentHandle = (value: unknown): value is string => typeof value === 'string' && HANDLE.test(value)
 const isCount = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 /** The server's member branch shape (SubagentWorktrees.MemberBranchName). */
 const MEMBER_BRANCH = /^harness\/sub\/[a-z0-9][a-z0-9-]{0,62}\/[a-z][a-z0-9-]{0,22}[0-9]$/
@@ -87,7 +88,7 @@ const codePoints = (value: string): number => [...value].length
 
 function isSubagent(value: unknown, parentConversationId: string): value is Subagent {
   return isRecord(value) && isId(value.id) && isId(value.conversationId) && value.conversationId !== parentConversationId
-    && typeof value.handle === 'string' && HANDLE.test(value.handle)
+    && isSubagentHandle(value.handle)
     && typeof value.title === 'string' && value.title.length > 0 && codePoints(value.title) <= MAX_TITLE_CHARACTERS
     && isOneOf(subagentStatuses, value.status) && isTimestamp(value.createdAt)
     && isNullableTimestamp(value.startedAt) && isNullableTimestamp(value.completedAt) && isNullableTimestamp(value.retiresAt)
@@ -98,7 +99,7 @@ function isSubagent(value: unknown, parentConversationId: string): value is Suba
     && typeof value.depth === 'number' && Number.isInteger(value.depth) && value.depth >= 1 && value.depth <= MAX_SUBAGENT_DEPTH
     // Created by Main exactly at depth 1; a nested member names another member as its parent.
     && (value.depth === 1 ? value.parentHandle === null
-      : typeof value.parentHandle === 'string' && HANDLE.test(value.parentHandle) && value.parentHandle !== value.handle)
+      : isSubagentHandle(value.parentHandle) && value.parentHandle !== value.handle)
     && (value.status === 'waiting' ? isOneOf(waitingReasons, value.waitingFor) : value.waitingFor === null)
     && (value.branch === undefined || value.branch === null || (typeof value.branch === 'string' && MEMBER_BRANCH.test(value.branch)))
     && (value.branchStatus === undefined || value.branchStatus === null || isOneOf(branchStatuses, value.branchStatus))

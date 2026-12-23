@@ -160,16 +160,6 @@ public sealed class ProviderDeletionTests
                 clock_timestamp(), 'Historic failure', id, name, type, base_url,
                 'historic-compaction-model', request_timeout_seconds, configuration
             FROM providers WHERE id=@old;
-            INSERT INTO conversation_goal_ledger_updates (id, owner_user_id, conversation_id,
-                run_id, execution_scope_id, revision, status, isolated, source_message_id, source_message_created_at,
-                provider_id, provider_name, provider_type, provider_base_url, provider_model,
-                provider_request_timeout_seconds, provider_configuration, prompt_version,
-                schema_version, started_at, completed_at, error)
-            SELECT gen_random_uuid(), @owner, @conversation, @run,
-                (SELECT execution_scope_id FROM runs WHERE id=@run), 1, 'failed', false, @message,
-                clock_timestamp(), id, name, type, base_url, 'historic-ledger-model',
-                request_timeout_seconds, configuration, 1, 1, clock_timestamp(), clock_timestamp(),
-                'Historic failure' FROM providers WHERE id=@old;
             """, ("conversation", conversation.Id), ("run", run), ("message", message));
         var before = await fixture.Scalar<string>(HistoricalSnapshots);
 
@@ -280,7 +270,7 @@ public sealed class ProviderDeletionTests
     });
 
     [PostgreSqlFact]
-    public Task Delete_BlocksPendingObserversCompactionsAndBackgroundExecution() => WithFixture(async fixture =>
+    public Task Delete_BlocksPendingCompactionsAndBackgroundExecution() => WithFixture(async fixture =>
     {
         var conversation = await fixture.CreateConversation();
         var run = Guid.NewGuid();
@@ -290,20 +280,6 @@ public sealed class ProviderDeletionTests
             VALUES (@run, @owner, @conversation, 'succeeded');
             INSERT INTO messages (id, owner_user_id, conversation_id, role, content)
             VALUES (@message, @owner, @conversation, 'user', 'Task');
-            INSERT INTO conversation_goal_ledger_updates (id, owner_user_id, conversation_id,
-                run_id, execution_scope_id, revision, status, isolated, source_message_id, source_message_created_at,
-                provider_id, provider_name, provider_type, provider_base_url, provider_model,
-                provider_request_timeout_seconds, provider_configuration, prompt_version,
-                schema_version, started_at)
-            SELECT gen_random_uuid(), @owner, @conversation, @run,
-                (SELECT execution_scope_id FROM runs WHERE id=@run), 1, 'pending', false, @message,
-                clock_timestamp(), id, name, type, base_url, model, request_timeout_seconds,
-                configuration, 1, 1, clock_timestamp() FROM providers WHERE id=@old;
-            """, ("run", run), ("conversation", conversation.Id), ("message", message));
-        await AssertBlocked();
-        await fixture.Execute("""
-            UPDATE conversation_goal_ledger_updates
-            SET status='failed', error='Finished', completed_at=clock_timestamp() WHERE owner_user_id=@owner;
             INSERT INTO conversation_compactions (id, owner_user_id, conversation_id, status,
                 cutoff_kind, cutoff_source_id, cutoff_created_at, source_unit_count,
                 source_rendered_tokens, source_digest, model,
@@ -313,7 +289,7 @@ public sealed class ProviderDeletionTests
                 clock_timestamp(), 1, 2, repeat('a', 64), model,
                 id, name, type, base_url, model, request_timeout_seconds, configuration
             FROM providers WHERE id=@old;
-            """, ("conversation", conversation.Id), ("message", message));
+            """, ("conversation", conversation.Id), ("run", run), ("message", message));
         await AssertBlocked();
         var tool = Guid.NewGuid();
         await fixture.Execute("""
@@ -418,8 +394,7 @@ public sealed class ProviderDeletionTests
     private const string HistoricalSnapshots = """
         SELECT jsonb_build_object(
             'runs', (SELECT jsonb_agg(to_jsonb(r) ORDER BY id) FROM runs r WHERE owner_user_id=@owner),
-            'compactions', (SELECT jsonb_agg(to_jsonb(c) ORDER BY id) FROM conversation_compactions c WHERE owner_user_id=@owner),
-            'ledgers', (SELECT jsonb_agg(to_jsonb(l) ORDER BY id) FROM conversation_goal_ledger_updates l WHERE owner_user_id=@owner))::text
+            'compactions', (SELECT jsonb_agg(to_jsonb(c) ORDER BY id) FROM conversation_compactions c WHERE owner_user_id=@owner))::text
         """;
 
     private static async Task WithFixture(Func<Fixture, Task> scenario)

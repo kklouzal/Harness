@@ -42,7 +42,7 @@ function history(conversationId, prefix, runCount, { failed = [] } = {}) {
   for (let n = 1; n <= runCount; n++) {
     const runId = id(prefix + '1', n), status = failed.includes(n) ? 'failed' : 'succeeded'
     runs.push({ id: runId, ownerUserId: owner, conversationId, status, createdAt: at(n, 0), startedAt: at(n, 0), completedAt: at(n, 30),
-      error: status === 'failed' ? `Old failure ${n}` : null, goalLedgerError: null, promptTokens: null, completionTokens: null, totalTokens: null,
+      error: status === 'failed' ? `Old failure ${n}` : null, promptTokens: null, completionTokens: null, totalTokens: null,
       cachedPromptTokens: null, cacheWritePromptTokens: null, providerMetrics: null, providerId: 'provider-a', providerName: 'Fixture provider',
       providerModel: 'fixture-model', providerReasoningEffort: null })
     messages.push({ id: id(prefix + '2', 2 * n), conversationId, runId, runSequence: 0, role: 'user', content: `Question ${n}`, createdAt: at(n, 1) })
@@ -60,7 +60,7 @@ function history(conversationId, prefix, runCount, { failed = [] } = {}) {
 function longRun(conversationId, prefix, turns) {
   const runId = id(prefix + '1', 1)
   const data = { conversationId, runs: [{ id: runId, ownerUserId: owner, conversationId, status: 'running', createdAt: at(1, 0),
-    startedAt: at(1, 0), completedAt: null, error: null, goalLedgerError: null, promptTokens: null, completionTokens: null, totalTokens: null,
+    startedAt: at(1, 0), completedAt: null, error: null, promptTokens: null, completionTokens: null, totalTokens: null,
     cachedPromptTokens: null, cacheWritePromptTokens: null, providerMetrics: null, providerId: 'provider-a', providerName: 'Fixture provider',
     providerModel: 'fixture-model', providerReasoningEffort: null }],
   messages: [{ id: id(prefix + '2', 0), conversationId, runId, runSequence: 0, role: 'user', content: 'Long task', createdAt: at(1, 0) }],
@@ -150,7 +150,7 @@ function historyRoute(data, tail, url) {
 // A bounded live window of the conversation, as the server's liveWindow snapshot (newest 50 messages, 100 runs/tools).
 const liveWindow = (data) => ({ conversationId: data.conversationId, agentId, messages: data.messages.slice(-50), runs: data.runs.slice(-100),
   reasoningMessages: [], toolExecutions: data.tools.slice(-100).map(({ stdout, stderr, ...row }) => ({ ...row, stdoutBytes: stdout.length, stderrBytes: 0 })),
-  execJobs: [], interactiveSessions: [], compactions: [], goalLedger: null,
+  execJobs: [], interactiveSessions: [], compactions: [], taskLedger: null,
   coverage: { messagesComplete: false, reasoningComplete: true, runsComplete: false, toolsComplete: false, compactionsComplete: true, historyComplete: false } })
 // The same snapshot of a conversation it lists whole (at most 25 runs of 5 items).
 const completeWindow = (data) => {
@@ -163,12 +163,12 @@ const grow = (data, prefix, runCount) => Object.assign(data, history(data.conver
 
 const settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600,
   interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000,
-  goalLedgerMaxTokens: 16384, goalLedgerMode: 'disabled', goalLedgerEnableThinking: false, compactionEnableThinking: false,
-  goalLedgerPromptCaching: true, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
+  compactionEnableThinking: false,
+  taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
 const provider = { id: 'provider-a', name: 'Fixture provider', type: 'tensorfold', baseUrl: 'http://fixture/v1', model: 'fixture-model',
   requestTimeoutSeconds: 60, enabled: true, displayOrder: 0, embeddingDimensions: null, configuration: { baseUrl: 'http://fixture/v1' },
   isDefaultChat: true, isDefaultCompaction: false, isDefaultMemoryCurator: false, isDefaultEmbedding: false,
-  isDefaultSpeechToText: false, isDefaultTextToSpeech: false, isDefaultImageGeneration: false, isDefaultGoalLedger: false, isDefaultSkillLearning: false, credential: { configured: false, kind: 'none', username: null } }
+  isDefaultSpeechToText: false, isDefaultTextToSpeech: false, isDefaultImageGeneration: false, isDefaultSkillLearning: false, credential: { configured: false, kind: 'none', username: null } }
 
 const failures = [], checks = []
 let browser, server, ownsHtml = false

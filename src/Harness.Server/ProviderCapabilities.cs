@@ -3,7 +3,6 @@ using System.Text.Json;
 internal enum ProviderPurpose
 {
     Chat,
-    GoalLedger,
     SkillLearning,
     Compaction,
     MemoryCurator,
@@ -122,7 +121,7 @@ internal sealed record ProviderPluginDescriptor(
                      ProviderCapabilities.ModelCatalog)
             && (Supports(ProviderCapabilities.NativeContinuation)
                 || Supports(ProviderCapabilities.PromptMetrics)),
-        ProviderPurpose.GoalLedger or ProviderPurpose.SkillLearning =>
+        ProviderPurpose.SkillLearning =>
             Supports(ProviderCapabilities.PromptMetrics |
                      ProviderCapabilities.TextCompletion |
                      ProviderCapabilities.FunctionSubmission),
@@ -669,7 +668,7 @@ internal static class ProviderCompletionOptionsContract
         if (options.JsonSchema is { } schema && (string.IsNullOrWhiteSpace(schema.Name)
             || schema.Name.Length > 100 || schema.Schema.ValueKind != JsonValueKind.Object))
             throw new ArgumentException("A structured completion requires a valid JSON schema.", nameof(options));
-        if (options.JsonSchema is not null && (options.Function is not null || options.AdditionalFunction is not null))
+        if (options.JsonSchema is not null && options.Function is not null)
             throw new ArgumentException("A completion cannot combine JSON output and function submission.", nameof(options));
     }
 
@@ -684,7 +683,6 @@ internal static class ProviderCompletionOptionsContract
                 EnableThinking: null,
                 JsonSchema: null,
                 Function: null,
-                AdditionalFunction: null,
                 ThinkingTokenBudget: null,
                 RequestLane: HarnessProviderRequestLane.BackgroundMaintenance
             })
@@ -696,8 +694,7 @@ internal static class ProviderCompletionOptionsContract
 // non-streaming text completion rather than merely accepting advisory text.
 internal interface IProviderStructuredOutputCapability;
 
-// Marker capability: supports private non-streaming function submissions, including
-// the bounded optional helper choice in HarnessTextCompletionOptions. Counting and
+// Marker capability: supports private non-streaming function submissions. Counting and
 // generation must honor the same options. Harness still validates every submission;
 // provider-side constraint enforcement or semantic quality is not implied.
 internal interface IProviderFunctionSubmissionCapability;
@@ -708,9 +705,6 @@ internal sealed record HarnessTextCompletionOptions(
     bool? EnableThinking,
     HarnessJsonSchema? JsonSchema = null,
     HarnessFunctionDefinition? Function = null,
-    // Private goal observation can select one nonterminal helper or its terminal
-    // submission. Other hidden workflows retain their single forced function.
-    HarnessFunctionDefinition? AdditionalFunction = null,
     // -1 retains the provider-defined default/unrestricted reasoning policy;
     // it does not override independently configured server limits.
     // non-negative values are hard reasoning-token budgets for bounded work.
@@ -726,7 +720,7 @@ internal sealed class ProviderFunctionSubmissionException(
     IReadOnlyList<HarnessToolCall>? receivedCalls = null)
     : ProviderProtocolException($"{providerLabel} returned an invalid function submission ({failureCategory}).")
 {
-    // Observation-local provenance, never executed or included in diagnostics. Empty
+    // Call-local provenance, never executed or included in diagnostics. Empty
     // means no complete unambiguous call group could safely be retained.
     internal IReadOnlyList<HarnessToolCall> ReceivedCalls { get; } = receivedCalls?.ToArray() ?? [];
     internal string FailureCategory { get; } = failureCategory;

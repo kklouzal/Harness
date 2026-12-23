@@ -8,7 +8,7 @@ namespace Harness.Server.Tests;
 public sealed class MigrationReplayPostgreSqlTests
 {
     [PostgreSqlFact]
-    public async Task AReplayFillsAMissingGoalEvidenceFenceAndRewritesNoOtherRow()
+    public async Task AReplayRewritesNoRowButTheVersion()
     {
         var token = TestContext.Current.CancellationToken;
         await using var schema = new PrivatePostgresSchema();
@@ -16,24 +16,16 @@ public sealed class MigrationReplayPostgreSqlTests
         var cs = schema.ConnectionString;
         var configuration = PostgresTestSupport.Configuration(cs, $"replay-{Guid.NewGuid():N}", "Replay");
         var owner = (await TestDatabase.InitializeAsync(configuration, token)).Id;
-        var (agent, plain, observed, run, message) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        var (agent, conversation, run, message) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
         await ExecuteAsync(cs, """
             INSERT INTO agents (id, owner_user_id, name, system_prompt) VALUES (@agent, @owner, 'Nova', 'Nova');
-            INSERT INTO conversations (id, owner_user_id, agent_id, title) VALUES (@plain, @owner, @agent, 'Never observed'), (@observed, @owner, @agent, 'Observed');
-            INSERT INTO runs (id, owner_user_id, conversation_id, status, completed_at) VALUES (@run, @owner, @observed, 'succeeded', clock_timestamp());
-            INSERT INTO messages (id, owner_user_id, conversation_id, run_id, role, content, run_sequence) VALUES (@message, @owner, @observed, @run, 'user', 'Task', 0);
-            INSERT INTO conversation_goal_ledger_updates (id, owner_user_id, conversation_id, run_id, execution_scope_id, revision, status, isolated,
-                source_message_id, source_message_created_at, prompt_version, schema_version, started_at, completed_at, error, observation_cursor)
-            SELECT gen_random_uuid(), @owner, @observed, @run, execution_scope_id, 1, 'failed', FALSE, @message, clock_timestamp(), 1, 1,
-                clock_timestamp(), clock_timestamp(), 'Failed', '{"At":"2026-11-01T10:00:00Z"}' FROM runs WHERE id = @run;
-            UPDATE conversations SET goal_evidence_fence = NULL;
-            """, ("agent", agent), ("owner", owner), ("plain", plain), ("observed", observed), ("run", run), ("message", message));
+            INSERT INTO conversations (id, owner_user_id, agent_id, title) VALUES (@conversation, @owner, @agent, 'Observed');
+            INSERT INTO runs (id, owner_user_id, conversation_id, status, completed_at) VALUES (@run, @owner, @conversation, 'succeeded', clock_timestamp());
+            INSERT INTO messages (id, owner_user_id, conversation_id, run_id, role, content, run_sequence) VALUES (@message, @owner, @conversation, @run, 'user', 'Task', 0);
+            """, ("agent", agent), ("owner", owner), ("conversation", conversation), ("run", run), ("message", message));
 
+        // The first replay gives the providers this configuration imported their Use for setting.
         await DatabaseInitializer.MigrateAsync(configuration, token);
-        Assert.Equal(new DateTime(2026, 11, 1, 10, 0, 0, DateTimeKind.Utc), await ScalarAsync<DateTime>(cs,
-            "SELECT goal_evidence_fence FROM conversations WHERE id = @observed AND (SELECT goal_evidence_fence IS NULL FROM conversations WHERE id = @plain)",
-            ("observed", observed), ("plain", plain)));
-
         var before = await RowVersionsAsync(cs, token);
         Assert.Contains(before, table => table.Name == "conversations");
         await DatabaseInitializer.MigrateAsync(configuration, token);

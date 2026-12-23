@@ -115,10 +115,10 @@ internal static class SubagentSchema
             FOREIGN KEY (run_id, owner_user_id, conversation_id) REFERENCES runs (id, owner_user_id, conversation_id) ON DELETE CASCADE
         );
 
-        -- Wake kinds for agent messages and wait timeouts. A member's task prompt (up to 16,000 characters) is its first message.
+        -- Every wake kind, also those of later steps: each upgrade runs this step again over the wakes there are. A member's task prompt (up to 16,000 characters) is its first message.
         ALTER TABLE conversation_wakes DROP CONSTRAINT IF EXISTS conversation_wakes_kind_check;
         ALTER TABLE conversation_wakes ADD CONSTRAINT conversation_wakes_kind_check
-            CHECK (kind IN ('exec_job','timer','runtime','subagent','agent_message','team_wait'));
+            CHECK (kind IN ({{ConversationWakeStore.KindsSql}}));
         ALTER TABLE conversation_wakes DROP CONSTRAINT IF EXISTS conversation_wakes_content_check;
         ALTER TABLE conversation_wakes ADD CONSTRAINT conversation_wakes_content_check CHECK (
             content=btrim(content) AND char_length(content) BETWEEN 1

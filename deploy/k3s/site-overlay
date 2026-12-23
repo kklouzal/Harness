@@ -47,8 +47,6 @@ LLAMACPP_BASE_URL=$model_url
 LLAMACPP_MODEL=$model
 COMPACTION_BASE_URL=$model_url
 COMPACTION_MODEL=$model
-GOAL_LEDGER_BASE_URL=$model_url
-GOAL_LEDGER_MODEL=$model
 EMBEDDINGS_BASE_URL=
 EMBEDDINGS_MODEL=
 EMBEDDINGS_DIMENSIONS=
@@ -73,25 +71,4 @@ configMapGenerator:
       annotations:
         config.kubernetes.io/local-config: "true"
 KUSTOMIZATION
-  # No model server: the server seeds no providers (Settings adds them). The goal ledger's seed is all three of its
-  # settings or none, and the base always sets its timeout.
-  if [[ -z $model_url ]]; then
-    cat <<'PATCH'
-patches:
-  - patch: |-
-      apiVersion: apps/v1
-      kind: Deployment
-      metadata:
-        name: harness-server
-        namespace: harness
-      spec:
-        template:
-          spec:
-            containers:
-              - name: server
-                env:
-                  - name: GoalLedger__RequestTimeoutSeconds
-                    value: ""
-PATCH
-  fi
 } >"$overlay/kustomization.yaml"

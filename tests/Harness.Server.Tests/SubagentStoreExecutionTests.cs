@@ -104,7 +104,7 @@ public sealed partial class SubagentStoreTests
         public Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, HarnessToolChoice choice,
             IReadOnlyList<HarnessToolDefinition> tools, CancellationToken token)
         {
-            Assert.Same(HarnessToolCatalog.ChildTools, tools);
+            if (requireScoped) Assert.Same(HarnessToolCatalog.ChildTools, tools);
             ScopedCounts++;
             return Task.FromResult(100);
         }

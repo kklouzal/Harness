@@ -4,7 +4,7 @@ using System.Text.RegularExpressions;
 internal sealed record SkillCandidate(StoredSkill Skill, IReadOnlyList<string> Aliases, SkillSignature? Signature, bool Learned);
 
 /// <summary>
-/// Alias self-repair for vocabulary misses (docs/goals-and-skills.md "Missed opportunities"): when a skill's procedure
+/// Alias self-repair for vocabulary misses (docs/skills.md "Missed opportunities"): when a skill's procedure
 /// was performed for a task whose words lexical retrieval did not connect to it, the task's distinctive words become
 /// aliases that retrieval searches with the skill's own text.
 /// </summary>

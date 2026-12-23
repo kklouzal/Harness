@@ -32,6 +32,7 @@ internal static class EsphomeVoiceLineage
                     WHEN 'timer' THEN (SELECT run_id FROM tool_executions WHERE id=p_source)
                     WHEN 'exec_job' THEN (SELECT originating_run_id FROM exec_jobs WHERE id=p_source)
                     WHEN 'runtime' THEN p_source
+                    WHEN 'ledger' THEN p_source
                     WHEN 'subagent' THEN (SELECT parent_run_id FROM subagent_tasks WHERE id=p_source)
                     WHEN 'team_wait' THEN (SELECT run_id FROM tool_executions WHERE id=p_source)
                     WHEN 'team_notice' THEN (SELECT authority_run_id FROM team_notices WHERE id=p_source)

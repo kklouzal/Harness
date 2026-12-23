@@ -417,7 +417,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         $"{m}.role IN ('user','assistant') AND {TranscriptVisibility.MessageSql(m)}";
     private static string ToolSourceSql(string t) =>
         $"{t}.completed_at IS NOT NULL AND {t}.raw_payload_retired_at IS NULL AND {TranscriptVisibility.ToolSql(t)} "
-        + $"AND COALESCE({t}.provider_tool_name,'exec') NOT IN ('skill_lookup','skill_save','goal_status','goal_update','timer_status','memory_search','memory_get','memory_list','memory_edit','context_status','context_compact','subagent','team','subagent_create','subagent_status','subagent_cancel','subagent_wait')";
+        + $"AND COALESCE({t}.provider_tool_name,'exec') NOT IN ('skill_lookup','skill_save','goal_status','goal_update','timer_status','memory_search','memory_get','memory_list','memory_edit','context_status','context_compact','ledger','subagent','team','subagent_create','subagent_status','subagent_cancel','subagent_wait')";
     private static string JobSourceSql(string j) =>
         $"{j}.learning_evidence IS NOT NULL AND {j}.learning_evidence_at IS NOT NULL AND {TranscriptVisibility.ExecJobSql(j)}";
 
@@ -606,7 +606,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             return new(null, true);
         }
         // The nearest preceding user request explains this same-scope work without
-        // importing today's goal ledger into historical evidence. It remains original,
+        // importing anything newer into historical evidence. It remains original,
         // source-linked evidence and follows the normal typed-provenance projection.
         if (descriptors[0].Kind != "job")
         {
@@ -1219,7 +1219,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         {
             if (project)
             {
-                var spans = JsonSerializer.Deserialize<GoalLedgerInputSpan[]>(reader.GetString(3), new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+                var spans = JsonSerializer.Deserialize<MessageInputSpan[]>(reader.GetString(3), new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
                 content = ExcludeInternalAppends(content, spans.Select(span => span with { Start = span.Start - offset, End = span.End - offset }).ToArray());
             }
             content = reader.GetString(4) + ": " + content;
@@ -1227,7 +1227,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         return (content, reader.GetString(1), reader.GetBoolean(2), reader.GetInt32(5), reader.GetString(4));
     }
 
-    internal static string ExcludeInternalAppends(string content, IReadOnlyList<GoalLedgerInputSpan> spans)
+    internal static string ExcludeInternalAppends(string content, IReadOnlyList<MessageInputSpan> spans)
     {
         if (spans.Count > 1024) throw new SkillLearningCapacityException("append_provenance_bound", "Skill source append provenance exceeds its bound.");
         var runes = content.EnumerateRunes().ToArray();
@@ -1525,3 +1525,6 @@ internal sealed record SkillLearningStatus(long Pending, long Completed, long Fa
 }
 
 internal sealed record SkillLearningSelection(SkillLearningJob? Job, bool MadeProgress);
+
+/// <summary>A run of code points of a user message that arrived after it was first written, and who appended it.</summary>
+internal sealed record MessageInputSpan(int Start, int End, string Origin);

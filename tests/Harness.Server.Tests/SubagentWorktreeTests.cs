@@ -12,6 +12,7 @@ public sealed partial class SubagentStoreTests
         CodingMaintenance maintenance, Guid project)
     {
         internal CodingService Service => service;
+        internal CodingRunHooks Hooks => hooks;
         internal Guid Project => project;
         private Guid Owner => f.Parent.OwnerUserId;
         internal ExecRootDescriptor ProjectRoot => ExecRootDescriptor.Project(Owner, f.Parent.AgentId, project);

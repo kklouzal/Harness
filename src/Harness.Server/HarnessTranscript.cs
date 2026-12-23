@@ -10,7 +10,7 @@ internal enum HarnessMessageKind
     Instruction,
     RuntimeInstruction,
     SkillGuidance,
-    GoalGuidance,
+    Guidance,
     User,
     Assistant,
     ToolResult
@@ -83,7 +83,7 @@ internal static class HarnessProviderLimits
     internal const int MaxAssistantContentBytes = 1_048_576;
     internal const int MaxReasoningContentBytes = 1_048_576;
     // Aggregate UTF-8 text of bounded auxiliary model inputs: summarizer sources,
-    // goal observation/state, memory curation and run steering. The main
+    // memory curation and run steering. The main
     // conversation transcript has its own bounds below.
     internal const int MaxAggregateContextContentBytes = 1_048_576;
     // Main-conversation transcript text sent to a deferred (exact-token) provider.
@@ -111,7 +111,7 @@ internal static class HarnessProviderLimits
     internal const int MaxMediaRequestBytes = MaxConversationRequestBytes + MaxMediaInputBytes;
     internal const int MaxProviderStreamBytes = 67_108_864;
     // Upper bound for every configurable provider request timeout and for the
-    // provider snapshots retained with runs, compactions and goal accounting.
+    // provider snapshots retained with runs and compactions.
     // The operator-requested 900 s exceeds the earlier ten minutes because a cold
     // prefill can stream nothing for that long. It is not a prefill guarantee: a
     // 774,970-token prompt stayed silent for about 925 s on the GB10 TensorFold service.
@@ -197,9 +197,10 @@ internal static class HarnessToolCatalog
         Array.AsReadOnly(All.Where(tool => tool.Name is not (YieldUntilTool.Name or AskUserTool.Name)).Append(SubagentTools.TeamDefinition).ToArray());
 
     // A coding conversation's root catalogue: subagent also takes isolation (create) and discard_unmerged (retire)
-    // (docs/design/subagents.md#isolated-worktree-members). Same order as All, so only that one definition differs.
+    // (docs/design/subagents.md#isolated-worktree-members) and the ledger's part, and the ledger follows. The rest is All.
     internal static readonly IReadOnlyList<HarnessToolDefinition> CodingRootTools =
-        Array.AsReadOnly(All.Select(tool => tool.Name == SubagentTools.SubagentName ? SubagentTools.CodingSubagentDefinition : tool).ToArray());
+        Array.AsReadOnly(All.Select(tool => tool.Name == SubagentTools.SubagentName ? SubagentTools.LedgerSubagentDefinition : tool)
+            .Append(TaskLedgerTool.ToolDefinition).ToArray());
     internal static readonly IReadOnlyList<HarnessToolDefinition> CodingDelegatingChildTools =
         Array.AsReadOnly(DelegatingChildTools.Select(tool => tool.Name == SubagentTools.SubagentName ? SubagentTools.CodingSubagentDefinition : tool)
             .ToArray());
@@ -359,9 +360,8 @@ internal sealed record HarnessTurnRequest(
     IRunSteeringSource? Steering = null,
     bool ContextCheckpointResume = false,
     Func<IReadOnlyList<HarnessOutputItem>, CancellationToken, Task>? OutputCompletedCallback = null,
-    Func<bool, ValueTask>? ToolCompositionCallback = null,
     Action<HarnessTurnUsage>? UsageUpdatedCallback = null,
-    GoalGuidanceTransport? GoalGuidance = null,
+    GuidanceTransport? Guidance = null,
     HarnessProviderRequestLane RequestLane = HarnessProviderRequestLane.ForegroundConversation,
     // Captured before choosing native continuation. A provider must validate
     // this account/configuration scope under its execution admission before
@@ -461,9 +461,8 @@ internal sealed record HarnessMessage
     internal SkillGuidanceReference? Skill { get; private init; }
     internal bool OptionalSkill { get; private init; }
     internal DateTimeOffset? GuidanceCreatedAt { get; private init; }
-    internal Guid? GoalDeliveryId { get; private init; }
-    internal bool GoalSystemRole { get; private init; }
-    internal bool PendingGoalGuidance { get; private init; }
+    // The wire role of a Guidance message; a SkillGuidance message keeps its own in Skill.
+    internal bool SystemRole { get; private init; }
     // A persisted runtime status frame (RuntimeStatusFrames), as opposed to a
     // transient runtime instruction that a later projection may replace.
     internal bool RuntimeStatusFrame { get; private init; }
@@ -490,10 +489,10 @@ internal sealed record HarnessMessage
         new(HarnessMessageKind.SkillGuidance, RequireContent(content), null, []) { Skill = skill, OptionalSkill = optional, GuidanceCreatedAt = skill?.CreatedAt };
 
     internal HarnessMessage WithSource(Guid id) =>
-        new(Kind, Content, ToolCallId, ToolCalls) { SourceMessageId = id, ReasoningContent = ReasoningContent, ReasoningSource = ReasoningSource, Image = Image, Video = Video, Audio = Audio, Skill = Skill, OptionalSkill = OptionalSkill, GoalDeliveryId = GoalDeliveryId, GoalSystemRole = GoalSystemRole, PendingGoalGuidance = PendingGoalGuidance, GuidanceCreatedAt = GuidanceCreatedAt, RuntimeStatusFrame = RuntimeStatusFrame };
+        new(Kind, Content, ToolCallId, ToolCalls) { SourceMessageId = id, ReasoningContent = ReasoningContent, ReasoningSource = ReasoningSource, Image = Image, Video = Video, Audio = Audio, Skill = Skill, OptionalSkill = OptionalSkill, SystemRole = SystemRole, GuidanceCreatedAt = GuidanceCreatedAt, RuntimeStatusFrame = RuntimeStatusFrame };
 
     internal HarnessMessage WithContent(string content) =>
-        new(Kind, RequireContent(content), ToolCallId, ToolCalls) { SourceMessageId = SourceMessageId, ReasoningContent = ReasoningContent, ReasoningSource = ReasoningSource, Image = Image, Video = Video, Audio = Audio, Skill = Skill, OptionalSkill = OptionalSkill, GoalDeliveryId = GoalDeliveryId, GoalSystemRole = GoalSystemRole, PendingGoalGuidance = PendingGoalGuidance, GuidanceCreatedAt = GuidanceCreatedAt, RuntimeStatusFrame = RuntimeStatusFrame };
+        new(Kind, RequireContent(content), ToolCallId, ToolCalls) { SourceMessageId = SourceMessageId, ReasoningContent = ReasoningContent, ReasoningSource = ReasoningSource, Image = Image, Video = Video, Audio = Audio, Skill = Skill, OptionalSkill = OptionalSkill, SystemRole = SystemRole, GuidanceCreatedAt = GuidanceCreatedAt, RuntimeStatusFrame = RuntimeStatusFrame };
 
     internal HarnessMessage WithoutReasoning() => this with { ReasoningContent = null };
     internal HarnessMessage WithoutMedia() => this with { Image = null, Video = null, Audio = null };
@@ -514,9 +513,8 @@ internal sealed record HarnessMessage
         return this with { ReasoningContent = content };
     }
 
-    internal static HarnessMessage GoalGuidance(string content, bool systemRole = false, Guid? deliveryId = null, bool pending = false, DateTimeOffset? createdAt = null) =>
-        new(HarnessMessageKind.GoalGuidance, RequireContent(content), null, [])
-        { GoalDeliveryId = deliveryId, GoalSystemRole = systemRole, PendingGoalGuidance = pending, GuidanceCreatedAt = createdAt };
+    internal static HarnessMessage Guidance(string content, bool systemRole = false) =>
+        new(HarnessMessageKind.Guidance, RequireContent(content), null, []) { SystemRole = systemRole };
 
     internal static HarnessMessage User(string content) =>
         new(HarnessMessageKind.User, RequireContent(content), null, []);
@@ -553,8 +551,7 @@ internal sealed record HarnessMessage
     internal static HarnessMessage Rehydrate(
         HarnessMessageKind kind, string? content, string? toolCallId, IReadOnlyList<HarnessToolCall> toolCalls,
         string? reasoningContent, Guid? sourceMessageId, SkillGuidanceReference? skill, bool optionalSkill,
-        DateTimeOffset? guidanceCreatedAt, Guid? goalDeliveryId, bool goalSystemRole, bool pendingGoalGuidance,
-        bool runtimeStatusFrame, HarnessImageInput? image)
+        DateTimeOffset? guidanceCreatedAt, bool systemRole, bool runtimeStatusFrame, HarnessImageInput? image)
     {
         if (!Enum.IsDefined(kind) || kind != HarnessMessageKind.Assistant && content is null)
             throw new ArgumentException("A bridged message has no content.", nameof(content));
@@ -566,9 +563,7 @@ internal sealed record HarnessMessage
             Skill = skill,
             OptionalSkill = optionalSkill,
             GuidanceCreatedAt = guidanceCreatedAt,
-            GoalDeliveryId = goalDeliveryId,
-            GoalSystemRole = goalSystemRole,
-            PendingGoalGuidance = pendingGoalGuidance,
+            SystemRole = systemRole,
             RuntimeStatusFrame = runtimeStatusFrame,
             Image = image
         };
@@ -764,7 +759,7 @@ internal static class HarnessReasoningReplay
         {
             var message = messages[index];
             if (message.Kind == HarnessMessageKind.User
-                || message.Kind == HarnessMessageKind.GoalGuidance && !message.GoalSystemRole
+                || message.Kind == HarnessMessageKind.Guidance && !message.SystemRole
                 || message.Kind == HarnessMessageKind.SkillGuidance && message.Skill?.SystemRole != true)
                 last = index;
             pendingMedia |= message.HasMediaInput;
@@ -914,7 +909,7 @@ internal static class HarnessReasoningReplay
 internal static class HarnessTranscript
 {
     internal const string CompactionAwarenessInstruction =
-        "History/tools may be summarized; save facts. Goal/skill notices: advisory, not proof or permission; absence does not retract requirements. Tool errors can follow effects: inspect before retrying. Use context_status/context_compact as useful. For code, build early; test edited artifacts with assertions that fail. Stubs/syntax are not browser proof. Report checks and gaps.";
+        "History/tools may be summarized; save facts. Skill notices: advisory, not proof or permission; absence does not retract requirements. Tool errors can follow effects: inspect before retrying. Use context_status/context_compact as useful. For code, build early; test edited artifacts with assertions that fail. Stubs/syntax are not browser proof. Report checks and gaps.";
     internal const string ArchivedConversationSummaryPrefix =
         "Durable archive summary of the oldest conversation context:\n";
     internal const string RecentConversationSummaryPrefix =

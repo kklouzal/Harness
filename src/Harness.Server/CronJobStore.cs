@@ -482,7 +482,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
             {
                 await using var command = new NpgsqlCommand($$"""
                     SELECT j.id,j.conversation_id,j.revision,j.created_at FROM cron_jobs j
-                    WHERE j.owner_user_id=@owner AND {{FinishedOneShotSql}} AND {{NoPendingGoalObservationSql}}
+                    WHERE j.owner_user_id=@owner AND {{FinishedOneShotSql}}
                       AND j.created_at<=@cutoff
                       AND (@after_created IS NULL OR (j.created_at,j.id)>(@after_created,@after_id))
                     ORDER BY j.created_at,j.id LIMIT 1;
@@ -534,7 +534,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         await LockScheduleAsync(connection, transaction, ownerDb.OwnerUserId, cancellationToken);
-        var eligibility = requireFinished ? $"{FinishedOneShotSql} AND {NoPendingGoalObservationSql}" : "TRUE";
+        var eligibility = requireFinished ? FinishedOneShotSql : "TRUE";
         await using (var command = new NpgsqlCommand($$"""
             SELECT j.conversation_id,j.agent_id,j.revision,{{eligibility}}
             FROM cron_jobs j WHERE j.id=@job AND j.owner_user_id=@owner FOR UPDATE OF j;
@@ -568,7 +568,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         if (requireFinished)
         {
             await using var ready = new NpgsqlCommand($$"""
-                SELECT {{FinishedOneShotSql}} AND {{NoPendingGoalObservationSql}} FROM cron_jobs j WHERE j.id=@job;
+                SELECT {{FinishedOneShotSql}} FROM cron_jobs j WHERE j.id=@job;
                 """, connection, transaction);
             ready.Parameters.AddWithValue("job", jobId);
             if (await ready.ExecuteScalarAsync(cancellationToken) is not true) return ConversationDeletionStatus.Active;
@@ -856,8 +856,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         return CronMutationStatus.Succeeded;
     }
 
-    // Alias j is a cron job. This is also the goal-observation admission fence:
-    // terminal history with no resumable work has no further interpretation consumer.
+    // Alias j is a cron job.
     internal static readonly string FinishedOneShotSql = $$"""
         j.one_shot_run_id IS NOT NULL AND EXISTS (
                     SELECT 1 FROM runs terminal_run
@@ -892,11 +891,6 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
                    AND NOT EXISTS (
                        SELECT 1 FROM cron_job_runs sent JOIN channel_outbox message ON message.source_cron_run_id=sent.run_id
                        WHERE sent.cron_job_id=j.id AND message.status IN ('queued','sending'))
-        """;
-
-    internal const string NoPendingGoalObservationSql = """
-        NOT EXISTS (SELECT 1 FROM conversation_goal_ledger_updates u
-            WHERE u.conversation_id=j.conversation_id AND u.status='pending')
         """;
 
     internal async Task<CronSchedulerAction> ProcessOneAsync(

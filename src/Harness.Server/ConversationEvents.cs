@@ -608,7 +608,7 @@ internal static class ConversationEvents
 
             SELECT id, owner_user_id, conversation_id, status,
                    created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics,
-                   provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error, stop_reason,
+                   provider_id, provider_name, provider_model, provider_reasoning_effort, stop_reason,
                    {{RunResponse.WakeSql("runs")}},
                    {{RunResponse.ProviderWaitSql}}
             FROM runs
@@ -711,41 +711,6 @@ internal static class ConversationEvents
                 ON c.id = cc.conversation_id AND c.owner_user_id = @owner_user_id
             {{(liveWindow ? $"WHERE cc.input_bytes <= {MaxWindowContentBytes}" : "")}}
             ORDER BY cc.created_at, cc.id;
-
-            WITH latest AS (
-                SELECT * FROM conversation_goal_ledger_updates
-                WHERE owner_user_id=@owner_user_id AND conversation_id=@conversation_id
-                  AND execution_scope_id={{ExecutionScopes.ContextSelectionSql}}
-                  AND EXISTS(SELECT 1 FROM execution_scopes scope WHERE scope.id=execution_scope_id AND scope.kind<>'legacy_unknown')
-                ORDER BY revision DESC LIMIT 1
-            )
-            SELECT latest.id, latest.revision, latest.status, latest.isolated,
-                   latest.source_message_id, latest.source_message_created_at,
-                   latest.error, latest.started_at, latest.completed_at,
-                   latest.provider_name, latest.provider_model,
-                   successful.revision, successful.source_message_id,
-                   successful.source_message_created_at, successful.ledger::text, latest.execution_scope_id,
-                   ledger.dirty_generation>ledger.observed_generation,
-                   ledger.dirty_generation>ledger.observed_generation
-                       AND ledger.failed_generation>=ledger.dirty_generation
-            FROM latest
-            JOIN goal_ledgers ledger ON ledger.scope_id=latest.execution_scope_id
-            LEFT JOIN LATERAL (
-                SELECT revision, source_message_id, source_message_created_at, ledger
-                FROM conversation_goal_ledger_updates candidate
-                WHERE candidate.owner_user_id=@owner_user_id
-                  AND candidate.conversation_id=@conversation_id
-                  AND candidate.status='succeeded'
-                  AND candidate.evidence_version=(
-                      SELECT evidence_epoch FROM execution_scopes
-                      WHERE id=candidate.execution_scope_id AND owner_user_id=@owner_user_id)
-                  AND (candidate.observation_cursor IS NOT NULL OR candidate.source_content_sha256=(
-                      SELECT sha256(convert_to(content, 'UTF8')) FROM messages
-                      WHERE id=candidate.source_message_id AND owner_user_id=@owner_user_id
-                        AND conversation_id=@conversation_id))
-                  AND candidate.execution_scope_id=latest.execution_scope_id
-                ORDER BY candidate.revision DESC LIMIT 1
-            ) successful ON TRUE;
             """;
 
         var legacySizeSql = liveWindow ? null : $"""
@@ -790,8 +755,6 @@ internal static class ConversationEvents
         var tools = new List<ToolExecutionResponse>();
         var execJobs = new List<ExecJobState>();
         var compactions = new List<ConversationCompactionResponse>();
-        GoalLedgerState? goalLedger = null;
-        Guid? goalScope = null;
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, ownerUserId, cancellationToken, IsolationLevel.RepeatableRead);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
@@ -807,7 +770,6 @@ internal static class ConversationEvents
                 throw new SnapshotTransportLimitException();
         }
         await using var command = new NpgsqlCommand(queryPlan.Sql, connection, transaction);
-        command.Parameters.Add("scope_run", NpgsqlTypes.NpgsqlDbType.Uuid).Value = DBNull.Value;
         command.Parameters.AddWithValue("conversation_id", conversationId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("fallback_runs", (interactiveFallback ?? []).Select(session => session.RunId).Distinct().ToArray());
@@ -879,42 +841,19 @@ internal static class ConversationEvents
             if (liveWindow) compactionsComplete = reader.GetInt64(22) <= MaxMessages && reader.GetDecimal(23) <= MaxWindowContentBytes;
         }
 
-        await reader.NextResultAsync(cancellationToken);
-        if (await reader.ReadAsync(cancellationToken))
-        {
-            goalScope = reader.GetGuid(15);
-            var ledger = reader.IsDBNull(14)
-                ? null
-                : GoalLedgerContract.ParseStored(reader.GetString(14));
-            goalLedger = new(
-                reader.GetGuid(0), reader.GetInt64(1), reader.GetString(2),
-                reader.GetBoolean(3), reader.GetGuid(4), reader.GetDateTime(5),
-                reader.IsDBNull(6) ? null : reader.GetString(6), reader.GetDateTime(7),
-                reader.IsDBNull(8) ? null : reader.GetDateTime(8),
-                reader.IsDBNull(9) ? null : reader.GetString(9),
-                reader.IsDBNull(10) ? null : reader.GetString(10),
-                reader.IsDBNull(11) ? null : reader.GetInt64(11),
-                reader.IsDBNull(12) ? null : reader.GetGuid(12),
-                reader.IsDBNull(13) ? null : reader.GetDateTime(13),
-                ledger, reader.GetBoolean(16), reader.GetBoolean(17));
-        }
-
         await reader.DisposeAsync();
         var maintenanceFailures = await ConversationMaintenanceFailures.ReadAsync(
             connection, transaction, ownerUserId, conversationId, null, cancellationToken);
         var coding = await CodingStateSnapshot.ReadAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
         var subagents = await SubagentStore.ReadListAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
+        var taskLedger = coding is null ? null
+            : await TaskLedgerStore.ReadViewAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
         var elicitations = await McpElicitationService.ListPendingAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
         var deviceConfirmations = await DeviceConfirmationService.ListPendingAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
         var pendingSteering = await RunSteeringStore.ReadPendingAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
         var queuedTurns = await ConversationTurnQueueService.ReadAsync(connection, transaction, ownerUserId, conversationId, null, cancellationToken);
         var queueHold = queuedTurns.Count == 0 ? null
             : await ConversationTurnQueueService.ReadHoldAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
-        if (goalLedger is not null && goalScope is { } deliveryScope)
-        {
-            var delivery = await GoalGuidanceStore.ReadAsync(connection, transaction, ownerUserId, deliveryScope, cancellationToken);
-            goalLedger = goalLedger with { Delivery = delivery is null ? null : GoalGuidanceStore.Status(delivery) };
-        }
         await transaction.CommitAsync(cancellationToken);
         var listedInteractiveSessions = await TryListInteractiveSessionsAsync(
             ownerRuntimes, settlement, conversationId, connectionString, ownerUserId, agentId, runs, logger, cancellationToken);
@@ -941,10 +880,11 @@ internal static class ConversationEvents
         }
         return new ConversationStateSnapshot(
             conversationId, agentId, messages, reasoningMessages, runs, tools,
-            execJobs, interactiveSessions, compactions, goalLedger,
+            execJobs, interactiveSessions, compactions,
             MaintenanceFailures: maintenanceFailures,
             Coding: coding,
             Subagents: subagents,
+            TaskLedger: taskLedger,
             McpElicitations: elicitations.Count == 0 ? null : elicitations,
             DeviceConfirmations: deviceConfirmations.Count == 0 ? null : deviceConfirmations,
             PendingSteering: pendingSteering,
@@ -1005,7 +945,6 @@ internal static class ConversationEvents
         IReadOnlyList<ExecJobState> ExecJobs,
         IReadOnlyList<InteractiveSessionSummary> InteractiveSessions,
         IReadOnlyList<ConversationCompactionResponse> Compactions,
-        GoalLedgerState? GoalLedger,
         IReadOnlyList<ConversationMaintenanceFailureResponse> MaintenanceFailures,
         // Coding conversations only: branch, mode, checkpoint summary and open diagnostics (bounded).
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
@@ -1013,6 +952,8 @@ internal static class ConversationEvents
         // The conversation's listed subagent children (SubagentStore.ReadListAsync); omitted when none is listed.
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         SubagentStore.SubagentList? Subagents,
+        // The lead's task ledger (TaskLedgerStore.ReadViewAsync); null without one.
+        TaskLedgerStore.View? TaskLedger,
         // Pending MCP requests for the owner's input (McpElicitationService); omitted when none is pending.
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         IReadOnlyList<McpElicitationService.View>? McpElicitations,
@@ -1043,26 +984,6 @@ internal static class ConversationEvents
     {
         public bool HistoryComplete => MessagesComplete && ReasoningComplete && RunsComplete && ToolsComplete && CompactionsComplete;
     }
-
-    private sealed record GoalLedgerState(
-        Guid UpdateId,
-        long AttemptRevision,
-        string Status,
-        bool Isolated,
-        Guid AttemptSourceMessageId,
-        DateTime AttemptSourceCreatedAt,
-        string? Error,
-        DateTime StartedAt,
-        DateTime? CompletedAt,
-        string? ProviderName,
-        string? ProviderModel,
-        long? Revision,
-        Guid? ProcessedThroughMessageId,
-        DateTime? ProcessedThroughCreatedAt,
-        GoalLedger? Ledger,
-        bool CatchUpPending,
-        bool FailureHeld,
-        GoalGuidanceStatus? Delivery = null);
 
     private sealed record ExecJobState(
         Guid Id, string Command, string Status, DateTime CreatedAt, DateTime? StartedAt,

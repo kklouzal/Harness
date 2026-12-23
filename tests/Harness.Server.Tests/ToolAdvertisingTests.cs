@@ -206,10 +206,9 @@ public sealed class ToolAdvertisingTests
     [Fact]
     public void PrivateSubmissionFunctionsStayStageSpecificAndAreNotForegroundDiscoveryTools()
     {
-        HarnessFunctionDefinition[] privateFunctions = [PersistentGoalLedgerContract.SubmissionFunction,
-            GoalProgressSummary.Function, SkillLearningContract.DiscoveryFunction,
+        HarnessFunctionDefinition[] privateFunctions = [SkillLearningContract.DiscoveryFunction,
             SkillLearningWorker.DistillationFunction, SkillLearningContract.ReviewFunction, SkillUsageReview.Function];
-        Assert.Equal(6, privateFunctions.Select(function => function.Name).Distinct(StringComparer.Ordinal).Count());
+        Assert.Equal(4, privateFunctions.Select(function => function.Name).Distinct(StringComparer.Ordinal).Count());
         foreach (var function in privateFunctions)
         {
             Assert.False(string.IsNullOrWhiteSpace(function.Description));
@@ -222,13 +221,6 @@ public sealed class ToolAdvertisingTests
             Assert.Equal(function.Description, advertised.GetProperty("function").GetProperty("description").GetString());
             Assert.Equal(function.Name, request.RootElement.GetProperty("tool_choice").GetProperty("function").GetProperty("name").GetString());
         }
-        using var observer = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializePlainChatRequest("model",
-            [HarnessMessage.User("Eligible goal progress")], 512, function: PersistentGoalLedgerContract.SubmissionFunction,
-            additionalFunction: GoalProgressSummary.Function));
-        Assert.Equal(new[] { "submit_goal_delta", "goal_summarize" }, observer.RootElement.GetProperty("tools")
-            .EnumerateArray().Select(tool => tool.GetProperty("function").GetProperty("name").GetString()));
-        Assert.Equal("required", observer.RootElement.GetProperty("tool_choice").GetString());
-        Assert.False(observer.RootElement.GetProperty("parallel_tool_calls").GetBoolean());
     }
 
     [Theory]

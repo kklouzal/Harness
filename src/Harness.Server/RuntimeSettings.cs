@@ -9,19 +9,16 @@ internal sealed record RuntimeSettings(
     int ArchiveSummaryTargetCharacters,
     int RecentSummaryTargetCharacters,
     long Revision,
-    int GoalLedgerMaxTokens = RuntimeSettingsDefaults.DefaultGoalLedgerMaxTokens,
-    string? GoalLedgerMode = null,
-    bool GoalLedgerEnableThinking = false,
     bool CompactionEnableThinking = false,
-    bool GoalLedgerPromptCaching = true,
     bool CompactionPromptCaching = true,
     bool MemoryPromptCaching = true,
     bool SkillLearningPromptCaching = true,
-    int DeviceCaptureRetentionDays = RuntimeSettingsDefaults.DefaultDeviceCaptureRetentionDays);
+    int DeviceCaptureRetentionDays = RuntimeSettingsDefaults.DefaultDeviceCaptureRetentionDays,
+    bool TaskLedgerEnabled = true,
+    int TaskLedgerMaximumContinuations = TaskLedgerStore.DefaultMaximumContinuations);
 
 internal enum HarnessBackgroundPromptWorkload
 {
-    GoalLedger,
     Compaction,
     Memory,
     SkillLearning
@@ -32,7 +29,6 @@ internal static class RuntimePromptCaching
     internal static HarnessPromptCaching For(RuntimeSettings settings, HarnessBackgroundPromptWorkload workload) =>
         (workload switch
         {
-            HarnessBackgroundPromptWorkload.GoalLedger => settings.GoalLedgerPromptCaching,
             HarnessBackgroundPromptWorkload.Compaction => settings.CompactionPromptCaching,
             HarnessBackgroundPromptWorkload.Memory => settings.MemoryPromptCaching,
             HarnessBackgroundPromptWorkload.SkillLearning => settings.SkillLearningPromptCaching,
@@ -54,9 +50,6 @@ internal sealed record RuntimeSettingsDefaults(
     internal const int DefaultDeviceCaptureRetentionDays = 7;
     internal const int MinimumDeviceCaptureRetentionDays = 1;
     internal const int MaximumDeviceCaptureRetentionDays = 365;
-    internal const int DefaultGoalLedgerMaxTokens = 16_384;
-    internal const int MinimumGoalLedgerMaxTokens = 1;
-    internal const int MaximumGoalLedgerMaxTokens = 131_072;
     internal const int MinimumReservedCompletionTokens = 1;
     internal const int MaximumReservedCompletionTokens = 131_072;
     internal const int DefaultReservedCompletionTokens = 4_096;
@@ -106,9 +99,6 @@ internal sealed record RuntimeSettingsDefaults(
             RecentSummaryTargetCharacters: recentCharacters);
     }
 
-    internal static bool IsValidGoalLedgerMaxTokens(int value) =>
-        value is >= MinimumGoalLedgerMaxTokens and <= MaximumGoalLedgerMaxTokens;
-
     internal static bool IsValidReservedCompletionTokens(int value) =>
         value is >= MinimumReservedCompletionTokens and <= MaximumReservedCompletionTokens;
 
@@ -120,6 +110,9 @@ internal sealed record RuntimeSettingsDefaults(
 
     internal static bool IsValidDeviceCaptureRetentionDays(int value) =>
         value is >= MinimumDeviceCaptureRetentionDays and <= MaximumDeviceCaptureRetentionDays;
+
+    internal static bool IsValidTaskLedgerMaximumContinuations(int value) =>
+        value is >= 0 and <= TaskLedgerStore.HighestMaximumContinuations;
 
     internal static bool IsValidInteractiveSessionLimit(int value) =>
         value is >= MinimumInteractiveSessionLimit and <= MaximumInteractiveSessionLimit;
@@ -158,17 +151,15 @@ internal interface IRuntimeSettingsStore : IRuntimeSettingsAccessor
         int interactiveSessionLimit,
         int archiveSummaryTargetCharacters,
         int recentSummaryTargetCharacters,
-        int goalLedgerMaxTokens,
         long expectedRevision,
         CancellationToken cancellationToken = default,
-        string? goalLedgerMode = null,
-        bool? goalLedgerEnableThinking = null,
         bool? compactionEnableThinking = null,
-        bool? goalLedgerPromptCaching = null,
         bool? compactionPromptCaching = null,
         bool? memoryPromptCaching = null,
         bool? skillLearningPromptCaching = null,
-        int? deviceCaptureRetentionDays = null);
+        int? deviceCaptureRetentionDays = null,
+        bool? taskLedgerEnabled = null,
+        int? taskLedgerMaximumContinuations = null);
 }
 
 internal sealed class RuntimeSettingsStore(IConfiguration configuration) : IRuntimeSettingsStore
@@ -183,10 +174,10 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration) : IRunt
             SELECT reserved_completion_tokens, foreground_exec_timeout_seconds,
                    background_exec_timeout_seconds, interactive_session_limit,
                    archive_summary_target_characters,
-                   recent_summary_target_characters, revision, goal_ledger_max_tokens,
-                   goal_ledger_mode, goal_ledger_enable_thinking, compaction_enable_thinking,
-                   goal_ledger_prompt_caching, compaction_prompt_caching,
-                   memory_prompt_caching, skill_learning_prompt_caching, device_capture_retention_days
+                   recent_summary_target_characters, revision,
+                   compaction_enable_thinking, compaction_prompt_caching,
+                   memory_prompt_caching, skill_learning_prompt_caching, device_capture_retention_days,
+                   task_ledger_enabled, task_ledger_maximum_continuations
             FROM runtime_settings
             WHERE singleton = TRUE;
             """;
@@ -208,23 +199,20 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration) : IRunt
         int interactiveSessionLimit,
         int archiveSummaryTargetCharacters,
         int recentSummaryTargetCharacters,
-        int goalLedgerMaxTokens,
         long expectedRevision,
         CancellationToken cancellationToken = default,
-        string? goalLedgerMode = null,
-        bool? goalLedgerEnableThinking = null,
         bool? compactionEnableThinking = null,
-        bool? goalLedgerPromptCaching = null,
         bool? compactionPromptCaching = null,
         bool? memoryPromptCaching = null,
         bool? skillLearningPromptCaching = null,
-        int? deviceCaptureRetentionDays = null)
+        int? deviceCaptureRetentionDays = null,
+        bool? taskLedgerEnabled = null,
+        int? taskLedgerMaximumContinuations = null)
     {
         if (deviceCaptureRetentionDays is { } retention && !RuntimeSettingsDefaults.IsValidDeviceCaptureRetentionDays(retention))
             throw new ArgumentOutOfRangeException(nameof(deviceCaptureRetentionDays));
-        if (goalLedgerMode is not null && !GoalLedgerSettings.IsValidWireMode(goalLedgerMode))
-            throw new ArgumentOutOfRangeException(nameof(goalLedgerMode));
-        ValidateGoalLedgerMaxTokens(goalLedgerMaxTokens);
+        if (taskLedgerMaximumContinuations is { } continuations && !RuntimeSettingsDefaults.IsValidTaskLedgerMaximumContinuations(continuations))
+            throw new ArgumentOutOfRangeException(nameof(taskLedgerMaximumContinuations));
         ValidateReservedCompletionTokens(reservedCompletionTokens);
         ValidateForegroundExecTimeoutSeconds(foregroundExecTimeoutSeconds);
         ValidateBackgroundExecTimeoutSeconds(backgroundExecTimeoutSeconds);
@@ -241,25 +229,23 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration) : IRunt
                 interactive_session_limit = @interactive_session_limit,
                 archive_summary_target_characters = @archive_summary_target_characters,
                 recent_summary_target_characters = @recent_summary_target_characters,
-                goal_ledger_max_tokens = @goal_ledger_max_tokens,
-                goal_ledger_mode = COALESCE(@goal_ledger_mode, goal_ledger_mode),
-                goal_ledger_enable_thinking = COALESCE(@goal_ledger_enable_thinking, goal_ledger_enable_thinking),
                 compaction_enable_thinking = COALESCE(@compaction_enable_thinking, compaction_enable_thinking),
-                goal_ledger_prompt_caching = COALESCE(@goal_ledger_prompt_caching, goal_ledger_prompt_caching),
                 compaction_prompt_caching = COALESCE(@compaction_prompt_caching, compaction_prompt_caching),
                 memory_prompt_caching = COALESCE(@memory_prompt_caching, memory_prompt_caching),
                 skill_learning_prompt_caching = COALESCE(@skill_learning_prompt_caching, skill_learning_prompt_caching),
                 device_capture_retention_days = COALESCE(@device_capture_retention_days, device_capture_retention_days),
+                task_ledger_enabled = COALESCE(@task_ledger_enabled, task_ledger_enabled),
+                task_ledger_maximum_continuations = COALESCE(@task_ledger_maximum_continuations, task_ledger_maximum_continuations),
                 revision = revision + 1,
                 updated_at = clock_timestamp()
             WHERE singleton = TRUE AND revision = @expected_revision
             RETURNING reserved_completion_tokens, foreground_exec_timeout_seconds,
                       background_exec_timeout_seconds, interactive_session_limit,
                       archive_summary_target_characters,
-                      recent_summary_target_characters, revision, goal_ledger_max_tokens,
-                   goal_ledger_mode, goal_ledger_enable_thinking, compaction_enable_thinking,
-                   goal_ledger_prompt_caching, compaction_prompt_caching,
-                   memory_prompt_caching, skill_learning_prompt_caching, device_capture_retention_days;
+                      recent_summary_target_characters, revision,
+                   compaction_enable_thinking, compaction_prompt_caching,
+                   memory_prompt_caching, skill_learning_prompt_caching, device_capture_retention_days,
+                   task_ledger_enabled, task_ledger_maximum_continuations;
             """;
 
         await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
@@ -270,26 +256,18 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration) : IRunt
         command.Parameters.AddWithValue("interactive_session_limit", interactiveSessionLimit);
         command.Parameters.AddWithValue("archive_summary_target_characters", archiveSummaryTargetCharacters);
         command.Parameters.AddWithValue("recent_summary_target_characters", recentSummaryTargetCharacters);
-        command.Parameters.AddWithValue("goal_ledger_max_tokens", goalLedgerMaxTokens);
         command.Parameters.AddWithValue("expected_revision", expectedRevision);
-        command.Parameters.Add("goal_ledger_mode", NpgsqlTypes.NpgsqlDbType.Text).Value = (object?)goalLedgerMode ?? DBNull.Value;
-        command.Parameters.Add("goal_ledger_enable_thinking", NpgsqlTypes.NpgsqlDbType.Boolean).Value = (object?)goalLedgerEnableThinking ?? DBNull.Value;
         command.Parameters.Add("compaction_enable_thinking", NpgsqlTypes.NpgsqlDbType.Boolean).Value = (object?)compactionEnableThinking ?? DBNull.Value;
-        command.Parameters.Add("goal_ledger_prompt_caching", NpgsqlTypes.NpgsqlDbType.Boolean).Value = (object?)goalLedgerPromptCaching ?? DBNull.Value;
         command.Parameters.Add("compaction_prompt_caching", NpgsqlTypes.NpgsqlDbType.Boolean).Value = (object?)compactionPromptCaching ?? DBNull.Value;
         command.Parameters.Add("memory_prompt_caching", NpgsqlTypes.NpgsqlDbType.Boolean).Value = (object?)memoryPromptCaching ?? DBNull.Value;
         command.Parameters.Add("skill_learning_prompt_caching", NpgsqlTypes.NpgsqlDbType.Boolean).Value = (object?)skillLearningPromptCaching ?? DBNull.Value;
         command.Parameters.Add("device_capture_retention_days", NpgsqlTypes.NpgsqlDbType.Integer).Value = (object?)deviceCaptureRetentionDays ?? DBNull.Value;
+        command.Parameters.Add("task_ledger_enabled", NpgsqlTypes.NpgsqlDbType.Boolean).Value = (object?)taskLedgerEnabled ?? DBNull.Value;
+        command.Parameters.Add("task_ledger_maximum_continuations", NpgsqlTypes.NpgsqlDbType.Integer).Value = (object?)taskLedgerMaximumContinuations ?? DBNull.Value;
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken)
             ? Read(reader)
             : null;
-    }
-
-    internal static void ValidateGoalLedgerMaxTokens(int value)
-    {
-        if (!RuntimeSettingsDefaults.IsValidGoalLedgerMaxTokens(value))
-            throw new ArgumentOutOfRangeException(nameof(value));
     }
 
     internal static void ValidateReservedCompletionTokens(int value)
@@ -326,7 +304,7 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration) : IRunt
 
     private static RuntimeSettings Read(NpgsqlDataReader reader) => new(
         reader.GetInt32(0), reader.GetInt32(1), reader.GetInt32(2),
-        reader.GetInt32(3), reader.GetInt32(4), reader.GetInt32(5), reader.GetInt64(6), reader.GetInt32(7),
-        reader.IsDBNull(8) ? null : reader.GetString(8), reader.GetBoolean(9), reader.GetBoolean(10),
-        reader.GetBoolean(11), reader.GetBoolean(12), reader.GetBoolean(13), reader.GetBoolean(14), reader.GetInt32(15));
+        reader.GetInt32(3), reader.GetInt32(4), reader.GetInt32(5), reader.GetInt64(6),
+        reader.GetBoolean(7), reader.GetBoolean(8), reader.GetBoolean(9), reader.GetBoolean(10), reader.GetInt32(11),
+        reader.GetBoolean(12), reader.GetInt32(13));
 }

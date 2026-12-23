@@ -158,8 +158,8 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
             throw new UnsupportedProviderCapabilityException(provider.Type, "ThinkingTokenBudget");
         if (request.MaxCompletionTokens is not null)
             throw new UnsupportedProviderCapabilityException(provider.Type, "MaxCompletionTokens");
-        if (request.GoalGuidance is not null)
-            throw new UnsupportedProviderCapabilityException(provider.Type, "GoalGuidance");
+        if (request.Guidance is not null)
+            throw new UnsupportedProviderCapabilityException(provider.Type, "Guidance");
         if (request.ReasoningEffort is not null && !ClaudeCodeProtocol.EffortLevels.Contains(request.ReasoningEffort, StringComparer.Ordinal))
             throw new ArgumentException("Claude effort is invalid.", nameof(request));
         if (request.PromptCaching != HarnessPromptCaching.PreferReuse)
@@ -674,7 +674,6 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
                     if (!JsonElement.DeepEquals(expected.RootElement, args)) throw ClaudeCodeProtocol.Failure("changed native tool arguments");
                 }
                 var toolToken = _toolTokens.TryGetValue(id, out var owned) ? owned.Signal.Token : token;
-                if (run.ToolCompositionCallback is { } composing) await composing(true);
                 HarnessToolResult output;
                 _deadline.Pause();
                 try
@@ -687,7 +686,6 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
                     _deadline.Resume();
                     if (_toolTokens.TryRemove(id, out var source))
                     { _mcpTokens.TryRemove(source.McpId, out _); source.Signal.Dispose(); }
-                    if (run.ToolCompositionCallback is { } finished) await finished(false);
                 }
                 if (output is null || !TextBounds.IsPersistable(output.Content)
                     || Encoding.UTF8.GetByteCount(output.Content) > HarnessProviderLimits.MaxProviderRequestBytes

@@ -48,8 +48,7 @@ internal sealed class RunSteeringService(
     RunSteeringCoordinator steeringCoordinator,
     RunCancellationCoordinator cancellationCoordinator,
     AssistantDeltaBroadcaster broadcaster,
-    UserNotificationBroadcaster notificationBroadcaster,
-    GoalLedgerObserver? goalLedgerObserver = null)
+    UserNotificationBroadcaster notificationBroadcaster)
 {
     private const int MaxTranscriptBytes = 1_048_576;
     private const string NativeSteeringPreface = "The user sent an additional instruction while this run was in progress. "
@@ -320,7 +319,6 @@ internal sealed class RunSteeringService(
             ownerUserId, conversationId, runId, requestId, content,
             pendingQuestionExecutionId, deliveryCommit.Token);
         broadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
-        goalLedgerObserver?.NotifyEvidence(ownerUserId, conversationId);
         if (clearedPendingQuestion)
             notificationBroadcaster.NotifyAttentionChanged(ownerUserId);
         new ContextInjectionRecorder(_connectionString, ownerUserId, conversationId, runId, null).CaptureWireText(

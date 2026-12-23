@@ -43,6 +43,9 @@ internal sealed class ConversationWakeStore(
 {
     internal const int MaximumBatchSize = 16;
     internal const int MaximumContentCharacters = 2_000;
+    // Every kind there is: conversation_wakes_kind_check (SubagentSchema).
+    internal const string KindsSql =
+        "'exec_job','timer','runtime','subagent','agent_message','team_wait','team_notice','ledger'";
     internal const int MaximumSubagentContentCharacters = 10_000;
     internal const int MaximumMessageBytes = 1_048_576;
     internal static readonly TimeSpan ExecCompletionGracePeriod = TimeSpan.FromSeconds(1);
@@ -75,7 +78,12 @@ internal sealed class ConversationWakeStore(
                               AND task.parent_execution_scope_id=wake.execution_scope_id)
                         WHEN 'team_wait' THEN (SELECT run_id FROM tool_executions WHERE id=wake.source_id)
                         WHEN 'team_notice' THEN (SELECT authority_run_id FROM team_notices WHERE id=wake.source_id)
+                        WHEN 'ledger' THEN wake.source_id
                     END
+                    -- Sent when that run ended with work left (TaskLedgerStore.ContinueAsync); whatever runs next replaces it.
+                    AND (wake.kind <> 'ledger' OR NOT EXISTS (SELECT 1 FROM runs later
+                        WHERE later.conversation_id=wake.conversation_id AND later.owner_user_id=wake.owner_user_id
+                          AND later.created_at > wake_origin.created_at))
                     -- A member's job notice stands while the activation that started the job does (a Stop of the root
                     -- revokes the whole team); true for any other conversation's run.
                     AND (wake.kind <> 'exec_job' OR harness_activation_live(wake_origin.id)))
@@ -133,7 +141,7 @@ internal sealed class ConversationWakeStore(
                     AND EXISTS (SELECT 1 FROM subagent_tasks slot_task JOIN runs slot_run ON slot_run.id=slot_task.id
                         WHERE slot_task.member_id=slot_member.id AND (slot_run.status IN ('queued','running') OR slot_task.settled_at IS NULL)))
                 < (SELECT active_members_per_team FROM subagent_settings WHERE singleton))))
-        AND (wake.kind = 'timer'
+        AND (wake.kind IN ('timer', 'ledger')
          OR (wake.kind = 'subagent' AND NOT EXISTS (
              SELECT 1 FROM team_waits held_wait WHERE held_wait.conversation_id=wake.conversation_id
                AND (held_wait.mode='all' OR (held_wait.members IS NOT NULL AND NOT EXISTS (SELECT 1 FROM subagent_tasks held_source
@@ -1210,8 +1218,7 @@ internal sealed class ConversationWakeWorker(
     DatabaseInitializationReadiness readiness,
     ServerRecoveryReadiness runtimeReadiness,
     TimeProvider timeProvider,
-    ILogger<ConversationWakeWorker> logger,
-    GoalLedgerObserver? goalLedgerObserver = null) : BackgroundService
+    ILogger<ConversationWakeWorker> logger) : BackgroundService
 {
     private static readonly TimeSpan FallbackInterval = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan BlockedInterval = TimeSpan.FromSeconds(1);
@@ -1345,7 +1352,6 @@ internal sealed class ConversationWakeWorker(
                     continue;
                 }
                 await store.MarkSteeredAsync(ownerUserId, wake.Id, activeRunId, stoppingToken);
-                goalLedgerObserver?.NotifyEvidence(candidate.OwnerUserId, candidate.ConversationId);
                 deltaBroadcaster.NotifyDurableStateChanged(
                     candidate.OwnerUserId, candidate.ConversationId);
                 progressed = true;

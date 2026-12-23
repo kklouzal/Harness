@@ -28,7 +28,7 @@ internal interface IProviderTurnExecutor
     bool SupportsImageToolResults => false;
     bool SupportsVideoToolResults => false;
     bool SupportsAudioToolResults => false;
-    bool SupportsGoalGuidance => false;
+    bool SupportsGuidance => false;
     // True when the provider's wire request carries HarnessTurnRequest.SamplingSeed.
     // Otherwise ValidateCore refuses a seed instead of ignoring it.
     bool SupportsSamplingSeed => false;
@@ -295,7 +295,7 @@ internal static class ProviderResultContract
         if (completion.FunctionCall is { } call)
         {
             // Private submissions use their caller's response bound, not the
-            // foreground tool-argument cap (large goal deltas can exceed it).
+            // foreground tool-argument cap (large structured submissions can exceed it).
             if (!ValidText(call.CallId, HarnessProviderLimits.MaxToolCallIdLength)
                 || !ValidText(call.Name, HarnessProviderLimits.MaxToolNameLength)
                 || !string.Equals(completion.Content, call.ArgumentsJson, StringComparison.Ordinal))
