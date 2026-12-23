@@ -88,16 +88,17 @@ public sealed partial class RunWorkerPostgreSqlTests
     public sealed class RunWorkerTextualToolCallCases
     {
         [PostgreSqlTheory]
-        [InlineData(ProviderTypes.LlamaCpp)]
-        [InlineData(ProviderTypes.Vllm)]
-        [InlineData(ProviderTypes.TensorFold)]
-        public async Task TextualToolCallIsCorrectedInsteadOfAnsweringAndTheNextRealCallRuns(string providerType)
+        [InlineData(ProviderTypes.LlamaCpp, false)]
+        [InlineData(ProviderTypes.Vllm, false)]
+        [InlineData(ProviderTypes.TensorFold, false)]
+        [InlineData(ProviderTypes.TensorFold, true)]
+        public async Task TextualToolCallIsCorrectedInsteadOfAnsweringAndTheNextRealCallRuns(string providerType, bool dsml)
         {
+            var reply = dsml ? TextualToolCallTests.DsmlReply : TextualToolCallTests.ProductionReply;
             var fixture = await CreateFixture();
             try
             {
-                var correction = TextualToolCall.Correction(
-                    TextualToolCall.Detect(TextualToolCallTests.ProductionReply, HarnessToolCatalog.All)!);
+                var correction = TextualToolCall.Correction(TextualToolCall.Detect(reply, HarnessToolCatalog.All)!);
                 var requests = new List<JsonElement>();
                 (string Status, TextualTurnRow[] Rows)? betweenTurns = null;
                 using var client = new HttpClient(new StubHandler(async request =>
@@ -107,7 +108,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     switch (requests.Count)
                     {
                         case 1:
-                            return Sse(HttpStatusCode.OK, TextStream(TextualToolCallTests.ProductionReply,
+                            return Sse(HttpStatusCode.OK, TextStream(reply,
                                 promptTokens: 10, completionTokens: 7, reasoningContent: TextualReasoning));
                         case 2:
                             // The reply and correction are durable before the next model call,
@@ -137,21 +138,22 @@ public sealed partial class RunWorkerPostgreSqlTests
                     [
                         new TextualTurnRow("user", 0, "Second user\n\n" + correction),
                         new TextualTurnRow("reasoning", 1, TextualReasoning),
-                        new TextualTurnRow("assistant", 2, TextualToolCallTests.ProductionReply)
+                        new TextualTurnRow("assistant", 2, reply)
                     ],
                     rowsBetween);
 
                 // The next request carries the reply as plain assistant text (no fabricated
                 // call) followed by the correction, which echoes no argument text.
                 var second = RequestMessages(requests[1]);
-                Assert.Equal(("assistant", TextualToolCallTests.ProductionReply),
+                Assert.Equal(("assistant", reply),
                     (second[^2].GetProperty("role").GetString(), second[^2].GetProperty("content").GetString()));
                 Assert.False(second[^2].TryGetProperty("tool_calls", out var fabricated)
                     && fabricated.ValueKind == JsonValueKind.Array);
                 Assert.Equal(("user", correction),
                     (second[^1].GetProperty("role").GetString(), second[^1].GetProperty("content").GetString()));
                 Assert.Contains("`exec`", correction, StringComparison.Ordinal);
-                Assert.Contains("a repeated <tool_call> opener", correction, StringComparison.Ordinal);
+                Assert.Equal(!dsml, correction.Contains("a repeated <tool_call> opener", StringComparison.Ordinal));
+                Assert.Equal(!dsml, correction.Contains("exactly one <tool_call> envelope", StringComparison.Ordinal));
                 Assert.Contains("executed nothing", correction, StringComparison.Ordinal);
                 Assert.DoesNotContain("grep", correction, StringComparison.Ordinal);
                 Assert.Equal(RequestMessages(requests[0]).Select(message => message.GetRawText()),
@@ -186,7 +188,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     && message.GetProperty("content").GetString() == "Second user\n\n" + correction);
                 Assert.True(start > 0);
                 var third = RequestMessages(requests[2]);
-                Assert.Equal(("assistant", TextualToolCallTests.ProductionReply),
+                Assert.Equal(("assistant", reply),
                     (replay[start + 1].GetProperty("role").GetString(), replay[start + 1].GetProperty("content").GetString()));
                 Assert.False(replay[start + 1].TryGetProperty("tool_calls", out var replayed)
                     && replayed.ValueKind == JsonValueKind.Array);
@@ -202,9 +204,12 @@ public sealed partial class RunWorkerPostgreSqlTests
             finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
         }
 
-        [PostgreSqlFact]
-        public async Task RepeatedTextualToolCallsFailTheRunAfterTwoCorrections()
+        [PostgreSqlTheory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task RepeatedTextualToolCallsFailTheRunAfterTwoCorrections(bool dsml)
         {
+            var reply = dsml ? TextualToolCallTests.DsmlReply : TextualToolCallTests.ProductionReply;
             var fixture = await CreateFixture();
             try
             {
@@ -213,7 +218,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 {
                     using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
                     requests.Add(body.RootElement.Clone());
-                    return Sse(HttpStatusCode.OK, TextStream(TextualToolCallTests.ProductionReply));
+                    return Sse(HttpStatusCode.OK, TextStream(reply));
                 }));
                 var (executor, metrics, label) = TextualCallProvider(ProviderTypes.TensorFold, client);
                 var workspace = Workspace(fixture);
@@ -224,7 +229,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label,
                     execRuntime: runtime));
 
-                var detection = TextualToolCall.Detect(TextualToolCallTests.ProductionReply, HarnessToolCatalog.All)!;
+                var detection = TextualToolCall.Detect(reply, HarnessToolCatalog.All)!;
                 Assert.Equal(TextualToolCall.ExhaustedMessage("TensorFold", detection), failure.Message);
                 Assert.Equal(failure.Message, RunWorker.FailureText(failure));
                 Assert.Equal(TextualToolCall.MaxCorrectionsPerRun + 1, requests.Count);
@@ -237,9 +242,9 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Equal(
                     [
                         new TextualTurnRow("user", 0, "Second user\n\n" + correction + "\n\n" + correction),
-                        new TextualTurnRow("assistant", 1, TextualToolCallTests.ProductionReply),
-                        new TextualTurnRow("assistant", 2, TextualToolCallTests.ProductionReply),
-                        new TextualTurnRow("assistant", 3, TextualToolCallTests.ProductionReply)
+                        new TextualTurnRow("assistant", 1, reply),
+                        new TextualTurnRow("assistant", 2, reply),
+                        new TextualTurnRow("assistant", 3, reply)
                     ],
                     await ReadRunOutputRowsAsync(fixture.ConnectionString, fixture.RunId));
                 Assert.Equal(2, (await ReadInputAppendsAsync(fixture.ConnectionString, fixture.RunId)).Length);
@@ -302,7 +307,10 @@ public sealed partial class RunWorkerPostgreSqlTests
             [
                 "<tool_call>\n<function=delete_everything>\n<parameter=path>\n/\n</parameter>\n</function>\n</tool_call>",
                 "The provider expects:\n<tool_call>\n<function=exec>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>",
-                "```xml\n<tool_call>\n<function=exec>\n</function>\n</tool_call>\n```"
+                "```xml\n<tool_call>\n<function=exec>\n</function>\n</tool_call>\n```",
+                "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"delete_everything\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+                "A call looks so:\n```\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"exec\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n```",
+                "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"exec\">\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>\nThat is how a call looks."
             ];
             foreach (var answer in answers)
             {

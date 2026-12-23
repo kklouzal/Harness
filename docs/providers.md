@@ -103,7 +103,7 @@ Every tool Harness defines stays within 640 tokens of tool advertisement: its na
 
 Some Gemma 4 fine-tunes write their reasoning markup as text: a wrong or empty channel name, an unclosed channel, or Qwen's `</think>`. A server that splits reasoning only on the exact text `<|channel>thought` then returns the raw markup as the reply, and a server that tokenizes message text with special-token parsing turns literal control-token text in later requests back into real control tokens. Harness works around both at the llama.cpp and vLLM boundary ([`ReasoningMarkup.cs`](../src/Harness.Server/ReasoningMarkup.cs)). Every rule acts only on these exact signatures, so clean provider output and a server that later fixes its own parsing or escaping see no change. TensorFold handles both itself ([its contract](#tensorfold)), and native Codex and Claude Code never pass through this boundary.
 
-The signatures are Gemma's channel, turn and think tokens: `<|channel>`, `<channel|>`, `<|turn>`, `<turn|>` and `<|think|>`. Gemma's tool-call tokens (`<|tool_call>`, `<|tool>`, `<|tool_response>`, `<|"|>` and their closers) are left alone: they bracket call payloads, and removing them would turn a call the server failed to parse into garbled prose. Harness's own [textual tool-call detection](development.md#tool-calls-returned-as-text) reads Qwen/JSON `<tool_call>` envelopes, which none of these rules touch.
+The signatures are Gemma's channel, turn and think tokens: `<|channel>`, `<channel|>`, `<|turn>`, `<turn|>` and `<|think|>`. Gemma's tool-call tokens (`<|tool_call>`, `<|tool>`, `<|tool_response>`, `<|"|>` and their closers) are left alone: they bracket call payloads, and removing them would turn a call the server failed to parse into garbled prose. Harness's own [textual tool-call detection](development.md#tool-calls-returned-as-text) reads Qwen/JSON `<tool_call>` envelopes and DeepSeek's `<｜DSML｜ calls>` blocks, which none of these rules touch.
 
 **Provider output.** The stream parser normalizes content as it arrives, so the live stream, the stored reply and reasoning, partial output after a failure, channel delivery (which projects the stored rows) and textual tool-call detection all see the same text. Plain non-streaming replies (summaries and other maintenance text) get the same rules; JSON-schema replies are data and are never rewritten.
 
@@ -308,8 +308,12 @@ TensorFold parses tool calls from the model's text and keeps an envelope it cann
 naming an unoffered tool, as ordinary content with finish reason stop. Its `<tool_call>` block
 match is non-greedy, so a repeated opener (`<tool_call>\n<tool_call>\n<function=exec>…`, seen
 in production with Qwen3.8 Flash on 2026-10-10) leaves a payload that no longer starts with
-`<function=` and the whole call arrives as text. Harness does not execute such text; it applies
-the bounded correction in [tool calls returned as text](development.md#tool-calls-returned-as-text).
+`<function=` and the whole call arrives as text. DeepSeek's DSML blocks can arrive the same way:
+when the block is malformed or names an unoffered tool, or when an unclosed quote, backtick or code
+fence in the prose before it makes the call look quoted. Harness does not execute such text; it applies
+the bounded correction in [tool calls returned as text](development.md#tool-calls-returned-as-text),
+which covers both formats but, like TensorFold, does not count a call to an unoffered tool: that reply
+stays an ordinary answer.
 
 Optional statistics with explicit provenance are kept separate from native fields:
 

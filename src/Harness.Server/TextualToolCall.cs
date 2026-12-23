@@ -15,6 +15,11 @@ using System.Text.Json;
 // openers/closers and a missing final closer are tolerated. Prose, code fences,
 // any other text or an unknown name leave the reply an ordinary answer.
 //
+// DeepSeek's DSML block (DsmlToolCallBlock) is recognized as well, under the same
+// rule for names. Prose may come before it, because an unclosed quote, backtick or
+// code fence in that prose is a known reason for a server to leave a real call as
+// text; a block that anything follows, such as a closing fence, stays an answer.
+//
 // A detected call is never executed. Assistant text can echo tool-call markup from
 // untrusted web or tool content, so executing it would add a second, unvalidated
 // instruction channel beside the provider's structured tool calls. The run worker
@@ -26,6 +31,7 @@ internal static class TextualToolCall
     internal const string RepeatedOpener = "a repeated <tool_call> opener";
     internal const string RepeatedCloser = "a repeated </tool_call> closer";
     internal const string MissingCloser = "a missing </tool_call> closer";
+    internal const string MissingDsmlCloser = "a missing closing DSML calls tag";
 
     private const string Opener = "<tool_call>";
     private const string Closer = "</tool_call>";
@@ -36,13 +42,33 @@ internal static class TextualToolCall
 
     // ToolNames are canonical advertised names (never model text), in first-seen
     // order without duplicates; Defects are the fixed structural descriptions above.
-    internal sealed record Detection(int EnvelopeCount, IReadOnlyList<string> ToolNames, IReadOnlyList<string> Defects);
+    // EnvelopeCount is the number of calls: a DSML block has one per invoke.
+    internal sealed record Detection(int EnvelopeCount, IReadOnlyList<string> ToolNames, IReadOnlyList<string> Defects,
+        bool Dsml = false);
 
     internal static Detection? Detect(string? content, IReadOnlyList<HarnessToolDefinition> advertised)
     {
         ArgumentNullException.ThrowIfNull(advertised);
         if (string.IsNullOrWhiteSpace(content)) return null;
         var text = content.AsSpan().Trim();
+        return DetectEnvelopes(text, advertised) ?? DetectDsml(text, advertised);
+    }
+
+    private static Detection? DetectDsml(ReadOnlySpan<char> text, IReadOnlyList<HarnessToolDefinition> advertised)
+    {
+        if (DsmlToolCallBlock.Read(text) is not { } block) return null;
+        var names = new List<string>();
+        foreach (var name in block.ToolNames)
+        {
+            // The one place that holds DSML to advertised names, as every envelope is.
+            if (AdvertisedName(name, advertised) is not { } canonical) return null;
+            AddOnce(names, canonical);
+        }
+        return new(block.ToolNames.Count, names, block.MissingCloser ? [MissingDsmlCloser] : [], Dsml: true);
+    }
+
+    private static Detection? DetectEnvelopes(ReadOnlySpan<char> text, IReadOnlyList<HarnessToolDefinition> advertised)
+    {
         var position = 0;
         var envelopes = 0;
         var names = new List<string>();
@@ -72,15 +98,17 @@ internal static class TextualToolCall
     // The model-facing notice. It names the tool(s) and the recognized defect but
     // never echoes arguments, which may carry untrusted or bulky text. The wording
     // is position-independent: live it follows the reply, while durable replay
-    // carries it with the run's input (see RunWorker.PersistTextualToolCallTurnAsync).
+    // carries it with the run's input (see RunWorker.PersistNonterminalReplyAsync).
+    // Only a model that writes <tool_call> envelopes is told how many to write.
     internal static string Correction(Detection detection)
     {
         ArgumentNullException.ThrowIfNull(detection);
         return "[Harness runtime correction] An assistant reply in this turn contained " + Calls(detection) +
                " written as plain text " + DefectClause(detection) +
                ". It was not delivered as a structured tool call, so Harness executed nothing from it. " +
-               "To run a tool, call it again through the tool interface with exactly one <tool_call> envelope " +
-               "per call (one opener and one closer); otherwise answer normally.";
+               "To run a tool, call it again through the tool interface" +
+               (detection.Dsml ? "" : " with exactly one <tool_call> envelope per call (one opener and one closer)") +
+               "; otherwise answer normally.";
     }
 
     // The run failure after MaxCorrectionsPerRun corrections. User-facing and bounded.
@@ -88,8 +116,9 @@ internal static class TextualToolCall
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(providerLabel);
         ArgumentNullException.ThrowIfNull(detection);
+        var latest = detection.Defects.Count == 0 ? "" : $" (latest {DefectClause(detection)})";
         return $"{providerLabel} returned {Calls(detection)} as plain text instead of a structured tool call " +
-               $"{MaxCorrectionsPerRun + 1} times in this run (latest {DefectClause(detection)}). Harness executed " +
+               $"{MaxCorrectionsPerRun + 1} times in this run{latest}. Harness executed " +
                "none of them and stopped after the correction limit. Check the provider's tool-call parser and " +
                "chat template for this model, then continue the conversation.";
     }

@@ -75,7 +75,7 @@ internal static class RunStepLimit
 
     internal static string TextualToolCallFailure(string providerLabel, int limit) =>
         $"{providerLabel} reached this agent's step limit of {limit} provider {(limit == 1 ? "call" : "calls")}; " +
-        "its final reply was tool-call markup returned as text, which did not run. Send a new message to continue.";
+        "its final reply contained tool-call markup returned as text, which did not run. Send a new message to continue.";
 }
 
 // A scheduled (cron) run's maximum duration, as a final reply rather than a silent cancellation. The scheduler cancels a run at
@@ -118,6 +118,6 @@ internal static class ScheduledRunTimeLimit
         $"{string.Join(", ", toolNames.Distinct(StringComparer.Ordinal).Select(name => $"`{name}`"))}, which did not run.";
 
     internal static string TextualToolCallFailure(string providerLabel, int maxRunSeconds) =>
-        $"{providerLabel} reached the end of this scheduled run's {Minutes(maxRunSeconds)} limit; its final reply was " +
+        $"{providerLabel} reached the end of this scheduled run's {Minutes(maxRunSeconds)} limit; its final reply contained " +
         "tool-call markup returned as text, which did not run.";
 }
