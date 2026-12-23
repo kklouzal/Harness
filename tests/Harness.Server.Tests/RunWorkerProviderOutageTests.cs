@@ -174,7 +174,7 @@ public sealed partial class RunWorkerPostgreSqlTests
     public sealed class RunWorkerProviderOutageCases
     {
         [PostgreSqlFact]
-        public async Task PressureNoticeIsSentOnTheNextDeferredRequestAndDoesNotEnterReplay()
+        public async Task PressureNoticeIsSentFromTheNextDeferredRequestOnAndIsNoPartOfTheStoredResult()
         {
             var fixture = await CreateFixture();
             try
@@ -205,7 +205,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.DoesNotContain("harness_execution_pressure", bodies[0], StringComparison.Ordinal);
                 Assert.Contains("harness_execution_pressure", bodies[1], StringComparison.Ordinal);
                 Assert.Contains("CPU quota throttled 65%", bodies[1], StringComparison.Ordinal);
-                Assert.DoesNotContain("harness_execution_pressure", bodies[2], StringComparison.Ordinal);
+                Assert.Equal(2, bodies[2].Split("harness_execution_pressure").Length);
+                AssertEachStartsWithTheOneBefore(bodies);
                 Assert.Equal(0, owners.AcquireAttempts);
                 await using var connection = new NpgsqlConnection(fixture.ConnectionString);
                 await connection.OpenAsync();

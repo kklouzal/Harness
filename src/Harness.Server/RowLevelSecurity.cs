@@ -51,6 +51,7 @@ internal static class RowLevelSecurity
         ("project_instruction_deliveries", "scope_id", "execution_scopes", "id"),
         ("project_instruction_frames", "scope_id", "execution_scopes", "id"),
         ("runtime_status_frames", "scope_id", "execution_scopes", "id"),
+        ("tool_result_notes", "scope_id", "execution_scopes", "id"),
         ("skill_context_deliveries", "scope_id", "execution_scopes", "id"),
         ("skill_learning_jobs", "scope_id", "execution_scopes", "id"),
         ("skill_learning_scopes", "scope_id", "execution_scopes", "id"),

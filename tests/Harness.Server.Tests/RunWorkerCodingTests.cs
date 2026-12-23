@@ -97,10 +97,10 @@ public sealed partial class RunWorkerPostgreSqlTests
     /// <summary>One of RunWorkerPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
     public sealed class RunWorkerCodingCases
     {
-        // The lead's role is in the prompt, its rule in the turn's status, and after a long stretch of its own calls one request
-        // carries the reminder, which is not stored (CodingLead).
+        // The lead's role is in the prompt, its rule in the turn's status, and after a long stretch of its own calls a tool result
+        // carries the reminder from then on, which is no part of the stored result (CodingLead).
         [PostgreSqlFact]
-        public async Task ALeadThatWorksAloneIsRemindedOnOneRequestOnly()
+        public async Task ALeadThatWorksAloneIsRemindedOnceAndTheReminderStays()
         {
             Assert.SkipWhen(!OperatingSystem.IsLinux() || !File.Exists(ExecSandbox.GitExecutable), "Sandboxed git needs Linux Landlock and /usr/bin/git.");
             var fixture = await CreateFixture();
@@ -132,8 +132,9 @@ public sealed partial class RunWorkerPostgreSqlTests
                     Assert.Contains(CodingLead.RoleWithLedger.ReplaceLineEndings("\n"), messages[0], StringComparison.Ordinal);
                     Assert.Contains(messages, content => content.Contains(CodingLead.TurnRule, StringComparison.Ordinal));
                 }
-                Assert.Equal([false, false, true, false], bodies.Select(body => body.Contains(CodingLead.ReminderKey, StringComparison.Ordinal)));
-                Assert.Contains($"You have made {CodingLeadReminder.FirstAfter} tool calls with no subagent at work.", bodies[2], StringComparison.Ordinal);
+                Assert.Equal([1, 1, 2, 2], bodies.Select(body => body.Split(CodingLead.ReminderKey).Length));
+                Assert.Contains($"you had made {CodingLeadReminder.FirstAfter} tool calls with no subagent at work.", bodies[2], StringComparison.Ordinal);
+                AssertEachStartsWithTheOneBefore(bodies);
                 Assert.DoesNotContain(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId),
                     tool => tool.ProviderResultContent?.Contains(CodingLead.ReminderKey, StringComparison.Ordinal) == true);
             }

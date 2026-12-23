@@ -18,10 +18,12 @@ using Npgsql;
 // Active memory notes (ActiveMemoryService) are per message, not per window: a note renders before its own input (or
 // inside it, at a steering append's offset) whenever that message renders verbatim, across provider and effort switches,
 // and always innermost, so every other frame wraps it the same way on every rebuild.
-internal enum RuntimeFrameKind { Status, ProjectInstructions, Coding, ProjectDiagnostics, Nodes, SshHosts, ActiveMemory }
+//
+// A tool result note (ToolResultNotes) is the one frame at a tool result, not at a run's input: its anchor is the tool execution.
+internal enum RuntimeFrameKind { Status, ProjectInstructions, Coding, ProjectDiagnostics, Nodes, SshHosts, ActiveMemory, ToolResultNote }
 
 internal sealed record RuntimeStatusFrame(Guid AnchorMessageId, bool SystemRole, string Content,
-    RuntimeFrameKind Kind = RuntimeFrameKind.Status, string? SourceSha256 = null, int Offset = 0);
+    RuntimeFrameKind Kind = RuntimeFrameKind.Status, string? SourceSha256 = null, int Offset = 0, Guid? RunId = null);
 
 internal static class RuntimeStatusFrames
 {
@@ -49,32 +51,35 @@ internal static class RuntimeStatusFrames
             AND anchor.run_id=f.run_id AND anchor.run_sequence=0 AND anchor.role='user'
         """;
 
-    // Every frame table as one relation: scope_id, window_key (NULL for a note, which has no window), the six Read columns,
-    // created_at.
-    // source_sha256 is each frame's state key: the instruction file state, a coding frame's mode, or
-    // the project-diagnostics summary key.
+    // Every frame table as one relation: scope_id, window_key (NULL for a memory note, which has no window), the seven Read
+    // columns, created_at.
+    // source_sha256 is each frame's state key: the instruction file state, a coding frame's mode,
+    // the project-diagnostics summary key, or a tool result note's kind.
     internal const string FrameUnionSql = $"""
         SELECT f.scope_id,f.window_key,f.anchor_message_id,f.system_role,f.content,0 AS kind,
-            NULL::text AS source_sha256,0 AS input_offset,f.created_at
+            NULL::text AS source_sha256,0 AS input_offset,f.run_id,f.created_at
         FROM runtime_status_frames f {RenderableJoin}
         UNION ALL
-        SELECT f.scope_id,f.window_key,f.anchor_message_id,false,f.content,1,f.source_sha256,0,f.created_at
+        SELECT f.scope_id,f.window_key,f.anchor_message_id,false,f.content,1,f.source_sha256,0,f.run_id,f.created_at
         FROM project_instruction_frames f {RenderableJoin}
         UNION ALL
-        SELECT f.scope_id,f.window_key,f.anchor_message_id,false,f.content,2,f.mode,0,f.created_at
+        SELECT f.scope_id,f.window_key,f.anchor_message_id,false,f.content,2,f.mode,0,f.run_id,f.created_at
         FROM coding_frames f {RenderableJoin}
         UNION ALL
-        SELECT f.scope_id,f.window_key,f.anchor_message_id,false,f.content,3,f.summary_key,0,f.created_at
+        SELECT f.scope_id,f.window_key,f.anchor_message_id,false,f.content,3,f.summary_key,0,f.run_id,f.created_at
         FROM project_diagnostic_frames f {RenderableJoin}
         UNION ALL
-        SELECT f.scope_id,f.window_key,f.anchor_message_id,false,f.content,4,f.state_key,0,f.created_at
+        SELECT f.scope_id,f.window_key,f.anchor_message_id,false,f.content,4,f.state_key,0,f.run_id,f.created_at
         FROM node_frames f {RenderableJoin}
         UNION ALL
-        SELECT f.scope_id,f.window_key,f.anchor_message_id,false,f.content,5,f.state_key,0,f.created_at
+        SELECT f.scope_id,f.window_key,f.anchor_message_id,false,f.content,5,f.state_key,0,f.run_id,f.created_at
         FROM ssh_frames f {RenderableJoin}
         UNION ALL
-        SELECT f.scope_id,NULL::text,f.anchor_message_id,false,f.content,6,NULL::text,f.input_offset,f.created_at
+        SELECT f.scope_id,NULL::text,f.anchor_message_id,false,f.content,6,NULL::text,f.input_offset,f.run_id,f.created_at
         FROM active_memory_notes f {RenderableJoin} WHERE f.content IS NOT NULL
+        UNION ALL
+        SELECT f.scope_id,f.window_key,f.tool_execution_id,false,f.content,7,f.kind,0,f.run_id,f.created_at
+        FROM tool_result_notes f
         """;
 
     internal static RuntimeStatusFrame Read(NpgsqlDataReader reader, int offset) =>
@@ -88,15 +93,16 @@ internal static class RuntimeStatusFrames
                 4 => RuntimeFrameKind.Nodes,
                 5 => RuntimeFrameKind.SshHosts,
                 6 => RuntimeFrameKind.ActiveMemory,
+                7 => RuntimeFrameKind.ToolResultNote,
                 _ => throw new InvalidOperationException("Runtime frame kind is unknown.")
             },
-            reader.IsDBNull(offset + 4) ? null : reader.GetString(offset + 4), reader.GetInt32(offset + 5));
+            reader.IsDBNull(offset + 4) ? null : reader.GetString(offset + 4), reader.GetInt32(offset + 5), reader.GetGuid(offset + 6));
 
     internal static async Task<IReadOnlyList<RuntimeStatusFrame>> LoadAsync(NpgsqlConnection connection,
         NpgsqlTransaction? transaction, Guid scopeId, string windowKey, CancellationToken cancellationToken)
     {
         await using var command = new NpgsqlCommand($"""
-            SELECT f.anchor_message_id,f.system_role,f.content,f.kind,f.source_sha256,f.input_offset
+            SELECT f.anchor_message_id,f.system_role,f.content,f.kind,f.source_sha256,f.input_offset,f.run_id
             FROM ({FrameUnionSql}) f
             WHERE f.scope_id=@scope AND (f.window_key=@window OR f.window_key IS NULL)
             ORDER BY f.created_at,f.anchor_message_id,f.kind;
@@ -121,6 +127,8 @@ internal static class RuntimeStatusFrames
         if (frames.Count == 0) return messages.ToList();
         var byAnchor = frames.Where(frame => frame.Kind == RuntimeFrameKind.Status)
             .ToDictionary(frame => frame.AnchorMessageId);
+        var toolNotes = frames.Where(frame => frame.Kind == RuntimeFrameKind.ToolResultNote)
+            .ToDictionary(frame => frame.AnchorMessageId);
         var result = new List<HarnessMessage>(messages.Count + frames.Count);
         foreach (var message in ProjectInstructionsOnly(messages, frames))
         {
@@ -133,6 +141,12 @@ internal static class RuntimeStatusFrames
                     continue;
                 }
                 result.Add(HarnessMessage.PersistedRuntimeStatus(frame.Content));
+            }
+            else if (message.Kind == HarnessMessageKind.ToolResult && message.SourceMessageId is { } tool
+                && toolNotes.TryGetValue(tool, out var note))
+            {
+                result.Add(message.WithContent(ToolResultNotes.Render(message.Content!, ToolResultNotes.KindOf(note), note.Content)));
+                continue;
             }
             result.Add(message);
         }

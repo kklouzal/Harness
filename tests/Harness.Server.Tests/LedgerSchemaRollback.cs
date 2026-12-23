@@ -1,11 +1,11 @@
 namespace Harness.Server.Tests;
 
-// Takes away what schema 59 added for the task ledger and restores what it removed with the goal ledger, as schema 58 had it, so every older restore chain starts from the
+// After schema 60's step: takes away what schema 59 added for the task ledger and restores what it removed with the goal ledger, as schema 58 had it, so every older restore chain starts from the
 // catalog an existing installation has. Function bodies are schema 58's own, including the wake predicates that older
 // restores edit by their text.
 public static class LedgerSchemaRollback
 {
-    internal const string RestoreSchemaFiftyEightSql = """
+    internal const string RestoreSchemaFiftyEightSql = ToolResultNotesSchemaRollback.RestoreSchemaFiftyNineSql + """
         DO $restore58$ BEGIN
             IF (SELECT version FROM harness_schema_version) <> 59 THEN RETURN; END IF;
             DROP TABLE task_ledger_revisions;
