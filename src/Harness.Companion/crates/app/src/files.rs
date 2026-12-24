@@ -152,7 +152,8 @@ pub fn list(params: &ListParams, deadline: Instant, cancel: &CancelToken) -> Res
     let mut entries = Vec::new();
     let mut budget = REPLY_BUDGET_BYTES;
     let mut truncated = false;
-    for entry in walker {
+    let mut walker = walker.into_iter();
+    while let Some(entry) = walker.next() {
         if cancel.is_cancelled() {
             return Err(CallError::new(codes::CANCELLED, "Listing cancelled."));
         }
@@ -169,6 +170,11 @@ pub fn list(params: &ListParams, deadline: Instant, cancel: &CancelToken) -> Res
                 continue;
             }
         };
+        // Git's own files come first by name and would fill the answer before the project's. They are listed when `path` is
+        // that directory or one in it.
+        if params.recursive == Some(true) && entry.file_type().is_dir() && entry.file_name() == ".git" {
+            walker.skip_current_dir();
+        }
         let text = entry.path().display().to_string();
         let cost = text.len() + 48;
         if entries.len() >= max as usize || cost > budget {
@@ -663,6 +669,25 @@ mod tests {
         std::fs::write(&temp, b"other").unwrap();
         assert_eq!(rename_new(&temp, &target).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_recursive_list_names_a_git_directory_without_entering_it() {
+        let dir = dir();
+        std::fs::create_dir_all(dir.join("project/.git/objects")).unwrap();
+        for name in 0..3000 {
+            std::fs::write(dir.join(format!("project/.git/objects/{name}")), "x").unwrap();
+        }
+        std::fs::write(dir.join("project/main.rs"), "x").unwrap();
+        let listed = |path: PathBuf| list(&ListParams { path: path.display().to_string(), max_entries: None, recursive: Some(true) }, deadline(), &CancelToken::default()).unwrap();
+        let project = listed(dir.clone());
+        assert_eq!(
+            project.entries.iter().map(|entry| Path::new(&entry.path).strip_prefix(&dir).unwrap().to_str().unwrap()).collect::<Vec<_>>(),
+            ["project", "project/.git", "project/main.rs"]
+        );
+        assert!(!project.truncated);
+        assert!(listed(dir.join("project/.git")).entries.len() > 100, "asked for by its own path");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

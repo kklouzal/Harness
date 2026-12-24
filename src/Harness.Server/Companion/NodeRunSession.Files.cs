@@ -186,26 +186,23 @@ internal sealed partial class NodeRunSession
         var separators = new[] { '/', '\\' };
         var prefix = devicePath.TrimEnd(separators).Length + 1;
         var entries = new List<FileTools.ListFileEntry>();
-        var repositories = new HashSet<string>(StringComparer.Ordinal);
+        var closed = 0;
         var truncated = result.Truncated;
         foreach (var entry in result.Entries)
         {
             var relative = entry.Path.Length > prefix ? entry.Path[prefix..] : entry.Path;
             var segments = relative.Split(separators);
             if (!arguments.IncludeHidden && segments.Any(segment => segment.StartsWith('.'))) continue;
-            // As on Harness: a .git directory is listed, and its contents only when it is the path itself.
-            var git = Array.IndexOf(segments, ".git");
-            if (git >= 0 && git < segments.Length - 1)
-            {
-                repositories.Add(string.Join('/', segments[..git]));
-                continue;
-            }
+            // As on Harness: a .git directory is listed, and its contents only when it is the path itself. An older companion
+            // sends them.
+            if (segments[..^1].Contains(".git")) continue;
+            if (arguments.Recursive && entry.Kind == "directory" && segments[^1] == ".git") closed++;
             if (arguments.Glob is { } glob && !FileSystemName.MatchesSimpleExpression(glob, relative.Replace('\\', '/'), ignoreCase: false)) continue;
             if (entries.Count == arguments.Limit) { truncated = true; break; }
             entries.Add(new(entry.Path, entry.Kind, entry.Kind == "file" ? entry.Size : null));
         }
         var receipt = new FileTools.ListFileResult("success", truncated ? "truncated" : "ok", devicePath, entries, truncated, arguments.Limit, result.Entries.Count, 0, null,
-            FileTools.RuntimeContentsNote(repositories.Count));
+            FileTools.RuntimeContentsNote(closed));
         return Render(FileTools.ProviderContent(receipt), target, true, null);
     }
 

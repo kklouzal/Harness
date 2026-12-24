@@ -202,6 +202,7 @@ String values the schema leaves open, as the companion produces or accepts them:
 | `Action.method` | `auto`, `type`, `paste` (default `auto`) |
 | `hello.capabilities` | `process`, `pty`, `file`, `artifact`, plus `desktop` and `recording` when a backend opened |
 
+`file.list` with `recursive` names each `.git` directory below `path` and does not enter it.
 `file.read` returns at most 128 KiB per call, and its `sha256` covers the whole file, empty above
 64 MiB. `file.write` carries at most 180 KiB of raw data per call; larger files use
 `artifact.write_begin`, binary chunks, then `artifact.write_end`. `artifact.read` is one range of at
