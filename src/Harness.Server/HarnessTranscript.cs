@@ -635,19 +635,22 @@ internal sealed record HarnessDurableMessage(
 
     // Shared by foreground context, context estimates and conversation compaction.
     // omittedColumn names the loader's CompactedHistoryPayload flag column.
-    internal static HarnessDurableMessage Read(DbDataReader reader, int? omittedColumn = null) =>
-        omittedColumn is int column && reader.GetBoolean(column)
-            ? new(reader.GetGuid(0),
+    internal static HarnessDurableMessage Read(DbDataReader reader, int? omittedColumn = null)
+    {
+        if (omittedColumn is int column && reader.GetBoolean(column))
+            return new(reader.GetGuid(0),
                 reader.IsDBNull(1) ? null : reader.GetGuid(1),
                 reader.IsDBNull(2) ? null : reader.GetInt32(2),
                 reader.GetString(3), "", reader.GetDateTime(5))
-            { PayloadOmitted = true }
-            : new(reader.GetGuid(0),
-                reader.IsDBNull(1) ? null : reader.GetGuid(1),
-                reader.IsDBNull(2) ? null : reader.GetInt32(2),
-                reader.GetString(3), reader.GetString(4), reader.GetDateTime(5),
-                reader.IsDBNull(6) ? null : reader.GetString(6), HarnessReasoningReference.Read(reader, 7))
-            { Delivered = DeliveredInput.Read(reader.IsDBNull(8) ? null : reader.GetString(8), reader.GetString(4)) };
+            { PayloadOmitted = true };
+        var content = reader.GetString(4); // Once: each call decodes the whole text again.
+        return new(reader.GetGuid(0),
+            reader.IsDBNull(1) ? null : reader.GetGuid(1),
+            reader.IsDBNull(2) ? null : reader.GetInt32(2),
+            reader.GetString(3), content, reader.GetDateTime(5),
+            reader.IsDBNull(6) ? null : reader.GetString(6), HarnessReasoningReference.Read(reader, 7))
+        { Delivered = DeliveredInput.Read(reader.IsDBNull(8) ? null : reader.GetString(8), content) };
+    }
 }
 
 internal sealed record HarnessDurableToolExecution(
