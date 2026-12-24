@@ -14,10 +14,19 @@ function sourceReason({ changedFiles, mentioned, otherConversations }: ProjectSo
   ].filter(Boolean).join(' · ')
 }
 
-/** The files, and which one folder may become the project's root: the only chosen entry, when it is a folder. */
-function chosen(paths: string[], sources: ProjectSources, asRoot: boolean): Pick<ProjectDraft, 'conversationPaths' | 'conversationRoot'> {
-  const only = paths.length === 1 ? sources.entries.find(entry => entry.path === paths[0]) : undefined
-  return { conversationPaths: paths, conversationRoot: asRoot && only?.kind === 'directory' ? only.path : null }
+/** Whether a path became the project's root by the user's choice; without one a listed folder does. */
+type RootChoices = Record<string, boolean>
+
+/** The only chosen entry, which may become the project's root unless it is a file. A typed path may be either: the server knows. */
+function rootCandidate(paths: string[], sources: ProjectSources): { path: string; listed: boolean } | null {
+  if (paths.length !== 1) return null
+  const listed = sources.entries.find(entry => entry.path === paths[0])
+  return listed?.kind === 'file' ? null : { path: paths[0]!, listed: listed !== undefined }
+}
+
+function chosen(paths: string[], sources: ProjectSources, roots: RootChoices): Pick<ProjectDraft, 'conversationPaths' | 'conversationRoot'> {
+  const only = rootCandidate(paths, sources)
+  return { conversationPaths: paths, conversationRoot: only && (roots[only.path] ?? only.listed) ? only.path : null }
 }
 
 /**
@@ -33,7 +42,7 @@ export function ConversationProjectSource({ agents, draft, set, sources, setSour
   setSources: (sources: Loadable<ProjectSources> | null) => void
 }) {
   const [conversations, setConversations] = useState<Loadable<Conversation[]>>({ status: 'loading' })
-  const [asRoot, setAsRoot] = useState(true)
+  const [roots, setRoots] = useState<RootChoices>({})
   const [added, setAdded] = useState<string[]>([])
   const [typed, setTyped] = useState('')
   const [typedError, setTypedError] = useState<string | null>(null)
@@ -65,8 +74,8 @@ export function ConversationProjectSource({ agents, draft, set, sources, setSour
       const read = decodeProjectSources(value, conversationId)
       if (abort.signal.aborted) return
       setSources({ status: 'loaded', value: read })
-      set(chosen(read.entries.filter(entry => entry.suggested).map(entry => entry.path), read, true))
-      setAsRoot(true)
+      setRoots({})
+      set(chosen(read.entries.filter(entry => entry.suggested).map(entry => entry.path), read, {}))
     }).catch(failure => {
       if (!abort.signal.aborted) setSources({ status: 'failed', error: failureText(failure, 'The agent’s files could not be read.') })
     })
@@ -84,7 +93,7 @@ export function ConversationProjectSource({ agents, draft, set, sources, setSour
       ...(draft.name === '' || draft.name === previous?.slice(0, 100) ? { name: title.slice(0, 100) } : {}) })
   }
   const files = sources?.status === 'loaded' ? sources.value : null
-  const choose = (paths: string[], root = asRoot) => { if (files) set(chosen(paths, files, root)) }
+  const choose = (paths: string[], choices = roots) => { if (files) set(chosen(paths, files, choices)) }
   const toggle = (path: string, on: boolean) =>
     choose(on ? [...draft.conversationPaths, path] : draft.conversationPaths.filter(item => item !== path))
   const add = () => {
@@ -104,8 +113,12 @@ export function ConversationProjectSource({ agents, draft, set, sources, setSour
     </label></li>
   const suggested = files?.entries.filter(entry => entry.suggested) ?? []
   const others = files?.entries.filter(entry => !entry.suggested) ?? []
-  const only = files && draft.conversationPaths.length === 1
-    ? files.entries.find(entry => entry.path === draft.conversationPaths[0] && entry.kind === 'directory') : undefined
+  const only = files && rootCandidate(draft.conversationPaths, files)?.path
+  const chooseRoot = (path: string, on: boolean) => {
+    const choices = { ...roots, [path]: on }
+    setRoots(choices)
+    choose(draft.conversationPaths, choices)
+  }
 
   return <>
     <div className="dialog-grid">
@@ -147,9 +160,9 @@ export function ConversationProjectSource({ agents, draft, set, sources, setSour
       </div>
       {typedError && <p className="error" id={errorId} role="alert">{typedError}</p>}
       {only && <label className="checkbox-label dialog-checkbox">
-        <input checked={asRoot} onChange={event => { setAsRoot(event.target.checked); choose(draft.conversationPaths, event.target.checked) }} type="checkbox" />
-        <span><strong>Make <code>{only.path}/</code> the project’s root folder</strong>
-          <small>Off: the project contains the folder <code>{only.path}/</code>, as the workspace does.</small></span>
+        <input checked={draft.conversationRoot === only} onChange={event => chooseRoot(only, event.target.checked)} type="checkbox" />
+        <span><strong>Make <code>{only}/</code> the project’s root folder</strong>
+          <small>Off: the project contains <code>{only}</code> at that path, as the workspace does.</small></span>
       </label>}
       <small>Runtime, dependency and cache folders are never copied. Files your <code>.gitignore</code> ignores and files over 5 MiB are not part of the
         first commit.</small>

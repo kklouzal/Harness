@@ -29,8 +29,12 @@ public sealed class ProjectFromConversationTests
         Guid second = Guid.NewGuid(), third = Guid.NewGuid();
         var names = new Dictionary<string, Kind>
         {
-            ["projects"] = Kind.Directory, ["app"] = Kind.Directory, ["mixed"] = Kind.Directory, ["read.md"] = Kind.RegularFile,
-            ["theirs.md"] = Kind.RegularFile, ["pipe"] = Kind.Other
+            ["projects"] = Kind.Directory,
+            ["app"] = Kind.Directory,
+            ["mixed"] = Kind.Directory,
+            ["read.md"] = Kind.RegularFile,
+            ["theirs.md"] = Kind.RegularFile,
+            ["pipe"] = Kind.Other
         };
         var evidence = new Evidence(
             new HashSet<string> { "projects/web/site/a.html", "projects/web/site/css/b.css", "app/src/main.c", "mixed/a/x", "mixed/b/y", "deleted/z" },
@@ -44,6 +48,47 @@ public sealed class ProjectFromConversationTests
             "projects directory 0 2 False", "theirs.md file 0 1 False"], Entries(_ => true));
         // A folder that is gone since is not proposed; the one above it is.
         Assert.Contains("projects/web directory 2 1 True", Entries(path => path != "projects/web/site"));
+    }
+
+    // Harness writes it into every agent workspace, so only a change makes it this conversation's.
+    [Fact]
+    public void TheRootGitignoreIsProposedOnlyWhenTheConversationChangedIt()
+    {
+        var names = new Dictionary<string, Kind> { [".gitignore"] = Kind.RegularFile };
+        bool Suggested(params string[] changed) =>
+            Assert.Single(Propose(names, new Evidence(changed.ToHashSet(), new HashSet<string> { ".gitignore" }, []), _ => false)).Suggested;
+        Assert.False(Suggested());
+        Assert.True(Suggested(".gitignore"));
+    }
+
+    [Fact]
+    public void AChosenPathInsideWhatACopySkipsIsSkippedToo()
+    {
+        var root = Directory.CreateTempSubdirectory("harness-copy-paths-").FullName;
+        try
+        {
+            var agent = Guid.NewGuid();
+            var (workspace, project) = (Path.Combine(root, agent.ToString("D")), Path.Combine(root, "project"));
+            string[] kept = ["app/main.c", "vendor/node_modules/dep/index.js"];
+            string[] skipped = [".git/config", "app/.git/config", ".tools/bin/x", "inbox/a/b.txt", ".harness/exec-output/a/stdout.log",
+                ".harness/mcp-output/a/result.json", ".harness/device-output/a/screen.png", "node_modules/dep/index.js"];
+            foreach (var path in kept.Concat(skipped).Append("vendor/.gitignore"))
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(workspace, path))!);
+                File.WriteAllText(Path.Combine(workspace, path), path == "vendor/.gitignore" ? "!node_modules/\n" : path);
+            }
+            Directory.CreateDirectory(project);
+            File.WriteAllText(Path.Combine(project, ".git"), "gitdir: elsewhere\n"); // As in a worktree.
+
+            var result = ProjectImport.CopyPaths(root, agent, ProjectImport.NormalizeSourcePaths([.. kept, .. skipped])!, project,
+                TestContext.Current.CancellationToken);
+
+            Assert.Equal((2, 6, 2), (result.Files, result.SkippedRuntime, result.SkippedRepositories));
+            Assert.Equal(kept.Append(".git").Order(), Directory.EnumerateFiles(project, "*", SearchOption.AllDirectories)
+                .Select(file => Path.GetRelativePath(project, file)).Order());
+            Assert.Equal("gitdir: elsewhere\n", File.ReadAllText(Path.Combine(project, ".git")));
+        }
+        finally { Directory.Delete(root, recursive: true); }
     }
 
     [Fact]

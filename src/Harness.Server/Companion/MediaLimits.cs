@@ -112,8 +112,10 @@ internal static class MediaStorage
     internal const string TransfersDirectory = "transfers";
     internal const string InputFile = "input";
 
+    // In the conversation's root, unlike the rest here.
+    internal const string DeviceOutputs = ".harness/device-output";
     internal static string DeviceOutputPath(Guid executionId, string fileName) => $"{DeviceOutputDirectory(executionId)}/{fileName}";
-    internal static string DeviceOutputDirectory(Guid executionId) => $".harness/device-output/{executionId:N}";
+    internal static string DeviceOutputDirectory(Guid executionId) => $"{DeviceOutputs}/{executionId:N}";
 }
 
 /// <summary>A loud refusal the model or UI receives as a normal failed result (specification 16.3).</summary>

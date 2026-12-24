@@ -34,7 +34,8 @@ internal static partial class ProjectFromConversation
     /// <summary>
     /// One file or folder of the agent workspace. <c>ChangedFiles</c>: files under it that this conversation (or a subagent
     /// of it) changed with its file tools; <c>Mentioned</c>: its commands or file reads name it; <c>OtherConversations</c>:
-    /// how many other conversations of the agent changed files under it; <c>Suggested</c>: proposed for the project.
+    /// how many other chats of the agent (each with its subagents) changed files under it; <c>Suggested</c>: proposed for the
+    /// project.
     /// </summary>
     internal sealed record Source(string Path, string Kind, int ChangedFiles, bool Mentioned, int OtherConversations, bool Suggested);
 
@@ -55,6 +56,7 @@ internal static partial class ProjectFromConversation
                 EXISTS(SELECT 1 FROM cron_jobs j WHERE j.conversation_id = c.id),
                 EXISTS(SELECT 1 FROM channel_bindings b WHERE b.conversation_id = c.id)
                     OR EXISTS(SELECT 1 FROM channel_binding_subconversations sc WHERE sc.conversation_id = c.id),
+                EXISTS(SELECT 1 FROM esphome_voice_devices d WHERE d.conversation_id = c.id),
                 ({CodingStore.ActiveWorkSql("c.id")})
             FROM conversations c WHERE c.id = @conversation AND c.owner_user_id = @owner;
             """, connection, transaction);
@@ -66,7 +68,9 @@ internal static partial class ProjectFromConversation
             : reader.GetBoolean(4) ? "A subagent's conversation moves with the conversation that created it. Choose that one."
             : reader.GetBoolean(5) ? "This conversation belongs to a scheduled job, which runs in the agent workspace. It cannot move to a project."
             : reader.GetBoolean(6) ? "A channel is connected to this conversation. Start a new conversation in the channel (/new) or remove the channel binding first."
-            : reader.GetBoolean(7) ? "This conversation is still working: it has an active or queued turn, a running background command or an unsettled subagent. Stop them or wait, then try again."
+            // A satellite only ever talks to an ordinary private chat (EsphomeVoiceStore).
+            : reader.GetBoolean(7) ? "A voice satellite talks to this conversation. Choose another conversation for it under Devices → Voice first."
+            : reader.GetBoolean(8) ? "This conversation is still working: it has an active or queued turn, a running background command or an unsettled subagent. Stop them or wait, then try again."
             : null;
         return (new(conversationId, reader.GetGuid(0), reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetGuid(2)), refusal);
     }
@@ -197,8 +201,11 @@ internal static partial class ProjectFromConversation
         {
             var changed = evidence.Changed.Count(file => Under(file, path));
             var others = evidence.Others.Where(other => Under(other.Path, path)).Select(other => other.Conversation).Distinct().Count();
-            // Looking into what another conversation makes is no sign that it belongs here; changing it is.
-            return new(path, directory ? "directory" : "file", changed, mentioned, others, changed > 0 || mentioned && others == 0);
+            // Looking into what another conversation makes is no sign that it belongs here; changing it is. Nor is naming the
+            // root's .gitignore, which Harness writes into every agent workspace (OwnerWorkspace.EnsureAgentWorkspace): in a
+            // project it would keep the project's own .harness/ out of git.
+            return new(path, directory ? "directory" : "file", changed, mentioned, others,
+                changed > 0 || mentioned && others == 0 && path != ".gitignore");
         }
     }
 
@@ -224,22 +231,29 @@ internal static partial class ProjectFromConversation
         var mentioned = new HashSet<string>(StringComparer.Ordinal);
         var others = new List<(Guid, string)>();
         var root = ExecutionRootLayout.ExecPath(ExecutionRootLayout.AgentRelativePath(conversation.AgentId));
+        // A subagent's calls count as its team's root conversation's. Calls made in a project's worktree name paths of that
+        // worktree, not of this workspace; those a chat made here before it moved into its project still count.
         // Only the path argument leaves the database: file_create's arguments hold the whole file. Quotes inside a JSON
         // string are escaped, so the pattern matches a key, never file content.
-        await using var command = new NpgsqlCommand($$"""
-            WITH RECURSIVE {{CodingStore.SubtreeSql("@conversation")}}, calls AS NOT MATERIALIZED (
-                SELECT t.conversation_id, t.provider_tool_name AS tool, t.command, t.provider_arguments_json AS arguments, t.started_at,
-                    (t.conversation_id = @conversation OR EXISTS(SELECT 1 FROM subtree WHERE subtree.conversation_id = t.conversation_id)) AS own
-                FROM tool_executions t WHERE t.owner_user_id = @owner AND t.agent_id = @agent AND t.status = 'succeeded'
-                  AND NOT EXISTS(SELECT 1 FROM coding_conversations cc WHERE cc.conversation_id = t.conversation_id)
+        await using var command = new NpgsqlCommand("""
+            WITH calls AS NOT MATERIALIZED (
+                SELECT COALESCE(m.team_conversation_id, t.conversation_id) AS conversation, t.provider_tool_name AS tool, t.command,
+                    t.provider_arguments_json AS arguments, t.started_at
+                FROM tool_executions t LEFT JOIN team_members m ON m.conversation_id = t.conversation_id
+                WHERE t.owner_user_id = @owner AND t.agent_id = @agent AND t.status = 'succeeded'
+                  AND NOT EXISTS(SELECT 1 FROM coding_conversations cc
+                      WHERE cc.conversation_id = COALESCE(m.team_conversation_id, t.conversation_id)
+                        AND (cc.moved_from_chat_at IS NULL OR t.started_at >= cc.moved_from_chat_at))
             )
-            (SELECT own, conversation_id, tool IN ('file_edit', 'file_create'), CASE WHEN tool = 'exec' THEN command END,
+            (SELECT conversation, tool IN ('file_edit', 'file_create'), CASE WHEN tool = 'exec' THEN command END,
                     CASE WHEN tool <> 'exec' THEN substring(arguments from '"path"\s*:\s*("(?:[^"\\]|\\.)*")') END
-                FROM calls WHERE own AND tool IN ('exec', 'file_edit', 'file_create', 'file_read', 'file_search', 'file_list', 'media_view', 'attach_file')
+                FROM calls WHERE conversation = @conversation
+                  AND tool IN ('exec', 'file_edit', 'file_create', 'file_read', 'file_search', 'file_list', 'media_view', 'attach_file')
                 ORDER BY started_at DESC NULLS LAST LIMIT @limit)
             UNION ALL
-            (SELECT own, conversation_id, TRUE, NULL, substring(arguments from '"path"\s*:\s*("(?:[^"\\]|\\.)*")')
-                FROM calls WHERE NOT own AND tool IN ('file_edit', 'file_create') ORDER BY started_at DESC NULLS LAST LIMIT @limit);
+            (SELECT conversation, TRUE, NULL, substring(arguments from '"path"\s*:\s*("(?:[^"\\]|\\.)*")')
+                FROM calls WHERE conversation <> @conversation AND tool IN ('file_edit', 'file_create')
+                ORDER BY started_at DESC NULLS LAST LIMIT @limit);
             """, connection);
         command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("agent", conversation.AgentId);
@@ -248,14 +262,14 @@ internal static partial class ProjectFromConversation
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            if (!reader.IsDBNull(3))
+            if (!reader.IsDBNull(2))
             {
-                mentioned.UnionWith(CommandEntries(reader.GetString(3), root, names));
+                mentioned.UnionWith(CommandEntries(reader.GetString(2), root, names));
                 continue;
             }
-            if (reader.IsDBNull(4) || WorkspacePath(JsonText(reader.GetString(4)), root) is not { } path) continue;
-            if (!reader.GetBoolean(0)) others.Add((reader.GetGuid(1), path));
-            else if (reader.GetBoolean(2)) changed.Add(path);
+            if (reader.IsDBNull(3) || WorkspacePath(JsonText(reader.GetString(3)), root) is not { } path) continue;
+            if (reader.GetGuid(0) is var caller && caller != conversation.Id) others.Add((caller, path));
+            else if (reader.GetBoolean(1)) changed.Add(path);
             else if (path.Split('/')[0] is var name && names.Contains(name)) mentioned.Add(name);
         }
         return new(changed, mentioned, others);
@@ -319,25 +333,32 @@ internal static partial class ProjectFromConversation
 
     // Attachments and logs ---------------------------------------------------------------------------
 
-    private const string OutputDirectory = ".harness/exec-output", JobsDirectory = ".harness/exec-jobs";
+    private const string JobsDirectory = ".harness/exec-jobs";
+
+    // Each holds one directory per tool call, named by its execution ID.
+    private static readonly string[] OutputDirectories =
+        [".harness/exec-output", McpToolExecutor.OutputDirectory, MediaStorage.DeviceOutputs];
 
     /// <summary>
     /// Brings what Harness keeps for the conversation (and the subagents that work in its worktree) from the agent
-    /// workspace into its new worktree: attachments, background command logs and full command outputs, which the transcript
-    /// names and Harness looks up under the conversation's root. Part of the worktree's creation, so a failure leaves the
-    /// worktree pending and the next attempt repeats what is missing. Nothing for a conversation that did not move.
+    /// workspace into its new worktree: attachments, background command logs and saved command, MCP and device outputs,
+    /// which the transcript names and Harness looks up under the conversation's root. Part of the worktree's creation, so a
+    /// failure leaves the worktree pending and the next attempt repeats what is missing. Nothing for a conversation that did
+    /// not move.
     /// </summary>
     internal static async Task CarryFilesAsync(CodingStore store, WorkspaceSettings workspaces, CodingBranch branch, string worktree,
         CancellationToken cancellationToken)
     {
         var owner = branch.OwnerUserId;
-        var members = new List<(Guid Conversation, Guid Agent)>();
-        var attachments = new List<(Guid Id, Guid Agent, string Path)>();
+        // A subagent has its creator's agent, so all of it lies in one workspace.
+        var agentRoot = Path.Combine(workspaces.OwnerRoot(owner), ExecutionRootLayout.AgentRelativePath(branch.AgentId));
+        var members = new List<Guid>();
+        var attachments = new List<(Guid Id, string Path)>();
         await using (var ownerDb = await store.ScopeAsync(owner, cancellationToken))
         {
             await using (var command = new NpgsqlCommand($"""
                 WITH RECURSIVE {CodingStore.SubtreeSql("@conversation")}
-                SELECT c.id, c.agent_id FROM conversations c
+                SELECT c.id FROM conversations c
                 WHERE (c.id = @conversation OR c.id IN (SELECT conversation_id FROM subtree WHERE shared))
                   AND EXISTS(SELECT 1 FROM coding_conversations WHERE conversation_id = @conversation
                       AND moved_from_chat_at IS NOT NULL AND chat_files_carried_at IS NULL);
@@ -345,26 +366,25 @@ internal static partial class ProjectFromConversation
             {
                 command.Parameters.AddWithValue("conversation", branch.ConversationId);
                 await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-                while (await reader.ReadAsync(cancellationToken)) members.Add((reader.GetGuid(0), reader.GetGuid(1)));
+                while (await reader.ReadAsync(cancellationToken)) members.Add(reader.GetGuid(0));
             }
             if (members.Count == 0) return;
             await using (var command = new NpgsqlCommand("""
-                SELECT id, agent_id, workspace_relative_path FROM message_attachments
+                SELECT id, workspace_relative_path FROM message_attachments
                 WHERE conversation_id = ANY(@conversations) AND workspace_relative_path NOT LIKE '.harness/%' ORDER BY id;
                 """, ownerDb.Connection))
             {
-                command.Parameters.AddWithValue("conversations", members.Select(member => member.Conversation).ToArray());
+                command.Parameters.AddWithValue("conversations", members.ToArray());
                 await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-                while (await reader.ReadAsync(cancellationToken)) attachments.Add((reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2)));
+                while (await reader.ReadAsync(cancellationToken)) attachments.Add((reader.GetGuid(0), reader.GetString(1)));
             }
         }
-        string AgentRoot(Guid agent) => Path.Combine(workspaces.OwnerRoot(owner), ExecutionRootLayout.AgentRelativePath(agent));
 
-        foreach (var attachment in attachments) await CarryAttachmentAsync(attachment.Id, AgentRoot(attachment.Agent), attachment.Path);
-        foreach (var (conversation, agent) in members) CarryTree(AgentRoot(agent), $"{JobsDirectory}/{conversation:D}");
-        foreach (var agent in members.Select(member => member.Agent).Distinct())
-            foreach (var output in await OutputsAsync(AgentRoot(agent)))
-                CarryTree(AgentRoot(agent), $"{OutputDirectory}/{output:N}");
+        foreach (var (id, path) in attachments) await CarryAttachmentAsync(id, path);
+        foreach (var conversation in members) CarryTree($"{JobsDirectory}/{conversation:D}");
+        foreach (var directory in OutputDirectories)
+            foreach (var execution in await SavedOutputsAsync(directory))
+                CarryTree($"{directory}/{execution:N}");
         await using (var ownerDb = await store.ScopeAsync(owner, cancellationToken))
         {
             await using var command = new NpgsqlCommand(
@@ -374,7 +394,7 @@ internal static partial class ProjectFromConversation
         }
 
         // The database holds the bytes. The old copy goes once the row durably names the new one.
-        async Task CarryAttachmentAsync(Guid id, string agentRoot, string path)
+        async Task CarryAttachmentAsync(Guid id, string path)
         {
             var target = ".harness/" + path;
             await using var ownerDb = await store.BeginAsync(owner, cancellationToken);
@@ -396,19 +416,21 @@ internal static partial class ProjectFromConversation
             update.Parameters.AddWithValue("path", path);
             update.Parameters.AddWithValue("target", target);
             if (await update.ExecuteNonQueryAsync(cancellationToken) != 1) return; // Deleted meanwhile: the copy goes too.
-            await ownerDb.CommitAsync(cancellationToken);
+            // Kept from here on: a commit whose answer is lost may have named the copy, and one that did not leaves it to the
+            // next attempt.
             copy.Commit();
+            await ownerDb.CommitAsync(cancellationToken);
             WorkspaceFileSystem.TryDeleteFileAndEmptyParent(path, agentRoot);
         }
 
-        // Directories of the agent workspace's saved outputs that belong to these conversations' tool calls.
-        async Task<IReadOnlyList<Guid>> OutputsAsync(string agentRoot)
+        // The tool calls of these conversations that have an output in the agent workspace's directory.
+        async Task<IReadOnlyList<Guid>> SavedOutputsAsync(string directory)
         {
             var saved = new List<Guid>();
             try
             {
-                using var directory = WorkspaceFileSystem.OpenExistingDirectoryChain(agentRoot, OutputDirectory.Split('/'));
-                foreach (var name in directory.EnumerateEntryNames())
+                using var outputs = WorkspaceFileSystem.OpenExistingDirectoryChain(agentRoot, directory.Split('/'));
+                foreach (var name in outputs.EnumerateEntryNames())
                     if (Guid.TryParseExact(name, "N", out var id)) saved.Add(id);
             }
             catch (IOException failure) when (WorkspaceFileSystem.IsMissingPath(failure)) { return []; }
@@ -416,7 +438,7 @@ internal static partial class ProjectFromConversation
             await using var command = new NpgsqlCommand(
                 "SELECT id FROM tool_executions WHERE id = ANY(@saved) AND conversation_id = ANY(@conversations);", ownerDb.Connection);
             command.Parameters.AddWithValue("saved", saved.ToArray());
-            command.Parameters.AddWithValue("conversations", members.Select(member => member.Conversation).ToArray());
+            command.Parameters.AddWithValue("conversations", members.ToArray());
             var owned = new List<Guid>();
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken)) owned.Add(reader.GetGuid(0));
@@ -424,7 +446,7 @@ internal static partial class ProjectFromConversation
         }
 
         // Renamed when both roots are on one mount. A project on a share gets a copy, and the workspace keeps its own.
-        void CarryTree(string agentRoot, string path)
+        void CarryTree(string path)
         {
             using var source = WorkspaceFileSystem.OpenParentIfExists(agentRoot, path);
             if (source is null || source.Inspect(source.FileName).Kind != WorkspaceFileSystem.EntryKind.Directory) return;

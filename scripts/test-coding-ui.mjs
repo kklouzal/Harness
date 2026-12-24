@@ -4108,7 +4108,7 @@ try {
     } })
     if (width) await page.getByRole('button', { name: 'Projects' }).click()
     const rail = page.locator('.project-rail'), dialog = page.getByRole('dialog', { name: 'New project' })
-    const file = path => dialog.getByRole('checkbox', { name: path })
+    const file = path => dialog.locator('.workspace-files li').getByRole('checkbox', { name: path })
     const root = dialog.getByRole('checkbox', { name: /the project’s root folder/ })
     const create = dialog.getByRole('button', { name: 'Create project and move conversation' })
     await check(`${name}: a chat's files are proposed once it can move, and the project takes its name`, async () => {
@@ -4147,8 +4147,14 @@ try {
       await dialog.getByText('Added by you').waitFor()
       assert.equal(await file('docs/plan.md').isChecked(), true)
       assert.equal(state.bodies.some(item => item.path === '/api/projects'), false, 'Enter adds the path and does not submit')
-      await file('docs/plan.md').uncheck()
       await file('deploy.py').uncheck()
+      await file('projects/site/').uncheck()
+      // A typed path may be a file, so it becomes the root only by choice.
+      await dialog.getByText('Make docs/plan.md/ the project’s root folder').waitFor()
+      assert.equal(await root.isChecked(), false)
+      await file('docs/plan.md').uncheck()
+      assert.equal(await root.count(), 0)
+      await file('projects/site/').check()
       await root.waitFor()
       assert.equal(await root.isChecked(), true)
       if (!width) { await root.uncheck(); await file('deploy.py').check() }

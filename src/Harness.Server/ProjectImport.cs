@@ -16,7 +16,7 @@ internal static class ProjectImport
 
     // Runtime state of an agent workspace or worktree root (D3), skipped at the source root.
     private static readonly string[] RootRuntimeEntries = [".home", ".tmp", ".tools"];
-    private static readonly string[] RootHarnessRuntimeEntries = ["exec-output", "exec-jobs", "inbox", "outbox"];
+    private static readonly string[] RootHarnessRuntimeEntries = ["exec-output", "exec-jobs", "mcp-output", "device-output", "inbox", "outbox"];
     // The agent workspace's own managed attachment areas (inbox/, outbox/) when the whole
     // workspace is imported; inside a subdirectory such names are ordinary content.
     private static readonly string[] WorkspaceRootAttachmentAreas = ["inbox", "outbox"];
@@ -80,7 +80,7 @@ internal static class ProjectImport
 
     /// <summary>
     /// Copies chosen files and folders (<see cref="NormalizeSourcePaths"/>) to the same relative paths, so relative paths
-    /// that name them stay true. One that is not there fails the import.
+    /// that name them stay true. One that is not there fails the import; one inside what a copy skips is skipped too.
     /// </summary>
     internal static Result CopyPaths(string workspaceRoot, Guid agentId, IReadOnlyList<string> paths, string destinationRoot,
         CancellationToken cancellationToken) => Copy(workspaceRoot, agentId, destinationRoot, true,
@@ -93,15 +93,21 @@ internal static class ProjectImport
             var owned = new List<WorkspaceFileSystem.DirectoryHandle>();
             try
             {
-                foreach (var segment in segments[..^1])
+                var depth = 0;
+                for (; depth < segments.Length - 1; depth++)
                 {
+                    var segment = segments[depth];
+                    if (Skips(segment, depth, state, HarnessRoot()) || SkipsDirectory(segment, state, reincluded)) break;
                     owned.Add(source = OpenSourceDirectory(source, segment, path));
                     owned.Add(target = target.EnsureDirectory(segment, "import"));
                     reincluded = Reincluded(source, reincluded);
                 }
+                if (depth < segments.Length - 1) continue;
                 if (source.Inspect(segments[^1]).Kind == WorkspaceFileSystem.EntryKind.Missing)
                     throw new ImportException($"'{path}' is no longer in the agent workspace. Choose the files again.");
-                CopyEntry(source, target, segments[^1], segments.Length - 1, state, harnessRoot: segments is [".harness", _], reincluded);
+                CopyEntry(source, target, segments[^1], depth, state, HarnessRoot(), reincluded);
+
+                bool HarnessRoot() => depth == 1 && segments[0] == ".harness";
             }
             finally
             {
@@ -186,28 +192,12 @@ internal static class ProjectImport
         state.CancellationToken.ThrowIfCancellationRequested();
         if (++state.Entries > MaximumEntries)
             throw new ImportException($"The import source has more than {MaximumEntries} entries. Import a subfolder, or remove build output and dependency folders from it first.");
-        if (name == ".git")
-        {
-            state.Repositories++;
-            return;
-        }
-        if (depth == 0 && IsRuntimeEntry(name, state.WorkspaceRoot)
-            || harnessRoot && RootHarnessRuntimeEntries.Contains(name, StringComparer.Ordinal))
-        {
-            state.Runtime++;
-            return;
-        }
+        if (Skips(name, depth, state, harnessRoot)) return;
         var info = source.Inspect(name);
         switch (info.Kind)
         {
             case WorkspaceFileSystem.EntryKind.Directory:
-                // Dependency and cache trees the repository's default excludes keep out of every commit are never
-                // part of the project: copying them only spent the bounds (and refused workspaces for them).
-                if (DefaultExcludedDirectories.Contains(name) && reincluded?.Contains(name) != true)
-                {
-                    state.Runtime++;
-                    break;
-                }
+                if (SkipsDirectory(name, state, reincluded)) break;
                 using (var child = source.OpenExistingDirectory(name))
                 using (var target = destination.EnsureDirectory(name, "import"))
                 {
@@ -229,6 +219,29 @@ internal static class ProjectImport
                 state.Special++;
                 break;
         }
+    }
+
+    // Whether the entry, of any kind, is no project content; counted as such.
+    private static bool Skips(string name, int depth, CopyState state, bool harnessRoot)
+    {
+        if (name == ".git")
+        {
+            state.Repositories++;
+            return true;
+        }
+        if ((depth != 0 || !IsRuntimeEntry(name, state.WorkspaceRoot))
+            && !(harnessRoot && RootHarnessRuntimeEntries.Contains(name, StringComparer.Ordinal))) return false;
+        state.Runtime++;
+        return true;
+    }
+
+    // Dependency and cache trees the repository's default excludes keep out of every commit are never part of the
+    // project: copying them only spent the bounds (and refused workspaces for them).
+    private static bool SkipsDirectory(string name, CopyState state, IReadOnlySet<string>? reincluded)
+    {
+        if (!DefaultExcludedDirectories.Contains(name) || reincluded?.Contains(name) == true) return false;
+        state.Runtime++;
+        return true;
     }
 
     // The default excludes that name whole directories (GitEngine.DefaultExcludedPatterns: "node_modules/", ".venv/", …).

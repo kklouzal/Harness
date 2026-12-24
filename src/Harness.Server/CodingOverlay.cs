@@ -127,7 +127,9 @@ internal static class CodingOverlay
             WITH RECURSIVE {CodingStore.ParentChainSql("@conversation")}
             SELECT p.name, b.branch_name, COALESCE(source.branch_name, p.default_branch), b.conversation_id, b.conversation_id <> @conversation,
                    p.id, EXISTS (SELECT 1 FROM project_upstreams u WHERE u.project_id = p.id), b.source_conversation_id IS NOT NULL,
-                   b.owner_user_id, cc.moved_from_chat_at IS NOT NULL, cc.moved_root, b.agent_id
+                   b.owner_user_id, cc.moved_from_chat_at IS NOT NULL AND EXISTS (SELECT 1 FROM conversations self
+                       WHERE self.id = @conversation AND (self.created_at IS NULL OR self.created_at < cc.moved_from_chat_at)),
+                   cc.moved_root, b.agent_id
             FROM parent_chain chain
             JOIN project_branches b ON b.conversation_id = chain.conversation_id
             JOIN projects p ON p.id = b.project_id
@@ -142,8 +144,8 @@ internal static class CodingOverlay
             if (!await reader.ReadAsync(cancellationToken)) return null;
             context = new(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetGuid(3), reader.GetBoolean(4),
                 HasUpstream: reader.GetBoolean(6), Member: reader.GetBoolean(7) && !reader.GetBoolean(4),
-                // A member has its own transcript, which began in the worktree or names its parent's task.
-                MovedFrom: reader.GetBoolean(4) || !reader.GetBoolean(9) ? null
+                // A member's transcript is its own: one created before the move worked in the agent workspace too.
+                MovedFrom: !reader.GetBoolean(9) ? null
                     : new(ExecutionRootLayout.ExecPath(ExecutionRootLayout.AgentRelativePath(reader.GetGuid(11))),
                         reader.IsDBNull(10) ? null : reader.GetString(10)));
             (project, owner) = (reader.GetGuid(5), reader.GetGuid(8));

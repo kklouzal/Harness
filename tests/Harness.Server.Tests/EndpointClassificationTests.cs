@@ -138,6 +138,7 @@ public sealed class EndpointClassificationTests
         "GET /api/conversations/{conversationId}/pending-question",
         "GET /api/conversations/{conversationId}/pending-wake",
         "GET /api/conversations/{conversationId}/project-diagnostics",
+        "GET /api/conversations/{conversationId}/project-sources",
         "GET /api/conversations/{conversationId}/pull-request",
         "GET /api/conversations/{conversationId}/reasoning-messages",
         "GET /api/conversations/{conversationId}/reasoning-messages/content",
