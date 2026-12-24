@@ -48,6 +48,8 @@ internal static partial class ContextInjectionExtractor
         IReadOnlyDictionary<int, Guid>? replyAnchors = null)
     {
         var result = new List<ContextInjection>();
+        var delivered = messages.Where(message => message.Delivery is not null)
+            .ToLookup(message => message.Delivery!.MessageId, message => message.Delivery!.Part);
         for (var index = 0; index < messages.Count; index++)
         {
             var message = messages[index];
@@ -77,7 +79,8 @@ internal static partial class ContextInjectionExtractor
                     break;
                 case HarnessMessageKind.User when message.SourceMessageId is { } source:
                     if (visibleMessages.TryGetValue(source, out var visible))
-                        Compare(message.Content!, visible, ContextInjectionAnchor.Message, source, "user", result);
+                        Compare(message.Content!, DeliveredInput.Without(visible, delivered[source]), ContextInjectionAnchor.Message,
+                            source, "user", result);
                     break;
                 case HarnessMessageKind.User:
                     Standalone(messages, index, "notice", "user_message", result,

@@ -705,6 +705,39 @@ public sealed partial class RunWorkerPostgreSqlTests
             finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
         }
 
+        // A notice that waited for the next turn joins its input before the first request. It is no later message of its own: a
+        // new native thread takes the run's last user message as its request, which must hold what the user asked.
+        [PostgreSqlFact]
+        public async Task ANoticeAtTheStartOfARunIsPartOfItsRequest()
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                await ConfigureCodexProvider(fixture);
+                await ExecuteAsync(fixture.ConnectionString, """
+                    INSERT INTO conversation_wakes(id,owner_user_id,conversation_id,kind,source_id,content,wake_at)
+                    SELECT gen_random_uuid(),owner_user_id,conversation_id,'runtime',gen_random_uuid(),'[Harness execution runtime started]',
+                           clock_timestamp()-interval '1 second'
+                    FROM runs WHERE id=@id;
+                    """, fixture.RunId);
+                using var wakeSignal = new ConversationWakeSignal();
+                IReadOnlyList<HarnessMessage>? sent = null;
+                await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), null,
+                    Assert.IsType<RunWorker.RunClaim>(await RunWorker.ClaimAsync(fixture.ConnectionString)),
+                    providerTurnExecutor: new DelegateTurnExecutor((_, request, _) =>
+                    {
+                        sent = request.Messages;
+                        return Task.FromResult(new HarnessTurnResult("thread", "turn", "Done.", null, [], new(null, null, null), HarnessFinishReason.Completed));
+                    }),
+                    providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution,
+                    conversationWakeStore: new ConversationWakeStore(PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"), wakeSignal));
+                var request = CodexMessageTranslator.Translate(sent!, resumedThread: false).UserText;
+                Assert.StartsWith("Second user\n\n[Harness event delivered between provider calls]\n", request, StringComparison.Ordinal);
+                Assert.Contains("[Harness execution runtime started]", request, StringComparison.Ordinal);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
         // The prompt cache: whatever a run sent, the next run's prompt, rebuilt from the database, starts with the same
         // bytes. Events that arrive during a run are stored with its first message, but were sent after the work until then.
         [PostgreSqlTheory]

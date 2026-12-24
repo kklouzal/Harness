@@ -90,10 +90,13 @@ public sealed class DeliveredInputTests
         Assert.Equal(["[Harness nodes]\nx\n[/Harness nodes]\n\n" + own + "\n\nGo 🙂\n\n[Harness attachments]\n- a.txt", "calls call-1,call-2",
             "result 1", "result 2", Wake.Trim(), note + "\n\n" + (First + Second).Trim()], Shape(rendered));
 
-        // Show Injections: the transcript shows the follow-ups themselves, so only their note is an addition, at the message.
-        var injections = ContextInjectionExtractor.Extract(rendered[^2..], new Dictionary<Guid, string>(), new Dictionary<Guid, string>(), input.Id);
-        var card = Assert.Single(injections);
-        Assert.Equal(("inline", input.Id, note), (card.Kind, card.AnchorId!.Value, card.Content));
+        // Show Injections: the transcript shows the whole stored message, so what was delivered later is neither an addition nor
+        // a replacement of it; only the notes, the frame and the attachment list are additions.
+        var stored = new Dictionary<Guid, string> { [input.Id] = input.Content[..input.Content.IndexOf("\n\n[Harness attachments]", StringComparison.Ordinal)] };
+        var injections = ContextInjectionExtractor.Extract(rendered[1..], stored, new Dictionary<Guid, string>(), input.Id);
+        Assert.Equal([("prefix", "[Harness nodes]\nx\n[/Harness nodes]"), ("prefix", own), ("suffix", "[Harness attachments]\n- a.txt"), ("inline", note)],
+            injections.Select(card => (card.Kind, card.Content)));
+        Assert.All(injections, card => Assert.Equal(input.Id, card.AnchorId));
     }
 
     [Theory]

@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 
 /// <summary>
@@ -13,11 +14,25 @@ internal sealed record DeliveredInput(int AfterSequence, int Start, int End)
 {
     // Filled by the trigger that records an append (invalidate_edited_goal_ledger_evidence): [[the run's greatest stored
     // sequence then, start, end, is user steering], …], offsets as in conversation_input_appends. On the message itself, so
-    // that loading a history costs no lookup per row. What was appended before the run started is part of the message as
-    // first sent and is not listed; neither is anything from before schema 62.
+    // that loading a history costs no lookup per row. What was appended before the run's first request is part of the message
+    // as first sent and is not listed; neither is anything from before schema 62.
     internal const string SchemaSql = "ALTER TABLE messages ADD COLUMN IF NOT EXISTS delivered_inputs jsonb;";
 
     internal bool Contains(int offset) => offset >= Start && offset < End;
+
+    /// <summary>The message <paramref name="content"/> as its run's first request carried it: without these parts, which are in order.</summary>
+    internal static string Without(string content, IEnumerable<DeliveredInput> parts)
+    {
+        StringBuilder? text = null;
+        var from = 0;
+        foreach (var part in parts)
+        {
+            (text ??= new(content.Length)).Append(content, from, part.Start - from);
+            from = part.End;
+        }
+        // An attachment list can follow the stored text (AttachmentSql.MessageContent).
+        return text is null ? content : text.Append(content, from, content.Length - from).ToString();
+    }
 
     /// <summary>
     /// The parts in <paramref name="json"/> (messages.delivered_inputs): [[after sequence, start, end, is user steering], …]

@@ -1059,6 +1059,15 @@ internal sealed class ConversationWakeStore(
                 return null;
             }
         }
+        if (passiveOnly)
+        {
+            // Before the run's first request, which sends it with the input: it was never a message of its own (DeliveredInput).
+            await using var initial = new NpgsqlCommand(
+                "UPDATE messages SET delivered_inputs=NULL WHERE run_id=@run_id AND role='user' AND owner_user_id=@owner_user_id AND conversation_id=@conversation_id",
+                connection, transaction);
+            AddRunIdentity(initial, claim);
+            await initial.ExecuteNonQueryAsync(cancellationToken);
+        }
 
         await using var deliver = new NpgsqlCommand("""
             UPDATE conversation_wakes

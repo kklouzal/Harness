@@ -629,22 +629,7 @@ internal sealed record HarnessDurableMessage(
     internal IReadOnlyList<DeliveredInput> Delivered { get; init; } = [];
 
     // The message as the run's first request carried it.
-    internal string InitialContent
-    {
-        get
-        {
-            if (Delivered.Count == 0) return Content;
-            var text = new StringBuilder(Content.Length);
-            var from = 0;
-            foreach (var part in Delivered)
-            {
-                text.Append(Content, from, part.Start - from);
-                from = part.End;
-            }
-            // An attachment list follows the stored text (AttachmentSql.MessageContent).
-            return text.Append(Content, from, Content.Length - from).ToString();
-        }
-    }
+    internal string InitialContent => DeliveredInput.Without(Content, Delivered);
 
     internal string DeliveredText(DeliveredInput part) => Content[part.Start..part.End].TrimStart('\n');
 
