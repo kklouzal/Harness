@@ -84,6 +84,17 @@ public sealed partial class RunWorkerPostgreSqlTests
     private static JsonElement[] RequestMessages(JsonElement request) =>
         request.GetProperty("messages").EnumerateArray().ToArray();
 
+    /// <summary>A later request starts with exactly what an earlier one sent, tools included: the provider can reuse its
+    /// cached prefix. Returns the messages it adds.</summary>
+    private static JsonElement[] AssertExtends(JsonElement earlier, JsonElement later)
+    {
+        var sent = RequestMessages(earlier).Select(message => message.GetRawText()).ToArray();
+        var next = RequestMessages(later);
+        Assert.Equal(sent, next.Take(sent.Length).Select(message => message.GetRawText()));
+        Assert.Equal(earlier.GetProperty("tools").GetRawText(), later.GetProperty("tools").GetRawText());
+        return next[sent.Length..];
+    }
+
     /// <summary>One of RunWorkerPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
     public sealed class RunWorkerTextualToolCallCases
     {
@@ -173,9 +184,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.StartsWith("textual_tool_call_correction:", append.Receipt, StringComparison.Ordinal);
                 Assert.Equal(("Second user".Length, ("Second user\n\n" + correction).Length), (append.Start, append.End));
 
-                // Replay from durable history: the correction rides with the run's input
-                // (Harness-attributed), the reply stays plain text, and the tool group,
-                // result and answer are unchanged from the live requests.
+                // Rebuilt from the database, the next run's prompt starts with what this run sent last: the
+                // correction follows the plain-text reply, before the tool group.
                 var continuedId = await QueueToolReplayContinuationAsync(fixture);
                 var continuedClaim = await ClaimForProviderAsync(fixture, providerType);
                 Assert.Equal(continuedId, continuedClaim.Id);
@@ -183,22 +193,9 @@ public sealed partial class RunWorkerPostgreSqlTests
                     providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label,
                     execRuntime: runtime);
                 Assert.Equal(4, requests.Count);
-                var replay = RequestMessages(requests[3]);
-                var start = Array.FindIndex(replay, message => message.GetProperty("role").GetString() == "user"
-                    && message.GetProperty("content").GetString() == "Second user\n\n" + correction);
-                Assert.True(start > 0);
-                var third = RequestMessages(requests[2]);
-                Assert.Equal(("assistant", reply),
-                    (replay[start + 1].GetProperty("role").GetString(), replay[start + 1].GetProperty("content").GetString()));
-                Assert.False(replay[start + 1].TryGetProperty("tool_calls", out var replayed)
-                    && replayed.ValueKind == JsonValueKind.Array);
-                Assert.Equal(ReplayGroup(requests[2], "real_exec").GetRawText(), replay[start + 2].GetRawText());
-                Assert.Equal(third[^1].GetRawText(), replay[start + 3].GetRawText());
-                Assert.Equal(("assistant", "Inspected the files."),
-                    (replay[start + 4].GetProperty("role").GetString(), replay[start + 4].GetProperty("content").GetString()));
-                Assert.Equal(("user", "Continue after failed tool correction."),
-                    (replay[^1].GetProperty("role").GetString(), replay[^1].GetProperty("content").GetString()));
-                Assert.Equal(start + 6, replay.Length);
+                var added = AssertExtends(requests[2], requests[3]);
+                Assert.Equal([("assistant", "Inspected the files."), ("user", "Continue after failed tool correction.")],
+                    added.Select(message => (message.GetProperty("role").GetString(), message.GetProperty("content").GetString())));
                 Assert.Equal(1, runtime.CallCount);
             }
             finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }

@@ -349,8 +349,8 @@ surviving complete matching checkpoint, not an arbitrary partially matching toke
 Visual requests and requests disabling drafts bypass this cache, and restarts discard it.
 Changed tools/thinking/history and required compaction can reduce reuse; Harness runtime-status
 frames are persisted with each run's input, so later runs replay them unchanged. Input delivered
-into a running run (boundary event wakes, textual tool-call corrections) is stored inside that run's
-input message, so the next rebuild re-processes that run from its input. A low hit count is not
+into a running run (boundary event wakes, steering, textual tool-call corrections) is stored with that
+run's input message and rendered [where it was sent](execution.md#requests-start-with-what-was-sent). A low hit count is not
 proof that caching is disabled, and a high hit count does not establish workload performance.
 
 Additional supported launch controls are:

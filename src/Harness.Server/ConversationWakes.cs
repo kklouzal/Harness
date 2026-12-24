@@ -1077,7 +1077,8 @@ internal sealed class ConversationWakeStore(
                 "Conversation wakes could not be delivered at the active provider boundary.");
 
         await transaction.CommitAsync(cancellationToken);
-        return new(content, wakes.Count);
+        // The stored text, as a rebuilt prompt sends it (DeliveredInput).
+        return new(addition.TrimStart('\n'), wakes.Count);
     }
 
     // Each active owner's earliest autonomous wake, read only for owners with an undelivered wake: an idle pass is

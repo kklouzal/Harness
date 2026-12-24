@@ -623,7 +623,8 @@ internal sealed class ConversationCompactionMaintenance(
             SELECT m.id, m.run_id, m.run_sequence, m.role,
                    {CompactedHistoryPayload.Column(omitCompactedPayloads, AttachmentSql.MessageContent)},
                    m.created_at, {HarnessReasoningReplaySql.MessageContent},
-                   {CompactedHistoryPayload.Column(omitCompactedPayloads, HarnessReasoningReplaySql.MessageReference)}{CompactedHistoryPayload.FlagColumn(omitCompactedPayloads)}
+                   {CompactedHistoryPayload.Column(omitCompactedPayloads, HarnessReasoningReplaySql.MessageReference)},
+                   {CompactedHistoryPayload.Column(omitCompactedPayloads, "m.delivered_inputs::text")}{CompactedHistoryPayload.FlagColumn(omitCompactedPayloads)}
             FROM messages m
             {CompactedHistoryPayload.Join("m", omitCompactedPayloads ? scopeSelection : null, isMessage: true)}
             WHERE m.conversation_id = @conversation_id AND m.owner_user_id = @owner_user_id
@@ -687,7 +688,7 @@ internal sealed class ConversationCompactionMaintenance(
         var messages = new List<HarnessDurableMessage>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
-            messages.Add(HarnessDurableMessage.Read(reader, omitCompactedPayloads ? 8 : null));
+            messages.Add(HarnessDurableMessage.Read(reader, omitCompactedPayloads ? 9 : null));
 
         var tools = new List<HarnessDurableToolExecution>();
         await reader.NextResultAsync(cancellationToken);

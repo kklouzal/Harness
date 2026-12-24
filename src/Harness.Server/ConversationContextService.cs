@@ -171,7 +171,8 @@ internal sealed class ConversationContextService(
             SELECT m.id, m.run_id, m.run_sequence, m.role,
                    {CompactedHistoryPayload.Column(payloadOmit, AttachmentSql.MessageContent)},
                    m.created_at, {HarnessReasoningReplaySql.MessageContent},
-                   {CompactedHistoryPayload.Column(payloadOmit, HarnessReasoningReplaySql.MessageReference)}{CompactedHistoryPayload.FlagColumn(payloadOmit)}
+                   {CompactedHistoryPayload.Column(payloadOmit, HarnessReasoningReplaySql.MessageReference)},
+                   {CompactedHistoryPayload.Column(payloadOmit, "m.delivered_inputs::text")}{CompactedHistoryPayload.FlagColumn(payloadOmit)}
             FROM messages m
             INNER JOIN conversations c ON c.id = m.conversation_id
             {CompactedHistoryPayload.Join("m", payloadScope, isMessage: true)}
@@ -260,7 +261,7 @@ internal sealed class ConversationContextService(
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            messages.Add(HarnessDurableMessage.Read(reader, payloadOmit ? 8 : null));
+            messages.Add(HarnessDurableMessage.Read(reader, payloadOmit ? 9 : null));
         }
 
         var tools = new List<HarnessDurableToolExecution>();

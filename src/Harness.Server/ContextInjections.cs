@@ -69,6 +69,12 @@ internal static partial class ContextInjectionExtractor
                 case HarnessMessageKind.Guidance:
                     Standalone(messages, index, "guidance", message.SystemRole ? "system_message" : "guidance", result);
                     break;
+                case HarnessMessageKind.User when message.Delivery is { } delivery:
+                    // Text of the run's input message, which the transcript shows (InputSpans): only a memory note is an
+                    // addition. "Input" stands for the text before it there, so the note gets the same row wherever it renders.
+                    Compare("Input\n\n" + message.Content, "Input\n\n" + delivery.Text, ContextInjectionAnchor.Message,
+                        delivery.MessageId, "user", result);
+                    break;
                 case HarnessMessageKind.User when message.SourceMessageId is { } source:
                     if (visibleMessages.TryGetValue(source, out var visible))
                         Compare(message.Content!, visible, ContextInjectionAnchor.Message, source, "user", result);
