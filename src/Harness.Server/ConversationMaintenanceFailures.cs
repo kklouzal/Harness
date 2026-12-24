@@ -196,6 +196,10 @@ internal static class ConversationMaintenanceFailures
         ProviderContextDiagnosticException context when context.Message == MaintenancePromptMeasurement.MissingQueryDiagnostic
             => "Retained users contain only protocol tool-response wrappers, not a native user query anchor; original context was retained.",
         ProviderContextUnavailableException => "Native prompt measurement was unavailable or rejected; original context was retained.",
+        CompactionProviderUnavailableException { OverlongCharacters: not null }
+            => "The model's summary did not fit its limit; original context was retained.",
+        CompactionProviderUnavailableException { InnerException: OperationCanceledException or ProviderUnavailableException { InnerException: OperationCanceledException } }
+            => "The compaction provider did not answer within its time limit; original context was retained.",
         CompactionProviderUnavailableException => "Compaction provider was unavailable; original context was retained.",
         ProviderProtocolException => "Provider returned invalid metadata or summary output; original context was retained.",
         OperationCanceledException or TimeoutException => "Maintenance provider operation timed out; original context was retained.",
