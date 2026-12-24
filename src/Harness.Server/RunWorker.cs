@@ -2881,12 +2881,14 @@ internal sealed class RunWorker(
                 out var parallel,
                 out var steerOnComplete,
                 out var timeoutSeconds,
+                out var maxOutputBytes,
                 out var error)
                 ? new ParsedToolCall(
                     call, command!, null, null, null, null, null,
                     Background: background, Parallel: parallel,
                     TimeoutSeconds: timeoutSeconds,
-                    SteerOnComplete: steerOnComplete)
+                    SteerOnComplete: steerOnComplete,
+                    MaxOutputBytes: maxOutputBytes)
                 : Malformed(error);
         }
         if (call.Name == ExecInteractiveTool.Name)
@@ -3641,7 +3643,7 @@ internal sealed class RunWorker(
                     context.MediaLimits, hiddenPath,
                     settings?.ForegroundExecTimeoutSeconds ?? RuntimeSettingsDefaults.DefaultForegroundExecTimeoutSeconds,
                     settings?.BackgroundExecTimeoutSeconds ?? RuntimeSettingsDefaults.DefaultBackgroundExecTimeoutSeconds,
-                    context.MediaLeases), cancellationToken);
+                    context.MediaLeases, call.MaxOutputBytes ?? ExecTool.MaxOutputBytes), cancellationToken);
                 if (noded.Result.Image is not null || noded.Result.Video is not null || noded.Result.Audio is not null)
                     noded = noded with { Result = await AdmitMediaResultAsync(context, call, noded.Result, retainCapture: true, cancellationToken) };
                 EnsureProviderToolResultBound(noded.Result.Content);
@@ -3894,7 +3896,8 @@ internal sealed class RunWorker(
                     command,
                     timeout,
                     call.ExecutionId,
-                    cancellationToken);
+                    cancellationToken,
+                    call.MaxOutputBytes ?? ExecTool.MaxOutputBytes);
                 content = ProviderToolResultContent(result);
                 if (context.Coding is { Mode: CodingMode.Build } coding)
                     content = await coding.AppendGuardAsync(content, cancellationToken);
@@ -7513,6 +7516,7 @@ internal sealed class RunWorker(
         bool Parallel = false,
         int? TimeoutSeconds = null,
         bool SteerOnComplete = false,
+        int? MaxOutputBytes = null,
         Guid? ExecStatusJobId = null,
         int ExecStatusWaitSeconds = 0,
         int ExecStatusTailBytes = ExecJobStore.TailBytes,

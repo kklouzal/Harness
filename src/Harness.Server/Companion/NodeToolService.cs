@@ -49,7 +49,8 @@ internal sealed record NodeToolRequest(
     // The owner's runtime settings, for a call that names no timeout.
     int DefaultForegroundSeconds = RuntimeSettingsDefaults.DefaultForegroundExecTimeoutSeconds,
     int DefaultBackgroundSeconds = RuntimeSettingsDefaults.DefaultBackgroundExecTimeoutSeconds,
-    MediaMemoryLeases? MediaLeases = null);
+    MediaMemoryLeases? MediaLeases = null,
+    int MaxOutputBytes = ExecTool.MaxOutputBytes);
 
 internal sealed record NodeToolOutcome(HarnessToolResult Result, string? Error)
 {

@@ -15,8 +15,8 @@ internal static class ExecHistoryTool
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "Find background job IDs or prior failures in this conversation and scoped children. Does not consume " +
-        "notices; exec_status reads output.",
+        "List background exec jobs of this conversation and scoped children, newest first, to find a job_id. " +
+        "Foreground commands are not listed. exec_status reads output.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",

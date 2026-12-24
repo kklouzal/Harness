@@ -93,14 +93,23 @@ internal sealed record ExecJobSchedulingPolicy(
     internal sealed record Scheduling(string Lane, string State, bool Started, bool? ServiceReady,
         string Readiness, string? WaitingReason, Capacity Capacity, bool LeaseHeld, string Settlement)
     {
-        // The lane counts explain why a queued job waits (waiting_reason). Once a job is dispatched or terminal they
-        // say nothing about it, so the model's copy leaves them out (83 gemma4 tokens per job read or listed).
-        internal object ProviderPayload()
+        // The model's copy has what status, started_at and exit_code do not say: why a queued job waits, with the
+        // occupied slots when they are the reason, and whether the processes of an ended job are gone. Null when
+        // there is nothing of that kind. Readiness is not in it: no job reports it (docs/execution.md).
+        internal object? ProviderPayload() => State switch
         {
-            var payload = JsonSerializer.SerializeToNode(this, ProviderJson)!.AsObject();
-            if (State != "queued") payload.Remove("capacity");
-            return payload;
-        }
+            "queued" => WaitingReason == "fair_queue"
+                ? new { lane = Lane, waiting_reason = WaitingReason }
+                : new
+                {
+                    lane = Lane,
+                    waiting_reason = WaitingReason,
+                    occupied = Lane == "service" ? Capacity.ServiceOccupied : Capacity.FiniteOccupied,
+                    limit = Lane == "service" ? Capacity.ServiceLimit : Capacity.FiniteLimit
+                },
+            "terminal" when Started => new { settlement = Settlement },
+            _ => null
+        };
     }
 
     private static readonly JsonSerializerOptions ProviderJson = new() { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };

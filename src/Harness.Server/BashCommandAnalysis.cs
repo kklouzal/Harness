@@ -6,7 +6,11 @@ using System.Text;
 /// can expand to file names; quoted ones cannot). Dynamic parts are run-time values —
 /// parameter, command, arithmetic or process substitution — whose text is unknown.
 /// </remarks>
-internal readonly record struct ShellWordPart(string Text, bool Quoted, bool Dynamic);
+internal readonly record struct ShellWordPart(string Text, bool Quoted, bool Dynamic)
+{
+    /// <summary>An unquoted variable whose value has blanks: the shell splits the word there.</summary>
+    internal static readonly ShellWordPart Split = new(" ", false, true);
+}
 
 /// <summary>One character of a word after quote removal, or a run-time value.</summary>
 internal readonly record struct ShellWordCharacter(char Value, bool Quoted, bool Dynamic)
@@ -35,7 +39,7 @@ internal sealed partial class ShellWord
     {
         Parts = parts;
         Source = source;
-        UnknownWordCount = unknownWordCount;
+        UnknownWordCount = unknownWordCount || parts.Any(part => part == ShellWordPart.Split);
     }
 
     internal static ShellWord FromLiteral(string text) => new([new(text, true, false)], text);
@@ -63,7 +67,7 @@ internal sealed partial class ShellWord
     internal IReadOnlyList<ShellWordPart> Parts { get; }
     /// <summary>The word as written, for diagnostics.</summary>
     internal string Source { get; }
-    /// <summary>An unbound <c>"$@"</c>: any number of words, including none.</summary>
+    /// <summary>An unbound <c>"$@"</c>, any number of words, including none; or a word that the blanks of a variable's value split.</summary>
     internal bool UnknownWordCount { get; }
     /// <summary>
     /// The words this argument becomes with statically known variables substituted
@@ -520,12 +524,13 @@ internal sealed partial class BashCommandAnalyzer
     /// <param name="Inlined">Function definitions already analysed for a call in this text.</param>
     /// <param name="Command">The syntax node of the command being examined.</param>
     /// <param name="RuntimeInput">This text's own standard input is known only at run time (<c>… | bash -c '…'</c>).</param>
+    /// <param name="Loops">The words that the loops around the command being examined give their variables.</param>
     private sealed record Scope(BashSyntaxTree Tree, string Origin, int Depth, State State, ShellBindings Bindings,
         HashSet<int> Inlined, int Wrappers = 0, IReadOnlyList<ShellWord>? Positional = null, int PositionalOwner = -1,
-        int InlineDepth = 0, int Command = 0, bool RuntimeInput = false)
+        int InlineDepth = 0, int Command = 0, bool RuntimeInput = false, IReadOnlyDictionary<int, ShellWord>? Loops = null)
     {
         internal ShellWordResolver Resolver(bool variables = false) =>
-            new(Bindings, Positional, PositionalOwner, ResolveVariables: variables);
+            new(Bindings, Positional, PositionalOwner, ResolveVariables: variables, Loops: Loops);
     }
 
     private void AnalyzeSource(byte[] source, string origin, int depth, State state, IReadOnlyList<ShellWord>? positional = null,
@@ -809,14 +814,20 @@ internal sealed partial class BashCommandAnalyzer
     private void ProcessCommand(Scope scope, int node)
     {
         var tree = scope.Tree;
-        if (!scope.State.Budget.Spend(tree.EndByte(node) - tree.StartByte(node), tree.Children(node).Count())) return;
         if (CommandWords(tree, node) is not [var name, .. var arguments]) return;
-        // The command name is resolved through statically known variables; arguments keep their
-        // written form for rule matching and carry the resolved form for wrapped command names.
-        var argv = Words(scope, name, resolveVariables: true)
-            .Concat(arguments.SelectMany(word => Words(scope, word, resolveVariables: false)).SelectMany(word => ExpandBraces(scope, word)))
-            .ToArray();
-        Examine(scope with { Wrappers = 0, Command = node }, argv, tree.Text(node));
+        // A name that a loop over literal words gives is examined as each of them.
+        foreach (var loops in scope.Bindings.LoopValues(name))
+        {
+            if (scope.State.CommandLimitReported
+                || !scope.State.Budget.Spend(tree.EndByte(node) - tree.StartByte(node), tree.Children(node).Count())) return;
+            var bound = scope with { Wrappers = 0, Command = node, Loops = loops };
+            // The command name is resolved through statically known variables; arguments keep their
+            // written form for rule matching and carry the resolved form for wrapped command names.
+            var argv = Words(bound, name, resolveVariables: true)
+                .Concat(arguments.SelectMany(word => Words(bound, word, resolveVariables: false)).SelectMany(word => ExpandBraces(bound, word)))
+                .ToArray();
+            Examine(bound, argv, tree.Text(node));
+        }
     }
 
     [System.Text.RegularExpressions.GeneratedRegex(@"(?<!\\)[\s;&|(](?:\\\n)*(\{[A-Za-z_][A-Za-z0-9_]*\}|[0-9]+)\z", System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
@@ -882,7 +893,7 @@ internal sealed partial class BashCommandAnalyzer
     /// Sibling word nodes as words. The grammar ends a word after a lone $ and at a line continuation (<c>a$/b</c>,
     /// <c>gi\⏎t</c>), so nodes with nothing else between them are one word.
     /// </summary>
-    private static List<int[]> JoinedWords(BashSyntaxTree tree, IEnumerable<int> nodes)
+    internal static List<int[]> JoinedWords(BashSyntaxTree tree, IEnumerable<int> nodes)
     {
         var words = new List<int[]>();
         var word = new List<int>();
@@ -926,6 +937,7 @@ internal sealed partial class BashCommandAnalyzer
         if (word is not [var node])
         {
             ShellWord joined = EvaluateWord(tree, word, scope.Resolver()), known = EvaluateWord(tree, word, scope.Resolver(variables: true));
+            if (Vanishes(known)) return resolveVariables ? [] : [new(joined.Parts, joined.Source) { Resolved = [] }];
             return resolveVariables ? [known] : known.Parts.SequenceEqual(joined.Parts) ? [joined] : [new(joined.Parts, joined.Source) { Resolved = [known] }];
         }
         if (tree.Kind(node) == "command_name" && tree.NamedChildren(node).Count() == 1) node = tree.NamedChildren(node).Single();
@@ -940,13 +952,17 @@ internal sealed partial class BashCommandAnalyzer
         }
         var plain = EvaluateWord(tree, node, scope.Resolver());
         if (!tree.Text(node).Contains('$')) return [plain];
-        IReadOnlyList<ShellWord> resolved = [EvaluateWord(tree, node, scope.Resolver(variables: true))];
+        var whole = EvaluateWord(tree, node, scope.Resolver(variables: true));
+        IReadOnlyList<ShellWord> resolved = Vanishes(whole) ? [] : [whole];
         if (tree.Kind(node) is "simple_expansion" or "expansion" && ExpandedName(tree, node) is (var name, false)
-            && !scope.Bindings.FieldSeparatorChanged && scope.Bindings.Resolve(name, node) is { Literal: { } value }
-            && value.AsSpan().IndexOfAny("*?[") < 0)
+            && !scope.Bindings.FieldSeparatorChanged && scope.Resolver(variables: true).Variable(name, node) is { Literal: { } value }
+            && value.AsSpan().IndexOfAny(PatternCharacters) < 0)
             resolved = value.Split([' ', '\t', '\n'], StringSplitOptions.RemoveEmptyEntries).Select(ShellWord.FromLiteral).ToArray();
         if (resolveVariables) return resolved;
         return resolved.Count == 1 && resolved[0].Parts.SequenceEqual(plain.Parts) ? [plain] : [new(plain.Parts, plain.Source) { Resolved = resolved }];
+
+        // Unquoted variables that are empty ($x$y) leave no word, and the next word is the command.
+        static bool Vanishes(ShellWord word) => word.Literal == "" && word.Source.AsSpan().IndexOfAny('"', '\'') < 0;
     }
 
     /// <summary>export/declare/local/readonly/typeset/unset: builtins that run no other command.</summary>
@@ -976,8 +992,12 @@ internal sealed partial class BashCommandAnalyzer
         state.Commands.Add(new(argv.ToArray(), TextBounds.BoundDiagnostic(source, 500), scope.Origin));
     }
 
-    private void Opaque(Scope scope, string construct, string source, string suggestion) =>
-        scope.State.Opaque.Add(new(construct, TextBounds.BoundDiagnostic(source, 300), suggestion, scope.Origin));
+    private void Opaque(Scope scope, string construct, string source, string suggestion)
+    {
+        ShellOpaqueConstruct opaque = new(construct, TextBounds.BoundDiagnostic(source, 300), suggestion, scope.Origin);
+        // Once for a command that is examined for each word of a loop.
+        if (scope.State.Opaque.Count == 0 || scope.State.Opaque[^1] != opaque) scope.State.Opaque.Add(opaque);
+    }
 
     /// <summary>Records one simple command and follows wrappers, shells, scripts and file operands.</summary>
     private void Examine(Scope scope, IReadOnlyList<ShellWord> argv, string source)
@@ -1257,7 +1277,7 @@ internal sealed partial class BashCommandAnalyzer
         var basename = elements[(slash + 1)..];
         var basenameLiteral = basename.All(element => element.Kind == WordElementKind.Char)
             ? new string(basename.Select(element => element.Char).ToArray()) : null;
-        var unknownName = $"The command name '{name.Source}' is only known when it runs. Write the command name literally; if it must vary, write a script with explicit branches (if/case) and run that script.";
+        var unknownName = $"The command name '{name.Source}' is only known when it runs. Write the command name literally, or loop over literal names: for t in node npm; do $t --version; done. For anything else, write a script with explicit branches (if/case) and run that script.";
         if (name.IsFullyDynamic || name.UnknownWordCount)
         {
             Opaque(scope, "command name computed at run time", source, unknownName);
@@ -2319,6 +2339,10 @@ internal sealed partial class BashCommandAnalyzer
         return parameter is { } value ? (tree.Text(value), tree.Kind(value) == "special_variable_name") : null;
     }
 
+    // What makes an unquoted value a pattern for file names; the parenthesis is that of extglob, as in @(a|b), and
+    // bash 5.0 also reads a backslash so.
+    private const string PatternCharacters = "*?[(\\";
+
     private static IEnumerable<ShellWordPart>? Substitute(int node, (string Name, bool Special) parameter,
         bool quoted, ShellWordResolver resolver)
     {
@@ -2343,8 +2367,9 @@ internal sealed partial class BashCommandAnalyzer
         else value = resolver.Variable(parameter.Name, node);
         if (value is null || value.UnknownWordCount || !resolver.Bindings.Budget.Spend(value.Parts.Sum(part => part.Text.Length + 1L))) return null;
         // Unquoted values are split and globbed by the shell: only plain literal text is substituted.
+        if (!quoted && value.Parts.Any(part => part.Text.AsSpan().IndexOfAny(" \t\n") >= 0)) return [ShellWordPart.Split];
         if (!quoted && (resolver.Bindings.FieldSeparatorChanged || !value.IsLiteral
-            || value.Literal!.AsSpan().IndexOfAny(" \t\n*?[") >= 0)) return null;
+            || value.Literal!.AsSpan().IndexOfAny(PatternCharacters) >= 0)) return null;
         return value.Parts.Select(part => part with { Quoted = true });
     }
 

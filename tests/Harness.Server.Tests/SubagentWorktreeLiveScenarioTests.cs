@@ -217,7 +217,7 @@ public sealed class SubagentWorktreeLiveScenarioTests(ITestOutputHelper output)
         public Task<PlaywrightOwnershipCatalog> GetPlaywrightOwnershipAsync(CancellationToken cancellationToken) => _git.GetPlaywrightOwnershipAsync(cancellationToken);
         public Task<GitRunResult> RunGitAsync(GitRunRequest request, CancellationToken token) => _git.RunGitAsync(request, token);
         public Task<ExecTool.ExecResult> ExecuteAsync(ExecRootDescriptor root, Guid runId, string command, TimeSpan timeout, Guid executionId,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken, int maximumOutputBytes = ExecTool.MaxOutputBytes)
         {
             var prepared = ExecSandboxRoots.Prepare(workspaces.EnsureOwner(root.OwnerUserId), root);
             return ExecTool.ExecuteAsync(command, prepared.WorkingDirectory, timeout, cancellationToken, executionId, policy: prepared.Policy);

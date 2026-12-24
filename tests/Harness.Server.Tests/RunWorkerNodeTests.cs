@@ -462,6 +462,37 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
 
         [PostgreSqlFact]
+        public async Task ADeviceListingLeavesRepositoryContentsOutAndABoundedCommandReturnsItsEnd()
+        {
+            await using var rig = await NodeRigAsync();
+            var output = string.Concat(Enumerable.Range(1, 3000).Select(number => $"{number}\n"));
+            var inspects = 0;
+            rig.Router.OnCall = (call, _) => call.Method switch
+            {
+                CompanionProtocol.Methods.FileList => FakeDeviceRouter.Ok(call, new CompanionListResult(new[]
+                    { (".git", "directory"), (".git/HEAD", "file"), ("src", "directory"), ("src/a.cs", "file") }
+                    .Select(entry => new CompanionListEntry(((CompanionListParams)call.Params!).Path + "/" + entry.Item1, entry.Item2, entry.Item2 == "file" ? 7 : 4096)).ToArray(), false)),
+                CompanionProtocol.Methods.ProcessStart => FakeDeviceRouter.Ok(call, new CompanionStartResult("job-1", 7)),
+                CompanionProtocol.Methods.ProcessInspect => FakeDeviceRouter.Ok(call, ++inspects == 1
+                    ? new CompanionInspectResult("running", null, null, null, Stream(output), Stream(""), "2026-11-02T18:00:00Z", null)
+                    : new CompanionInspectResult("exited", 0, null, null, Stream("", output.Length), Stream(""), "2026-11-02T18:00:00Z", "2026-11-02T18:00:01Z")),
+                _ => FakeDeviceRouter.Ok(call, new { })
+            };
+            var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+            var results = await NodeTurnAsync(rig, claim, [
+                (FileTools.ListName, new { path = "/srv/app", recursive = true, include_hidden = true, node = "dev-01" }),
+                (ExecTool.Name, new { command = "seq 1 3000", max_output_bytes = 1024, node = "dev-01" })]);
+            var listing = JsonNode.Parse(results[0].Content)!;
+            Assert.Equal([("/srv/app/.git", null), ("/srv/app/src", null), ("/srv/app/src/a.cs", 7L)],
+                listing["entries"]!.AsArray().Select(entry => ((string)entry!["path"]!, (long?)entry["bytes"])));
+            Assert.Contains("The contents of 1 .git or Harness runtime directory are left out", results[0].Content, StringComparison.Ordinal);
+            var stdout = (string)JsonNode.Parse(results[1].Content)!["stdout"]!;
+            Assert.InRange(stdout.Length, 512, 1024);
+            Assert.Contains("HARNESS_SPILL", stdout, StringComparison.Ordinal);
+            Assert.EndsWith("2999\n3000\n", stdout, StringComparison.Ordinal);
+        }
+
+        [PostgreSqlFact]
         public async Task ACopyIsRefusedForADigestTheDeviceWouldNotCompare()
         {
             await using var rig = await NodeRigAsync();

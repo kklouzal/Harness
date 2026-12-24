@@ -323,7 +323,7 @@ public sealed class InteractiveTerminalEventsTests
 
         public Task<ExecTool.ExecResult> ExecuteAsync(
             ExecRootDescriptor root, Guid runId, string command, TimeSpan timeout, Guid executionId,
-            CancellationToken cancellationToken) => throw new NotSupportedException();
+            CancellationToken cancellationToken, int maximumOutputBytes = ExecTool.MaxOutputBytes) => throw new NotSupportedException();
 
         public Task<InteractiveResult> ExecuteInteractiveAsync(
             ExecRootDescriptor root, Guid runId, ExecInteractiveTool.Arguments arguments,

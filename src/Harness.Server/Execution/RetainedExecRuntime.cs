@@ -31,8 +31,9 @@ internal sealed class RetainedExecRuntime(IOwnerRuntimes owners, Guid owner, Own
     public ExecFileFence? FileExecutionFence => Volatile.Read(ref _lease)?.Runtime.FileExecutionFence;
 
     public async Task<ExecTool.ExecResult> ExecuteAsync(ExecRootDescriptor root, Guid runId, string command, TimeSpan timeout,
-        Guid executionId, CancellationToken cancellationToken) =>
-        await (await RuntimeAsync(cancellationToken)).ExecuteAsync(root, foregroundScopeId ?? runId, command, timeout, executionId, cancellationToken);
+        Guid executionId, CancellationToken cancellationToken, int maximumOutputBytes = ExecTool.MaxOutputBytes) =>
+        await (await RuntimeAsync(cancellationToken)).ExecuteAsync(root, foregroundScopeId ?? runId, command, timeout, executionId, cancellationToken,
+            maximumOutputBytes);
 
     public async Task<InteractiveResult> ExecuteInteractiveAsync(ExecRootDescriptor root, Guid runId, ExecInteractiveTool.Arguments arguments,
         int? activeSessionLimit, CancellationToken cancellationToken) =>
