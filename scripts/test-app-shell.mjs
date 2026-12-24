@@ -19,6 +19,7 @@ const WORKSPACE_NAVIGATION_KEY = fixtureStorageKey(WORKSPACE_NAVIGATION_NAME)
 import { COMPOSER_SESSION_KEY as COMPOSER_SESSION_NAME, encodeComposerSession } from '../web/src/composerSession.ts'
 import { WORKSPACE_NAVIGATION_KEY as WORKSPACE_NAVIGATION_NAME } from '../web/src/workspaceNavigation.ts'
 import { sectionPool } from './smoke-pool-fixture.mjs'
+import { dragFiles } from './web-file-drag.mjs'
 
 // The whole heading, exactly. Once the conversation's runs have loaded it also holds the last turn's timer, so an exact name
 // matched only if the wait saw the heading before they arrived, which left a load-dependent race in these two waits.
@@ -3985,6 +3986,116 @@ try {
       await page.getByRole('button', { name: 'Cancel edit', exact: true }).click()
       assert.equal(await box.inputValue(), 'My original draft')
       assert.equal(requested(/\/(edit-turn|turns|queue)$/).length, 0)
+    })
+    await context.close()
+  })
+
+  sections.add(async () => {
+    const { context, page, requested, state } = await open()
+    const originals = [{ id: uuid(110), runId: uuid(300), runSequence: 0, role: 'user', conversationId: alpha, createdAt: stamp(1), content: 'Original' }]
+    await page.route(url => url.pathname === `/api/conversations/${alpha}/messages`, route =>
+      route.fulfill({ json: [...messages[alpha], ...originals] }))
+    const uploads = []
+    await page.route(url => url.pathname === `/api/conversations/${alpha}/attachments`, route => {
+      if (route.request().method() !== 'POST') return route.fallback()
+      const id = uuid(510 + uploads.length), name = /filename="([^"]+)"/.exec(route.request().postData() ?? '')?.[1]
+      uploads.push(name)
+      return route.fulfill({ status: 201, headers: { Location: `/api/conversations/${alpha}/attachments/${id}` },
+        json: { id, fileName: name, mediaType: 'text/plain', kind: 'file', previewable: false, byteLength: 5,
+          sha256: createHash('sha256').update('hello').digest('hex'), workspacePath: `inbox/${id}/${name}`, createdAt: stamp(9) } })
+    })
+    await page.goto(origin)
+    const hint = page.locator('.file-drop'), ready = page.getByRole('list', { name: 'Files ready to send' })
+    const transcript = page.locator('.messages'), rail = page.locator('.workspace-rail'), box = page.locator('#message')
+    await page.locator('[data-transcript-key]').first().waitFor()
+
+    await check('while a sent message is edited, a drag shows why no file can be added and a drop adds none', async () => {
+      await page.locator(`[data-transcript-key="message:${originals[0].id}"] .message-edit`).click()
+      await page.getByText('Edit sent message', { exact: true }).waitFor()
+      const drag = await dragFiles(page, { 'edit.txt': 'hello' })
+      await drag.over(transcript)
+      await hint.getByText('Finish or cancel your edit before attaching files').waitFor()
+      await drag.drop(transcript)
+      await drag.cancel()
+      await hint.waitFor({ state: 'hidden' })
+      await drag.end()
+      assert.equal(uploads.length, 0)
+      assert.equal(new URL(page.url()).origin, origin)
+      assert.equal(requested(/\/(turns|queue)$/).length, 0)
+      await page.getByRole('button', { name: 'Cancel edit', exact: true }).click()
+    })
+    await check('files dropped on the transcript or the message box are attached, in order', async () => {
+      await box.fill('Look at these')
+      const drag = await dragFiles(page, { 'one.txt': 'hello', 'two.txt': 'hello' })
+      assert.equal(await hint.isVisible(), false)
+      await drag.over(transcript)
+      await hint.getByText('Drop files to attach them to your message').waitFor()
+      const [pane, shown] = await Promise.all([page.locator('.workspace-content').boundingBox(), hint.boundingBox()])
+      assert.deepEqual([shown.width, shown.height].map(Math.round), [pane.width, pane.height].map(Math.round))
+      await drag.drop(transcript)
+      await hint.waitFor({ state: 'hidden' })
+      await ready.getByText('two.txt').waitFor()
+      await drag.end()
+      const onBox = await dragFiles(page, { 'three.txt': 'hello' })
+      await onBox.drop(box)
+      await ready.getByText('three.txt').waitFor()
+      await onBox.end()
+      assert.deepEqual(uploads, ['one.txt', 'two.txt', 'three.txt'])
+      assert.equal(await box.inputValue(), 'Look at these')
+    })
+    await check('a drag that leaves or is cancelled takes its hint away and attaches nothing', async () => {
+      const drag = await dragFiles(page, { 'left.txt': 'hello' })
+      await drag.over(transcript); await hint.waitFor()
+      await drag.over(rail); await hint.waitFor({ state: 'hidden' })
+      await drag.over(transcript); await hint.waitFor()
+      await drag.over(box); await page.waitForTimeout(250)
+      assert.equal(await hint.isVisible(), true, 'moving within the conversation keeps the hint')
+      await drag.cancel(); await hint.waitFor({ state: 'hidden' })
+      await drag.end()
+      assert.equal(uploads.length, 3)
+    })
+    await check('a file dropped outside the conversation or on a dialog is not opened in place of Harness', async () => {
+      const drag = await dragFiles(page, { 'outside.txt': 'hello' })
+      await drag.drop(rail)
+      await page.getByRole('button', { name: 'File limits' }).click()
+      const dialog = page.getByRole('dialog', { name: 'File limits' })
+      await dialog.getByText(/drop files anywhere on the conversation/).waitFor()
+      await drag.drop(dialog)
+      await page.waitForTimeout(200)
+      assert.equal(await hint.isVisible(), false)
+      await page.keyboard.press('Escape')
+      await drag.end()
+      assert.equal(new URL(page.url()).origin, origin)
+      assert.equal(await box.inputValue(), 'Look at these')
+      assert.equal(uploads.length, 3)
+    })
+    await check('a dropped folder and too many files are refused with the reason, and nothing is uploaded', async () => {
+      const folder = await dragFiles(page, { 'folder': null, 'beside.txt': 'hello' })
+      await folder.drop(transcript)
+      await page.getByText('Folders cannot be attached. Drop the files themselves, or a zip file.').waitFor()
+      await folder.end()
+      const many = await dragFiles(page, Object.fromEntries([1, 2, 3, 4, 5, 6, 7].map(n => [`many-${n}.txt`, 'hello'])))
+      await many.drop(transcript)
+      await page.getByText('A turn can include at most 6 files.').waitFor()
+      await many.end()
+      assert.equal(uploads.length, 3)
+    })
+    await check('text dragged into the message box still lands there, and a drag that began in this page shows no hint', async () => {
+      await box.evaluate(element => {
+        const data = new DataTransfer(); data.setData('text/plain', 'text')
+        const event = new DragEvent('dragover', { dataTransfer: data, bubbles: true, cancelable: true })
+        element.dispatchEvent(event)
+        if (event.defaultPrevented) throw new Error('a text drag was taken')
+        const own = new DataTransfer(); own.items.add(new File(['x'], 'own.png', { type: 'image/png' }))
+        document.body.dispatchEvent(new DragEvent('dragstart', { bubbles: true }))
+        element.dispatchEvent(new DragEvent('dragover', { dataTransfer: own, bubbles: true, cancelable: true }))
+        element.dispatchEvent(new DragEvent('drop', { dataTransfer: own, bubbles: true, cancelable: true }))
+        document.body.dispatchEvent(new DragEvent('dragend', { bubbles: true }))
+      })
+      await page.waitForTimeout(100)
+      assert.equal(await hint.isVisible(), false)
+      assert.equal(uploads.length, 3)
+      assert.deepEqual(state.errors, [])
     })
     await context.close()
   })

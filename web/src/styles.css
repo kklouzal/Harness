@@ -2120,6 +2120,13 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .message-form .queue-discard { color: var(--color-danger); border-color: var(--color-danger-border); background: var(--color-danger-bg); box-shadow: none; }
 .message-form .queue-discard:hover:not(:disabled) { color: var(--color-danger); background: var(--color-danger-hover-bg); }
 .attachment-controls { display: flex; align-items: center; flex-wrap: wrap; min-width: 0; gap: var(--space-2); color: var(--color-muted); font-size: var(--text-2xs); }
+/* Files dragged over the conversation pane (ConversationFileDrop.tsx): covers the pane and takes no pointer events, so
+   the drag stays with the elements under it. */
+[data-view="chat"] .workspace-content { position: relative; }
+.file-drop { display: grid; position: absolute; left: 0; right: 0; z-index: var(--z-popover); place-items: center; padding: var(--space-4); border: 2px dashed var(--color-accent-border); border-radius: var(--radius-frame); background: color-mix(in srgb, var(--color-frame) 82%, transparent); pointer-events: none; }
+.file-drop[hidden] { display: none; }
+.file-drop[data-blocked] { border-color: var(--color-border-strong); }
+.file-drop p { display: flex; align-items: center; gap: var(--space-2); margin: 0; padding: var(--space-3) var(--space-4); border: 1px solid var(--color-border-strong); border-radius: var(--radius-frame); background: var(--color-surface-raised); color: var(--color-text); font-weight: 600; text-align: center; }
 .message-form > .attachment-controls { order: 8; grid-column: 1; flex-wrap: nowrap; margin-block: var(--space-2); margin-right: 0; }
 .attachment-controls .file-limits { padding-inline: var(--space-1); border-color: transparent; color: var(--color-muted-strong); text-decoration: underline; text-underline-offset: 0.2em; }
 .context-file-limits summary { padding-block: var(--space-2); }

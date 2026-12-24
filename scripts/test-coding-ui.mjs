@@ -14,6 +14,7 @@ import { authState, fixtureRoutes, clientBootstrap, fixtureStorageKey, installSe
 const WORKSPACE_NAVIGATION_KEY = fixtureStorageKey(WORKSPACE_NAVIGATION_NAME)
 import { WORKSPACE_NAVIGATION_KEY as WORKSPACE_NAVIGATION_NAME } from '../web/src/workspaceNavigation.ts'
 import { sectionPool } from './smoke-pool-fixture.mjs'
+import { dragFiles } from './web-file-drag.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
@@ -3338,6 +3339,29 @@ try {
       state.subagents[c1].items[2] = { ...state.subagents[c1].items[2], unmerged: null }
       await emitState(c1, agentA)
       await isolated.getByText('nothing to merge').waitFor()
+    })
+    await check('a coding conversation takes dropped files; its subagents’ transcripts say to use Main', async () => {
+      const uploads = []
+      await page.route(url => url.pathname === `/api/conversations/${c1}/attachments`, route => {
+        if (route.request().method() !== 'POST') return route.fallback()
+        uploads.push(/filename="([^"]+)"/.exec(route.request().postData() ?? '')?.[1])
+        return route.fulfill({ status: 413, json: { error: 'Controlled upload refusal', code: 'file_too_large' } })
+      })
+      const drag = await dragFiles(page, { 'trace.log': 'hello' }), hint = page.locator('.file-drop')
+      await entry(page, 'Lexer tests').click()
+      const subagentView = page.getByRole('region', { name: 'Subagent view' })
+      await drag.over(subagentView)
+      await hint.getByText('Files go to the main agent. Select Main to attach them.').waitFor()
+      await drag.cancel(); await hint.waitFor({ state: 'hidden' })
+      await subagentView.getByRole('button', { name: 'Back to Main' }).click()
+      await page.locator('#message').waitFor()
+      await drag.over(page.locator('.messages'))
+      await hint.getByText('Drop files to attach them to your message').waitFor()
+      await shot('drop-files-desktop')
+      await drag.drop(page.locator('.messages'))
+      await page.getByText(/Controlled upload refusal/).first().waitFor()
+      await drag.end()
+      assert.deepEqual(uploads, ['trace.log'])
     })
     await check('parked branches: the inspector lists them; inspect, a refused conflicting merge, merge and delete', async () => {
       const parked = (member, handle, title) => ({ conversationId: member, handle, title, branch: `harness/sub/add-the-coding-ui-1000/${handle}`,
