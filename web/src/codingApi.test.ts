@@ -4,7 +4,7 @@ import { ApiError } from './appApi.ts'
 import {
   decodeDeletionCheck, codingConversationBody, codingPaths, decodeCheckpointDiff, defaultBranchBody, decodeCheckpointPage, decodeCodingConversations, decodeCodingDiff,
   decodeCodingSnapshot, decodeCodingState, decodeParkedDiff, decodeParkedMerge, decodeCodingTerminal, decodeCodingTerminals, decodeFileContent, decodeFileListing, decodeModeResult, decodeProblemsAnalyze,
-  decodeProject, decodeProjectCreated, decodeProjectProblems,
+  decodeProject, decodeProjectCreated, decodeProjectProblems, decodeProjectSources, workspaceFilePath,
   decodeProjects, decodePullRequestOpened, decodePullRequestRead, decodeRedoOutcome, decodeRewindOutcome, decodeStorageLocation, decodeStorageReport,
   decodeUpstream, decodeUpstreamSync, emptyProjectDraft, isCodingSnapshot, projectCreateBody, projectSettingsDraft, projectUpdateBody,
   MAX_TERMINAL_INPUT_BYTES, runningJobsRefusal, terminalInputBody, upstreamDraft, upstreamRequestBody,
@@ -75,6 +75,29 @@ test('project creation reports the copy', () => {
   assert.equal(created.import?.skippedRuntime, 2)
   assert.equal(decodeProjectCreated({ project: project(), import: null, omittedFiles: [] }).import, null)
   assert.throws(() => decodeProjectCreated({ project: project(), import: { files: -1 }, omittedFiles: [] }))
+  // A chat that moved in is the project's coding conversation; the server answers null for every other source.
+  const plain = decodeProjectCreated({ project: project(), import: null, omittedFiles: [], conversation: null, worktreeError: null })
+  assert.deepEqual([plain.conversation, plain.worktreeError], [null, null])
+  const moved = decodeProjectCreated({ project: project(), import: null, omittedFiles: [], conversation: branch(), worktreeError: 'git worktree add failed' })
+  assert.deepEqual([moved.conversation?.conversationId, moved.worktreeError], [branch().conversationId, 'git worktree add failed'])
+  assert.throws(() => decodeProjectCreated({ project: project({ id: id(9) }), import: null, omittedFiles: [], conversation: branch(), worktreeError: null }))
+})
+
+test('the files a chat could bring into a project decode for that chat only', () => {
+  const entry = (overrides = {}) => ({ path: 'projects/site', kind: 'directory', changedFiles: 2, mentioned: false, otherConversations: 0, suggested: true, ...overrides })
+  const sources = (overrides = {}) => ({ conversationId: id(5), agentId: id(2), title: 'Site', refusal: null, truncated: false, entries: [entry()], ...overrides })
+  assert.deepEqual(decodeProjectSources(sources(), id(5)), sources())
+  assert.equal(decodeProjectSources(sources({ refusal: 'This conversation is still working.', entries: [] }), id(5)).refusal, 'This conversation is still working.')
+  assert.throws(() => decodeProjectSources(sources(), id(6)))
+  for (const change of [{ path: '' }, { kind: 'link' }, { changedFiles: -1 }, { mentioned: null }, { otherConversations: 1.5 }, { suggested: 'yes' }])
+    assert.throws(() => decodeProjectSources(sources({ entries: [entry(change)] }), id(5)), JSON.stringify(change))
+  assert.throws(() => decodeProjectSources(sources({ entries: [entry(), entry()] }), id(5)))
+})
+
+test('a typed workspace path is stored without its leading and trailing marks', () => {
+  for (const [typed, path] of [[' ./projects/site/ ', 'projects/site'], ['a\\b', 'a/b'], ['/notes.md', 'notes.md'], ['.', ''], ['./', ''], ['', ''], ['.github', '.github'], ['..site', '..site']])
+    assert.equal(workspaceFilePath(typed!), path)
+  assert.throws(() => workspaceFilePath('a/../../b'), /inside the agent workspace/)
 })
 
 test('project create bodies validate the source and branch', () => {
@@ -93,6 +116,12 @@ test('project create bodies validate the source and branch', () => {
     assert.equal(projectCreateBody({ ...draft, defaultBranch }).defaultBranch, defaultBranch)
   assert.throws(() => projectCreateBody({ ...draft, source: 'import', importPath: 'a/../b' }), /relative path/)
   assert.throws(() => projectCreateBody({ ...draft, source: 'import', importAgentId: '' }), /agent/)
+  // A chat brings chosen files at their own paths, or one folder as the project's root; none is a choice too.
+  const chat = { ...draft, source: 'conversation' as const, conversationId: id(5) }
+  assert.deepEqual(projectCreateBody(chat).import, { conversationId: id(5), paths: [] })
+  assert.deepEqual(projectCreateBody({ ...chat, conversationPaths: ['site', 'a.py'] }).import, { conversationId: id(5), paths: ['site', 'a.py'] })
+  assert.deepEqual(projectCreateBody({ ...chat, conversationPaths: ['site'], conversationRoot: 'site' }).import, { conversationId: id(5), path: 'site' })
+  assert.throws(() => projectCreateBody({ ...chat, conversationId: '' }), /conversation/)
   assert.equal(projectCreateBody({ ...draft, addDefaultIgnores: true }).addDefaultIgnores, true)
   assert.equal('addDefaultIgnores' in projectCreateBody(draft), false)
   assert.equal('addDefaultIgnores' in projectCreateBody({ ...draft, source: 'clone', cloneUrl: 'https://github.com/a/b', addDefaultIgnores: true }), false)

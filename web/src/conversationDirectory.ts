@@ -56,8 +56,8 @@ type DirectoryRow = { id: string; title: string; lastActivityAt?: string | null;
  * unless the read is `authoritative`, because a read answered before this page created a conversation would
  * otherwise drop it; deletions arrive as their own event. The conversation in `keep` (the shown one) is never
  * dropped here: its own stream reports its deletion. Rows are returned in the server's order (title, then ID).
- * `changedProjects` names the coding projects whose conversations were added, retitled or dropped: each project
- * lists its conversations from a read of its own, which is then stale.
+ * `changedProjects` names the coding projects whose conversations were added (a chat may move into one), retitled or
+ * dropped: each project lists its conversations from a read of its own, which is then stale.
  */
 export function mergeConversationDirectory<T extends DirectoryRow>(
   current: readonly T[], read: readonly T[], options: { authoritative: boolean; keep: string | null },
@@ -67,7 +67,7 @@ export function mergeConversationDirectory<T extends DirectoryRow>(
   const changedProjects = new Set<string>()
   const merged = read.map((row): T => {
     const existing = shown.get(row.id)
-    if (row.projectId && existing?.title !== row.title) changedProjects.add(row.projectId)
+    if (row.projectId && (existing?.title !== row.title || existing.projectId !== row.projectId)) changedProjects.add(row.projectId)
     if (!existing) return row
     const later = existing.lastActivityAt && (!row.lastActivityAt || Date.parse(existing.lastActivityAt) > Date.parse(row.lastActivityAt))
     return { ...existing, ...row, ...(later ? { lastActivityAt: existing.lastActivityAt } : {}) }

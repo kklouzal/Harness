@@ -360,6 +360,11 @@ internal static class ManagedAttachmentRetirements
         foreach (var area in new[] { "inbox", "outbox" })
             if (copy.WorkspacePath == $"{root.ManagedAreaDirectory(area)}/{copy.Id:D}/{copy.FileName}")
                 return new(root.ServerPath, root.ProjectId, ShareOffline: false);
+        // A chat that moved into a project since (ProjectFromConversation) left this copy in the agent workspace, whose
+        // form of the path no worktree uses.
+        if (root.Kind == ExecutionRootKind.Worktree && new[] { "inbox", "outbox" }
+                .Any(area => copy.WorkspacePath == $"{area}/{copy.Id:D}/{copy.FileName}"))
+            return new(roots.Agent(copy.OwnerUserId, copy.AgentId).ServerPath, null, ShareOffline: false);
         return default;
     }
 

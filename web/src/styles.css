@@ -2491,6 +2491,11 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .choice-card span { display: grid; gap: 0.2rem; }
 .choice-card strong { color: var(--color-text); font-size: var(--text-sm); font-weight: 600; }
 .choice-card small { margin: 0 !important; color: var(--color-muted-strong); font-size: var(--text-xs); line-height: 1.5; }
+.workspace-files ul { display: grid; gap: var(--space-2); max-height: 16rem; margin: 0; padding: 0; overflow-y: auto; overscroll-behavior: contain; list-style: none; }
+.workspace-files li code { overflow-wrap: anywhere; }
+.workspace-files :is(p, small) { margin: 0; }
+.workspace-file-add { display: flex; gap: var(--space-2); }
+.workspace-file-add input { flex: 1; min-width: 0; margin: 0; }
 .disclosure-note { display: flex; gap: var(--space-3); margin: 0 0 var(--space-3); padding: var(--space-3); border: 1px solid var(--color-warning-border); border-radius: var(--radius-control); color: var(--color-warning); background: var(--color-warning-bg); font-size: var(--text-xs); }
 .disclosure-note .icon { flex: none; margin-top: 0.125rem; font-size: 1rem; }
 .disclosure-note p { margin: 0; color: var(--color-text-soft); line-height: 1.55; }

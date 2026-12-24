@@ -6,7 +6,7 @@ import {
   decodeUpstream, decodeUpstreamSync, emptyProjectDraft, MAX_CODING_TITLE_LENGTH, MAX_IMPORT_PATH_LENGTH, MAX_PROJECT_NAME_LENGTH,
   projectCreateBody, projectSettingsDraft, projectUpdateBody, upstreamDraft, upstreamRequestBody,
   type CodingCheckpoint, type CodingConversationCreated, type CodingConversationRow, type CodingProject, type ProjectCreated, type ProjectDraft,
-  type ProjectSettingsDraft, type StorageCredentialView, type StorageLocation, type StorageReport, type UpstreamDraft, type UpstreamSyncResult, type UpstreamView,
+  type ProjectSettingsDraft, type ProjectSources, type StorageCredentialView, type StorageLocation, type StorageReport, type UpstreamDraft, type UpstreamSyncResult, type UpstreamView,
 } from './codingApi.ts'
 import {
   fetchIntervals, gitConfigFacts, tokenExpired, storageKindLabel, storageSourceLabel, storageStateLabel, storageUsage,
@@ -17,6 +17,7 @@ import {
   storageErrorField, type CredentialDraft, type IntegerOption, type RemoteStorageKind, type StorageDraft, type StorageErrors, type StorageField,
 } from './remoteStorage.ts'
 import type { CodingExecution, Loadable } from './codingHooks.ts'
+import { ConversationProjectSource } from './ConversationProjectSource.tsx'
 import { decodeProviderModelCatalog, providerModelLabel, type ProviderModelCatalog } from './providerSelection.ts'
 import type { ProviderRecord } from './providerRegistry.ts'
 import { PaneError, type ProjectSettingsTab } from './CodingBar.tsx'
@@ -43,7 +44,8 @@ function PausedCreation({ execution, message }: { execution: CodingExecution; me
 
 // Project creation -----------------------------------------------------------------------------
 
-/** New project: an empty repository, or a copy of a folder of an agent workspace (never moved), on this server or a share. */
+/** New project: an empty repository, a copy of a folder of an agent workspace (never moved), a chat that moves in with a
+ * copy of its files, or a clone, on this server or a share. */
 export function ProjectCreateDialog({ execution, agents, defaultAgentId, created, reloadProjects, storageObserved, close }: {
   execution: CodingExecution
   agents: readonly Agent[]
@@ -59,6 +61,8 @@ export function ProjectCreateDialog({ execution, agents, defaultAgentId, created
   const [draft, setDraft] = useState<ProjectDraft>(initial)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  /** What the chosen chat could bring along (source 'conversation'). */
+  const [sources, setSources] = useState<Loadable<ProjectSources> | null>(null)
   /** Client errors show for fields left once and for every field after a submit; server ones until their field changes. */
   const [touched, setTouched] = useState<ReadonlySet<StorageField>>(() => new Set())
   const [submitted, setSubmitted] = useState(false)
@@ -94,7 +98,11 @@ export function ProjectCreateDialog({ execution, agents, defaultAgentId, created
     setError(null)
     setSubmitted(true)
     let body: ReturnType<typeof projectCreateBody>
-    try { body = projectCreateBody(draft) } catch (failure) {
+    try {
+      body = projectCreateBody(draft)
+      if (draft.source === 'conversation' && (sources?.status !== 'loaded' || sources.value.refusal))
+        throw new Error(sources?.status === 'loaded' ? sources.value.refusal! : 'The conversation’s files are not listed yet. Wait for them, then create the project.')
+    } catch (failure) {
       if (failure instanceof StorageDraftError) {
         if (failure.field.startsWith('option.')) openMountOptions()
         focusField(failure.field)
@@ -172,7 +180,8 @@ export function ProjectCreateDialog({ execution, agents, defaultAgentId, created
     footer={<>
       <button className="secondary-button" disabled={busy} onClick={() => execution.unsupported ? leave(close) : close()} type="button">Cancel</button>
       <button className="primary-button" disabled={busy || execution.checking || execution.unsupported} form={formId} type="submit">
-        {busy ? remote ? 'Setting up the share…' : draft.source === 'clone' ? 'Cloning from GitHub…' : 'Creating…' : 'Create project'}</button>
+        {busy ? remote ? 'Setting up the share…' : draft.source === 'clone' ? 'Cloning from GitHub…' : 'Creating…'
+          : draft.source === 'conversation' ? 'Create project and move conversation' : 'Create project'}</button>
     </>}>
     <form className="dialog-form" id={formId} onSubmit={event => void keepingFocus(submit, { preventScroll: true })(event)} ref={form}>
       {execution.unsupported && <PausedCreation execution={execution} message="Project creation is paused. This installation cannot run Git." />}
@@ -193,6 +202,11 @@ export function ProjectCreateDialog({ execution, agents, defaultAgentId, created
                 : 'Copies a folder into the new repository. The agent workspace is left untouched.'}</small></span>
           </label>
           <label className="choice-card">
+            <input checked={draft.source === 'conversation'} disabled={agents.length === 0} name="project-source" onChange={() => set({ source: 'conversation' })} type="radio" />
+            <span><strong>One conversation of a chat agent</strong>
+              <small>Moves the conversation into the project with its messages, and copies only the files that belong to it.</small></span>
+          </label>
+          <label className="choice-card">
             <input checked={draft.source === 'clone'} name="project-source" onChange={() => set({ source: 'clone' })} type="radio" />
             <span><strong>A clone of a GitHub repository</strong>
               <small>Starts from the repository’s default branch, with the repository as the project’s upstream for pull requests.</small></span>
@@ -208,6 +222,7 @@ export function ProjectCreateDialog({ execution, agents, defaultAgentId, created
           <small className="dialog-grid-wide">Write-only: stored encrypted for this project and never shown again; agents never see it. Pull requests need a
             fine-grained token for this repository with <strong>Contents</strong> and <strong>Pull requests</strong> read and write.</small>
         </div>}
+        {draft.source === 'conversation' && <ConversationProjectSource agents={agents} draft={draft} set={set} setSources={setSources} sources={sources} />}
         {draft.source === 'import' && <div className="dialog-grid">
           <label>Agent workspace
             <select onChange={event => set({ importAgentId: event.target.value })} required value={draft.importAgentId}>
@@ -268,7 +283,8 @@ function CreationProgress({ kind, source }: { kind: RemoteStorageKind; source: P
       <li>Mount the share on the workspace node{kind === 'smb' ? ' with the credential' : ''}</li>
       <li>Check that git works on it (exclusive create, atomic rename, links, modes, case)</li>
       <li>Check that it is empty</li>
-      <li>{source === 'clone' ? 'Clone the repository onto it' : source === 'import' ? 'Initialise the repository and copy the folder' : 'Initialise the repository'}</li>
+      <li>{source === 'clone' ? 'Clone the repository onto it' : source === 'import' ? 'Initialise the repository and copy the folder'
+        : source === 'conversation' ? 'Initialise the repository, copy the files and move the conversation' : 'Initialise the repository'}</li>
     </ol>
     <small>Harness reports the outcome when every step has finished, not each step; a slow share can take up to about a minute.
       If a step fails, Harness removes only what it created there and unmounts the share.</small>
@@ -462,9 +478,10 @@ function StorageDifferences({ location }: { location: StorageLocation }) {
 /** The rail notice after a project was created (and, for an import, what was copied). */
 function importSummary(result: ProjectCreated): string {
   const report = result.import
-  if (!report) return `Project “${result.project.name}” created.`
+  const moved = result.conversation ? `moved “${result.conversation.title}”` : ''
+  if (!report) return `Project “${result.project.name}” created${moved && `: ${moved}`}.`
   const skipped = report.skippedRuntime + report.skippedRepositories + report.skippedSpecial
-  return `Project “${result.project.name}” created: copied ${report.files.toLocaleString()} ${report.files === 1 ? 'file' : 'files'}`
+  return `Project “${result.project.name}” created: ${moved && `${moved}, `}copied ${report.files.toLocaleString()} ${report.files === 1 ? 'file' : 'files'}`
     + ` (${compactByteCount(report.bytes)})${report.symbolicLinks ? ` and ${report.symbolicLinks} links` : ''}`
     + (skipped ? `; skipped ${skipped} runtime, dependency, repository or special ${skipped === 1 ? 'entry' : 'entries'}.` : '.')
 }

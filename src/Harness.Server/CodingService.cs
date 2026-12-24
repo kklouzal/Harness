@@ -44,7 +44,9 @@ internal sealed class CodingWorktreeUnavailableException(string message, Excepti
     internal static CodingWorktreeUnavailableException Removed() => new(RemovedMessage, code: RemovedCode);
 }
 
-internal sealed record CodingProjectCreated(CodingProject Project, ProjectImport.Result? Import, IReadOnlyList<string> OmittedFiles);
+/// <summary><c>Conversation</c>: the chat that moved into the project (<see cref="ProjectFromConversation"/>), or null.</summary>
+internal sealed record CodingProjectCreated(CodingProject Project, ProjectImport.Result? Import, IReadOnlyList<string> OmittedFiles,
+    CodingConversationCreated? Conversation = null);
 
 internal sealed record CodingConversationCreated(CodingBranch Branch, string? WorktreeError);
 
@@ -203,12 +205,17 @@ internal sealed partial class CodingService(
     /// cloned from GitHub (<paramref name="cloneUrl"/>): the bare repository is initialized in the
     /// owner's execution container, the upstream service fetches the default branch and saves the upstream, then HEAD
     /// and the project's default branch and main commit follow the repository's default branch.
+    /// An import copies the directory <paramref name="importPath"/> or, with <paramref name="importPaths"/>
+    /// (<see cref="ProjectImport.NormalizeSourcePaths"/>), those files and folders in place; none is an empty project.
+    /// <paramref name="moveConversationId"/> imports from that conversation's agent and moves the conversation into the
+    /// project (<see cref="ProjectFromConversation"/>).
     /// </summary>
     internal async Task<CodingProjectCreated> CreateProjectAsync(Guid ownerUserId, string name, string defaultBranch,
         Guid? defaultAgentId, Guid? defaultProviderId, string? defaultModel, Guid? importAgentId, string? importPath,
         CancellationToken cancellationToken, string? cloneUrl = null, string? cloneToken = null,
         RemoteStorageSettings? storage = null, SmbCredential? storageCredential = null,
-        ProjectLanguageSettings? language = null, string? gitIgnoreAddition = null)
+        ProjectLanguageSettings? language = null, string? gitIgnoreAddition = null, IReadOnlyList<string>? importPaths = null,
+        Guid? moveConversationId = null)
     {
         if (!string.IsNullOrEmpty(gitIgnoreAddition) && cloneUrl is not null)
             throw new ArgumentException("Default ignores apply to new and imported projects; a cloned history is not rewritten.");
@@ -223,6 +230,14 @@ internal sealed partial class CodingService(
             // Field-level errors before anything is created (the helper re-validates the same grammar).
             RemoteStorageValidation.Validate(storage, storageCredential, projectStorage.DeniedNetworks, projectStorage.NodeAddresses);
         }
+        ProjectFromConversation.Conversation? moving = null;
+        if (moveConversationId is { } moved)
+        {
+            moving = await ProjectFromConversation.RequireMovableAsync(Store, ownerUserId, moved, cancellationToken);
+            if (importAgentId is { } named && named != moving.AgentId)
+                throw new ArgumentException("import.agentId is not the agent of import.conversationId.");
+            importAgentId = moving.AgentId;
+        }
         // The import copies <workspaces>/<agent id>: only an agent of this owner may be the source.
         if (importAgentId is { } source && !await OwnsAgentAsync(ownerUserId, source, cancellationToken))
             throw new KeyNotFoundException("The import agent was not found.");
@@ -231,6 +246,8 @@ internal sealed partial class CodingService(
         var project = await Store.InsertProjectAsync(ownerUserId, name, defaultBranch, defaultAgentId, defaultProviderId,
             defaultModel, cancellationToken, storage);
         var root = ExecRootDescriptor.Project(ownerUserId, setupAgent, project.Id);
+        ProjectImport.Result? imported = null;
+        IReadOnlyList<string> omitted = [];
         try
         {
             workspaces.EnsureOwner(ownerUserId);
@@ -242,8 +259,6 @@ internal sealed partial class CodingService(
             if (compatibility is not null) await engine.ApplyStorageConfigAsync(root, compatibility.GitConfig, cancellationToken);
             WriteRepositoryExclude(workspaces.OwnerRoot(ownerUserId), project.Id);
             string main;
-            ProjectImport.Result? imported = null;
-            IReadOnlyList<string> omitted = [];
             if (cloneUrl is not null)
             {
                 var cloned = await upstream!.CloneProjectAsync(ownerUserId, project.Id, cloneUrl, cloneToken, cancellationToken);
@@ -253,19 +268,21 @@ internal sealed partial class CodingService(
                 await Store.SetDefaultBranchAsync(ownerUserId, project.Id, cloned.DefaultBranch, cancellationToken);
                 main = cloned.HeadCommit;
             }
-            else if (importAgentId is { } agent)
+            else if (importAgentId is { } agent && importPaths is not { Count: 0 })
             {
                 var importId = Guid.NewGuid();
                 await engine.AddOrphanWorktreeAsync(root, importId, defaultBranch, cancellationToken);
                 try
                 {
                     var importTree = Path.Combine(ProjectPath(ownerUserId, project.Id), ExecutionRootLayout.WorktreesDirectory, importId.ToString("D"));
-                    imported = ProjectImport.Copy(workspaces.OwnerRoot(ownerUserId), agent, importPath ?? ".", importTree, cancellationToken);
+                    imported = importPaths is null
+                        ? ProjectImport.Copy(workspaces.OwnerRoot(ownerUserId), agent, importPath ?? ".", importTree, cancellationToken)
+                        : ProjectImport.CopyPaths(workspaces.OwnerRoot(ownerUserId), agent, importPaths, importTree, cancellationToken);
                     if (!string.IsNullOrEmpty(gitIgnoreAddition))
                         await AppendGitIgnoreAsync(importTree, gitIgnoreAddition, cancellationToken);
                     var worktreeRoot = ExecRootDescriptor.Worktree(ownerUserId, agent, project.Id, importId, CodingMode.Build);
                     var (commit, tree) = await engine.CommitImportAsync(worktreeRoot, importTree, defaultBranch,
-                        $"Import {(importPath is null or "." ? "the agent workspace" : importPath)} into {name}", cancellationToken);
+                        $"Import {ImportSource(importPath, importPaths)} into {name}", cancellationToken);
                     main = commit;
                     omitted = tree.OmittedFiles;
                 }
@@ -277,15 +294,25 @@ internal sealed partial class CodingService(
             else
                 main = await engine.CreateInitialCommitAsync(root, defaultBranch, $"Initialize {name}", cancellationToken,
                     string.IsNullOrEmpty(gitIgnoreAddition) ? null : Encoding.UTF8.GetBytes(gitIgnoreAddition));
-            await Store.CompleteProjectAsync(ownerUserId, project.Id, main, cancellationToken);
-            return new((await Store.GetProjectAsync(ownerUserId, project.Id, cancellationToken))!, imported, omitted);
+            await Store.CompleteProjectAsync(ownerUserId, project.Id, main, cancellationToken, moving,
+                importPaths is null && importPath != "." ? importPath : null);
         }
         catch (Exception failure)
         {
             await DiscardProjectAsync(ownerUserId, project.Id, failure);
             throw;
         }
+        var conversation = moving is null ? null : await WithWorktreeAsync(
+            (await Store.GetBranchAsync(ownerUserId, moving.Id, cancellationToken))!, cancellationToken);
+        return new((await Store.GetProjectAsync(ownerUserId, project.Id, cancellationToken))!, imported, omitted, conversation);
     }
+
+    private static string ImportSource(string? path, IReadOnlyList<string>? paths) => paths switch
+    {
+        [var only] => only,
+        { } several => $"{several.Count} files and folders of the agent workspace",
+        null => path is null or "." ? "the agent workspace" : path
+    };
 
     /// <summary>
     /// Remote project setup (docs/remote-storage.md), before any git: store the SMB credential,
@@ -766,14 +793,16 @@ internal sealed partial class CodingService(
         }
         var branch = await Store.InsertConversationAsync(ownerUserId, project, agent, title, start, forkFromCheckpointId,
             cancellationToken);
-        try
-        {
-            branch = await EnsureWorktreeAsync(branch, cancellationToken);
-            return new(branch, null);
-        }
+        return await WithWorktreeAsync(branch, cancellationToken);
+    }
+
+    // A failed worktree creation keeps the conversation: its next turn tries again (EnsureWorktreeAsync).
+    private async Task<CodingConversationCreated> WithWorktreeAsync(CodingBranch branch, CancellationToken cancellationToken)
+    {
+        try { return new(await EnsureWorktreeAsync(branch, cancellationToken), null); }
         catch (Exception failure) when (failure is GitOperationException or InvalidOperationException or IOException)
         {
-            return new((await Store.GetBranchAsync(ownerUserId, branch.ConversationId, cancellationToken))!, failure.Message);
+            return new((await Store.GetBranchAsync(branch.OwnerUserId, branch.ConversationId, cancellationToken))!, failure.Message);
         }
     }
 
@@ -814,6 +843,7 @@ internal sealed partial class CodingService(
                 await Store.InsertCheckpointAsync(current.OwnerUserId, new(id, current.ConversationId, CodingCheckpointKind.Base, null, null, reference,
                     current.BaseCommit, tree, "Branch created", 0, 0, 0, []), cancellationToken);
             }
+            await ProjectFromConversation.CarryFilesAsync(Store, workspaces, current, Worktree(current).ServerPath, cancellationToken);
             await SetWorktreeStateAsync(current, "present", null, cancellationToken);
             await Store.ResolveDiagnosticsAsync(current.OwnerUserId, current.ProjectId, current.ConversationId, ["worktree_unavailable"], null,
                 cancellationToken);

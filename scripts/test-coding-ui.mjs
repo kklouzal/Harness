@@ -436,6 +436,9 @@ async function route(state, request) {
     { id: uuid(93), scope: 'project', projectId: p2, agentId: null, kind: 'tool', effect: 'deny', access: null, pattern: 'exec',
       note: 'Another project.', enabled: true, position: 1, defaultKey: null, source: 'settings', revision: 1, createdAt: stamp(0), updatedAt: stamp(0), validationError: null },
   ] })
+  const sourcesOf = /^\/api\/conversations\/([^/]+)\/project-sources$/.exec(p)
+  if (sourcesOf) return json({ conversationId: sourcesOf[1], agentId: agentA, title: 'Plain chat', refusal: null, entries: [], truncated: false,
+    ...state.projectSources })
   const agentList = /^\/api\/agents\/([^/]+)\/conversations$/.exec(p)
   if (agentList && method === 'POST') {
     const value = conversation(notes, agentList[1], body().title)
@@ -495,8 +498,16 @@ async function route(state, request) {
       return { status: 201, contentType: 'application/json', body: '{"project":', headers: { Location: '/api/projects/' + id } }
     if (state.createReceipt === 'contradictory')
       return { ...json({ project: value, omittedFiles: [], import: null }, 201), headers: { Location: '/api/projects/' + p1 } }
+    // A chat that moves in: the agent's list names its project from now on.
+    const chat = request.import?.conversationId && Object.values(state.agentConversations).flat().find(item => item.id === request.import.conversationId)
+    if (chat) {
+      chat.projectId = value.id
+      state.projectConversations[value.id].push(branch(chat.id, value.id, chat.agentId, chat.title, 'plain-chat-1000'))
+      state.checkpoints[chat.id] = [checkpoint(1, 'base', null, null, 40, 0, 0, 0)]
+    }
     return json({ project: value, omittedFiles: request.import ? ['assets/video.mp4'] : [], import: request.import ? { files: 128, directories: 14,
-      symbolicLinks: 1, bytes: 2_400_000, skippedSpecial: 0, skippedRuntime: 3, skippedRepositories: 0 } : null }, 201)
+      symbolicLinks: 1, bytes: 2_400_000, skippedSpecial: 0, skippedRuntime: 3, skippedRepositories: 0 } : null,
+      conversation: chat ? state.projectConversations[value.id][0] : null, worktreeError: null }, 201)
   }
   const projectMatch = /^\/api\/projects\/([^/]+)(?:\/(.+))?$/.exec(p)
   if (projectMatch) {
@@ -4083,6 +4094,78 @@ try {
       await shot(`task-ledger-${size}-${theme}-long-open`)
     })
     await check(`task ledger ${size} ${theme}: no unexpected requests or page errors`, () => assert.deepEqual(state.errors, []))
+    await context.close()
+  })
+  // A chat that turned into a project of its own: it moves with the files that belong to it.
+  for (const width of [null, 390]) sections.add(async () => {
+    const name = width ? `phone ${width}px` : 'desktop'
+    const { context, page, state, emitState, shot } = await open({ navigation: coding, ...(width ? { viewport: { width, height: 844 } } : {}), setup: state => {
+      state.projectSources = { refusal: 'This conversation is still working: it has an active or queued turn.', truncated: false, entries: [
+        { path: 'projects/site', kind: 'directory', changedFiles: 12, mentioned: true, otherConversations: 0, suggested: true },
+        { path: 'deploy.py', kind: 'file', changedFiles: 0, mentioned: true, otherConversations: 0, suggested: true },
+        { path: 'projects', kind: 'directory', changedFiles: 0, mentioned: false, otherConversations: 3, suggested: false },
+        { path: 'notes.md', kind: 'file', changedFiles: 0, mentioned: false, otherConversations: 1, suggested: false }] }
+    } })
+    if (width) await page.getByRole('button', { name: 'Projects' }).click()
+    const rail = page.locator('.project-rail'), dialog = page.getByRole('dialog', { name: 'New project' })
+    const file = path => dialog.getByRole('checkbox', { name: path })
+    const root = dialog.getByRole('checkbox', { name: /the project’s root folder/ })
+    const create = dialog.getByRole('button', { name: 'Create project and move conversation' })
+    await check(`${name}: a chat's files are proposed once it can move, and the project takes its name`, async () => {
+      await rail.getByRole('button', { name: /New project/ }).click()
+      await dialog.getByText('One conversation of a chat agent').click()
+      const choice = dialog.getByRole('combobox', { name: 'Conversation', exact: true })
+      // Coding conversations already have a project.
+      await choice.locator('option', { hasText: 'Plain chat' }).waitFor({ state: 'attached' })
+      assert.deepEqual(await choice.locator('option').allTextContents(), ['Choose a conversation', 'Plain chat'])
+      await choice.selectOption(plain)
+      await dialog.getByText('This conversation is still working').waitFor()
+      assert.equal(await dialog.getByLabel('Name').inputValue(), 'Plain chat')
+      await create.click()
+      await dialog.locator('.app-dialog-footer, .app-dialog-body').getByText('This conversation is still working').first().waitFor()
+      assert.equal(state.bodies.some(item => item.path === '/api/projects'), false, 'nothing is created while it works')
+      state.projectSources.refusal = null
+      await dialog.getByRole('button', { name: 'Check again' }).click()
+      await file('projects/site/').waitFor()
+      assert.deepEqual([await file('projects/site/').isChecked(), await file('deploy.py').isChecked()], [true, true])
+      await dialog.getByText('12 files changed here').waitFor()
+      assert.equal(await root.count(), 0, 'two entries have no common root')
+      await dialog.getByText('Other files in the workspace (2)').click()
+      assert.equal(await file('notes.md').isChecked(), false)
+      await dialog.getByText('Changed by 3 other conversations').waitFor()
+      await dialog.locator('.workspace-files').scrollIntoViewIfNeeded()
+      await shot(`${name.replace(' ', '-')}-new-project-from-chat`)
+      assert.deepEqual(await page.evaluate(() => { const body = document.querySelector('dialog .app-dialog-body'); return [body.scrollWidth - body.clientWidth, document.documentElement.scrollWidth - innerWidth] }), [0, 0])
+    })
+    await check(`${name}: other paths can be added, and one folder alone can become the project's root`, async () => {
+      const typed = dialog.getByRole('textbox', { name: 'Another file or folder' })
+      await typed.fill('../outside')
+      await typed.press('Enter')
+      await dialog.getByText('without “..”').waitFor()
+      await typed.fill('docs/plan.md')
+      await typed.press('Enter')
+      await dialog.getByText('Added by you').waitFor()
+      assert.equal(await file('docs/plan.md').isChecked(), true)
+      assert.equal(state.bodies.some(item => item.path === '/api/projects'), false, 'Enter adds the path and does not submit')
+      await file('docs/plan.md').uncheck()
+      await file('deploy.py').uncheck()
+      await root.waitFor()
+      assert.equal(await root.isChecked(), true)
+      if (!width) { await root.uncheck(); await file('deploy.py').check() }
+    })
+    await check(`${name}: the conversation opens in its project`, async () => {
+      await create.click()
+      await dialog.waitFor({ state: 'detached' })
+      assert.deepEqual(state.bodies.find(item => item.path === '/api/projects').body, { name: 'Plain chat', defaultBranch: 'main', defaultAgentId: agentA,
+        import: width ? { conversationId: plain, path: 'projects/site' } : { conversationId: plain, paths: ['projects/site', 'deploy.py'] } })
+      await page.locator('#messages-title', { hasText: 'Plain chat' }).waitFor()
+      await emitState(plain, agentA)
+      await page.locator('.coding-bar').getByText('harness/plain-chat-1000').waitFor()
+      if (width) await page.getByRole('button', { name: 'Projects' }).click()
+      await rail.getByText(/Project “Plain chat” created: moved “Plain chat”, copied 128 files/).waitFor()
+      await rail.locator('.coding-row[aria-current="true"]', { hasText: 'Plain chat' }).waitFor()
+    })
+    await check(`${name}: no unexpected requests or page errors`, () => assert.deepEqual(state.errors, []))
     await context.close()
   })
   await sections.settle()

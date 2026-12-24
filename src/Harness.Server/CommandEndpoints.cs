@@ -146,7 +146,7 @@ internal static class CommandEndpoints
                             }, statusCode: StatusCodes.Status413PayloadTooLarge),
                             AttachmentStaging.StageStatus.AgentChanged => Results.Conflict(new
                             {
-                                error = "The conversation's agent changed before the command's files were staged. Reload and run it again."
+                                error = "The conversation's agent or project changed before the command's files were staged. Reload and run it again."
                             }),
                             _ => ApiErrors.NotFound("conversation")
                         };

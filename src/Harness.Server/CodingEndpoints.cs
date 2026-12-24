@@ -30,6 +30,7 @@ internal static class CodingEndpoints
         app.MapGet("/api/projects/{projectId:guid}/file", ReadFileAsync);
         app.MapGet("/api/projects/{projectId:guid}/storage", StorageAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/coding", CodingStateAsync);
+        app.MapGet("/api/conversations/{conversationId:guid}/project-sources", ProjectSourcesAsync);
         app.MapPut("/api/conversations/{conversationId:guid}/coding/mode", SetModeAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/coding/sync", SyncAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/checkpoints", ListCheckpointsAsync);
@@ -45,7 +46,12 @@ internal static class CodingEndpoints
         app.MapProjectDiagnostics();
     }
 
-    internal sealed record ImportRequest(Guid? AgentId, string? Path);
+    /// <summary>
+    /// The copy a project starts from: the directory <c>path</c> (its content becomes the project's root; default the whole
+    /// workspace), or <c>paths</c>, files and folders kept in place. <c>conversationId</c> moves that conversation into the
+    /// project; its agent's workspace is the source, and what to copy must be said.
+    /// </summary>
+    internal sealed record ImportRequest(Guid? AgentId, string? Path, Guid? ConversationId = null, string?[]? Paths = null);
 
     internal sealed record CloneRequest(string? Url, string? Token)
     {
@@ -253,12 +259,26 @@ internal static class CodingEndpoints
         if (await ProviderCannotChatAsync(request.DefaultProviderId, service, providerPlugins, identity.User.Id, cancellationToken) is { } refusal)
             return refusal;
         string? path = null;
+        IReadOnlyList<string>? paths = null;
         if (request.Import is { } import)
         {
-            if (import.AgentId is not { } source || source == Guid.Empty)
-                return Invalid("import.agentId names the agent whose workspace is copied.");
-            path = ProjectImport.NormalizeSourcePath(import.Path);
-            if (path is null) return Invalid("import.path must be a relative directory inside the agent workspace (no '..').");
+            if (import.ConversationId == Guid.Empty || import.AgentId == Guid.Empty || import.ConversationId is null && import.AgentId is null)
+                return Invalid("import.agentId names the agent whose workspace is copied, or import.conversationId the conversation that moves.");
+            if (import.Paths is not null && import.Path is not null)
+                return Invalid("import takes path (one directory, which becomes the project's root) or paths (files and folders kept in place), not both.");
+            if (import.ConversationId is not null && import.Paths is null && import.Path is null)
+                return Invalid("import.paths or import.path says which files come with import.conversationId ([] for none).");
+            if (import.Paths is { } chosen)
+            {
+                paths = ProjectImport.NormalizeSourcePaths(chosen);
+                if (paths is null)
+                    return Invalid($"import.paths must hold at most {ProjectImport.MaximumPaths} relative paths inside the agent workspace (no '..').");
+            }
+            else
+            {
+                path = ProjectImport.NormalizeSourcePath(import.Path);
+                if (path is null) return Invalid("import.path must be a relative directory inside the agent workspace (no '..').");
+            }
         }
         if (request.CloneSource is { } clone && (request.Import is not null || string.IsNullOrWhiteSpace(clone.Url)))
             return Invalid("clone needs url (https://github.com/OWNER/REPOSITORY) and excludes import.");
@@ -266,14 +286,21 @@ internal static class CodingEndpoints
         var created = await service.CreateProjectAsync(identity.User.Id, name, branch, request.DefaultAgentId,
             request.DefaultProviderId, model, request.Import?.AgentId, path, cancellationToken,
             request.CloneSource?.Url, request.CloneSource?.Token, storage, credential, language,
-            request.AddDefaultIgnores == true ? DefaultIgnores(language, packs.Installed) : null);
+            request.AddDefaultIgnores == true ? DefaultIgnores(language, packs.Installed) : null, paths, request.Import?.ConversationId);
         return Results.Created($"/api/projects/{created.Project.Id}", new
         {
             project = ToResponse(created.Project),
             import = created.Import,
-            omittedFiles = created.OmittedFiles.Take(GitEngine.MaximumOmittedReported)
+            omittedFiles = created.OmittedFiles.Take(GitEngine.MaximumOmittedReported),
+            conversation = created.Conversation is { } moved ? ToResponse(moved.Branch) : null,
+            worktreeError = created.Conversation?.WorktreeError
         });
     });
+
+    private static Task<IResult> ProjectSourcesAsync(Guid conversationId, CodingService service, WorkspaceSettings workspaces,
+        CurrentIdentity identity, CancellationToken cancellationToken) => GuardAsync(async () =>
+        await ProjectFromConversation.SourcesAsync(service.Store, workspaces, identity.User.Id, conversationId, cancellationToken) is { } sources
+            ? Results.Ok(sources) : ApiErrors.NotFound("conversation"));
 
     /// <summary>
     /// A pinned provider must be able to run the project's conversations: its type and Use for setting

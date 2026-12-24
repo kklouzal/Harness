@@ -201,6 +201,14 @@ public sealed class CodingContractTests
             "yourself.\n" + tail, CodingOverlay.Block(root));
         Assert.Equal(rootHead + "a GitHub pull request from this branch, which the user opens or updates with /pr; never merge into it " +
             "yourself.\n" + tail, CodingOverlay.Block(root with { HasUpstream = true }));
+        // A conversation that moved in from a chat, whose earlier messages name the agent workspace.
+        string Moved(string? folder) => CodingOverlay.Block(root with { MovedFrom = new("/workspaces/a", folder) });
+        const string movedTail = ". Work on these copies, not on absolute paths from earlier messages. A file those messages name may not have been " +
+            "copied; if you need it, ask the user for it.\n";
+        const string moved = "This conversation began as a chat in the agent workspace /workspaces/a and moved into this project with a copy of its files";
+        Assert.Equal(CodingOverlay.Block(root).Replace(tail, moved + ", at the same relative paths" + movedTail + tail, StringComparison.Ordinal), Moved(null));
+        Assert.Equal(CodingOverlay.Block(root).Replace(tail, moved + ": the content of the workspace's projects/site/ is this worktree's root" + movedTail + tail,
+            StringComparison.Ordinal), Moved("projects/site"));
         // The lead's role joins the main agent's block (which CodingOverlay.LoadAsync decides).
         Assert.Equal(CodingOverlay.Block(root).Replace(tail, CodingLead.Role.ReplaceLineEndings("\n") + tail, StringComparison.Ordinal),
             CodingOverlay.Block(root with { Lead = true }));

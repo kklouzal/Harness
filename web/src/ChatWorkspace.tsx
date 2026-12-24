@@ -4466,7 +4466,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       created={(result, summary) => {
         codingProjects.upsertProject(result.project)
         setRevealedProjectId(result.project.id)
-        setCodingNotice({ tone: 'success', text: summary, details: result.omittedFiles })
+        setCodingNotice(result.worktreeError ? { tone: 'warning', details: result.omittedFiles,
+          text: `${summary} Its worktree is not ready: ${result.worktreeError} Harness retries before the next turn.` }
+          : { tone: 'success', text: summary, details: result.omittedFiles })
+        const moved = result.conversation
+        if (moved) openCreatedConversation({ agentId: moved.agentId, explicitNavigationGeneration: explicitNavigationGenerationRef.current },
+          { id: moved.conversationId, agentId: moved.agentId, projectId: result.project.id })
       }} defaultAgentId={selectedAgentId ?? agents[0]?.id ?? ''} />}
     {codingDialog.kind === 'new-conversation' && <CodingConversationDialog execution={execution} agents={agents} close={closeCodingDialog}
       beginCreation={agentId => {

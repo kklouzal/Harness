@@ -117,7 +117,7 @@ internal sealed class McpResourceService(McpStore store, McpConnectionManager co
                             $"A turn may stage at most {AttachmentLimits.TurnLimitDescription}; remove staged files before attaching {Bound(resolved)}.");
                     case AttachmentStaging.StageStatus.AgentChanged:
                         throw new McpException("conversation_busy",
-                            "The conversation's agent changed before the resource was attached. Reload and attach it again.");
+                            "The conversation's agent or project changed before the resource was attached. Reload and attach it again.");
                     default:
                         throw new McpException("conversation_not_found", "The conversation was not found.");
                 }

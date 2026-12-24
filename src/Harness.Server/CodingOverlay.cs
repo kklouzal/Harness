@@ -7,7 +7,13 @@ using Npgsql;
 // Ledger: that lead keeps a task ledger (TaskLedger).
 internal sealed record CodingOverlayContext(string ProjectName, string Branch, string BaseBranch, Guid CodingConversationId,
     bool Child, IReadOnlyList<LanguagePackNote>? LanguagePacks = null, bool HasUpstream = false, bool Member = false,
-    bool Lead = false, bool Ledger = false);
+    bool Lead = false, bool Ledger = false, ChatOrigin? MovedFrom = null);
+
+/// <summary>
+/// Where a conversation worked before it moved into its project (<see cref="ProjectFromConversation"/>): the sandbox path of
+/// the agent workspace, and its folder that became the project's root (null: the files kept their relative paths).
+/// </summary>
+internal sealed record ChatOrigin(string Workspace, string? Root);
 
 /// <summary>An installed language pack that applies to the project, with its toolchain notes.</summary>
 internal sealed record LanguagePackNote(string Language, string Notes);
@@ -79,6 +85,13 @@ internal static class CodingOverlay
                     ? " only through a GitHub pull request from this branch, which the user opens or updates with /pr; never merge into it yourself.\n"
                     : " only through pull requests, which this local project does not have (it has no GitHub upstream); never merge into it yourself.\n");
         if (coding.Lead) builder.Append(coding.Ledger ? CodingLead.RoleWithLedger : CodingLead.Role);
+        // Standing, not a notice at one turn's input: the earlier messages, or a summary of them, stay in the context.
+        if (coding.MovedFrom is { } chat)
+            builder.Append("This conversation began as a chat in the agent workspace ").Append(chat.Workspace)
+                .Append(" and moved into this project with a copy of its files")
+                .Append(chat.Root is null ? ", at the same relative paths" : $": the content of the workspace's {chat.Root}/ is this worktree's root")
+                .Append(". Work on these copies, not on absolute paths from earlier messages. A file those messages name may not have been ")
+                .Append("copied; if you need it, ask the user for it.\n");
         builder.Append("Plan and Build modes: you are in Build mode unless a Harness coding notice at a turn's input says Plan mode.\n");
         builder.Append("The Playwright tools run in the agent workspace; files they save are copied here under .playwright-cli/ (worktree_path in their result).\n");
         // Toolchain notes live here, not in a frame: they are standing instructions that change only
@@ -114,7 +127,7 @@ internal static class CodingOverlay
             WITH RECURSIVE {CodingStore.ParentChainSql("@conversation")}
             SELECT p.name, b.branch_name, COALESCE(source.branch_name, p.default_branch), b.conversation_id, b.conversation_id <> @conversation,
                    p.id, EXISTS (SELECT 1 FROM project_upstreams u WHERE u.project_id = p.id), b.source_conversation_id IS NOT NULL,
-                   b.owner_user_id
+                   b.owner_user_id, cc.moved_from_chat_at IS NOT NULL, cc.moved_root, b.agent_id
             FROM parent_chain chain
             JOIN project_branches b ON b.conversation_id = chain.conversation_id
             JOIN projects p ON p.id = b.project_id
@@ -128,7 +141,11 @@ internal static class CodingOverlay
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken)) return null;
             context = new(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetGuid(3), reader.GetBoolean(4),
-                HasUpstream: reader.GetBoolean(6), Member: reader.GetBoolean(7) && !reader.GetBoolean(4));
+                HasUpstream: reader.GetBoolean(6), Member: reader.GetBoolean(7) && !reader.GetBoolean(4),
+                // A member has its own transcript, which began in the worktree or names its parent's task.
+                MovedFrom: reader.GetBoolean(4) || !reader.GetBoolean(9) ? null
+                    : new(ExecutionRootLayout.ExecPath(ExecutionRootLayout.AgentRelativePath(reader.GetGuid(11))),
+                        reader.IsDBNull(10) ? null : reader.GetString(10)));
             (project, owner) = (reader.GetGuid(5), reader.GetGuid(8));
         }
         if (context is { Child: false, Member: false })

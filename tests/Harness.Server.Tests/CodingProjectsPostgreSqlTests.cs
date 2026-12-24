@@ -159,6 +159,267 @@ public sealed class CodingProjectsPostgreSqlTests
         return execution;
     }
 
+    private static async Task<Guid> CreateChatAsync(Harness harness, Guid agent, string title)
+    {
+        using var response = await harness.Client.PostAsJsonAsync($"/api/agents/{agent}/conversations", new { title }, Token);
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        return (await Json(response)).GetProperty("id").GetGuid();
+    }
+
+    /// <summary>A finished run of the conversation that made these tool calls; returns the tool executions' IDs.</summary>
+    private static async Task<Guid[]> InsertToolCallsAsync(Harness harness, Guid agent, Guid conversation, params (string Tool, object Arguments)[] calls)
+    {
+        await using var connection = new NpgsqlConnection(harness.ConnectionString);
+        await connection.OpenAsync(Token);
+        var run = Guid.NewGuid();
+        var ids = calls.Select(_ => Guid.NewGuid()).ToArray();
+        await using (var insert = new NpgsqlCommand("""
+            INSERT INTO runs (id, owner_user_id, conversation_id, execution_scope_id, status, completed_at)
+            VALUES (@run, @owner, @conversation, (SELECT id FROM execution_scopes WHERE conversation_id=@conversation AND kind='ordinary'),
+                'succeeded', clock_timestamp());
+            """, connection))
+        {
+            insert.Parameters.AddWithValue("run", run);
+            insert.Parameters.AddWithValue("owner", harness.Owner.Id);
+            insert.Parameters.AddWithValue("conversation", conversation);
+            await insert.ExecuteNonQueryAsync(Token);
+        }
+        for (var index = 0; index < calls.Length; index++)
+        {
+            var arguments = JsonSerializer.Serialize(calls[index].Arguments);
+            await using var insert = new NpgsqlCommand("""
+                INSERT INTO tool_executions (id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence, provider_call_id,
+                    provider_turn_id, provider_tool_name, provider_arguments_json, provider_result_content, command, status, exit_code,
+                    started_at, completed_at)
+                VALUES (@id, @owner, @agent, @conversation, @run, @sequence, @sequence, @call, gen_random_uuid(), @tool, @arguments, 'Done',
+                    @command, 'succeeded', 0, clock_timestamp(), clock_timestamp());
+                """, connection);
+            insert.Parameters.AddWithValue("id", ids[index]);
+            insert.Parameters.AddWithValue("owner", harness.Owner.Id);
+            insert.Parameters.AddWithValue("agent", agent);
+            insert.Parameters.AddWithValue("conversation", conversation);
+            insert.Parameters.AddWithValue("run", run);
+            insert.Parameters.AddWithValue("sequence", index + 1);
+            insert.Parameters.AddWithValue("call", $"call-{index}");
+            insert.Parameters.AddWithValue("tool", calls[index].Tool);
+            insert.Parameters.AddWithValue("arguments", arguments);
+            insert.Parameters.AddWithValue("command", calls[index].Tool == "exec"
+                ? JsonDocument.Parse(arguments).RootElement.GetProperty("command").GetString()! : calls[index].Tool);
+            await insert.ExecuteNonQueryAsync(Token);
+        }
+        return ids;
+    }
+
+    private static async Task WriteAsync(string root, string path, string content)
+    {
+        var file = Path.Combine(root, path);
+        Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+        await File.WriteAllTextAsync(file, content, Token);
+    }
+
+    private static async Task<CodingOverlayContext?> OverlayAsync(Harness harness, Guid conversation)
+    {
+        await using var connection = new NpgsqlConnection(harness.ConnectionString);
+        await connection.OpenAsync(Token);
+        return await CodingOverlay.LoadAsync(connection, null, conversation, null, Token);
+    }
+
+    /// <summary>A project made from one conversation of a chat agent (docs/coding.md "From one conversation").</summary>
+    public sealed class ProjectFromConversationCases
+    {
+        [PostgreSqlFact]
+        public async Task AChatMovesIntoANewProjectWithItsFilesAttachmentsAndLogsAndLeavesTheWorkspaceAsItWas()
+        {
+            SkipWithoutGit();
+            await using var harness = await StartAsync("coding-from-chat");
+            var agent = await CreateAgentAsync(harness.Client);
+            var chat = await CreateChatAsync(harness, agent, "Site rebuild");
+            var other = await CreateChatAsync(harness, agent, "Another project");
+            var workspace = Path.Combine(harness.OwnerRoot, agent.ToString("D"));
+            foreach (var (path, content) in new[] { ("site/index.html", "<h1>one</h1>\n"), ("site/css/a.css", "a{}\n"), ("deploy.py", "print(1)\n"),
+                         ("other/app.py", "print(2)\n"), ("untouched.md", "x\n") })
+                await WriteAsync(workspace, path, content);
+            using var upload = new MultipartFormDataContent();
+            using var bytes = new ByteArrayContent("the brief\n"u8.ToArray());
+            bytes.Headers.ContentType = new("text/plain");
+            upload.Add(bytes, "file", "brief.txt");
+            using var staged = await harness.Client.PostAsync($"/api/conversations/{chat}/attachments", upload, Token);
+            Assert.Equal(HttpStatusCode.Created, staged.StatusCode);
+            var attachment = await Json(staged);
+            var attachmentId = attachment.GetProperty("id").GetGuid();
+            var inbox = attachment.GetProperty("workspacePath").GetString()!;
+            Assert.StartsWith("inbox/", inbox);
+            Guid first;
+            using (var turn = await harness.Client.PostAsJsonAsync($"/api/conversations/{chat}/turns", new { content = "Rebuild the site", attachmentIds = new[] { attachmentId } }, Token))
+                first = (await Json(turn)).GetProperty("run").GetProperty("id").GetGuid();
+            await FinishRunAsync(harness, first);
+            var calls = await InsertToolCallsAsync(harness, agent, chat, ("file_create", new { path = "site/index.html", content = "\"path\": \"other/app.py\"" }),
+                ("file_edit", new { path = $"/workspaces/{agent:D}/site/css/a.css" }), ("exec", new { command = "python3 deploy.py --check" }),
+                ("file_read", new { path = "other/app.py" }));
+            var others = await InsertToolCallsAsync(harness, agent, other, ("file_create", new { path = "other/app.py" }), ("exec", new { command = "cat deploy.py" }));
+            var job = Guid.NewGuid();
+            foreach (var path in new[] { $".harness/exec-output/{calls[2]:N}/stdout.log", $".harness/exec-output/{others[1]:N}/stdout.log",
+                         $".harness/exec-jobs/{chat:D}/{job:D}/stdout.log", $".harness/exec-jobs/{other:D}/{job:D}/stdout.log" })
+                await WriteAsync(workspace, path, path);
+
+            // Proposed: what this conversation changed, and what its commands ran; not what it only read of another's.
+            var sources = await GetJsonAsync(harness, $"/api/conversations/{chat}/project-sources");
+            Assert.Equal(JsonValueKind.Null, sources.GetProperty("refusal").ValueKind);
+            Assert.Equal(["site directory 2 0 True", "deploy.py file 0 0 True", "other directory 0 1 False",
+                    ".gitignore file 0 0 False", "untouched.md file 0 0 False"],
+                sources.GetProperty("entries").EnumerateArray().Select(entry => string.Join(' ', entry.GetProperty("path").GetString(),
+                    entry.GetProperty("kind").GetString(), entry.GetProperty("changedFiles").GetInt32(),
+                    entry.GetProperty("otherConversations").GetInt32(), entry.GetProperty("suggested").GetBoolean())));
+
+            using var response = await harness.Client.PostAsJsonAsync("/api/projects",
+                new { name = "Site", defaultAgentId = agent, import = new { conversationId = chat, paths = new[] { "site", "deploy.py" } } }, Token);
+            Assert.True(response.StatusCode == HttpStatusCode.Created, await response.Content.ReadAsStringAsync(Token));
+            var created = await Json(response);
+            Assert.Equal(JsonValueKind.Null, created.GetProperty("worktreeError").ValueKind);
+            Assert.Equal(chat, created.GetProperty("conversation").GetProperty("conversationId").GetGuid());
+            Assert.Equal(3, created.GetProperty("import").GetProperty("files").GetInt64());
+            var project = created.GetProperty("project").GetProperty("id").GetGuid();
+            Assert.Equal(["deploy.py", "site/css/a.css", "site/index.html"], (await GitAsync(harness,
+                ExecRootDescriptor.Project(harness.Owner.Id, agent, project), "ls-tree", "-r", "--name-only", "refs/heads/main")).Split('\n'));
+
+            // The conversation keeps its ID and turns, and is the project's; the agent's other chat is untouched.
+            var listed = (await GetJsonAsync(harness, $"/api/agents/{agent}/conversations")).EnumerateArray()
+                .ToDictionary(item => item.GetProperty("id").GetGuid(), item => item.GetProperty("projectId"));
+            Assert.Equal(project, listed[chat].GetGuid());
+            Assert.Equal(JsonValueKind.Null, listed[other].ValueKind);
+            Assert.Contains((await GetJsonAsync(harness, $"/api/conversations/{chat}/runs")).EnumerateArray(), run => run.GetProperty("id").GetGuid() == first);
+
+            // Its attachment and logs are in the worktree, where the transcript's paths and links now lead; the rest stayed.
+            var branch = (await harness.Store.GetBranchAsync(harness.Owner.Id, chat, Token))!;
+            Assert.Equal("present", branch.WorktreeState);
+            var worktree = harness.Service.Worktree(branch);
+            Assert.Equal("the brief\n", await File.ReadAllTextAsync(Path.Combine(worktree.ServerPath, ".harness", inbox), Token));
+            using (var content = await harness.Client.GetAsync($"/api/attachments/{attachmentId}/content", Token))
+                Assert.Equal("the brief\n", await content.Content.ReadAsStringAsync(Token));
+            foreach (var (path, moved) in new[] { ($".harness/exec-output/{calls[2]:N}/stdout.log", true), ($".harness/exec-output/{others[1]:N}/stdout.log", false),
+                         ($".harness/exec-jobs/{chat:D}/{job:D}/stdout.log", true), ($".harness/exec-jobs/{other:D}/{job:D}/stdout.log", false), (inbox, true) })
+            {
+                Assert.Equal(!moved, File.Exists(Path.Combine(workspace, path)));
+                if (path != inbox) Assert.Equal(moved, File.Exists(Path.Combine(worktree.ServerPath, path)));
+            }
+            Assert.All(["site/index.html", "site/css/a.css", "deploy.py", "other/app.py"], path => Assert.True(File.Exists(Path.Combine(workspace, path))));
+            Assert.Empty((await harness.Service.Engine.StatusAsync(worktree.Root, 10, Token)).Item1);
+            Assert.Equal(new ChatOrigin($"/workspaces/{agent:D}", null), (await OverlayAsync(harness, chat))!.MovedFrom);
+
+            // It works on as a coding conversation; editing a turn from before the move returns the files to the import.
+            var next = await AdmitTurnAsync(harness, chat, "Change the title");
+            await File.WriteAllTextAsync(Path.Combine(worktree.ServerPath, "site", "index.html"), "<h1>two</h1>\n", Token);
+            Assert.NotNull(await harness.Service.CommitTurnAsync(worktree, harness.Owner.Id, next, Token));
+            await FinishRunAsync(harness, next);
+            using (var edited = await harness.Client.PostAsJsonAsync($"/api/conversations/{chat}/edit-turn", new { runId = first, content = "Rebuild it differently" }, Token))
+                Assert.True(edited.StatusCode == HttpStatusCode.Accepted, await edited.Content.ReadAsStringAsync(Token));
+            Assert.Equal("<h1>one</h1>\n", await File.ReadAllTextAsync(Path.Combine(worktree.ServerPath, "site", "index.html"), Token));
+
+            using var again = await harness.Client.PostAsJsonAsync("/api/projects", new { name = "Again", import = new { conversationId = chat, paths = Array.Empty<string>() } }, Token);
+            Assert.Equal(HttpStatusCode.Conflict, again.StatusCode);
+        }
+
+        [PostgreSqlFact]
+        public async Task AChosenFolderBecomesTheRootAndAChatWithoutFilesMovesToo()
+        {
+            SkipWithoutGit();
+            await using var harness = await StartAsync("coding-from-chat-root");
+            var agent = await CreateAgentAsync(harness.Client);
+            var (chat, empty) = (await CreateChatAsync(harness, agent, "Rooted"), await CreateChatAsync(harness, agent, "Only talk"));
+            // An agent that never used a tool has no workspace yet.
+            var none = await GetJsonAsync(harness, $"/api/conversations/{empty}/project-sources");
+            Assert.Equal((0, false), (none.GetProperty("entries").GetArrayLength(), none.GetProperty("truncated").GetBoolean()));
+            using (var talk = await harness.Client.PostAsJsonAsync("/api/projects", new { name = "Talk", import = new { conversationId = empty, paths = Array.Empty<string>() } }, Token))
+            {
+                Assert.True(talk.StatusCode == HttpStatusCode.Created, await talk.Content.ReadAsStringAsync(Token));
+                var body = await Json(talk);
+                Assert.Equal((JsonValueKind.Null, JsonValueKind.Null), (body.GetProperty("import").ValueKind, body.GetProperty("worktreeError").ValueKind));
+                Assert.Equal(empty, body.GetProperty("conversation").GetProperty("conversationId").GetGuid());
+            }
+
+            var workspace = Path.Combine(harness.OwnerRoot, agent.ToString("D"));
+            await WriteAsync(workspace, "projects/site/index.html", "one\n");
+            await WriteAsync(workspace, "projects/site/.gitignore", "*.log\n");
+            await WriteAsync(workspace, "projects/site/debug.log", "x\n");
+            using var response = await harness.Client.PostAsJsonAsync("/api/projects", new { name = "Site", import = new { conversationId = chat, path = "projects/site/" } }, Token);
+            Assert.True(response.StatusCode == HttpStatusCode.Created, await response.Content.ReadAsStringAsync(Token));
+            var branch = (await harness.Store.GetBranchAsync(harness.Owner.Id, chat, Token))!;
+            Assert.Equal([".gitignore", "index.html"], (await GitAsync(harness, harness.Service.Worktree(branch).Root, "ls-files")).Split('\n'));
+            Assert.Equal(new ChatOrigin($"/workspaces/{agent:D}", "projects/site"), (await OverlayAsync(harness, chat))!.MovedFrom);
+        }
+
+        [PostgreSqlFact]
+        public async Task AMoveIsRefusedWithoutAProjectWhileTheChatWorksOrBelongsElsewhere()
+        {
+            SkipWithoutGit();
+            await using var harness = await StartAsync("coding-from-chat-refused");
+            var agent = await CreateAgentAsync(harness.Client);
+            var second = await CreateAgentAsync(harness.Client, "Second");
+            var chat = await CreateChatAsync(harness, agent, "Busy");
+            await WriteAsync(Path.Combine(harness.OwnerRoot, agent.ToString("D")), "app/main.c", "x\n");
+
+            async Task RefusedAsync(HttpStatusCode expected, object import, string? message = null)
+            {
+                using var refused = await harness.Client.PostAsJsonAsync("/api/projects", new { name = "Refused", import }, Token);
+                var body = await refused.Content.ReadAsStringAsync(Token);
+                Assert.True(expected == refused.StatusCode, body);
+                if (message is not null) Assert.Contains(message, body);
+                Assert.Empty((await GetJsonAsync(harness, "/api/projects")).EnumerateArray());
+            }
+            await RefusedAsync(HttpStatusCode.BadRequest, new { conversationId = chat }, "import.paths or import.path");
+            await RefusedAsync(HttpStatusCode.BadRequest, new { conversationId = chat, path = "app", paths = new[] { "app" } }, "not both");
+            await RefusedAsync(HttpStatusCode.BadRequest, new { conversationId = chat, paths = new[] { "../app" } });
+            await RefusedAsync(HttpStatusCode.BadRequest, new { conversationId = chat, paths = new[] { "gone" } }, "no longer in the agent workspace");
+            await RefusedAsync(HttpStatusCode.BadRequest, new { conversationId = chat, agentId = second, paths = new[] { "app" } });
+            await RefusedAsync(HttpStatusCode.NotFound, new { conversationId = Guid.NewGuid(), paths = new[] { "app" } });
+            await GetJsonAsync(harness, $"/api/conversations/{Guid.NewGuid()}/project-sources", HttpStatusCode.NotFound);
+
+            var run = await AdmitTurnAsync(harness, chat, "Work");
+            await RefusedAsync(HttpStatusCode.Conflict, new { conversationId = chat, paths = new[] { "app" } }, "still working");
+            Assert.Contains("still working", (await GetJsonAsync(harness, $"/api/conversations/{chat}/project-sources")).GetProperty("refusal").GetString());
+            await FinishRunAsync(harness, run);
+
+            // A turn between the copy and the move: its changes may be missing from the copy.
+            var movable = await ProjectFromConversation.RequireMovableAsync(harness.Store, harness.Owner.Id, chat, Token);
+            await FinishRunAsync(harness, await AdmitTurnAsync(harness, chat, "Change a file meanwhile"));
+            await using (var ownerDb = await harness.Store.BeginAsync(harness.Owner.Id, Token))
+            {
+                var failure = await Assert.ThrowsAsync<CodingConflictException>(() => ProjectFromConversation.MoveAsync(ownerDb.Connection,
+                    ownerDb.Transaction, harness.Owner.Id, Guid.NewGuid(), movable, null, Token));
+                Assert.Contains("new turn while its files were copied", failure.Message);
+            }
+
+            // A subagent's conversation moves only with its parent, whose worktree it then shares.
+            Guid child = Guid.NewGuid(), task = Guid.NewGuid();
+            var tool = (await InsertToolCallsAsync(harness, agent, chat, ("subagent_create", new { })))[0];
+            await using (var connection = new NpgsqlConnection(harness.ConnectionString))
+            {
+                await connection.OpenAsync(Token);
+                await using var member = new NpgsqlCommand("""
+                    INSERT INTO conversations (id, owner_user_id, agent_id, title) VALUES (@child, @owner, @agent, '[Subagent] Child');
+                    INSERT INTO team_members(id,owner_user_id,team_conversation_id,parent_conversation_id,conversation_id,handle,title,creation_tool_id)
+                        VALUES(@task,@owner,@parent,@parent,@child,'task-1','Child',@tool);
+                    """, connection);
+                member.Parameters.AddWithValue("child", child);
+                member.Parameters.AddWithValue("task", task);
+                member.Parameters.AddWithValue("tool", tool);
+                member.Parameters.AddWithValue("owner", harness.Owner.Id);
+                member.Parameters.AddWithValue("agent", agent);
+                member.Parameters.AddWithValue("parent", chat);
+                await member.ExecuteNonQueryAsync(Token);
+            }
+            await RefusedAsync(HttpStatusCode.Conflict, new { conversationId = child, paths = new[] { "app" } }, "Choose that one");
+            await InsertToolCallsAsync(harness, agent, child, ("file_edit", new { path = "app/main.c" }));
+            Assert.True((await GetJsonAsync(harness, $"/api/conversations/{chat}/project-sources")).GetProperty("entries")[0].GetProperty("suggested").GetBoolean());
+            using var moved = await harness.Client.PostAsJsonAsync("/api/projects", new { name = "Moved", import = new { conversationId = chat, path = "app" } }, Token);
+            Assert.True(moved.StatusCode == HttpStatusCode.Created, await moved.Content.ReadAsStringAsync(Token));
+            var roots = harness.Factory.Services.GetRequiredService<ExecutionRootResolver>();
+            Assert.Equal((await roots.ResolveAsync(harness.Owner.Id, agent, chat, Token)).ServerPath,
+                (await roots.ResolveAsync(harness.Owner.Id, agent, child, Token)).ServerPath);
+            Assert.Null((await OverlayAsync(harness, child))!.MovedFrom);
+        }
+    }
+
     /// <summary>One of CodingProjectsPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
     public sealed class CodingProjectsCases1
     {

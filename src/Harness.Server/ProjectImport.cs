@@ -11,6 +11,7 @@ internal static class ProjectImport
     internal const int MaximumEntries = 200_000;
     internal const long MaximumBytes = 8L * 1024 * 1024 * 1024;
     internal const int MaximumDepth = 64;
+    internal const int MaximumPaths = 500;
     private const int MaximumSourcePathLength = 1024;
 
     // Runtime state of an agent workspace or worktree root (D3), skipped at the source root.
@@ -39,8 +40,99 @@ internal static class ProjectImport
             ? null : string.Join('/', segments);
     }
 
+    /// <summary>
+    /// Normalizes chosen files and folders (each as <see cref="NormalizeSourcePath"/>, the workspace itself excluded):
+    /// ordered, without repeats and without what a chosen folder already contains. Null when one is not such a path or
+    /// there are more than <see cref="MaximumPaths"/>.
+    /// </summary>
+    internal static IReadOnlyList<string>? NormalizeSourcePaths(IReadOnlyList<string?> paths)
+    {
+        if (paths.Count > MaximumPaths) return null;
+        var normalized = paths.Select(path => path is null ? null : NormalizeSourcePath(path)).ToArray();
+        if (normalized.Any(path => path is null or ".")) return null;
+        var chosen = normalized.ToHashSet(StringComparer.Ordinal);
+        return chosen.Where(path => !Parents(path!).Any(chosen.Contains)).Order(StringComparer.Ordinal).ToArray()!;
+
+        static IEnumerable<string> Parents(string path)
+        {
+            for (var end = path.LastIndexOf('/'); end > 0; end = path.LastIndexOf('/', end - 1)) yield return path[..end];
+        }
+    }
+
+    /// <summary>Copies the directory <paramref name="sourcePath"/>, whose content becomes the destination's.</summary>
     internal static Result Copy(string workspaceRoot, Guid agentId, string sourcePath, string destinationRoot,
+        CancellationToken cancellationToken) => Copy(workspaceRoot, agentId, destinationRoot, sourcePath == ".",
+        (agent, destination, state) =>
+    {
+        var source = agent;
+        var owned = new List<WorkspaceFileSystem.DirectoryHandle>();
+        try
+        {
+            if (sourcePath != ".")
+                foreach (var segment in sourcePath.Split('/')) owned.Add(source = OpenSourceDirectory(source, segment, sourcePath));
+            CopyDirectory(source, destination, 0, state);
+        }
+        finally
+        {
+            foreach (var handle in owned) handle.Dispose();
+        }
+    }, cancellationToken);
+
+    /// <summary>
+    /// Copies chosen files and folders (<see cref="NormalizeSourcePaths"/>) to the same relative paths, so relative paths
+    /// that name them stay true. One that is not there fails the import.
+    /// </summary>
+    internal static Result CopyPaths(string workspaceRoot, Guid agentId, IReadOnlyList<string> paths, string destinationRoot,
+        CancellationToken cancellationToken) => Copy(workspaceRoot, agentId, destinationRoot, true,
+        (agent, destination, state) =>
+    {
+        foreach (var path in paths)
+        {
+            var segments = path.Split('/');
+            var (source, target, reincluded) = (agent, destination, Reincluded(agent, null));
+            var owned = new List<WorkspaceFileSystem.DirectoryHandle>();
+            try
+            {
+                foreach (var segment in segments[..^1])
+                {
+                    owned.Add(source = OpenSourceDirectory(source, segment, path));
+                    owned.Add(target = target.EnsureDirectory(segment, "import"));
+                    reincluded = Reincluded(source, reincluded);
+                }
+                if (source.Inspect(segments[^1]).Kind == WorkspaceFileSystem.EntryKind.Missing)
+                    throw new ImportException($"'{path}' is no longer in the agent workspace. Choose the files again.");
+                CopyEntry(source, target, segments[^1], segments.Length - 1, state, harnessRoot: segments is [".harness", _], reincluded);
+            }
+            finally
+            {
+                foreach (var handle in owned) handle.Dispose();
+            }
+        }
+    }, cancellationToken);
+
+    /// <summary>Copies the directory <paramref name="name"/> as it is, runtime files included, within the same bounds.</summary>
+    internal static void CopyTree(WorkspaceFileSystem.DirectoryHandle source, WorkspaceFileSystem.DirectoryHandle destination, string name,
         CancellationToken cancellationToken)
+    {
+        using var from = source.OpenExistingDirectory(name);
+        using var to = destination.EnsureDirectory(name, "import");
+        CopyDirectory(from, to, 1, new(false, cancellationToken));
+    }
+
+    private static WorkspaceFileSystem.DirectoryHandle OpenSourceDirectory(WorkspaceFileSystem.DirectoryHandle parent,
+        string segment, string sourcePath)
+    {
+        try { return parent.OpenExistingDirectory(segment); }
+        catch (IOException exception)
+        {
+            throw new ImportException(WorkspaceFileSystem.IsSymbolicLinkRefusal(exception)
+                ? $"The import source '{sourcePath}' passes through a symbolic link; choose the real directory."
+                : $"The import source '{sourcePath}' is not a directory in the agent workspace.");
+        }
+    }
+
+    private static Result Copy(string workspaceRoot, Guid agentId, string destinationRoot, bool fromWorkspaceRoot,
+        Action<WorkspaceFileSystem.DirectoryHandle, WorkspaceFileSystem.DirectoryHandle, CopyState> copy, CancellationToken cancellationToken)
     {
         WorkspaceFileSystem.DirectoryHandle agent;
         // An agent that never ran has no workspace yet: a refused import (400), not a server fault.
@@ -52,34 +144,22 @@ internal static class ProjectImport
                 : "The agent's workspace does not exist yet (the agent has not run); there is nothing to import.");
         }
         using var _ = agent;
-        var source = agent;
-        var owned = new List<WorkspaceFileSystem.DirectoryHandle>();
-        try
-        {
-            if (sourcePath != ".")
-            {
-                foreach (var segment in sourcePath.Split('/'))
-                {
-                    try { source = source.OpenExistingDirectory(segment); }
-                    catch (IOException exception)
-                    {
-                        throw new ImportException(WorkspaceFileSystem.IsSymbolicLinkRefusal(exception)
-                            ? $"The import source '{sourcePath}' passes through a symbolic link; choose the real directory."
-                            : $"The import source '{sourcePath}' is not a directory in the agent workspace.");
-                    }
-                    owned.Add(source);
-                }
-            }
-            using var destination = WorkspaceFileSystem.OpenExistingDirectoryChain(destinationRoot, []);
-            var state = new CopyState(sourcePath == ".", cancellationToken);
-            CopyDirectory(source, destination, 0, state);
-            return new(state.Files, state.Directories, state.Links, state.Bytes, state.Special, state.Runtime, state.Repositories);
-        }
-        finally
-        {
-            foreach (var handle in owned) handle.Dispose();
-        }
+        using var destination = WorkspaceFileSystem.OpenExistingDirectoryChain(destinationRoot, []);
+        var state = new CopyState(fromWorkspaceRoot, cancellationToken);
+        copy(agent, destination, state);
+        return new(state.Files, state.Directories, state.Links, state.Bytes, state.Special, state.Runtime, state.Repositories);
     }
+
+    /// <summary>
+    /// Whether the workspace root's entry <paramref name="name"/> is never project content: Harness's runtime state, a
+    /// repository, or a dependency or cache tree the default excludes name.
+    /// </summary>
+    internal static bool IsRuntimeRootEntry(string name) => name is ".git" or ".harness" || IsRuntimeEntry(name, workspaceRoot: true)
+        || DefaultExcludedDirectories.Contains(name);
+
+    private static bool IsRuntimeEntry(string name, bool workspaceRoot) => RootRuntimeEntries.Contains(name, StringComparer.Ordinal)
+        || name.StartsWith(".playwright", StringComparison.Ordinal)
+        || workspaceRoot && WorkspaceRootAttachmentAreas.Contains(name, StringComparer.Ordinal);
 
     private sealed class CopyState(bool workspaceRoot, CancellationToken cancellationToken)
     {
@@ -97,56 +177,57 @@ internal static class ProjectImport
         var names = source.EnumerateEntryNames().Order(StringComparer.Ordinal).ToArray();
         // A .gitignore applies to its directory and everything below it.
         if (Array.BinarySearch(names, ".gitignore", StringComparer.Ordinal) >= 0) reincluded = Reincluded(source, reincluded);
-        foreach (var name in names)
+        foreach (var name in names) CopyEntry(source, destination, name, depth, state, harnessRoot, reincluded);
+    }
+
+    private static void CopyEntry(WorkspaceFileSystem.DirectoryHandle source, WorkspaceFileSystem.DirectoryHandle destination,
+        string name, int depth, CopyState state, bool harnessRoot, IReadOnlySet<string>? reincluded)
+    {
+        state.CancellationToken.ThrowIfCancellationRequested();
+        if (++state.Entries > MaximumEntries)
+            throw new ImportException($"The import source has more than {MaximumEntries} entries. Import a subfolder, or remove build output and dependency folders from it first.");
+        if (name == ".git")
         {
-            state.CancellationToken.ThrowIfCancellationRequested();
-            if (++state.Entries > MaximumEntries)
-                throw new ImportException($"The import source has more than {MaximumEntries} entries. Import a subfolder, or remove build output and dependency folders from it first.");
-            if (name == ".git")
-            {
-                state.Repositories++;
-                continue;
-            }
-            if (depth == 0 && (RootRuntimeEntries.Contains(name, StringComparer.Ordinal)
-                               || name.StartsWith(".playwright", StringComparison.Ordinal)
-                               || state.WorkspaceRoot && WorkspaceRootAttachmentAreas.Contains(name, StringComparer.Ordinal))
-                || harnessRoot && RootHarnessRuntimeEntries.Contains(name, StringComparer.Ordinal))
-            {
-                state.Runtime++;
-                continue;
-            }
-            var info = source.Inspect(name);
-            switch (info.Kind)
-            {
-                case WorkspaceFileSystem.EntryKind.Directory:
-                    // Dependency and cache trees the repository's default excludes keep out of every commit are never
-                    // part of the project: copying them only spent the bounds (and refused workspaces for them).
-                    if (DefaultExcludedDirectories.Contains(name) && reincluded?.Contains(name) != true)
-                    {
-                        state.Runtime++;
-                        break;
-                    }
-                    using (var child = source.OpenExistingDirectory(name))
-                    using (var target = destination.EnsureDirectory(name, "import"))
-                    {
-                        state.Directories++;
-                        CopyDirectory(child, target, depth + 1, state, harnessRoot: depth == 0 && name == ".harness", reincluded);
-                    }
+            state.Repositories++;
+            return;
+        }
+        if (depth == 0 && IsRuntimeEntry(name, state.WorkspaceRoot)
+            || harnessRoot && RootHarnessRuntimeEntries.Contains(name, StringComparer.Ordinal))
+        {
+            state.Runtime++;
+            return;
+        }
+        var info = source.Inspect(name);
+        switch (info.Kind)
+        {
+            case WorkspaceFileSystem.EntryKind.Directory:
+                // Dependency and cache trees the repository's default excludes keep out of every commit are never
+                // part of the project: copying them only spent the bounds (and refused workspaces for them).
+                if (DefaultExcludedDirectories.Contains(name) && reincluded?.Contains(name) != true)
+                {
+                    state.Runtime++;
                     break;
-                case WorkspaceFileSystem.EntryKind.RegularFile:
-                    CopyFile(source, destination, name, info.Size, state);
-                    break;
-                case WorkspaceFileSystem.EntryKind.SymbolicLink:
-                    destination.ReplaceSymbolicLink(name, source.ReadSymbolicLink(name)
-                        ?? throw new ImportException($"Symbolic link '{name}' could not be read."));
-                    state.Links++;
-                    break;
-                case WorkspaceFileSystem.EntryKind.Missing:
-                    break; // Removed while copying; the copy is of what exists.
-                default:
-                    state.Special++;
-                    break;
-            }
+                }
+                using (var child = source.OpenExistingDirectory(name))
+                using (var target = destination.EnsureDirectory(name, "import"))
+                {
+                    state.Directories++;
+                    CopyDirectory(child, target, depth + 1, state, harnessRoot: depth == 0 && name == ".harness", reincluded);
+                }
+                break;
+            case WorkspaceFileSystem.EntryKind.RegularFile:
+                CopyFile(source, destination, name, info.Size, state);
+                break;
+            case WorkspaceFileSystem.EntryKind.SymbolicLink:
+                destination.ReplaceSymbolicLink(name, source.ReadSymbolicLink(name)
+                    ?? throw new ImportException($"Symbolic link '{name}' could not be read."));
+                state.Links++;
+                break;
+            case WorkspaceFileSystem.EntryKind.Missing:
+                break; // Removed while copying; the copy is of what exists.
+            default:
+                state.Special++;
+                break;
         }
     }
 
