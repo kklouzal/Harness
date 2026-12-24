@@ -125,7 +125,9 @@ public sealed class FileReadRangeTests : IDisposable
 
         var bounded = await Read(new { path = "a.log", tail_lines = 10, max_bytes = 30 });
         Assert.Equal("entry 99999\nentry 100000\n", bounded.GetProperty("content").GetString());
-        Assert.Equal("Only the last 2 lines fit 30 bytes; read earlier ones with end_line=99998.", bounded.GetProperty("warning").GetString());
+        Assert.Equal("Only the last 2 lines fit 30 bytes; read the earlier ones with start_line=99991, end_line=99998.", bounded.GetProperty("warning").GetString());
+        var earlier = await Read(new { path = "a.log", start_line = 99_991, end_line = 99_998 });
+        Assert.Equal(string.Concat(Enumerable.Range(99_991, 8).Select(line => $"entry {line}\n")), earlier.GetProperty("content").GetString());
     }
 
     [Fact]

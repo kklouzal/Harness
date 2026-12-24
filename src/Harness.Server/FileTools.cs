@@ -1062,8 +1062,8 @@ internal static class FileTools
                 }
                 var firstLine = metadata.TotalLines - fitting + 1;
                 if (fitting < Math.Min(tailLines, metadata.TotalLines))
-                    tailWarning = $"Only the last {fitting} lines fit {limit} bytes; read earlier ones with " +
-                                  $"end_line={firstLine - 1}.";
+                    tailWarning = $"Only the last {fitting} lines fit {limit} bytes; read the earlier ones with " +
+                                  $"start_line={Math.Max(1, metadata.TotalLines - tailLines + 1)}, end_line={firstLine - 1}.";
                 arguments = arguments with { StartLine = firstLine };
                 bytes = bytes[offset..];
                 windowStart += offset;
