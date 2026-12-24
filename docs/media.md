@@ -176,7 +176,7 @@ The stored file does not change. The copy lives in `Workspaces:RootPath/.harness
 
 ### Device captures
 
-`desktop_view`, `desktop_act` and `desktop_record` store their files under the conversation's root at `.harness/device-output/<execution>/`, and supply them through the same media path and budget. `media_view` can reopen them. These files and their previews expire after `deviceCaptureRetentionDays` (7 by default), and an expired preview shows as unavailable. Diagnostics never contain screen content. `recording.start` sets `byte_cap = min(256 MiB, effective video limit)`; if the model has no video path, the recording is still allowed up to the default limit, the receipt says the model cannot view it, and no frames are extracted.
+`desktop_view`, `desktop_act` and `desktop_record` store their files under the conversation's root at `.harness/device-output/<execution>/`, and supply them through the same media path and budget. `media_view` can reopen them. These files and their previews expire after `deviceCaptureRetentionDays` (7 by default), and an expired preview shows as unavailable. Diagnostics never contain screen content. `recording.start` sets `byte_cap = min(256 MiB, effective video limit)`; if the model has no video path, the recording is still allowed up to the default limit, the receipt says the model cannot view it, and no frames are extracted. A screen larger than 1920x1080 is recorded scaled down to fit that. `desktop_record` `inspect` never fetches: once a recording has ended its receipt says to call `stop`, which saves the file here and removes it from the device; from then on both actions return the same `workspace_path` for the rest of the run.
 
 ### Saved previews
 

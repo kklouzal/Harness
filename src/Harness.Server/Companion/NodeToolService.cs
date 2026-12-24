@@ -441,7 +441,7 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
     public async ValueTask DisposeAsync()
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(CompanionProtocol.ShutdownDeadlineSeconds));
-        foreach (var recording in _recordings.Values)
+        foreach (var recording in _recordings.Values.Where(recording => recording.Saved is null))
         {
             try
             {

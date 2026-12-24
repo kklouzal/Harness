@@ -37,7 +37,8 @@ internal sealed partial class NodeRunSession
         }
     }
 
-    private sealed record ActiveRecording(string Id, Guid DeviceId);
+    // Saved: the receipt of a recording already saved here. Its file is gone from the device then.
+    private sealed record ActiveRecording(string Id, Guid DeviceId, JsonObject? Saved = null);
 
     internal sealed record CropArguments(
         [property: JsonPropertyName("x")] int X, [property: JsonPropertyName("y")] int Y,
@@ -318,20 +319,28 @@ internal sealed partial class NodeRunSession
                         seconds,
                         fps,
                         byte_cap = cap,
-                        note = request.SupportsVideos
+                        note = (request.SupportsVideos
                             ? "Call desktop_record with action stop to finish and view it. At the byte cap, it stops and keeps what it has."
-                            : "This model cannot see video: the recording will be saved, not shown to you, and stays available to the user and to attach_file."
+                            : "This model cannot see video: the recording will be saved, not shown to you, and stays available to the user and to attach_file.")
+                            + $" A larger screen is scaled down to fit {CompanionProtocol.RecordingWidthMax}x{CompanionProtocol.RecordingHeightMax}: take desktop_act coordinates from desktop_view, not from the video."
                     }));
                 }
             case "inspect" or "stop":
                 {
                     if (arguments.RecordingId is not { Length: > 0 } id) return Refuse("desktop_record needs recording_id from start.");
                     var stop = arguments.Action == "stop";
+                    if (_recordings.TryGetValue(id, out var known) && known.DeviceId == target.DeviceId && known.Saved is { } saved)
+                        return NodeToolOutcome.Succeeded(ModelInputJson.WithoutNullProperties(saved.DeepClone().AsObject()));
                     var outcome = await CallAsync(target, stop ? CompanionProtocol.Methods.RecordingStop : CompanionProtocol.Methods.RecordingInspect,
                         new CompanionRecordingParams(id), stop ? request.ExecutionId : Guid.Empty, TimeSpan.FromSeconds(60), cancellationToken);
                     if (!outcome.IsOk) return NodeToolOutcome.Failed(ToReceipt(target, outcome, book, NodeTools.DesktopRecordName));
                     var result = outcome.ResultAs<CompanionRecordingResult>() ?? throw new ProviderProtocolException("The device returned no recording state.");
-                    if (!stop || result.State == "recording") return NodeToolOutcome.Succeeded(ModelInputJson.WithoutNullProperties(RecordingReceipt(target, result, null, null)));
+                    if (!stop || result.State == "recording")
+                    {
+                        var state = RecordingReceipt(target, result, null, null);
+                        if (result.ArtifactId is not null) state["note"] = "It has ended and is still on the device: call desktop_record with action stop to save it here and get its workspace_path.";
+                        return NodeToolOutcome.Succeeded(ModelInputJson.WithoutNullProperties(state));
+                    }
                     _recordings.TryRemove(id, out _);
                     return await RecordingOutcomeAsync(target, result, request, book, cancellationToken);
                 }
@@ -346,15 +355,17 @@ internal sealed partial class NodeRunSession
         {
             ["status"] = result.State,
             ["node"] = target.Label,
-            ["recording_id"] = result.RecordingId,
-            ["byte_length"] = result.Size,
-            ["duration_seconds"] = result.Seconds,
-            ["width"] = result.Width,
-            ["height"] = result.Height,
-            ["media_type"] = result.MimeType,
-            ["sha256"] = result.Sha256,
-            ["reason"] = result.Reason
+            ["recording_id"] = result.RecordingId
         };
+        // The device measures a recording when it ends; until then it reports zeros.
+        if (result.State == "recording") return receipt;
+        receipt["byte_length"] = result.Size;
+        receipt["duration_seconds"] = result.Seconds;
+        receipt["width"] = result.Width;
+        receipt["height"] = result.Height;
+        receipt["media_type"] = result.MimeType;
+        receipt["sha256"] = result.Sha256;
+        receipt["reason"] = result.Reason;
         if (relative is not null) receipt["workspace_path"] = relative;
         if (modelCanSee is { } visible) receipt["model_can_see"] = visible;
         return receipt;
@@ -369,6 +380,7 @@ internal sealed partial class NodeRunSession
         var (relative, bytes, failure) = await SaveDeviceOutputAsync(target, artifactId, "recording" + extension, request, book,
             readBack: request.SupportsVideos, cancellationToken);
         if (failure is not null) return NodeToolOutcome.Failed(failure);
+        _recordings[result.RecordingId] = new(result.RecordingId, target.DeviceId!.Value, RecordingReceipt(target, result, relative, null));
         var receipt = RecordingReceipt(target, result, relative, request.SupportsVideos);
         receipt["note"] = result.State == "complete" ? null
             : result.State == "capped" ? "The recording reached its byte cap and holds what was captured up to then."
