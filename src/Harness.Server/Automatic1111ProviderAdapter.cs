@@ -130,7 +130,8 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
         using var request = new HttpRequestMessage(HttpMethod.Post,
             new Uri(provider.RequireBaseUrl(), input.Edit is null ? "sdapi/v1/txt2img" : "sdapi/v1/img2img"))
         {
-            Content = JsonContent.Create(payload)
+            // The default encoder escapes base64's '+', which takes a buffer of 12 bytes for each character of a picture.
+            Content = JsonContent.Create(payload, options: ModelInputJson.Options)
         };
         RememberOwnRun(provider.Id, seed, settings);
         using var document = await SendAsync(provider, request, MaxResponseBytes, timeout.Token);
@@ -155,12 +156,13 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
                 resize_mode = 0,
                 upscaling_resize = input.Scale,
                 upscaler_1 = ChooseUpscaler(catalog.RootElement, input.Drawing)
-            })
+            }, options: ModelInputJson.Options)
         };
         using var document = await SendAsync(provider, request, MaxResponseBytes, timeout.Token);
         if (document.RootElement.ValueKind != JsonValueKind.Object || !document.RootElement.TryGetProperty("image", out var image))
             throw new ProviderProtocolException("Image provider returned no enlarged image.");
-        return Decode(image, (input.Source.Width * input.Scale, input.Source.Height * input.Scale), null);
+        // A1111 rounds each enlarged side down to a multiple of 8.
+        return Decode(image, (input.Source.Width * input.Scale / 8 * 8, input.Source.Height * input.Scale / 8 * 8), null);
     }
 
     // The ESRGAN family takes seconds; transformer upscalers (SwinIR, DAT) took five times as long without a visible gain.
@@ -440,6 +442,13 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
                             throw UnsupportedScript("Tiled Diffusion region prompts/seeds");
                         args[4] = input.Width;
                         args[5] = input.Height;
+                        if (source is not null)
+                        {
+                            // Otherwise an edit is painted on a canvas of the source's own size (keep_input_size, on by
+                            // default) or of its enlarged copy (upscaler_name).
+                            args[3] = false;
+                            args[10] = "None";
+                        }
                     }
                     break;
                 case "demofusion":
