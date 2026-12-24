@@ -237,6 +237,23 @@ RUN --mount=type=cache,id=harness-yt-dlp,target=/var/cache/harness-yt-dlp,sharin
     && test "$(/opt/yt-dlp/yt-dlp_linux --version)" = "${YT_DLP_VERSION}" \
     && rm -rf /var/lib/apt/lists/*
 
+# Blender for agents' commands: 3D models and renders without a display (docs/execution.md#creative-tools). The official
+# build brings its own Python and libraries; exec-runtime has the system libraries it needs.
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS blender
+COPY --chmod=0755 scripts/fetch-pinned-archive /usr/local/bin/harness-fetch-pinned-archive
+ARG BLENDER_VERSION=5.2.6
+ARG BLENDER_ARCHIVE_BYTES=384196244
+ARG BLENDER_ARCHIVE_SHA256=cb46b4a3f2cb033e4a1813d024ca5b184bd8738194e5aca8e6d313cd8a4cde4e
+RUN --mount=type=cache,id=harness-blender,target=/var/cache/harness-blender,sharing=locked \
+    apt-get -o APT::Update::Error-Mode=any update \
+    && apt-get install -y --no-install-recommends ca-certificates curl xz-utils \
+    && harness-fetch-pinned-archive \
+        "https://download.blender.org/release/Blender${BLENDER_VERSION%.*}/blender-${BLENDER_VERSION}-linux-x64.tar.xz" \
+        "${BLENDER_ARCHIVE_BYTES}" "${BLENDER_ARCHIVE_SHA256}" /var/cache/harness-blender/blender.tar.xz \
+    && mkdir /opt/blender \
+    && tar -xJf /var/cache/harness-blender/blender.tar.xz -C /opt/blender --strip-components=1 --no-same-owner \
+    && rm -rf /var/lib/apt/lists/*
+
 # Native companion payloads (docs/companion.md#payloads), baked into the image so Harness serves its
 # own companions with no packaging host. The toolchain matches src/Harness.Companion/rust-toolchain.toml.
 # Windows is cross-compiled. Linux builds on the one distribution it supports, against that
@@ -292,6 +309,7 @@ RUN test -L /usr/local/bin/yarn && test ! -e /usr/local/bin/yarn \
 COPY --from=language-tools /opt/harness-rust /opt/harness-rust
 COPY --from=language-tools /opt/go /opt/go
 COPY --from=language-tools /opt/harness-go-tools /opt/harness-go-tools
+COPY --from=blender /opt/blender /opt/blender
 RUN apt-get -o APT::Update::Error-Mode=any update \
     && apt-get upgrade -y --with-new-pkgs \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -306,23 +324,47 @@ RUN apt-get -o APT::Update::Error-Mode=any update \
         ffmpeg \
         fd-find \
         file \
+        fonts-dejavu \
+        fonts-inter \
+        fonts-lato \
+        fonts-montserrat \
+        fonts-noto-core \
+        fonts-open-sans \
+        fonts-roboto \
         fzf \
         gdb \
         gdbserver \
         gh \
+        gifsicle \
         git \
         git-lfs \
+        graphviz \
+        imagemagick \
+        inkscape \
         iproute2 \
+        jpegoptim \
         jq \
         less \
+        libavif-bin \
+        libegl-mesa0 \
+        libegl1 \
+        libimage-exiftool-perl \
+        librsvg2-bin \
         locales \
         lsof \
         netcat-openbsd \
         openssh-client \
+        optipng \
         patch \
         pkg-config \
+        pngquant \
+        poppler-utils \
+        potrace \
         procps \
         python3 \
+        python3-numpy \
+        python3-opencv \
+        python3-pil \
         python3-venv \
         ripgrep \
         rsync \
@@ -333,6 +375,7 @@ RUN apt-get -o APT::Update::Error-Mode=any update \
         tree \
         unzip \
         valgrind \
+        webp \
         wget \
         xxd \
         xz-utils \
@@ -367,7 +410,8 @@ RUN mkdir -p /workspaces /run/harness-exec \
     && ln -s /opt/go/bin/go /usr/local/bin/go \
     && ln -s /opt/go/bin/gofmt /usr/local/bin/gofmt \
     && ln -s /opt/harness-browser/node_modules/.bin/esbuild /usr/local/bin/esbuild \
-    && esbuild --version
+    && ln -s /opt/blender/blender /usr/local/bin/blender \
+    && esbuild --version && blender --background --version && python3 -c 'import cv2, numpy, PIL'
 COPY --from=build /app .
 COPY --from=build /usr/share/harness/package-audit /usr/share/harness/package-audit/stages/sdk
 COPY --from=browser-tools /usr/share/harness/package-audit /usr/share/harness/package-audit/stages/browser-tools

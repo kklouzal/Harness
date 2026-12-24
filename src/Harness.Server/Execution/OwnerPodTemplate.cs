@@ -165,7 +165,7 @@ internal static class OwnerPodTemplate
                             // The request reserves room for four owner Pods on the execution node beside its other workloads,
                             // and is what a node with swap shares swap by (Kubernetes LimitedSwap).
                             requests = new { cpu = "50m", memory = ExecutionMemoryRequest },
-                            limits = new { cpu = "2", memory = ExecutionMemoryLimit }
+                            limits = new { cpu = "4", memory = ExecutionMemoryLimit }
                         },
                         startupProbe = new { exec = new { command = HealthCommand(OwnerRuntimeSettings.ExecutionControlInPod) }, periodSeconds = 1, failureThreshold = 110 },
                         volumeMounts = new object[]

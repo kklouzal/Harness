@@ -319,7 +319,7 @@ internal static class AttachmentEndpoints
     // before the wait: up to 32 waiters for up to 15 s each must not hold as many pooled connections idle in a transaction.
     // The read that follows opens a new scope, whose owner predicate decides again.
     private static async Task<IResult?> ReserveForResponseAsync(string connectionString, string sizeSql, Guid id, Guid owner,
-        HttpResponse response, MediaMemoryGate memory, CancellationToken cancellationToken, (string Tool, string Kind)? generated = null)
+        HttpResponse response, MediaMemoryGate memory, CancellationToken cancellationToken, (string[] Tools, string Kind)? generated = null)
     {
         int size;
         await using (var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken))
@@ -329,7 +329,7 @@ internal static class AttachmentEndpoints
             measure.Parameters.AddWithValue("owner", owner);
             if (generated is { } source)
             {
-                measure.Parameters.AddWithValue("tool", source.Tool);
+                measure.Parameters.AddWithValue("tools", source.Tools);
                 measure.Parameters.AddWithValue("kind", source.Kind);
             }
             if (await measure.ExecuteScalarAsync(cancellationToken) is not int measured) return Results.NotFound();
@@ -380,16 +380,16 @@ internal static class AttachmentEndpoints
     internal static Task<IResult> PreviewGeneratedImageAsync(
         Guid toolExecutionId, HttpResponse response, IConfiguration configuration,
         CurrentIdentity identity, MediaMemoryGate memory, CancellationToken cancellationToken) =>
-        ServePreviewAsync(toolExecutionId, (ImageGenerateTool.Name, "image"), response, configuration, identity, memory, cancellationToken);
+        ServePreviewAsync(toolExecutionId, (ImageTools.Names, "image"), response, configuration, identity, memory, cancellationToken);
 
     internal static Task<IResult> PreviewGeneratedAudioAsync(
         Guid toolExecutionId, HttpResponse response, IConfiguration configuration,
         CurrentIdentity identity, MediaMemoryGate memory, CancellationToken cancellationToken) =>
-        ServePreviewAsync(toolExecutionId, (GenerateAudioTool.Name, "audio"), response, configuration, identity, memory, cancellationToken);
+        ServePreviewAsync(toolExecutionId, ([GenerateAudioTool.Name], "audio"), response, configuration, identity, memory, cancellationToken);
 
     // generated: the media a tool call produced (its tool and attachment kind), by the tool execution's id.
     private static async Task<IResult> ServePreviewAsync(
-        Guid id, (string Tool, string Kind)? generated, HttpResponse response, IConfiguration configuration,
+        Guid id, (string[] Tools, string Kind)? generated, HttpResponse response, IConfiguration configuration,
         CurrentIdentity identity, MediaMemoryGate memory, CancellationToken cancellationToken)
     {
         const string GeneratedFrom = """
@@ -397,7 +397,7 @@ internal static class AttachmentEndpoints
             INNER JOIN tool_executions t ON t.id=a.source_tool_execution_id
               AND t.owner_user_id=a.owner_user_id AND t.conversation_id=a.conversation_id
             WHERE t.id=@id AND a.owner_user_id=@owner
-              AND t.provider_tool_name=@tool AND t.status='succeeded' AND a.kind=@kind;
+              AND t.provider_tool_name=ANY(@tools) AND t.status='succeeded' AND a.kind=@kind;
             """;
         var sql = generated is not null ? "SELECT a.content, a.kind, a.media_type, encode(a.sha256, 'hex') " + GeneratedFrom : """
             SELECT content, kind, media_type, encode(sha256, 'hex')
@@ -414,7 +414,7 @@ internal static class AttachmentEndpoints
         command.Parameters.AddWithValue("owner", identity.User.Id);
         if (generated is { } source)
         {
-            command.Parameters.AddWithValue("tool", source.Tool);
+            command.Parameters.AddWithValue("tools", source.Tools);
             command.Parameters.AddWithValue("kind", source.Kind);
         }
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);

@@ -14,7 +14,7 @@ public sealed class Automatic1111ProviderAdapterTests
         var snapshot = SnapshotNode();
         snapshot["settings_parameters"]!["alwayson_scripts"]!["Soft Inpainting"] = JsonNode.Parse("""{"args":[true,1,0.5,4,0,0.5,2]}""");
         using var document = JsonDocument.Parse(snapshot.ToJsonString());
-        var payload = Automatic1111Transport.PrepareReplay(document.RootElement, new("subject", "exclude"));
+        var payload = Replay(document.RootElement, new("subject", "exclude"));
         Assert.Null(payload["alwayson_scripts"]!["Soft Inpainting"]);
         Assert.Null(payload["alwayson_scripts"]!["Comments"]);
         Assert.NotNull(snapshot["settings_parameters"]!["alwayson_scripts"]!["Soft Inpainting"]);
@@ -70,7 +70,7 @@ public sealed class Automatic1111ProviderAdapterTests
             Assert.Equal("fog", root.GetProperty("negative_prompt").GetString());
             Assert.Equal(1024, root.GetProperty("width").GetInt32());
             Assert.Equal(1024, root.GetProperty("height").GetInt32());
-            Assert.Equal(-1, root.GetProperty("seed").GetInt64());
+            Assert.InRange(root.GetProperty("seed").GetInt64(), 0, uint.MaxValue);
             Assert.Equal(12, root.GetProperty("steps").GetInt32());
             Assert.Equal(5, root.GetProperty("cfg_scale").GetInt32());
             Assert.Equal("Euler", root.GetProperty("sampler_name").GetString());
@@ -148,7 +148,7 @@ public sealed class Automatic1111ProviderAdapterTests
             Assert.Equal(1024, root.GetProperty("height").GetInt32());
             Assert.Equal(12, root.GetProperty("steps").GetInt32());
             Assert.Equal(5, root.GetProperty("cfg_scale").GetInt32());
-            Assert.Equal(-1, root.GetProperty("seed").GetInt64());
+            Assert.InRange(root.GetProperty("seed").GetInt64(), 0, uint.MaxValue);
             Assert.Equal("Euler", root.GetProperty("sampler_name").GetString());
             return ImageResponse();
         });
@@ -467,7 +467,7 @@ public sealed class Automatic1111ProviderAdapterTests
     public void FormatUsesImageBytesRatherThanAssumingPng(string base64, string expected)
     {
         using var document = JsonDocument.Parse(JsonSerializer.Serialize(new { images = new[] { base64 } }));
-        var result = Automatic1111Transport.ParseImage(document.RootElement, 1024, 1024);
+        var result = Automatic1111Transport.ParseImage(document.RootElement, new("subject", "avoid"));
         Assert.Equal(expected, result.MediaType);
     }
 
@@ -481,7 +481,7 @@ public sealed class Automatic1111ProviderAdapterTests
     {
         using var document = JsonDocument.Parse(json);
         var failure = Assert.Throws<ProviderProtocolException>(() =>
-            Automatic1111Transport.ParseImage(document.RootElement, 1024, 1024));
+            Automatic1111Transport.ParseImage(document.RootElement, new("subject", "avoid")));
         Assert.True(TextBounds.IsPersistable(failure.Message));
         Assert.DoesNotContain("/9j/", failure.Message, StringComparison.Ordinal);
     }
@@ -506,7 +506,7 @@ public sealed class Automatic1111ProviderAdapterTests
         Assert.Contains(original, json, StringComparison.Ordinal);
         json = json.Replace(original, "\"" + field + "\":\"\\uD800\"", StringComparison.Ordinal);
         using var document = JsonDocument.Parse(json);
-        Assert.Throws<ProviderProtocolException>(() => Automatic1111Transport.PrepareReplay(
+        Assert.Throws<ProviderProtocolException>(() => Replay(
             document.RootElement, new("subject", "exclude")));
     }
 
@@ -534,14 +534,16 @@ public sealed class Automatic1111ProviderAdapterTests
         scripts["Tiled Diffusion"] = JsonNode.Parse("""{"args":[true,"MultiDiffusion",true,true,2048,1536,96,96,48,4,"None",2,false,10,1,1,64,false,false,false,false]}""");
         scripts["Detail Daemon"] = JsonNode.Parse("""{"args":[true,false,false,"both",0.2,0.8,0.5,0.1,1,0,0,0,true]}""");
         using var document = JsonDocument.Parse(snapshot.ToJsonString());
-        var replay = Automatic1111Transport.PrepareReplay(document.RootElement, new("new subject", "unwanted features"));
+        var replay = Replay(document.RootElement, new("new subject", "unwanted features", 832, 1216));
         Assert.Equal("new subject", replay["prompt"]!.GetValue<string>());
         Assert.Equal("unwanted features", replay["negative_prompt"]!.GetValue<string>());
         Assert.Equal("new subject", replay["hr_prompt"]!.GetValue<string>());
         Assert.Equal("unwanted features", replay["hr_negative_prompt"]!.GetValue<string>());
         Assert.Empty(replay["styles"]!.AsArray());
-        foreach (var key in new[] { "seed", "subseed" }) Assert.Equal(-1, replay[key]!.GetValue<int>());
-        foreach (var key in new[] { "width", "height", "hr_resize_x", "hr_resize_y" }) Assert.Equal(1024, replay[key]!.GetValue<int>());
+        Assert.Equal(Seed, replay["seed"]!.GetValue<long>());
+        Assert.Equal(-1, replay["subseed"]!.GetValue<int>());
+        foreach (var key in new[] { "width", "hr_resize_x" }) Assert.Equal(832, replay[key]!.GetValue<int>());
+        foreach (var key in new[] { "height", "hr_resize_y" }) Assert.Equal(1216, replay[key]!.GetValue<int>());
         Assert.True(replay["enable_hr"]!.GetValue<bool>());
         Assert.Equal(9, replay["hr_second_pass_steps"]!.GetValue<int>());
         Assert.Equal(0.4, replay["denoising_strength"]!.GetValue<double>());
@@ -549,12 +551,12 @@ public sealed class Automatic1111ProviderAdapterTests
         Assert.True(replay["override_settings"]!["control_net_no_detectmap"]!.GetValue<bool>());
         Assert.Equal("vae.safetensors", replay["override_settings"]!["sd_vae"]!.GetValue<string>());
         var replayScripts = replay["alwayson_scripts"]!;
-        Assert.Equal(-1, replayScripts["Seed"]!["args"]![0]!.GetValue<int>());
+        Assert.Equal(Seed, replayScripts["Seed"]!["args"]![0]!.GetValue<long>());
         Assert.Equal(-1, replayScripts["Seed"]!["args"]![2]!.GetValue<int>());
         Assert.Equal(12, replayScripts["Sampler"]!["args"]![0]!.GetValue<int>());
         Assert.Equal("Euler", replayScripts["Sampler"]!["args"]![1]!.GetValue<string>());
-        Assert.Equal(1024, replayScripts["Tiled Diffusion"]!["args"]![4]!.GetValue<int>());
-        Assert.Equal(1024, replayScripts["Tiled Diffusion"]!["args"]![5]!.GetValue<int>());
+        Assert.Equal(832, replayScripts["Tiled Diffusion"]!["args"]![4]!.GetValue<int>());
+        Assert.Equal(1216, replayScripts["Tiled Diffusion"]!["args"]![5]!.GetValue<int>());
         Assert.True(JsonNode.DeepEquals(scripts["Detail Daemon"], replayScripts["Detail Daemon"]));
         Assert.True(JsonNode.DeepEquals(scripts["ControlNet"], replayScripts["ControlNet"]));
         Assert.Equal("old", snapshot["settings_parameters"]!["prompt"]!.GetValue<string>());
@@ -566,7 +568,7 @@ public sealed class Automatic1111ProviderAdapterTests
     public void UnexpectedImageCountReportsCountAndAvoidsBlindRetry(int count)
     {
         using var document = JsonDocument.Parse(JsonSerializer.Serialize(new { images = Enumerable.Repeat("", count).ToArray() }));
-        var error = Assert.Throws<ProviderProtocolException>(() => Automatic1111Transport.ParseImage(document.RootElement, 1024, 1024));
+        var error = Assert.Throws<ProviderProtocolException>(() => Automatic1111Transport.ParseImage(document.RootElement, new("subject", "avoid")));
         Assert.Contains($"returned {count}", error.Message);
         Assert.Contains("do not automatically retry", error.Message);
     }
@@ -584,7 +586,7 @@ public sealed class Automatic1111ProviderAdapterTests
         var snapshot = SnapshotNode();
         snapshot[field] = JsonNode.Parse(json);
         using var document = JsonDocument.Parse(snapshot.ToJsonString());
-        Assert.Throws<ProviderProtocolException>(() => Automatic1111Transport.PrepareReplay(document.RootElement, new("subject", "avoid")));
+        Assert.Throws<ProviderProtocolException>(() => Replay(document.RootElement, new("subject", "avoid")));
     }
 
     [Theory]
@@ -595,7 +597,7 @@ public sealed class Automatic1111ProviderAdapterTests
         var snapshot = SnapshotNode();
         snapshot[field] = JsonNode.Parse(json);
         using var document = JsonDocument.Parse(snapshot.ToJsonString());
-        Assert.Throws<ProviderUnavailableException>(() => Automatic1111Transport.PrepareReplay(document.RootElement, new("subject", "avoid")));
+        Assert.Throws<ProviderUnavailableException>(() => Replay(document.RootElement, new("subject", "avoid")));
     }
 
     [Theory]
@@ -610,14 +612,14 @@ public sealed class Automatic1111ProviderAdapterTests
         var snapshot = SnapshotNode();
         snapshot["settings_parameters"]!["alwayson_scripts"]![name] = new JsonObject { ["args"] = JsonNode.Parse(args) };
         using var document = JsonDocument.Parse(snapshot.ToJsonString());
-        Assert.Throws<ProviderUnavailableException>(() => Automatic1111Transport.PrepareReplay(document.RootElement, new("subject", "avoid")));
+        Assert.Throws<ProviderUnavailableException>(() => Replay(document.RootElement, new("subject", "avoid")));
     }
 
     [Fact]
     public void DuplicateSnapshotFieldsFailExplicitly()
     {
         using var document = JsonDocument.Parse("""{"schema_version":3,"lora_tags":[],"settings_replayable":true,"settings_limitations":[],"schema_version":1}""");
-        Assert.Throws<ProviderProtocolException>(() => Automatic1111Transport.PrepareReplay(document.RootElement, new("subject", "avoid")));
+        Assert.Throws<ProviderProtocolException>(() => Replay(document.RootElement, new("subject", "avoid")));
     }
 
     [Theory]
@@ -631,7 +633,7 @@ public sealed class Automatic1111ProviderAdapterTests
         snapshot["settings_parameters"]!["override_settings"]!["sd_vae"] = vae;
         snapshot["settings_parameters"]!["override_settings"]!["sd_vae_overrides_per_model_preferences"] = false;
         using var document = JsonDocument.Parse(snapshot.ToJsonString());
-        var replay = Automatic1111Transport.PrepareReplay(document.RootElement, new("subject", "avoid"));
+        var replay = Replay(document.RootElement, new("subject", "avoid"));
         Assert.Equal(expected, replay["override_settings"]!["sd_vae_overrides_per_model_preferences"]!.GetValue<bool>());
     }
 
@@ -713,13 +715,13 @@ public sealed class Automatic1111ProviderAdapterTests
             Assert.Equal("unwanted features", root.GetProperty("negative_prompt").GetString());
             Assert.Equal(1024, root.GetProperty("width").GetInt32());
             Assert.Equal(1024, root.GetProperty("height").GetInt32());
-            Assert.Equal(-1, root.GetProperty("seed").GetInt32());
+            Assert.InRange(root.GetProperty("seed").GetInt64(), 0, uint.MaxValue);
             Assert.Equal(-1, root.GetProperty("subseed").GetInt32());
             Assert.Equal(1, root.GetProperty("batch_size").GetInt32());
             Assert.Equal(1, root.GetProperty("n_iter").GetInt32());
             if (mode == "img2img")
             {
-                Assert.Equal(0.4, root.GetProperty("denoising_strength").GetDouble());
+                Assert.Equal(0.5, root.GetProperty("denoising_strength").GetDouble());
                 Assert.Equal(Convert.ToBase64String(Png), root.GetProperty("init_images")[0].GetString());
                 Assert.False(root.GetProperty("enable_hr").GetBoolean());
             }
@@ -731,8 +733,8 @@ public sealed class Automatic1111ProviderAdapterTests
             return ImageResponse();
         }, serveCatalog: false);
 
-        var result = await adapter.GenerateAsync(Provider(), new("new subject", "unwanted features", mode,
-            SourceImageBase64: mode == "img2img" ? Convert.ToBase64String(Png) : null), CancellationToken.None);
+        var result = await adapter.GenerateAsync(Provider(), mode == "img2img"
+            ? Edit("new subject", "unwanted features") : new("new subject", "unwanted features"), CancellationToken.None);
         Assert.Equal(1, posts);
         Assert.Equal(Png, result.Content);
     }
@@ -753,13 +755,13 @@ public sealed class Automatic1111ProviderAdapterTests
         var original = snapshot.ToJsonString();
         using var document = JsonDocument.Parse(original);
 
-        var replay = Automatic1111Transport.PrepareReplay(document.RootElement,
-            new("subject", "avoid", "img2img", SourceImageBase64: Convert.ToBase64String(Png)));
+        var replay = Replay(document.RootElement,
+            Edit("subject", "avoid"));
 
         foreach (var key in new[] { "mask", "mask_blur", "mask_blur_x", "mask_blur_y", "inpainting_fill", "inpaint_full_res", "inpaint_full_res_padding", "inpainting_mask_invert" })
             Assert.False(replay.ContainsKey(key), key);
-        Assert.Equal(2, replay["resize_mode"]!.GetValue<int>());
-        Assert.Equal(0.4, replay["denoising_strength"]!.GetValue<double>());
+        Assert.Equal(0, replay["resize_mode"]!.GetValue<int>());
+        Assert.Equal(0.5, replay["denoising_strength"]!.GetValue<double>());
         Assert.False(replay["alwayson_scripts"]!["Soft Inpainting"]!["args"]![0]!.GetValue<bool>());
         var units = replay["alwayson_scripts"]!["ControlNet"]!["args"]!;
         Assert.False(units[0]!["enabled"]!.GetValue<bool>());
@@ -772,50 +774,14 @@ public sealed class Automatic1111ProviderAdapterTests
         Assert.Equal(original, document.RootElement.GetRawText());
     }
 
-    [Theory]
-    [InlineData("not base64")]
-    [InlineData("YWJj")]
-    [InlineData("/tmp/source.png")]
-    public void Img2ImgMalformedExplicitSourceImageIsRejected(string image)
-    {
-        var snapshot = Img2ImgSnapshot();
-        using var document = JsonDocument.Parse(snapshot.ToJsonString());
-        Assert.Throws<ProviderProtocolException>(() => Automatic1111Transport.PrepareReplay(document.RootElement,
-            new("subject", "avoid", "img2img", SourceImageBase64: image)));
-    }
-
     [Fact]
     public void OldMultipleSourceImagesCannotLeakIntoTxt2Img()
     {
         var snapshot = Img2ImgSnapshot();
         snapshot["settings_parameters"]!["init_images"]!.AsArray().Add(Convert.ToBase64String(Png));
         using var document = JsonDocument.Parse(snapshot.ToJsonString());
-        var replay = Automatic1111Transport.PrepareReplay(document.RootElement, new("subject", "avoid"));
+        var replay = Replay(document.RootElement, new("subject", "avoid"));
         Assert.False(replay.ContainsKey("init_images"));
-    }
-
-    [Fact]
-    public void Img2ImgAcceptsEncodedSourceAboveFormerTwoMiBLimit()
-    {
-        // Transport validates headers/bounds; A1111 tests cover full PNG decoding.
-        var bytes = new byte[3 * 1024 * 1024];
-        Png.CopyTo(bytes, 0);
-        var encoded = Convert.ToBase64String(bytes);
-        var snapshot = Img2ImgSnapshot();
-        snapshot["settings_parameters"]!["init_images"] = new JsonArray(encoded);
-        using var document = JsonDocument.Parse(snapshot.ToJsonString());
-        var replay = Automatic1111Transport.PrepareReplay(document.RootElement,
-            new("subject", "avoid", "img2img", SourceImageBase64: encoded));
-        Assert.Equal(encoded, replay["init_images"]![0]!.GetValue<string>());
-    }
-
-    [Fact]
-    public void Img2ImgOversizedEncodedSourceIsRejected()
-    {
-        var snapshot = Img2ImgSnapshot();
-        using var document = JsonDocument.Parse(snapshot.ToJsonString());
-        Assert.Throws<ProviderProtocolException>(() => Automatic1111Transport.PrepareReplay(document.RootElement,
-            new("subject", "avoid", "img2img", SourceImageBase64: new string('A', Automatic1111Transport.MaxEncodedInputBytes + 4))));
     }
 
     [Theory]
@@ -828,11 +794,11 @@ public sealed class Automatic1111ProviderAdapterTests
         snapshot["settings_parameters"]!["alwayson_scripts"]!["ControlNet"]!["args"] = new JsonArray(
             new JsonObject { ["enabled"] = true, ["module"] = "canny", ["model"] = "control-canny", ["image"] = JsonNode.Parse(image) });
         using var document = JsonDocument.Parse(snapshot.ToJsonString());
-        var textReplay = Automatic1111Transport.PrepareReplay(document.RootElement, new("subject", "avoid"));
+        var textReplay = Replay(document.RootElement, new("subject", "avoid"));
         Assert.False(textReplay["alwayson_scripts"]!["ControlNet"]!["args"]![0]!["enabled"]!.GetValue<bool>());
         Assert.Null(textReplay["alwayson_scripts"]!["ControlNet"]!["args"]![0]!["image"]);
-        var replay = Automatic1111Transport.PrepareReplay(document.RootElement,
-            new("subject", "avoid", "img2img", SourceImageBase64: Convert.ToBase64String(Png)));
+        var replay = Replay(document.RootElement,
+            Edit("subject", "avoid"));
         Assert.Equal(Convert.ToBase64String(Png), replay["alwayson_scripts"]!["ControlNet"]!["args"]![0]!["image"]!.GetValue<string>());
     }
 
@@ -844,26 +810,26 @@ public sealed class Automatic1111ProviderAdapterTests
         var snapshot = Img2ImgSnapshot();
         snapshot["schema_version"] = version;
         using var document = JsonDocument.Parse(snapshot.ToJsonString());
-        Assert.Throws<ProviderUnavailableException>(() => Automatic1111Transport.PrepareReplay(document.RootElement, new("subject", "avoid")));
+        Assert.Throws<ProviderUnavailableException>(() => Replay(document.RootElement, new("subject", "avoid")));
     }
 
     [Fact]
     public void AggregateInputImageLimitIncludesInitImageAndControlNetImages()
     {
         var snapshot = Img2ImgSnapshot();
-        // Individually below the encoded 8 MiB bound; together above 32 MiB.
-        var bytes = new byte[5500 * 1024];
-        Png.CopyTo(bytes, 0);
-        var encoded = Convert.ToBase64String(bytes);
-        snapshot["settings_parameters"]!["init_images"] = new JsonArray(encoded);
+        var largest = new SourceImage(new byte[SourceImage.MaxBytes], 1024, 1024);
         var units = new JsonArray();
         for (var i = 0; i < 4; i++)
-            units.Add(new JsonObject { ["enabled"] = true, ["module"] = "canny", ["model"] = "control-canny", ["image"] = encoded });
+            units.Add(new JsonObject { ["enabled"] = true, ["module"] = "canny", ["model"] = "control-canny" });
         snapshot["settings_parameters"]!["alwayson_scripts"]!["ControlNet"]!["args"] = units;
         using var document = JsonDocument.Parse(snapshot.ToJsonString());
-        var error = Assert.Throws<ProviderProtocolException>(() => Automatic1111Transport.PrepareReplay(document.RootElement,
-            new("subject", "avoid", "img2img", SourceImageBase64: encoded)));
-        Assert.Contains("aggregate", error.Message, StringComparison.OrdinalIgnoreCase);
+        var error = Assert.Throws<ProviderUnavailableException>(() => Replay(document.RootElement,
+            new("subject", "avoid", Edit: new(largest, 0.5))));
+        Assert.Contains("too large for the saved ControlNet units", error.Message, StringComparison.Ordinal);
+        // The largest source fits without them.
+        units.Clear();
+        using var plain = JsonDocument.Parse(snapshot.ToJsonString());
+        Assert.NotNull(Replay(plain.RootElement, new("subject", "avoid", Edit: new(largest, 0.5))));
     }
 
     [Fact]
@@ -875,7 +841,7 @@ public sealed class Automatic1111ProviderAdapterTests
             new string('x', 5000), "fourth limitation", "fifth limitation");
         using var document = JsonDocument.Parse(snapshot.ToJsonString());
         var error = Assert.Throws<ProviderUnavailableException>(() =>
-            Automatic1111Transport.PrepareReplay(document.RootElement, new("private prompt", "private exclusions")));
+            Replay(document.RootElement, new("private prompt", "private exclusions")));
         Assert.Contains("ControlNet input image missing", error.Message);
         Assert.Contains("token_merging_ratio_img2img", error.Message);
         Assert.Contains("Do not retry", error.Message);
@@ -903,7 +869,7 @@ public sealed class Automatic1111ProviderAdapterTests
         snapshot["parameters"] = new JsonObject { ["prompt"] = "never reuse this", ["init_images"] = new JsonArray("old input") };
         snapshot["generation_type"] = "inpainting";
         using var document = JsonDocument.Parse(snapshot.ToJsonString());
-        var replay = Automatic1111Transport.PrepareReplay(document.RootElement, new("new subject", "new exclusions"));
+        var replay = Replay(document.RootElement, new("new subject", "new exclusions"));
         Assert.Equal("new subject", replay["prompt"]!.GetValue<string>());
         Assert.Equal("new exclusions", replay["negative_prompt"]!.GetValue<string>());
         Assert.False(replay.ContainsKey("init_images"));
@@ -911,28 +877,145 @@ public sealed class Automatic1111ProviderAdapterTests
     }
 
     [Fact]
-    public void PlainTxt2ImgDoesNotUseOldDenoiseOrSilentlyIgnoreExplicitSource()
+    public void PlainTxt2ImgDoesNotUseOldDenoise()
     {
         var snapshot = SnapshotNode();
         snapshot["settings_parameters"]!["enable_hr"] = false;
         using var document = JsonDocument.Parse(snapshot.ToJsonString());
-        var replay = Automatic1111Transport.PrepareReplay(document.RootElement, new("subject", "avoid"));
+        var replay = Replay(document.RootElement, new("subject", "avoid"));
         Assert.False(replay.ContainsKey("denoising_strength"));
-        var error = Assert.Throws<ProviderUnavailableException>(() => Automatic1111Transport.PrepareReplay(document.RootElement,
-            new("subject", "avoid", SourceImageBase64: Convert.ToBase64String(Png))));
-        Assert.Contains("Use img2img", error.Message);
     }
 
     [Fact]
-    public void Img2ImgRequiresExplicitInputAndDefaultsMissingDenoise()
+    public void AMaskedEditPaintsOnlyThePartAndGuidesByNothingElse()
     {
-        var snapshot = SnapshotNode();
-        snapshot["settings_parameters"]!.AsObject().Remove("denoising_strength");
+        var snapshot = Img2ImgSnapshot();
+        var parameters = snapshot["settings_parameters"]!;
+        parameters["mask"] = "old mask";
+        parameters["inpaint_full_res"] = false;
+        parameters["mask_blur_x"] = 40;
+        parameters["override_settings"]!["return_mask"] = true;
+        parameters["alwayson_scripts"]!["ControlNet"]!["args"] = new JsonArray(
+            new JsonObject { ["enabled"] = true, ["module"] = "depth", ["model"] = "control-depth" });
         using var document = JsonDocument.Parse(snapshot.ToJsonString());
-        Assert.Throws<ProviderUnavailableException>(() => Automatic1111Transport.PrepareReplay(document.RootElement, new("subject", "avoid", "img2img")));
-        var replay = Automatic1111Transport.PrepareReplay(document.RootElement,
-            new("subject", "avoid", "img2img", SourceImageBase64: Convert.ToBase64String(Png)));
-        Assert.Equal(0.75, replay["denoising_strength"]!.GetValue<double>());
+        byte[] mask = [1, 2, 3];
+        var replay = Replay(document.RootElement, new("a vase", "blur", Edit: new(new(Png, 2000, 1000), 1, mask, InvertMask: true)));
+        Assert.Equal(Convert.ToBase64String(Png), replay["init_images"]![0]!.GetValue<string>());
+        Assert.Equal(Convert.ToBase64String(mask), replay["mask"]!.GetValue<string>());
+        Assert.Equal(1, replay["inpainting_mask_invert"]!.GetValue<int>());
+        Assert.Equal(1, replay["denoising_strength"]!.GetValue<double>());
+        Assert.True(replay["inpaint_full_res"]!.GetValue<bool>());
+        Assert.Equal(64, replay["inpaint_full_res_padding"]!.GetValue<int>());
+        Assert.Equal(8, replay["mask_blur"]!.GetValue<int>());
+        Assert.Equal(1, replay["inpainting_fill"]!.GetValue<int>());
+        Assert.False(replay.ContainsKey("mask_blur_x"));
+        foreach (var key in new[] { "return_mask", "return_mask_composite", "return_grid" })
+            Assert.False(replay["override_settings"]![key]!.GetValue<bool>(), key);
+        // A structure guide of the old picture would keep the shape of what is replaced.
+        var unit = replay["alwayson_scripts"]!["ControlNet"]!["args"]![0]!;
+        Assert.False(unit["enabled"]!.GetValue<bool>());
+        Assert.Null(unit["image"]);
+    }
+
+    [Fact]
+    public void AMaskedResultHasTheSourceSizeAndAnEmptyMaskIsRefused()
+    {
+        var request = new ProviderImageGenerationRequest("a vase", "blur", Edit: new(new(Png, 2000, 1000), 1, [1]));
+        static JsonDocument Answer(string extra) => JsonDocument.Parse(JsonSerializer.Serialize(new
+        {
+            images = new[] { Convert.ToBase64String(Png) },
+            info = """{"seed":5,"width":1024,"height":1024,"extra_generation_params":{""" + extra + "}}"
+        }));
+        using var painted = Answer("\"Inpaint area\":\"Only masked\"");
+        var image = Automatic1111Transport.ParseImage(painted.RootElement, request);
+        Assert.Equal((2000, 1000, 5L), (image.Width, image.Height, image.Seed));
+        // A1111 repaints the whole picture when the mask marks nothing, which is no answer to the request.
+        using var blank = Answer("");
+        Assert.Contains("leaves nothing to repaint", Assert.Throws<ProviderProtocolException>(() =>
+            Automatic1111Transport.ParseImage(blank.RootElement, request)).Message, StringComparison.Ordinal);
+    }
+
+    // The server's last generation is Harness's own run after every call. Its settings are not the user's: an edit has no
+    // high-resolution pass, and text no ControlNet. The next call goes back to what the user tuned.
+    [Fact]
+    public async Task OwnRunsNeverBecomeTheSettingsOfTheNextOne()
+    {
+        var last = SnapshotNode();
+        var sent = new List<JsonNode>();
+        var fail = false;
+        var adapter = Adapter(async (request, _) =>
+        {
+            if (request.Method == HttpMethod.Get)
+                return request.RequestUri!.AbsolutePath.EndsWith("/generation/last", StringComparison.Ordinal) ? Json(last.ToJsonString())
+                    : request.RequestUri.AbsolutePath.EndsWith("/sd-vae", StringComparison.Ordinal) ? Json("""[{"model_name":"vae.safetensors"}]""")
+                    : Json("""[{"title":"checkpoint.safetensors"}]""");
+            var body = JsonNode.Parse(await request.Content!.ReadAsStringAsync())!;
+            sent.Add(body);
+            last["settings_parameters"] = body.DeepClone();
+            return fail ? new HttpResponseMessage(HttpStatusCode.InternalServerError) : ImageResponse();
+        }, serveCatalog: false);
+        var provider = Provider();
+        Task Run(ProviderImageGenerationRequest request) => adapter.GenerateAsync(provider, request, CancellationToken.None);
+
+        await Run(Edit("edit", "blur"));
+        await Run(new("text", "blur"));
+        Assert.False(sent[0]["enable_hr"]!.GetValue<bool>());
+        Assert.True(sent[1]["enable_hr"]!.GetValue<bool>());
+        Assert.Equal(9, sent[1]["hr_second_pass_steps"]!.GetValue<int>());
+        Assert.Equal(0.4, sent[1]["denoising_strength"]!.GetValue<double>());
+
+        // Also when the answer to the edit was lost.
+        fail = true;
+        await Assert.ThrowsAsync<ProviderUnavailableException>(() => Run(Edit("edit", "blur")));
+        fail = false;
+        await Run(new("text", "blur"));
+        Assert.True(sent[3]["enable_hr"]!.GetValue<bool>());
+
+        // A run of the user's own changes them.
+        last = SnapshotNode();
+        last["settings_parameters"]!["seed"] = 987654;
+        last["settings_parameters"]!["steps"] = 33;
+        await Run(Edit("edit", "blur"));
+        await Run(new("text", "blur"));
+        Assert.All(sent[4..], body => Assert.Equal(33, body["steps"]!.GetValue<int>()));
+        Assert.Equal(sent.Count, sent.Select(body => body["seed"]!.GetValue<long>()).Distinct().Count());
+        // Another provider's server may use the same seed.
+        Assert.False(sent[4]["enable_hr"]!.GetValue<bool>());
+        await adapter.GenerateAsync(Provider(), new("text", "blur"), CancellationToken.None);
+        Assert.True(sent[6]["enable_hr"]!.GetValue<bool>());
+    }
+
+    [Fact]
+    public async Task UpscalingUsesOneCallAndNeverReadsTheLastGeneration()
+    {
+        var paths = new List<string>();
+        var adapter = Adapter(async (request, _) =>
+        {
+            paths.Add(request.RequestUri!.AbsolutePath["/root/sdapi/v1/".Length..]);
+            if (request.Method == HttpMethod.Get) return Json("""[{"name":"None"},{"name":"ESRGAN_4x"},{"name":"R-ESRGAN 4x+"},{"name":"R-ESRGAN 4x+ Anime6B"}]""");
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+            Assert.Equal(Convert.ToBase64String(Png), body.RootElement.GetProperty("image").GetString());
+            Assert.Equal(3, body.RootElement.GetProperty("upscaling_resize").GetInt32());
+            Assert.Equal("R-ESRGAN 4x+", body.RootElement.GetProperty("upscaler_1").GetString());
+            return Json(JsonSerializer.Serialize(new { html_info = "", image = Convert.ToBase64String(Png) }));
+        }, serveCatalog: false);
+        var image = await adapter.UpscaleAsync(Provider(), new(new(Png, 800, 600), 3, Drawing: false), CancellationToken.None);
+        Assert.Equal((2400, 1800, null), (image.Width, image.Height, image.Seed));
+        Assert.Equal(["upscalers", "extra-single-image"], paths);
+    }
+
+    [Theory]
+    [InlineData(false, """[{"name":"ESRGAN_4x"},{"name":"R-ESRGAN 4x+"}]""", "R-ESRGAN 4x+")]
+    [InlineData(false, """[{"name":"RealESRGAN_x4plus_anime_6B"},{"name":"ESRGAN_4x"}]""", "ESRGAN_4x")]
+    [InlineData(true, """[{"name":"R-ESRGAN 4x+"},{"name":"RealESRGAN_x4plus_anime_6B"}]""", "RealESRGAN_x4plus_anime_6B")]
+    [InlineData(true, """[{"name":"R-ESRGAN 4x+"},{"name":"SwinIR 4x"}]""", "R-ESRGAN 4x+")]
+    [InlineData(false, """[{"name":"Lanczos"},{"name":null},7]""", null)]
+    public void TheUpscalerFollowsTheKindOfPicture(bool drawing, string catalog, string? expected)
+    {
+        using var document = JsonDocument.Parse(catalog);
+        if (expected is not null) Assert.Equal(expected, Automatic1111Transport.ChooseUpscaler(document.RootElement, drawing));
+        else Assert.Contains("ImageMagick", Assert.Throws<ProviderUnavailableException>(() =>
+            Automatic1111Transport.ChooseUpscaler(document.RootElement, drawing)).Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -979,7 +1062,7 @@ public sealed class Automatic1111ProviderAdapterTests
         var snapshot = SnapshotNode();
         snapshot["lora_tags"] = new JsonArray(tag);
         using var document = JsonDocument.Parse(snapshot.ToJsonString());
-        Assert.Throws<ProviderProtocolException>(() => Automatic1111Transport.PrepareReplay(document.RootElement, new("subject", "exclude")));
+        Assert.Throws<ProviderProtocolException>(() => Replay(document.RootElement, new("subject", "exclude")));
     }
 
     [Theory]
@@ -994,7 +1077,7 @@ public sealed class Automatic1111ProviderAdapterTests
         var snapshot = SnapshotNode();
         snapshot["lora_tags"] = new JsonArray(tag);
         using var document = JsonDocument.Parse(snapshot.ToJsonString());
-        var payload = Automatic1111Transport.PrepareReplay(document.RootElement, new("new subject", "new exclusions"));
+        var payload = Replay(document.RootElement, new("new subject", "new exclusions"));
         Assert.Equal(tag + " new subject", payload["prompt"]!.GetValue<string>());
         Assert.Equal("new exclusions", payload["negative_prompt"]!.GetValue<string>());
     }
@@ -1013,15 +1096,15 @@ public sealed class Automatic1111ProviderAdapterTests
         parameters["control_net_image2"] = Convert.ToBase64String(Png);
         parameters["control_net_weight2"] = 0.42;
         using var document = JsonDocument.Parse(snapshot.ToJsonString());
-        var textReplay = Automatic1111Transport.PrepareReplay(document.RootElement, new("subject", "avoid"));
+        var textReplay = Replay(document.RootElement, new("subject", "avoid"));
         Assert.DoesNotContain(textReplay, entry => entry.Key.StartsWith("control_net_", StringComparison.Ordinal));
         foreach (var unit in textReplay["alwayson_scripts"]!["ControlNet"]!["args"]!.AsArray())
         {
             Assert.False(unit!["enabled"]!.GetValue<bool>());
             Assert.Null(unit["image"]);
         }
-        var replay = Automatic1111Transport.PrepareReplay(document.RootElement,
-            new("subject", "avoid", "img2img", SourceImageBase64: Convert.ToBase64String(Png)));
+        var replay = Replay(document.RootElement,
+            Edit("subject", "avoid"));
         Assert.DoesNotContain(replay, entry => entry.Key.StartsWith("control_net_", StringComparison.Ordinal));
         var units = replay["alwayson_scripts"]!["ControlNet"]!["args"]!.AsArray();
         Assert.False(units[0]!["enabled"]!.GetValue<bool>());
@@ -1041,7 +1124,7 @@ public sealed class Automatic1111ProviderAdapterTests
         snapshot["settings_parameters"]!["control_net_module"] = "inpaint_only";
         using var document = JsonDocument.Parse(snapshot.ToJsonString());
         Assert.Throws<ProviderUnavailableException>(() =>
-            Automatic1111Transport.PrepareReplay(document.RootElement, new("subject", "avoid")));
+            Replay(document.RootElement, new("subject", "avoid")));
     }
 
     [Fact]
@@ -1066,6 +1149,14 @@ public sealed class Automatic1111ProviderAdapterTests
         Assert.Contains("stock AUTOMATIC1111 is not enough",
             Automatic1111ProviderAdapter.PluginDescriptor.ConfigurationFields.Single(field => field.Key == "baseUrl").HelpText, StringComparison.Ordinal);
     }
+
+    private const long Seed = 4242;
+
+    private static JsonObject Replay(JsonElement snapshot, ProviderImageGenerationRequest request) =>
+        Automatic1111Transport.PrepareReplay(snapshot, request, Seed);
+
+    private static ProviderImageGenerationRequest Edit(string prompt, string negativePrompt) =>
+        new(prompt, negativePrompt, Edit: new(new SourceImage(Png, 1024, 1024), 0.5));
 
     private static ProviderConfig Provider(string configuration = "{}") => new(
         Guid.NewGuid(), Guid.NewGuid(), "Images", ProviderTypes.Automatic1111,

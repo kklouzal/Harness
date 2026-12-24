@@ -360,6 +360,8 @@ public sealed class OpenAiCompatibleContextServiceTests
             AttachFileTool.Name,
             TextToSpeechTool.Name,
             ImageGenerateTool.Name,
+            ImageEditTool.Name,
+            ImageUpscaleTool.Name,
             MediaViewTool.Name,
             SkillLookupTool.Name,
             SkillSaveTool.Name,

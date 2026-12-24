@@ -1,7 +1,7 @@
 import { createElement, useEffect, useState, type MouseEvent } from 'react'
 import { ApiError, api } from './appApi.ts'
 import type { ToolExecution } from './appTypes.ts'
-import { GeneratedToolImage } from './generatedToolImage.ts'
+import { GeneratedToolImage, generatedImageTools } from './generatedToolImage.ts'
 import { MediaThumbnail } from './mediaThumbnail.ts'
 import { sessionResourceUrl } from './sessionTransport.ts'
 
@@ -38,7 +38,7 @@ const viewedMediaTools = new Set(['media_view', 'cloak_capture', 'desktop_view',
 
 export function ToolMediaPreview({ tool, expanded }: { tool: PreviewTool; expanded: boolean }) {
   if (!expanded || tool.status !== 'succeeded') return null
-  if (tool.providerToolName === 'image_generate') return createElement(GeneratedToolImage, { key: tool.id, tool, expanded })
+  if (generatedImageTools.has(tool.providerToolName)) return createElement(GeneratedToolImage, { key: tool.id, tool, expanded })
   if (!tool.providerToolName || !viewedMediaTools.has(tool.providerToolName)) return null
   return createElement(ViewedMediaPreview, { key: tool.id, id: tool.id })
 }

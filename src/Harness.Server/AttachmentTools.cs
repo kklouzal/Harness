@@ -244,25 +244,20 @@ internal sealed class AssistantAttachmentService(
 
     internal async Task<string> GenerateImageAsync(
         RunWorker.RunClaim claim, Guid agentId, Guid toolExecutionId, string workspace,
-        ProviderImageGenerationRequest arguments, CancellationToken cancellationToken)
+        ImageToolArguments arguments, CancellationToken cancellationToken)
     {
         if (images is null) throw new InvalidOperationException("Image generation is unavailable for this run.");
-        ProviderImageGenerationContract.Validate(arguments, requireResolvedSource: false);
-        if (arguments.SourceImagePath is { } sourcePath)
+        // Every picture is read and checked before the provider is asked for anything.
+        var (tool, name, image) = arguments switch
         {
-            var source = await ReadWorkspaceFileAsync(workspace, sourcePath, cancellationToken,
-                ProviderImageGenerationContract.MaxSourceImageBytes);
-            // Identify the PNG container and bound decoded dimensions before sending it to the provider.
-            if (source.Length < 33 || !source.AsSpan(0, 8).SequenceEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 })
-                || !source.AsSpan(12, 4).SequenceEqual("IHDR"u8))
-                throw new IOException("source_image must be a PNG image.");
-            var width = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(source.AsSpan(16, 4));
-            var height = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(source.AsSpan(20, 4));
-            if (width is 0 or > 16384 || height is 0 or > 16384 || (ulong)width * height > 64 * 1024 * 1024)
-                throw new IOException("source_image dimensions exceed 16384 per side or 64 megapixels.");
-            arguments = arguments with { SourceImageBase64 = Convert.ToBase64String(source) };
-        }
-        var image = await images.GenerateAsync(claim.OwnerUserId, arguments, cancellationToken);
+            ImageGenerateArguments generate => (ImageGenerateTool.Name, "generated", await images.GenerateAsync(claim.OwnerUserId,
+                new(generate.Prompt, generate.NegativePrompt, generate.Width, generate.Height), cancellationToken)),
+            ImageEditArguments edit => (ImageEditTool.Name, "edited", await images.GenerateAsync(claim.OwnerUserId,
+                await EditRequestAsync(workspace, edit, cancellationToken), cancellationToken)),
+            ImageUpscaleArguments upscale => (ImageUpscaleTool.Name, "upscaled", await images.UpscaleAsync(claim.OwnerUserId,
+                new(await ReadImageAsync(workspace, upscale.SourceImage, "source_image", cancellationToken), upscale.Scale, upscale.Drawing), cancellationToken)),
+            _ => throw new InvalidOperationException("Unknown image tool call.")
+        };
         var extension = image.MediaType switch
         {
             "image/png" => ".png",
@@ -270,8 +265,30 @@ internal sealed class AssistantAttachmentService(
             "image/webp" => ".webp",
             _ => throw new ProviderProtocolException("Image provider returned unsupported media.")
         };
-        return await PersistAsync(claim, agentId, toolExecutionId, workspace, ImageGenerateTool.Name,
-            "generated" + extension, image.MediaType, image.Content, cancellationToken, image);
+        return await PersistAsync(claim, agentId, toolExecutionId, workspace, tool,
+            name + extension, image.MediaType, image.Content, cancellationToken, image);
+    }
+
+    private static async Task<SourceImage> ReadImageAsync(string workspace, string path, string argument, CancellationToken cancellationToken) =>
+        SourceImage.Read(await ReadWorkspaceFileAsync(workspace, path, cancellationToken, SourceImage.MaxBytes), argument);
+
+    internal static async Task<ProviderImageGenerationRequest> EditRequestAsync(
+        string workspace, ImageEditArguments arguments, CancellationToken cancellationToken)
+    {
+        var source = await ReadImageAsync(workspace, arguments.SourceImage, "source_image", cancellationToken);
+        byte[]? mask = null;
+        if (arguments.MaskImage is { } path)
+        {
+            var given = await ReadImageAsync(workspace, path, "mask_image", cancellationToken);
+            if ((given.Width, given.Height) != (source.Width, source.Height))
+                throw new IOException($"mask_image is {given.Width}×{given.Height}; it must have the source's size, {source.Width}×{source.Height}.");
+            mask = given.Content;
+        }
+        else if (arguments.Areas.Count > 0) mask = ImageArea.Mask(source.Width, source.Height, arguments.Areas);
+        var (width, height) = mask is null ? ProviderImageGenerationContract.EditCanvas(source.Width, source.Height)
+            : (ProviderImageGenerationContract.ImageSize, ProviderImageGenerationContract.ImageSize);
+        return new(arguments.Prompt, arguments.NegativePrompt, width, height,
+            new(source, arguments.Strength ?? ImageEditTool.DefaultStrength(arguments.Masked), mask, arguments.InvertMask));
     }
 
     internal async Task<string> GenerateAudioAsync(
@@ -358,7 +375,7 @@ internal sealed class AssistantAttachmentService(
         };
         if (image is not null)
         {
-            payload["generation"] = new { requested_width = image.Width, requested_height = image.Height, seed = image.Seed };
+            payload["generation"] = new { width = image.Width, height = image.Height, seed = image.Seed };
             payload["inspection"] = "You have not seen the pixels. To inspect or critique, call media_view with workspace_path as path (requires supported vision input).";
         }
         if (note is not null) payload["note"] = note;

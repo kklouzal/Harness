@@ -3,13 +3,16 @@ import type { ToolExecution } from './appTypes.ts'
 import { MediaThumbnail } from './mediaThumbnail.ts'
 import { sessionResourceUrl } from './sessionTransport.ts'
 
+/** The tools whose result is one picture, the same list as the server's preview route (`ImageTools.Names`). */
+export const generatedImageTools: ReadonlySet<string | null | undefined> = new Set(['image_generate', 'image_edit', 'image_upscale'])
+
 export function GeneratedToolImage({ tool, expanded }: {
   tool: Pick<ToolExecution, 'id' | 'providerToolName' | 'status'>
   expanded: boolean
 }) {
   const [failed, setFailed] = useState(false)
   const retrying = useRef(false)
-  if (!expanded || tool.providerToolName !== 'image_generate' || tool.status !== 'succeeded') return null
+  if (!expanded || !generatedImageTools.has(tool.providerToolName) || tool.status !== 'succeeded') return null
   const source = sessionResourceUrl(`/api/tool-executions/${encodeURIComponent(tool.id)}/image`)
   if (failed) return unavailable('image', source, () => { retrying.current = true; setFailed(false) })
   return createElement(MediaThumbnail, { media: { kind: 'image', name: 'Generated image', source, download: source }, onError: () => setFailed(true),

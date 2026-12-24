@@ -12,7 +12,7 @@ public sealed class TensorFoldToolStrictnessTests
     [
         "exec", "playwright_page", "playwright_act", "playwright_inspect", "web_search", "web_fetch", "exec_interactive", "exec_history", "context_compact",
         "file_list", "file_search", "file_read", "file_edit", "file_create", "attach_file", "tts",
-        "image_generate", "media_view", "skill_lookup", "skill_save", "memory_search", "memory_edit", "cron_edit",
+        "image_generate", "image_edit", "image_upscale", "media_view", "skill_lookup", "skill_save", "memory_search", "memory_edit", "cron_edit",
         "yield_until", "ask_user", "subagent", "team",
         "context_status", "memory_list", "memory_get", "cron_list", "exec_status", "exec_cancel", "cloak_streams"
     ];

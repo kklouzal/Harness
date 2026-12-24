@@ -56,7 +56,7 @@ internal static class MediaViewTool
             additionalProperties = false
         }), RequiresStrictArguments: false);
 
-    // Requested central alias (alias -> canonical). image_generate and media_view receipts
+    // Requested central alias (alias -> canonical). The image tools' and media_view's receipts
     // name this same value workspace_path, so a model passing that key means path.
     internal static readonly IReadOnlyDictionary<string, string> ArgumentAliases =
         new Dictionary<string, string>(StringComparer.Ordinal) { ["workspace_path"] = "path" };

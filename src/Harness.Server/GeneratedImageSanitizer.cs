@@ -18,7 +18,13 @@ internal static class GeneratedImageSanitizer
             case "image/webp": SanitizeWebp(image.Content, output, Dimensions); break;
             default: throw Invalid();
         }
-        return image with { Content = output.ToArray(), Width = 1024, Height = 1024 };
+        return image with { Content = output.ToArray() };
+
+        void Dimensions(uint width, uint height)
+        {
+            if (width != image.Width || height != image.Height)
+                throw new ProviderProtocolException($"Generated image is {width}×{height} instead of {image.Width}×{image.Height}; it was not saved or attached.");
+        }
     }
 
     /// <summary>
@@ -35,12 +41,7 @@ internal static class GeneratedImageSanitizer
     }
 
     private static ProviderProtocolException Invalid() => new(
-        "Generated image is malformed, unsupported, animated, or not 1024×1024; it was not saved or attached.");
-
-    private static void Dimensions(uint width, uint height)
-    {
-        if (width != 1024 || height != 1024) throw Invalid();
-    }
+        "Generated image is malformed, unsupported or animated; it was not saved or attached.");
 
     // enforceLimits false reads an image over the model limits, which compression can fix; the
     // structural checks still apply.
@@ -308,13 +309,25 @@ internal static class GeneratedImageSanitizer
         BinaryPrimitives.WriteUInt32LittleEndian(output.GetBuffer().AsSpan(4, 4), (uint)output.Length - 8);
     }
 
+    internal static void WritePngChunk(Stream output, ReadOnlySpan<byte> type, ReadOnlySpan<byte> data)
+    {
+        Span<byte> number = stackalloc byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(number, (uint)data.Length);
+        output.Write(number);
+        output.Write(type);
+        output.Write(data);
+        BinaryPrimitives.WriteUInt32BigEndian(number, ~Crc(Crc(uint.MaxValue, type), data));
+        output.Write(number);
+    }
+
     private static uint Read24(ReadOnlySpan<byte> bytes) => (uint)(bytes[0] | bytes[1] << 8 | bytes[2] << 16);
 
-    private static uint Crc(ReadOnlySpan<byte> bytes)
+    private static uint Crc(ReadOnlySpan<byte> bytes) => ~Crc(uint.MaxValue, bytes);
+
+    private static uint Crc(uint value, ReadOnlySpan<byte> bytes)
     {
-        var value = uint.MaxValue;
         foreach (var item in bytes) value = CrcTable[(byte)(value ^ item)] ^ (value >> 8);
-        return ~value;
+        return value;
     }
 
     private static uint[] CreateCrcTable()
