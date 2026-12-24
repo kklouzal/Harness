@@ -700,7 +700,7 @@ A change applies from the next run, because a run snapshots its default and scop
 
 - `ceilingBytes` is the most a **model media** file may be when uploaded, whatever the model (256 MiB). No `mediaLimits` value exceeds 119 MiB, the most one request can carry, so a file above that is sent only if it compresses to the limit.
 - `fileBytes` is the most any **other** file may be (25 MiB). It is not `defaultBytes`, which is the per-model limit used when nothing better is known: they are equal today, but they answer different questions, and an operator override changes neither.
-- `mediaTypes` is the list of what counts as model media: `image/png`, `image/jpeg`, `image/webp`, `video/mp4`, `video/webm`, `video/x-matroska`, `audio/wav`. It is exactly what `media_view` can send to a model. **Everything else is not model media and keeps the 25 MiB limit**, including PDF and other documents, GIF, MP3 and other compressed audio, and QuickTime video: Harness never sends these to a model as media, and compression does not apply to them.
+- `mediaTypes` is the list of what counts as model media: `image/png`, `image/jpeg`, `image/webp`, `video/mp4`, `video/webm`, `video/x-matroska`, `audio/wav`. It is exactly what a model can be sent as it is. **Everything else is not model media and keeps the 25 MiB limit**, including PDF and other documents, GIF, compressed audio and QuickTime video: Harness never sends these to a model as media (`media_view` decodes Ogg Opus/Vorbis to WAV), and compression does not apply to them.
 
 The composer:
 

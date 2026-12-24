@@ -1886,7 +1886,8 @@ internal sealed class RunWorker(
                 timeProvider ?? TimeProvider.System,
                 conversationWakeStore,
                 assistantAttachments,
-                contextTools, modelSupport.Images, new MediaViewBudget(MediaLimits.Resolve(provider, modelSupport).EncodedBudget), modelSupport.Videos, skillStore, messages, subagents, WebSearch: webSearch, WebFetch: webFetch, CloakTools: cloakTools, SupportsAudioToolResults: modelSupport.Audio,
+                contextTools, modelSupport.Images, new MediaViewBudget(MediaLimits.Resolve(provider, modelSupport).EncodedBudget), modelSupport.Videos, skillStore, messages, subagents, WebSearch: webSearch, WebFetch: webFetch, CloakTools: cloakTools,
+                SupportsAudioToolResults: modelSupport.Audio && nodeTools?.Media.RefusesSound(provider) != true,
                 PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools, ToolPolicy: toolPolicy,
                 Coding: contextTools.Coding, LanguageTools: languageTools, Mcp: mcpTools, Nodes: nodeSession, Media: nodeTools?.Media, ModelMediaLimits: modelSupport.MediaLimits, MediaLeases: mediaLeases,
                 Ssh: ssh, ReasoningEfforts: modelSupport.ReasoningEfforts, OwnerRuntimes: ownerRuntimes, Ebay: ebay);
@@ -3402,6 +3403,22 @@ internal sealed class RunWorker(
             new(context.Claim.ProviderReasoningEffort), cancellationToken));
     }
 
+    // Whether the model takes no sound at all, rather than not this file: a second of silence is within any limit.
+    private static async Task<bool> RefusesSoundAsync(ToolExecutionContext context, ParsedToolCall call, CancellationToken cancellationToken)
+    {
+        var silence = EsphomeVoiceTurns.ToWave(new byte[2 * EsphomeVoiceTurns.SampleRate]);
+        try
+        {
+            await CountActualMediaAsync(context, call, new("{}", true, Audio: new(Convert.ToBase64String(silence))), cancellationToken);
+            return false;
+        }
+        catch (Exception failure) when (!cancellationToken.IsCancellationRequested && ExpectedMediaAdmissionFailure(failure))
+        {
+            return failure is ProviderContextDiagnosticException
+            { StatusCode: System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.UnprocessableEntity };
+        }
+    }
+
     private static async Task<HarnessToolResult> AdmitMediaResultAsync(ToolExecutionContext context,
         ParsedToolCall call, HarnessToolResult result, bool retainCapture, CancellationToken cancellationToken)
     {
@@ -3491,6 +3508,14 @@ internal sealed class RunWorker(
             }
             if (subset is null && !retainCapture)
             {
+                if (statusCode is System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.UnprocessableEntity
+                    && result is { Audio: not null, Image: null, Video: null } && await RefusesSoundAsync(context, call, cancellationToken))
+                {
+                    context.Media?.RememberRefusesSound(context.Provider);
+                    throw new MediaRefusalException(NodeErrors.ModelLacksModality,
+                        $"The current model accepts no sound input: its server refused this file and also one second of silence (HTTP {(int)statusCode}). Do not claim to have heard it.",
+                        call.MediaViewPath);
+                }
                 if (visualFailure is null) throw;
                 throw new ProviderContextDiagnosticException(
                     TextBounds.BoundDiagnostic(original.Message, 500) + " Visual-only admission also failed: "
