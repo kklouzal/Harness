@@ -1,4 +1,3 @@
-using System.Runtime.Versioning;
 using Npgsql;
 
 /// <summary>
@@ -18,7 +17,6 @@ internal sealed class SavedOutputRetention(
     /// tried again in the next pass; one on a share that is offline just waits for it.</summary>
     internal async Task<int> RunAsync(CancellationToken cancellationToken)
     {
-        if (!OperatingSystem.IsLinux()) return 0;
         var connectionString = ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
         var removed = 0;
         foreach (var owner in await AccountDirectory.AllOwnersAsync(connectionString, cancellationToken))
@@ -68,7 +66,6 @@ internal sealed class SavedOutputRetention(
 
     /// <summary>Removes the expired output of one execution root; the number of calls. No link is followed, and a name that
     /// is not Harness's own stays, as does a conversation's emptied job directory, where a job may be starting.</summary>
-    [SupportedOSPlatform("linux")]
     internal static int Sweep(string root, IReadOnlySet<Guid> liveJobs, DateTimeOffset now, CancellationToken cancellationToken)
     {
         var removed = 0;
