@@ -198,6 +198,8 @@ internal static class ConversationMaintenanceFailures
         ProviderContextUnavailableException => "Native prompt measurement was unavailable or rejected; original context was retained.",
         CompactionProviderUnavailableException { OverlongCharacters: not null }
             => "The model's summary did not fit its limit; original context was retained.",
+        CompactionProviderUnavailableException { InnerException: OperationCanceledException or ProviderUnavailableException { InnerException: OperationCanceledException } }
+            => "The compaction provider did not answer within its time limit; original context was retained.",
         CompactionProviderUnavailableException => "Compaction provider was unavailable; original context was retained.",
         ProviderProtocolException => "Provider returned invalid metadata or summary output; original context was retained.",
         OperationCanceledException or TimeoutException => "Maintenance provider operation timed out; original context was retained.",

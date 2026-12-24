@@ -683,11 +683,24 @@ public sealed class ProviderCompactionServiceTests
             service.SummarizePreparedConversationAsync(provider, prepared, CancellationToken.None));
 
         Assert.Contains("exhausted its output token limit. requested_completion_tokens=9421, completion_tokens=1, prompt_tokens="
-            + (room ? "60, target_characters=8192, output_characters=66. The first attempt did not fit either, with 33 characters."
+            + (room ? "60, target_characters=8192, output_characters=66. The first attempt did not fit, with 33 characters."
                 : "4, target_characters=8192, output_characters=33."), error.Message, StringComparison.Ordinal);
         Assert.DoesNotContain(privateContent, error.Message, StringComparison.Ordinal);
         Assert.Contains("did not fit its limit", ConversationMaintenanceFailures.Diagnostic(error), StringComparison.Ordinal);
         Assert.Equal(room ? 2 : 1, factory.Requests.Count(request => request.Path == "/compact/v1/chat/completions"));
+    }
+
+    [Fact]
+    public async Task ACorrectionThatTimesOutKeepsTheFirstFailureAndNamesTheTimeLimit()
+    {
+        var (service, provider, prepared, factory) = await PrepareAnsweredAsync(131072, [4, 60], ("cut off", "length"), ("", "timeout"));
+
+        var error = await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
+            service.SummarizePreparedConversationAsync(provider, prepared, CancellationToken.None));
+
+        Assert.EndsWith("Cause: provider_timeout. The first attempt did not fit, with 7 characters.", error.Message, StringComparison.Ordinal);
+        Assert.Contains("within its time limit", ConversationMaintenanceFailures.Diagnostic(error), StringComparison.Ordinal);
+        Assert.Equal(2, factory.Requests.Count(request => request.Path == "/compact/v1/chat/completions"));
     }
 
     // A recent summary prepared for a target of 8,192 characters, whose prompts count and whose answers are the given ones in turn.
@@ -702,6 +715,7 @@ public sealed class ProviderCompactionServiceTests
             "/compact/v1/models" => Models("summary-model", 8192),
             "/compact/apply-template" => Json("{\"prompt\":\"rendered\"}"),
             "/compact/tokenize" => Json(JsonSerializer.Serialize(new { tokens = Enumerable.Range(1, promptTokens[counted++]).ToArray() })),
+            "/compact/v1/chat/completions" when answers[answered].FinishReason == "timeout" => throw new TaskCanceledException(),
             "/compact/v1/chat/completions" => Json(JsonSerializer.Serialize(new
             {
                 choices = new[] { new { index = 0, finish_reason = answers[answered].FinishReason, message = new { role = "assistant", content = answers[answered].Content } } },

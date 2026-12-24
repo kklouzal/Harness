@@ -230,17 +230,21 @@ internal sealed class ProviderCompactionService
                 $"\nYour previous summary of this source did not fit: it reached {overlong.OverlongCharacters} characters and was discarded. " +
                 $"Write it again from the start, complete and much shorter: at most {prepared.TargetCharacters} characters, about {prepared.TargetCharacters / 6} words. " +
                 $"State results instead of each step, group related facts, and leave out what is not needed to continue.");
-            var corrected = await TryPrepareConversationAsync(provider,
-                () => [.. prepared.Messages.SkipLast(1), HarnessMessage.User(prepared.Messages[^1].Content + correction)],
-                new(prepared.ContextMaximum, prepared.Options), prepared.TargetCharacters, cancellationToken, prepared.MaximumCharacters);
-            if (corrected is null) throw;
-            try { return await CompleteConversationAsync(provider, corrected, attribution, cancellationToken); }
-            catch (CompactionProviderUnavailableException again) when (again.OverlongCharacters > 0)
+            try
+            {
+                if (await TryPrepareConversationAsync(provider,
+                        () => [.. prepared.Messages.SkipLast(1), HarnessMessage.User(prepared.Messages[^1].Content + correction)],
+                        new(prepared.ContextMaximum, prepared.Options), prepared.TargetCharacters, cancellationToken, prepared.MaximumCharacters)
+                    is { } corrected)
+                    return await CompleteConversationAsync(provider, corrected, attribution, cancellationToken);
+            }
+            catch (CompactionProviderUnavailableException again)
             {
                 throw new CompactionProviderUnavailableException(string.Create(CultureInfo.InvariantCulture,
-                    $"{again.Message} The first attempt did not fit either, with {overlong.OverlongCharacters} characters."),
-                    overlongCharacters: again.OverlongCharacters);
+                    $"{again.Message} The first attempt did not fit, with {overlong.OverlongCharacters} characters."),
+                    again.InnerException, again.OverlongCharacters);
             }
+            throw; // The context has no room for the correction.
         }
     }
 
@@ -544,20 +548,18 @@ internal sealed class ProviderCompactionService
         // fills every allowance still produces a bounded candidate for exact context
         // measurement and the durable slot limit. Each fragment's request is built
         // again with its own target in it and measured again: its prompt changes by a
-        // number's digits while its completion allowance shrinks or stays the same.
+        // number's digits while the completion it must have room for shrinks or stays the same.
         var fragmentTarget = Math.Max(RuntimeSettingsDefaults.MinimumSummaryTargetCharacters,
             targetCharacters / chunks.Count);
         var fragmentMaximum = MaxConversationSummaryCharacters / chunks.Count - FragmentSeparator.Length;
-        var fragmentCompletion = ReasoningBudgetPolicy.CompletionAllowance(
-            ConversationCompletionTokens(fragmentTarget), admission.Options!.ThinkingTokenBudget);
         var boundedChunks = new PreparedConversationSummary[chunks.Count];
         for (var index = 0; index < chunks.Count; index++)
         {
             if (await PrepareAsync(chunks[index].Offset, chunks[index].Length, fragmentTarget, fragmentMaximum) is not { } bounded) return null;
             boundedChunks[index] = bounded;
         }
-        return new PreparedConversationSummary([], 0, fragmentCompletion, targetCharacters,
-            boundedChunks, admission.ContextMaximum, Hint: hint, Options: admission.Options);
+        return new PreparedConversationSummary([], 0, 0, targetCharacters,
+            boundedChunks, admission.ContextMaximum, Options: admission.Options);
     }
 
     private static IReadOnlyList<HarnessMessage> BuildBoundedConversationRequest(
@@ -839,7 +841,6 @@ internal sealed record PreparedConversationSummary(
     IReadOnlyList<PreparedConversationSummary>? Chunks = null,
     int ContextMaximum = 0,
     int MaximumCharacters = ProviderCompactionService.MaxConversationSummaryCharacters,
-    string? Hint = null,
     HarnessTextCompletionOptions? Options = null);
 
 internal sealed record ConversationSummaryResult(string Content, int CompletionTokens);
