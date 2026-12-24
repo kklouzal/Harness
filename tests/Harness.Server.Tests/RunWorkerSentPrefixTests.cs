@@ -255,7 +255,10 @@ public sealed partial class RunWorkerPostgreSqlTests
 
                 for (var run = 0; run < 5; run++)
                 {
-                    if (run > 0) await QueueToolReplayContinuationAsync(fixture);
+                    // A follow-up that a run could not take any more has started the next one.
+                    if (run > 0 && !await SchemaVersionFivePostgreSqlTests.ScalarAsync<bool>(fixture.ConnectionString,
+                            "SELECT EXISTS(SELECT 1 FROM runs WHERE conversation_id=@id AND status='queued')", ("id", fixture.ConversationId)))
+                        await QueueToolReplayContinuationAsync(fixture);
                     if (random.Next(2) == 0) await ExecuteAsync(fixture.ConnectionString, "UPDATE runs SET step_limit=@value WHERE conversation_id=@id AND status='queued'",
                         fixture.ConversationId, random.Next(1, 5));
                     (steps, corrections) = (random.Next(2, 9), 0);
@@ -272,6 +275,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                         }
                         catch (RunPausedException)
                         {
+                            await ArriveAsync();
                             claim = await ResumeAsync(fixture, harness, stored, providerType);
                         }
                         catch (Exception)
