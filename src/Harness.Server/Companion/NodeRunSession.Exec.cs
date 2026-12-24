@@ -103,8 +103,8 @@ internal sealed partial class NodeRunSession
     private async Task<NodeToolOutcome> FollowForegroundAsync(NodeTarget target, CompanionStartResult job, int seconds, NodeToolRequest request, NodeBook book, CancellationToken cancellationToken)
     {
         var outputDirectory = $".harness/exec-output/{request.ExecutionId:N}";
-        using var stdout = new ExecTool.BoundedUtf8Capture(ExecTool.MaxOutputBytes, request.Workspace, outputDirectory, "stdout.log");
-        using var stderr = new ExecTool.BoundedUtf8Capture(ExecTool.MaxOutputBytes, request.Workspace, outputDirectory, "stderr.log");
+        using var stdout = new ExecTool.BoundedUtf8Capture(request.MaxOutputBytes, request.Workspace, outputDirectory, "stdout.log");
+        using var stderr = new ExecTool.BoundedUtf8Capture(request.MaxOutputBytes, request.Workspace, outputDirectory, "stderr.log");
         var stdoutPipe = new Pipe();
         var stderrPipe = new Pipe();
         var stdoutCopy = Task.Run(() => stdout.CopyFromAsync(stdoutPipe.Reader.AsStream()), CancellationToken.None);

@@ -866,7 +866,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             string command,
             TimeSpan timeout,
             Guid executionId,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken, int maximumOutputBytes = ExecTool.MaxOutputBytes)
         {
             if (_closedScopes.Contains(runId))
                 throw new InvalidOperationException(ForegroundExecutionScope.ClosedCommandError);
@@ -879,7 +879,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                 workspaces.EnsureAgentWorkspace(root.OwnerUserId, root.AgentId),
                 timeout,
                 cancellationToken,
-                executionId);
+                executionId,
+                maximumOutputBytes: maximumOutputBytes);
         }
 
         public Task<InteractiveResult> ExecuteInteractiveAsync(
@@ -933,7 +934,7 @@ public sealed partial class RunWorkerPostgreSqlTests
 
         public Task<ExecTool.ExecResult> ExecuteAsync(
             ExecRootDescriptor root, Guid runId, string command, TimeSpan timeout, Guid executionId,
-            CancellationToken cancellationToken) => throw new NotSupportedException();
+            CancellationToken cancellationToken, int maximumOutputBytes = ExecTool.MaxOutputBytes) => throw new NotSupportedException();
 
         public Task<InteractiveResult> ExecuteInteractiveAsync(
             ExecRootDescriptor root, Guid runId, ExecInteractiveTool.Arguments arguments,
@@ -2372,7 +2373,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                         new { path = "native.bin" });
                     await Invoke("native-invalid", ExecTool.Name, new { background = false });
                     await Invoke("native-unknown", "not_a_harness_tool", new { });
-                    await Invoke("native-failed", ExecTool.Name, new { command = "exit 7" });
+                    await Invoke("native-failed", ExecTool.Name, new { command = "seq 1 5000; exit 7", max_output_bytes = 1024 });
 
                     return new HarnessTurnResult(
                         "thread-native-tools",
@@ -2418,6 +2419,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.False(callbackResults[7].Result.Success);
                 Assert.Contains("unknown tool", callbackResults[7].Result.Content, StringComparison.OrdinalIgnoreCase);
                 Assert.Contains("advertised in this request", callbackResults[7].Result.Content, StringComparison.Ordinal);
+                Assert.Contains("HARNESS_SPILL", callbackResults[8].Result.Content, StringComparison.Ordinal);
+                Assert.InRange(callbackResults[8].Result.Content.Length, 512, 2048);
                 Assert.Contains("do not infer names", callbackResults[7].Result.Content, StringComparison.Ordinal);
                 Assert.False(callbackResults[8].Result.Success);
                 var browserCall = Assert.Single(execRuntime.PlaywrightCalls);

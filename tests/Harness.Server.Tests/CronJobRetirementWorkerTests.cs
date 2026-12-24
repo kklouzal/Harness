@@ -371,7 +371,7 @@ public sealed class CronJobRetirementWorkerTests
         }
 
         public Task<ExecTool.ExecResult> ExecuteAsync(ExecRootDescriptor root, Guid run, string command, TimeSpan timeout,
-            Guid execution, CancellationToken token) => noAdmission.ExecuteAsync(root, run, command, timeout, execution, token);
+            Guid execution, CancellationToken token, int maximumOutputBytes = ExecTool.MaxOutputBytes) => noAdmission.ExecuteAsync(root, run, command, timeout, execution, token);
         public Task<InteractiveResult> ExecuteInteractiveAsync(ExecRootDescriptor root, Guid run, ExecInteractiveTool.Arguments args,
             int? limit, CancellationToken token) => noAdmission.ExecuteInteractiveAsync(root, run, args, limit, token);
         public Task<PlaywrightPageResult> ExecutePlaywrightAsync(Guid agent, Guid run, Guid conversation,

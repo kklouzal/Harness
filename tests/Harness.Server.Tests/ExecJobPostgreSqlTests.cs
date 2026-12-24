@@ -1728,7 +1728,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
             string command,
             TimeSpan timeout,
             Guid executionId,
-            CancellationToken cancellationToken) =>
+            CancellationToken cancellationToken, int maximumOutputBytes = ExecTool.MaxOutputBytes) =>
             ExecTool.ExecuteAsync(
                 command,
                 workspaces.EnsureAgentWorkspace(root.OwnerUserId, root.AgentId),

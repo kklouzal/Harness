@@ -55,7 +55,8 @@ internal interface IExecRuntime
         string command,
         TimeSpan timeout,
         Guid executionId,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken,
+        int maximumOutputBytes = ExecTool.MaxOutputBytes);
 
     // The root selects where a started command runs; the root's agent is the
     // session scope for every action (only "start" sends the descriptor).
@@ -404,7 +405,8 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         string command,
         TimeSpan timeout,
         Guid executionId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        int maximumOutputBytes = ExecTool.MaxOutputBytes)
     {
         var fence = FileExecutionFence ?? throw new ForegroundSettlementException(
             "Foreground execution is unavailable until fenced runtime recovery completes; no command was sent.");
@@ -412,7 +414,7 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         {
             var result = await PostWithinDeadlineAsync<ExecTool.ExecResult>("v1/execute", new ExecRuntimeRequest(
                 root, command, checked((int)Math.Ceiling(timeout.TotalSeconds)),
-                executionId, null, null, fence, runId),
+                executionId, null, null, fence, runId, maximumOutputBytes),
                 TimeSpan.FromSeconds(Math.Ceiling(timeout.TotalSeconds)) + RuntimeResponseGrace, cancellationToken,
                 foregroundCommand: true);
             if (result.Fence != fence || result.ExecutionId != executionId
@@ -889,7 +891,8 @@ internal static class ExecRuntimeHost
                             var root = ExecSandboxRoots.Prepare(workspaces, request.Root);
                             foreground = await ExecTool.ExecuteAsync(request.Command, root.WorkingDirectory,
                                 TimeSpan.FromSeconds(request.TimeoutSeconds!.Value), token, request.ExecutionId,
-                                useTrustedLauncher: true, processOwner: owner, policy: root.Policy);
+                                useTrustedLauncher: true, processOwner: owner, policy: root.Policy,
+                                maximumOutputBytes: request.MaximumOutputBytes ?? ExecTool.MaxOutputBytes);
                             return new ExecFileResult(foreground.Status, foreground.ExitCode, foreground.Error,
                                 foreground.StdoutByteCount, foreground.StderrByteCount);
                         }, app.Lifetime.ApplicationStopping,
@@ -1157,6 +1160,8 @@ internal static class ExecRuntimeHost
                 || !RuntimeSettingsDefaults.IsValidForegroundExecTimeoutSeconds(
                     request.TimeoutSeconds.Value))
                 throw new ArgumentException("Foreground execution metadata is incomplete.");
+            if (request.MaximumOutputBytes is < ExecTool.MinOutputBytes or > ExecTool.MaxOutputBytes)
+                throw new ArgumentException("The output bound is outside the supported range.");
             return;
         }
 
@@ -1291,7 +1296,8 @@ internal sealed record ExecRuntimeRequest(
     string? StdoutRelativePath,
     string? StderrRelativePath,
     ExecFileFence? FileFence = null,
-    Guid? RunId = null);
+    Guid? RunId = null,
+    int? MaximumOutputBytes = null);
 
 internal sealed class ForegroundDispatchRejectedException(string message) : Exception(message);
 

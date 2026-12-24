@@ -10,6 +10,8 @@ internal static class ExecTool
     internal const string Name = "exec";
     internal const int MaxCommandLength = 16_384;
     internal const int MaxOutputBytes = 65_536;
+    // Room for the omission marker, which names the file with the full output, and some text around it.
+    internal const int MinOutputBytes = 1_024;
     internal const int MaxErrorLength = 1_000;
     internal const string DefaultLocale = "en_US.UTF-8";
     internal const string DefaultTimeZone = "America/Phoenix";
@@ -31,7 +33,7 @@ internal static class ExecTool
     private static readonly TimeSpan ReaderShutdownGrace = TimeSpan.FromSeconds(2);
 
     private static readonly string[] Properties =
-        ["command", "background", "parallel", "steer_on_complete", "timeout_seconds"];
+        ["command", "background", "parallel", "steer_on_complete", "timeout_seconds", "max_output_bytes"];
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
@@ -85,6 +87,13 @@ internal static class ExecTool
                         }
                     },
                     description = "JSON integer, not string. Foreground 1..86400s; background 1..604800s or -1 (unlimited)."
+                },
+                max_output_bytes = new
+                {
+                    type = "integer",
+                    minimum = MinOutputBytes,
+                    maximum = MaxOutputBytes,
+                    description = "Foreground: return at most this much of stdout and of stderr, start and end; the full output is saved to a file."
                 }
             },
             required = new[] { "command" },
@@ -98,6 +107,7 @@ internal static class ExecTool
         out bool parallel,
         out bool steerOnComplete,
         out int? timeoutSeconds,
+        out int? maxOutputBytes,
         out string? error)
     {
         command = null;
@@ -105,6 +115,7 @@ internal static class ExecTool
         parallel = false;
         steerOnComplete = false;
         timeoutSeconds = null;
+        maxOutputBytes = null;
         error = null;
         try
         {
@@ -177,6 +188,21 @@ internal static class ExecTool
                     continue;
                 }
 
+                if (property.Name == "max_output_bytes")
+                {
+                    if (maxOutputBytes is not null || property.Value.ValueKind != JsonValueKind.Number
+                        || !property.Value.TryGetInt32(out var bytes) || bytes is < MinOutputBytes or > MaxOutputBytes)
+                    {
+                        command = null;
+                        error = maxOutputBytes is not null
+                            ? "Exec arguments contain duplicate property 'max_output_bytes'."
+                            : $"Exec argument 'max_output_bytes' must be a whole number from {MinOutputBytes} to {MaxOutputBytes}.";
+                        return false;
+                    }
+                    maxOutputBytes = bytes;
+                    continue;
+                }
+
                 if (property.Name != "command")
                 {
                     command = null;
@@ -237,6 +263,13 @@ internal static class ExecTool
                 return false;
             }
 
+            if (maxOutputBytes is not null && background)
+            {
+                command = null;
+                error = "Exec argument 'max_output_bytes' is for foreground commands. A background job's output is read with exec_status, whose tail_bytes bounds it.";
+                return false;
+            }
+
             if (timeoutSeconds is int positiveTimeout && positiveTimeout != -1)
             {
                 var valid = background
@@ -265,11 +298,23 @@ internal static class ExecTool
         {
             command = null;
             background = parallel = steerOnComplete = false;
-            timeoutSeconds = null;
+            timeoutSeconds = maxOutputBytes = null;
             error = "Exec arguments must contain valid Unicode.";
             return false;
         }
     }
+
+    internal static bool TryParseArguments(
+        string argumentsJson,
+        out string? command,
+        out bool background,
+        out bool parallel,
+        out bool steerOnComplete,
+        out int? timeoutSeconds,
+        out string? error) =>
+        TryParseArguments(
+            argumentsJson, out command, out background, out parallel,
+            out steerOnComplete, out timeoutSeconds, out _, out error);
 
     internal static bool TryParseArguments(
         string argumentsJson,
@@ -311,13 +356,14 @@ internal static class ExecTool
         Guid? executionId = null,
         bool useTrustedLauncher = false,
         FileProcessOwner? processOwner = null,
-        ExecSandboxPolicy? policy = null)
+        ExecSandboxPolicy? policy = null,
+        int maximumOutputBytes = MaxOutputBytes)
     {
         var outputDirectory = $"{OutputRoot}/{(executionId ?? Guid.NewGuid()):N}";
         using var stdout = new BoundedUtf8Capture(
-            MaxOutputBytes, workingDirectory, outputDirectory, "stdout.log");
+            maximumOutputBytes, workingDirectory, outputDirectory, "stdout.log");
         using var stderr = new BoundedUtf8Capture(
-            MaxOutputBytes, workingDirectory, outputDirectory, "stderr.log");
+            maximumOutputBytes, workingDirectory, outputDirectory, "stderr.log");
         if (!File.Exists(BashPath))
         {
             return Failure($"Required shell '{BashPath}' was not found.");

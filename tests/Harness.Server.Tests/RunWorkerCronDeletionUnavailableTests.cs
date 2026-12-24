@@ -22,7 +22,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
 
         public Task<ExecTool.ExecResult> ExecuteAsync(ExecRootDescriptor root, Guid runId, string command, TimeSpan timeout,
-            Guid executionId, CancellationToken cancellationToken) =>
+            Guid executionId, CancellationToken cancellationToken, int maximumOutputBytes = ExecTool.MaxOutputBytes) =>
             inner.ExecuteAsync(root, runId, command, timeout, executionId, cancellationToken);
 
         public Task<InteractiveResult> ExecuteInteractiveAsync(ExecRootDescriptor root, Guid runId,

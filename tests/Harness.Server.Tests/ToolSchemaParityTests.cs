@@ -23,7 +23,7 @@ public sealed class ToolSchemaParityTests
     {
         ["exec"] =
         [
-            """{"command":"printf ok","timeout_seconds":60,"parallel":true}""",
+            """{"command":"printf ok","timeout_seconds":60,"parallel":true,"max_output_bytes":2048}""",
             """{"command":"sleep 1","background":true,"steer_on_complete":true,"timeout_seconds":-1}"""
         ],
         ["playwright_page"] =

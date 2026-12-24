@@ -344,7 +344,7 @@ public sealed partial class SubagentStoreTests
             return Task.FromResult(new PlaywrightScopeCloseResult(true, true, slots.Length, true));
         }
         public Task<ExecTool.ExecResult> ExecuteAsync(ExecRootDescriptor root, Guid runId, string command, TimeSpan timeout,
-            Guid executionId, CancellationToken token) => throw new NotSupportedException();
+            Guid executionId, CancellationToken token, int maximumOutputBytes = ExecTool.MaxOutputBytes) => throw new NotSupportedException();
         public Task<InteractiveResult> ExecuteInteractiveAsync(ExecRootDescriptor root, Guid runId, ExecInteractiveTool.Arguments arguments,
             int? activeSessionLimit, CancellationToken token) => throw new NotSupportedException();
         public Task<PlaywrightPageResult> ExecutePlaywrightAsync(Guid agentId, Guid runId, Guid conversationId,

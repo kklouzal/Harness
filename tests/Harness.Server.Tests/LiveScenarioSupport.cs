@@ -168,7 +168,7 @@ internal sealed partial class ScenarioRuntime(WorkspaceSettings workspaces) : IE
             workspaces.EnsureAgentWorkspace(root.OwnerUserId, root.AgentId), stdoutPath, stderrPath, timeout, lifetime, false, owner),
             CancellationToken.None).WaitAsync(token);
     public Task<ExecTool.ExecResult> ExecuteAsync(ExecRootDescriptor root, Guid runId, string command, TimeSpan timeout, Guid executionId,
-        CancellationToken cancellationToken) =>
+        CancellationToken cancellationToken, int maximumOutputBytes = ExecTool.MaxOutputBytes) =>
         ExecTool.ExecuteAsync(Admit(command), workspaces.EnsureAgentWorkspace(root.OwnerUserId, root.AgentId), timeout, cancellationToken,
             executionId);
     public Task<PlaywrightOwnershipCatalog> GetPlaywrightOwnershipAsync(CancellationToken cancellationToken) =>
