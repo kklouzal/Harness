@@ -92,6 +92,42 @@ public sealed class ProjectFromConversationTests
     }
 
     [Fact]
+    public void ACopyThatCannotReadAnEntryNamesIt()
+    {
+        if (!OperatingSystem.IsLinux() || Environment.IsPrivilegedProcess) return; // Root reads everything.
+        var root = Directory.CreateTempSubdirectory("harness-copy-unreadable-").FullName;
+        var agent = Guid.NewGuid();
+        var (file, folder) = (Path.Combine(root, agent.ToString("D"), "app/data/key.pem"), Path.Combine(root, agent.ToString("D"), "app/locked"));
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+            Directory.CreateDirectory(folder);
+            File.WriteAllText(file, "x");
+            File.SetUnixFileMode(file, UnixFileMode.None);
+            string Refusal(Action<string> copy) => Assert.Throws<ProjectImport.ImportException>(() =>
+                copy(Directory.CreateDirectory(Path.Combine(root, Guid.NewGuid().ToString("N"))).FullName)).Message;
+
+            foreach (var chosen in new[] { "app", "app/data", "app/data/key.pem" })
+            {
+                Assert.StartsWith("'app/data/key.pem' could not be copied: permission denied.",
+                    Refusal(target => ProjectImport.CopyPaths(root, agent, [chosen], target, TestContext.Current.CancellationToken)));
+                if (chosen != "app/data/key.pem")
+                    Assert.StartsWith("'app/data/key.pem' could not be copied: permission denied.",
+                        Refusal(target => ProjectImport.Copy(root, agent, chosen, target, TestContext.Current.CancellationToken)));
+            }
+            File.SetUnixFileMode(file, UnixFileMode.UserRead);
+            File.SetUnixFileMode(folder, UnixFileMode.None);
+            Assert.StartsWith("'app/locked' could not be copied: permission denied.",
+                Refusal(target => ProjectImport.Copy(root, agent, ".", target, TestContext.Current.CancellationToken)));
+        }
+        finally
+        {
+            File.SetUnixFileMode(folder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
     public void ChosenPathsAreNormalizedWithoutRepeatsOrWhatAChosenFolderHolds()
     {
         Assert.Equal(["a/b", "c", "c-d"], ProjectImport.NormalizeSourcePaths(["c/", "a/b", "c", "c/x/y", "c-d", " a\\b "])!);

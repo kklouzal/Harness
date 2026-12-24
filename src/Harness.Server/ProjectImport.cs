@@ -69,7 +69,11 @@ internal static class ProjectImport
         try
         {
             if (sourcePath != ".")
-                foreach (var segment in sourcePath.Split('/')) owned.Add(source = OpenSourceDirectory(source, segment, sourcePath));
+                foreach (var segment in sourcePath.Split('/'))
+                {
+                    state.Path.Add(segment);
+                    owned.Add(source = OpenSourceDirectory(source, segment, sourcePath));
+                }
             CopyDirectory(source, destination, 0, state);
         }
         finally
@@ -89,6 +93,8 @@ internal static class ProjectImport
         foreach (var path in paths)
         {
             var segments = path.Split('/');
+            state.Path.Clear();
+            state.Path.AddRange(segments);
             var (source, target, reincluded) = (agent, destination, Reincluded(agent, null));
             var owned = new List<WorkspaceFileSystem.DirectoryHandle>();
             try
@@ -152,7 +158,15 @@ internal static class ProjectImport
         using var _ = agent;
         using var destination = WorkspaceFileSystem.OpenExistingDirectoryChain(destinationRoot, []);
         var state = new CopyState(fromWorkspaceRoot, cancellationToken);
-        copy(agent, destination, state);
+        try { copy(agent, destination, state); }
+        catch (Exception exception) when (exception is UnauthorizedAccessException || exception is IOException io && WorkspaceFileSystem.IsPermissionDenied(io))
+        {
+            throw new ImportException($"'{string.Join('/', state.Path)}' could not be copied: permission denied. Make it readable in the agent workspace, or leave it out.");
+        }
+        catch (IOException exception) when (WorkspaceFileSystem.IsOutOfSpace(exception))
+        {
+            throw new ImportException("There is not enough disk space for the project's copy of the files.");
+        }
         return new(state.Files, state.Directories, state.Links, state.Bytes, state.Special, state.Runtime, state.Repositories);
     }
 
@@ -171,6 +185,8 @@ internal static class ProjectImport
     {
         internal bool WorkspaceRoot { get; } = workspaceRoot;
         internal CancellationToken CancellationToken { get; } = cancellationToken;
+        // The entry being copied, from the source's root; after a failure, the one that failed.
+        internal List<string> Path { get; } = [];
         internal long Files, Directories, Links, Bytes, Special, Runtime, Repositories, Entries;
     }
 
@@ -183,7 +199,12 @@ internal static class ProjectImport
         var names = source.EnumerateEntryNames().Order(StringComparer.Ordinal).ToArray();
         // A .gitignore applies to its directory and everything below it.
         if (Array.BinarySearch(names, ".gitignore", StringComparer.Ordinal) >= 0) reincluded = Reincluded(source, reincluded);
-        foreach (var name in names) CopyEntry(source, destination, name, depth, state, harnessRoot, reincluded);
+        foreach (var name in names)
+        {
+            state.Path.Add(name);
+            CopyEntry(source, destination, name, depth, state, harnessRoot, reincluded);
+            state.Path.RemoveAt(state.Path.Count - 1);
+        }
     }
 
     private static void CopyEntry(WorkspaceFileSystem.DirectoryHandle source, WorkspaceFileSystem.DirectoryHandle destination,
