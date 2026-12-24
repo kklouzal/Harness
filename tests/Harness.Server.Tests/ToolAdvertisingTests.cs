@@ -23,7 +23,7 @@ public sealed class ToolAdvertisingTests
             ("web_fetch", "documentation", "{\"url\":\"https://learn.microsoft.com/dotnet/core/whats-new/dotnet-10/overview\"}"),
             ("exec_interactive", "interactive", "{\"action\":\"start\",\"command\":\"python3 -i\"}"),
             ("exec_status", "output tails", "{\"job_id\":\"" + id + "\",\"wait_seconds\":30}"),
-            ("exec_history", "prior failures", "{}"),
+            ("exec_history", "background exec jobs", "{}"),
             ("exec_cancel", "Cancel", "{\"job_id\":\"" + id + "\"}"),
             ("context_status", "capacity", "{}"),
             ("context_compact", "continuing", "{\"hint\":\"Keep current restrictions and unverified checks.\"}"),

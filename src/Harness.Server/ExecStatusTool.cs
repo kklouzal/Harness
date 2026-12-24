@@ -53,8 +53,8 @@ internal static class ExecStatusTool
         Name,
         "Inspect a background exec job's status and output tails by its returned job_id, in this conversation or " +
         "accessible child scope. Use wait_seconds instead of rapid polling. queued is unstarted; running is not " +
-        "service-ready. Inspect status, exit_code, error and settlement; a terminal read acknowledges notices, " +
-        "not task success.",
+        "service-ready. Check exit_code and error for success; settlement unconfirmed: processes may still run. " +
+        "Reading an ended job acknowledges its completion notice, not task success.",
         ArgumentsSchema, RequiresStrictArguments: false);
 
     internal static bool TryParseArguments(

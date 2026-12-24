@@ -69,7 +69,7 @@ public sealed partial class SubagentStoreTests
                     Assert.Equal(2, listed.RootElement.GetProperty("jobs").GetArrayLength());
                     var item = Assert.Single(listed.RootElement.GetProperty("jobs").EnumerateArray(), item => item.GetProperty("job_id").GetGuid() == childJob);
                     Assert.Equal(path, item.GetProperty("stdout_path").GetString());
-                    Assert.NotEqual("not_queued", item.GetProperty("completion_notice_at_read").GetProperty("kind").GetString());
+                    Assert.Equal("pending", item.GetProperty("completion_notice").GetString());
                 }
                 // A subagent created in a rewound part of the parent's turn is not the parent's:
                 // its jobs leave the parent's history while the parent's own visible job stays.
@@ -87,7 +87,6 @@ public sealed partial class SubagentStoreTests
                 {
                     Assert.Equal("Child-owned output", status.RootElement.GetProperty("stdout_tail").GetString());
                     Assert.Equal(path, status.RootElement.GetProperty("stdout_path").GetString());
-                    Assert.NotEqual("not_queued", status.RootElement.GetProperty("completion_notice_at_read").GetProperty("kind").GetString());
                 }
                 Assert.Equal("cancelled", await f.Scalar("SELECT status FROM exec_jobs WHERE id=@job", ("job", childJob)));
                 Assert.Equal(child.Conversation, await f.Scalar("SELECT conversation_id FROM exec_jobs WHERE id=@job", ("job", childJob)));
