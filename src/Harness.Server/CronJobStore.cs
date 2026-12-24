@@ -466,10 +466,13 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         return MutationStatus(result);
     }
 
-    // One retirement per call. A pass walks owners in order, every account since this is deletion cleanup,
+    /// <summary>A finished one-shot job stays this many days, so its result can still be looked up, then is retired.</summary>
+    internal const int FinishedOneShotDays = 3;
+
+    // One retirement per call, of a job whose runs all ended before the cutoff. A pass walks owners in order, every account since this is deletion cleanup,
     // and each owner's jobs in order; the cursor keeps a failed job from being selected again in the pass.
     internal async Task<CronRetirementAttempt?> RetireNextOneShotAsync(CronRetirementCursor? afterCursor,
-        DateTime utcNow, CancellationToken cancellationToken)
+        DateTime endedBefore, CancellationToken cancellationToken)
     {
         foreach (var owner in await AccountDirectory.AllOwnersAsync(_connectionString, cancellationToken))
         {
@@ -483,13 +486,15 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
                 await using var command = new NpgsqlCommand($$"""
                     SELECT j.id,j.conversation_id,j.revision,j.created_at FROM cron_jobs j
                     WHERE j.owner_user_id=@owner AND {{FinishedOneShotSql}}
-                      AND j.created_at<=@cutoff
+                      AND NOT EXISTS (
+                          SELECT 1 FROM cron_job_runs recent INNER JOIN runs ended ON ended.id=recent.run_id
+                          WHERE recent.cron_job_id=j.id AND COALESCE(ended.completed_at,ended.created_at)>=@ended_before)
                       AND (@after_created IS NULL OR (j.created_at,j.id)>(@after_created,@after_id))
                     ORDER BY j.created_at,j.id LIMIT 1;
                     """, ownerDb.Connection);
                 var resume = afterCursor?.Owner == owner ? afterCursor : null;
                 command.Parameters.AddWithValue("owner", owner);
-                command.Parameters.AddWithValue("cutoff", NpgsqlDbType.TimestampTz, utcNow);
+                command.Parameters.AddWithValue("ended_before", NpgsqlDbType.TimestampTz, endedBefore);
                 command.Parameters.Add("after_created", NpgsqlDbType.TimestampTz).Value = (object?)resume?.CreatedAt ?? DBNull.Value;
                 command.Parameters.Add("after_id", NpgsqlDbType.Uuid).Value = (object?)resume?.Id ?? DBNull.Value;
                 await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -598,6 +603,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         _ => throw new ArgumentOutOfRangeException(nameof(outcome))
     };
 
+    // Jobs that can still run come first, in creation order; finished one-shots follow, the latest first.
     internal async Task<CronToolPage?> ListForToolAsync(
         Guid ownerUserId,
         Guid agentId,
@@ -611,7 +617,8 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
             {{JobSelectSql}}
             WHERE j.owner_user_id=@owner_user_id AND j.agent_id=@agent_id
               AND (@job_id IS NULL OR j.id=@job_id)
-            ORDER BY j.created_at, j.id
+            ORDER BY (j.one_shot_run_id IS NOT NULL AND latest.completed_at IS NOT NULL),
+                CASE WHEN j.one_shot_run_id IS NOT NULL THEN latest.completed_at END DESC NULLS LAST, j.created_at, j.id
             LIMIT @limit OFFSET @offset;
             """;
 
@@ -734,7 +741,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         string? Error, bool TimedOut, string? Delivery, string? DeliveryDetail, DateTime? DeliveredAt);
 
     /// <summary>The job's newest runs (at most 50, newest first) with what became of each reply; null when the job is not the owner's.</summary>
-    internal async Task<IReadOnlyList<CronRunSummary>?> ListRunsAsync(Guid ownerUserId, Guid jobId, CancellationToken cancellationToken)
+    internal async Task<IReadOnlyList<CronRunSummary>?> ListRunsAsync(Guid ownerUserId, Guid jobId, CancellationToken cancellationToken, int limit = 50)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         await using var command = new NpgsqlCommand($"""
@@ -744,10 +751,11 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
             FROM cron_job_runs cr JOIN runs r ON r.id=cr.run_id AND r.owner_user_id=cr.owner_user_id
             {DeliveryJoinSql}
             WHERE cr.cron_job_id=@job AND cr.owner_user_id=@owner
-            ORDER BY cr.created_at DESC, cr.run_id DESC LIMIT 50;
+            ORDER BY cr.created_at DESC, cr.run_id DESC LIMIT @limit;
             """, ownerDb.Connection);
         command.Parameters.AddWithValue("job", jobId);
         command.Parameters.AddWithValue("owner", ownerUserId);
+        command.Parameters.AddWithValue("limit", limit);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         await reader.ReadAsync(cancellationToken);
         if (!reader.GetBoolean(0)) return null;
@@ -760,6 +768,26 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
                 reader.IsDBNull(7) ? null : reader.GetString(7), reader.IsDBNull(8) ? null : reader.GetString(8),
                 reader.IsDBNull(9) ? null : reader.GetDateTime(9)));
         return runs;
+    }
+
+    /// <summary>The final replies of the owner's ended runs, by run, each cut to its first <paramref name="maximum"/> characters.</summary>
+    internal async Task<IReadOnlyDictionary<Guid, string>> ReadRepliesAsync(Guid ownerUserId, Guid[] runs, int maximum,
+        CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT DISTINCT ON (m.run_id) m.run_id, left(m.content, @maximum)
+            FROM messages m JOIN runs r ON r.id=m.run_id
+            WHERE m.run_id=ANY(@runs) AND m.owner_user_id=@owner AND m.role='assistant' AND r.completed_at IS NOT NULL
+            ORDER BY m.run_id, m.run_sequence DESC, m.id DESC;
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("runs", runs);
+        command.Parameters.AddWithValue("maximum", maximum);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        var replies = new Dictionary<Guid, string>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken)) replies[reader.GetGuid(0)] = reader.GetString(1);
+        return replies;
     }
 
     // The first run of a new or rescheduled job: the chosen instant (interval jobs only), the calendar's next occurrence,

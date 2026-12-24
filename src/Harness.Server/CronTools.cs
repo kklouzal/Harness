@@ -9,13 +9,18 @@ internal static class CronTools
     internal const int MaxOffset = 10_000;
     internal const int MaxPromptLength = 20_000;
     internal const int PromptPreviewLength = 240;
+    // What cron_list shows of one job's past: its last runs, the newest reply at length and the older ones as a glimpse.
+    internal const int ListedRuns = 5;
+    internal const int NewestReplyLength = 4_000;
+    internal const int OlderReplyLength = 300;
     private const int MaxArgumentsLength = 24_000;
 
     internal static readonly HarnessToolDefinition ListToolDefinition = new(
         ListName,
-        "Inspect schedules/IDs/revisions: call it when asked what is scheduled and before edits or removals; " +
-        "the conversation does not show the schedule. job_id alone: full definition; else follow next_offset " +
-        "when has_more. limit 1..50 (20 default), offset 0..10000.",
+        "Inspect schedules/IDs/revisions: call it when asked what is scheduled or how a job went, and before " +
+        "edits or removals; the conversation does not show the schedule. job_id alone: full definition and the " +
+        "last runs with status, error and reply; else follow next_offset when has_more. limit 1..50 (20 default), " +
+        "offset 0..10000.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -53,7 +58,7 @@ internal static class CronTools
                 deliver = new { type = "boolean", description = "false keeps replies in the Cron view instead of posting them here." },
                 max_run_duration_seconds = new { type = "integer", description = $"Run deadline {CronSchedule.MinimumRunDurationSeconds}..{CronSchedule.MaximumRunDurationSeconds} whole seconds, not the schedule interval. create default 3600; edit omission preserves the current value." },
                 isolated = new { type = "boolean", description = "create default false; true gives each occurrence separate context. edit omission preserves the current value." },
-                one_shot = new { type = "boolean", description = "create default false; true removes job/history after terminal work, execution cleanup and continuations settle. edit omission preserves the current value." }
+                one_shot = new { type = "boolean", description = $"create default false; true runs once, then the finished job stays in cron_list for {CronJobStore.FinishedOneShotDays} days. edit omission preserves the current value." }
             },
             required = new[] { "action" },
             additionalProperties = false

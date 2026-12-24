@@ -452,8 +452,7 @@ internal sealed partial class MemoryEditQueue
         await using var command = new NpgsqlCommand("""
             SELECT candidate.id, candidate.action, candidate.status,
                    suppression.memory_id IS NOT NULL,
-                   CASE WHEN candidate.action = 'remember'
-                             AND candidate.status IN ('pending', 'processing', 'failed')
+                   CASE WHEN candidate.status IN ('pending', 'processing', 'failed')
                              AND suppression.memory_id IS NULL
                         THEN candidate.content ELSE NULL END,
                    candidate.curation_outcome->>'status',
@@ -473,19 +472,50 @@ internal sealed partial class MemoryEditQueue
         command.Parameters.AddWithValue("id", requestId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("agent_id", agentId);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        if (!await reader.ReadAsync(cancellationToken)) return null;
-        return new MemoryWriteReceipt(reader.GetGuid(0), reader.GetString(1), reader.GetString(2),
-            reader.GetBoolean(3), reader.IsDBNull(4) ? null : reader.GetString(4),
-            reader.IsDBNull(5) ? null : reader.GetString(5), reader.GetFieldValue<string[]>(6),
-            reader.IsDBNull(7) ? null : reader.GetString(7));
+        MemoryWriteReceipt receipt;
+        string[] paths;
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+        {
+            if (!await reader.ReadAsync(cancellationToken)) return null;
+            receipt = new(reader.GetGuid(0), reader.GetString(1), reader.GetString(2),
+                reader.GetBoolean(3), reader.IsDBNull(4) ? null : reader.GetString(4),
+                reader.IsDBNull(5) ? null : reader.GetString(5), [], reader.IsDBNull(7) ? null : reader.GetString(7));
+            paths = reader.GetFieldValue<string[]>(6);
+        }
+        if (paths.Length == 0) return receipt;
+        await using var pageCommand = new NpgsqlCommand("""
+            SELECT path, id, title, markdown, block_provenance::text
+            FROM agent_memory_wiki_pages
+            WHERE owner_user_id = @owner_user_id AND agent_id = @agent_id AND path = ANY(@paths);
+            """, connection);
+        pageCommand.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        pageCommand.Parameters.AddWithValue("agent_id", agentId);
+        pageCommand.Parameters.AddWithValue("paths", paths);
+        var pages = new Dictionary<string, MemoryReceiptPage>(StringComparer.Ordinal);
+        await using (var reader = await pageCommand.ExecuteReaderAsync(cancellationToken))
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                var markdown = reader.GetString(3);
+                var sources = MemoryWikiProvenance.Read(reader.IsDBNull(4) ? null : reader.GetString(4), markdown);
+                var written = sources is null ? "" : string.Join('\n', MemoryWikiBlocks.Parse(markdown)
+                    .Zip(sources).Where(block => block.Second.Request == requestId).Select(block => block.First.Text.Trim()));
+                pages[reader.GetString(0)] = new(reader.GetString(0), reader.GetGuid(1), reader.GetString(2), markdown,
+                    written.Length == 0 ? null : written);
+            }
+        return receipt with { Pages = [.. paths.Select(path => pages.GetValueOrDefault(path) ?? new(path))] };
     }
 
-    // Outcome and Pages: what curation did with the request (the Wiki view's Applied / Already in the Wiki / Not kept,
-    // with the pages it touched); ErrorCategory: the failure's category when the request failed.
+    // Content: the submitted text until curation is done with it, unless recall of it is suppressed. Outcome and Pages: what
+    // curation did with the request (the Wiki view's Applied / Already in the Wiki / Not kept) and the pages it named, as
+    // they are now. ErrorCategory: the failure's category when the request failed.
     internal sealed record MemoryWriteReceipt(
         Guid Id, string Action, string CurationStatus, bool RecallSuppressed, string? Content,
-        string? Outcome = null, IReadOnlyList<string>? Pages = null, string? ErrorCategory = null);
+        string? Outcome, IReadOnlyList<MemoryReceiptPage> Pages, string? ErrorCategory);
+
+    // Written: the blocks this request wrote and the page still has; null when none are known. Only Path is set for a page
+    // that no longer exists.
+    internal sealed record MemoryReceiptPage(
+        string Path, Guid? Id = null, string? Title = null, string? Markdown = null, string? Written = null);
 
     internal async Task<IReadOnlyList<StoredMemorySearchResult>> SearchAsync(
         Guid ownerUserId,

@@ -118,11 +118,11 @@ public sealed class WebSearchReviewTests
         using var exact = JsonDocument.Parse(JsonSerializer.Serialize(new { type = "search", query = new { original = "q", altered = syntax } }));
         var result = Parse(exact);
         Assert.Equal(syntax, result.AlteredQuery);
-        Assert.False(result.Truncated);
+        Assert.Empty(result.Warnings);
         using var longer = JsonDocument.Parse(JsonSerializer.Serialize(new
         { type = "search", query = new { original = "q", altered = string.Concat(Enumerable.Repeat("😀", 601)) } }));
         result = Parse(longer);
-        Assert.True(result.Truncated);
+        Assert.Equal(["altered_query is shortened."], result.Warnings);
         Assert.Equal(600, result.AlteredQuery!.EnumerateRunes().Count());
         Assert.True(TextBounds.IsPersistable(result.AlteredQuery));
     }
@@ -154,9 +154,9 @@ public sealed class WebSearchReviewTests
         });
         using var body = JsonDocument.Parse(JsonSerializer.Serialize(new { type = "search", query = new { original = "q" }, web = new { results = rows } }));
         var result = BraveSearchResults.Parse(body.RootElement, new("q", Count: 10), new(true, "moderate", "US", "en"), DateTimeOffset.UtcNow, TestContext.Current.CancellationToken);
-        Assert.True(result.Truncated);
         Assert.NotEmpty(result.Results);
         Assert.True(result.Results.Length < 10);
+        Assert.Equal([$"The last {10 - result.Results.Length} results were left out to fit the size limit; ask for fewer with count."], result.Warnings);
         Assert.All(result.Results, row => Assert.EndsWith(new string('x', 3000), row.Url));
         Assert.InRange(Encoding.UTF8.GetByteCount(BraveSearchResults.Serialize(result)), 1, WebSearchTool.MaximumResultBytes);
     }

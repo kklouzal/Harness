@@ -79,7 +79,7 @@ export type CronJob = Partial<NodeAssignment> & {
   conversationId?: string
   /** Why the scheduler holds this job's occurrences: its provider is disabled or no longer used for chat. */
   held?: 'provider' | null
-  /** A one-shot job whose single occurrence was already admitted: it has no next run and is removed once its work settles. */
+  /** A one-shot job whose single occurrence was already admitted: it has no next run and is removed 3 days after it finishes. */
   oneShotAdmitted?: boolean
   /** The instance's IANA time zone (the agent's own clock: its status snapshot and commands); null when it has no name. */
   instanceTimeZone?: string | null
@@ -356,7 +356,7 @@ export function formatCronTime(value: string, locale?: string, timeZone?: string
  * while its provider cannot serve it, otherwise the stored next run (an occurrence already waiting runs first).
  */
 export function cronNextRunText(job: CronJob, format: (value: string) => string = formatCronTime): string {
-  if (job.oneShotAdmitted) return 'No further runs: this one-shot job is removed once its work settles'
+  if (job.oneShotAdmitted) return 'No further runs: a one-shot job is removed 3 days after it finishes'
   if (job.pausedAt) return 'Paused: no runs until it is resumed'
   const next = `Next run ${format(job.nextRunAt)}`
   if (job.held === 'provider') return `On hold until its provider is available · ${next.replace('Next run', 'scheduled')}`

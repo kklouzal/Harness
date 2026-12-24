@@ -386,7 +386,7 @@ public sealed partial class CronJobStorePostgreSqlTests
                 now,
                 TestContext.Current.CancellationToken);
             Assert.True(oneShot.Job!.OneShot);
-            var retirementCutoff = oneShot.Job.CreatedAt;
+            var retirementCutoff = now.AddHours(1);
             await ForceDue(connectionString, oneShot.Job.Id, now.AddMinutes(-1));
 
             var queued = await store.ProcessOneAsync(now, TestContext.Current.CancellationToken);
@@ -484,6 +484,12 @@ public sealed partial class CronJobStorePostgreSqlTests
 
             Assert.False((await store.ProcessOneAsync(
                 now, TestContext.Current.CancellationToken)).Progressed);
+            // Finished, it stays for its result to be looked up, behind the jobs that still run.
+            Assert.Null(await store.RetireNextOneShotAsync(null, now, TestContext.Current.CancellationToken));
+            var listed = (await store.ListForToolAsync(owner.Id, agentId, new(null, 20, 0), TestContext.Current.CancellationToken))!.Jobs;
+            Assert.Equal([recurring.Job!.Id, oneShot.Job.Id], listed.Select(job => job.Id));
+            Assert.Equal("succeeded", listed[1].LastRun!.Status);
+
             var retired = Assert.IsType<CronRetirementAttempt>(await store.RetireNextOneShotAsync(
                 null, retirementCutoff, TestContext.Current.CancellationToken));
             Assert.Equal(CronMutationStatus.Succeeded, retired.Outcome);

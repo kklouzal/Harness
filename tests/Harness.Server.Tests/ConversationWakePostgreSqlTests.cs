@@ -309,7 +309,7 @@ public sealed class ConversationWakePostgreSqlTests
             var cron = new CronJobStore(config, new ConversationDeletionSettlement(config, new RunExecutionSettlement(), new TestOwnerRuntimes(new NoopExecRuntime()), new RunWorkerWakeSignal(), Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance));
             var scheduled = Assert.Single((await cron.ListAsync(owner.Id, agent, token))!);
             Assert.Equal(job, scheduled.Id);
-            var retirementCutoff = scheduled.CreatedAt;
+            var retirementCutoff = DateTime.UtcNow.AddHours(1);
             async Task AssertRetirementBlockedAsync()
             {
                 Assert.Null(await cron.RetireNextOneShotAsync(null, retirementCutoff, token));

@@ -4213,13 +4213,12 @@ internal sealed class RunWorker(
                     MemoryRecallSearch.ListSize,
                     cancellationToken);
                 var seenContent = new HashSet<string>(StringComparer.Ordinal);
-                var results = MemoryRecallSearch.ToolResults(storedRecall.Candidates, call.Search.Limit, seenContent)
-                    .Select(result => new MemorySearchPayload(MemoryTools.StableId(result.Id), result.Snippet)).ToList();
+                var results = MemoryRecallSearch.ToolResults(storedRecall.Candidates, call.Search.Limit, seenContent);
                 void AddResult(Guid id, string memory)
                 {
                     if (results.Count == call.Search.Limit) return;
                     if (!seenContent.Add(MemoryRecallSearch.NormalizeBody(memory))) return;
-                    results.Add(new MemorySearchPayload(MemoryTools.StableId(id), MemoryTools.Snippet(memory)));
+                    results.Add((id, MemoryTools.Snippet(memory)));
                 }
 
                 // Conversation history needs the embedding provider and a current index. Report any reduced coverage so
@@ -4285,7 +4284,7 @@ internal sealed class RunWorker(
                 {
                     results = results.Select(result => new
                     {
-                        id = result.Id,
+                        id = MemoryTools.StableId(result.Id),
                         snippet = result.Snippet
                     })
                 }), recallNote);
@@ -4328,26 +4327,7 @@ internal sealed class RunWorker(
                 var rememberedId = page?.Id ?? result?.Id;
                 var rememberedContent = page?.Markdown ?? result?.Content;
                 content = stored is not null
-                    ? JsonSerializer.Serialize(new
-                    {
-                        found = true,
-                        memory = stored.Content is null ? null : new
-                        {
-                            id = MemoryTools.StableId(stored.Id),
-                            content = stored.Content
-                        },
-                        receipt = new
-                        {
-                            id = MemoryTools.StableId(stored.Id),
-                            action = stored.Action,
-                            curation_status = stored.CurationStatus,
-                            // What curation did with it and which pages it touched; the failure's category when it failed.
-                            outcome = stored.Outcome,
-                            pages = stored.Pages is { Count: > 0 } pages ? pages : null,
-                            error = stored.ErrorCategory,
-                            recall_suppressed = stored.RecallSuppressed
-                        }
-                    }, ModelInputJson.EscapedWithoutNulls)
+                    ? MemoryTools.RequestResult(stored)
                     : JsonSerializer.Serialize(rememberedId is null
                     ? new { found = false, memory = (object?)null }
                     : new
@@ -4411,7 +4391,14 @@ internal sealed class RunWorker(
                     call.CronList,
                     cancellationToken)
                     ?? throw new InvalidOperationException("The executing agent was not found.");
-                content = CronListProviderContent(page, call.CronList);
+                IReadOnlyList<CronJobStore.CronRunSummary> runs = call.CronList.JobId is { } listedJob && page.Jobs.Count == 1
+                    ? await context.CronJobStore.ListRunsAsync(context.Claim.OwnerUserId, listedJob, cancellationToken, CronTools.ListedRuns) ?? []
+                    : [];
+                // A job's replies are private conversation: a conversation that may not look those up gets the runs without them.
+                var replies = runs.Count == 0 || context.Claim.DisabledTools.Contains(MemoryTools.SearchName) ? null
+                    : await context.CronJobStore.ReadRepliesAsync(context.Claim.OwnerUserId, [.. runs.Select(run => run.Id)],
+                        CronTools.NewestReplyLength + 1, cancellationToken);
+                content = CronListProviderContent(page, call.CronList, runs, replies);
                 status = "succeeded";
                 error = null;
             }
@@ -4666,19 +4653,44 @@ internal sealed class RunWorker(
             RemoteEffect: call.Ssh is { Action: SshTool.RunAction });
     }
 
-    private static string CronListProviderContent(
+    internal const string CronRepliesWithheldNote = "The runs' replies are left out: this conversation may not look up memory or other conversations.";
+
+    // Replies: by run, or null when this conversation may not read them.
+    internal static string CronListProviderContent(
         CronToolPage page,
-        CronTools.ListArguments arguments)
+        CronTools.ListArguments arguments,
+        IReadOnlyList<CronJobStore.CronRunSummary> runs,
+        IReadOnlyDictionary<Guid, string>? replies)
     {
         if (arguments.JobId is not null)
         {
             var job = page.Jobs.SingleOrDefault();
+            var newestReply = runs.FirstOrDefault(run => replies?.ContainsKey(run.Id) == true);
             return job is null
                 ? JsonSerializer.Serialize(new { found = false })
                 : JsonSerializer.Serialize(new
                 {
                     found = true,
-                    job = CronJobProviderPayload(job, fullPrompt: true)
+                    job = CronJobProviderPayload(job, fullPrompt: true),
+                    runs = runs.Select(run =>
+                    {
+                        var reply = replies?.GetValueOrDefault(run.Id);
+                        var length = run == newestReply ? CronTools.NewestReplyLength : CronTools.OlderReplyLength;
+                        return new
+                        {
+                            status = run.Status,
+                            scheduled_for = run.ScheduledFor,
+                            started_at = run.StartedAt,
+                            completed_at = run.CompletedAt,
+                            timed_out = run.TimedOut ? true : (bool?)null,
+                            error = run.Error,
+                            delivery = run.Delivery,
+                            delivery_detail = run.DeliveryDetail,
+                            reply = reply is null ? null : TextBounds.Truncate(reply, length),
+                            reply_truncated = reply?.Length > length ? true : (bool?)null
+                        };
+                    }),
+                    note = replies is null && runs.Count > 0 ? CronRepliesWithheldNote : null
                 }, ModelInputJson.EscapedWithoutNulls);
         }
 
@@ -4693,6 +4705,18 @@ internal sealed class RunWorker(
     internal static object CronJobProviderPayload(CronJobRecord job, bool fullPrompt)
     {
         var preview = CronTools.PromptPreview(job.Prompt);
+        var finishedAt = job.OneShotAdmitted ? job.LastRun?.CompletedAt : null;
+        if (!fullPrompt && finishedAt is not null)
+            return new
+            {
+                job_id = job.Id,
+                revision = job.Revision,
+                prompt = preview,
+                prompt_truncated = CronTools.PromptPreviewIsTruncated(job.Prompt),
+                one_shot = true,
+                finished_at = finishedAt,
+                last_run_status = job.LastRun?.Status
+            };
         return new
         {
             job_id = job.Id,
@@ -4716,9 +4740,10 @@ internal sealed class RunWorker(
             provider = job.ProviderName,
             model = job.SelectedModel,
             reasoning_effort = job.ReasoningEffort,
-            // An admitted one-shot has started its single run: it has no next run and is removed once that run settles.
+            // An admitted one-shot has started its single run: it has no next run.
             next_run_at = job.OneShotAdmitted || job.PausedAt is not null ? (DateTime?)null : job.NextRunAt,
-            one_shot_admitted = job.OneShotAdmitted ? true : (bool?)null,
+            one_shot_admitted = job.OneShotAdmitted && finishedAt is null ? true : (bool?)null,
+            finished_at = finishedAt,
             // Why the scheduler holds due runs (CronJobRecord.Held), in words the model can pass on.
             on_hold = job.Held switch
             {
@@ -4734,7 +4759,8 @@ internal sealed class RunWorker(
     // A job has a conversation of its own (cron_jobs.conversation_id), so its replies never appear where it was
     // created; without this the model promises a reminder "here" that the people there never see.
     internal const string CronCreatedNote = "The job's occurrences run in a conversation of the job's own, shown in the Cron view; " +
-        "replies there do not appear in this conversation or its channel. Say so when confirming the schedule.";
+        "replies there do not appear in this conversation or its channel. Say so when confirming the schedule. " +
+        "cron_list with this job_id shows how its runs went.";
     // The default for a job created from a conversation people read: say where the results go. Each run is told how to
     // stay quiet (CronDelivery.RunNote).
     internal const string CronDeliversNote = "Each run's final reply is posted to this conversation (in a channel, as a " +
@@ -4746,8 +4772,10 @@ internal sealed class RunWorker(
         "so delivery cannot be turned on. Its results are in the Cron view.";
     internal const string CronChosenChannelError = "This job's results go to a channel chosen in the Cron view; only the Cron view " +
         "changes where they go. Leave deliver out.";
-    private const string CronJobNotFoundError = "Scheduled job was not found for this agent. It may have been " +
-        "removed or finished as one_shot; call cron_list for current job_id values and do not guess IDs.";
+    private static readonly string CronJobNotFoundError = "Scheduled job was not found for this agent. It may have been removed, as " +
+        $"a finished one-shot is after {CronJobStore.FinishedOneShotDays} days; call cron_list for current job_id values and do not guess IDs.";
+    private const string CronOneShotRanError = "This one-shot job has already started its only run and will not run again. " +
+        "Create a new job, or edit it with one_shot false to make it recurring.";
 
     private static async Task<CronToolExecutionResult> ExecuteCronEditAsync(
         ToolExecutionContext context,
@@ -4806,6 +4834,8 @@ internal sealed class RunWorker(
             cancellationToken);
         var current = page?.Jobs.SingleOrDefault();
         if (current is null) return Failure(CronJobNotFoundError);
+        if (current.OneShotAdmitted && arguments.Action != "remove" && arguments.OneShot != false)
+            return Failure(CronOneShotRanError);
 
         if (arguments.Action is "pause" or "resume" or "run_now")
         {
@@ -4819,7 +4849,7 @@ internal sealed class RunWorker(
                 {
                     CronMutationStatus.NotFound => CronJobNotFoundError,
                     CronMutationStatus.Conflict => arguments.Action == "pause" ? "The scheduled job is already paused." : "The scheduled job is not paused.",
-                    CronMutationStatus.Active => "The scheduled job already has a queued or running run, or its one-shot run was already admitted; nothing was started.",
+                    CronMutationStatus.Active => "The scheduled job already has a queued or running run; nothing was started.",
                     CronMutationStatus.Paused => "The scheduled job is paused; resume it before run_now.",
                     CronMutationStatus.Unavailable => "The scheduled job's provider is disabled or no longer serves conversations; nothing was started.",
                     _ => "Scheduled job mutation failed."
@@ -7505,7 +7535,6 @@ internal sealed class RunWorker(
         HarnessVideoInput? Video = null,
         HarnessAudioInput? Audio = null);
     private sealed record CronToolExecutionResult(string Content, bool Success, string? Error);
-    private sealed record MemorySearchPayload(string Id, string Snippet);
     private sealed record ToolExecutionContext(
         string ConnectionString,
         RunClaim Claim,

@@ -224,7 +224,7 @@ public sealed class ToolResultShapeTests : IDisposable
     {
         var id = Guid.NewGuid();
         using var remember = JsonDocument.Parse(MemoryTools.EditReceipt(MemoryEditAction.Remember, "pending", id));
-        Assert.Equal(["queued", "action", "saved", "searchable_now", "curation_status", "id"], Names(remember.RootElement));
+        Assert.Equal(["queued", "action", "saved", "searchable_now", "curation_status", "id", "note"], Names(remember.RootElement));
         Assert.Equal("remember", remember.RootElement.GetProperty("action").GetString());
         Assert.True(remember.RootElement.GetProperty("saved").GetBoolean());
         foreach (var action in new[] { MemoryEditAction.Revise, MemoryEditAction.Forget })
@@ -238,6 +238,63 @@ public sealed class ToolResultShapeTests : IDisposable
             Assert.Contains("memory_get", later.RootElement.GetProperty("note").GetString());
             Assert.Equal(MemoryTools.StableId(id), later.RootElement.GetProperty("id").GetString());
         }
+    }
+
+    [Theory]
+    [InlineData("remember", "pending", null, "Saved and searchable; not merged into a page yet")]
+    [InlineData("remember", "failed", null, "Saved and searchable, but curation failed, so no page has it")]
+    [InlineData("revise", "pending", null, "Nothing has changed yet")]
+    [InlineData("forget", "processing", null, "Nothing has changed yet")]
+    [InlineData("forget", "failed", null, "nothing has changed; send the request again")]
+    [InlineData("remember", "curated", "not_retained", "Curation did not keep it")]
+    [InlineData("forget", "curated", "removed", "memory_search finds what is stored now")]
+    public void AMemoryRequestSaysWhereItStandsUntilAPageShowsIt(string action, string status, string? outcome, string note)
+    {
+        var id = Guid.NewGuid();
+        var text = status == "curated" ? null : new string('x', MemoryTools.MaxSnippetLength + 10);
+        using var result = JsonDocument.Parse(MemoryTools.RequestResult(new(id, action, status, false, text, outcome, [], null)));
+        Assert.Contains(note, result.RootElement.GetProperty("note").GetString());
+        var receipt = result.RootElement.GetProperty("receipt");
+        // Only a saved fact is a memory; a waiting change shows what was asked for, bounded, and is no memory.
+        Assert.Equal(action == "remember" && text is not null, result.RootElement.TryGetProperty("memory", out var memory));
+        if (memory.ValueKind == JsonValueKind.Object) Assert.Equal(text, memory.GetProperty("content").GetString());
+        Assert.Equal(action != "remember" && text is not null, receipt.TryGetProperty("request", out var request));
+        if (request.ValueKind == JsonValueKind.String) Assert.InRange(request.GetString()!.Length, 1, MemoryTools.MaxSnippetLength + 1);
+    }
+
+    [Fact]
+    public void ACuratedMemoryRequestNamesALargePageByIdAndSaysWhenItsPageIsGone()
+    {
+        MemoryEditQueue.MemoryReceiptPage large = new("big", Guid.NewGuid(), "Big", new string('x', 20_000), "The new line.");
+        JsonElement Result(params MemoryEditQueue.MemoryReceiptPage[] pages) =>
+            JsonDocument.Parse(MemoryTools.RequestResult(new(Guid.NewGuid(), "remember", "curated", false, null, "applied", pages, null))).RootElement;
+
+        var one = Result(large);
+        Assert.False(one.TryGetProperty("memory", out _));
+        var named = Assert.Single(one.GetProperty("receipt").GetProperty("pages").EnumerateArray());
+        Assert.Equal(MemoryTools.StableId(large.Id!.Value), named.GetProperty("id").GetString());
+        Assert.Equal("The new line.", named.GetProperty("snippet").GetString());
+        Assert.False(named.TryGetProperty("exists", out _));
+
+        var gone = Result(new MemoryEditQueue.MemoryReceiptPage("merged"));
+        Assert.False(Assert.Single(gone.GetProperty("receipt").GetProperty("pages").EnumerateArray()).GetProperty("exists").GetBoolean());
+        Assert.Contains("no longer exists", gone.GetProperty("note").GetString());
+    }
+
+    [Fact]
+    public void AFinishedOneShotIsShortInTheListAndWholeWhenAskedFor()
+    {
+        var ended = DateTime.UtcNow;
+        var job = new CronJobRecord(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "Report.", 3600, 3600, false, true, ended.AddHours(1),
+            false, 1, ended, ended, Guid.NewGuid(), "Provider", "model", null,
+            new(Guid.NewGuid(), "failed", ended, ended, ended, "Out of quota.", ended, null, null), OneShotAdmitted: true);
+        JsonElement Payload(bool full) => JsonSerializer.SerializeToElement(RunWorker.CronJobProviderPayload(job, full), ModelInputJson.EscapedWithoutNulls);
+        Assert.Equal(["job_id", "revision", "prompt", "prompt_truncated", "one_shot", "finished_at", "last_run_status"], Names(Payload(full: false)));
+        var whole = Payload(full: true);
+        Assert.Equal(ended, whole.GetProperty("finished_at").GetDateTime());
+        Assert.Equal("model", whole.GetProperty("model").GetString());
+        Assert.False(whole.TryGetProperty("one_shot_admitted", out _));
+        Assert.False(whole.TryGetProperty("next_run_at", out _));
     }
 
     [Fact]
@@ -296,11 +353,13 @@ public sealed class ToolResultShapeTests : IDisposable
     public void MemoryEditReceiptsNameMemoryGetOnlyWhereTheConversationHasIt()
     {
         var id = Guid.NewGuid();
-        Assert.Contains("Check it with memory_get and this id.", MemoryTools.EditReceipt(MemoryEditAction.Revise, "pending", id));
+        Assert.Contains("memory_get with this id shows", MemoryTools.EditReceipt(MemoryEditAction.Revise, "pending", id));
+        Assert.Contains("memory_get with this id shows", MemoryTools.EditReceipt(MemoryEditAction.Remember, "pending", id));
         var blocked = MemoryTools.EditReceipt(MemoryEditAction.Forget, "pending", id, canRead: false);
         Assert.DoesNotContain("memory_get", blocked);
-        Assert.Contains("applied by curation. This conversation cannot read memory back, so it cannot be checked from here.", blocked);
-        Assert.Equal(MemoryTools.EditReceipt(MemoryEditAction.Remember, "pending", id), MemoryTools.EditReceipt(MemoryEditAction.Remember, "pending", id, canRead: false));
+        Assert.Contains("Nothing has changed yet", blocked);
+        Assert.Contains("This conversation cannot read memory back, so it cannot be checked from here.", blocked);
+        Assert.DoesNotContain("memory_get", MemoryTools.EditReceipt(MemoryEditAction.Remember, "pending", id, canRead: false));
         Assert.Contains("memory_get", MemoryTools.EditFailure(canRead: true));
         Assert.DoesNotContain("memory_get", MemoryTools.EditFailure(canRead: false));
     }

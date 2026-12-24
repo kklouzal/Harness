@@ -47,7 +47,8 @@ internal sealed class CronJobRetirementWorker(
                     CronRetirementAttempt? attempt;
                     try
                     {
-                        attempt = await store.RetireNextOneShotAsync(cursor, passStartedUtc, stoppingToken);
+                        attempt = await store.RetireNextOneShotAsync(cursor,
+                            passStartedUtc.AddDays(-CronJobStore.FinishedOneShotDays), stoppingToken);
                     }
                     catch (Exception exception) when (DatabaseFailure.IsTransient(exception))
                     {
