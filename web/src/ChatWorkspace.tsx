@@ -4387,7 +4387,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                     const removing = pendingAttachmentRemovalsRef.current.includes(attachment.id)
                     return <li key={attachment.id} data-staged-upload-id={attachment.id}>
                       <strong>{attachment.fileName}</strong><small>{compactByteCount(attachment.byteLength)} · {attachment.mediaType ?? 'type unknown'}</small>
-                      <a href={sessionResourceUrl(`/api/attachments/${encodeURIComponent(attachment.id)}/content?download=true`)} download>Inspect file</a>
+                      {/* /content answers only for sent files. */}
+                      {attachment.previewable && <a href={sessionResourceUrl(`/api/attachments/${encodeURIComponent(attachment.id)}/preview`)} rel="noopener noreferrer" target="_blank">Inspect file</a>}
                       <button type="button" aria-label={`Add ${attachment.fileName} to ready files`}
                         disabled={selected || queued || linked || removing || stagedReview.loading}
                         onClick={() => addReviewedAttachment(attachment, stagedReview)}>{selected ? 'Already selected' : queued || linked ? 'Queued or sent' : removing ? 'Removal pending' : 'Add to ready files'}</button>
