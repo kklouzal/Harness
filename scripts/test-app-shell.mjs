@@ -2601,13 +2601,18 @@ try {
       const writes = channels.writes.length, name = page.getByLabel('Display name', { exact: true })
       const focused = (label) => page.waitForFunction((label) => (document.activeElement?.getAttribute('aria-label')
         ?? document.activeElement?.textContent) === label, label)
+      // Save is disabled until the editor has read the provider's models, and a disabled button takes no focus: the key
+      // press would go nowhere.
+      const saveBinding = async () => {
+        await page.getByRole('button', { name: 'Save binding', exact: true }).and(page.locator(':enabled')).focus()
+        await page.keyboard.press('Enter')
+      }
       await page.getByRole('button', { name: 'Edit Edited room', exact: true }).focus()
       await page.keyboard.press('Enter')
       await name.fill('Renamed room')
       // A /new in the channel: the server counts it as a revision of the binding.
       channels.bindings = channels.bindings.map(binding => binding.id === uuid(801) ? { ...binding, revision: binding.revision + 1 } : binding)
-      await page.getByRole('button', { name: 'Save binding', exact: true }).focus()
-      await page.keyboard.press('Enter')
+      await saveBinding()
       await page.getByRole('alert').filter({ hasText: 'Channel binding changed since it was loaded.' }).waitFor()
       await focused('Save binding')
       await page.getByRole('button', { name: 'Refresh bindings', exact: true }).focus()
@@ -2615,8 +2620,7 @@ try {
       await page.getByRole('status').filter({ hasText: 'This binding changed after you opened it.' }).waitFor()
       await focused('Refresh bindings')
       assert.equal(await name.inputValue(), 'Renamed room')
-      await page.getByRole('button', { name: 'Save binding', exact: true }).focus()
-      await page.keyboard.press('Enter')
+      await saveBinding()
       await page.getByRole('status').filter({ hasText: 'Channel binding updated.' }).waitFor()
       assert.equal(channels.writes.length, writes + 1)
       assert.equal(channels.writes.at(-1).body.displayName, 'Renamed room')

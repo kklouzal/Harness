@@ -283,7 +283,7 @@ With existing Chromium/FFmpeg and installed browser-runtime dependencies, the co
 | `npm run test:skill-settings` | [`test-skill-mode-settings.mjs`](../scripts/test-skill-mode-settings.mjs) | Skill mode control |
 | `npm run test:skills` | [`test-skills-panel.mjs`](../scripts/test-skills-panel.mjs) | Skill Library (below) |
 | `npm run test:wiki-search` | [`test-wiki-web-search.mjs`](../scripts/test-wiki-web-search.mjs) | Memory Wiki and Web Search settings in the App |
-| `npm run test:media` | [`test-media-previews.mjs`](../scripts/test-media-previews.mjs) | Tool media previews: image, video and audio, expand/collapse, broken and slow media (needs FFmpeg) |
+| `npm run test:media` | [`test-media-previews.mjs`](../scripts/test-media-previews.mjs) | Tool media previews: image, video and audio, expand/collapse, broken and slow media, and the viewer a picture or video opens in (needs FFmpeg) |
 | `npm run test:companion` | [`web/tests/companion-ui.mjs`](../web/tests/companion-ui.mjs) | Devices page, node selection, media limits and root transition banner in a browser against an isolated fixture of the companion routes, at desktop and phone widths |
 | `npm run test:account-session` | [`web/tests/account-session-ui.mjs`](../web/tests/account-session-ui.mjs) | Login, capability links, two tabs switching accounts, a stream that missed the switch, page suspension, the User role's absent Settings and the Administrator account panel, in Chromium against a fixture API. Says nothing about the real server. |
 | `npm run test:provider-wait` | [`web/tests/provider-wait-ui.mjs`](../web/tests/provider-wait-ui.mjs) | Pause on provider outage: a paused run's status and kept partial output, the System status outage list, and resumed live deltas |

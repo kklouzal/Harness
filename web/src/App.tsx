@@ -1333,7 +1333,7 @@ export function App({ session }: { session: AccountSession }) {
     <SessionDraftContext value={registerSessionDraft}>
     <FeedbackProvider administrator={administrator}>
     <LeaveGuardContext value={registerLeaveGuard}>
-    <MediaViewerProvider view={activeView}>
+    <MediaViewerProvider view={activeView === 'chat' ? `chat/${selectedConversationId}` : activeView}>
     <div className="app-shell">
       <a className="skip-link" href="#workspace">Skip to workspace</a>
       {activeView === 'chat' && conversations.some((conversation) => conversation.id === selectedConversationId) &&

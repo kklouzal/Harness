@@ -20,7 +20,7 @@ export function MediaThumbnail({ media, onError, ref }: { media: ViewableMedia; 
     title: kind === 'image' ? 'Enlarge' : 'Play', type: 'button' },
   kind === 'image'
     ? createElement('img', { alt: name, className: 'attachment-image', loading: 'lazy', onError, src: source })
-    : createElement('video', { 'aria-label': name, className: 'attachment-video', muted: true, onError, playsInline: true, preload: 'metadata', src: source }),
+    : createElement('video', { 'aria-label': name, className: 'attachment-video', onError, playsInline: true, preload: 'metadata', src: source }),
   // A play mark; the CSP allows no image from a style sheet.
   kind === 'video' && createElement('svg', { 'aria-hidden': true, className: 'media-play', focusable: false, viewBox: '0 0 24 24' },
     createElement('path', { d: 'M9 6.5v11l9-5.5z' })))

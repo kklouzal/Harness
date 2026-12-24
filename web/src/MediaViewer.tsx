@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type Rea
 import { Dialog } from './AppPrimitives.tsx'
 import { MediaViewerContext, type ViewableMedia } from './mediaThumbnail.ts'
 
-/** Shows the media its thumbnails open, large and over the page. It closes when the page shows another view. */
+/** Shows the media its thumbnails open, large and over the page. It closes when `view`, what the page shows, changes. */
 export function MediaViewerProvider({ view, children }: { view: string; children: ReactNode }) {
   const [shown, setShown] = useState<ViewableMedia | null>(null)
   useEffect(() => setShown(null), [view])
@@ -35,7 +35,9 @@ function MediaViewer({ media, close }: { media: ViewableMedia; close: () => void
     element.scrollLeft = point.current.x * element.scrollWidth - element.clientWidth / 2
     element.scrollTop = point.current.y * element.scrollHeight - element.clientHeight / 2
   }, [actual])
+  // A double click on the thumbnail opens the viewer with its first click; the second lands in it and does nothing.
   const zoom = (event: MouseEvent<HTMLImageElement>) => {
+    if (event.detail > 1) return
     const box = event.currentTarget.getBoundingClientRect()
     point.current = { x: (event.clientX - box.left) / box.width, y: (event.clientY - box.top) / box.height }
     setActual(!actual)
@@ -49,9 +51,10 @@ function MediaViewer({ media, close }: { media: ViewableMedia; close: () => void
       <a className="button-link" href={media.source} rel="noopener noreferrer" target="_blank">Open in new tab</a>
       <a className="button-link" download href={media.download}>Download</a>
     </>}>
-    {/* The room beside the media closes the viewer, as the backdrop does. */}
-    <div className="media-viewer-stage" data-actual={actual || undefined} ref={stage} tabIndex={actual ? 0 : undefined}
-      onClick={(event) => { if (event.target === event.currentTarget) close() }}>
+    {/* The room beside a picture closes the viewer, as the backdrop does; a video leaves none. At actual size the keyboard can scroll it. */}
+    <div className="media-viewer-stage" data-actual={actual || undefined} ref={stage}
+      {...(actual ? { tabIndex: 0, role: 'region', 'aria-label': 'Picture at actual size' } : {})}
+      onClick={(event) => { if (event.target === event.currentTarget && event.detail < 2) close() }}>
       {failed ? <p role="status">Your browser could not display this file. You can download it.</p>
         : media.kind === 'image'
           ? <img alt={media.name} data-reduced={reduced || undefined} onClick={reduced || actual ? zoom : undefined}

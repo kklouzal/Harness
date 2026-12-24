@@ -170,9 +170,10 @@ try {
   await page.keyboard.press('Escape')
   await viewer.waitFor({ state: 'detached' })
   assert.equal(await page.evaluate(()=>document.activeElement.classList.contains('media-thumbnail')), true, 'focus returns to the video')
-  // A picture smaller than the window has no larger size to show; the room beside it closes the viewer.
+  // A picture smaller than the window has no larger size to show; the room beside it closes the viewer, except to the
+  // second click of a double click that opened it.
   await page.locator('#image').click()
-  await thumbnail('Viewed image').click()
+  await thumbnail('Viewed image').dblclick()
   await page.waitForFunction(()=>document.querySelector('dialog img')?.naturalWidth===64)
   assert.equal(await viewer.getByRole('link', { name: 'Download' }).getAttribute('href'), '/api/tool-executions/image/media/content?download=true&sessionContext=fixture-context')
   assert.equal(await viewer.getByRole('link', { name: 'Open in new tab' }).getAttribute('target'), '_blank')
@@ -183,6 +184,9 @@ try {
   await viewer.waitFor({ state: 'detached' })
   // One with more pixels than the window first fits it whole, then shows the clicked part at actual size.
   await page.locator('#large').click()
+  await page.waitForFunction(()=>document.querySelector('#root img')?.naturalWidth===3000)
+  const [button, small] = await Promise.all([thumbnail('Viewed image').boundingBox(), page.locator('#root img').boundingBox()])
+  assert.deepEqual([small.width, button.width], [512, 512], 'the button is as wide as its picture')
   await thumbnail('Viewed image').click()
   await viewer.getByRole('button', { name: 'Actual size' }).waitFor()
   const image = viewer.locator('img')
