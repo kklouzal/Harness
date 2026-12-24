@@ -421,7 +421,8 @@ internal sealed record CompanionWriteParams(
     [property: JsonPropertyName("path")] string Path,
     [property: JsonPropertyName("data_b64")] string DataB64,
     [property: JsonPropertyName("expected_sha256")] string? ExpectedSha256 = null,
-    [property: JsonPropertyName("create_only")] bool? CreateOnly = null);
+    [property: JsonPropertyName("create_only")] bool? CreateOnly = null,
+    [property: JsonPropertyName("create_under")] string? CreateUnder = null);
 
 internal sealed record CompanionWriteResult(
     [property: JsonPropertyName("path")] string Path,
@@ -492,7 +493,8 @@ internal sealed record CompanionArtifactWriteBeginParams(
     [property: JsonPropertyName("path")] string Path,
     [property: JsonPropertyName("size")] long Size,
     [property: JsonPropertyName("sha256")] string Sha256,
-    [property: JsonPropertyName("expected_sha256")] string? ExpectedSha256 = null);
+    [property: JsonPropertyName("expected_sha256")] string? ExpectedSha256 = null,
+    [property: JsonPropertyName("create_under")] string? CreateUnder = null);
 
 internal sealed record CompanionArtifactWriteEndParams(
     [property: JsonPropertyName("transfer_id")] string TransferId);

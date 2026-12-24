@@ -545,6 +545,8 @@ pub struct WriteParams {
     pub expected_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub create_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_under: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -650,6 +652,8 @@ pub struct ArtifactWriteBeginParams {
     pub sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_under: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

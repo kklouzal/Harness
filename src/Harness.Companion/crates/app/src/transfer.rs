@@ -64,7 +64,7 @@ impl InboundTransfers {
             return Err(CallError::temporary(codes::OVERLOAD, format!("At most {MAX_CONCURRENT_INBOUND} inbound transfers run at once.")));
         }
         let reservation = artifacts.reserve(params.size as u64)?;
-        let temp = crate::files::temp_beside(&target)?;
+        let temp = crate::files::temp_beside(&target, params.create_under.as_deref())?;
         let file = crate::files::create_temp(&temp, &target).map_err(|e| CallError::new(codes::FILE_IO_ERROR, format!("{}: {e}", temp.display())))?;
         transfers.insert(id, Inbound {
             target,
@@ -174,6 +174,7 @@ mod tests {
             size: data.len() as i64,
             sha256: harness_companion_trust::sha256_hex(data),
             expected_sha256: None,
+            create_under: None,
         }
     }
 

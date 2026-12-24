@@ -135,6 +135,24 @@ public sealed class NodeRoutingTests
     }
 
     [Fact]
+    public void AMissingDeviceFolderSaysWhichApprovedFolderItIsInOrWhereFoldersAreCreated()
+    {
+        var missing = NodeReceipts.FromDevice("laptop", new(CompanionProtocol.Errors.PathNotFound, "/home/sam/Harness/a does not exist on this device.", false, false), ["laptop"]);
+        string Error(string? approved, string? expected = null, params string[] all) =>
+            NodeRunSession.MissingFolderRefusal(missing, expected, new(approved, all)).Error;
+
+        Assert.Equal(missing.Error + " Nothing was written. The device could not create it in the approved folder /home/sam/Harness: create it with exec, then retry.",
+            Error("/home/sam/Harness", null, "/tmp", "/home/sam/Harness"));
+        Assert.EndsWith("write into an approved folder (/home/sam/Harness, /tmp), where missing folders are created.",
+            Error(null, null, "/tmp", "/home/sam/Harness"), StringComparison.Ordinal);
+        Assert.EndsWith("Create it with exec first.", Error(null), StringComparison.Ordinal);
+        // The file to replace is what is missing, and other failures are not about folders.
+        Assert.Equal(missing.Error, Error("/home/sam/Harness", new string('a', 64), "/home/sam/Harness"));
+        var other = NodeReceipts.FromDevice("laptop", new(CompanionProtocol.Errors.FileIoError, "disk", false, false), ["laptop"]);
+        Assert.Same(other, NodeRunSession.MissingFolderRefusal(other, null, new("/tmp", ["/tmp"])));
+    }
+
+    [Fact]
     public void AnErrorBodyWithoutTheAdditiveDigestStillReads()
     {
         // Companions before current_sha256 omit it; the field is optional on the wire.
@@ -664,6 +682,7 @@ internal sealed class FakeDeviceRouter : ICompanionDeviceRouter
     internal readonly Dictionary<Guid, CompanionDevicePresence> Presences = [];
     internal Func<string, Stream, Task<CompanionArtifactRead>>? OnDownload { get; set; }
     internal Func<string, Stream, long, string, string?, Task<CompanionCallOutcome>>? OnUpload { get; set; }
+    internal readonly List<string?> UploadedUnder = [];
 
     internal static CompanionCallOutcome Ok(CompanionCall call, object? result) =>
         new(call.CallId ?? Guid.NewGuid(), "ok", JsonSerializer.SerializeToElement(result), null, true);
@@ -693,8 +712,11 @@ internal sealed class FakeDeviceRouter : ICompanionDeviceRouter
     public Task<CompanionArtifactRead> DownloadArtifactAsync(Guid deviceId, string artifactId, Stream destination, CancellationToken cancellationToken) =>
         OnDownload?.Invoke(artifactId, destination) ?? throw new NotSupportedException();
 
-    public Task<CompanionCallOutcome> UploadArtifactAsync(Guid deviceId, string path, Stream content, long size, string sha256, string? expectedSha256, CancellationToken cancellationToken) =>
-        OnUpload?.Invoke(path, content, size, sha256, expectedSha256) ?? throw new NotSupportedException();
+    public Task<CompanionCallOutcome> UploadArtifactAsync(Guid deviceId, string path, Stream content, long size, string sha256, string? expectedSha256, string? createUnder, CancellationToken cancellationToken)
+    {
+        UploadedUnder.Add(createUnder);
+        return OnUpload?.Invoke(path, content, size, sha256, expectedSha256) ?? throw new NotSupportedException();
+    }
 
     public CompanionEventSubscription SubscribeEvents(int capacity = 1024) => new(capacity, _ => { });
     public void CloseDevice(Guid deviceId, string code, string message) { }

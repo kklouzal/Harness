@@ -689,14 +689,14 @@ internal sealed class CompanionDeviceSession
     }
 
     internal async Task<CompanionCallOutcome> UploadArtifactAsync(
-        string path, Stream content, long size, string sha256, string? expectedSha256, CancellationToken cancellationToken)
+        string path, Stream content, long size, string sha256, string? expectedSha256, string? createUnder, CancellationToken cancellationToken)
     {
         var transferId = Guid.NewGuid();
         if (size < 0) return Refused(transferId, CompanionProtocol.Errors.InvalidParams, "The artifact size is invalid.", false);
         var key = transferId.ToString("D");
         var begin = await CallAsync(new CompanionCall(
             CompanionProtocol.Methods.ArtifactWriteBegin,
-            new CompanionArtifactWriteBeginParams(key, path, size, sha256, expectedSha256)), cancellationToken);
+            new CompanionArtifactWriteBeginParams(key, path, size, sha256, expectedSha256, createUnder)), cancellationToken);
         if (!begin.IsOk)
         {
             // It may have opened all the same.
