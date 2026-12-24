@@ -7,7 +7,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use harness_companion_protocol::{FILE_LIST_ENTRIES_MAX as LIST_MAX, FILE_READ_BYTES_MAX, FILE_SEARCH_MATCHES_MAX as SEARCH_MAX, FILE_WRITE_BYTES_MAX, ListEntry, ListParams, ListResult, ReadParams, ReadResult, SearchMatch, SearchParams, SearchResult, StatParams, StatResult, WriteParams, WriteResult};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
 /// Raw bytes in one `file.read`; base64 and JSON overhead still fit a control message.
@@ -292,7 +292,7 @@ pub fn write(params: &WriteParams) -> Result<WriteResult, CallError> {
     }
     let path = write_target(&path)?;
     check_preconditions(&path, params.expected_sha256.as_deref(), params.create_only == Some(true))?;
-    let temp = temp_beside(&path)?;
+    let temp = temp_beside(&path, params.create_under.as_deref())?;
     let result = (|| -> std::io::Result<()> {
         let mut file = create_temp(&temp, &path)?;
         file.write_all(&data)?;
@@ -353,12 +353,42 @@ pub fn check_preconditions(path: &Path, expected: Option<&str>, create_only: boo
     Ok(())
 }
 
-pub fn temp_beside(path: &Path) -> Result<PathBuf, CallError> {
+/// The temp file a write to `path` is prepared in, beside it. A missing parent directory is created only inside
+/// `create_under`, the approved folder Harness names for this write.
+pub fn temp_beside(path: &Path, create_under: Option<&str>) -> Result<PathBuf, CallError> {
     let parent = path.parent().ok_or_else(|| CallError::new(codes::PATH_INVALID, "The path has no parent."))?;
     if !parent.is_dir() {
-        return Err(CallError::new(codes::PATH_NOT_FOUND, format!("{} does not exist on this device.", parent.display())));
+        let created = match create_under {
+            Some(root) => create_within(parent, Path::new(root)).map_err(|e| io_error(parent, e))?,
+            None => false,
+        };
+        if !created {
+            return Err(CallError::new(codes::PATH_NOT_FOUND, format!("{} does not exist on this device.", parent.display())));
+        }
     }
     Ok(parent.join(format!(".harness-{}.tmp", uuid::Uuid::new_v4())))
+}
+
+/// Creates `directory`, with what is missing between it and `root`. `root` itself is created when only it is missing, so
+/// nothing above it ever is. False when `directory` is not inside `root`, by its name or because a link leads out of it.
+fn create_within(directory: &Path, root: &Path) -> std::io::Result<bool> {
+    let same = |a: Component, b: Component| a == b || cfg!(windows) && a.as_os_str().eq_ignore_ascii_case(b.as_os_str());
+    let mut inside = directory.components();
+    if !root.is_absolute()
+        || !root.components().all(|part| inside.next().is_some_and(|component| same(component, part)))
+        || directory.components().any(|component| component == Component::ParentDir)
+    {
+        return Ok(false);
+    }
+    if !root.is_dir() {
+        std::fs::create_dir(root)?;
+    }
+    let existing = directory.ancestors().find(|ancestor| ancestor.exists()).unwrap_or(root);
+    if !std::fs::canonicalize(existing)?.starts_with(std::fs::canonicalize(root)?) {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(directory)?;
+    Ok(true)
 }
 
 /// A new temp file carrying the permissions of the file it will replace, if any.
@@ -500,13 +530,13 @@ mod tests {
         let link = dir.join("link");
         std::fs::write(&target, b"old").unwrap();
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        write(&WriteParams { path: link.to_str().unwrap().into(), data_b64: STANDARD.encode(b"new"), expected_sha256: None, create_only: None }).unwrap();
+        write(&WriteParams { path: link.to_str().unwrap().into(), data_b64: STANDARD.encode(b"new"), expected_sha256: None, create_only: None, create_under: None }).unwrap();
         assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
         assert_eq!(std::fs::read(&target).unwrap(), b"new");
 
         let dangling = dir.join("dangling");
         std::os::unix::fs::symlink(dir.join("nothing"), &dangling).unwrap();
-        let error = write(&WriteParams { path: dangling.to_str().unwrap().into(), data_b64: STANDARD.encode(b"x"), expected_sha256: None, create_only: None }).unwrap_err();
+        let error = write(&WriteParams { path: dangling.to_str().unwrap().into(), data_b64: STANDARD.encode(b"x"), expected_sha256: None, create_only: None, create_under: None }).unwrap_err();
         assert_eq!(error.code, codes::FILE_CHANGED);
         assert!(!dir.join("nothing").exists());
     }
@@ -544,7 +574,7 @@ mod tests {
     }
 
     fn write_params(path: &Path, data: &[u8]) -> WriteParams {
-        WriteParams { path: path.display().to_string(), data_b64: STANDARD.encode(data), expected_sha256: None, create_only: None }
+        WriteParams { path: path.display().to_string(), data_b64: STANDARD.encode(data), expected_sha256: None, create_only: None, create_under: None }
     }
 
     #[test]
@@ -586,6 +616,40 @@ mod tests {
         assert_eq!(write(&write_params(Path::new("relative.txt"), b"x")).unwrap_err().code, codes::PATH_INVALID);
         assert_eq!(write(&write_params(&dir, b"x")).unwrap_err().code, codes::PATH_IS_DIRECTORY);
         assert_eq!(write(&write_params(&dir.join("missing/x"), b"x")).unwrap_err().code, codes::PATH_NOT_FOUND);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_folders_are_created_only_inside_the_folder_named_for_the_write() {
+        let dir = dir();
+        let approved = dir.join("Harness");
+        let attempt = |path: PathBuf, under: &Path| {
+            let mut params = write_params(&path, b"x");
+            params.create_under = Some(under.display().to_string());
+            write(&params)
+        };
+        let refused = |path: PathBuf, under: &Path| assert_eq!(attempt(path, under).unwrap_err().code, codes::PATH_NOT_FOUND);
+
+        // Outside it, by name, by `..` or as a sibling with the same beginning: nothing is created, not even the folder.
+        refused(dir.join("other/x.txt"), &approved);
+        refused(dir.join("Harness-2/x.txt"), &approved);
+        refused(approved.join("../other/x.txt"), &approved);
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none(), "nothing was created");
+        // A folder whose own parent is missing would need directories above it.
+        refused(dir.join("gone/Harness/x.txt"), &dir.join("gone/Harness"));
+        assert!(!dir.join("gone").exists());
+
+        attempt(approved.join("a/b/x.txt"), &approved).unwrap();
+        assert_eq!(std::fs::read(approved.join("a/b/x.txt")).unwrap(), b"x");
+
+        #[cfg(unix)]
+        {
+            // A link inside the folder that leads out of it.
+            std::fs::create_dir(dir.join("outside")).unwrap();
+            std::os::unix::fs::symlink(dir.join("outside"), approved.join("link")).unwrap();
+            refused(approved.join("link/new/x.txt"), &approved);
+            assert!(std::fs::read_dir(dir.join("outside")).unwrap().next().is_none());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

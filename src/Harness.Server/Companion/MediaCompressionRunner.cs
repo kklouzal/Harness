@@ -115,7 +115,7 @@ internal static class MediaCompressionRunner
     {
         if (attempt.JobId == Guid.Empty) throw new ArgumentException("A media job needs an ID.");
         if (attempt.TimeoutSeconds is < 1 or > 120) throw new ArgumentException("A media job's timeout is out of range.");
-        if (attempt.SourceFormat is not ("png_pipe" or "jpeg_pipe" or "webp_pipe" or "mov" or "matroska" or "wav"))
+        if (attempt.SourceFormat is not ("png_pipe" or "jpeg_pipe" or "webp_pipe" or "mov" or "matroska" or "wav" or "ogg"))
             throw new ArgumentException("A media job's source format is not supported.");
         var output = attempt.OutputName;
         if (output is not ("output.jpg" or "output.webp" or "output.mp4" or "output.wav"))

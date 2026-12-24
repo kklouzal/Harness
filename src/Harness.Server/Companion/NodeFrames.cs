@@ -86,7 +86,7 @@ internal static class NodeFrames
             builder.Append("This model cannot see images: desktop_view only saves captures, so do not act on a screen you cannot see. ");
         else if (!modelSeesVideo)
             builder.Append("This model cannot see video: desktop_record recordings are saved but not shown to you. ");
-        builder.Append("This list is from run start; a call's result is the authority.\n");
+        builder.Append("This list is from run start. Devices come and go: a call's result is the authority, and a refusal's available_nodes is live.\n");
         return builder.Append(BlockClose).ToString();
     }
 

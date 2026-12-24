@@ -267,7 +267,7 @@ public sealed class CompanionDeviceRouterTests
                 Assert.False(refused.Error.MayHaveExecuted);
             }
             using var content = new MemoryStream([1]);
-            var upload = await router.UploadArtifactAsync(id, "/x", content, 1, new string('a', 64), null, TestContext.Current.CancellationToken);
+            var upload = await router.UploadArtifactAsync(id, "/x", content, 1, new string('a', 64), null, null, TestContext.Current.CancellationToken);
             Assert.Equal(NodeErrors.AccountDisabled, upload.Error!.Code);
             using var sink = new MemoryStream();
             var read = await router.ReadArtifactRangeAsync(id, "artifact", 0, 16, sink, TestContext.Current.CancellationToken);
@@ -874,7 +874,7 @@ public sealed class CompanionDeviceRouterTests
             var content = RandomNumberGenerator.GetBytes(total);
             var digest = Convert.ToHexStringLower(SHA256.HashData(content));
             using var source = new MemoryStream(content);
-            var upload = router.UploadArtifactAsync(id, "/tmp/file", source, total, digest, null, CancellationToken.None);
+            var upload = router.UploadArtifactAsync(id, "/tmp/file", source, total, digest, null, null, CancellationToken.None);
 
             using var begin = await device.ReceiveAsync("call");
             Assert.Equal("artifact.write_begin", begin.RootElement.GetProperty("method").GetString());
@@ -921,7 +921,7 @@ public sealed class CompanionDeviceRouterTests
         await using (device)
         {
             using var source = new MemoryStream(new byte[100]);
-            var upload = router.UploadArtifactAsync(id, "/tmp/file", source, 100, new string('0', 64), null, CancellationToken.None);
+            var upload = router.UploadArtifactAsync(id, "/tmp/file", source, 100, new string('0', 64), null, null, CancellationToken.None);
             using var begin = await device.ReceiveAsync("call");
             var transfer = begin.RootElement.GetProperty("params").GetProperty("transfer_id").GetString()!;
             await device.SendAsync("result", new CompanionResultFrame(begin.RootElement.GetProperty("call_id").GetString()!, "ok", null, null));
@@ -947,7 +947,7 @@ public sealed class CompanionDeviceRouterTests
             using var cancel = new CancellationTokenSource();
             async Task<(Task<CompanionCallOutcome> Upload, string Transfer, string Call)> BeginAsync(string path, CancellationToken token)
             {
-                var upload = router.UploadArtifactAsync(id, path, new MemoryStream(content), content.Length, new string('0', 64), null, token);
+                var upload = router.UploadArtifactAsync(id, path, new MemoryStream(content), content.Length, new string('0', 64), null, null, token);
                 using var begin = await device.ReceiveAsync("call");
                 return (upload, begin.RootElement.GetProperty("params").GetProperty("transfer_id").GetString()!, begin.RootElement.GetProperty("call_id").GetString()!);
             }
@@ -987,7 +987,7 @@ public sealed class CompanionDeviceRouterTests
         await using (device)
         {
             using var cancel = new CancellationTokenSource();
-            var upload = router.UploadArtifactAsync(id, "/tmp/file", new MemoryStream(new byte[10]), 10, new string('0', 64), null, cancel.Token);
+            var upload = router.UploadArtifactAsync(id, "/tmp/file", new MemoryStream(new byte[10]), 10, new string('0', 64), null, null, cancel.Token);
             using var begin = await device.ReceiveAsync("call");
             if (connectionLost) device.Client.Abort();
             else

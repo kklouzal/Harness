@@ -130,6 +130,9 @@ internal static partial class PlaywrightPageRunner
             status, action, session, null, Bound(error.Replace(runtimeSession, session, StringComparison.Ordinal)));
     }
 
+    internal const string VideoOrderNote =
+        "One video per tab, listed in the order the tabs opened: the order of tab_list, with a tab that was closed while recording still in its place.";
+
     // Interprets one completed CLI process. Kept separate from process control so the
     // pinned CLI's JSON shapes (including `open`'s nested navigation error) are testable.
     internal static PlaywrightPageResult Interpret(
@@ -172,7 +175,10 @@ internal static partial class PlaywrightPageRunner
         }
         if (parsed is null && action != "close")
             return Failure("execution_failed", "Playwright returned no JSON result.");
-        return new PlaywrightPageResult("succeeded", action, session, parsed, null);
+        // The CLI names the files of a recording alike ("a.webm", "a-1.webm") and does not say which tab each one shows.
+        var severalVideos = action == "video_stop" && parsed is { ValueKind: JsonValueKind.String } videos
+            && videos.GetString()!.Split("- [Video](").Length > 2;
+        return new PlaywrightPageResult("succeeded", action, session, parsed, null, severalVideos ? VideoOrderNote : null);
 
         PlaywrightPageResult Failure(string status, string error) => new(
             status,
@@ -365,6 +371,7 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
     /// keeps animating and polling, and software rendering takes whole cores from the owner's other work.</summary>
     internal static readonly TimeSpan PauseAfter = TimeSpan.FromMinutes(2);
     private static readonly TimeSpan PauseInterval = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan OutputSweepInterval = TimeSpan.FromHours(1);
     internal const string PausedNote =
         "This page was paused: after 2 minutes without a browser action its timers, animation and network handling stop until the next action. To let a page run longer, wait inside run_code (page.waitForTimeout) or record a video.";
     private const string ClosedSessionNote =
@@ -407,6 +414,7 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
     private readonly Dictionary<(Guid AgentId, Guid ConversationId), ulong> _conversationEpochs = [];
     private readonly SemaphoreSlim _scopeCleanup = new(1, 1);
     private (Guid AgentId, Guid? ConversationId)? _closingScope;
+    private DateTimeOffset _outputsSweptAt = DateTimeOffset.MinValue;
 
     internal PlaywrightSessionManager(
         OwnerWorkspace workspaces,
@@ -589,7 +597,7 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
                 if (resumed && !entry.PauseNoted)
                 {
                     entry.PauseNoted = true;
-                    result = result with { Note = PausedNote };
+                    result = result with { Note = result.Note is null ? PausedNote : $"{result.Note} {PausedNote}" };
                 }
             }
             return result.Status == "timed_out"
@@ -1125,6 +1133,35 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
                 ReportClosed(key, "idle");
         }
         await SweepUnmanagedSessionsAsync(now, cancellationToken);
+        if (now - _outputsSweptAt < OutputSweepInterval) return;
+        _outputsSweptAt = now;
+        SweepOutputs(now, cancellationToken);
+    }
+
+    // Expired browser files of agents that have no browser now, managed or their own: an open one may still write or
+    // record into what it began earlier.
+    private void SweepOutputs(DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var inUse = _listDaemonSessions().Select(daemon => daemon.Workspace).ToHashSet(StringComparer.Ordinal);
+            lock (_sync) inUse.UnionWith(_sessions.Keys.Select(key => Path.Combine(_workspaces.RootPath, key.AgentId.ToString("D"))));
+            foreach (var workspace in Directory.EnumerateDirectories(_workspaces.RootPath))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!Guid.TryParseExact(Path.GetFileName(workspace), "D", out _) || inUse.Contains(workspace)
+                    || PlaywrightDirectUse.IsActive(workspace)) continue;
+                try { PlaywrightOutputRetention.Sweep(workspace, now); }
+                catch (Exception exception) when (IsOperationalFailure(exception)) { Report(exception); }
+            }
+        }
+        catch (Exception exception) when (IsOperationalFailure(exception)) { Report(exception); }
+
+        void Report(Exception exception)
+        {
+            if (_logger?.IsEnabled(LogLevel.Warning) == true)
+                _logger.LogWarning(exception, "Expired browser files could not be removed; Harness will retry it");
+        }
     }
 
     /// <summary>Pauses the pages of conversations that stopped using their browser, and resumes those of an agent that

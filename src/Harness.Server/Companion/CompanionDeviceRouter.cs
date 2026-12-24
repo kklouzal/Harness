@@ -111,8 +111,10 @@ internal interface ICompanionDeviceRouter
         Guid deviceId, string artifactId, Stream destination, CancellationToken cancellationToken);
 
     // artifact.write_begin, binary chunks under the connection's 4 MiB credit, artifact.write_end.
+    // Missing folders are created only inside createUnder.
     Task<CompanionCallOutcome> UploadArtifactAsync(
-        Guid deviceId, string path, Stream content, long size, string sha256, string? expectedSha256, CancellationToken cancellationToken);
+        Guid deviceId, string path, Stream content, long size, string sha256, string? expectedSha256, string? createUnder,
+        CancellationToken cancellationToken);
 
     CompanionEventSubscription SubscribeEvents(int capacity = 1024);
 
@@ -214,9 +216,10 @@ internal sealed class CompanionDeviceRouter(
             : Task.FromResult(new CompanionArtifactRead(Offline(Guid.NewGuid()), null, 0));
 
     public Task<CompanionCallOutcome> UploadArtifactAsync(
-        Guid deviceId, string path, Stream content, long size, string sha256, string? expectedSha256, CancellationToken cancellationToken) =>
+        Guid deviceId, string path, Stream content, long size, string sha256, string? expectedSha256, string? createUnder,
+        CancellationToken cancellationToken) =>
         _sessions.TryGetValue(deviceId, out var session)
-            ? session.UploadArtifactAsync(path, content, size, sha256, expectedSha256, cancellationToken)
+            ? session.UploadArtifactAsync(path, content, size, sha256, expectedSha256, createUnder, cancellationToken)
             : Task.FromResult(Offline(Guid.NewGuid()));
 
     public CompanionEventSubscription SubscribeEvents(int capacity = 1024)

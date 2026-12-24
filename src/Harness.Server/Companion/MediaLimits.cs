@@ -135,7 +135,8 @@ internal sealed class MediaRefusalException(string code, string message, string?
     });
 }
 
-internal enum MediaKind { Image, Video, Wav }
+// Ogg sound is only ever a source: every attempt on it writes WAV.
+internal enum MediaKind { Image, Video, Wav, Ogg }
 
 /// <summary>What a file is, as far as compression needs to know, and what an attempt produced.</summary>
 internal sealed record MediaFacts(MediaKind Kind, int Width, int Height, double DurationSeconds, double? FrameRate, bool HasAudio, int Channels, int SampleRate, long Bytes);
@@ -179,7 +180,7 @@ internal static class MediaCompressionPlan
         {
             MediaKind.Image => NextImage(jobId, source, sourceFormat, limitBytes, attempt, lastBytes, timeoutSeconds),
             MediaKind.Video => NextVideo(jobId, source, sourceFormat, limitBytes, attempt, timeoutSeconds),
-            _ => NextWav(jobId, source, attempt, timeoutSeconds)
+            _ => NextWav(jobId, source, sourceFormat, limitBytes, attempt, timeoutSeconds)
         };
     }
 
@@ -220,14 +221,24 @@ internal static class MediaCompressionPlan
             (int)Math.Max(1, Math.Ceiling(rate)), HasAudio: source.HasAudio);
     }
 
-    private static MediaCompressionAttempt? NextWav(Guid jobId, MediaFacts source, int attempt, int timeout) => attempt switch
+    // Every step changes something, and one whose samples alone are over the limit is not run.
+    private static MediaCompressionAttempt? NextWav(Guid jobId, MediaFacts source, string format, long limit, int attempt, int timeout)
     {
-        0 when source.Channels > 1 => new(jobId, "wav", "wav", "output.wav", timeout, SampleRate: Math.Min(source.SampleRate, MediaCompressionRunner.MaximumSampleRate), Mono: true),
-        // The floor, once: a mono source's first attempt and a stereo one's second.
-        0 or 1 when source.SampleRate > WavFloorRate && (attempt == 0 || source.Channels > 1) =>
-            new(jobId, "wav", "wav", "output.wav", timeout, SampleRate: WavFloorRate, Mono: true),
-        _ => null
-    };
+        var rate = Math.Min(source.SampleRate, MediaCompressionRunner.MaximumSampleRate);
+        var steps = new List<(int Rate, bool Mono)>();
+        if (source.Kind == MediaKind.Ogg) steps.Add((rate, false));
+        if (source.Channels > 1) steps.Add((rate, true));
+        if (rate > WavFloorRate) steps.Add((WavFloorRate, true));
+        steps.RemoveAll(step => SampleBytes(source, step.Rate, step.Mono) > limit);
+        return attempt < steps.Count
+            ? new(jobId, "wav", format, "output.wav", timeout, SampleRate: steps[attempt].Rate, Mono: steps[attempt].Mono)
+            : null;
+    }
+
+    /// <summary>What sound takes as 16-bit PCM at its floor: more than the limit means no attempt can fit.</summary>
+    internal static double FloorSampleBytes(MediaFacts source) => SampleBytes(source, Math.Min(source.SampleRate, WavFloorRate), mono: true);
+
+    private static double SampleBytes(MediaFacts source, int rate, bool mono) => source.DurationSeconds * rate * 2 * (mono ? 1 : source.Channels);
 
     internal static (int Width, int Height) Scaled(int width, int height, double scale, bool even)
     {
@@ -263,7 +274,7 @@ internal static class MediaCompressionPlan
                     return TrimmedFrom(source, output);
                 }
             default:
-                if (output.Channels != 1 && source.Channels != 1) return "it is not mono";
+                if (source.Kind == MediaKind.Wav && output.Channels != 1 && source.Channels != 1) return "it is not mono";
                 if (output.SampleRate < Math.Min(WavFloorRate, source.SampleRate)) return $"it has {output.SampleRate} Hz";
                 return TrimmedFrom(source, output);
         }

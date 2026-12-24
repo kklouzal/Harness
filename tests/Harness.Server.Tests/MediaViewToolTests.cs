@@ -95,16 +95,17 @@ public sealed class MediaViewToolTests
                 await file.WriteAsync(MediaViewVideoTests.ClipBytes("mp4").AsMemory(0, 12));
                 file.SetLength(MediaViewTool.MaxBytes + 1L);
             }
-            var rejected = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            var rejected = await Assert.ThrowsAsync<MediaRefusalException>(() =>
                 MediaViewTool.ReadAsync("clip.png", workspace.FullName, true, false, CancellationToken.None));
-            Assert.Contains("native video", rejected.Message);
-            Assert.Contains("not processed or sent", rejected.Message);
+            Assert.Equal(NodeErrors.ModelLacksModality, rejected.Code);
+            Assert.Contains("accepts no video input", rejected.Message);
+            Assert.Contains("Nothing was sent", rejected.Message);
             var bounded = await Assert.ThrowsAsync<IOException>(() =>
                 MediaViewTool.ReadAsync("clip.png", workspace.FullName, true, true, CancellationToken.None));
             Assert.Contains("byte limit", bounded.Message);
-            var unavailable = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            var unavailable = await Assert.ThrowsAsync<MediaRefusalException>(() =>
                 MediaViewTool.ReadAsync("absent", workspace.FullName, false, false, CancellationToken.None));
-            Assert.Contains("No media was read or sent", unavailable.Message);
+            Assert.Contains("Nothing was read or sent", unavailable.Message);
         }
         finally { workspace.Delete(true); }
     }

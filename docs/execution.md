@@ -122,7 +122,7 @@ A **node** is where a tool executes: `harness`, the owner's execution container 
 | --- | --- |
 | `exec`, `exec_interactive` | Optional `node`. Device targets also accept `shell` and `cwd`, which are refused on Harness, where Bash at the workspace root is unchanged. |
 | `exec_status`, `exec_cancel`, `exec_history` | No parameter: the job or session already identifies its node. |
-| `file_read`, `file_list`, `file_search`, `file_edit`, `file_create` | Optional `node`, with the same content limits. A device edit is a hash-checked read and write. Relative device paths resolve against the directory `cwd` last set in this conversation, initially the user's home. |
+| `file_read`, `file_list`, `file_search`, `file_edit`, `file_create` | Optional `node`, with the same content limits. A device edit is a hash-checked read and write. Relative device paths resolve against the directory `cwd` last set in this conversation, initially the user's home. A device write creates missing folders only inside one of the device's [approved folders](companion.md#device-protections); elsewhere it is refused with `path_not_found`. |
 | `node_copy` | One file between two nodes, through artifacts. Both nodes are advertised as required, though an omitted one still defaults (source: the conversation's default; destination: harness). An existing destination is replaced only with `expected_sha256`; the refusal names that digest, on Harness and from a companion that reports `current_sha256` (files up to 64 MiB), and otherwise says to read `metadata.sha256` with `file_read` on that node. |
 | `desktop_view`, `desktop_act`, `desktop_record` | Device only; a call that resolves to Harness fails with `node_required`. |
 | Everything else | Harness only, with no `node` parameter. |
@@ -141,7 +141,7 @@ Only the web UI can change a default or scope. `cron_edit`, channel commands and
 
 **No fallback.** A selected node that is offline, revoked or lacks a capability fails the call, and nothing runs anywhere else. A revoked device stays selected until the owner changes it.
 
-**The catalog does not follow online state.** Node parameters and device tools appear when the conversation can reach a device: a fixed conversation when its node is a device, any other when an active device exists. Pending setups do not count. So the catalog and continuation fingerprint change only at owner events, once, like the language tools. The `[Harness nodes]` runtime frame at a run's input lists the nodes, online state, default and scope, and is recorded only when that list changed in the context window. It is a hint; a call's result is the authority.
+**The catalog does not follow online state.** Node parameters and device tools appear when the conversation can reach a device: a fixed conversation when its node is a device, any other when an active device exists. Pending setups do not count. So the catalog and continuation fingerprint change only at owner events, once, like the language tools. The `[Harness nodes]` runtime frame at a run's input lists the nodes, online state, default and scope, and is recorded only when that list changed in the context window. It is a hint from the run's start; a call's result is the authority.
 
 **Every node failure reaches the model.** A failure is a normal failed tool result, and the run continues:
 
@@ -149,7 +149,7 @@ Only the web UI can change a default or scope. `cron_edit`, channel commands and
 {"status":"node_unavailable","code":"device_offline","node":"workstation","executed":false,"retryable":true,"last_seen":"2026-11-02T18:00:00Z","available_nodes":["harness"],"error":"Node workstation is offline, last seen 4 minutes ago. Nothing was run. Tell the user, try again later, or use another permitted node."}
 ```
 
-`executed` is `false` or `"unknown"`, and says whether repeating a call is safe. `retryable` is true for `device_offline`, `desktop_busy`, `device_updating`, `identity_conflict` and `overload`, and false for states the model cannot fix by waiting. `available_nodes` lists only what the scope permits.
+`executed` is `false` or `"unknown"`, and says whether repeating a call is safe. `retryable` is true for `device_offline`, `desktop_busy`, `device_updating`, `identity_conflict` and `overload`, and false for states the model cannot fix by waiting. `available_nodes` is live: of what the scope permits, only the nodes that would take a call now, so a device that is offline, stopped or updating is not in it.
 
 **Unknown outcomes.** Harness journals each effectful call in `companion_device_calls` and commits the reservation before the frame leaves: if that fails, nothing is sent. A repeated call ID resolves through its record, and a changed request is `duplicate_id_conflict`. A call with no terminal result gets `call.inspect` when the device is reachable, waiting at most until the call's own deadline. If it is still unknown, the receipt says `outcome_unknown` with `executed: "unknown"`. Harness never repeats the call, and the conversation is not quarantined. This differs on purpose from the stop-the-run rule for uncertain execution-container acknowledgements, which exists because Harness must prove its own processes are settled. It provides duplicate suppression with explicit uncertainty, not exactly-once effects.
 

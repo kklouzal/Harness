@@ -426,7 +426,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal(code, (string)receipt["code"]!);
             Assert.Equal(executed, (bool)receipt["executed"]!);
             Assert.Equal(retryable, (bool)receipt["retryable"]!);
-            Assert.Equal("harness", (string)receipt["available_nodes"]![0]!);
+            Assert.Equal(state == "capability" ? ["harness", "dev-01"] : ["harness"], receipt["available_nodes"]!.AsArray().Select(node => (string)node!));
             Assert.False(results[0].Success);
             // No fallback: Harness ran nothing and the device got no process. The run still finished.
             Assert.Equal(0, harness.CallCount);
@@ -1002,6 +1002,47 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.DoesNotContain(":null", results[1].Content);
             Assert.Null(results[1].Video);
             Assert.True(File.Exists(Path.Combine(rig.WorkspaceOf, (string)stop["workspace_path"]!)));
+        }
+
+        // inspect and stop describe one recording alike: running, ended on the device, and saved here.
+        [PostgreSqlFact]
+        public async Task InspectingARecordingSaysWhatIsLeftToDoAndWhereItWasSaved()
+        {
+            await using var rig = await NodeRigAsync();
+            var inspected = 0;
+            var ended = new CompanionRecordingResult("rec-1", "complete", "artifact-1", 4, 3, 1920, 1080, "video/mp4", null, null);
+            rig.Router.OnCall = (call, _) => call.Method switch
+            {
+                CompanionProtocol.Methods.DesktopAcquire => FakeDeviceRouter.Ok(call, new CompanionAcquireResult("desktop-1", 120)),
+                CompanionProtocol.Methods.RecordingStart => FakeDeviceRouter.Ok(call, new CompanionRecordingStartResult("rec-1")),
+                CompanionProtocol.Methods.RecordingInspect when inspected++ == 0 => FakeDeviceRouter.Ok(call, new CompanionRecordingResult("rec-1", "recording", null, 0, 0, 0, 0, null, null, null)),
+                CompanionProtocol.Methods.RecordingInspect or CompanionProtocol.Methods.RecordingStop => FakeDeviceRouter.Ok(call, ended),
+                _ => FakeDeviceRouter.Ok(call, new { })
+            };
+            var downloads = 0;
+            rig.Router.OnDownload = async (_, destination) =>
+            {
+                Assert.Equal(1, ++downloads); // The device drops the file once it was fetched.
+                await destination.WriteAsync(new byte[] { 0, 0, 0, 0 });
+                return new(new(Guid.NewGuid(), "ok", null, null, true), null, 4);
+            };
+            object Record(string action) => new { node = "dev-01", action, recording_id = "rec-1" };
+            var results = await NodeTurnAsync(rig, (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!, [
+                (NodeTools.DesktopRecordName, new { node = "dev-01", action = "start", seconds = 10 }),
+                (NodeTools.DesktopRecordName, Record("inspect")), (NodeTools.DesktopRecordName, Record("inspect")),
+                (NodeTools.DesktopRecordName, Record("stop")), (NodeTools.DesktopRecordName, Record("inspect")),
+                (NodeTools.DesktopRecordName, Record("stop"))], videos: false);
+            Assert.All(results, result => Assert.True(result.Success, result.Content));
+            var receipts = results.Select(result => JsonNode.Parse(result.Content)!.AsObject()).ToArray();
+            Assert.Contains("scaled down to fit 1920x1080", (string)receipts[0]["note"]!);
+            // The device's zeros for a running recording are not measurements.
+            Assert.Equal(["status", "node", "recording_id"], receipts[1].Select(property => property.Key));
+            Assert.Contains("action stop", (string)receipts[2]["note"]!);
+            Assert.False(receipts[2].ContainsKey("workspace_path"));
+            var path = (string)receipts[3]["workspace_path"]!;
+            Assert.All(receipts[4..], receipt => Assert.Equal((path, 1920), ((string)receipt["workspace_path"]!, (int)receipt["width"]!)));
+            // The run's end stops only a recording that is still the device's.
+            Assert.Single(rig.Router.Calls, call => call.Method == CompanionProtocol.Methods.RecordingStop);
         }
 
         [Fact]

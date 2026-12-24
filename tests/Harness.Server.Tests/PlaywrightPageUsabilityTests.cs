@@ -73,6 +73,70 @@ public sealed class PlaywrightPageUsabilityTests : IDisposable
         Assert.Equal(intact, JsonEscapes.RepairSurrogates(intact));
     }
 
+    [Fact]
+    public void ARefFromAnEarlierPageSaysThatRefsAreNewAndHowToGetThem()
+    {
+        // The pinned CLI's own wording for a ref it no longer knows.
+        var result = PlaywrightPageRunner.Interpret("click", "default", "conversation-0123", 1,
+            """{"isError":true,"error":"Error: Ref e3 not found in the current page snapshot. Try capturing new snapshot."}""", "");
+        var guidance = JsonSerializer.SerializeToElement(PlaywrightPageTool.ToProviderPayload(result)).GetProperty("guidance").GetString()!;
+        Assert.Contains("reload", guidance, StringComparison.Ordinal);
+        Assert.Contains("find or snapshot", guidance, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ARecordingOfSeveralTabsSaysWhichVideoIsWhich()
+    {
+        var several = PlaywrightPageRunner.Interpret("video_stop", "default", "conversation-0123", 0,
+            """{"result":"- [Video](out/demo.webm)\n- [Video](out/demo-1.webm)"}""", "");
+        Assert.Equal(PlaywrightPageRunner.VideoOrderNote, several.Note);
+        Assert.Null(PlaywrightPageRunner.Interpret("video_stop", "default", "conversation-0123", 0,
+            """{"result":"- [Video](out/demo.webm)"}""", "").Note);
+    }
+
+    [Fact]
+    public async Task ExpiredFilesTheCliNamedAreRemovedOnlyWhileTheAgentHasNoBrowser()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var checkedAt = now + PlaywrightSessionManager.IdleTimeout + TimeSpan.FromHours(1);
+        static string Time(DateTimeOffset at) => at.UtcDateTime.ToString("yyyy-MM-dd'T'HH-mm-ss-fff'Z'", System.Globalization.CultureInfo.InvariantCulture);
+        var old = Time(checkedAt - PlaywrightOutputRetention.Retention);
+        var recent = Time(checkedAt - PlaywrightOutputRetention.Retention + TimeSpan.FromMinutes(1));
+        var trace = $"traces/trace-{(checkedAt - PlaywrightOutputRetention.Retention).ToUnixTimeMilliseconds()}";
+        var agent = Guid.NewGuid();
+        var outside = Path.Combine(_workspaceRoot, "outside");
+        string[] expired = [$"page-{old}.yml", $"page-{old}.png", $"element-{old}.jpeg", $"console-{old}.log", $"video-{old}.webm",
+            $"video-{old}-1.webm", $"{trace}.trace", $"{trace}.network"];
+        string[] kept = [$"page-{recent}.yml", $"storage-state-{old}.json", "login.png", "page-final.png", "invoice.pdf",
+            $"notes/page-{old}.png", "page-2020-13-01T00-00-00-000Z.png"];
+        string Output(string name) => Path.Combine(_workspaceRoot, agent.ToString("D"), ".playwright-cli", name);
+        void Write(string path)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, "x");
+        }
+        foreach (var name in expired.Concat(kept).Append("traces/resources/a.jpeg")) Write(Output(name));
+        // A directory that a planted link stands for is never entered.
+        Write(Path.Combine(outside, $"page-{old}.png"));
+        var linked = Path.Combine(_workspaceRoot, Guid.NewGuid().ToString("D"));
+        Directory.CreateDirectory(linked);
+        Directory.CreateSymbolicLink(Path.Combine(linked, ".playwright-cli"), outside);
+
+        await using var manager = new PlaywrightSessionManager(new OwnerWorkspace(_workspaceRoot), startSweeper: false,
+            runner: (_, _, arguments, _) => Task.FromResult(new PlaywrightPageResult("succeeded", arguments.Action, "default", null, null)),
+            listDaemonSessions: () => []);
+        await manager.ExecuteAsync(agent, Guid.NewGuid(), Parse("""{"action":"open"}"""), default);
+        await manager.SweepIdleAsync(DateTimeOffset.UtcNow, default);
+        Assert.All(expired, name => Assert.True(File.Exists(Output(name)), name));
+
+        // The idle sweep closes the browser first; the hourly check then finds none.
+        await manager.SweepIdleAsync(checkedAt + TimeSpan.FromSeconds(30), default);
+        Assert.All(expired, name => Assert.False(File.Exists(Output(name)), name));
+        Assert.False(Directory.Exists(Output("traces/resources")));
+        Assert.All(kept, name => Assert.True(File.Exists(Output(name)), name));
+        Assert.True(File.Exists(Path.Combine(outside, $"page-{old}.png")));
+    }
+
     [Theory]
     [InlineData("{\"action\":\"goto\",\"url\":\"http://127.0.0.1:8944/game.html\"}", "goto")]
     [InlineData("{\"action\":\"tab_new\",\"url\":\"https://example.com/\"}", "tab_new")]

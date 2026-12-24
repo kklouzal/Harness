@@ -208,7 +208,10 @@ String values the schema leaves open, as the companion produces or accepts them:
 most one chunk: the device sends one binary frame, Harness answers `artifact_ack` with
 `next_offset`, and only then does the call's `result` arrive. A zero-length range (at the end of the
 artifact) sends no frame. For `artifact.write_*`, the device answers each binary frame with
-`artifact_ack`, and with no `expected_sha256` the write creates: an existing file stays, with `file_changed`. `desktop.acquire` from the same session and run returns the same `desktop_session_id`.
+`artifact_ack`, and with no `expected_sha256` the write creates: an existing file stays, with `file_changed`. `create_under` in
+`file.write` and `artifact.write_begin` names the approved folder the destination lies in: only there does
+the device create the folders the path misses, `create_under` itself included when its parent exists.
+Otherwise a missing folder is `path_not_found`. `desktop.acquire` from the same session and run returns the same `desktop_session_id`.
 
 ## Setup artifact trailer
 

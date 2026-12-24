@@ -109,8 +109,8 @@ internal sealed class MediaMemoryGate(long budgetBytes = MediaMemoryGate.Default
     }
 
     internal string BusyMessage(long bytes) =>
-        $"The server is already holding {MediaLimits.Describe(budgetBytes)} of media in memory for other uploads and views, and this " +
-        $"{MediaLimits.Describe(bytes)} file did not get a turn in time. Nothing was read or sent. Retry shortly.";
+        $"The server is already holding {MediaLimits.Describe(budgetBytes)} of media in memory for other uploads and views, and the " +
+        $"{MediaLimits.Describe(bytes)} this file needs did not get a turn in time. Nothing was read or sent. Retry shortly.";
 }
 
 /// <summary>

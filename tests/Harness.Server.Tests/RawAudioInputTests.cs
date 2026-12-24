@@ -26,7 +26,7 @@ public sealed class RawAudioInputTests
             Assert.Null(result.Video);
             Assert.DoesNotContain(result.Audio.Data, JsonSerializer.Serialize(result));
             Assert.Contains("no speech transcription", result.Content);
-            await Assert.ThrowsAsync<InvalidOperationException>(() => MediaViewTool.ReadAsync("music.wav",
+            await Assert.ThrowsAsync<MediaRefusalException>(() => MediaViewTool.ReadAsync("music.wav",
                 workspace.FullName, true, true, TestContext.Current.CancellationToken));
             await File.WriteAllBytesAsync(Path.Combine(workspace.FullName, "invalid.wav"), bytes[..^1]);
             await Assert.ThrowsAsync<IOException>(() => MediaViewTool.ReadAsync("invalid.wav", workspace.FullName,
