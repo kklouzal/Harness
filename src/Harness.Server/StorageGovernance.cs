@@ -708,6 +708,7 @@ internal sealed class StorageGovernanceWorker(
     StorageGovernanceStore store,
     DatabaseInitializationReadiness readiness,
     ILogger<StorageGovernanceWorker> logger,
+    SavedOutputRetention savedOutputs,
     SkillStore? skills = null,
     SkillMatchPass? skillMatches = null,
     SkillCurationQueue? skillCuration = null) : BackgroundService
@@ -771,13 +772,14 @@ internal sealed class StorageGovernanceWorker(
                     "memory-maintenance-runs", store.RemoveTerminalMaintenanceRunsAsync);
                 var wikiHistory = await RunClassAsync("wiki-history", store.RemoveExpiredWikiHistoryAsync);
                 var providerCalls = await RunClassAsync("provider-calls", store.RemoveExpiredProviderCallsAsync);
+                var outputs = await RunClassAsync("saved-outputs", savedOutputs.RunAsync);
                 removed = (long)inactiveSkills + retired + staged + channel + topology + mutations + receipts + maintenanceRuns + wikiHistory
-                    + providerCalls;
+                    + providerCalls + outputs;
                 if (retired > 0 || staged > 0 || channel > 0 || topology > 0
-                    || mutations > 0 || receipts > 0 || maintenanceRuns > 0 || wikiHistory > 0 || providerCalls > 0)
+                    || mutations > 0 || receipts > 0 || maintenanceRuns > 0 || wikiHistory > 0 || providerCalls > 0 || outputs > 0)
                     if (logger.IsEnabled(LogLevel.Information)) logger.LogInformation(
-                        "Storage governance retired {RetiredVectors} semantic indexes, removed {RemovedStagedFiles} abandoned staged files, pruned {PrunedChannelPayloads} duplicate channel payloads, removed {RemovedTopologyEvents} applied channel topology events, removed {RemovedMessageMutations} terminal channel message mutations, removed {RemovedChannelReceipts} expired channel receipts, removed {RemovedMaintenanceRuns} terminal memory maintenance runs, removed {RemovedWikiHistory} expired Wiki page versions, and removed {RemovedProviderCalls} expired usage call records",
-                        retired, staged, channel, topology, mutations, receipts, maintenanceRuns, wikiHistory, providerCalls);
+                        "Storage governance retired {RetiredVectors} semantic indexes, removed {RemovedStagedFiles} abandoned staged files, pruned {PrunedChannelPayloads} duplicate channel payloads, removed {RemovedTopologyEvents} applied channel topology events, removed {RemovedMessageMutations} terminal channel message mutations, removed {RemovedChannelReceipts} expired channel receipts, removed {RemovedMaintenanceRuns} terminal memory maintenance runs, removed {RemovedWikiHistory} expired Wiki page versions, removed {RemovedProviderCalls} expired usage call records, and removed the saved output of {RemovedOutputs} commands and MCP calls",
+                        retired, staged, channel, topology, mutations, receipts, maintenanceRuns, wikiHistory, providerCalls, outputs);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {

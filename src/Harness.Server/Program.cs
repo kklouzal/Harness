@@ -122,6 +122,7 @@ builder.Services.AddSingleton<MemoryMaintenanceCoordinator>();
 builder.Services.AddHostedService<MemoryIndexWorker>();
 builder.Services.AddSingleton<ActiveMemoryCalibrationWakeSignal>();
 builder.Services.AddHostedService<ActiveMemoryCalibrationWorker>();
+builder.Services.AddSingleton<SavedOutputRetention>();
 builder.Services.AddHostedService<StorageGovernanceWorker>();
 builder.Services.AddHostedService<MemoryCuratorWorker>();
 builder.Services.AddSingleton<ProviderRegistryStore>();
