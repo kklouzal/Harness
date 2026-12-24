@@ -31,10 +31,10 @@ internal sealed partial class ShellBindings
     private readonly BashSyntaxTree _tree;
     internal AnalysisBudget Budget { get; }
     private readonly int[] _function;
-    // Set only while the constructor runs.
+    // Set while the constructor runs, and by ChangesKnown.
     private bool _disabled;
     // Commands whose builtin is named by a run-time value, until SettleComputedNames resolves them.
-    private readonly List<int> _computed = [];
+    private readonly HashSet<int> _computed = [];
     private readonly HashSet<string> _invalid = new(StringComparer.Ordinal);
     // Names that were made read-only: a later assignment fails, and the shell may go on with the old value.
     private readonly HashSet<string> _readonly = new(StringComparer.Ordinal);
@@ -72,8 +72,9 @@ internal sealed partial class ShellBindings
                     Declaration(node, ref _disabled);
                     break;
                 case "unset_command":
-                    foreach (var child in tree.NamedChildren(node))
-                        Invalidate(CommandWord.Of(BashCommandAnalyzer.EvaluateWord(tree, child)), ref _disabled);
+                    // The grammar reads x[0] as two words.
+                    foreach (var word in BashCommandAnalyzer.JoinedWords(tree, tree.NamedChildren(node)))
+                        Invalidate(CommandWord.Of(BashCommandAnalyzer.EvaluateWord(tree, word)), ref _disabled);
                     break;
                 case "for_statement":
                     if (tree.ChildByField(node, "variable") is not { } variable) break;
@@ -85,8 +86,11 @@ internal sealed partial class ShellBindings
                     break;
                 case "expansion":
                     if (tree.Children(node).Any(child => tree.Field(child) == "operator" && tree.Text(child) is "=" or ":=" or "::="))
+                    {
                         foreach (var child in tree.NamedChildren(node).Where(child => tree.Kind(child) == "variable_name"))
                             _invalid.Add(tree.Text(child));
+                        if (tree.Children(node).Any(child => tree.Text(child) == "!")) _disabled = true; // ${!n:=x} sets what n names.
+                    }
                     break;
                 case "function_definition":
                     if (tree.ChildByField(node, "name") is { } name)
@@ -186,8 +190,9 @@ internal sealed partial class ShellBindings
         {
             if (tree.Kind(child) == "variable_name")
             {
-                // A bare declaration keeps the value at the program level; local shadows it.
-                if (!topLevel || !attributesAllowed) _invalid.Add(tree.Text(child));
+                // A bare declaration keeps the value at the program level; local shadows it. Read-only before any assignment
+                // here, the name may keep a value from the environment.
+                if (!topLevel || !attributesAllowed || makesReadonly && !_definitions.ContainsKey(tree.Text(child))) _invalid.Add(tree.Text(child));
                 if (makesReadonly) _readonly.Add(tree.Text(child));
                 continue;
             }
@@ -271,8 +276,9 @@ internal sealed partial class ShellBindings
     private bool ListsBraces(int value) =>
         BashCommandAnalyzer.EvaluateWord(_tree, value).Parts.Any(part => part is { Dynamic: false, Quoted: false } && part.Text.Contains('{'));
 
-    // One word of a simple command after quote removal: its text up to the first run-time part, and whether that is all of it.
-    private readonly record struct CommandWord(string Prefix, bool Literal)
+    // One word of a simple command after quote removal: its text up to the first run-time part, whether that is all of it, and
+    // whether a run-time part can split it into several words.
+    private readonly record struct CommandWord(string Prefix, bool Literal, bool Splits = false)
     {
         internal string? Text => Literal ? Prefix : null;
 
@@ -281,7 +287,9 @@ internal sealed partial class ShellBindings
             var prefix = new System.Text.StringBuilder();
             foreach (var part in word.Parts)
             {
-                if (part.Dynamic) return new(prefix.ToString(), false);
+                // "$@" and "${a[@]}" are several words although they are quoted.
+                if (part.Dynamic)
+                    return new(prefix.ToString(), false, word.Source.Contains('@') || word.Parts.Any(other => other is { Dynamic: true, Quoted: false }));
                 prefix.Append(part.Text);
             }
             return new(prefix.ToString(), true);
@@ -447,6 +455,7 @@ internal sealed partial class ShellBindings
         if (AssignedName(operand) is { } assigned) _invalid.Add(assigned);
         else if (!operand.Literal || operand.Prefix.AsSpan().IndexOfAny("{*?[") >= 0) disabled = true;
         else _invalid.Add(operand.Prefix);
+        if (operand.Splits) disabled = true; // command export z=$x, with a blank and another name in x.
     }
 
     /// <summary>The name in front of the <c>=</c>, <c>+=</c> or <c>[</c> of a word, or null.</summary>
@@ -472,8 +481,9 @@ internal sealed partial class ShellBindings
                 foreach (var loops in LoopValues(written[0]))
                 {
                     if (!Budget.Spend(Length(node) + 32L)) return; // The text is refused then.
-                    var words = ResolvedWords(written, new(this, null, -2, ResolveVariables: true, Loops: loops));
-                    settled &= words.Count > 0 && Effects(node, words, ref _disabled);
+                    ShellWordResolver resolver = new(this, null, -2, ResolveVariables: true, Loops: loops);
+                    var words = written.SelectMany(word => BashCommandAnalyzer.KnownWords(tree, word, resolver)).Select(CommandWord.Of).ToArray();
+                    settled &= words.Length > 0 && Effects(node, words, ref _disabled);
                 }
                 if (!settled) continue;
                 _computed.Remove(node);
@@ -482,20 +492,21 @@ internal sealed partial class ShellBindings
         }
     }
 
-    private List<CommandWord> ResolvedWords(List<int[]> command, ShellWordResolver resolver)
+    /// <summary>
+    /// Whether a command that only a call's parameters name (<c>f() { "$@"; }; f read x</c>) changes a variable or parameter that
+    /// this text could resolve, given its words in that call.
+    /// </summary>
+    internal bool ChangesKnown(int command, IReadOnlyList<ShellWord> words)
     {
-        var words = new List<CommandWord>();
-        foreach (var word in command)
-        {
-            var written = BashCommandAnalyzer.EvaluateWord(_tree, word);
-            var resolved = written.IsLiteral ? written : BashCommandAnalyzer.EvaluateWord(_tree, word, resolver);
-            // A resolved value is split into words as the analyser splits a resolved name; splitting a quoted one
-            // too only adds candidates.
-            if (!written.IsLiteral && resolved.Literal is { } value)
-                words.AddRange(value.Split([' ', '\t', '\n'], StringSplitOptions.RemoveEmptyEntries).Select(text => new CommandWord(text, true)));
-            else words.Add(CommandWord.Of(resolved));
-        }
-        return words;
+        if (!_computed.Contains(command) || !Budget.Spend(_definitions.Count + _loops.Count)) return false; // Without budget the text is refused.
+        CommandWord[] run = [.. words.SelectMany(word => word.Resolved ?? [word]).Select(CommandWord.Of)];
+        if (run.Length == 0) return false;
+        var before = Known();
+        Effects(command, run, ref _disabled);
+        return Known() != before;
+
+        (int Names, int Parameters) Known() =>
+            (_disabled ? 0 : _definitions.Keys.Concat(_loops.Keys).Count(name => !_invalid.Contains(name)), _positionalChangers.Count);
     }
 
     /// <summary>Whether a command refers to $@, $*, $# or $1…, which depend on how it is invoked.</summary>

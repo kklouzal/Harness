@@ -53,6 +53,21 @@ public sealed class ShellVariableCommandTests
     [InlineData("f() { $1main; }; f 'git push '")]
     [InlineData("IFS=:; r=read; x=ls; \"$r\" x <<< git; \"$x\" push")]
     [InlineData("x=git; x=ls \\\n& wait; $x push")]
+    [InlineData("export x=git; bash -c 'readonly x\nx=ls\n$x push'")]
+    [InlineData("x=ls; t='read x'; $t <<< git; $x push")]
+    [InlineData("x=ls; t='eval x=git'; $t; $x push")]
+    [InlineData("y=ls; x='ls y=git'; command export z=$x; $y push")]
+    [InlineData("x=ls; set -- 1 x=git; command export z=\"$@\"; $x push")]
+    [InlineData("y=ls; i='0] y z'; read x[$i] <<< 'a git'; $y push")]
+    [InlineData("x=; y=x; : ${!y:=git}; $x push")]
+    [InlineData("set -k; x=ls; f() { $x push; }; f x=git")]
+    [InlineData("bash -o keyword -c 'x=ls; f() { $x push; }; f x=git'")]
+    [InlineData("bash -kc 'x=ls; f() { $x push; }; f x=git'")]
+    [InlineData("f() { \"$@\"; }; x=ls; f read x <<< git; $x push")]
+    [InlineData("f() { $1 $2=git; }; x=ls; f export x; $x push")]
+    [InlineData("f() { \"$@\"; $1 push; }; f set -- git")]
+    [InlineData("sh <<EOF\nx=git; \\$x push\nEOF")]
+    [InlineData("sh <<EOF\ng\\\\it push\nEOF")]
     public void AVariableTheShellChangesIsNeverTakenForItsFirstValue(string command) => AssertPushIsSeen(command);
 
     // Each of these runs git push too, through the variable of a loop.
@@ -90,6 +105,8 @@ public sealed class ShellVariableCommandTests
     [InlineData("for c in ls; do n=c; read $n <<< git; $c push; done")]
     [InlineData("for c in ls; do eval c=git; $c push; done")]
     [InlineData("for c in ls; do for r in eval; do $r c=git; done; $c push; done")]
+    [InlineData("x=ls; for r in 'printf -v x git'; do $r; done; $x push")]
+    [InlineData("bash <<EOF\nfor c in git; do \\$c push; done\nEOF")]
     [InlineData("for r in read; do for c in ls; do $r c <<< git; $c push; done; done")]
     [InlineData("for c in ls; do . ./set-c.sh; $c push; done")]
     [InlineData("trap 'c=git' DEBUG; for c in ls; do $c push; done")]
@@ -142,6 +159,10 @@ public sealed class ShellVariableCommandTests
     [InlineData("for t in a b; do $t 1; done; for t in c; do $t 2; done", "a 1", "b 1", "c 2")]
     [InlineData("x=node; $x --version", "node --version")]
     [InlineData("x=node\n$x --version", "node --version")]
+    [InlineData("a=(x y); unset a[0]; x=node; $x --version", "unset a [0]", "node --version")]
+    // A wrapper function whose calls change nothing that the text reads as a command.
+    [InlineData("run() { \"$@\"; }; run export A=1; run set -e; for t in node; do $t -v; done", "run export A=1", "export A=1", "run set -e", "set -e", "node -v")]
+    [InlineData("bash <<EOF\nfor t in node; do \\$t -v; done\nEOF", "bash", "node -v")]
     public void LiteralWordsOfALoopAreCheckedOneByOne(string command, params string[] expected)
     {
         var analysis = BashCommandAnalysisTests.Analyze(command, []);

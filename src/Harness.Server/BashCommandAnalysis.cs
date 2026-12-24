@@ -679,6 +679,10 @@ internal sealed partial class BashCommandAnalyzer
         if (option is null or "dotglob" or "extglob" or "globskipdots" or "globstar" or "nocaseglob") state.GlobsChanged = true;
     }
 
+    private void KeywordAssignments(Scope scope, string source) =>
+        Opaque(scope, "assignments after a command's name", source,
+            "With the option -k (keyword) the shell also takes NAME=value after a command's name as an assignment. Write assignments before the command instead.");
+
     [System.Text.RegularExpressions.GeneratedRegex(@"^GIT_CONFIG_KEY_[0-9]+\z", System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
     private static partial System.Text.RegularExpressions.Regex GitConfigKeyVariable();
 
@@ -826,6 +830,9 @@ internal sealed partial class BashCommandAnalyzer
             var argv = Words(bound, name, resolveVariables: true)
                 .Concat(arguments.SelectMany(word => Words(bound, word, resolveVariables: false)).SelectMany(word => ExpandBraces(bound, word)))
                 .ToArray();
+            if (scope.Bindings.ChangesKnown(node, argv))
+                Opaque(bound, "builtin named by a parameter", tree.Text(node),
+                    "This call changes a variable or parameter that names a command elsewhere in this text. Write the builtin itself instead of passing it to a function.");
             Examine(bound, argv, tree.Text(node));
         }
     }
@@ -934,36 +941,41 @@ internal sealed partial class BashCommandAnalyzer
     private static IReadOnlyList<ShellWord> Words(Scope scope, int[] word, bool resolveVariables)
     {
         var tree = scope.Tree;
-        if (word is not [var node])
+        if (word is [var node])
         {
-            ShellWord joined = EvaluateWord(tree, word, scope.Resolver()), known = EvaluateWord(tree, word, scope.Resolver(variables: true));
-            if (Vanishes(known)) return resolveVariables ? [] : [new(joined.Parts, joined.Source) { Resolved = [] }];
-            return resolveVariables ? [known] : known.Parts.SequenceEqual(joined.Parts) ? [joined] : [new(joined.Parts, joined.Source) { Resolved = [known] }];
+            node = Unwrapped(tree, node);
+            var expansion = node;
+            if (tree.Kind(node) == "string" && tree.NamedChildren(node).Count() == 1) expansion = tree.NamedChildren(node).Single();
+            if (tree.Kind(expansion) is "simple_expansion" or "expansion" && ExpandedName(tree, expansion) is ("@", true) or ("*", true)
+                && (expansion == node || ExpandedName(tree, expansion) is ("@", true)))
+            {
+                // "$@" (and unquoted $@/$*) are any number of words.
+                if (scope.Resolver().PositionalAt(expansion) is { } positional) return positional;
+                return [new([new("", false, true)], tree.Text(node), unknownWordCount: true)];
+            }
         }
-        if (tree.Kind(node) == "command_name" && tree.NamedChildren(node).Count() == 1) node = tree.NamedChildren(node).Single();
-        var expansion = node;
-        if (tree.Kind(node) == "string" && tree.NamedChildren(node).Count() == 1) expansion = tree.NamedChildren(node).Single();
-        if (tree.Kind(expansion) is "simple_expansion" or "expansion" && ExpandedName(tree, expansion) is ("@", true) or ("*", true)
-            && (expansion == node || ExpandedName(tree, expansion) is ("@", true)))
-        {
-            // "$@" (and unquoted $@/$*) are any number of words.
-            if (scope.Resolver().PositionalAt(expansion) is { } positional) return positional;
-            return [new([new("", false, true)], tree.Text(node), unknownWordCount: true)];
-        }
-        var plain = EvaluateWord(tree, node, scope.Resolver());
-        if (!tree.Text(node).Contains('$')) return [plain];
-        var whole = EvaluateWord(tree, node, scope.Resolver(variables: true));
-        IReadOnlyList<ShellWord> resolved = Vanishes(whole) ? [] : [whole];
-        if (tree.Kind(node) is "simple_expansion" or "expansion" && ExpandedName(tree, node) is (var name, false)
-            && !scope.Bindings.FieldSeparatorChanged && scope.Resolver(variables: true).Variable(name, node) is { Literal: { } value }
-            && value.AsSpan().IndexOfAny(PatternCharacters) < 0)
-            resolved = value.Split([' ', '\t', '\n'], StringSplitOptions.RemoveEmptyEntries).Select(ShellWord.FromLiteral).ToArray();
-        if (resolveVariables) return resolved;
-        return resolved.Count == 1 && resolved[0].Parts.SequenceEqual(plain.Parts) ? [plain] : [new(plain.Parts, plain.Source) { Resolved = resolved }];
-
-        // Unquoted variables that are empty ($x$y) leave no word, and the next word is the command.
-        static bool Vanishes(ShellWord word) => word.Literal == "" && word.Source.AsSpan().IndexOfAny('"', '\'') < 0;
+        var plain = EvaluateWord(tree, word, scope.Resolver());
+        if (!plain.Source.Contains('$')) return [plain];
+        var known = KnownWords(tree, word, scope.Resolver(variables: true));
+        if (resolveVariables) return known;
+        return known is [var one] && one.Parts.SequenceEqual(plain.Parts) ? [plain] : [new(plain.Parts, plain.Source) { Resolved = known }];
     }
+
+    /// <summary>The words one written word becomes with the variables that <paramref name="resolver"/> knows: a lone unquoted one is split at blanks.</summary>
+    internal static IReadOnlyList<ShellWord> KnownWords(BashSyntaxTree tree, int[] word, ShellWordResolver resolver)
+    {
+        if (word is [var written] && Unwrapped(tree, written) is var node
+            && tree.Kind(node) is "simple_expansion" or "expansion" && ExpandedName(tree, node) is (var name, false)
+            && !resolver.Bindings.FieldSeparatorChanged && resolver.Variable(name, node) is { Literal: { } value }
+            && value.AsSpan().IndexOfAny(PatternCharacters) < 0)
+            return value.Split([' ', '\t', '\n'], StringSplitOptions.RemoveEmptyEntries).Select(ShellWord.FromLiteral).ToArray();
+        var whole = EvaluateWord(tree, word, resolver);
+        // Unquoted variables that are empty ($x$y) leave no word, and the next word is the command.
+        return whole.Literal == "" && whole.Source.AsSpan().IndexOfAny('"', '\'') < 0 ? [] : [whole];
+    }
+
+    private static int Unwrapped(BashSyntaxTree tree, int node) =>
+        tree.Kind(node) == "command_name" && tree.NamedChildren(node).Count() == 1 ? tree.NamedChildren(node).Single() : node;
 
     /// <summary>export/declare/local/readonly/typeset/unset: builtins that run no other command.</summary>
     private void ProcessDeclaration(Scope scope, int node)
@@ -1192,7 +1204,11 @@ internal sealed partial class BashCommandAnalyzer
                 return;
             // An option turned off again counts too: rare, and it only makes the analysis stricter.
             case "shopt" or "set":
-                foreach (var word in arguments.TakeWhile(word => word.Literal is not "--")) SetShellOption(scope.State, word.Literal);
+                foreach (var word in arguments.TakeWhile(word => word.Literal is not "--"))
+                {
+                    SetShellOption(scope.State, word.Literal);
+                    if (word.Literal is "keyword" or ['-', not '-', ..] && word.Literal.Contains('k')) KeywordAssignments(scope, source);
+                }
                 return;
             case "alias":
                 // An alias definition (NAME=VALUE) only rewrites a command when expansion is on.
@@ -1736,8 +1752,13 @@ internal sealed partial class BashCommandAnalyzer
             login |= flags.Contains('l');
             index++;
             // Each o and O (also after +) takes one of the next words as an option name.
+            if (literal[0] == '-' && flags.Contains('k')) KeywordAssignments(scope, source);
             foreach (var flag in flags)
-                if (flag is 'o' or 'O' && index < arguments.Count) SetShellOption(scope.State, arguments[index++].Literal);
+                if (flag is 'o' or 'O' && index < arguments.Count)
+                {
+                    if (arguments[index].Literal == "keyword") KeywordAssignments(scope, source);
+                    SetShellOption(scope.State, arguments[index++].Literal);
+                }
         }
         // An interactive shell expands aliases by default, so an alias defined and used in its own
         // code (bash -i -c '…') rewrites a later command's name just as `shopt -s expand_aliases` does. The other shells
@@ -1774,6 +1795,9 @@ internal sealed partial class BashCommandAnalyzer
         InspectShellInput(scope, shell, source);
     }
 
+    [System.Text.RegularExpressions.GeneratedRegex(@"\\(?:([$`\\])|\n)", System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
+    private static partial System.Text.RegularExpressions.Regex HereDocumentEscape();
+
     /// <summary>A shell that reads its commands from standard input.</summary>
     private void InspectShellInput(Scope scope, string shell, string source)
     {
@@ -1809,7 +1833,9 @@ internal sealed partial class BashCommandAnalyzer
                             Opaque(scope, "nesting limit", source, "Flatten the nested shell code into one script.");
                             return;
                         }
-                        AnalyzeSource(Encoding.UTF8.GetBytes(tree.Text(body)), $"{shell} here-document in {scope.Origin}",
+                        // Without quotes around the delimiter a backslash still escapes these.
+                        var text = quoted ? tree.Text(body) : HereDocumentEscape().Replace(tree.Text(body), "$1");
+                        AnalyzeSource(Encoding.UTF8.GetBytes(text), $"{shell} here-document in {scope.Origin}",
                             scope.Depth + 1, scope.State);
                         return;
                     }
