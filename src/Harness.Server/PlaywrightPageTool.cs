@@ -928,6 +928,8 @@ internal static partial class PlaywrightPageTool
                 ? "No dialog or file chooser is open. Trigger it first (for example click the button or file input), then call this action."
             : error.Contains("does not match any elements", StringComparison.Ordinal)
                 ? "target matched nothing. Locate the element with find (text or pattern) or snapshot and pass its ref (e.g. e12) as target; refs change after navigation."
+            : error.Contains("not found in the current page snapshot", StringComparison.Ordinal)
+                ? "An element ref belongs to the page as it was when find or snapshot returned it; a reload, a navigation or another tab has new refs. Run find or snapshot again and pass a ref from that result."
             : error.Contains("ERR_CONNECTION_REFUSED", StringComparison.Ordinal)
                 ? "Nothing accepted the connection at that address. Start the server first (exec with background true), confirm with exec_status that the job is running (a queued job has not started) and listens on this host/port, then retry."
             : result.Action == "evaluate" && error.StartsWith("SyntaxError", StringComparison.Ordinal)
