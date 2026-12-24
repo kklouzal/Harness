@@ -153,7 +153,8 @@ internal static partial class ProjectFromConversation
         }
         using (workspace)
         {
-            var names = workspace.EnumerateEntryNames().Where(name => !ProjectImport.IsRuntimeRootEntry(name))
+            // A name the request's path rules would change (a space at its end, a backslash) could be listed but never chosen.
+            var names = workspace.EnumerateEntryNames().Where(name => !ProjectImport.IsRuntimeRootEntry(name) && ProjectImport.NormalizeSourcePath(name) == name)
                 .ToDictionary(name => name, name => workspace.Inspect(name).Kind, StringComparer.Ordinal);
             var evidence = await EvidenceAsync(ownerDb.Connection, ownerUserId, conversation, names.Keys.ToHashSet(StringComparer.Ordinal),
                 cancellationToken);
@@ -169,13 +170,16 @@ internal static partial class ProjectFromConversation
     internal static IReadOnlyList<Source> Propose(IReadOnlyDictionary<string, WorkspaceFileSystem.EntryKind> names, Evidence evidence,
         Func<string, bool> isDirectory)
     {
+        // By root entry, so each entry looks only at the paths below it: a root can hold as many entries as the calls name paths.
+        var changedBelow = evidence.Changed.ToLookup(RootEntry, StringComparer.Ordinal);
+        var othersBelow = evidence.Others.ToLookup(other => RootEntry(other.Path), StringComparer.Ordinal);
         var entries = new List<Source>();
         foreach (var (name, kind) in names)
         {
             var directory = kind == WorkspaceFileSystem.EntryKind.Directory;
             if (!directory && kind is not (WorkspaceFileSystem.EntryKind.RegularFile or WorkspaceFileSystem.EntryKind.SymbolicLink)) continue;
             var path = name;
-            while (directory && OnlySubfolder(path) is { } child && evidence.Others.Any(other => Under(other.Path, path) && !Under(other.Path, child))
+            while (directory && OnlySubfolder(path) is { } child && othersBelow[name].Any(other => Under(other.Path, path) && !Under(other.Path, child))
                    && isDirectory(child))
                 path = child;
             entries.Add(Entry(path, directory, evidence.Mentioned.Contains(name)));
@@ -188,7 +192,7 @@ internal static partial class ProjectFromConversation
         string? OnlySubfolder(string path)
         {
             string? only = null;
-            foreach (var changed in evidence.Changed.Where(changed => Under(changed, path)))
+            foreach (var changed in changedBelow[RootEntry(path)].Where(changed => Under(changed, path)))
             {
                 var end = changed.IndexOf('/', Math.Min(path.Length + 1, changed.Length));
                 if (end < 0 || only is not null && changed[..end] != only) return null;
@@ -199,8 +203,8 @@ internal static partial class ProjectFromConversation
 
         Source Entry(string path, bool directory, bool mentioned)
         {
-            var changed = evidence.Changed.Count(file => Under(file, path));
-            var others = evidence.Others.Where(other => Under(other.Path, path)).Select(other => other.Conversation).Distinct().Count();
+            var changed = changedBelow[RootEntry(path)].Count(file => Under(file, path));
+            var others = othersBelow[RootEntry(path)].Where(other => Under(other.Path, path)).Select(other => other.Conversation).Distinct().Count();
             // Looking into what another conversation makes is no sign that it belongs here; changing it is. Nor is naming the
             // root's .gitignore, which Harness writes into every agent workspace (OwnerWorkspace.EnsureAgentWorkspace): in a
             // project it would keep the project's own .harness/ out of git.
@@ -208,6 +212,8 @@ internal static partial class ProjectFromConversation
                 changed > 0 || mentioned && others == 0 && path != ".gitignore");
         }
     }
+
+    private static string RootEntry(string path) => path.IndexOf('/') is > 0 and var end ? path[..end] : path;
 
     private static bool Under(string path, string folder) =>
         path.StartsWith(folder, StringComparison.Ordinal) && (path.Length == folder.Length || path[folder.Length] == '/');
@@ -233,14 +239,18 @@ internal static partial class ProjectFromConversation
         var root = ExecutionRootLayout.ExecPath(ExecutionRootLayout.AgentRelativePath(conversation.AgentId));
         // A subagent's calls count as its team's root conversation's. Calls made in a project's worktree name paths of that
         // worktree, not of this workspace; those a chat made here before it moved into its project still count.
+        // A call that ran on a device, which its node argument or else its run names (NodeResolver), worked on that device's files.
         // Only the path argument leaves the database: file_create's arguments hold the whole file. Quotes inside a JSON
-        // string are escaped, so the pattern matches a key, never file content.
+        // string are escaped, so the patterns match a key, never file content.
         await using var command = new NpgsqlCommand("""
             WITH calls AS NOT MATERIALIZED (
                 SELECT COALESCE(m.team_conversation_id, t.conversation_id) AS conversation, t.provider_tool_name AS tool, t.command,
                     t.provider_arguments_json AS arguments, t.started_at
-                FROM tool_executions t LEFT JOIN team_members m ON m.conversation_id = t.conversation_id
+                FROM tool_executions t JOIN runs r ON r.id = t.run_id LEFT JOIN team_members m ON m.conversation_id = t.conversation_id
                 WHERE t.owner_user_id = @owner AND t.agent_id = @agent AND t.status = 'succeeded'
+                  AND t.provider_tool_name IN ('exec', 'file_edit', 'file_create', 'file_read', 'file_search', 'file_list', 'media_view', 'attach_file')
+                  AND COALESCE(lower(substring(t.provider_arguments_json from '"node"\s*:\s*"([^"]*)"')),
+                      CASE WHEN r.default_node_id IS NULL THEN 'harness' END) = 'harness'
                   AND NOT EXISTS(SELECT 1 FROM coding_conversations cc
                       WHERE cc.conversation_id = COALESCE(m.team_conversation_id, t.conversation_id)
                         AND (cc.moved_from_chat_at IS NULL OR t.started_at >= cc.moved_from_chat_at))
@@ -248,7 +258,6 @@ internal static partial class ProjectFromConversation
             (SELECT conversation, tool IN ('file_edit', 'file_create'), CASE WHEN tool = 'exec' THEN command END,
                     CASE WHEN tool <> 'exec' THEN substring(arguments from '"path"\s*:\s*("(?:[^"\\]|\\.)*")') END
                 FROM calls WHERE conversation = @conversation
-                  AND tool IN ('exec', 'file_edit', 'file_create', 'file_read', 'file_search', 'file_list', 'media_view', 'attach_file')
                 ORDER BY started_at DESC NULLS LAST LIMIT @limit)
             UNION ALL
             (SELECT conversation, TRUE, NULL, substring(arguments from '"path"\s*:\s*("(?:[^"\\]|\\.)*")')
@@ -270,7 +279,7 @@ internal static partial class ProjectFromConversation
             if (reader.IsDBNull(3) || WorkspacePath(JsonText(reader.GetString(3)), root) is not { } path) continue;
             if (reader.GetGuid(0) is var caller && caller != conversation.Id) others.Add((caller, path));
             else if (reader.GetBoolean(1)) changed.Add(path);
-            else if (path.Split('/')[0] is var name && names.Contains(name)) mentioned.Add(name);
+            else if (RootEntry(path) is var name && names.Contains(name)) mentioned.Add(name);
         }
         return new(changed, mentioned, others);
     }
@@ -321,7 +330,7 @@ internal static partial class ProjectFromConversation
 
         void Add(string path)
         {
-            if (WorkspacePath(path, root)?.Split('/')[0] is { } name && names.Contains(name)) found.Add(name);
+            if (WorkspacePath(path, root) is { } inside && RootEntry(inside) is var name && names.Contains(name)) found.Add(name);
         }
     }
 

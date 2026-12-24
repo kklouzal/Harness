@@ -540,6 +540,50 @@ public sealed class CodingProjectsPostgreSqlTests
                     .Select(entry => $"{entry.GetProperty("path").GetString()} {entry.GetProperty("otherConversations").GetInt32()} {entry.GetProperty("suggested").GetBoolean()}"));
         }
 
+        // A device has files of its own, which can have the names of the agent workspace's.
+        [PostgreSqlFact]
+        public async Task TheProposalLeavesOutCallsThatRanOnADevice()
+        {
+            SkipWithoutGit();
+            await using var harness = await StartAsync("coding-from-chat-device");
+            var agent = await CreateAgentAsync(harness.Client);
+            var (chat, other) = (await CreateChatAsync(harness, agent, "Mine"), await CreateChatAsync(harness, agent, "Theirs"));
+            var workspace = Path.Combine(harness.OwnerRoot, agent.ToString("D"));
+            foreach (var path in new[] { "edited/a.c", "listed/b.c", "here/c.c", "defaulted/d.c" }) await WriteAsync(workspace, path, "x\n");
+            await InsertToolCallsAsync(harness, agent, chat, ("file_edit", new { node = "dev-01", path = "edited/a.c" }),
+                ("exec", new { command = "ls listed", node = "dev-01" }), ("file_edit", new { node = "Harness", path = "here/c.c" }));
+            await InsertToolCallsAsync(harness, agent, other, ("file_edit", new { path = "here/c.c", node = "dev-01" }));
+            // A conversation set to a device runs there without naming it, and here only when it says so.
+            var device = Guid.NewGuid();
+            var calls = await InsertToolCallsAsync(harness, agent, chat, ("file_edit", new { path = "defaulted/d.c" }), ("exec", new { command = "cat here/c.c", node = "harness" }));
+            await ExecuteAsync(harness, """
+                INSERT INTO companion_devices (id, owner_user_id, state, hostname, public_key_spki, spki_sha256, registered_at)
+                VALUES (@device, @owner, 'active', 'dev-01', '\x00', decode(repeat('00', 32), 'hex'), clock_timestamp());
+                UPDATE runs SET default_node_id = @device, node_scope = 'any_device' WHERE id = (SELECT run_id FROM tool_executions WHERE id = @call);
+                """, ("device", device), ("owner", harness.Owner.Id), ("call", calls[0]));
+
+            Assert.Equal(["here 1 True 0 True", "defaulted 0 False 0 False", "edited 0 False 0 False", "listed 0 False 0 False"],
+                (await GetJsonAsync(harness, $"/api/conversations/{chat}/project-sources")).GetProperty("entries").EnumerateArray()
+                    .Select(entry => $"{entry.GetProperty("path").GetString()} {entry.GetProperty("changedFiles").GetInt32()} {entry.GetProperty("mentioned").GetBoolean()} "
+                        + $"{entry.GetProperty("otherConversations").GetInt32()} {entry.GetProperty("suggested").GetBoolean()}"));
+        }
+
+        [PostgreSqlFact]
+        public async Task OnlyNamesThatCanBeChosenAreOffered()
+        {
+            SkipWithoutGit();
+            await using var harness = await StartAsync("coding-from-chat-names");
+            var agent = await CreateAgentAsync(harness.Client);
+            var chat = await CreateChatAsync(harness, agent, "Names");
+            var workspace = Path.Combine(harness.OwnerRoot, agent.ToString("D"));
+            foreach (var path in new[] { "a file.txt", " leading.txt", "back\\slash.txt", "tab\t.txt", "ünï.txt" }) await WriteAsync(workspace, path, "x\n");
+            var offered = (await GetJsonAsync(harness, $"/api/conversations/{chat}/project-sources")).GetProperty("entries").EnumerateArray()
+                .Select(entry => entry.GetProperty("path").GetString()!).ToArray();
+            using var response = await harness.Client.PostAsJsonAsync("/api/projects", new { name = "Names", import = new { conversationId = chat, paths = offered } }, Token);
+            Assert.True(response.StatusCode == HttpStatusCode.Created, await response.Content.ReadAsStringAsync(Token));
+            Assert.Equal(["a file.txt", "ünï.txt"], offered);
+        }
+
         // A capture stays due wherever it lies: before the move's copy, and in the workspace a project on a share leaves it in.
         [PostgreSqlFact]
         public async Task ADeviceCaptureOfAMovedConversationExpiresInTheAgentWorkspaceToo()
