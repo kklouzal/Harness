@@ -23,7 +23,7 @@ public sealed class ToolSchemaParityTests
     {
         ["exec"] =
         [
-            """{"command":"printf ok","timeout_seconds":60,"parallel":true}""",
+            """{"command":"printf ok","timeout_seconds":60,"parallel":true,"max_output_bytes":2048}""",
             """{"command":"sleep 1","background":true,"steer_on_complete":true,"timeout_seconds":-1}"""
         ],
         ["playwright_page"] =
@@ -84,7 +84,8 @@ public sealed class ToolSchemaParityTests
         ["file_read"] =
         [
             """{"path":"a.txt","encoding":"utf8","start_line":1,"end_line":5,"line_numbers":true}""",
-            """{"path":"a.bin","encoding":"hex","start_byte":0}"""
+            """{"path":"a.bin","encoding":"hex","start_byte":0,"max_bytes":256}""",
+            """{"path":"a.log","tail_lines":50}"""
         ],
         ["file_edit"] =
         [

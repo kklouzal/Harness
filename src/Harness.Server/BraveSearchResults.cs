@@ -6,10 +6,12 @@ using System.Text.RegularExpressions;
 using System.Text.Unicode;
 
 internal sealed record WebSearchResultItem(int Rank, string Title, string Url, string[] Snippets,
-    string? PageDate, string? PageAge, bool SnippetTruncated);
+    string? PageDate, string? PageAge, bool? SnippetTruncated);
+// What is missing says so where it is missing: a shortened excerpt on its result (SnippetTruncated, absent otherwise), fewer
+// results than asked for in Warnings.
 internal sealed record WebSearchResult(string Query, DateTimeOffset SearchedAt, bool Cached, int Page,
     int Count, string Country, string Language, string SafeSearch, string? Freshness, bool Spellcheck,
-    bool? HasMore, int? NextPage, bool Truncated, WebSearchResultItem[] Results, string? AlteredQuery,
+    bool? HasMore, int? NextPage, WebSearchResultItem[] Results, string? AlteredQuery,
     string[] Warnings, string Notice);
 
 internal static class BraveSearchResults
@@ -48,13 +50,14 @@ internal static class BraveSearchResults
         // spelling/normalization have their own response fields. Do not cache
         // another query's result under the requested query's identity.
         if (!string.Equals(original, request.Query, StringComparison.Ordinal)) throw Protocol();
-        var truncated = false;
         var alteredRaw = ReadString(query, "altered");
         // A changed query is search syntax, not HTML display text. Keep symbols,
         // quotes and entities verbatim rather than applying excerpt cleanup.
-        var altered = string.IsNullOrWhiteSpace(alteredRaw) ? null : Limit(alteredRaw, 600, out truncated);
+        var alteredCut = false;
+        var altered = string.IsNullOrWhiteSpace(alteredRaw) ? null : Limit(alteredRaw, 600, out alteredCut);
         var more = ReadBoolean(query, "more_results_available");
         var warnings = new List<string>();
+        if (alteredCut) warnings.Add("altered_query is shortened.");
         if (ReadBoolean(query, "bad_results") == true) warnings.Add("Brave reported low-quality matches; consider refining the query.");
         if (ReadBoolean(query, "show_strict_warning") == true) warnings.Add("SafeSearch filtered results.");
         if (ReadBoolean(query, "should_fallback") == true) warnings.Add("Brave reported that alternative ranking may be useful; Harness did not broaden this search.");
@@ -70,14 +73,13 @@ internal static class BraveSearchResults
             {
                 token.ThrowIfCancellationRequested();
                 rank++;
-                if (rank > 20) { truncated = true; break; }
+                if (rank > 20 || values.Count == request.Count) break;
                 if (row.ValueKind != JsonValueKind.Object) { rejected = true; continue; }
                 RequireObject(row);
                 var title = ReadString(row, "title"); var url = ReadString(row, "url");
                 if (string.IsNullOrWhiteSpace(title) || !ValidUrl(url)) { rejected = true; continue; }
                 if (!seen.Add(url!)) continue;
-                if (values.Count == request.Count) { truncated = true; continue; }
-                title = Text(title, 256, out var titleCut);
+                title = Text(title, 256, out _);
                 if (title.Length == 0) { rejected = true; continue; }
                 var rawSnippets = new List<string>();
                 var description = ReadString(row, "description");
@@ -90,7 +92,6 @@ internal static class BraveSearchResults
                         if (extra.ValueKind != JsonValueKind.String) throw Protocol();
                         rawSnippets.Add(extra.GetString()!);
                     }
-                    if (extras.GetArrayLength() > 5) truncated = true;
                 }
                 var snippets = new List<string>(); var snippetCut = false; var remaining = 1200;
                 var seenSnippets = new HashSet<string>(StringComparer.Ordinal);
@@ -98,27 +99,29 @@ internal static class BraveSearchResults
                 {
                     var clean = Text(raw, 1200, out var trimmed);
                     if (clean.Length == 0 || !seenSnippets.Add(clean)) continue;
-                    if (snippets.Count == 3 || remaining == 0) { snippetCut = true; continue; }
+                    if (snippets.Count == 3) break;
+                    if (remaining == 0) { snippetCut = true; break; }
                     clean = Limit(clean, Math.Min(snippets.Count == 0 ? 800 : 400, remaining), out var shortened);
                     if (snippets.Contains(clean, StringComparer.Ordinal)) continue;
                     snippets.Add(clean);
                     remaining -= clean.EnumerateRunes().Count();
                     snippetCut |= trimmed || shortened;
                 }
-                var date = OptionalText(row, "page_age", 64, ref truncated);
-                var age = date is null ? OptionalText(row, "age", 64, ref truncated) : null;
-                values.Add(new(rank + request.Page * request.Count, title, url!, snippets.ToArray(), date, age, snippetCut));
-                truncated |= titleCut || snippetCut;
+                var date = OptionalText(row, "page_age", 64);
+                var age = date is null ? OptionalText(row, "age", 64) : null;
+                values.Add(new(rank + request.Page * request.Count, title, url!, snippets.ToArray(), date, age, snippetCut ? true : null));
             }
             // Invalid nonempty provider data cannot masquerade as a successful
             // empty search. Missing/null web with a valid search envelope can.
             if (results.GetArrayLength() > 0 && values.Count == 0) throw Protocol();
         }
-        if (rejected) { warnings.Add("Some malformed or unsafe result entries were omitted."); truncated = true; }
+        if (rejected) warnings.Add("Some malformed or unsafe result entries were omitted.");
+        else if (values.Count > 0 && values.Count < request.Count)
+            warnings.Add($"Brave returned only {values.Count} distinct {(values.Count == 1 ? "result" : "results")} here, not {request.Count}.");
         var result = new WebSearchResult(request.Query, at, false, request.Page, request.Count,
             request.Country ?? defaults.Country, request.Language ?? defaults.Language, defaults.SafeSearch,
             request.Freshness, request.Spellcheck, more, more == true && request.Page < 9 ? request.Page + 1 : null,
-            truncated, values.ToArray(), altered, warnings.ToArray(), Notice);
+            values.ToArray(), altered, warnings.ToArray(), Notice);
         return Fit(result, token);
     }
 
@@ -127,10 +130,10 @@ internal static class BraveSearchResults
         // At most 10 rows and 3 passages each. Discard optional passages first,
         // shorten main passages evenly next, remove lowest ranks only last.
         var rows = result.Results.ToList();
+        var warnings = result.Warnings;
         while (Encoding.UTF8.GetByteCount(Serialize(result with { Results = rows.ToArray() })) > WebSearchTool.MaximumResultBytes)
         {
             token.ThrowIfCancellationRequested();
-            result = result with { Truncated = true };
             var index = rows.FindLastIndex(row => row.Snippets.Length > 1);
             if (index >= 0)
             {
@@ -149,6 +152,8 @@ internal static class BraveSearchResults
                 throw new WebSearchException("result_too_large",
                     "Brave returned sources, but even one complete source reference could not fit the bounded result. No empty-search conclusion is valid; try a narrower query or fewer results.");
             rows.RemoveAt(rows.Count - 1);
+            var left = result.Results.Length - rows.Count;
+            result = result with { Warnings = [.. warnings, $"The {(left == 1 ? "last result was" : $"last {left} results were")} left out to fit the size limit; ask for fewer with count."] };
         }
         return result with { Results = rows.ToArray() };
     }
@@ -158,11 +163,11 @@ internal static class BraveSearchResults
         && !value.Any(char.IsWhiteSpace) && !value.Any(char.IsControl)
         && Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https"
         && !string.IsNullOrEmpty(uri.Host) && uri.UserInfo.Length == 0;
-    private static string? OptionalText(JsonElement value, string field, int max, ref bool truncated)
+    private static string? OptionalText(JsonElement value, string field, int max)
     {
         var text = ReadString(value, field);
         if (string.IsNullOrWhiteSpace(text)) return null;
-        var result = Text(text, max, out var cut); truncated |= cut; return result.Length == 0 ? null : result;
+        var result = Text(text, max, out _); return result.Length == 0 ? null : result;
     }
     internal static string Text(string value, int max, out bool truncated)
     {

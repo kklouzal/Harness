@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -21,6 +22,8 @@ internal sealed class MediaAdmission(WorkspaceSettings workspaces, IOwnerRuntime
     internal static readonly TimeSpan JobDeadline = TimeSpan.FromSeconds(120);
     // One compression at a time across the instance (spec 11.3): a guard inside each Pod could not bound them all.
     private readonly SemaphoreSlim _oneJob = new(1, 1);
+    private static readonly TimeSpan SoundRefusalLifetime = TimeSpan.FromMinutes(10);
+    private readonly ConcurrentDictionary<(Guid Provider, string Model), long> _refusesSound = new();
     private string Root(Guid owner) => Path.Combine(workspaces.OwnerRoot(owner), MediaStorage.RootDirectory);
 
     /// <summary>A turn to hold a file of this size in memory, before reading it, or a retryable refusal.</summary>
@@ -28,22 +31,27 @@ internal sealed class MediaAdmission(WorkspaceSettings workspaces, IOwnerRuntime
         await _memory.AcquireAsync(bytes, MediaMemoryGate.ToolWait, cancellationToken)
         ?? throw new MediaRefusalException(NodeErrors.MediaBusy, _memory.BusyMessage(bytes), path, retryable: true);
 
+    /// <summary>
+    /// Some servers do not state whether their model takes sound, and only sending it some tells (RunWorker.AdmitMediaResultAsync). A refusal is
+    /// remembered for a while, so later calls are refused before anything is read, and a changed model is noticed.
+    /// </summary>
+    internal void RememberRefusesSound(ProviderConfig provider) => _refusesSound[(provider.Id, provider.Model)] = time.GetTimestamp();
+
+    internal bool RefusesSound(ProviderConfig provider) =>
+        _refusesSound.TryGetValue((provider.Id, provider.Model), out var at) && time.GetElapsedTime(at) < SoundRefusalLifetime;
+
     internal async Task<HarnessToolResult> AdmitAsync(MediaAdmissionRequest request, CancellationToken cancellationToken)
     {
-        var mediaType = MediaViewTool.DetectMediaType(request.Bytes);
-        var video = mediaType.StartsWith("video/", StringComparison.Ordinal);
-        var wav = mediaType == "audio/wav";
+        var mediaType = MediaViewTool.ViewedMediaType(request.Bytes);
         // Compression cannot help a model with no path for the modality, so this comes first.
-        if (video ? !request.SupportsVideos && !request.SupportsAudio : wav ? !request.SupportsAudio : !request.SupportsImages)
-            throw new MediaRefusalException(NodeErrors.ModelLacksModality,
-                $"media_view detected {mediaType}, but the current model/provider's {(video ? "native video/audio" : wav ? "raw audio" : "image")}-input/context-accounting path is unsupported. Media was not processed or sent.",
-                request.Path);
+        if (MediaViewTool.ModalityRefusal(mediaType, request.SupportsImages, request.SupportsVideos, request.SupportsAudio) is { } refusal)
+            throw new MediaRefusalException(NodeErrors.ModelLacksModality, refusal, request.Path);
         if (request.Bytes.LongLength > MediaLimits.CeilingBytes)
             throw new MediaRefusalException(NodeErrors.MediaOverCeiling,
                 $"{request.Path} is {MediaLimits.Describe(request.Bytes.LongLength)}, over the {MediaLimits.Describe(MediaLimits.CeilingBytes)} deployment ceiling. It was not processed or sent.",
                 request.Path, MediaLimits.CeilingBytes);
         var limit = request.Limits.SendableBytes(mediaType);
-        if (request.Bytes.LongLength <= limit)
+        if (mediaType != MediaViewTool.OggAudio && request.Bytes.LongLength <= limit)
         {
             try
             {
@@ -93,6 +101,7 @@ internal sealed class MediaAdmission(WorkspaceSettings workspaces, IOwnerRuntime
         "image/webp" => "webp_pipe",
         "video/mp4" => "mov",
         "audio/wav" => "wav",
+        MediaViewTool.OggAudio => "ogg",
         _ => "matroska"
     };
 
@@ -108,6 +117,11 @@ internal sealed class MediaAdmission(WorkspaceSettings workspaces, IOwnerRuntime
         {
             var (channels, rate, seconds) = WavFacts(bytes);
             return new(MediaKind.Wav, 0, 0, seconds, null, false, channels, rate, bytes.LongLength);
+        }
+        if (mediaType == MediaViewTool.OggAudio)
+        {
+            var (channels, rate, seconds) = OggFacts(bytes);
+            return new(MediaKind.Ogg, 0, 0, seconds, null, false, channels, rate, bytes.LongLength);
         }
         var metadata = await VideoMediaReader.ProbeBytesAsync(bytes, mediaType, enforceLimits: false, cancellationToken);
         return new(MediaKind.Video, metadata.Width, metadata.Height, metadata.Duration, metadata.FrameRate, metadata.AudioTracks > 0, 0, 0, bytes.LongLength);
@@ -138,6 +152,26 @@ internal sealed class MediaAdmission(WorkspaceSettings workspaces, IOwnerRuntime
         return (channels, rate, (double)data / blockAlign / rate);
     }
 
+    // Ogg (RFC 3533): the first page holds the codec's header, and the last page's position is the length in samples.
+    internal static (int Channels, int SampleRate, double Seconds) OggFacts(ReadOnlySpan<byte> bytes)
+    {
+        const int pageHeader = 27;
+        var last = bytes.LastIndexOf("OggS"u8);
+        if (bytes.Length > pageHeader && last >= 0 && last + 14 <= bytes.Length)
+        {
+            var codec = bytes[Math.Min(bytes.Length, pageHeader + bytes[pageHeader - 1])..];
+            var position = BinaryPrimitives.ReadInt64LittleEndian(bytes.Slice(last + 6, 8));
+            // Opus always counts at 48 kHz, from before the samples a decoder drops.
+            var (channels, rate, dropped) = codec.Length >= 12 && codec.StartsWith("OpusHead"u8)
+                ? (codec[9], 48_000, BinaryPrimitives.ReadUInt16LittleEndian(codec.Slice(10, 2)))
+                : codec.Length >= 16 && codec.StartsWith("\u0001vorbis"u8)
+                ? (codec[11], (int)Math.Min(int.MaxValue, BinaryPrimitives.ReadUInt32LittleEndian(codec.Slice(12, 4))), 0) : default;
+            if (channels > 0 && rate is >= 1_000 and <= MediaCompressionRunner.MaximumSampleRate && position > dropped)
+                return (channels, rate, (double)(position - dropped) / rate);
+        }
+        throw new IOException("It is not a complete Ogg file of Opus or Vorbis sound.");
+    }
+
     private async Task<HarnessToolResult> CompressAsync(MediaAdmissionRequest request, string mediaType, long limit, CancellationToken cancellationToken)
     {
         MediaRefusalException Refuse(string reason, MediaKind? kind) => new(NodeErrors.MediaUnusableAfterCompression,
@@ -151,12 +185,14 @@ internal sealed class MediaAdmission(WorkspaceSettings workspaces, IOwnerRuntime
         }
         if (source.Kind == MediaKind.Video && source.DurationSeconds > VideoMediaReader.MaxDurationSeconds)
             throw Refuse($"it runs {source.DurationSeconds:0} seconds, over the {VideoMediaReader.MaxDurationSeconds}-second limit, and compression never trims", MediaKind.Video);
+        if (source.Kind is MediaKind.Wav or MediaKind.Ogg && MediaCompressionPlan.FloorSampleBytes(source) > limit)
+            throw Refuse($"it runs {source.DurationSeconds:0} seconds, too long even at the floor, and nothing trims it. View a shorter part", source.Kind);
 
         var digest = Convert.ToHexString(SHA256.HashData(request.Bytes)).ToLowerInvariant();
         // Under this owner: the digest and limit name a file only within one owner's tree, so no private result crosses owners.
         var root = Root(request.OwnerUserId);
         var derivedDirectory = Path.Combine(root, MediaStorage.DerivedDirectory);
-        var extension = source.Kind == MediaKind.Video ? ".mp4" : source.Kind == MediaKind.Wav ? ".wav" : mediaType == "image/jpeg" ? ".jpg" : ".webp";
+        var extension = source.Kind == MediaKind.Video ? ".mp4" : source.Kind is MediaKind.Wav or MediaKind.Ogg ? ".wav" : mediaType == "image/jpeg" ? ".jpg" : ".webp";
         var derivedPath = Path.Combine(derivedDirectory, $"{digest}-{limit}{extension}");
         // The digest and limit are its key, and it is verified again on every use.
         if (await UseDerivedAsync(request, source, derivedPath, limit, cancellationToken) is { } cached) return cached;
@@ -190,7 +226,7 @@ internal sealed class MediaAdmission(WorkspaceSettings workspaces, IOwnerRuntime
                         var remaining = JobDeadline - time.GetElapsedTime(started);
                         var plan = MediaCompressionPlan.Next(jobId, source, format, limit, attempt, lastBytes, Math.Max(1, (int)remaining.TotalSeconds));
                         if (plan is null) break;
-                        Progress(request, attempt);
+                        Progress(request, source.Kind, attempt);
                         var outcome = await lease.Runtime.CompressMediaAsync(plan, deadline.Token);
                         if (!outcome.Succeeded)
                         {
@@ -247,11 +283,11 @@ internal sealed class MediaAdmission(WorkspaceSettings workspaces, IOwnerRuntime
             File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
     }
 
-    private void Progress(MediaAdmissionRequest request, int attempt)
+    private void Progress(MediaAdmissionRequest request, MediaKind kind, int attempt)
     {
         if (request.Claim is { } claim)
             broadcaster?.PublishToolProgress(claim.OwnerUserId, claim.ConversationId, claim.Id, request.ExecutionId,
-                new(attempt + 1, MediaCompressionPlan.MaxAttempts, $"Compressing {Path.GetFileName(request.Path)} for this model"));
+                new(attempt + 1, MediaCompressionPlan.MaxAttempts, $"{(kind == MediaKind.Ogg ? "Converting" : "Compressing")} {Path.GetFileName(request.Path)} for this model"));
     }
 
     private async Task<HarnessToolResult?> UseDerivedAsync(MediaAdmissionRequest request, MediaFacts source, string derivedPath, long limit, CancellationToken cancellationToken)
@@ -292,17 +328,26 @@ internal sealed class MediaAdmission(WorkspaceSettings workspaces, IOwnerRuntime
     private static HarnessToolResult Receipt(HarnessToolResult result, MediaFacts source, MediaFacts sent, int attempts)
     {
         var receipt = JsonNode.Parse(result.Content)!.AsObject();
+        var sound = sent.Kind == MediaKind.Wav;
+        if (sound)
+            receipt["processing"] = $"Decoded to {sent.SampleRate} Hz, {sent.Channels}-channel PCM WAV; the source has {source.SampleRate} Hz, {source.Channels} channels. No speech transcription.";
+        if (source.Kind == MediaKind.Ogg)
+        {
+            receipt["converted_from"] = MediaViewTool.OggAudio;
+            if (sent.SampleRate == source.SampleRate && sent.Channels == source.Channels)
+                return WithPreviewRule(result with { Content = receipt.ToJsonString(ModelInputJson.Options) });
+        }
         receipt["compressed"] = true;
         receipt["compression"] = JsonSerializer.SerializeToNode(new
         {
             attempts,
             original_bytes = source.Bytes,
             sent_bytes = sent.Bytes,
-            original_width = source.Kind == MediaKind.Wav ? (int?)null : source.Width,
-            original_height = source.Kind == MediaKind.Wav ? (int?)null : source.Height,
-            sent_width = sent.Kind == MediaKind.Wav ? (int?)null : sent.Width,
-            sent_height = sent.Kind == MediaKind.Wav ? (int?)null : sent.Height,
-            note = "A compressed copy was sent because the original is over this model's limit. It may be missing detail. The stored file is unchanged."
+            original_width = sound ? (int?)null : source.Width,
+            original_height = sound ? (int?)null : source.Height,
+            sent_width = sound ? (int?)null : sent.Width,
+            sent_height = sound ? (int?)null : sent.Height,
+            note = "A compressed copy was sent because the full one is over this model's limit. It may be missing detail. The stored file is unchanged."
         }, ModelInputJson.Options);
         return WithPreviewRule(result with { Content = receipt.ToJsonString(ModelInputJson.Options) });
     }
@@ -430,6 +475,9 @@ internal sealed class MediaRetentionService(IConfiguration configuration, Worksp
                 {
                     var root = await roots.ResolveAsync(owner, agent, conversation, cancellationToken);
                     WorkspaceFileSystem.DeleteTreeIfExists(root.ServerPath, MediaStorage.DeviceOutputDirectory(execution));
+                    // One of a conversation that moved into a project later: not carried yet, or left behind by a copy to a share.
+                    if (root.Kind == ExecutionRootKind.Worktree)
+                        WorkspaceFileSystem.DeleteTreeIfExists(root.AgentServerPath, MediaStorage.DeviceOutputDirectory(execution));
                 }
                 catch (ProjectStorageOfflineException) { continue; }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)

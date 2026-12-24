@@ -995,6 +995,33 @@ public sealed partial class RunWorkerContextToolsTests
             Assert.Equal("succeeded", await fixture.RunStatusAsync());
         }
 
+        // Each attempt can take minutes of the summarizer, and what made it fail is mostly still there a step later.
+        [PostgreSqlFact]
+        public async Task ASummaryThatFailedIsNotRequestedAgainAtEveryStep()
+        {
+            await using var fixture = await Fixture.CreateAsync(noPriorHistory: true);
+            var metrics = new Metrics(fixture.Claim.ProviderType, compactable: true, requireHint: false, failSummary: true);
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            var (turns, attempts) = (0, new List<int>());
+            var executor = new Executor(fixture.Claim.ProviderType, request =>
+            {
+                attempts.Add(metrics.CompletionCalls);
+                // Three large steps reach the trigger, eight small ones add little, and one more adds a twentieth of the window.
+                return Task.FromResult(++turns switch
+                {
+                    <= 3 => LargeToolIteration(turns),
+                    <= 11 => LargeToolIteration(turns, 50),
+                    12 => LargeToolIteration(turns, 6_000),
+                    _ => Done()
+                });
+            });
+
+            await fixture.ExecuteAsync(executor, metrics, fixture.Maintenance(metrics, broadcaster));
+
+            Assert.Equal([0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2], attempts);
+            Assert.Equal("succeeded", await fixture.RunStatusAsync());
+        }
+
         [PostgreSqlFact]
         public async Task NativePressureReportsStatusWithoutInterruptingSiblingToolCallbacks()
         {

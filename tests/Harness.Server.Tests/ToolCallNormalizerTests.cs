@@ -469,6 +469,7 @@ public sealed class ToolCallNormalizerTests
     [InlineData("file_edit", "{\"path\":\"a\",\"old_text\":\"1\",\"new_text\":\"2\",\"required_sha256_match\":false}", "required_sha256_match", "require_sha256_match")]
     [InlineData("file_edit", "{\"file_path\":\"a\",\"old_string\":\"1\",\"new_string\":\"2\"}", "old_string", "old_text")]
     [InlineData("file_read", "{\"file_path\":\"a.txt\"}", "file_path", "path")]
+    [InlineData("file_read", "{\"path\":\"a.log\",\"tail\":20}", "tail", "tail_lines")]
     [InlineData("media_view", "{\"workspace_path\":\"shots/a.png\"}", "workspace_path", "path")]
     public void RegisteredToolAliasesExecuteUnderTheirCanonicalNameWithANote(string tool, string received, string alias, string canonical)
     {

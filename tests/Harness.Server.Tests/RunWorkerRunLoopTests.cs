@@ -246,7 +246,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     "SELECT stop_reason FROM runs WHERE id=@id", fixture.RunId));
 
                 // A later run snapshots the agent's (unlimited) setting and replays the
-                // notice with the earlier run's durable input, never as user intent.
+                // notice where the earlier run sent it, never as user intent.
                 var continuedId = await QueueToolReplayContinuationAsync(fixture);
                 Assert.Null(await ScalarAsync<int?>(fixture.ConnectionString, "SELECT step_limit FROM runs WHERE id=@id", continuedId));
                 var continued = await ClaimForProviderAsync(fixture, ProviderTypes.LlamaCpp);
@@ -254,8 +254,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, client, continued,
                     providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label);
                 var replay = RequestMessages(requests[1]);
-                Assert.Contains(replay, message => message.GetProperty("role").GetString() == "user"
-                    && message.GetProperty("content").GetString() == "Second user\n\n" + notice);
+                Assert.Equal(2, AssertExtends(requests[0], requests[1]).Length);
                 Assert.Equal("Continue after failed tool correction.", replay[^1].GetProperty("content").GetString());
                 Assert.Null(await ScalarAsync<string>(fixture.ConnectionString, "SELECT stop_reason FROM runs WHERE id=@id", continuedId));
             }
@@ -702,6 +701,141 @@ public sealed partial class RunWorkerPostgreSqlTests
                     "SELECT count(*) FROM runs WHERE conversation_id=@id AND status='queued'", fixture.ConversationId));
                 Assert.Equal(RunSteeringRequestStatus.Steered, (await steering.ApplyAsync(fixture.UserId, fixture.RunId,
                     "steer-tools", "Also run the tests.", TestContext.Current.CancellationToken)).Status);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        // A notice that waited for the next turn joins its input before the first request. It is no later message of its own: a
+        // new native thread takes the run's last user message as its request, which must hold what the user asked.
+        [PostgreSqlFact]
+        public async Task ANoticeAtTheStartOfARunIsPartOfItsRequest()
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                await ConfigureCodexProvider(fixture);
+                await ExecuteAsync(fixture.ConnectionString, """
+                    INSERT INTO conversation_wakes(id,owner_user_id,conversation_id,kind,source_id,content,wake_at)
+                    SELECT gen_random_uuid(),owner_user_id,conversation_id,'runtime',gen_random_uuid(),'[Harness execution runtime started]',
+                           clock_timestamp()-interval '1 second'
+                    FROM runs WHERE id=@id;
+                    """, fixture.RunId);
+                using var wakeSignal = new ConversationWakeSignal();
+                IReadOnlyList<HarnessMessage>? sent = null;
+                await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), null,
+                    Assert.IsType<RunWorker.RunClaim>(await RunWorker.ClaimAsync(fixture.ConnectionString)),
+                    providerTurnExecutor: new DelegateTurnExecutor((_, request, _) =>
+                    {
+                        sent = request.Messages;
+                        return Task.FromResult(new HarnessTurnResult("thread", "turn", "Done.", null, [], new(null, null, null), HarnessFinishReason.Completed));
+                    }),
+                    providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution,
+                    conversationWakeStore: new ConversationWakeStore(PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"), wakeSignal));
+                var request = CodexMessageTranslator.Translate(sent!, resumedThread: false).UserText;
+                Assert.StartsWith("Second user\n\n[Harness event delivered between provider calls]\n", request, StringComparison.Ordinal);
+                Assert.Contains("[Harness execution runtime started]", request, StringComparison.Ordinal);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        // The prompt cache: whatever a run sent, the next run's prompt, rebuilt from the database, starts with the same
+        // bytes. Events that arrive during a run are stored with its first message, but were sent after the work until then.
+        [PostgreSqlTheory]
+        [InlineData(ProviderTypes.LlamaCpp)]
+        [InlineData(ProviderTypes.TensorFold)]
+        public async Task ARebuiltPromptStartsWithTheBytesTheEarlierRunSent(string providerType)
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                var requests = new List<JsonElement>();
+                using var client = new HttpClient(new StubHandler(async request =>
+                {
+                    using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+                    requests.Add(body.RootElement.Clone());
+                    return Sse(HttpStatusCode.OK, requests.Count switch
+                    {
+                        // Events arrive while the first and the third step's commands run.
+                        1 => ToolStream("first", ExecTool.Name, "{\"command\":\"printf first\"}", assistantContent: "Starting.", reasoningContent: "Look first."),
+                        2 => LengthStream("Cut here"),
+                        3 => ToolStream("second", ExecTool.Name, "{\"command\":\"printf second\"}", reasoningContent: "Then act."),
+                        4 => TextStream(TextualToolCallTests.DsmlReply),
+                        5 => ToolCallsStream(new[] { "third", "fourth" }.Select((id, index) => new
+                        {
+                            index,
+                            id,
+                            type = "function",
+                            function = new { name = ExecTool.Name, arguments = $"{{\"command\":\"printf {id}\"}}" }
+                        })),
+                        6 => TextStream("Done.", reasoningContent: "All there."),
+                        _ => TextStream("Continued.")
+                    });
+                }));
+                using var broadcaster = new AssistantDeltaBroadcaster();
+                using var notifications = new UserNotificationBroadcaster();
+                using var cancellation = new RunCancellationCoordinator();
+                using var wakeSignal = new ConversationWakeSignal();
+                var steering = SteeringService(fixture, client, broadcaster, notifications, cancellation);
+                var wakes = new ConversationWakeStore(PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"), wakeSignal);
+                var (executor, metrics, label) = TextualCallProvider(providerType, client);
+                var workspace = Workspace(fixture);
+                var commands = 0;
+                Task SteerAsync(string id, string text) => steering.ApplyAsync(fixture.UserId, fixture.RunId, id, text, CancellationToken.None);
+                var runtime = new RecordingExecRuntime(workspace)
+                {
+                    ExecutionOverride = async token =>
+                    {
+                        switch (++commands)
+                        {
+                            case 1:
+                                // A wake and two follow-ups reach one boundary; offsets count the emoji once.
+                                await ExecuteAsync(fixture.ConnectionString, """
+                                    INSERT INTO conversation_wakes(id,owner_user_id,conversation_id,kind,source_id,content,wake_at)
+                                    SELECT gen_random_uuid(),owner_user_id,conversation_id,'runtime',id,'The build is ready 🎉',clock_timestamp()-interval '1 second'
+                                    FROM runs WHERE id=@id;
+                                    """, fixture.RunId);
+                                await SteerAsync("one", "Also run the tests 🙂.");
+                                await SteerAsync("two", "And update\n\nthe docs.");
+                                break;
+                            case 2:
+                                await SteerAsync("three", "One more thing.");
+                                break;
+                        }
+                        return await ExecTool.ExecuteAsync("printf x", workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId),
+                            TimeSpan.FromSeconds(10), token, Guid.NewGuid());
+                    }
+                };
+                async Task RunAsync() => await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, client,
+                    await ClaimForProviderAsync(fixture, providerType), providerTurnExecutor: executor, providerPromptMetrics: metrics,
+                    providerDisplayName: label, execRuntime: runtime, conversationWakeStore: wakes);
+
+                await RunAsync();
+                Assert.Equal((6, 4), (requests.Count, commands));
+                string[] Users(int request) => RequestMessages(requests[request]).Where(message => message.GetProperty("role").GetString() == "user")
+                    .Select(message => message.GetProperty("content").GetString()!).ToArray();
+                for (var step = 1; step < 6; step++) Assert.NotEmpty(AssertExtends(requests[step - 1], requests[step]));
+                // Each event is a message of its own, the wake first and the follow-ups of one boundary together.
+                var events = Users(5)[2..];
+                Assert.Equal(5, events.Length);
+                Assert.StartsWith("[Harness event delivered between provider calls]\n", events[0], StringComparison.Ordinal);
+                Assert.Contains("The build is ready 🎉", events[0], StringComparison.Ordinal);
+                Assert.Equal("[User steering follow-up]\nAlso run the tests 🙂.\n\n[User steering follow-up]\nAnd update\n\nthe docs.", events[1]);
+                Assert.Equal(OutputLimitContinuation.Notice, events[2]);
+                Assert.Equal("[User steering follow-up]\nOne more thing.", events[3]);
+                Assert.StartsWith("[Harness runtime correction]", events[4], StringComparison.Ordinal);
+                Assert.Equal("Second user\n\n" + string.Join("\n\n", events), await UserInputAsync(fixture.ConnectionString, fixture.RunId));
+
+                await QueueToolReplayContinuationAsync(fixture);
+                await RunAsync();
+                Assert.Equal([("assistant", "Done."), ("user", "Continue after failed tool correction.")],
+                    AssertExtends(requests[5], requests[6]).Select(message =>
+                        (message.GetProperty("role").GetString(), message.GetProperty("content").GetString())));
+
+                // A run from before schema 62 keeps the prompt it had: its events stay in its first message.
+                await ExecuteAsync(fixture.ConnectionString, "UPDATE messages SET delivered_inputs=NULL WHERE run_id=@id", fixture.RunId);
+                await QueueToolReplayContinuationAsync(fixture);
+                await RunAsync();
+                Assert.Equal("Second user\n\n" + string.Join("\n\n", events), Users(7)[1]);
             }
             finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
         }

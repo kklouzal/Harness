@@ -67,16 +67,18 @@ test('a reread names the coding projects whose conversation lists are now stale'
     { id: 'renamed', title: 'Old name', projectId: 'p-renamed' },
     { id: 'gone', title: 'Gone', projectId: 'p-gone' },
     { id: 'chat', title: 'Chat', projectId: null },
+    { id: 'moved', title: 'Moved', projectId: null },
   ]
   const read = [
     { id: 'kept', title: 'Kept', projectId: 'p-kept' },
     { id: 'renamed', title: 'New name', projectId: 'p-renamed' },
     { id: 'added', title: 'Added', projectId: 'p-added' },
     { id: 'chat', title: 'Chat renamed', projectId: null },
+    { id: 'moved', title: 'Moved', projectId: 'p-moved' },
   ]
-  assert.deepEqual(mergeConversationDirectory(shown, read, { authoritative: true, keep: null }).changedProjects.sort(), ['p-added', 'p-gone', 'p-renamed'])
+  assert.deepEqual(mergeConversationDirectory(shown, read, { authoritative: true, keep: null }).changedProjects.sort(), ['p-added', 'p-gone', 'p-moved', 'p-renamed'])
   // Without authority nothing is dropped, so the project of the missing row is not stale by this read.
-  assert.deepEqual(mergeConversationDirectory(shown, read, { authoritative: false, keep: null }).changedProjects.sort(), ['p-added', 'p-renamed'])
+  assert.deepEqual(mergeConversationDirectory(shown, read, { authoritative: false, keep: null }).changedProjects.sort(), ['p-added', 'p-moved', 'p-renamed'])
 })
 
 test('rereads are coalesced, and a request during a read makes it stale and owes one more', async () => {

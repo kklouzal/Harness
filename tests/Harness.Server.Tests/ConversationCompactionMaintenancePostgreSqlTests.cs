@@ -292,8 +292,9 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         }
     }
 
-    // Sized against the 8 MiB conversation text bound: the protected batch's tool
-    // arguments alone exceed it, while its content does so only when oversized.
+    // Sized against the 8 MiB conversation text bound: the protected batch's tool arguments and
+    // results exceed it together, while its content alone does so only when oversized. The first
+    // call is a step of its own, after which the user steered the run.
     private const int BytePressureCalls = 160;
 
     private static async Task VerifyBytePressureBatchAsync(bool oversizedContent)
@@ -319,8 +320,28 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             await using (var connection = new NpgsqlConnection(connectionString))
             {
                 await connection.OpenAsync();
-                await using var insert = new NpgsqlCommand("""
-                    UPDATE conversations SET provider_id=@provider, selected_model=@model WHERE id=@conversation;
+                await using (var select = new NpgsqlCommand(
+                    "UPDATE conversations SET provider_id=@provider, selected_model=@model WHERE id=@conversation", connection))
+                {
+                    select.Parameters.AddWithValue("provider", provider.Id);
+                    select.Parameters.AddWithValue("model", provider.Model);
+                    select.Parameters.AddWithValue("conversation", conversationId);
+                    Assert.Equal(1, await select.ExecuteNonQueryAsync());
+                }
+                await InsertCallsAsync(1, 1);
+                await using (var steer = new NpgsqlCommand($"""
+                    BEGIN; SELECT set_config('harness.input_origin','user_steering',true), set_config('harness.input_receipt','steer',true);
+                    UPDATE messages SET content=content || E'{RunSteeringStore.Addition.Replace("\n", "\\n", StringComparison.Ordinal)}Keep the port.' WHERE run_id=@run; COMMIT;
+                    """, connection))
+                {
+                    steer.Parameters.AddWithValue("run", runId);
+                    await steer.ExecuteNonQueryAsync();
+                }
+                await InsertCallsAsync(2, BytePressureCalls);
+
+                async Task InsertCallsAsync(int first, int last)
+                {
+                    await using var insert = new NpgsqlCommand("""
                     INSERT INTO tool_executions (
                         id, owner_user_id, agent_id, conversation_id, run_id,
                         sequence, run_sequence, provider_call_id, provider_turn_id,
@@ -333,18 +354,18 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                            repeat('r', @result_length),
                            'inspect', 'succeeded', '', '', 0,
                            clock_timestamp(), clock_timestamp(), clock_timestamp()
-                    FROM conversations c CROSS JOIN generate_series(1, @calls) n
+                    FROM conversations c CROSS JOIN generate_series(@first, @last) n
                     WHERE c.id=@conversation;
                     """, connection);
-                insert.Parameters.AddWithValue("calls", BytePressureCalls);
-                insert.Parameters.AddWithValue("provider", provider.Id);
-                insert.Parameters.AddWithValue("model", provider.Model);
-                insert.Parameters.AddWithValue("owner", owner.Id);
-                insert.Parameters.AddWithValue("conversation", conversationId);
-                insert.Parameters.AddWithValue("run", runId);
-                insert.Parameters.AddWithValue("turn", Guid.NewGuid());
-                insert.Parameters.AddWithValue("result_length", oversizedContent ? 55_000 : 20_000);
-                Assert.Equal(BytePressureCalls + 1, await insert.ExecuteNonQueryAsync());
+                    insert.Parameters.AddWithValue("first", first);
+                    insert.Parameters.AddWithValue("last", last);
+                    insert.Parameters.AddWithValue("owner", owner.Id);
+                    insert.Parameters.AddWithValue("conversation", conversationId);
+                    insert.Parameters.AddWithValue("run", runId);
+                    insert.Parameters.AddWithValue("turn", Guid.NewGuid());
+                    insert.Parameters.AddWithValue("result_length", oversizedContent ? 55_000 : 20_000);
+                    Assert.Equal(last - first + 1, await insert.ExecuteNonQueryAsync());
+                }
             }
             var result = await maintenance.MaintainAtBoundaryAsync(owner.Id, conversationId, runId, provider,
                 new ContextRequestMeasurement(1, DateTimeOffset.UtcNow, 12_000_000,
@@ -381,7 +402,10 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 Assert.Equal("utf8_bytes", result.UsageUnit);
                 Assert.True(result.UsageAfter > HarnessProviderLimits.MaxConversationContextContentBytes);
                 Assert.True(result.UsageAfter < result.UsageBefore);
-                Assert.Single(plugin.CompletionSources);
+                // The summarized step and the steering after it, once and in order.
+                var source = Assert.Single(plugin.CompletionSources);
+                Assert.Equal(2, source.Split("Keep the port.").Length);
+                Assert.True(source.IndexOf("Keep the port.", StringComparison.Ordinal) > source.IndexOf("batch-1", StringComparison.Ordinal));
                 // The byte path records the transport bound it was measured against.
                 await using (var connection = new NpgsqlConnection(connectionString))
                 {
@@ -406,9 +430,9 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 Assert.True(transcript.Sum(message => Encoding.UTF8.GetByteCount(message.Content ?? ""))
                     < HarnessProviderLimits.MaxConversationContextContentBytes);
                 var calls = transcript.SelectMany(message => message.ToolCalls).ToArray();
-                Assert.Equal(BytePressureCalls, calls.Length);
+                Assert.Equal(BytePressureCalls - 1, calls.Length);
                 Assert.All(calls, call => Assert.InRange(Encoding.UTF8.GetByteCount(call.ArgumentsJson), 50_000, 65_535));
-                Assert.Equal(BytePressureCalls, transcript.Count(message => message.Kind == HarnessMessageKind.ToolResult));
+                Assert.Equal(BytePressureCalls - 1, transcript.Count(message => message.Kind == HarnessMessageKind.ToolResult));
             }
         }
         finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }

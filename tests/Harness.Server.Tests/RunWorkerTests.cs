@@ -866,7 +866,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             string command,
             TimeSpan timeout,
             Guid executionId,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken, int maximumOutputBytes = ExecTool.MaxOutputBytes)
         {
             if (_closedScopes.Contains(runId))
                 throw new InvalidOperationException(ForegroundExecutionScope.ClosedCommandError);
@@ -879,7 +879,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                 workspaces.EnsureAgentWorkspace(root.OwnerUserId, root.AgentId),
                 timeout,
                 cancellationToken,
-                executionId);
+                executionId,
+                maximumOutputBytes: maximumOutputBytes);
         }
 
         public Task<InteractiveResult> ExecuteInteractiveAsync(
@@ -933,7 +934,7 @@ public sealed partial class RunWorkerPostgreSqlTests
 
         public Task<ExecTool.ExecResult> ExecuteAsync(
             ExecRootDescriptor root, Guid runId, string command, TimeSpan timeout, Guid executionId,
-            CancellationToken cancellationToken) => throw new NotSupportedException();
+            CancellationToken cancellationToken, int maximumOutputBytes = ExecTool.MaxOutputBytes) => throw new NotSupportedException();
 
         public Task<InteractiveResult> ExecuteInteractiveAsync(
             ExecRootDescriptor root, Guid runId, ExecInteractiveTool.Arguments arguments,
@@ -2372,7 +2373,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                         new { path = "native.bin" });
                     await Invoke("native-invalid", ExecTool.Name, new { background = false });
                     await Invoke("native-unknown", "not_a_harness_tool", new { });
-                    await Invoke("native-failed", ExecTool.Name, new { command = "exit 7" });
+                    await Invoke("native-failed", ExecTool.Name, new { command = "seq 1 5000; exit 7", max_output_bytes = 1024 });
 
                     return new HarnessTurnResult(
                         "thread-native-tools",
@@ -2418,6 +2419,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.False(callbackResults[7].Result.Success);
                 Assert.Contains("unknown tool", callbackResults[7].Result.Content, StringComparison.OrdinalIgnoreCase);
                 Assert.Contains("advertised in this request", callbackResults[7].Result.Content, StringComparison.Ordinal);
+                Assert.Contains("HARNESS_SPILL", callbackResults[8].Result.Content, StringComparison.Ordinal);
+                Assert.InRange(callbackResults[8].Result.Content.Length, 512, 2048);
                 Assert.Contains("do not infer names", callbackResults[7].Result.Content, StringComparison.Ordinal);
                 Assert.False(callbackResults[8].Result.Success);
                 var browserCall = Assert.Single(execRuntime.PlaywrightCalls);
@@ -6330,9 +6333,9 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Equal("pending", providerResult.RootElement.GetProperty("curation_status").GetString());
                 var candidateReference = providerResult.RootElement.GetProperty("id").GetString()!;
                 var candidateId = Guid.Parse(candidateReference["memory:".Length..]);
-                // queued, action, saved, searchable_now, curation_status, id: the receipt names what was queued.
+                // queued, action, saved, searchable_now, curation_status, id, note: the receipt names what was queued.
                 Assert.Equal("remember", providerResult.RootElement.GetProperty("action").GetString());
-                Assert.Equal(6, providerResult.RootElement.EnumerateObject().Count());
+                Assert.Equal(7, providerResult.RootElement.EnumerateObject().Count());
                 using var receiptResult = JsonDocument.Parse(executions[1].ProviderResultContent!);
                 Assert.True(receiptResult.RootElement.GetProperty("found").GetBoolean());
                 var remembered = receiptResult.RootElement.GetProperty("memory");
@@ -6485,6 +6488,67 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Equal(
                     "Inspect once, carefully.",
                     listReceipt.RootElement.GetProperty("job").GetProperty("prompt").GetString());
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+            }
+        }
+
+        // A finished one-shot tells how it went and refuses to be started again. Its reply comes from a conversation of its
+        // own, so one that may not look up memory gets the run without it.
+        [PostgreSqlTheory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task CronListShowsAFinishedOneShotsRunAndCronEditCannotRestartIt(bool mayLookUpMemory)
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                var configuration = new ConfigurationBuilder()
+                    .AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = fixture.ConnectionString }).Build();
+                var store = new CronJobStore(configuration, new ConversationDeletionSettlement(configuration, new RunExecutionSettlement(), new TestOwnerRuntimes(new NoopExecRuntime()), new RunWorkerWakeSignal(), Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance));
+                var registry = new ProviderRegistryStore(configuration);
+                var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+                if (!mayLookUpMemory) claim = claim with { DisabledToolSet = ChannelToolSwitches.Set([MemoryTools.SearchName]) };
+                var provider = (await registry.GetDefaultChatAsync(fixture.UserId, default))!;
+                var job = (await store.CreateAsync(fixture.UserId, fixture.AgentId,
+                    new("Look once.", 60, 60, false, true, provider, "test-model", null), DateTime.UtcNow, default)).Job!;
+                Assert.Equal(CronMutationStatus.Succeeded, await store.RunNowAsync(fixture.UserId, job.Id, DateTime.UtcNow, default));
+                var run = (await store.ProcessOneAsync(fixture.UserId, DateTime.UtcNow, default)).QueuedRunId!.Value;
+                await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+                {
+                    await connection.OpenAsync();
+                    await using var finish = new NpgsqlCommand("""
+                        INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content)
+                            SELECT gen_random_uuid(),owner_user_id,conversation_id,id,1,'assistant','The private answer.' FROM runs WHERE id=@run;
+                        UPDATE runs SET status='succeeded',started_at=created_at,completed_at=clock_timestamp() WHERE id=@run;
+                        """, connection);
+                    finish.Parameters.AddWithValue("run", run);
+                    await finish.ExecuteNonQueryAsync();
+                }
+                var calls = 0;
+                using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++calls switch
+                {
+                    1 => Sse(HttpStatusCode.OK, ToolStream("cron-list", CronTools.ListName, JsonSerializer.Serialize(new { job_id = job.Id }))),
+                    2 => Sse(HttpStatusCode.OK, ToolStream("cron-again", CronTools.EditName,
+                        JsonSerializer.Serialize(new { action = "run_now", job_id = job.Id, expected_revision = job.Revision }))),
+                    _ => Sse(HttpStatusCode.OK, TextStream("done"))
+                })));
+                await ExecuteClaimedRunAsync(fixture.ConnectionString,
+                    new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)), Workspace(fixture), client, claim,
+                    providerContextService: CreateProviderContextService(), cronJobStore: store, providerRegistry: registry);
+
+                var executions = await ReadToolExecutions(fixture.ConnectionString, fixture.RunId);
+                Assert.Equal(["succeeded", "execution_failed"], executions.Select(execution => execution.Status));
+                using var list = JsonDocument.Parse(executions[0].ProviderResultContent!);
+                Assert.True(list.RootElement.GetProperty("job").TryGetProperty("finished_at", out _));
+                var shown = Assert.Single(list.RootElement.GetProperty("runs").EnumerateArray());
+                Assert.Equal("succeeded", shown.GetProperty("status").GetString());
+                Assert.Equal(mayLookUpMemory, shown.TryGetProperty("reply", out var reply));
+                if (mayLookUpMemory) Assert.Equal("The private answer.", reply.GetString());
+                else Assert.DoesNotContain("private answer", executions[0].ProviderResultContent!);
+                Assert.Contains("will not run again", executions[1].ProviderResultContent!);
             }
             finally
             {

@@ -17,29 +17,88 @@ internal static class MemoryTools
     internal const int MaxContentLength = 32_768;
     internal const int MaxSnippetLength = 500;
 
+    // Curation wakes at once but yields to foreground work on its model server.
+    private const string CurationTiming = "Curation runs in the background and may wait until this run ends.";
+
     /// <summary>
     /// What memory_edit queued. remember is saved and searchable at once; revise and forget change nothing until
-    /// curation applies them, so they say applied false and how to check (memory_get with the id). canRead false: the
+    /// curation applies them. The note says what memory_get with the id shows and when. canRead false: the
     /// conversation has no memory_get (a multi-user channel without memory lookups, or a binding that switched it off),
     /// so the receipt names no tool the call would be refused for.
     /// </summary>
     internal static string EditReceipt(MemoryEditAction edit, string curationStatus, Guid id, bool canRead = true)
     {
         var action = edit.ToContractValue();
-        return edit == MemoryEditAction.Remember
-        ? JsonSerializer.Serialize(new { queued = true, action, saved = true, searchable_now = true, curation_status = curationStatus, id = StableId(id) })
-        : JsonSerializer.Serialize(new
+        var remember = edit == MemoryEditAction.Remember;
+        return JsonSerializer.Serialize(new
         {
             queued = true,
             action,
-            applied = false,
-            searchable_now = false,
+            saved = remember ? true : (bool?)null,
+            applied = remember ? (bool?)null : false,
+            searchable_now = remember,
             curation_status = curationStatus,
             id = StableId(id),
-            note = $"Nothing has changed yet: the {action} request is applied by curation. " + (canRead
-                ? "Check it with memory_get and this id."
-                : "This conversation cannot read memory back, so it cannot be checked from here.")
-        });
+            note = remember
+                ? canRead ? $"memory_get with this id shows this text now and, once curated, the page it went into. {CurationTiming}" : null
+                : $"Nothing has changed yet: curation applies the {action} request. {CurationTiming} " + (canRead
+                    ? "After that, memory_get with this id shows the result."
+                    : "This conversation cannot read memory back, so it cannot be checked from here.")
+        }, ModelInputJson.EscapedWithoutNulls);
+    }
+
+    // A single page up to this size is returned whole with the request that changed it; a larger one is named by its ID.
+    private const int MaxReceiptPageLength = 8_000;
+
+    /// <summary>
+    /// What became of a memory_edit request: the submitted text while it waits or when it failed, the resulting page (or the
+    /// pages by ID, each with the text this request wrote there) once curated, and a note for what the fields leave open.
+    /// </summary>
+    internal static string RequestResult(MemoryEditQueue.MemoryWriteReceipt receipt)
+    {
+        var remember = receipt.Action == MemoryEditAction.Remember.ToContractValue();
+        var saved = remember && receipt.Content is not null;
+        var whole = receipt.Pages is [{ Id: not null, Markdown.Length: <= MaxReceiptPageLength } only] ? only : null;
+        var note = receipt.CurationStatus switch
+        {
+            "curated" when receipt.Outcome == "not_retained" => "Curation did not keep it; no page has it.",
+            "curated" when receipt.Pages.Count == 0 => "Curation finished without naming a page; memory_search finds what is stored now.",
+            "curated" when receipt.Pages.All(page => page.Id is null) => "The page no longer exists; memory_search finds what is stored now.",
+            "curated" when whole is null => "Read a page with memory_get and its id. A snippet is what this request wrote there.",
+            "curated" => null,
+            "failed" when remember => (saved ? "Saved and searchable, but curation" : "Curation") + " failed, so no page has it.",
+            "failed" => "Curation failed and nothing has changed; send the request again if it is still wanted.",
+            _ when remember => (saved ? "Saved and searchable; not" : "Not") + $" merged into a page yet. {CurationTiming}",
+            _ => $"Nothing has changed yet. {CurationTiming}"
+        };
+        return JsonSerializer.Serialize(new
+        {
+            found = true,
+            memory = whole is not null
+                ? new { id = StableId(whole.Id!.Value), title = whole.Title, path = (string?)whole.Path, content = whole.Markdown! }
+                : saved
+                ? new { id = StableId(receipt.Id), title = (string?)null, path = (string?)null, content = receipt.Content! }
+                : null,
+            receipt = new
+            {
+                id = StableId(receipt.Id),
+                action = receipt.Action,
+                curation_status = receipt.CurationStatus,
+                outcome = receipt.Outcome,
+                request = !remember && receipt.Content is not null ? Snippet(receipt.Content) : null,
+                pages = whole is not null || receipt.Pages.Count == 0 ? null : receipt.Pages.Select(page => new
+                {
+                    id = page.Id is { } pageId ? StableId(pageId) : null,
+                    title = page.Title,
+                    path = page.Path,
+                    exists = page.Id is null ? false : (bool?)null,
+                    snippet = page.Written is null ? null : Snippet(page.Written)
+                }),
+                error = receipt.ErrorCategory,
+                recall_suppressed = receipt.RecallSuppressed
+            },
+            note
+        }, ModelInputJson.EscapedWithoutNulls);
     }
 
     /// <summary>memory_edit threw: the write may or may not have happened. The check it names exists in this conversation.</summary>
@@ -85,8 +144,7 @@ internal static class MemoryTools
 
     internal static readonly HarnessToolDefinition GetToolDefinition = new(
         GetName,
-        "Read full content or verify an edit receipt using a returned memory:<uuid>. Check status; curated does not " +
-        "guarantee retention.",
+        "Read a memory's full content, or what became of a memory_edit request: its state and the resulting page, if any.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -107,8 +165,8 @@ internal static class MemoryTools
         "Call this whenever someone says remember, forget or update something: remember saves verified " +
         "facts/preferences for future tasks; revise/forget correct or drop them. A reply like \"noted\" " +
         "saves or removes no memory now; only this call does. Searchable immediately, ranking not " +
-        "guaranteed. Revise/forget asynchronously: identify obsolete fact/ID and correction, then check " +
-        "receipt.",
+        "guaranteed. Revise/forget asynchronously: identify obsolete fact/ID and correction; memory_get with the " +
+        "returned id shows the result.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",

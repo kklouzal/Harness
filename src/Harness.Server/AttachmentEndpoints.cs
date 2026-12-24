@@ -238,7 +238,7 @@ internal static class AttachmentEndpoints
                     $"/api/conversations/{conversationId}/attachments/{staged.Attachment!.Id}", staged.Attachment),
                 AttachmentStaging.StageStatus.AgentChanged => Results.Conflict(new
                 {
-                    error = "The conversation's agent changed before the upload was admitted. Reload before uploading again."
+                    error = "The conversation's agent or project changed before the upload was admitted. Reload before uploading again."
                 }),
                 AttachmentStaging.StageStatus.TurnLimit => Results.Json(new
                 {

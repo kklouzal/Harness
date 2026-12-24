@@ -89,6 +89,35 @@ public sealed class ExecOutputBoundaryTests : IDisposable
         Assert.Equal(raw, await File.ReadAllBytesAsync(Path.Combine(_workspace, result.StderrSpillPath!)));
     }
 
+    [Theory]
+    [InlineData(ExecTool.MinOutputBytes)]
+    [InlineData(4_000)]
+    public async Task ASmallerOutputBoundKeepsTheEndAndTheWholeFile(int bound)
+    {
+        var result = await ExecTool.ExecuteAsync("seq 1 5000; seq 1 100 >&2", _workspace, maximumOutputBytes: bound);
+        var full = string.Concat(Enumerable.Range(1, 5000).Select(number => $"{number}\n"));
+        Assert.True(result.StdoutTruncated && result.StdoutSpilled);
+        Assert.InRange(Encoding.UTF8.GetByteCount(result.Stdout), bound / 2, bound);
+        Assert.StartsWith("1\n2\n", result.Stdout, StringComparison.Ordinal);
+        Assert.EndsWith("4999\n5000\n", result.Stdout, StringComparison.Ordinal);
+        Assert.Contains($"[HARNESS_SPILL path={result.StdoutSpillPath} offset=0 total_bytes={full.Length}]", result.Stdout, StringComparison.Ordinal);
+        Assert.Equal(full, await File.ReadAllTextAsync(Path.Combine(_workspace, result.StdoutSpillPath!)));
+        // What fits is returned as it is, and leaves no file.
+        Assert.Equal(string.Concat(Enumerable.Range(1, 100).Select(number => $"{number}\n")), result.Stderr);
+        Assert.False(result.StderrTruncated || result.StderrSpilled);
+    }
+
+    [Theory]
+    [InlineData("""{"command":"true","max_output_bytes":1023}""", "from 1024 to 65536")]
+    [InlineData("""{"command":"true","max_output_bytes":65537}""", "from 1024 to 65536")]
+    [InlineData("""{"command":"true","max_output_bytes":"2048"}""", "from 1024 to 65536")]
+    [InlineData("""{"command":"true","background":true,"max_output_bytes":2048}""", "exec_status, whose tail_bytes bounds it")]
+    public void AnOutputBoundThatCannotApplyIsRejected(string json, string expected)
+    {
+        Assert.False(ExecTool.TryParseArguments(json, out _, out _, out _, out _, out _, out _, out var error));
+        Assert.Contains(expected, error, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task ExpansionSpillFailureIsReportedWithoutPretendingThePreviewIsComplete()
     {

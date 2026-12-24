@@ -278,13 +278,15 @@ internal sealed class EsphomeVoiceStore(IConfiguration configuration, Credential
             throw new EsphomeVoiceSaveException(400, "Use an IPv4 address in the operator's allowed voice device networks, on port 6053.");
 
         bool needsPrivateConversation;
+        // Locked by its own statement, so the one that judges the conversation sees a move into a project that held the
+        // lock before (ProjectFromConversation.MoveAsync).
         await using (var target = new NpgsqlCommand($"""
+            SELECT 1 FROM conversations WHERE id=@conversation AND owner_user_id=@owner FOR KEY SHARE;
             SELECT {PrivateConversationSql},
                    @keep_disabled AND EXISTS (SELECT 1 FROM esphome_voice_devices d WHERE d.id=@device
                        AND d.owner_user_id=c.owner_user_id AND d.conversation_id=c.id AND d.needs_private_conversation)
             FROM conversations c
-            WHERE c.id=@conversation AND c.agent_id=@agent AND c.owner_user_id=@owner
-            FOR KEY SHARE OF c
+            WHERE c.id=@conversation AND c.agent_id=@agent AND c.owner_user_id=@owner;
             """, scope.Connection, scope.Transaction))
         {
             target.Parameters.AddWithValue("conversation", input.ConversationId);
@@ -293,6 +295,7 @@ internal sealed class EsphomeVoiceStore(IConfiguration configuration, Credential
             target.Parameters.AddWithValue("keep_disabled", !create && !input.Enabled);
             target.Parameters.AddWithValue("device", id);
             await using var reader = await target.ExecuteReaderAsync(token);
+            await reader.NextResultAsync(token);
             if (!await reader.ReadAsync(token) || !reader.GetBoolean(0) && !reader.GetBoolean(1))
                 throw new EsphomeVoiceSaveException(400, "Choose an owned private conversation for this agent that has no external binding.");
             needsPrivateConversation = !reader.GetBoolean(0);

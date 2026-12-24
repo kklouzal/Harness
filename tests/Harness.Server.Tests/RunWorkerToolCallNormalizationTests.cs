@@ -42,6 +42,48 @@ public sealed partial class RunWorkerPostgreSqlTests
     /// <summary>One of RunWorkerPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
     public sealed class RunWorkerToolCallNormalizationCases
     {
+        // A server that passes a call on with whatever name the model wrote relies on this: the call is answered with an
+        // error that names the closest tools, nothing runs, and the model corrects itself in the same run.
+        [PostgreSqlFact]
+        public async Task CallsOfToolsThatDoNotExistAreAnsweredAndTheRunGoesOn()
+        {
+            const string arguments = "{\"path\":\"notes.md\",\"content\":\"text\"}";
+            string[] unknown = ["edit", "file_write", "launch_rocket"];
+            var fixture = await CreateFixture();
+            try
+            {
+                var requests = new List<JsonElement>();
+                using var client = new HttpClient(new StubHandler(async request =>
+                {
+                    using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+                    requests.Add(body.RootElement.Clone());
+                    var step = requests.Count - 1;
+                    return Sse(HttpStatusCode.OK, step < unknown.Length ? ToolStream($"unknown_{step}", unknown[step], arguments)
+                        : step == unknown.Length ? ToolStream("create", FileTools.CreateName, arguments) : TextStream("Written."));
+                }));
+                var (executor, metrics, label) = TextualCallProvider(ProviderTypes.TensorFold, client);
+                var workspace = Workspace(fixture);
+                await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, client,
+                    await ClaimForProviderAsync(fixture, ProviderTypes.TensorFold),
+                    providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label);
+
+                Assert.Equal(unknown.Length + 2, requests.Count);
+                for (var step = 0; step < unknown.Length; step++)
+                {
+                    var next = requests[step + 1];
+                    Assert.Equal(unknown[step], ReplayCall(next, $"unknown_{step}").GetProperty("function").GetProperty("name").GetString());
+                    Assert.Contains($"requested unknown tool '{unknown[step]}'", ToolMessageContent(next, $"unknown_{step}"), StringComparison.Ordinal);
+                }
+                Assert.Contains("Closest advertised tools: ", ToolMessageContent(requests[1], "unknown_0"), StringComparison.Ordinal);
+                Assert.Contains("file_edit", ToolMessageContent(requests[1], "unknown_0"), StringComparison.Ordinal);
+                Assert.Contains("file_create", ToolMessageContent(requests[2], "unknown_1"), StringComparison.Ordinal);
+                Assert.Equal("text", await File.ReadAllTextAsync(
+                    Path.Combine(workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId), "notes.md"), TestContext.Current.CancellationToken));
+                Assert.Equal("succeeded", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
         [PostgreSqlFact]
         public async Task CorrectedCallsExecuteNormalizedPersistOriginalsAndReplayTheNoteAcrossRuns()
         {

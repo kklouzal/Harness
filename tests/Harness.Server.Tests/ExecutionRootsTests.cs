@@ -215,6 +215,10 @@ public sealed class ExecutionRootsTests : IDisposable
             ExecRootDescriptor.Project(TestWorkspaces.Owner, _agent, _project), "true", 5, Guid.NewGuid(), null, null, fence, Guid.NewGuid())));
         Assert.Throws<ArgumentException>(() => ExecRuntimeHost.Validate(new ExecRuntimeRequest(
             null!, "true", 5, Guid.NewGuid(), null, null, fence, Guid.NewGuid())));
+        var bounded = new ExecRuntimeRequest(ExecRootDescriptor.Agent(TestWorkspaces.Owner, _agent), "true", 5, Guid.NewGuid(), null, null, fence, Guid.NewGuid());
+        ExecRuntimeHost.Validate(bounded with { MaximumOutputBytes = ExecTool.MinOutputBytes });
+        foreach (var bytes in new[] { ExecTool.MinOutputBytes - 1, ExecTool.MaxOutputBytes + 1 })
+            Assert.Throws<ArgumentException>(() => ExecRuntimeHost.Validate(bounded with { MaximumOutputBytes = bytes }));
     }
 
     [Fact]

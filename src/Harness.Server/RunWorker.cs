@@ -1197,9 +1197,11 @@ internal sealed class RunWorker(
         var bounds = new RunPromptBounds(promptBounds ?? new(),
             PromptTokenBounds.Identity.From(context.ScopeId, provider, claim.ProviderReasoningEffort, replayPolicy),
             () => toolCatalog.Tools, conversationCompactionMaintenance is null ? null : conversationCompactionMaintenance.IsUnderPressure);
-        if (skillSession is not null)
-            messages = await PrepareSkillsAsync(skillSession, messages, logger, claim.Id, cancellationToken);
         var guidanceSystemRole = await GuidanceSystemRoleAsync(provider, runtimeContextStatusService, providerRuntimeSystemMessage, cancellationToken);
+        // A run that resumes in the middle has sent its input message already: a skill chosen now comes after its latest work.
+        if (skillSession is not null)
+            messages = await PrepareSkillsAsync(skillSession, messages, logger, claim.Id, cancellationToken,
+                atBoundary: runSequence > 1, systemRole: guidanceSystemRole);
         // Exact counting and completion admission of a request, at the start of the run and at every later boundary: a
         // provider that is down pauses the run here as its generation call does.
         async Task<T> OrPauseAsync<T>(Task<T> admission)
@@ -1227,6 +1229,8 @@ internal sealed class RunWorker(
         // The last boundary offered new skill guidance, which the next request's admission may still drop.
         var newGuidance = false;
         var lastAutomaticAttemptSequence = -1;
+        // The last attempt that generated a summary without adopting it, and the compaction it left in place.
+        (ContextRequestMeasurement At, Guid? Compaction)? unadopted = null;
 
         async Task<PreparedPrompt?> MaintainRequestAsync(
             IReadOnlyList<HarnessMessage> measuredMessages, ContextRequestMeasurement measurement)
@@ -1235,11 +1239,21 @@ internal sealed class RunWorker(
                 || lastAutomaticAttemptSequence == toolSequence) return null;
             if (!conversationCompactionMaintenance.IsUnderPressure(measurement.PromptUsage,
                     measurement.MaximumUsage, measurement.ReservedResponseTokens ?? 0)) return null;
+            // A summary can take minutes, and the next step's would mostly end like the last: wait until the context has
+            // grown by a twentieth of its maximum, or leaves the reply no room.
+            if (unadopted is var (at, compaction) && compaction == context.Compaction?.Id && at.UsageUnit == measurement.UsageUnit
+                && measurement.PromptUsage < at.PromptUsage + at.MaximumUsage / 20
+                && ConversationCompactionMaintenance.HasResponseHeadroom(measurement.PromptUsage, measurement.MaximumUsage,
+                    measurement.ReservedResponseTokens ?? 0)) return null;
             lastAutomaticAttemptSequence = toolSequence;
             var outcome = await conversationCompactionMaintenance.MaintainAtBoundaryAsync(
                 claim.OwnerUserId, claim.ConversationId, claim.Id, provider, measurement, cancellationToken,
                 context.OmitCompactedPayloads);
-            if (outcome.Status != "compacted") return null;
+            if (outcome.Status != "compacted")
+            {
+                if (outcome.CompactionId is not null) unadopted = (measurement, context.Compaction?.Id);
+                return null;
+            }
             context = await DeliverFramesAsync(
                 await LoadContextAsync(connectionString, claim, cancellationToken, replayPolicy: replayPolicy,
                     omitCompactedPayloads: true),
@@ -1886,7 +1900,8 @@ internal sealed class RunWorker(
                 timeProvider ?? TimeProvider.System,
                 conversationWakeStore,
                 assistantAttachments,
-                contextTools, modelSupport.Images, new MediaViewBudget(MediaLimits.Resolve(provider, modelSupport).EncodedBudget), modelSupport.Videos, skillStore, messages, subagents, WebSearch: webSearch, WebFetch: webFetch, CloakTools: cloakTools, SupportsAudioToolResults: modelSupport.Audio,
+                contextTools, modelSupport.Images, new MediaViewBudget(MediaLimits.Resolve(provider, modelSupport).EncodedBudget), modelSupport.Videos, skillStore, messages, subagents, WebSearch: webSearch, WebFetch: webFetch, CloakTools: cloakTools,
+                SupportsAudioToolResults: modelSupport.Audio && nodeTools?.Media.RefusesSound(provider) != true,
                 PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools, ToolPolicy: toolPolicy,
                 Coding: contextTools.Coding, LanguageTools: languageTools, Mcp: mcpTools, Nodes: nodeSession, Media: nodeTools?.Media, ModelMediaLimits: modelSupport.MediaLimits, MediaLeases: mediaLeases,
                 Ssh: ssh, ReasoningEfforts: modelSupport.ReasoningEfforts, OwnerRuntimes: ownerRuntimes, Ebay: ebay);
@@ -2880,12 +2895,14 @@ internal sealed class RunWorker(
                 out var parallel,
                 out var steerOnComplete,
                 out var timeoutSeconds,
+                out var maxOutputBytes,
                 out var error)
                 ? new ParsedToolCall(
                     call, command!, null, null, null, null, null,
                     Background: background, Parallel: parallel,
                     TimeoutSeconds: timeoutSeconds,
-                    SteerOnComplete: steerOnComplete)
+                    SteerOnComplete: steerOnComplete,
+                    MaxOutputBytes: maxOutputBytes)
                 : Malformed(error);
         }
         if (call.Name == ExecInteractiveTool.Name)
@@ -3402,6 +3419,22 @@ internal sealed class RunWorker(
             new(context.Claim.ProviderReasoningEffort), cancellationToken));
     }
 
+    // Whether the model takes no sound at all, rather than not this file: a second of silence is within any limit.
+    private static async Task<bool> RefusesSoundAsync(ToolExecutionContext context, ParsedToolCall call, CancellationToken cancellationToken)
+    {
+        var silence = EsphomeVoiceTurns.ToWave(new byte[2 * EsphomeVoiceTurns.SampleRate]);
+        try
+        {
+            await CountActualMediaAsync(context, call, new("{}", true, Audio: new(Convert.ToBase64String(silence))), cancellationToken);
+            return false;
+        }
+        catch (Exception failure) when (!cancellationToken.IsCancellationRequested && ExpectedMediaAdmissionFailure(failure))
+        {
+            return failure is ProviderContextDiagnosticException
+            { StatusCode: System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.UnprocessableEntity };
+        }
+    }
+
     private static async Task<HarnessToolResult> AdmitMediaResultAsync(ToolExecutionContext context,
         ParsedToolCall call, HarnessToolResult result, bool retainCapture, CancellationToken cancellationToken)
     {
@@ -3491,6 +3524,14 @@ internal sealed class RunWorker(
             }
             if (subset is null && !retainCapture)
             {
+                if (statusCode is System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.UnprocessableEntity
+                    && result is { Audio: not null, Image: null, Video: null } && await RefusesSoundAsync(context, call, cancellationToken))
+                {
+                    context.Media?.RememberRefusesSound(context.Provider);
+                    throw new MediaRefusalException(NodeErrors.ModelLacksModality,
+                        $"The current model accepts no sound input: its server refused this file and also one second of silence (HTTP {(int)statusCode}). Do not claim to have heard it.",
+                        call.MediaViewPath);
+                }
                 if (visualFailure is null) throw;
                 throw new ProviderContextDiagnosticException(
                     TextBounds.BoundDiagnostic(original.Message, 500) + " Visual-only admission also failed: "
@@ -3616,7 +3657,7 @@ internal sealed class RunWorker(
                     context.MediaLimits, hiddenPath,
                     settings?.ForegroundExecTimeoutSeconds ?? RuntimeSettingsDefaults.DefaultForegroundExecTimeoutSeconds,
                     settings?.BackgroundExecTimeoutSeconds ?? RuntimeSettingsDefaults.DefaultBackgroundExecTimeoutSeconds,
-                    context.MediaLeases), cancellationToken);
+                    context.MediaLeases, call.MaxOutputBytes ?? ExecTool.MaxOutputBytes), cancellationToken);
                 if (noded.Result.Image is not null || noded.Result.Video is not null || noded.Result.Audio is not null)
                     noded = noded with { Result = await AdmitMediaResultAsync(context, call, noded.Result, retainCapture: true, cancellationToken) };
                 EnsureProviderToolResultBound(noded.Result.Content);
@@ -3869,7 +3910,8 @@ internal sealed class RunWorker(
                     command,
                     timeout,
                     call.ExecutionId,
-                    cancellationToken);
+                    cancellationToken,
+                    call.MaxOutputBytes ?? ExecTool.MaxOutputBytes);
                 content = ProviderToolResultContent(result);
                 if (context.Coding is { Mode: CodingMode.Build } coding)
                     content = await coding.AppendGuardAsync(content, cancellationToken);
@@ -4213,13 +4255,12 @@ internal sealed class RunWorker(
                     MemoryRecallSearch.ListSize,
                     cancellationToken);
                 var seenContent = new HashSet<string>(StringComparer.Ordinal);
-                var results = MemoryRecallSearch.ToolResults(storedRecall.Candidates, call.Search.Limit, seenContent)
-                    .Select(result => new MemorySearchPayload(MemoryTools.StableId(result.Id), result.Snippet)).ToList();
+                var results = MemoryRecallSearch.ToolResults(storedRecall.Candidates, call.Search.Limit, seenContent);
                 void AddResult(Guid id, string memory)
                 {
                     if (results.Count == call.Search.Limit) return;
                     if (!seenContent.Add(MemoryRecallSearch.NormalizeBody(memory))) return;
-                    results.Add(new MemorySearchPayload(MemoryTools.StableId(id), MemoryTools.Snippet(memory)));
+                    results.Add((id, MemoryTools.Snippet(memory)));
                 }
 
                 // Conversation history needs the embedding provider and a current index. Report any reduced coverage so
@@ -4285,7 +4326,7 @@ internal sealed class RunWorker(
                 {
                     results = results.Select(result => new
                     {
-                        id = result.Id,
+                        id = MemoryTools.StableId(result.Id),
                         snippet = result.Snippet
                     })
                 }), recallNote);
@@ -4328,26 +4369,7 @@ internal sealed class RunWorker(
                 var rememberedId = page?.Id ?? result?.Id;
                 var rememberedContent = page?.Markdown ?? result?.Content;
                 content = stored is not null
-                    ? JsonSerializer.Serialize(new
-                    {
-                        found = true,
-                        memory = stored.Content is null ? null : new
-                        {
-                            id = MemoryTools.StableId(stored.Id),
-                            content = stored.Content
-                        },
-                        receipt = new
-                        {
-                            id = MemoryTools.StableId(stored.Id),
-                            action = stored.Action,
-                            curation_status = stored.CurationStatus,
-                            // What curation did with it and which pages it touched; the failure's category when it failed.
-                            outcome = stored.Outcome,
-                            pages = stored.Pages is { Count: > 0 } pages ? pages : null,
-                            error = stored.ErrorCategory,
-                            recall_suppressed = stored.RecallSuppressed
-                        }
-                    }, ModelInputJson.EscapedWithoutNulls)
+                    ? MemoryTools.RequestResult(stored)
                     : JsonSerializer.Serialize(rememberedId is null
                     ? new { found = false, memory = (object?)null }
                     : new
@@ -4411,7 +4433,14 @@ internal sealed class RunWorker(
                     call.CronList,
                     cancellationToken)
                     ?? throw new InvalidOperationException("The executing agent was not found.");
-                content = CronListProviderContent(page, call.CronList);
+                IReadOnlyList<CronJobStore.CronRunSummary> runs = call.CronList.JobId is { } listedJob && page.Jobs.Count == 1
+                    ? await context.CronJobStore.ListRunsAsync(context.Claim.OwnerUserId, listedJob, cancellationToken, CronTools.ListedRuns) ?? []
+                    : [];
+                // A job's replies are private conversation: a conversation that may not look those up gets the runs without them.
+                var replies = runs.Count == 0 || context.Claim.DisabledTools.Contains(MemoryTools.SearchName) ? null
+                    : await context.CronJobStore.ReadRepliesAsync(context.Claim.OwnerUserId, [.. runs.Select(run => run.Id)],
+                        CronTools.NewestReplyLength + 1, cancellationToken);
+                content = CronListProviderContent(page, call.CronList, runs, replies);
                 status = "succeeded";
                 error = null;
             }
@@ -4666,19 +4695,44 @@ internal sealed class RunWorker(
             RemoteEffect: call.Ssh is { Action: SshTool.RunAction });
     }
 
-    private static string CronListProviderContent(
+    internal const string CronRepliesWithheldNote = "The runs' replies are left out: this conversation may not look up memory or other conversations.";
+
+    // Replies: by run, or null when this conversation may not read them.
+    internal static string CronListProviderContent(
         CronToolPage page,
-        CronTools.ListArguments arguments)
+        CronTools.ListArguments arguments,
+        IReadOnlyList<CronJobStore.CronRunSummary> runs,
+        IReadOnlyDictionary<Guid, string>? replies)
     {
         if (arguments.JobId is not null)
         {
             var job = page.Jobs.SingleOrDefault();
+            var newestReply = runs.FirstOrDefault(run => replies?.ContainsKey(run.Id) == true);
             return job is null
                 ? JsonSerializer.Serialize(new { found = false })
                 : JsonSerializer.Serialize(new
                 {
                     found = true,
-                    job = CronJobProviderPayload(job, fullPrompt: true)
+                    job = CronJobProviderPayload(job, fullPrompt: true),
+                    runs = runs.Select(run =>
+                    {
+                        var reply = replies?.GetValueOrDefault(run.Id);
+                        var length = run == newestReply ? CronTools.NewestReplyLength : CronTools.OlderReplyLength;
+                        return new
+                        {
+                            status = run.Status,
+                            scheduled_for = run.ScheduledFor,
+                            started_at = run.StartedAt,
+                            completed_at = run.CompletedAt,
+                            timed_out = run.TimedOut ? true : (bool?)null,
+                            error = run.Error,
+                            delivery = run.Delivery,
+                            delivery_detail = run.DeliveryDetail,
+                            reply = reply is null ? null : TextBounds.Truncate(reply, length),
+                            reply_truncated = reply?.Length > length ? true : (bool?)null
+                        };
+                    }),
+                    note = replies is null && runs.Count > 0 ? CronRepliesWithheldNote : null
                 }, ModelInputJson.EscapedWithoutNulls);
         }
 
@@ -4693,6 +4747,18 @@ internal sealed class RunWorker(
     internal static object CronJobProviderPayload(CronJobRecord job, bool fullPrompt)
     {
         var preview = CronTools.PromptPreview(job.Prompt);
+        var finishedAt = job.OneShotAdmitted ? job.LastRun?.CompletedAt : null;
+        if (!fullPrompt && finishedAt is not null)
+            return new
+            {
+                job_id = job.Id,
+                revision = job.Revision,
+                prompt = preview,
+                prompt_truncated = CronTools.PromptPreviewIsTruncated(job.Prompt),
+                one_shot = true,
+                finished_at = finishedAt,
+                last_run_status = job.LastRun?.Status
+            };
         return new
         {
             job_id = job.Id,
@@ -4716,9 +4782,10 @@ internal sealed class RunWorker(
             provider = job.ProviderName,
             model = job.SelectedModel,
             reasoning_effort = job.ReasoningEffort,
-            // An admitted one-shot has started its single run: it has no next run and is removed once that run settles.
+            // An admitted one-shot has started its single run: it has no next run.
             next_run_at = job.OneShotAdmitted || job.PausedAt is not null ? (DateTime?)null : job.NextRunAt,
-            one_shot_admitted = job.OneShotAdmitted ? true : (bool?)null,
+            one_shot_admitted = job.OneShotAdmitted && finishedAt is null ? true : (bool?)null,
+            finished_at = finishedAt,
             // Why the scheduler holds due runs (CronJobRecord.Held), in words the model can pass on.
             on_hold = job.Held switch
             {
@@ -4734,7 +4801,8 @@ internal sealed class RunWorker(
     // A job has a conversation of its own (cron_jobs.conversation_id), so its replies never appear where it was
     // created; without this the model promises a reminder "here" that the people there never see.
     internal const string CronCreatedNote = "The job's occurrences run in a conversation of the job's own, shown in the Cron view; " +
-        "replies there do not appear in this conversation or its channel. Say so when confirming the schedule.";
+        "replies there do not appear in this conversation or its channel. Say so when confirming the schedule. " +
+        "cron_list with this job_id shows how its runs went.";
     // The default for a job created from a conversation people read: say where the results go. Each run is told how to
     // stay quiet (CronDelivery.RunNote).
     internal const string CronDeliversNote = "Each run's final reply is posted to this conversation (in a channel, as a " +
@@ -4746,8 +4814,10 @@ internal sealed class RunWorker(
         "so delivery cannot be turned on. Its results are in the Cron view.";
     internal const string CronChosenChannelError = "This job's results go to a channel chosen in the Cron view; only the Cron view " +
         "changes where they go. Leave deliver out.";
-    private const string CronJobNotFoundError = "Scheduled job was not found for this agent. It may have been " +
-        "removed or finished as one_shot; call cron_list for current job_id values and do not guess IDs.";
+    private static readonly string CronJobNotFoundError = "Scheduled job was not found for this agent. It may have been removed, as " +
+        $"a finished one-shot is after {CronJobStore.FinishedOneShotDays} days; call cron_list for current job_id values and do not guess IDs.";
+    private const string CronOneShotRanError = "This one-shot job has already started its only run and will not run again. " +
+        "Create a new job, or edit it with one_shot false to make it recurring.";
 
     private static async Task<CronToolExecutionResult> ExecuteCronEditAsync(
         ToolExecutionContext context,
@@ -4806,6 +4876,8 @@ internal sealed class RunWorker(
             cancellationToken);
         var current = page?.Jobs.SingleOrDefault();
         if (current is null) return Failure(CronJobNotFoundError);
+        if (current.OneShotAdmitted && arguments.Action != "remove" && arguments.OneShot != false)
+            return Failure(CronOneShotRanError);
 
         if (arguments.Action is "pause" or "resume" or "run_now")
         {
@@ -4819,7 +4891,7 @@ internal sealed class RunWorker(
                 {
                     CronMutationStatus.NotFound => CronJobNotFoundError,
                     CronMutationStatus.Conflict => arguments.Action == "pause" ? "The scheduled job is already paused." : "The scheduled job is not paused.",
-                    CronMutationStatus.Active => "The scheduled job already has a queued or running run, or its one-shot run was already admitted; nothing was started.",
+                    CronMutationStatus.Active => "The scheduled job already has a queued or running run; nothing was started.",
                     CronMutationStatus.Paused => "The scheduled job is paused; resume it before run_now.",
                     CronMutationStatus.Unavailable => "The scheduled job's provider is disabled or no longer serves conversations; nothing was started.",
                     _ => "Scheduled job mutation failed."
@@ -5859,7 +5931,8 @@ internal sealed class RunWorker(
             SELECT m.id, m.run_id, m.run_sequence, m.role,
                    {CompactedHistoryPayload.Column(payloadOmit, AttachmentSql.MessageContent)},
                    m.created_at, {HarnessReasoningReplaySql.MessageContent},
-                   {CompactedHistoryPayload.Column(payloadOmit, HarnessReasoningReplaySql.MessageReference)}{CompactedHistoryPayload.FlagColumn(payloadOmit)}
+                   {CompactedHistoryPayload.Column(payloadOmit, HarnessReasoningReplaySql.MessageReference)},
+                   {CompactedHistoryPayload.Column(payloadOmit, "m.delivered_inputs::text")}{CompactedHistoryPayload.FlagColumn(payloadOmit)}
             FROM messages m
             INNER JOIN runs r ON r.conversation_id = m.conversation_id
             {CompactedHistoryPayload.Join("m", payloadScope, isMessage: true, keep: "m.run_id = @run_id")}
@@ -5954,7 +6027,7 @@ internal sealed class RunWorker(
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            durableMessages.Add(HarnessDurableMessage.Read(reader, payloadOmit ? 8 : null));
+            durableMessages.Add(HarnessDurableMessage.Read(reader, payloadOmit ? 9 : null));
         }
 
         var durableTools = new List<HarnessDurableToolExecution>();
@@ -6602,8 +6675,8 @@ internal sealed class RunWorker(
     // existing Harness-authored input append (origin internal_wake, like boundary
     // wakes): it is appended to the run's user message with provenance, so replay,
     // compaction, provider translation and the UI see it as Harness input rather
-    // than user intent. Replay therefore carries it with the run's input, ahead of
-    // the reply; its wording does not depend on that position.
+    // than user intent. A rebuilt prompt sends it after the reply, as it was sent
+    // live (DeliveredInput); its wording does not depend on that position.
     private static async Task<int> PersistNonterminalReplyAsync(
         string connectionString,
         RunClaim claim,
@@ -6648,8 +6721,8 @@ internal sealed class RunWorker(
     }
 
     // Harness-authored input (origin internal_wake) appended to the run's input
-    // message with provenance, in the caller's run-locked transaction. Live it is
-    // sent after the latest output; replay carries it with the run's input.
+    // message with provenance, in the caller's run-locked transaction. It is sent
+    // after the latest output, live and in a rebuilt prompt (DeliveredInput).
     private static async Task<bool> AppendHarnessNoticeAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
@@ -7457,6 +7530,7 @@ internal sealed class RunWorker(
         bool Parallel = false,
         int? TimeoutSeconds = null,
         bool SteerOnComplete = false,
+        int? MaxOutputBytes = null,
         Guid? ExecStatusJobId = null,
         int ExecStatusWaitSeconds = 0,
         int ExecStatusTailBytes = ExecJobStore.TailBytes,
@@ -7504,7 +7578,6 @@ internal sealed class RunWorker(
         HarnessVideoInput? Video = null,
         HarnessAudioInput? Audio = null);
     private sealed record CronToolExecutionResult(string Content, bool Success, string? Error);
-    private sealed record MemorySearchPayload(string Id, string Snippet);
     private sealed record ToolExecutionContext(
         string ConnectionString,
         RunClaim Claim,

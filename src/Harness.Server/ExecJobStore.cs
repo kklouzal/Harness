@@ -239,16 +239,10 @@ internal sealed class ExecJobStore(
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerId, token);
         var connection = ownerDb.Connection;
         var capacity = await _scheduling.ReadCapacityAsync(connection, null, ownerId, token);
-        await using var command = new NpgsqlCommand($$"""
+        await using var command = new NpgsqlCommand("""
             SELECT id, command, status, created_at, started_at, completed_at, exit_code, error,
                    stdout_bytes, stderr_bytes, stdout_path, stderr_path, agent_id,
-                   steer_on_complete,
-                   (SELECT jsonb_build_object('kind', COALESCE(wake.delivery_kind,
-                               CASE WHEN {{ConversationWakeStore.UnsuppressedWakeSql}} THEN 'pending' ELSE 'suppressed' END),
-                               'at', wake.delivered_at, 'run_id', wake.delivered_run_id)::text
-                    FROM conversation_wakes wake
-                    WHERE wake.kind='exec_job' AND wake.source_id=job.id
-                      AND wake.owner_user_id=job.owner_user_id), timeout_seconds, process_settled_at
+                   steer_on_complete, timeout_seconds, process_settled_at
             FROM exec_jobs job
             WHERE id = @id AND owner_user_id = @owner AND conversation_id = @conversation;
             """, connection);
@@ -295,8 +289,7 @@ internal sealed class ExecJobStore(
             stdout_path = stdoutPath,
             stderr_path = stderrPath,
             steer_on_complete = reader.GetBoolean(13),
-            scheduling = ExecJobSchedulingPolicy.Describe(status, !reader.IsDBNull(4), reader.GetInt32(15), capacity, !reader.IsDBNull(16)).ProviderPayload(),
-            completion_notice_at_read = ReadCompletionNotice(reader, 14)
+            scheduling = ExecJobSchedulingPolicy.Describe(status, !reader.IsDBNull(4), reader.GetInt32(14), capacity, !reader.IsDBNull(15)).ProviderPayload()
         }), status);
     }
 
@@ -394,12 +387,10 @@ internal sealed class ExecJobStore(
             SELECT id, status, created_at, started_at, completed_at, exit_code,
                    stdout_bytes, stderr_bytes, stdout_path, stderr_path,
                    steer_on_complete, error,
-                   (SELECT jsonb_build_object('kind', COALESCE(wake.delivery_kind,
-                               CASE WHEN {{ConversationWakeStore.UnsuppressedWakeSql}} THEN 'pending' ELSE 'suppressed' END),
-                               'at', wake.delivered_at, 'run_id', wake.delivered_run_id)::text
-                    FROM conversation_wakes wake
+                   EXISTS (SELECT 1 FROM conversation_wakes wake
                     WHERE wake.kind='exec_job' AND wake.source_id=job.id
-                      AND wake.owner_user_id=job.owner_user_id),
+                      AND wake.owner_user_id=job.owner_user_id AND wake.delivered_at IS NULL
+                      AND {{ConversationWakeStore.UnsuppressedWakeSql}}),
                    job.conversation_id, timeout_seconds, process_settled_at
             FROM exec_jobs job
             WHERE owner_user_id = @owner AND (conversation_id = @conversation OR EXISTS (
@@ -446,8 +437,9 @@ internal sealed class ExecJobStore(
                 started_at = reader.IsDBNull(3) ? (DateTime?)null : reader.GetDateTime(3),
                 completed_at = reader.IsDBNull(4) ? (DateTime?)null : reader.GetDateTime(4),
                 exit_code = reader.IsDBNull(5) ? (int?)null : reader.GetInt32(5),
-                stdout_bytes = reader.GetInt64(6),
-                stderr_bytes = reader.GetInt64(7),
+                // Counted when the job ends; until then a zero would say that it wrote nothing.
+                stdout_bytes = reader.IsDBNull(4) ? (long?)null : reader.GetInt64(6),
+                stderr_bytes = reader.IsDBNull(4) ? (long?)null : reader.GetInt64(7),
                 stdout_path = VisibleOutputPath(
                     reader.GetGuid(13), id, reader.IsDBNull(8) ? null : reader.GetString(8), "stdout.log"),
                 stderr_path = VisibleOutputPath(
@@ -455,7 +447,8 @@ internal sealed class ExecJobStore(
                 steer_on_complete = reader.GetBoolean(10),
                 error = reader.IsDBNull(11) ? null : reader.GetString(11),
                 scheduling = ExecJobSchedulingPolicy.Describe(reader.GetString(1), !reader.IsDBNull(3), reader.GetInt32(14), capacity, !reader.IsDBNull(15)).ProviderPayload(),
-                completion_notice_at_read = ReadCompletionNotice(reader, 12)
+                // Ended, and this conversation has not been told yet: the notice still comes on its own.
+                completion_notice = reader.GetBoolean(12) ? "pending" : null
             }));
         }
         return new { jobs };
@@ -463,10 +456,8 @@ internal sealed class ExecJobStore(
 
     /// <summary>
     /// The model's copy of a job: every fact about this job, without the fields that only restate a default. Null
-    /// properties go (scheduling.service_ready stays: null there is the documented "readiness unknown"); a tail's
-    /// availability flag and the steering flag appear only when they are the exception (unavailable, steering on),
-    /// and a stream's truncated flag only when true. Identity, times, counts, tails, log paths, scheduling and the
-    /// completion notice stay: they are what the model reads the job's state and output from.
+    /// properties go; a tail's availability flag and the steering flag appear only when they are the exception
+    /// (unavailable, steering on), and a stream's truncated flag only when true.
     /// </summary>
     internal static JsonObject ForModel(object job)
     {
@@ -479,21 +470,10 @@ internal sealed class ExecJobStore(
             if (available) payload.Remove(stream + "_tail_available");
         }
         if (payload["steer_on_complete"]?.GetValue<bool>() != true) payload.Remove("steer_on_complete");
-        if (payload["completion_notice_at_read"] is JsonObject notice) RemoveNulls(notice);
-        RemoveNulls(payload);
+        foreach (var name in payload.Where(property => property.Value is null).Select(property => property.Key).ToArray())
+            payload.Remove(name);
         return payload;
-
-        static void RemoveNulls(JsonObject value)
-        {
-            foreach (var name in value.Where(property => property.Value is null).Select(property => property.Key).ToArray())
-                value.Remove(name);
-        }
     }
-
-    private static JsonElement ReadCompletionNotice(NpgsqlDataReader reader, int ordinal) =>
-        JsonSerializer.Deserialize<JsonElement>(reader.IsDBNull(ordinal)
-            ? "{\"kind\":\"not_queued\",\"at\":null,\"run_id\":null}"
-            : reader.GetString(ordinal));
 
     internal static TailResult ReadTail(
         string agentWorkspace, Guid conversationId, Guid jobId, string? relativePath,

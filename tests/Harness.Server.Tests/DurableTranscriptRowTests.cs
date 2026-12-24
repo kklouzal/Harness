@@ -15,7 +15,7 @@ public sealed class DurableTranscriptRowTests
     {
         var id = Guid.NewGuid(); var run = Guid.NewGuid();
         WithRow([id, linked ? run : null, linked ? 4 : null, "assistant", "Exact content 😀\n", Created,
-            linked ? "Exact analysis 🧠\n" : null, null], reader =>
+            linked ? "Exact analysis 🧠\n" : null, null, linked ? "[[2, 6, 13, false]]" : null], reader =>
         {
             var message = HarnessDurableMessage.Read(reader);
             Assert.Equal(id, message.Id);
@@ -25,6 +25,7 @@ public sealed class DurableTranscriptRowTests
             Assert.Equal("Exact content 😀\n", message.Content);
             Assert.Equal(Created, message.CreatedAt);
             Assert.Equal(linked ? "Exact analysis 🧠\n" : null, message.ReasoningContent);
+            Assert.Equal(linked ? [new DeliveredInput(2, 6, 13)] : [], message.Delivered);
         });
     }
 
@@ -33,7 +34,7 @@ public sealed class DurableTranscriptRowTests
     {
         var reference = Guid.NewGuid();
         WithRow([Guid.NewGuid(), Guid.NewGuid(), 2, "assistant", "answer", Created, null,
-            System.Text.Json.JsonSerializer.Serialize(new { id = reference, utf8_bytes = 123 })], reader =>
+            System.Text.Json.JsonSerializer.Serialize(new { id = reference, utf8_bytes = 123 }), null], reader =>
         {
             var message = HarnessDurableMessage.Read(reader);
             Assert.Null(message.ReasoningContent);
@@ -145,7 +146,7 @@ public sealed class DurableTranscriptRowTests
 
     private static void WithRow(object?[] values, Action<DbDataReader> inspect)
     {
-        Assert.True(values.Length is 8 or 17);
+        Assert.True(values.Length is 9 or 17);
         using var table = new DataTable();
         for (var index = 0; index < values.Length; index++) table.Columns.Add($"c{index}", typeof(object));
         table.Rows.Add(values.Select(value => value ?? DBNull.Value).ToArray());

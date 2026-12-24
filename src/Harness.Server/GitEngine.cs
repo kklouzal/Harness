@@ -41,7 +41,8 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
     /// <summary>D1.4/D3 runtime directories, excluded through <c>repo.git/info/exclude</c>.</summary>
     internal static readonly string[] ExcludedRuntimePatterns =
     [
-        "/.harness/exec-output/", "/.harness/exec-jobs/", "/.harness/inbox/", "/.harness/outbox/",
+        "/.harness/exec-output/", "/.harness/exec-jobs/", "/.harness/mcp-output/", "/.harness/device-output/",
+        "/.harness/inbox/", "/.harness/outbox/",
         "/.home/", "/.tmp/", "/.tools/", "/.playwright*/"
     ];
 

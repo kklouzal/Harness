@@ -110,7 +110,7 @@ export const ProjectRail = memo(function ProjectRail({
         {count > 0 ? 'Open a project below to read its conversations. Creating a new branch requires Kubernetes.' : codingAlternative}
       </p> : !execution.checking && <button aria-haspopup="dialog" className="rail-action" onClick={createProject} type="button">
         <span className="rail-action-icon"><Icon name="plus" /></span>
-        <span><strong>New project</strong><small>Empty, copied from an agent workspace, or cloned from GitHub</small></span>
+        <span><strong>New project</strong><small>Empty, from an agent’s files or one of its conversations, or cloned from GitHub</small></span>
       </button>}
       {notice}
       {/* Status lines stay outside the list: a list owns only its items. */}

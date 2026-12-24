@@ -3676,8 +3676,9 @@ internal static class FeatureEndpoints
         reader.IsDBNull(4) ? null : reader.GetInt32(4), reader.IsDBNull(5) ? null : reader.GetString(5));
     /// <summary>
     /// A conversation as every conversation endpoint returns it. <paramref name="ProjectId"/> names the
-    /// coding project of a coding conversation (its <c>coding_conversations</c> row, fixed at creation)
-    /// and is null for an ordinary conversation; the web's Chat and Coding modes are split by it.
+    /// coding project of a coding conversation (its <c>coding_conversations</c> row, from its creation or since the
+    /// chat moved into the project, <see cref="ProjectFromConversation"/>) and is null for an ordinary conversation;
+    /// the web's Chat and Coding modes are split by it.
     /// <c>ParentConversationId</c> is the delegating conversation of a subagent child (its <c>team_members</c>
     /// row, fixed at creation) and null otherwise; the web shows a child only inside its parent.
     /// </summary>

@@ -1034,9 +1034,16 @@ try {
     await pendingPane(page).getByRole('alert').waitFor()
     assert.equal(await ready(page).count(), 0)
     assert.deepEqual(await pendingPane(page).locator('li').allTextContents(), ['remaining.txt'])
+    const pictureId = '40000000-0000-4000-8000-000000000002'
+    state.staged[ids.conversation].push({ ...stagedFile(pictureId, 'photo.png'), kind: 'image', mediaType: 'image/png', previewable: true })
     await page.getByRole('button', { name: 'Review staged files', exact: true }).click()
     const uploaded = state.staged[ids.conversation][0]
     const row = page.locator(`[data-staged-upload-id="${uploaded.id}"]`)
+    // A file that is not sent yet has only a preview to open, and a text file has none.
+    assert.equal(await row.getByRole('link', { name: 'Inspect file' }).count(), 0)
+    const picture = page.locator(`[data-staged-upload-id="${pictureId}"]`).getByRole('link', { name: 'Inspect file' })
+    assert.equal(new URL(await picture.getAttribute('href'), page.url()).pathname, `/api/attachments/${pictureId}/preview`)
+    state.staged[ids.conversation].pop()
     await row.getByRole('button', { name: 'Add unknown.txt to ready files', exact: true }).click()
     await waitReady(page, 1)
     assert.equal(state.uploadAttempts, 1)

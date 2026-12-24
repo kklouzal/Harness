@@ -469,13 +469,6 @@ public sealed class ProviderCompactionServiceTests
     }
 
     [Fact]
-    public void ConversationSummarySpillCeilingAllowsFifteenPercent()
-    {
-        Assert.Equal(4_711, ProviderCompactionService.SpillCeilingCharacters(4_096));
-        Assert.Equal(589, ProviderCompactionService.SpillCeilingCharacters(512));
-    }
-
-    [Fact]
     public async Task FragmentTreeAndReductionRetainAdmittedReasoningOptions()
     {
         var runtime = new MutableRuntimeSettingsAccessor
@@ -636,10 +629,13 @@ public sealed class ProviderCompactionServiceTests
         }
     }
 
-    [Fact]
-    public async Task ConversationAdmissionUsesTheFullProviderWindowForLargeSourcePrompts()
+    [Theory]
+    [InlineData(100_000, 25_000)] // A slot's worth.
+    [InlineData(120_000, 11_072)] // What the context has left.
+    [InlineData(12_000, 12_000)] // No more than the source.
+    public async Task ConversationSummaryMayTakeWhatItsSlotContextAndSourceAllow(int promptTokens, int expectedCompletionTokens)
     {
-        var factory = SummaryFactory("summary", 100000, 1, tokenizedPromptTokens: 100000);
+        var factory = SummaryFactory("summary", promptTokens, 1, tokenizedPromptTokens: promptTokens);
         var service = CreateService(factory);
         var provider = await service.ResolveProviderAsync(TestOwner, CancellationToken.None);
         var prepared = Assert.IsType<PreparedConversationSummary>(
@@ -647,34 +643,111 @@ public sealed class ProviderCompactionServiceTests
                 new RecentConversationSummarySource([HarnessMessage.User("large historical source")]),
                 new ConversationSummaryAdmission(131072), 8192, CancellationToken.None));
 
-        Assert.Equal(100000, prepared.PromptTokens);
-        Assert.Equal(9421, prepared.RequestedCompletionTokens);
+        Assert.Equal(promptTokens, prepared.PromptTokens);
+        Assert.Equal(expectedCompletionTokens, prepared.RequestedCompletionTokens);
         Assert.Equal("summary", (await service.SummarizePreparedConversationAsync(
             provider, prepared, CancellationToken.None)).Content);
         Assert.Single(factory.Requests, request => request.Path == "/compact/v1/chat/completions");
     }
 
     [Fact]
-    public async Task ExhaustedConversationSummaryReportsItsActualBudgetWithoutRepeatingGeneration()
+    public async Task ACutOffConversationSummaryIsRequestedOnceMoreWithItsLengthAfterTheSource()
+    {
+        var (service, provider, prepared, factory) = await PrepareAnsweredAsync(131072, [4, 60],
+            (new string('x', 48_404), "length"), ("complete summary", "stop"));
+
+        var result = await service.SummarizePreparedConversationAsync(provider, prepared, CancellationToken.None);
+
+        Assert.Equal("complete summary", result.Content);
+        var requests = factory.Requests.Where(request => request.Path == "/compact/v1/chat/completions")
+            .Select(request => JsonDocument.Parse(request.Body!).RootElement.GetProperty("messages").EnumerateArray()
+                .Select(message => message.GetProperty("content").GetString()!).ToArray()).ToArray();
+        Assert.Equal(2, requests.Length);
+        Assert.Equal(requests[0][0], requests[1][0]);
+        Assert.StartsWith(requests[0][1] + "\nYour previous summary", requests[1][1], StringComparison.Ordinal);
+        var correction = requests[1][1][requests[0][1].Length..];
+        Assert.Contains("reached 48404 characters", correction, StringComparison.Ordinal);
+        Assert.Contains("at most 8192 characters, about 1365 words", correction, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)] // The context has no room for the correction, so the first failure stands.
+    public async Task AConversationSummaryThatNeverFitsReportsItsLengthsWithoutItsContent(bool room)
     {
         const string privateContent = "PRIVATE_UNFINISHED_SOURCE_CONTENT";
-        var factory = SummaryFactory(privateContent, 4, 9421, finishReason: "length");
-        var service = CreateService(factory);
-        var provider = await service.ResolveProviderAsync(TestOwner, CancellationToken.None);
-        var prepared = Assert.IsType<PreparedConversationSummary>(
-            await service.TryPrepareRecentConversationAsync(provider,
-                new RecentConversationSummarySource([HarnessMessage.User(privateContent)]),
-                new ConversationSummaryAdmission(131072), 8192, CancellationToken.None));
+        var (service, provider, prepared, factory) = await PrepareAnsweredAsync(room ? 131072 : 9421 + 4, [4, 60],
+            (privateContent, "length"), (privateContent + privateContent, "length"));
 
         var error = await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
             service.SummarizePreparedConversationAsync(provider, prepared, CancellationToken.None));
 
-        Assert.Contains("requested_completion_tokens=9421", error.Message, StringComparison.Ordinal);
-        Assert.Contains("completion_tokens=9421", error.Message, StringComparison.Ordinal);
-        Assert.Contains("prompt_tokens=4", error.Message, StringComparison.Ordinal);
-        Assert.Contains("target_characters=8192", error.Message, StringComparison.Ordinal);
+        Assert.Contains("exhausted its output token limit. requested_completion_tokens=9421, completion_tokens=1, prompt_tokens="
+            + (room ? "60, target_characters=8192, output_characters=66. The first attempt did not fit, with 33 characters."
+                : "4, target_characters=8192, output_characters=33."), error.Message, StringComparison.Ordinal);
         Assert.DoesNotContain(privateContent, error.Message, StringComparison.Ordinal);
+        Assert.Contains("did not fit its limit", ConversationMaintenanceFailures.Diagnostic(error), StringComparison.Ordinal);
+        Assert.Equal(room ? 2 : 1, factory.Requests.Count(request => request.Path == "/compact/v1/chat/completions"));
+    }
+
+    // The provider answered, so the notice must not send anyone to look for an outage, nor to a length limit that a summary
+    // that never began did not reach (a model whose reasoning used up the output).
+    [Theory]
+    [InlineData("", "length")]
+    [InlineData("\n\n", "length")]
+    [InlineData(null, "length")]
+    [InlineData(null, "stop")]
+    [InlineData("", "stop")]
+    [InlineData("partial", "content_filter")]
+    [InlineData("```\nfenced\n```", "stop")]
+    public async Task AnAnswerWithoutAUsableSummaryIsReportedAsSuchAndNotRepeated(string? content, string finishReason)
+    {
+        var (service, provider, prepared, factory) = await PrepareAnsweredAsync(131072, [4, 60], (content!, finishReason), ("complete summary", "stop"));
+
+        var error = await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
+            service.SummarizePreparedConversationAsync(provider, prepared, CancellationToken.None));
+
+        Assert.Equal("Provider returned invalid metadata or summary output; original context was retained.", ConversationMaintenanceFailures.Diagnostic(error));
         Assert.Single(factory.Requests, request => request.Path == "/compact/v1/chat/completions");
+    }
+
+    [Fact]
+    public async Task ACorrectionThatTimesOutKeepsTheFirstFailureAndNamesTheTimeLimit()
+    {
+        var (service, provider, prepared, factory) = await PrepareAnsweredAsync(131072, [4, 60], ("cut off", "length"), ("", "timeout"));
+
+        var error = await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
+            service.SummarizePreparedConversationAsync(provider, prepared, CancellationToken.None));
+
+        Assert.EndsWith("Cause: provider_timeout. The first attempt did not fit, with 7 characters.", error.Message, StringComparison.Ordinal);
+        Assert.Contains("within its time limit", ConversationMaintenanceFailures.Diagnostic(error), StringComparison.Ordinal);
+        Assert.Equal(2, factory.Requests.Count(request => request.Path == "/compact/v1/chat/completions"));
+    }
+
+    // A recent summary prepared for a target of 8,192 characters, whose prompts count and whose answers are the given ones in turn.
+    private static async Task<(ProviderCompactionService Service, ProviderConfig Provider, PreparedConversationSummary Prepared, RecordingFactory Factory)>
+        PrepareAnsweredAsync(int contextMaximum, int[] promptTokens, params (string Content, string FinishReason)[] answers)
+    {
+        var (counted, answered) = (0, 0);
+        var factory = new RecordingFactory(request => request.RequestUri!.AbsolutePath switch
+        {
+            "/compact/health" => Json("{\"status\":\"ok\"}"),
+            "/compact/props" => Props(8192),
+            "/compact/v1/models" => Models("summary-model", 8192),
+            "/compact/apply-template" => Json("{\"prompt\":\"rendered\"}"),
+            "/compact/tokenize" => Json(JsonSerializer.Serialize(new { tokens = Enumerable.Range(1, promptTokens[counted++]).ToArray() })),
+            "/compact/v1/chat/completions" when answers[answered].FinishReason == "timeout" => throw new TaskCanceledException(),
+            "/compact/v1/chat/completions" => Json(JsonSerializer.Serialize(new
+            {
+                choices = new[] { new { index = 0, finish_reason = answers[answered].FinishReason, message = new { role = "assistant", content = answers[answered].Content } } },
+                usage = new { prompt_tokens = promptTokens[answered], completion_tokens = 1, total_tokens = promptTokens[answered++] + 1 }
+            })),
+            _ => new HttpResponseMessage(HttpStatusCode.NotFound)
+        });
+        var service = CreateService(factory);
+        var provider = await service.ResolveProviderAsync(TestOwner, CancellationToken.None);
+        return (service, provider, Assert.IsType<PreparedConversationSummary>(await service.TryPrepareRecentConversationAsync(provider,
+            new RecentConversationSummarySource([HarnessMessage.User("source")]), new(contextMaximum), 8192, CancellationToken.None)), factory);
     }
 
     [Theory]
@@ -713,7 +786,9 @@ public sealed class ProviderCompactionServiceTests
             Assert.Contains("exceeded its slot limit", error.Message, StringComparison.Ordinal);
             Assert.DoesNotContain(materialTail, error.Message, StringComparison.Ordinal);
         }
-        Assert.Single(factory.Requests, request => request.Path == "/compact/v1/chat/completions");
+        // One that does not fit is asked for once more.
+        Assert.Equal(characters <= ProviderCompactionService.MaxConversationSummaryCharacters ? 1 : 2,
+            factory.Requests.Count(request => request.Path == "/compact/v1/chat/completions"));
     }
 
     [Fact]

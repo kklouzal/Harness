@@ -134,18 +134,44 @@ internal sealed partial class NodeRunSession
         return Render(FileTools.ProviderContent(result), target, true, null);
     }
 
+    /// <summary>
+    /// Where a write may create the folders its path misses: <paramref name="Approved"/>, the approved folder the destination
+    /// lies in, or null. The companion creates nothing outside it. <paramref name="All"/> is every approved folder.
+    /// </summary>
+    internal sealed record WriteFolders(string? Approved, IReadOnlyList<string> All);
+
+    private async Task<WriteFolders> WriteFoldersAsync(NodeTarget target, string devicePath, CancellationToken cancellationToken)
+    {
+        var device = target.DeviceId!.Value;
+        var all = await DeviceApprovedFolders.ForCallAsync(Service.ConnectionString, Claim.OwnerUserId, Claim.ConversationId, device, cancellationToken);
+        return new(Router.GetPresence(device) is { } presence
+            ? all.Where(folder => DeviceActionPolicy.IsWithin(presence.Os, devicePath, folder)).MinBy(folder => folder.Length) : null, all);
+    }
+
+    // The device's refusal names the missing folder; this adds what to do about it. With expected_sha256 the file itself is
+    // what is missing.
+    internal static NodeReceipt MissingFolderRefusal(NodeReceipt receipt, string? expectedSha256, WriteFolders folders)
+    {
+        if (receipt.Code != CompanionProtocol.Errors.PathNotFound || expectedSha256 is not null) return receipt;
+        var hint = folders.Approved is { } approved ? $"The device could not create it in the approved folder {approved}: create it with exec, then retry."
+            : folders.All.Count == 0 ? "Create it with exec first."
+            : $"Create it with exec first, or write into an approved folder ({string.Join(", ", folders.All.Order(StringComparer.Ordinal).Take(4))}), where missing folders are created.";
+        return receipt with { Error = $"{receipt.Error} Nothing was written. {hint}" };
+    }
+
     private async Task<NodeReceipt?> PushAsync(NodeTarget target, string devicePath, byte[] content, string? expectedSha256, bool createOnly, NodeToolRequest request, NodeBook book, CancellationToken cancellationToken)
     {
+        var folders = await WriteFoldersAsync(target, devicePath, cancellationToken);
         if (content.Length <= DirectWriteBytes)
         {
             var written = await CallAsync(target, CompanionProtocol.Methods.FileWrite,
-                new CompanionWriteParams(devicePath, Convert.ToBase64String(content), expectedSha256, createOnly ? true : null), request.ExecutionId, null, cancellationToken);
-            return written.IsOk ? null : ToReceipt(target, written, book, "file_write");
+                new CompanionWriteParams(devicePath, Convert.ToBase64String(content), expectedSha256, createOnly ? true : null, folders.Approved), request.ExecutionId, null, cancellationToken);
+            return written.IsOk ? null : MissingFolderRefusal(ToReceipt(target, written, book, "file_write"), expectedSha256, folders);
         }
         using var stream = new MemoryStream(content, writable: false);
         var digest = Convert.ToHexString(SHA256.HashData(content)).ToLowerInvariant();
-        var uploaded = await UploadAsync(target, devicePath, stream, content.Length, digest, expectedSha256, cancellationToken);
-        return uploaded.IsOk ? null : ToReceipt(target, uploaded, book, "file_write");
+        var uploaded = await UploadAsync(target, devicePath, stream, content.Length, digest, expectedSha256, folders.Approved, cancellationToken);
+        return uploaded.IsOk ? null : MissingFolderRefusal(ToReceipt(target, uploaded, book, "file_write"), expectedSha256, folders);
     }
 
     private async Task<NodeToolOutcome> FileListAsync(NodeTarget target, NodeToolRequest request, NodeBook book, CancellationToken cancellationToken)
@@ -160,16 +186,23 @@ internal sealed partial class NodeRunSession
         var separators = new[] { '/', '\\' };
         var prefix = devicePath.TrimEnd(separators).Length + 1;
         var entries = new List<FileTools.ListFileEntry>();
+        var closed = 0;
         var truncated = result.Truncated;
         foreach (var entry in result.Entries)
         {
             var relative = entry.Path.Length > prefix ? entry.Path[prefix..] : entry.Path;
-            if (!arguments.IncludeHidden && relative.Split(separators).Any(segment => segment.StartsWith('.'))) continue;
+            var segments = relative.Split(separators);
+            if (!arguments.IncludeHidden && segments.Any(segment => segment.StartsWith('.'))) continue;
+            // As on Harness: a .git directory is listed, and its contents only when it is the path itself. An older companion
+            // sends them.
+            if (segments[..^1].Contains(".git")) continue;
+            if (arguments.Recursive && entry.Kind == "directory" && segments[^1] == ".git") closed++;
             if (arguments.Glob is { } glob && !FileSystemName.MatchesSimpleExpression(glob, relative.Replace('\\', '/'), ignoreCase: false)) continue;
             if (entries.Count == arguments.Limit) { truncated = true; break; }
-            entries.Add(new(entry.Path, entry.Kind));
+            entries.Add(new(entry.Path, entry.Kind, entry.Kind == "file" ? entry.Size : null));
         }
-        var receipt = new FileTools.ListFileResult("success", truncated ? "truncated" : "ok", devicePath, entries, truncated, arguments.Limit, result.Entries.Count, 0, null);
+        var receipt = new FileTools.ListFileResult("success", truncated ? "truncated" : "ok", devicePath, entries, truncated, arguments.Limit, result.Entries.Count, 0, null,
+            FileTools.RuntimeContentsNote(closed));
         return Render(FileTools.ProviderContent(receipt), target, true, null);
     }
 

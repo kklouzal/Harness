@@ -14,6 +14,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         internal int? InvalidAudioCount { get; init; }
         internal bool RejectMixedInput { get; init; }
         internal bool RejectVideoInput { get; init; }
+        internal Func<HarnessAudioInput, bool>? RejectAudioInput { get; init; }
         internal int VisualOnlyCounts { get; private set; }
         public Task<ProviderMetadata> GetMetadataAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
             GetOrchestrationMetadataAsync(provider, cancellationToken);
@@ -30,6 +31,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Audio.Add(message.Audio!);
                 if (InvalidAudioCount is { } invalid) return Task.FromResult(invalid);
                 if (Failure is not null) throw Failure;
+                if (RejectAudioInput?.Invoke(message.Audio!) == true)
+                    throw new ProviderContextDiagnosticException("The server rejected this sound.") { StatusCode = HttpStatusCode.BadRequest };
                 if (RejectMixedInput && messages.Any(item => item.Video is not null))
                     throw new ProviderContextDiagnosticException("The actual model rejected this audio/video combination.") { StatusCode = HttpStatusCode.BadRequest };
             }
@@ -141,6 +144,50 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.DoesNotContain(Convert.ToBase64String(bytes), receipt);
                 using var parsed = JsonDocument.Parse(receipt);
                 Assert.Equal("accepted", parsed.RootElement.GetProperty("media_input_admission").GetProperty("status").GetString());
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        // A server that does not state its modalities refuses sound with an HTTP error. A model that takes none is named as
+        // such and not asked again; one that refused only this file keeps the server's own error.
+        [PostgreSqlTheory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task AModelThatTakesNoSoundIsNamedOnceAndThenRefusedBeforeReading(bool refusesAllSound)
+        {
+            var rig = await NodeRigAsync();
+            var fixture = rig.Fixture;
+            try
+            {
+                var bytes = WaveAudioValidationTests.Wave(1, 16, 2);
+                await File.WriteAllBytesAsync(Path.Combine(rig.Workspaces.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId), "sound.wav"), bytes);
+                var file = Convert.ToBase64String(bytes);
+                var metrics = new RawAudioPromptMetrics { RejectAudioInput = audio => refusesAllSound || audio.Data == file };
+                var step = 0;
+                var executor = new DelegateTurnExecutor((_, request, _) =>
+                {
+                    Assert.All(request.Messages, message => Assert.Null(message.Audio));
+                    if (++step <= 2)
+                        return Task.FromResult(new HarnessTurnResult(null, null, null, null,
+                            [new($"sound-{step}", MediaViewTool.Name, "{\"path\":\"sound.wav\"}")], new(null, null, null), HarnessFinishReason.ToolCalls));
+                    var results = request.Messages.Where(message => message.ToolCallId?.StartsWith("sound-", StringComparison.Ordinal) == true).Select(message => message.Content!).ToArray();
+                    Assert.Equal(2, results.Length);
+                    if (refusesAllSound)
+                    {
+                        Assert.All(results, result => Assert.Contains(NodeErrors.ModelLacksModality, result));
+                        Assert.Contains("one second of silence", results[0]);
+                        Assert.Contains("Nothing was read or sent", results[1]);
+                    }
+                    else Assert.All(results, result => Assert.Contains("The server rejected this sound.", result));
+                    return Task.FromResult(new HarnessTurnResult(null, null, "Finished.", null, [], new(null, null, null), HarnessFinishReason.Completed));
+                }, supportsAudioToolResults: true);
+                var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+                await ExecuteClaimedRunAsync(fixture.ConnectionString, null, rig.Workspaces, null, claim,
+                    providerTurnExecutor: executor, providerCapabilities: ProviderCapabilities.DeferredToolExecution,
+                    providerPromptMetrics: metrics, nodeTools: rig.Service, runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(100));
+                Assert.Equal(3, step);
+                // Each time the file, then silence; a model that takes no sound is asked once.
+                Assert.Equal(refusesAllSound ? 2 : 4, metrics.Audio.Count);
             }
             finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
         }

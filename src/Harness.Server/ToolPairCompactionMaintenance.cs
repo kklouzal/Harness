@@ -407,7 +407,8 @@ internal sealed class ToolPairCompactionMaintenance(
             SELECT m.id, m.run_id, m.run_sequence, m.role,
                    {CompactedHistoryPayload.Column(omitCompactedPayloads, AttachmentSql.MessageContent)},
                    m.created_at, {HarnessReasoningReplaySql.MessageContent},
-                   {CompactedHistoryPayload.Column(omitCompactedPayloads, HarnessReasoningReplaySql.MessageReference)}{CompactedHistoryPayload.FlagColumn(omitCompactedPayloads)}
+                   {CompactedHistoryPayload.Column(omitCompactedPayloads, HarnessReasoningReplaySql.MessageReference)},
+                   {CompactedHistoryPayload.Column(omitCompactedPayloads, "m.delivered_inputs::text")}{CompactedHistoryPayload.FlagColumn(omitCompactedPayloads)}
             FROM messages m
             {CompactedHistoryPayload.Join("m", omitCompactedPayloads ? ExecutionScopes.ContextSelectionSql : null, isMessage: true)}
             WHERE m.conversation_id = @conversation_id AND m.owner_user_id = @owner_user_id
@@ -467,19 +468,10 @@ internal sealed class ToolPairCompactionMaintenance(
         var activeRunId = reader.IsDBNull(1) ? (Guid?)null : reader.GetGuid(1);
         var activeCompaction = ActiveConversationCompaction.Read(reader, 2);
 
-        var messages = new List<LoadedMessage>();
+        var messages = new List<HarnessDurableMessage>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
-        {
-            var omitted = omitCompactedPayloads && reader.GetBoolean(8);
-            messages.Add(new LoadedMessage(
-                reader.GetGuid(0),
-                reader.IsDBNull(1) ? null : reader.GetGuid(1),
-                reader.IsDBNull(2) ? null : reader.GetInt32(2),
-                reader.GetString(3), omitted ? "" : reader.GetString(4), reader.GetDateTime(5),
-                reader.IsDBNull(6) ? null : reader.GetString(6), omitted ? null : HarnessReasoningReference.Read(reader, 7))
-            { PayloadOmitted = omitted });
-        }
+            messages.Add(HarnessDurableMessage.Read(reader, omitCompactedPayloads ? 9 : null));
 
         var tools = new List<LoadedTool>();
         await reader.NextResultAsync(cancellationToken);
@@ -505,9 +497,7 @@ internal sealed class ToolPairCompactionMaintenance(
                 || tools.Any(tool => tool.ReasoningContent is not null || tool.ReasoningSource is not null)))
         {
             var replayHistory = HarnessReasoningReplay.Project(
-            messages.Select(message => new HarnessDurableMessage(message.Id, message.RunId, message.RunSequence,
-                    message.Role, message.Content, message.CreatedAt, message.ReasoningContent, message.ReasoningSource)
-            { PayloadOmitted = message.PayloadOmitted }).ToArray(),
+            messages,
             tools.Select(tool => new HarnessDurableToolExecution(tool.Id, tool.RunId, tool.RunSequence,
                 tool.ProviderCallId, tool.ToolName, tool.ArgumentsJson, tool.ResultContent, false,
                     tool.TurnGroupId, tool.AssistantMessageId, tool.CreatedAt, tool.ReceivedToolName, tool.ReasoningContent, tool.ReasoningSource)
@@ -524,10 +514,9 @@ internal sealed class ToolPairCompactionMaintenance(
         }
         if (activeCompaction is not null)
         {
-            var durableMessages = DurableMessages(messages);
             var durableTools = DurableTools(tools);
             var projected = ConversationCompactionProjection.Apply(
-                durableMessages, durableTools, activeCompaction);
+                messages, durableTools, activeCompaction);
             var messageIds = projected.Messages.Select(message => message.Id).ToHashSet();
             var toolIds = projected.Tools.Select(tool => tool.Id).ToHashSet();
             messages = messages.Where(message => messageIds.Contains(message.Id)).ToList();
@@ -676,12 +665,6 @@ internal sealed class ToolPairCompactionMaintenance(
     private static int Utf8Bytes(string value) =>
         (int)Math.Min(int.MaxValue, Encoding.UTF8.GetByteCount(value));
 
-    private static HarnessDurableMessage[] DurableMessages(IEnumerable<LoadedMessage> messages) =>
-        messages.Select(message => new HarnessDurableMessage(
-            message.Id, message.RunId, message.RunSequence, message.Role,
-            message.Content, message.CreatedAt, message.ReasoningContent, message.ReasoningSource)
-        { PayloadOmitted = message.PayloadOmitted }).ToArray();
-
     // Completed pairs as the model sees them: a summarized pair replays its summary.
     private static HarnessDurableToolExecution[] DurableTools(IEnumerable<LoadedTool> tools) =>
         tools.Where(tool => tool.Status is not ("pending" or "running"))
@@ -705,7 +688,7 @@ internal sealed class ToolPairCompactionMaintenance(
     private static List<HarnessMessage> CurrentTranscript(LoadedConversation loaded) =>
         SkillContextSession.Project(RuntimeStatusFrames.Project(
             HarnessTranscript.CreateConversation(loaded.SystemPrompt, loaded.ActiveCompaction,
-                DurableMessages(loaded.Messages), DurableTools(loaded.Tools),
+                loaded.Messages, DurableTools(loaded.Tools),
                 maximumContentBytes: int.MaxValue, replayPolicy: loaded.ReplayPolicy),
             loaded.StatusFrames), loaded.Skills);
 
@@ -744,16 +727,10 @@ internal sealed class ToolPairCompactionMaintenance(
     internal sealed record LoadedConversation(
         string SystemPrompt, ActiveConversationCompaction? ActiveCompaction,
         ProviderConfig Provider, Guid? ActiveRunId,
-        IReadOnlyList<LoadedMessage> Messages, IReadOnlyList<LoadedTool> Tools,
+        IReadOnlyList<HarnessDurableMessage> Messages, IReadOnlyList<LoadedTool> Tools,
         IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)> Skills,
         string? ReasoningEffort, Guid ScopeId, bool IsSubagent, ProviderReasoningReplayPolicy ReplayPolicy,
         IReadOnlyList<RuntimeStatusFrame> StatusFrames, bool Delegates = false);
-    internal sealed record LoadedMessage(
-        Guid Id, Guid? RunId, int? RunSequence, string Role, string Content, DateTime CreatedAt,
-        string? ReasoningContent = null, HarnessReasoningReference? ReasoningSource = null)
-    {
-        internal bool PayloadOmitted { get; init; } // CompactedHistoryPayload
-    }
     // ToolName/ArgumentsJson/ResultContent are the stored executed values used for
     // optimistic persistence checks; the Replay* forms are what the model saw.
     internal sealed record LoadedTool(

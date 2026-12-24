@@ -97,9 +97,10 @@ internal static class NodeResolver
     /// <param name="requested">The explicit <c>node</c> argument, or null.</param>
     /// <param name="defaultNodeId">The run's snapshot; null is Harness.</param>
     /// <param name="scope">The run's <see cref="NodeScopes"/> value.</param>
-    internal static NodeResolution Resolve(string? requested, Guid? defaultNodeId, string scope, NodeBook book)
+    /// <param name="reachable">Whether a call to this device could run now; it decides only what a refusal offers.</param>
+    internal static NodeResolution Resolve(string? requested, Guid? defaultNodeId, string scope, NodeBook book, Func<NodeBookEntry, bool> reachable)
     {
-        var available = AvailableNodes(defaultNodeId, scope, book);
+        var available = AvailableNodes(defaultNodeId, scope, book, reachable);
         if (requested is null)
             return defaultNodeId is { } selected ? ForDevice(selected, book, available)
                 : new(NodeTarget.Harness, null);
@@ -117,7 +118,7 @@ internal static class NodeResolver
         if (harness) return new(NodeTarget.Harness, null);
         var named = book.FindByName(requested);
         return named is null
-            ? new(null, NodeReceipts.Unknown(requested, available))
+            ? new(null, NodeReceipts.Unknown(requested, available, [.. book.Active.Select(device => device.Label).Except(available)]))
             : ForDevice(named.Id, book, available);
     }
 
@@ -129,14 +130,14 @@ internal static class NodeResolver
         return new(new(entry.Id, entry.Label), null);
     }
 
-    // Only what the scope permits, so a fixed conversation learns nothing of other devices. A fixed
-    // node that has been removed is not available either.
-    internal static IReadOnlyList<string> AvailableNodes(Guid? defaultNodeId, string scope, NodeBook book)
+    // Only what the scope permits, so a fixed conversation learns nothing of other devices, and only what
+    // answers now: the list in the prompt is from the run's start.
+    internal static IReadOnlyList<string> AvailableNodes(Guid? defaultNodeId, string scope, NodeBook book, Func<NodeBookEntry, bool> reachable)
     {
         if (scope != NodeScopes.Fixed)
-            return [NodeTarget.HarnessName, .. book.Active.Select(device => device.Label)];
+            return [NodeTarget.HarnessName, .. book.Active.Where(reachable).Select(device => device.Label)];
         if (defaultNodeId is null) return [NodeTarget.HarnessName];
-        return book.Find(defaultNodeId.Value) is { Removed: false } entry ? [entry.Label] : [];
+        return book.Find(defaultNodeId.Value) is { Removed: false } entry && reachable(entry) ? [entry.Label] : [];
     }
 }
 
@@ -196,9 +197,10 @@ internal static class NodeReceipts
         Refused, NodeErrors.NodeNotPermitted, requested, NotExecuted, false, null, available,
         $"Node {requested} is not permitted here; nothing was run. {guidance}");
 
-    internal static NodeReceipt Unknown(string requested, IReadOnlyList<string> available) => new(
+    internal static NodeReceipt Unknown(string requested, IReadOnlyList<string> available, IReadOnlyList<string> away) => new(
         Refused, NodeErrors.NodeUnknown, requested, NotExecuted, false, null, available,
-        $"There is no node called {requested}; nothing was run. Use one of the available nodes, or tell the user the owner must enroll it.");
+        $"There is no node called {requested}; nothing was run. Use one of the available nodes, or tell the user the owner must enroll it."
+        + (away.Count > 0 ? $" Enrolled but not reachable now: {string.Join(", ", away)}." : ""));
 
     internal static NodeReceipt Required(string tool, IReadOnlyList<string> available) => new(
         Refused, NodeErrors.NodeRequired, NodeTarget.HarnessName, NotExecuted, false, null, available,

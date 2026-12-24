@@ -1,5 +1,6 @@
 import { createElement, useCallback, useEffect, useRef, useState, type SyntheticEvent } from 'react'
 import type { ToolExecution } from './appTypes.ts'
+import { MediaThumbnail } from './mediaThumbnail.ts'
 import { sessionResourceUrl } from './sessionTransport.ts'
 
 export function GeneratedToolImage({ tool, expanded }: {
@@ -11,12 +12,10 @@ export function GeneratedToolImage({ tool, expanded }: {
   if (!expanded || tool.providerToolName !== 'image_generate' || tool.status !== 'succeeded') return null
   const source = sessionResourceUrl(`/api/tool-executions/${encodeURIComponent(tool.id)}/image`)
   if (failed) return unavailable('image', source, () => { retrying.current = true; setFailed(false) })
-  return createElement('a', { className: 'attachment-image-link', href: source, target: '_blank', rel: 'noopener noreferrer',
-    ref: (link: HTMLAnchorElement | null) => {
-      if (link && retrying.current) { retrying.current = false; link.focus({ preventScroll: true }) }
-    },
-    title: 'Open the generated image at full size in a new tab' },
-  createElement('img', { className: 'attachment-image', alt: 'Generated image', loading: 'lazy', src: source, onError: () => setFailed(true) }))
+  return createElement(MediaThumbnail, { media: { kind: 'image', name: 'Generated image', source, download: source }, onError: () => setFailed(true),
+    ref: (thumbnail: HTMLButtonElement | null) => {
+      if (thumbnail && retrying.current) { retrying.current = false; thumbnail.focus({ preventScroll: true }) }
+    } })
 }
 
 function unavailable(kind: 'audio' | 'image', source: string, retry: () => void) {

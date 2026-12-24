@@ -280,7 +280,7 @@ public sealed class MediaLimitsTests
             return process.ExitCode == 0 ? new(true, null) : new(false, stderr);
         }
 
-        public Task<ExecTool.ExecResult> ExecuteAsync(ExecRootDescriptor root, Guid runId, string command, TimeSpan timeout, Guid executionId, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<ExecTool.ExecResult> ExecuteAsync(ExecRootDescriptor root, Guid runId, string command, TimeSpan timeout, Guid executionId, CancellationToken cancellationToken, int maximumOutputBytes = ExecTool.MaxOutputBytes) => throw new NotSupportedException();
         public Task<InteractiveResult> ExecuteInteractiveAsync(ExecRootDescriptor root, Guid runId, ExecInteractiveTool.Arguments arguments, int? activeSessionLimit, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<PlaywrightPageResult> ExecutePlaywrightAsync(Guid agentId, Guid runId, Guid conversationId, PlaywrightPageTool.Arguments arguments, CancellationToken cancellationToken) => throw new NotSupportedException();
         public Task<InteractiveResult> ReadInteractiveAsync(Guid agentId, Guid runId, Guid sessionId, long offset, int waitSeconds, CancellationToken cancellationToken) => throw new NotSupportedException();
@@ -498,6 +498,51 @@ public sealed class MediaLimitsTests
         var result = await rig.Admission.AdmitAsync(new(TestWorkspaces.Owner, "a.wav", wav, Limits(wav.Length / 4), false, false, true, null, Guid.NewGuid()), TestContext.Current.CancellationToken);
         Assert.True((bool)JsonNode.Parse(result.Content)!["compressed"]!);
         Assert.NotNull(result.Audio);
+        Assert.Contains("16000 Hz, 1-channel", (string)JsonNode.Parse(result.Content)!["processing"]!);
+    }
+
+    // generate_audio stores Ogg Opus, and models take sound as WAV.
+    [Theory]
+    [InlineData("libopus")]
+    [InlineData("libvorbis")]
+    public async Task OggSoundIsSentDecodedAndItsReceiptSaysSo(string codec)
+    {
+        using var rig = new Rig();
+        var token = TestContext.Current.CancellationToken;
+        var ogg = await FfmpegAsync(".ogg", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=3", "-ac", "2", "-c:a", codec);
+        MediaAdmissionRequest Request(byte[] bytes, long limit, bool audio = true) =>
+            new(TestWorkspaces.Owner, "music.ogg", bytes, Limits(limit), true, true, audio, null, Guid.NewGuid());
+
+        var result = await rig.Admission.AdmitAsync(Request(ogg, MiB), token);
+        var sent = Convert.FromBase64String(result.Audio!.Data);
+        var facts = MediaAdmission.WavFacts(sent);
+        Assert.Equal((2, 48_000), (facts.Channels, facts.SampleRate));
+        Assert.InRange(facts.Seconds, 2.95, 3.05);
+        Assert.Equal(sent, result.MediaPreview!.Content);
+        var receipt = JsonNode.Parse(result.Content)!.AsObject();
+        Assert.Equal("audio/ogg", (string)receipt["converted_from"]!);
+        Assert.Contains("48000 Hz, 2-channel", (string)receipt["processing"]!);
+        Assert.False(receipt.ContainsKey("compressed")); // Nothing was lost.
+        await rig.Admission.AdmitAsync(Request(ogg, MiB), token);
+        Assert.Equal(1, rig.Runtime.Attempts); // The copy is reused.
+
+        // 576 KB as it is and 288 KB in mono: only the floor's 96 KB fits, and only that is tried.
+        var reduced = await rig.Admission.AdmitAsync(Request(ogg, 200_000), token);
+        receipt = JsonNode.Parse(reduced.Content)!.AsObject();
+        Assert.True((bool)receipt["compressed"]!);
+        Assert.Contains("16000 Hz, 1-channel", (string)receipt["processing"]!);
+        Assert.Contains("48000 Hz, 2 channels", (string)receipt["processing"]!);
+        Assert.Equal(2, rig.Runtime.Attempts);
+
+        // Too long at any setting, no sound input, or not a whole file: nothing runs.
+        var refused = await Assert.ThrowsAsync<MediaRefusalException>(() => rig.Admission.AdmitAsync(Request(ogg, 90_000), token));
+        Assert.Equal(NodeErrors.MediaUnusableAfterCompression, refused.Code);
+        Assert.Contains("View a shorter part", refused.Message);
+        refused = await Assert.ThrowsAsync<MediaRefusalException>(() => rig.Admission.AdmitAsync(Request(ogg, MiB, audio: false), token));
+        Assert.Equal(NodeErrors.ModelLacksModality, refused.Code);
+        refused = await Assert.ThrowsAsync<MediaRefusalException>(() => rig.Admission.AdmitAsync(Request(ogg[..20], MiB), token));
+        Assert.Contains("not a complete Ogg file", refused.Message);
+        Assert.Equal(2, rig.Runtime.Attempts);
     }
 
     [Fact]

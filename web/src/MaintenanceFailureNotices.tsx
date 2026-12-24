@@ -49,7 +49,7 @@ export function MaintenanceFailureNotices({ failures, conversationId }: { failur
         <p>{failure.diagnostic}</p>
         <p>{failure.kind === 'conversation'
           ? 'The conversation’s context was not changed. Harness retries when maintenance is next due. In an editable chat, Compact retries it when idle.'
-          : 'The conversation’s context was not changed. Harness tries again at the next turn.'}{' '}If failures continue, an administrator can check the provider in Settings.</p>
+          : 'The conversation’s context was not changed. Harness tries again at the next turn.'}{' '}If failures continue, an administrator can check the provider{failure.kind === 'conversation' && ' and the summary targets'} in Settings.</p>
         <small>{failure.failureCount} failure{failure.failureCount === 1 ? '' : 's'} · {failure.providerName ?? 'Provider not resolved'} · last observed <time dateTime={failure.lastFailedAt}>{formatDateTime(failure.lastFailedAt)}</time></small>
       </div>
     </article>

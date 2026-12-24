@@ -233,6 +233,30 @@ public sealed partial class RunWorkerPostgreSqlTests
             }
         }
 
+        // The companion creates missing folders only inside the folder a write names, so only an approved one is named.
+        [PostgreSqlFact]
+        public async Task ADeviceWriteNamesTheApprovedFolderItsMissingFoldersMayBeCreatedIn()
+        {
+            await using var rig = await NodeRigAsync();
+            await HelloAsync(rig);
+            rig.Router.OnUpload = (_, _, _, _, _) => Task.FromResult(new CompanionCallOutcome(Guid.NewGuid(), "ok", null, null, true));
+            rig.Router.OnCall = (call, _) => call.Method == CompanionProtocol.Methods.FileWrite
+                ? FakeDeviceRouter.Ok(call, new CompanionWriteResult("x", 1, new string('b', 64))) : FakeDeviceRouter.Ok(call, new { });
+            await File.WriteAllTextAsync(Path.Combine(rig.WorkspaceOf, "local.txt"), "x", rig.Token);
+            object Copy(string path) => new { from_node = "harness", from_path = "local.txt", to_node = "dev-01", to_path = path };
+            object Create(string path) => new { node = "dev-01", path, content = "x" };
+            var results = await NodeTurnAsync(rig, (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!, [
+                (NodeTools.CopyName, Copy("Harness/new/a.txt")),
+                (NodeTools.CopyName, Copy("/home/me/Harness-2/a.txt")),
+                (NodeTools.CopyName, Copy("/home/me/Harness/../other/a.txt")),
+                (FileTools.CreateName, Create("/tmp/new/a.txt")),
+                (FileTools.CreateName, Create("/home/me/elsewhere/a.txt"))]);
+            Assert.All(results, result => Assert.True(result.Success, result.Content));
+            Assert.Equal(["/home/me/Harness", null, null], rig.Router.UploadedUnder);
+            Assert.Equal(["/tmp", null], rig.Router.Calls.Where(call => call.Method == CompanionProtocol.Methods.FileWrite)
+                .Select(call => JsonSerializer.SerializeToElement(call.Params).Deserialize<CompanionWriteParams>()!.CreateUnder));
+        }
+
         // Each answer, as the service records it and as the next call sees it.
         [PostgreSqlFact]
         public async Task EachAnswerOfADeviceConfirmationIsRecordedAndOnlyItsGrantOutlivesTheCall()

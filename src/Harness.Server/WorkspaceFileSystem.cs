@@ -294,6 +294,13 @@ internal static class WorkspaceFileSystem
     internal static bool IsMissingPath(IOException exception) =>
         exception is WorkspaceIOException { NativeErrorCode: ErrorNotFound or ErrorNotDirectory };
 
+    internal static bool IsPermissionDenied(IOException exception) =>
+        exception is WorkspaceIOException { NativeErrorCode: ErrorPermissionDenied };
+
+    // A full file system or quota. A stream reports the errno as its HResult.
+    internal static bool IsOutOfSpace(IOException exception) =>
+        exception is WorkspaceIOException { NativeErrorCode: ErrorNoSpace or ErrorQuotaExceeded } or { HResult: ErrorNoSpace or ErrorQuotaExceeded };
+
     // A create-only publication refused because the name exists (EEXIST).
     internal static bool IsAlreadyExists(IOException exception) =>
         exception is WorkspaceIOException { NativeErrorCode: ErrorAlreadyExists };

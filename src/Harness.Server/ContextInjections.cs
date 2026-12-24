@@ -48,6 +48,8 @@ internal static partial class ContextInjectionExtractor
         IReadOnlyDictionary<int, Guid>? replyAnchors = null)
     {
         var result = new List<ContextInjection>();
+        var delivered = messages.Where(message => message.Delivery is not null)
+            .ToLookup(message => message.Delivery!.MessageId, message => message.Delivery!.Part);
         for (var index = 0; index < messages.Count; index++)
         {
             var message = messages[index];
@@ -69,9 +71,16 @@ internal static partial class ContextInjectionExtractor
                 case HarnessMessageKind.Guidance:
                     Standalone(messages, index, "guidance", message.SystemRole ? "system_message" : "guidance", result);
                     break;
+                case HarnessMessageKind.User when message.Delivery is { } delivery:
+                    // Text of the run's input message, which the transcript shows (InputSpans): only a memory note is an
+                    // addition. "Input" stands for the text before it there, so the note gets the same row wherever it renders.
+                    Compare("Input\n\n" + message.Content, "Input\n\n" + delivery.Text, ContextInjectionAnchor.Message,
+                        delivery.MessageId, "user", result);
+                    break;
                 case HarnessMessageKind.User when message.SourceMessageId is { } source:
                     if (visibleMessages.TryGetValue(source, out var visible))
-                        Compare(message.Content!, visible, ContextInjectionAnchor.Message, source, "user", result);
+                        Compare(message.Content!, DeliveredInput.Without(visible, delivered[source]), ContextInjectionAnchor.Message,
+                            source, "user", result);
                     break;
                 case HarnessMessageKind.User:
                     Standalone(messages, index, "notice", "user_message", result,

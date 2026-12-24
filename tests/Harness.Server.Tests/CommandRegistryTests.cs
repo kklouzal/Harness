@@ -477,7 +477,7 @@ public sealed class CommandRegistryTests : IDisposable
         internal List<(Guid Agent, Guid Scope)> Closed { get; } = [];
 
         public Task<ExecTool.ExecResult> ExecuteAsync(ExecRootDescriptor root, Guid runId, string command, TimeSpan timeout,
-            Guid executionId, CancellationToken cancellationToken)
+            Guid executionId, CancellationToken cancellationToken, int maximumOutputBytes = ExecTool.MaxOutputBytes)
         {
             Executions.Add((root.AgentId, runId, command, timeout));
             if (FailSecond && Executions.Count == 2)

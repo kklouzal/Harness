@@ -37,12 +37,14 @@ internal static class FileTools
     // Total .gitignore bytes one scan reads; files beyond it are reported as not applied.
     internal const int MaxIgnoreBytes = 4 * 1_024 * 1_024;
     internal const int MaxReadContentBytes = 131_072;
+    // The longest line number with its tab and one UTF-8 character fit, so every read advances.
+    private const int MinReadContentBytes = 16;
     internal const int MaxMutationFileBytes = 16 * 1_024 * 1_024;
 
     // Ordered parser allow-lists; unsupported-property errors list them so a model can fix the
     // field name in one retry.
     private static readonly string[] ReadProperties =
-        ["path", "start_line", "end_line", "start_byte", "encoding", "line_numbers"];
+        ["path", "start_line", "end_line", "tail_lines", "max_bytes", "start_byte", "encoding", "line_numbers"];
     private static readonly string[] EditProperties =
         ["path", "old_text", "new_text", "replace_all", "edits", "expected_sha256", "require_sha256_match"];
     private static readonly string[] EditItemProperties = ["old_text", "new_text", "replace_all"];
@@ -58,7 +60,9 @@ internal static class FileTools
         new Dictionary<string, string>(StringComparer.Ordinal)
         {
             // Common read/edit/write tool field name for the same single target file.
-            ["file_path"] = "path"
+            ["file_path"] = "path",
+            // The reference MCP file server's name for the same count of last lines.
+            ["tail"] = "tail_lines"
         };
     internal static readonly IReadOnlyDictionary<string, string> EditArgumentAliases =
         new Dictionary<string, string>(StringComparer.Ordinal)
@@ -194,8 +198,8 @@ internal static class FileTools
 
     internal static readonly HarnessToolDefinition ReadToolDefinition = new(
         ReadName,
-        "Inspect UTF-8 text or hex/base64 bytes before edits. Lines 1-based; binary byte offsets only. Returns " +
-        "whole-file SHA-256; continue with start_byte=next_byte.",
+        "Inspect UTF-8 text or hex/base64 bytes before edits. Lines are 1-based. Returns whole-file SHA-256; " +
+        "has_more continues at next_line or next_byte.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -225,11 +229,24 @@ internal static class FileTools
                     minimum = 1,
                     description = "Inclusive last line number, not a count."
                 },
+                tail_lines = new
+                {
+                    type = "integer",
+                    minimum = 1,
+                    description = "Read this many last lines, e.g. of a log."
+                },
+                max_bytes = new
+                {
+                    type = "integer",
+                    minimum = MinReadContentBytes,
+                    maximum = MaxReadContentBytes,
+                    description = "Return at most this many bytes, in whole lines."
+                },
                 start_byte = new
                 {
                     type = "integer",
                     minimum = 0,
-                    description = "Continue a truncated read at next_byte. Excludes start_line/end_line."
+                    description = "Continue at next_byte. Excludes line selectors."
                 },
                 line_numbers = new
                 {
@@ -371,8 +388,9 @@ internal static class FileTools
                 error = "file_read argument 'encoding' must be utf8, hex, or base64.";
                 return false;
             }
-            if (encoding != "utf8" && (document.RootElement.TryGetProperty("start_line", out _)
-                                        || document.RootElement.TryGetProperty("end_line", out _)))
+            var lineSelector = new[] { "start_line", "end_line", "tail_lines" }
+                .FirstOrDefault(name => document.RootElement.TryGetProperty(name, out _));
+            if (encoding != "utf8" && lineSelector is not null)
             {
                 error = "file_read binary encodings cannot be combined with line selectors; use start_byte.";
                 return false;
@@ -388,11 +406,10 @@ internal static class FileTools
                     error = "file_read argument 'start_byte' must be a nonnegative integer.";
                     return false;
                 }
-                if (document.RootElement.TryGetProperty("start_line", out _)
-                    || document.RootElement.TryGetProperty("end_line", out _))
+                if (lineSelector is not null)
                 {
-                    error = "file_read argument 'start_byte' cannot be combined with 'start_line' or 'end_line'. " +
-                            "Select lines with start_line/end_line, or continue a truncated read with start_byte=next_byte.";
+                    error = $"file_read argument 'start_byte' cannot be combined with '{lineSelector}'. Select lines " +
+                            "with start_line/end_line or tail_lines, or continue an earlier read with start_byte=next_byte.";
                     return false;
                 }
                 startByte = parsedStartByte;
@@ -421,6 +438,24 @@ internal static class FileTools
                 return false;
             }
 
+            int? tailLines = null;
+            if (document.RootElement.TryGetProperty("tail_lines", out _))
+            {
+                if (lineSelector != "tail_lines")
+                {
+                    error = "file_read argument 'tail_lines' counts from the end of the file and cannot be combined " +
+                            "with 'start_line' or 'end_line'.";
+                    return false;
+                }
+                var count = 0;
+                if (!TryOptionalPositiveInt(document.RootElement, ReadName, "tail_lines", ref count, out error))
+                    return false;
+                tailLines = count;
+            }
+            if (!TryOptionalBoundedInt(document.RootElement, ReadName, "max_bytes", MinReadContentBytes,
+                    MaxReadContentBytes, MaxReadContentBytes, out var maxBytes, out error))
+                return false;
+
             if (!TryOptionalBool(document.RootElement, ReadName, "line_numbers", false, out var lineNumbers, out error))
                 return false;
             if (lineNumbers && (encoding != "utf8" || startByte is not null))
@@ -430,7 +465,8 @@ internal static class FileTools
                 return false;
             }
 
-            arguments = new ReadFileArguments(path!, startLine, endLine, startByte, encoding, lineNumbers);
+            arguments = new ReadFileArguments(
+                path!, startLine, endLine, startByte, encoding, lineNumbers, tailLines, maxBytes);
             return true;
         }
     }
@@ -663,7 +699,10 @@ internal static class FileTools
     {
         var mappedPath = WorkspacePathNormalization.Normalize(arguments.Path, workspace, out var pathNote);
         if (pathNote is not null)
-            return List(arguments with { Path = mappedPath }, workspace, cancellationToken) with { Note = pathNote };
+        {
+            var mapped = List(arguments with { Path = mappedPath }, workspace, cancellationToken);
+            return mapped with { Note = mapped.Note is null ? pathNote : $"{pathNote} {mapped.Note}" };
+        }
         if (!TryResolveDiscoveryPath(
                 arguments.Path, workspace, requireDirectory: true,
                 out var fullPath, out var code, out var message))
@@ -676,7 +715,7 @@ internal static class FileTools
             var truncated = false;
             foreach (var entry in EnumerateWorkspaceEntries(
                          fullPath!, workspace, arguments.Recursive,
-                         arguments.IncludeHidden, state, cancellationToken))
+                         arguments.IncludeHidden, state, cancellationToken, skipRuntimeContents: true))
             {
                 if (!MatchesGlob(arguments.Glob, entry.MatchRelativePath)) continue;
                 if (entries.Count == arguments.Limit)
@@ -684,13 +723,13 @@ internal static class FileTools
                     truncated = true;
                     break;
                 }
-                entries.Add(new ListFileEntry(entry.WorkspaceRelativePath, entry.Type));
+                entries.Add(new ListFileEntry(entry.WorkspaceRelativePath, entry.Type, entry.Bytes));
             }
             truncated |= state.LimitReached;
             return new ListFileResult(
                 "success", truncated ? "truncated" : "ok", arguments.Path,
                 entries, truncated, arguments.Limit, state.VisitedEntries,
-                state.SkippedEntries, null);
+                state.SkippedEntries, null, RuntimeContentsNote(state.ClosedDirectories));
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -698,6 +737,16 @@ internal static class FileTools
             return ListError(arguments, "list_failed", Bound(exception.Message));
         }
     }
+
+    // Harness's own state at the root of an agent workspace or worktree, and git's anywhere: thousands of entries that
+    // would fill a recursive listing before it reaches the files somebody looks for.
+    private static readonly GitIgnoreRules RuntimeDirectories =
+        GitIgnoreRules.Parse(string.Join('\n', [".git/", .. GitEngine.ExcludedRuntimePatterns]), "");
+
+    // Names no directory: a read deny rule may hide where they are.
+    internal static string? RuntimeContentsNote(int directories) => directories == 0 ? null
+        : $"The contents of {directories} .git or Harness runtime {(directories == 1 ? "directory" : "directories")} are " +
+          "left out; list one by its own path.";
 
     internal static async Task<SearchFileResult> SearchAsync(
         SearchFileArguments arguments,
@@ -738,7 +787,9 @@ internal static class FileTools
             long scannedBytes = 0;
             var scannedFiles = 0;
             var skippedFiles = 0;
-            var truncated = false;
+            // Which bound ended the search, for the warning; null while none has.
+            string? stopped = null;
+            var bytesBound = $"after {MaxSearchAggregateBytes / 1_024 / 1_024} MiB of file text";
             var recursive = Directory.Exists(fullPath);
             foreach (var entry in EnumerateWorkspaceEntries(
                          fullPath!, workspace, recursive,
@@ -751,7 +802,7 @@ internal static class FileTools
                     continue;
                 if (scannedFiles == MaxSearchFiles)
                 {
-                    truncated = true;
+                    stopped = $"after {MaxSearchFiles} files";
                     break;
                 }
 
@@ -767,7 +818,7 @@ internal static class FileTools
                     }
                     if (scannedBytes + length > MaxSearchAggregateBytes)
                     {
-                        truncated = true;
+                        stopped = bytesBound;
                         break;
                     }
                     scannedFiles++;
@@ -789,7 +840,7 @@ internal static class FileTools
                     }
                     if (scannedBytes > MaxSearchAggregateBytes)
                     {
-                        truncated = true;
+                        stopped = bytesBound;
                         break;
                     }
                     // Lines end at LF, as file_read numbers them; a CR before it is left out, and one elsewhere
@@ -825,14 +876,14 @@ internal static class FileTools
                         if (matchIndex < 0) continue;
                         if (matches.Count == arguments.Limit)
                         {
-                            truncated = true;
+                            stopped = $"at its limit of {arguments.Limit} matching lines";
                             break;
                         }
                         matches.Add(new SearchFileMatch(
                             entry.WorkspaceRelativePath, lineNumber,
                             SearchLine(line.ToString(), matchIndex)));
                     }
-                    if (truncated) break;
+                    if (stopped is not null) break;
                 }
                 catch (DecoderFallbackException)
                 {
@@ -854,16 +905,17 @@ internal static class FileTools
                 // an exceptional path. Do not let that bypass scan truncation.
                 if (scannedBytes > MaxSearchAggregateBytes)
                 {
-                    truncated = true;
+                    stopped = bytesBound;
                     break;
                 }
             }
-            truncated |= state.LimitReached;
+            if (state.LimitReached) stopped ??= $"after {state.MaximumEntries} directory entries";
+            var truncated = stopped is not null;
             skippedFiles += state.SkippedEntries;
             var warnings = new List<string>(2);
             if (truncated)
-                warnings.Add("Search was incomplete because a scan or result bound was reached. " +
-                             "Narrow path, glob, or query and retry before treating omitted matches as absent.");
+                warnings.Add($"Search stopped {stopped}. Narrow path, glob, or query and retry before treating " +
+                             "omitted matches as absent.");
             if (state.UnappliedIgnoreFiles > 0)
                 warnings.Add($"{state.UnappliedIgnoreFiles} .gitignore file(s) could not be read or exceeded the " +
                              "size bound and were not applied, so ignored paths may appear.");
@@ -917,23 +969,28 @@ internal static class FileTools
                 arguments, workspace, cancellationToken, beforeMetadata);
             var bytes = snapshot.ContentWindow;
             var metadata = snapshot.Metadata;
+            var limit = ReadLimit(arguments);
+            // A read that ends at the caller's own max_bytes is complete as asked: it says where to continue, and
+            // is neither called truncated nor marked with the integrity sentinel.
+            var asked = limit == arguments.MaxBytes && limit < MaxReadContentBytes;
             if (arguments.Encoding != "utf8")
             {
                 var start = arguments.StartByte ?? 0;
                 if (start > metadata.SizeBytes)
                     return ReadError(arguments, "invalid_byte_offset",
                         $"file_read argument 'start_byte' exceeds the {metadata.SizeBytes}-byte file size.", metadata);
-                var length = Math.Min(bytes.Length, BinaryReadLimit(arguments.Encoding));
+                var length = Math.Min(bytes.Length, limit);
                 var end = start + length;
                 var more = end < metadata.SizeBytes;
+                var cut = more && !asked;
                 var encoded = arguments.Encoding == "hex"
                     ? Convert.ToHexString(bytes.AsSpan(0, length)).ToLowerInvariant()
                     : Convert.ToBase64String(bytes, 0, length);
                 return new ReadFileResult(
-                    "success", more ? "truncated" : "ok", arguments.Path, encoded,
+                    "success", cut ? "truncated" : "ok", arguments.Path, encoded,
                     null, null, null, null, more, null, metadata, null,
-                    ContentTruncated: more,
-                    Warning: more ? $"Encoded content was truncated; continue at raw byte {end}." : null,
+                    ContentTruncated: cut,
+                    Warning: cut ? $"Encoded content was truncated; continue at raw byte {end}." : null,
                     RequestedStartByte: arguments.StartByte, ReturnedStartByte: start,
                     ReturnedEndByte: end, NextByte: more ? end : null, Encoding: arguments.Encoding);
             }
@@ -947,15 +1004,16 @@ internal static class FileTools
                     return ReadError(arguments, "invalid_byte_offset",
                         "file_read argument 'start_byte' must be at a UTF-8 code-point boundary.", metadata);
 
-                var byteModeContentBytes = Utf8PrefixLength(bytes, 0, MaxReadContentBytes);
+                var byteModeContentBytes = Utf8PrefixLength(bytes, 0, limit);
                 var byteModeEnd = requestedStartByte + byteModeContentBytes;
                 var hasMore = byteModeEnd < metadata.SizeBytes;
+                var cut = hasMore && !asked;
                 var byteModeContent = StrictUtf8.GetString(bytes, 0, byteModeContentBytes);
                 return new ReadFileResult(
-                    "success", hasMore ? "truncated" : "ok", arguments.Path, byteModeContent,
+                    "success", cut ? "truncated" : "ok", arguments.Path, byteModeContent,
                     null, null,
-                    null, null, hasMore, null, metadata, null, hasMore,
-                    hasMore
+                    null, null, hasMore, null, metadata, null, cut,
+                    cut
                         ? $"Content was truncated to the {MaxReadContentBytes}-byte maximum without splitting UTF-8; continue at byte {byteModeEnd}."
                         : null,
                     arguments.StartByte, requestedStartByte, byteModeEnd,
@@ -980,6 +1038,37 @@ internal static class FileTools
                     LineNumbers: arguments.LineNumbers);
             }
 
+            var windowStart = checked((int)snapshot.ContentStartByte);
+            string? tailWarning = null;
+            if (arguments.TailLines is int tailLines)
+            {
+                var (offset, fitting) = TailStart(bytes, tailLines, limit, metadata.TotalLines, arguments.LineNumbers);
+                if (fitting == 0)
+                {
+                    // The last line is longer than the limit. Its end is what a tail is read for.
+                    offset = bytes.Length - limit
+                        + (arguments.LineNumbers ? LineNumberPrefixBytes(metadata.TotalLines) : 0);
+                    while (IsUtf8Continuation(bytes[offset])) offset++;
+                    var lineEnd = StrictUtf8.GetString(bytes, offset, bytes.Length - offset);
+                    return new ReadFileResult(
+                        "success", asked ? "ok" : "truncated", arguments.Path,
+                        arguments.LineNumbers ? NumberLines(lineEnd, metadata.TotalLines) : lineEnd,
+                        null, null, metadata.TotalLines, metadata.TotalLines, false, null, metadata, null,
+                        Warning: $"Line {metadata.TotalLines} is longer than {limit} bytes; this is its end, from byte " +
+                                 $"{windowStart + offset}.",
+                        ReturnedStartByte: windowStart + offset,
+                        ReturnedEndByte: checked((int)metadata.SizeBytes),
+                        LineNumbers: arguments.LineNumbers);
+                }
+                var firstLine = metadata.TotalLines - fitting + 1;
+                if (fitting < Math.Min(tailLines, metadata.TotalLines))
+                    tailWarning = $"Only the last {fitting} lines fit {limit} bytes; read the earlier ones with " +
+                                  $"start_line={Math.Max(1, metadata.TotalLines - tailLines + 1)}, end_line={firstLine - 1}.";
+                arguments = arguments with { StartLine = firstLine };
+                bytes = bytes[offset..];
+                windowStart += offset;
+            }
+
             var lastRequested = arguments.EndLine is int requestedEnd
                 ? Math.Min(requestedEnd, metadata.TotalLines)
                 : metadata.TotalLines;
@@ -988,25 +1077,25 @@ internal static class FileTools
             var contentBytes = 0;
             // line_numbers prefixes count toward the same returned-content bound.
             var prefixBytes = 0;
-            for (var index = 0; index < bytes.Length && index < MaxReadContentBytes; index++)
+            for (var index = 0; index < bytes.Length && index < limit; index++)
             {
                 if (bytes[index] != (byte)'\n') continue;
                 var linePrefix = arguments.LineNumbers ? LineNumberPrefixBytes(arguments.StartLine + completedLines) : 0;
-                if (index + 1 + prefixBytes + linePrefix > MaxReadContentBytes) break;
+                if (index + 1 + prefixBytes + linePrefix > limit) break;
                 prefixBytes += linePrefix;
                 completedLines++;
                 contentBytes = index + 1;
                 if (completedLines == requestedLineCount) break;
             }
 
-            var startByte = checked((int)snapshot.ContentStartByte);
-            var windowReachedEnd = snapshot.ContentStartByte + bytes.Length >= metadata.SizeBytes;
+            var startByte = windowStart;
+            var windowReachedEnd = (long)windowStart + bytes.Length >= metadata.SizeBytes;
             if (completedLines < requestedLineCount
                 && windowReachedEnd
                 && contentBytes < bytes.Length
                 && bytes.Length + prefixBytes
                    + (arguments.LineNumbers ? LineNumberPrefixBytes(arguments.StartLine + completedLines) : 0)
-                   <= MaxReadContentBytes)
+                   <= limit)
             {
                 completedLines++;
                 contentBytes = bytes.Length;
@@ -1014,17 +1103,19 @@ internal static class FileTools
             if (completedLines == 0)
             {
                 var numberBytes = arguments.LineNumbers ? LineNumberPrefixBytes(arguments.StartLine) : 0;
-                var partialBytes = Utf8PrefixLength(bytes, 0, MaxReadContentBytes - numberBytes);
+                var partialBytes = Utf8PrefixLength(bytes, 0, limit - numberBytes);
                 var partialContent = StrictUtf8.GetString(bytes, 0, partialBytes);
                 return new ReadFileResult(
-                    "success", "truncated", arguments.Path,
+                    "success", asked ? "ok" : "truncated", arguments.Path,
                     arguments.LineNumbers ? NumberLines(partialContent, arguments.StartLine) : partialContent,
                     arguments.StartLine, arguments.EndLine,
                     arguments.StartLine, arguments.StartLine, true,
                     null,
-                    metadata, null, true,
-                    $"Content was truncated to the {MaxReadContentBytes}-byte maximum without splitting UTF-8. "
-                    + $"Line {arguments.StartLine} itself exceeds that maximum; continue at byte {startByte + partialBytes}.",
+                    metadata, null, !asked,
+                    asked
+                        ? $"Line {arguments.StartLine} is longer than {limit} bytes; this is its start, continue at byte {startByte + partialBytes}."
+                        : $"Content was truncated to the {MaxReadContentBytes}-byte maximum without splitting UTF-8. "
+                          + $"Line {arguments.StartLine} itself exceeds that maximum; continue at byte {startByte + partialBytes}.",
                     null, startByte, startByte + partialBytes, startByte + partialBytes,
                     LineNumbers: arguments.LineNumbers);
             }
@@ -1033,8 +1124,8 @@ internal static class FileTools
             var content = StrictUtf8.GetString(bytes, 0, contentBytes);
             if (arguments.LineNumbers) content = NumberLines(content, arguments.StartLine);
             var nextLine = returnedEnd < metadata.TotalLines ? returnedEnd + 1 : (int?)null;
-            var contentTruncated = completedLines < requestedLineCount;
-            var rangeClamped = arguments.EndLine is int explicitEnd
+            var contentTruncated = completedLines < requestedLineCount && !asked;
+            var rangeClamped = nextLine is null && arguments.EndLine is int explicitEnd
                 && explicitEnd > metadata.TotalLines;
             var endByte = startByte + contentBytes;
             return new ReadFileResult(
@@ -1047,7 +1138,7 @@ internal static class FileTools
                     ? $"Content was truncated to the {MaxReadContentBytes}-byte maximum without splitting UTF-8; continue at line {nextLine}."
                     : rangeClamped
                         ? $"Requested end_line {arguments.EndLine} exceeds the file's {metadata.TotalLines} lines; returned through line {returnedEnd}."
-                        : null,
+                        : tailWarning,
                 null, startByte, endByte, contentTruncated ? endByte : null,
                 LineNumbers: arguments.LineNumbers);
         }
@@ -1675,6 +1766,23 @@ internal static class FileTools
         });
     }
 
+    // Where the last lines that fit start in the window at the end of the file, and how many they are. The window has
+    // one byte more than the limit unless it is the whole file, so a line that starts before it never fits.
+    private static (int Offset, int Lines) TailStart(byte[] window, int requested, int limit, int lastLine, bool numbered)
+    {
+        int offset = window.Length, lines = 0, prefixBytes = 0;
+        while (lines < requested && offset > 0)
+        {
+            // The byte before the offset is this line's own newline, or its last character at the end of the file.
+            var start = window.AsSpan(0, offset - 1).LastIndexOf((byte)'\n') + 1;
+            if (numbered) prefixBytes += LineNumberPrefixBytes(lastLine - lines);
+            if (window.Length - start + prefixBytes > limit) break;
+            offset = start;
+            lines++;
+        }
+        return (offset, lines);
+    }
+
     // line_numbers format: the 1-based decimal line number, one TAB, then the line unchanged.
     private static int LineNumberPrefixBytes(int line) =>
         line.ToString(System.Globalization.CultureInfo.InvariantCulture).Length + 1;
@@ -1857,7 +1965,8 @@ internal static class FileTools
         entries = result.Entries.Select(entry => new
         {
             path = entry.Path,
-            type = entry.Type
+            type = entry.Type,
+            bytes = entry.Bytes
         }),
         truncated = result.Truncated,
         limit = result.Limit,
@@ -1956,17 +2065,17 @@ internal static class FileTools
                 fullPath = null;
                 return false;
             }
-            if (requireDirectory && !Directory.Exists(fullPath))
-            {
-                code = "not_directory";
-                message = "Path identifies a file, not a directory; use file_read to read it.";
-                fullPath = null;
-                return false;
-            }
             if (HasReparsePoint(fullPath!, workspace))
             {
                 code = "invalid_path";
                 message = "Path contains a symbolic link or reparse point.";
+                fullPath = null;
+                return false;
+            }
+            if (requireDirectory && !Directory.Exists(fullPath))
+            {
+                code = "not_directory";
+                message = "Path identifies a file, not a directory; use file_read to read it.";
                 fullPath = null;
                 return false;
             }
@@ -1990,7 +2099,8 @@ internal static class FileTools
         CancellationToken cancellationToken,
         bool includeRootFile = false,
         bool breadthFirst = false,
-        bool respectIgnores = false)
+        bool respectIgnores = false,
+        bool skipRuntimeContents = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var workspaceRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspace));
@@ -2025,7 +2135,10 @@ internal static class FileTools
 
             yield return entry;
 
-            if (recursive && entry.Type == "directory")
+            if (!recursive || entry.Type != "directory") continue;
+            if (skipRuntimeContents && RuntimeDirectories.Decide(entry.WorkspaceRelativePath, isDirectory: true) == true)
+                state.ClosedDirectories++;
+            else
                 AddChildren(entry.WorkspaceRelativePath, entry.MatchRelativePath, scope);
         }
 
@@ -2046,9 +2159,12 @@ internal static class FileTools
                     // Failed attribute reads also consume work; queued entries share this budget.
                     if (!state.TryReserveEntry()) break;
                     FileAttributes attributes;
+                    long? length;
                     try
                     {
                         attributes = child.Attributes;
+                        length = (attributes & (FileAttributes.ReparsePoint | FileAttributes.Directory)) == 0
+                            ? ((FileInfo)child).Length : null;
                     }
                     catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                     {
@@ -2067,7 +2183,7 @@ internal static class FileTools
                         ? child.Name
                         : $"{matchRelativeDirectory}/{child.Name}";
                     entries.Add(new WorkspaceEntry(
-                        workspaceRelative, matchRelative, child.Name, type));
+                        workspaceRelative, matchRelative, child.Name, type, length));
                 }
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -2257,6 +2373,14 @@ internal static class FileTools
         try
         {
             var candidate = fullPath!;
+            // First, so that a link gets the same reason whatever it points to.
+            if (HasReparsePoint(candidate, workspace))
+            {
+                code = "invalid_path";
+                message = "Path contains a symbolic link or reparse point.";
+                fullPath = null;
+                return false;
+            }
             if (Directory.Exists(candidate))
             {
                 code = "not_file";
@@ -2267,13 +2391,6 @@ internal static class FileTools
             {
                 code = "not_found";
                 message = "File does not exist.";
-                return false;
-            }
-            if (HasReparsePoint(candidate, workspace))
-            {
-                code = "invalid_path";
-                message = "Path contains a symbolic link or reparse point.";
-                fullPath = null;
                 return false;
             }
             fullPath = candidate;
@@ -2299,17 +2416,17 @@ internal static class FileTools
             return false;
         try
         {
-            if (Directory.Exists(fullPath))
-            {
-                code = "not_file";
-                message = "Path identifies a directory, not a file.";
-                fullPath = null;
-                return false;
-            }
             if (HasReparsePoint(fullPath!, workspace))
             {
                 code = "invalid_path";
                 message = "Path contains a symbolic link or reparse point.";
+                fullPath = null;
+                return false;
+            }
+            if (Directory.Exists(fullPath))
+            {
+                code = "not_file";
+                message = "Path identifies a directory, not a file.";
                 fullPath = null;
                 return false;
             }
@@ -2433,7 +2550,7 @@ internal static class FileTools
 
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         var binary = arguments.Encoding != "utf8";
-        var maximumContent = binary ? BinaryReadLimit(arguments.Encoding) : MaxReadContentBytes;
+        var maximumContent = ReadLimit(arguments);
         var decoder = binary ? null : StrictUtf8.GetDecoder();
         var buffer = new byte[81_920];
         // A decoder can carry a partial code point into the next full byte chunk.
@@ -2444,8 +2561,9 @@ internal static class FileTools
         byte lastByte = 0;
         var prefix = new byte[3];
         var prefixLength = 0;
-        long? contentStart = arguments.StartByte
-            ?? (binary || arguments.StartLine == 1 ? 0 : null);
+        long? contentStart = arguments.TailLines is not null
+            ? Math.Max(0, expectedLength - (maximumContent + 1))
+            : arguments.StartByte ?? (binary || arguments.StartLine == 1 ? 0 : null);
 
         while (totalBytes < expectedLength)
         {
@@ -2463,8 +2581,7 @@ internal static class FileTools
                 if (prefixLength < prefix.Length) prefix[prefixLength++] = value;
                 if (value != (byte)'\n') continue;
                 newlineCount = checked(newlineCount + 1);
-                if (arguments.StartByte is null
-                    && newlineCount + 1 == arguments.StartLine)
+                if (contentStart is null && newlineCount + 1 == arguments.StartLine)
                     contentStart = totalBytes + index + 1;
             }
             lastByte = buffer[read - 1];
@@ -2507,8 +2624,13 @@ internal static class FileTools
         return new(metadata, contentStart ?? expectedLength, content.ToArray());
     }
 
-    private static int BinaryReadLimit(string encoding) => encoding == "hex"
-        ? MaxReadContentBytes / 2 : MaxReadContentBytes / 4 * 3;
+    // File bytes that one read returns; hex and base64 text is longer than the bytes it stands for.
+    private static int ReadLimit(ReadFileArguments arguments) => Math.Min(arguments.MaxBytes, arguments.Encoding switch
+    {
+        "hex" => MaxReadContentBytes / 2,
+        "base64" => MaxReadContentBytes / 4 * 3,
+        _ => MaxReadContentBytes
+    });
 
     private const int MaxEditHintSourceCharacters = 1_048_576;
     private const int MaxEditHintPrefixCharacters = 2_000;
@@ -2945,7 +3067,9 @@ internal static class FileTools
         int? EndLine,
         int? StartByte = null,
         string Encoding = "utf8",
-        bool LineNumbers = false);
+        bool LineNumbers = false,
+        int? TailLines = null,
+        int MaxBytes = MaxReadContentBytes);
     // EditsArray records the call form, which names a failing edit (edits[i]) in results.
     internal sealed record EditFileArguments(
         string Path,
@@ -3034,7 +3158,8 @@ internal static class FileTools
         long? OldBytes = null,
         string? Note = null,
         UnifiedDiff.Result? Diff = null);
-    internal sealed record ListFileEntry(string Path, string Type);
+    // Bytes: of a file; null for anything else.
+    internal sealed record ListFileEntry(string Path, string Type, long? Bytes = null);
     internal sealed record ListFileResult(
         string Outcome,
         string Code,
@@ -3071,7 +3196,8 @@ internal static class FileTools
         string WorkspaceRelativePath,
         string MatchRelativePath,
         string Name,
-        string Type);
+        string Type,
+        long? Bytes = null);
     internal sealed class WorkspaceScanState
     {
         internal WorkspaceScanState(int maximumEntries = MaxVisitedEntries)
@@ -3084,6 +3210,8 @@ internal static class FileTools
         internal int EnumeratedEntries { get; private set; }
         internal int VisitedEntries { get; set; }
         internal int SkippedEntries { get; set; }
+        // Directories whose contents were left out because they are git's or Harness's own.
+        internal int ClosedDirectories { get; set; }
         internal bool LimitReached { get; set; }
         // Entries left out by .gitignore rules (and .git directories) when they are honoured.
         internal int IgnoredEntries { get; set; }

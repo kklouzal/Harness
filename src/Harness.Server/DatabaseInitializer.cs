@@ -1180,11 +1180,13 @@ internal sealed class DatabaseInitializer(
             content_sha256 bytea NOT NULL CHECK(octet_length(content_sha256)=32),
             UNIQUE(message_id,start_offset)
         );
+        -- messages.delivered_inputs: DeliveredInput.SchemaSql.
         CREATE OR REPLACE FUNCTION invalidate_edited_goal_ledger_evidence()
         RETURNS trigger LANGUAGE plpgsql AS $$
         DECLARE
             origin text := current_setting('harness.input_origin',true);
             receipt text := current_setting('harness.input_receipt',true);
+            latest integer;
         BEGIN
             NEW.goal_ledger_changed_at=goal_ledger_evidence_timestamp(
                 NEW.owner_user_id,NEW.conversation_id,clock_timestamp());
@@ -1195,7 +1197,17 @@ internal sealed class DatabaseInitializer(
                 INSERT INTO conversation_input_appends(message_id,origin,receipt,start_offset,end_offset,content_sha256)
                 VALUES(NEW.id,origin,receipt,char_length(OLD.content),char_length(NEW.content),
                     sha256(convert_to(substring(NEW.content FROM char_length(OLD.content)+1),'UTF8')));
+                IF NEW.run_sequence=0 THEN
+                    latest := GREATEST(
+                        COALESCE((SELECT max(stored.run_sequence) FROM messages stored WHERE stored.run_id=NEW.run_id),0),
+                        COALESCE((SELECT max(stored.run_sequence) FROM tool_executions stored WHERE stored.run_id=NEW.run_id),0));
+                    IF latest>0 OR EXISTS (SELECT 1 FROM runs run WHERE run.id=NEW.run_id AND run.status='running') THEN
+                        NEW.delivered_inputs := COALESCE(OLD.delivered_inputs,'[]'::jsonb) || jsonb_build_array(jsonb_build_array(
+                            latest,char_length(OLD.content),char_length(NEW.content),origin='user_steering'));
+                    END IF;
+                END IF;
             ELSE
+                NEW.delivered_inputs := NULL;
                 DELETE FROM conversation_input_appends WHERE message_id=NEW.id;
                 UPDATE execution_scopes
                 SET evidence_epoch=evidence_epoch+1,provider_continuation_id=NULL,
@@ -3442,7 +3454,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 60;
+    internal const int SchemaVersion = 62;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3854,6 +3866,12 @@ internal sealed class DatabaseInitializer(
         // Schema 59: the task ledger of a coding conversation (TaskLedgerStore.SchemaSql), after schema 58's step.
         await using (var taskLedger = new NpgsqlCommand(TaskLedgerStore.SchemaSql, connection, transaction))
             await taskLedger.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 61: a coding conversation that began as a chat (ProjectFromConversation.SchemaSql), after schema 60's step.
+        await using (var movedChats = new NpgsqlCommand(ProjectFromConversation.SchemaSql, connection, transaction))
+            await movedChats.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 62: where in its run each later input was sent (DeliveredInput.SchemaSql), after schema 61's step.
+        await using (var deliveredInputs = new NpgsqlCommand(DeliveredInput.SchemaSql, connection, transaction))
+            await deliveredInputs.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);

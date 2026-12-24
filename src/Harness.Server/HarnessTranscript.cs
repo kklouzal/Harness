@@ -458,6 +458,9 @@ internal sealed record HarnessMessage
     internal string? ReasoningContent { get; private init; }
     internal HarnessReasoningReference? ReasoningSource { get; private init; }
     internal Guid? SourceMessageId { get; private init; }
+    // Set on a rebuilt message that was delivered during its run. Like the live one it has no SourceMessageId, so
+    // nothing that belongs to the run's input message (status, instructions, skills) is placed at it.
+    internal DeliveredInputSource? Delivery { get; private init; }
     internal SkillGuidanceReference? Skill { get; private init; }
     internal bool OptionalSkill { get; private init; }
     internal DateTimeOffset? GuidanceCreatedAt { get; private init; }
@@ -489,10 +492,10 @@ internal sealed record HarnessMessage
         new(HarnessMessageKind.SkillGuidance, RequireContent(content), null, []) { Skill = skill, OptionalSkill = optional, GuidanceCreatedAt = skill?.CreatedAt };
 
     internal HarnessMessage WithSource(Guid id) =>
-        new(Kind, Content, ToolCallId, ToolCalls) { SourceMessageId = id, ReasoningContent = ReasoningContent, ReasoningSource = ReasoningSource, Image = Image, Video = Video, Audio = Audio, Skill = Skill, OptionalSkill = OptionalSkill, SystemRole = SystemRole, GuidanceCreatedAt = GuidanceCreatedAt, RuntimeStatusFrame = RuntimeStatusFrame };
+        new(Kind, Content, ToolCallId, ToolCalls) { SourceMessageId = id, ReasoningContent = ReasoningContent, ReasoningSource = ReasoningSource, Image = Image, Video = Video, Audio = Audio, Skill = Skill, OptionalSkill = OptionalSkill, SystemRole = SystemRole, GuidanceCreatedAt = GuidanceCreatedAt, RuntimeStatusFrame = RuntimeStatusFrame, Delivery = Delivery };
 
     internal HarnessMessage WithContent(string content) =>
-        new(Kind, RequireContent(content), ToolCallId, ToolCalls) { SourceMessageId = SourceMessageId, ReasoningContent = ReasoningContent, ReasoningSource = ReasoningSource, Image = Image, Video = Video, Audio = Audio, Skill = Skill, OptionalSkill = OptionalSkill, SystemRole = SystemRole, GuidanceCreatedAt = GuidanceCreatedAt, RuntimeStatusFrame = RuntimeStatusFrame };
+        new(Kind, RequireContent(content), ToolCallId, ToolCalls) { SourceMessageId = SourceMessageId, ReasoningContent = ReasoningContent, ReasoningSource = ReasoningSource, Image = Image, Video = Video, Audio = Audio, Skill = Skill, OptionalSkill = OptionalSkill, SystemRole = SystemRole, GuidanceCreatedAt = GuidanceCreatedAt, RuntimeStatusFrame = RuntimeStatusFrame, Delivery = Delivery };
 
     internal HarnessMessage WithoutReasoning() => this with { ReasoningContent = null };
     internal HarnessMessage WithoutMedia() => this with { Image = null, Video = null, Audio = null };
@@ -519,6 +522,9 @@ internal sealed record HarnessMessage
 
     internal static HarnessMessage User(string content) =>
         new(HarnessMessageKind.User, RequireContent(content), null, []);
+
+    internal static HarnessMessage Delivered(DeliveredInputSource source) =>
+        new(HarnessMessageKind.User, RequireContent(source.Text), null, []) { Delivery = source };
 
     internal static HarnessMessage Assistant(
         string? content,
@@ -619,20 +625,32 @@ internal sealed record HarnessDurableMessage(
     // metadata keeps grouping exact; ConversationCompactionProjection.Apply never returns it.
     internal bool PayloadOmitted { get; init; }
 
+    // The parts of Content that were delivered during the run, in order. Content is always the whole stored text.
+    internal IReadOnlyList<DeliveredInput> Delivered { get; init; } = [];
+
+    // The message as the run's first request carried it.
+    internal string InitialContent => DeliveredInput.Without(Content, Delivered);
+
+    internal string DeliveredText(DeliveredInput part) => Content[part.Start..part.End].TrimStart('\n');
+
     // Shared by foreground context, context estimates and conversation compaction.
     // omittedColumn names the loader's CompactedHistoryPayload flag column.
-    internal static HarnessDurableMessage Read(DbDataReader reader, int? omittedColumn = null) =>
-        omittedColumn is int column && reader.GetBoolean(column)
-            ? new(reader.GetGuid(0),
+    internal static HarnessDurableMessage Read(DbDataReader reader, int? omittedColumn = null)
+    {
+        if (omittedColumn is int column && reader.GetBoolean(column))
+            return new(reader.GetGuid(0),
                 reader.IsDBNull(1) ? null : reader.GetGuid(1),
                 reader.IsDBNull(2) ? null : reader.GetInt32(2),
                 reader.GetString(3), "", reader.GetDateTime(5))
-            { PayloadOmitted = true }
-            : new(reader.GetGuid(0),
-                reader.IsDBNull(1) ? null : reader.GetGuid(1),
-                reader.IsDBNull(2) ? null : reader.GetInt32(2),
-                reader.GetString(3), reader.GetString(4), reader.GetDateTime(5),
-                reader.IsDBNull(6) ? null : reader.GetString(6), HarnessReasoningReference.Read(reader, 7));
+            { PayloadOmitted = true };
+        var content = reader.GetString(4); // Once: each call decodes the whole text again.
+        return new(reader.GetGuid(0),
+            reader.IsDBNull(1) ? null : reader.GetGuid(1),
+            reader.IsDBNull(2) ? null : reader.GetInt32(2),
+            reader.GetString(3), content, reader.GetDateTime(5),
+            reader.IsDBNull(6) ? null : reader.GetString(6), HarnessReasoningReference.Read(reader, 7))
+        { Delivered = DeliveredInput.Read(reader.IsDBNull(8) ? null : reader.GetString(8), content) };
+    }
 }
 
 internal sealed record HarnessDurableToolExecution(
@@ -894,8 +912,11 @@ internal static class HarnessReasoningReplay
                 .ThenBy(message => message.RunSequence ?? 0)
                 .LastOrDefault();
         }
+        // What was delivered during the run is a user message after the work it followed.
+        var boundary = lastUser is null ? null : lastUser.Delivered.Select(part => (int?)part.AfterSequence)
+            .Append(lastUser.RunSequence).Max();
         bool InCurrentTurn(Guid? run, int? sequence) => lastUser?.RunId is { } current
-            && run == current && sequence > lastUser.RunSequence;
+            && run == current && sequence > boundary;
         return new(
             messages.Select(message => message.ReasoningContent is null && message.ReasoningSource is null
                 || policy == ProviderReasoningReplayPolicy.CurrentUserTurn && InCurrentTurn(message.RunId, message.RunSequence)
@@ -1051,8 +1072,12 @@ internal static class HarnessTranscript
                             null,
                             ordered);
                     }))
+                // A turn group is one entry at its first sequence, so what arrived during it follows it whole.
+                .Concat(messages.SelectMany(message => message.Delivered.Select(part =>
+                    new DurableEntry(part.AfterSequence, 2, message.Id, message, null, part))))
                 .OrderBy(entry => entry.RunSequence)
                 .ThenBy(entry => entry.TieBreak)
+                .ThenBy(entry => entry.Delivered?.Start)
                 .ThenBy(entry => entry.Id)
                 .ToArray();
             envelopes.Add(new DurableEnvelope(createdAt, 1, runId, entries));
@@ -1063,12 +1088,20 @@ internal static class HarnessTranscript
                      .ThenBy(envelope => envelope.Id)
                      .SelectMany(envelope => envelope.Entries))
         {
+            if (entry is { Message: { } input, Delivered: { } part })
+            {
+                var text = input.DeliveredText(part);
+                AddContextContentBytes(ref aggregateContentBytes, text, maximumContentBytes);
+                result.Add(HarnessMessage.Delivered(new(input.Id, part, text)));
+                continue;
+            }
             if (entry.Message is { } message)
             {
-                AddContextContentBytes(ref aggregateContentBytes, message.Content, maximumContentBytes);
+                var content = message.InitialContent;
+                AddContextContentBytes(ref aggregateContentBytes, content, maximumContentBytes);
                 if (message.ReasoningContent is { } reasoning)
                     AddContextContentBytes(ref aggregateContentBytes, reasoning, maximumContentBytes);
-                result.Add(HarnessMessage.FromStoredText(message.Role, message.Content, message.ReasoningContent)
+                result.Add(HarnessMessage.FromStoredText(message.Role, content, message.ReasoningContent)
                     .WithReasoningSource(message.ReasoningSource).WithSource(message.Id));
                 continue;
             }
@@ -1415,5 +1448,6 @@ internal static class HarnessTranscript
         int TieBreak,
         Guid Id,
         HarnessDurableMessage? Message,
-        IReadOnlyList<HarnessDurableToolExecution>? Tools);
+        IReadOnlyList<HarnessDurableToolExecution>? Tools,
+        DeliveredInput? Delivered = null);
 }

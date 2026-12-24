@@ -307,6 +307,10 @@ static void check_media_mode(void)
             "-f", "lavfi", "-i", "color=c=red:s=64x64", "-frames:v", "1", "output.png"), 0, NULL);
         expect_main("ffmpeg can compress in the media root", ARGS("--media-scratch", "--exec", job, "/usr/bin/ffmpeg", "-nostdin", "-v", "error", "-y",
             "-protocol_whitelist", "file", "-f", "png_pipe", "-i", "output.png", "-frames:v", "1", "-c:v", "libwebp", "-f", "webp", "output.webp"), 0, NULL);
+        expect_main("ffmpeg can write sound in the media root", ARGS("--media-scratch", "--exec", job, "/usr/bin/ffmpeg", "-nostdin", "-v", "error", "-y",
+            "-f", "lavfi", "-i", "sine=d=1", "-c:a", "libopus", "-f", "ogg", "sound.ogg"), 0, NULL);
+        expect_main("ffmpeg can decode Ogg sound in the media root", ARGS("--media-scratch", "--exec", job, "/usr/bin/ffmpeg", "-nostdin", "-v", "error", "-y",
+            "-protocol_whitelist", "file", "-f", "ogg", "-i", "sound.ogg", "-map", "0:a:0", "-ar", "48000", "-c:a", "pcm_s16le", "-f", "wav", "output.wav"), 0, NULL);
         FORMAT_PATH(command, sizeof(command), "%s/%s/secret", root, AGENT_B);
         // ffmpeg's own failure status, after it reported that the path could not be opened.
         expect_main("ffmpeg cannot be pointed outside", ARGS("--media-scratch", "--exec", job, "/usr/bin/ffmpeg", "-nostdin", "-v", "error",

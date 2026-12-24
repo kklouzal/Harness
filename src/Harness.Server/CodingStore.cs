@@ -678,9 +678,14 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         return project;
     }
 
-    internal async Task CompleteProjectAsync(Guid ownerUserId, Guid projectId, string mainCommit, CancellationToken cancellationToken)
+    /// <summary>
+    /// Marks a project ready once git is set up and, in the same transaction, moves the conversation it was created from
+    /// into it (<see cref="ProjectFromConversation.MoveAsync"/>): a refused move leaves the project unfinished, to be discarded.
+    /// </summary>
+    internal async Task CompleteProjectAsync(Guid ownerUserId, Guid projectId, string mainCommit, CancellationToken cancellationToken,
+        ProjectFromConversation.Conversation? moving = null, string? movedRoot = null)
     {
-        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        await using var ownerDb = await BeginAsync(ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE projects SET state = 'ready', main_commit = @main, updated_at = clock_timestamp(), revision = revision + 1
@@ -689,11 +694,14 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
             SELECT @id, task, clock_timestamp() + interval '1 hour'
             FROM unnest(ARRAY['pack','retention','reconcile','reclaim','measure']) task
             ON CONFLICT DO NOTHING;
-            """, connection);
+            """, connection, ownerDb.Transaction);
         command.Parameters.AddWithValue("id", projectId);
         command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("main", mainCommit);
         await command.ExecuteNonQueryAsync(cancellationToken);
+        if (moving is not null)
+            await ProjectFromConversation.MoveAsync(connection, ownerDb.Transaction, ownerUserId, projectId, moving, movedRoot, cancellationToken);
+        await ownerDb.CommitAsync(cancellationToken);
     }
 
     internal async Task SetStorageCompatibilityAsync(Guid ownerUserId, Guid projectId, Harness.Storage.GitCompatibilityReport report,

@@ -174,7 +174,7 @@ public sealed class ModelFacingContractTests
         Assert.Contains("require_sha256_match=true", FileTools.EditToolDefinition.Description);
         Assert.Contains("Ranked subset, not proof of absence", MemoryTools.SearchToolDefinition.Description);
         Assert.Contains("ranking not guaranteed", MemoryTools.EditToolDefinition.Description);
-        Assert.Contains("curated does not guarantee retention", MemoryTools.GetToolDefinition.Description);
+        Assert.Contains("the resulting page, if any", MemoryTools.GetToolDefinition.Description);
     }
 
     [Fact]

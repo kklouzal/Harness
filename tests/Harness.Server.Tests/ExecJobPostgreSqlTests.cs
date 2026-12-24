@@ -590,8 +590,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
             Assert.Equal(first, claim.Id);
             var payload = JsonSerializer.SerializeToElement(await wait.WaitAsync(TimeSpan.FromSeconds(10)));
             Assert.Equal("running", payload.GetProperty("status").GetString());
-            Assert.Equal("application_check_required", payload.GetProperty("scheduling").GetProperty("readiness").GetString());
-            Assert.Equal(JsonValueKind.Null, payload.GetProperty("scheduling").GetProperty("service_ready").ValueKind);
+            Assert.False(payload.TryGetProperty("scheduling", out _));
             var terminalWait = store.GetProviderPayloadAsync(fixture.UserId, fixture.ConversationId, first,
                 TestContext.Current.CancellationToken, TimeSpan.FromSeconds(10), 0);
             await store.CancelAsync(fixture.UserId, fixture.ConversationId, first, TestContext.Current.CancellationToken);
@@ -696,7 +695,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
     }
 
     [PostgreSqlFact]
-    public async Task JobReadsReportNoticeDispositionWithoutAcknowledgingIt()
+    public async Task HistoryTellsWhetherACompletionNoticeIsStillToCome()
     {
         var fixture = await CreateFixture();
         try
@@ -729,28 +728,15 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
                     update.Parameters.AddWithValue("kind", kind);
                     await update.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
                 }
-                var status = JsonSerializer.SerializeToElement(await store.GetProviderPayloadAsync(
-                    fixture.UserId, fixture.ConversationId, jobId, TestContext.Current.CancellationToken));
                 var history = JsonSerializer.SerializeToElement(await store.ListProviderPayloadAsync(
                     fixture.UserId, fixture.ConversationId,
                     new ExecHistoryTool.Arguments(5, null, null, null, false),
                     TestContext.Current.CancellationToken));
                 var listedJob = Assert.Single(history.GetProperty("jobs").EnumerateArray());
-                foreach (var payload in new[] { status, listedJob })
-                {
-                    var notice = payload.GetProperty("completion_notice_at_read");
-                    Assert.Equal(kind, notice.GetProperty("kind").GetString());
-                    if (kind is "not_queued" or "pending")
-                    {
-                        Assert.False(notice.TryGetProperty("at", out _));
-                        Assert.False(notice.TryGetProperty("run_id", out _));
-                    }
-                    else
-                    {
-                        Assert.Equal(fixture.RunId, notice.GetProperty("run_id").GetGuid());
-                        Assert.True(notice.GetProperty("at").TryGetDateTimeOffset(out _));
-                    }
-                }
+                Assert.Equal(kind == "pending" ? "pending" : null,
+                    listedJob.TryGetProperty("completion_notice", out var notice) ? notice.GetString() : null);
+                // The job has not ended, so nothing has counted its output.
+                Assert.False(listedJob.TryGetProperty("stdout_bytes", out _));
             }
         }
         finally
@@ -1728,7 +1714,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
             string command,
             TimeSpan timeout,
             Guid executionId,
-            CancellationToken cancellationToken) =>
+            CancellationToken cancellationToken, int maximumOutputBytes = ExecTool.MaxOutputBytes) =>
             ExecTool.ExecuteAsync(
                 command,
                 workspaces.EnsureAgentWorkspace(root.OwnerUserId, root.AgentId),

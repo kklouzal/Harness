@@ -163,7 +163,9 @@ export type ImportReport = {
   skippedRepositories: number
 }
 
-export type ProjectCreated = { project: CodingProject; import: ImportReport | null; omittedFiles: string[] }
+/** `conversation`: the chat that moved into the project, or null; its worktree is created again before its next turn after a `worktreeError`. */
+export type ProjectCreated = { project: CodingProject; import: ImportReport | null; omittedFiles: string[]
+  conversation: CodingConversation | null; worktreeError: string | null }
 
 export function decodeProjectCreated(value: unknown): ProjectCreated {
   const label = 'Project creation'
@@ -176,14 +178,63 @@ export function decodeProjectCreated(value: unknown): ProjectCreated {
     if (!fields.every(field => isCount(raw[field]))) invalid(label)
     report = Object.fromEntries(fields.map(field => [field, raw[field]])) as ImportReport
   }
-  return { project: decodeProject(value.project), import: report, omittedFiles: value.omittedFiles }
+  const project = decodeProject(value.project)
+  const moved = isRecord(value.conversation) ? decodeCodingConversationCreated(value, project.id) : null
+  return { project, import: report, omittedFiles: value.omittedFiles, conversation: moved?.conversation ?? null, worktreeError: moved?.worktreeError ?? null }
+}
+
+/** A file or folder of an agent's workspace, and what the conversation has to do with it (ProjectFromConversation.Source). */
+export type ProjectSource = {
+  path: string
+  kind: 'directory' | 'file'
+  /** Files under it the conversation, or a subagent of it, changed with its file tools. */
+  changedFiles: number
+  /** The conversation's commands or file reads name it. */
+  mentioned: boolean
+  /** Other conversations of the agent that changed files under it. */
+  otherConversations: number
+  suggested: boolean
+}
+
+export type ProjectSources = { conversationId: string; agentId: string; title: string
+  /** Why the conversation cannot move now, or null. */
+  refusal: string | null
+  entries: ProjectSource[]; truncated: boolean }
+
+export function decodeProjectSources(value: unknown, conversationId: string): ProjectSources {
+  const label = 'Workspace files'
+  if (!isRecord(value) || value.conversationId !== conversationId || !isId(value.agentId) || typeof value.title !== 'string'
+      || !optionalText(value.refusal, 1000) || typeof value.truncated !== 'boolean' || !Array.isArray(value.entries)) invalid(label)
+  const entries = value.entries.map((entry): ProjectSource => {
+    if (!isRecord(entry) || typeof entry.path !== 'string' || entry.path === '' || !isOneOf(['directory', 'file'] as const, entry.kind)
+        || !isCount(entry.changedFiles) || typeof entry.mentioned !== 'boolean' || !isCount(entry.otherConversations)
+        || typeof entry.suggested !== 'boolean') invalid(label)
+    return { path: entry.path, kind: entry.kind, changedFiles: entry.changedFiles, mentioned: entry.mentioned,
+      otherConversations: entry.otherConversations, suggested: entry.suggested }
+  })
+  if (new Set(entries.map(entry => entry.path)).size !== entries.length) invalid(label)
+  return { conversationId, agentId: value.agentId, title: value.title, refusal: value.refusal, entries, truncated: value.truncated }
+}
+
+/** A path typed for a file or folder of an agent's workspace, as the server stores it; '' for the workspace itself. */
+export function workspaceFilePath(typed: string): string {
+  const path = typed.trim().replaceAll('\\', '/').replace(/^(?:\.?\/)+|\/+$/g, '')
+  if (path.length > MAX_IMPORT_PATH_LENGTH || path.split('/').some(segment => segment === '..'))
+    throw new Error('The path must be relative and inside the agent workspace, without “..”.')
+  return path === '.' ? '' : path
 }
 
 export type ProjectDraft = {
   name: string
-  source: 'empty' | 'import' | 'clone'
+  source: 'empty' | 'import' | 'conversation' | 'clone'
   importAgentId: string
   importPath: string
+  /** The chat that moves into the project, and the files and folders of its agent's workspace that are copied with it. */
+  conversationAgentId: string
+  conversationId: string
+  conversationPaths: string[]
+  /** The one chosen folder that becomes the project's root, or null: the files keep their paths. */
+  conversationRoot: string | null
   cloneUrl: string
   /** Write-only: sent once with the clone request, never shown again. */
   cloneToken: string
@@ -196,7 +247,8 @@ export type ProjectDraft = {
 }
 
 export const emptyProjectDraft = (agentId: string): ProjectDraft => ({
-  name: '', source: 'empty', importAgentId: agentId, importPath: '', cloneUrl: '', cloneToken: '', defaultBranch: 'main',
+  name: '', source: 'empty', importAgentId: agentId, importPath: '', conversationAgentId: agentId, conversationId: '', conversationPaths: [],
+  conversationRoot: null, cloneUrl: '', cloneToken: '', defaultBranch: 'main',
   defaultAgentId: agentId, addDefaultIgnores: false, storage: emptyStorageDraft(),
 })
 
@@ -209,7 +261,8 @@ export function projectCreateBody(draft: ProjectDraft) {
   const defaultBranch = draft.defaultBranch.trim() || 'main'
   if (draft.source !== 'clone' && !isDefaultBranchName(defaultBranch)) throw new Error(defaultBranchError)
   if (draft.defaultAgentId !== '' && !isId(draft.defaultAgentId)) throw new Error('Choose a listed default agent.')
-  const body: { name: string; defaultBranch?: string; defaultAgentId: string | null; import?: { agentId: string; path: string };
+  const body: { name: string; defaultBranch?: string; defaultAgentId: string | null
+    import?: { agentId: string; path: string } | { conversationId: string; path: string } | { conversationId: string; paths: string[] };
     clone?: { url: string; token?: string }; addDefaultIgnores?: true; storage?: ReturnType<typeof storageRequestBody> }
     = { name, defaultAgentId: draft.defaultAgentId === '' ? null : draft.defaultAgentId }
   const storage = storageRequestBody(draft.storage)
@@ -230,6 +283,12 @@ export function projectCreateBody(draft: ProjectDraft) {
     if (path.length > MAX_IMPORT_PATH_LENGTH || path.split('/').some(segment => segment === '..'))
       throw new Error('The folder must be a relative path inside the agent workspace, without “..”.')
     body.import = { agentId: draft.importAgentId, path: path === '' ? '.' : path }
+  }
+  if (draft.source === 'conversation') {
+    if (!isId(draft.conversationId)) throw new Error('Choose the conversation that moves into the project.')
+    body.import = draft.conversationRoot !== null
+      ? { conversationId: draft.conversationId, path: draft.conversationRoot }
+      : { conversationId: draft.conversationId, paths: draft.conversationPaths }
   }
   return body
 }
@@ -1457,6 +1516,8 @@ export const codingPaths = {
   upstream: (projectId: string) => `/api/projects/${segment(projectId)}/upstream`,
   upstreamSync: (projectId: string) => `/api/projects/${segment(projectId)}/upstream/sync`,
   coding: (conversationId: string) => `/api/conversations/${segment(conversationId)}/coding`,
+  /** The workspace files a chat could bring into a new project. */
+  projectSources: (conversationId: string) => `/api/conversations/${segment(conversationId)}/project-sources`,
   mode: (conversationId: string) => `/api/conversations/${segment(conversationId)}/coding/mode`,
   checkpoints: (conversationId: string, before?: number) =>
     `/api/conversations/${segment(conversationId)}/checkpoints?limit=50${before === undefined ? '' : `&before=${before}`}`,

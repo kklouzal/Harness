@@ -19,6 +19,7 @@ const WORKSPACE_NAVIGATION_KEY = fixtureStorageKey(WORKSPACE_NAVIGATION_NAME)
 import { COMPOSER_SESSION_KEY as COMPOSER_SESSION_NAME, encodeComposerSession } from '../web/src/composerSession.ts'
 import { WORKSPACE_NAVIGATION_KEY as WORKSPACE_NAVIGATION_NAME } from '../web/src/workspaceNavigation.ts'
 import { sectionPool } from './smoke-pool-fixture.mjs'
+import { dragFiles } from './file-drag-fixture.mjs'
 
 // The whole heading, exactly. Once the conversation's runs have loaded it also holds the last turn's timer, so an exact name
 // matched only if the wait saw the heading before they arrived, which left a load-dependent race in these two waits.
@@ -2600,13 +2601,18 @@ try {
       const writes = channels.writes.length, name = page.getByLabel('Display name', { exact: true })
       const focused = (label) => page.waitForFunction((label) => (document.activeElement?.getAttribute('aria-label')
         ?? document.activeElement?.textContent) === label, label)
+      // Save is disabled until the editor has read the provider's models, and a disabled button takes no focus: the key
+      // press would go nowhere.
+      const saveBinding = async () => {
+        await page.getByRole('button', { name: 'Save binding', exact: true }).and(page.locator(':enabled')).focus()
+        await page.keyboard.press('Enter')
+      }
       await page.getByRole('button', { name: 'Edit Edited room', exact: true }).focus()
       await page.keyboard.press('Enter')
       await name.fill('Renamed room')
       // A /new in the channel: the server counts it as a revision of the binding.
       channels.bindings = channels.bindings.map(binding => binding.id === uuid(801) ? { ...binding, revision: binding.revision + 1 } : binding)
-      await page.getByRole('button', { name: 'Save binding', exact: true }).focus()
-      await page.keyboard.press('Enter')
+      await saveBinding()
       await page.getByRole('alert').filter({ hasText: 'Channel binding changed since it was loaded.' }).waitFor()
       await focused('Save binding')
       await page.getByRole('button', { name: 'Refresh bindings', exact: true }).focus()
@@ -2614,8 +2620,7 @@ try {
       await page.getByRole('status').filter({ hasText: 'This binding changed after you opened it.' }).waitFor()
       await focused('Refresh bindings')
       assert.equal(await name.inputValue(), 'Renamed room')
-      await page.getByRole('button', { name: 'Save binding', exact: true }).focus()
-      await page.keyboard.press('Enter')
+      await saveBinding()
       await page.getByRole('status').filter({ hasText: 'Channel binding updated.' }).waitFor()
       assert.equal(channels.writes.length, writes + 1)
       assert.equal(channels.writes.at(-1).body.displayName, 'Renamed room')
@@ -3985,6 +3990,242 @@ try {
       await page.getByRole('button', { name: 'Cancel edit', exact: true }).click()
       assert.equal(await box.inputValue(), 'My original draft')
       assert.equal(requested(/\/(edit-turn|turns|queue)$/).length, 0)
+    })
+    await context.close()
+  })
+
+  sections.add(async () => {
+    const { context, page, requested, state } = await open()
+    const originals = [{ id: uuid(110), runId: uuid(300), runSequence: 0, role: 'user', conversationId: alpha, createdAt: stamp(1), content: 'Original' }]
+    const photo = { id: uuid(520), fileName: 'photo.png', mediaType: 'image/png', kind: 'image', previewable: true, byteLength: 70,
+      sha256: 'b'.repeat(64), workspacePath: 'outbox/photo.png', createdAt: stamp(2) }
+    await page.route(url => url.pathname === `/api/conversations/${alpha}/messages`, route =>
+      route.fulfill({ json: [...messages[alpha], ...originals, { ...originals[0], id: uuid(111), runSequence: 1, role: 'assistant', content: 'Here it is', attachments: [photo] }] }))
+    await page.route(url => url.pathname === `/api/attachments/${photo.id}/preview`, route => route.fulfill({ contentType: 'image/png',
+      body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64') }))
+    const uploads = []
+    await page.route(url => url.pathname === `/api/conversations/${alpha}/attachments`, route => {
+      if (route.request().method() !== 'POST') return route.fallback()
+      const id = uuid(510 + uploads.length), name = /filename="([^"]+)"/.exec(route.request().postData() ?? '')?.[1]
+      uploads.push(name)
+      return route.fulfill({ status: 201, headers: { Location: `/api/conversations/${alpha}/attachments/${id}` },
+        json: { id, fileName: name, mediaType: 'text/plain', kind: 'file', previewable: false, byteLength: 5,
+          sha256: createHash('sha256').update('hello').digest('hex'), workspacePath: `inbox/${id}/${name}`, createdAt: stamp(9) } })
+    })
+    await page.goto(origin)
+    const hint = page.locator('.file-drop'), ready = page.getByRole('list', { name: 'Files ready to send' })
+    const transcript = page.locator('.messages'), rail = page.locator('.workspace-rail'), box = page.locator('#message')
+    await page.locator('[data-transcript-key]').first().waitFor()
+
+    // Events made in the page, for what the browser's own drags cannot do here: leave the page, or offer a file from it.
+    const fire = (...types) => box.evaluate((element, names) => {
+      const data = new DataTransfer(); data.items.add(new File(['x'], 'own.png', { type: 'image/png' }))
+      for (const name of names) (name === 'dragstart' || name === 'dragend' ? document.body : element)
+        .dispatchEvent(new DragEvent(name, { dataTransfer: data, bubbles: true, cancelable: true }))
+    }, types)
+
+    await check('a picture in a message opens over the page, not in a tab, and Escape returns to it', async () => {
+      const picture = page.getByRole('list', { name: 'Message files' }).getByRole('button', { name: 'photo.png', exact: true })
+      await picture.click()
+      const viewer = page.getByRole('dialog', { name: 'photo.png' })
+      await page.waitForFunction(() => document.querySelector('.media-viewer img')?.naturalWidth === 1)
+      const download = viewer.getByRole('link', { name: 'Download' })
+      assert.match(await download.getAttribute('href'), new RegExp(`^/api/attachments/${photo.id}/preview`))
+      assert.equal(await download.getAttribute('download'), 'photo.png')
+      await page.keyboard.press('Escape')
+      await viewer.waitFor({ state: 'detached' })
+      assert.equal(await picture.evaluate(element => element === document.activeElement), true)
+      assert.equal(context.pages().length, 1)
+    })
+    await check('while a sent message is edited, a drag shows why no file can be added and a drop adds none', async () => {
+      await page.locator(`[data-transcript-key="message:${originals[0].id}"] .message-edit`).click()
+      await page.getByText('Edit sent message', { exact: true }).waitFor()
+      const drag = await dragFiles(page, { 'edit.txt': 'hello' })
+      await drag.over(transcript)
+      await hint.getByText('Finish or cancel your edit before attaching files').waitFor()
+      await drag.drop(transcript)
+      await drag.cancel()
+      await hint.waitFor({ state: 'hidden' })
+      await drag.end()
+      assert.equal(uploads.length, 0)
+      assert.equal(new URL(page.url()).origin, origin)
+      assert.equal(requested(/\/(turns|queue)$/).length, 0)
+      await page.getByRole('button', { name: 'Cancel edit', exact: true }).click()
+    })
+    await check('an edit that starts during a drag changes the hint, which still goes when the drag leaves', async () => {
+      await fire('dragenter', 'dragover')
+      await hint.getByText('Drop files to attach them to your message').waitFor()
+      await page.locator(`[data-transcript-key="message:${originals[0].id}"] .message-edit`).evaluate(button => button.click())
+      await hint.getByText('Finish or cancel your edit before attaching files').waitFor()
+      await fire('dragleave')
+      await hint.waitFor({ state: 'hidden' })
+      await page.getByRole('button', { name: 'Cancel edit', exact: true }).click()
+    })
+    await check('files dropped on the transcript or the message box are attached, in order', async () => {
+      await box.fill('Look at these')
+      const drag = await dragFiles(page, { 'one.txt': 'hello', 'two.txt': 'hello' })
+      assert.equal(await hint.isVisible(), false)
+      await drag.over(transcript)
+      await hint.getByText('Drop files to attach them to your message').waitFor()
+      const [pane, shown] = await Promise.all([page.locator('.workspace-content').boundingBox(), hint.boundingBox()])
+      assert.deepEqual([shown.width, shown.height].map(Math.round), [pane.width, pane.height].map(Math.round))
+      await drag.drop(transcript)
+      await hint.waitFor({ state: 'hidden' })
+      await ready.getByText('two.txt').waitFor()
+      await drag.end()
+      const onBox = await dragFiles(page, { 'three.txt': 'hello' })
+      await onBox.drop(box)
+      await ready.getByText('three.txt').waitFor()
+      await onBox.end()
+      assert.deepEqual(uploads, ['one.txt', 'two.txt', 'three.txt'])
+      assert.equal(await box.inputValue(), 'Look at these')
+    })
+    await check('a drag that leaves or is cancelled takes its hint away and attaches nothing', async () => {
+      const drag = await dragFiles(page, { 'left.txt': 'hello' })
+      await drag.over(transcript); await hint.waitFor()
+      await drag.over(rail); await hint.waitFor({ state: 'hidden' })
+      await drag.over(transcript); await hint.waitFor()
+      await drag.over(box); await page.waitForTimeout(250)
+      assert.equal(await hint.isVisible(), true, 'moving within the conversation keeps the hint')
+      await drag.cancel(); await hint.waitFor({ state: 'hidden' })
+      await drag.end()
+      assert.equal(uploads.length, 3)
+    })
+    await check('a file dropped outside the conversation or on a dialog is not opened in place of Harness', async () => {
+      const drag = await dragFiles(page, { 'outside.txt': 'hello' })
+      await drag.drop(rail)
+      await page.getByRole('button', { name: 'File limits' }).click()
+      const dialog = page.getByRole('dialog', { name: 'File limits' })
+      await dialog.getByText(/drop files anywhere on the conversation/).waitFor()
+      await drag.drop(dialog)
+      await page.waitForTimeout(200)
+      assert.equal(await hint.isVisible(), false)
+      await page.keyboard.press('Escape')
+      await drag.end()
+      assert.equal(new URL(page.url()).origin, origin)
+      assert.equal(await box.inputValue(), 'Look at these')
+      assert.equal(uploads.length, 3)
+    })
+    await check('a dropped folder and too many files are refused with the reason, and nothing is uploaded', async () => {
+      const folder = await dragFiles(page, { 'folder': null, 'beside.txt': 'hello' })
+      await folder.drop(transcript)
+      await page.getByText('Folders cannot be attached. Drop the files themselves, or a zip file.').waitFor()
+      await folder.end()
+      const many = await dragFiles(page, Object.fromEntries([1, 2, 3, 4, 5, 6, 7].map(n => [`many-${n}.txt`, 'hello'])))
+      await many.drop(transcript)
+      await page.getByText('A turn can include at most 6 files.').waitFor()
+      await many.end()
+      assert.equal(uploads.length, 3)
+    })
+    await check('text dragged into the message box still lands there', async () => {
+      const text = await dragFiles(page, {}, [{ mimeType: 'text/plain', data: 'dragged words' }])
+      await text.over(box)
+      assert.equal(await hint.isVisible(), false)
+      await text.drop(box)
+      await text.end()
+      assert.match(await box.inputValue(), /dragged words/)
+      assert.equal(uploads.length, 3)
+    })
+    await check('an image dragged from the page itself is not attached, also after it left the page and came back', async () => {
+      await fire('dragstart', 'dragenter', 'dragover', 'dragleave', 'dragenter', 'dragover')
+      await page.waitForTimeout(100)
+      assert.equal(await hint.isVisible(), false)
+      await fire('drop', 'dragend')
+      await page.waitForTimeout(100)
+      assert.equal(uploads.length, 3)
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  })
+
+  // Dropping several files at once is normal: whatever they are, the message box must not cover the conversation.
+  for (const [device, viewport, transcriptHeight] of [['desktop', { width: 1280, height: 860 }, 200], ['phone', { width: 390, height: 844 }, 120], ['small phone', { width: 320, height: 640 }, 30]]) sections.add(async () => {
+    const { context, page, state } = await open({ viewport, touch: device !== 'desktop' })
+    const picture = (width, height) => ({ contentType: 'image/svg+xml',
+      body: `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><rect width="100%" height="100%" fill="teal"/></svg>` })
+    const sound = Buffer.alloc(44 + 16_000)
+    sound.write('RIFF', 0); sound.writeUInt32LE(sound.length - 8, 4); sound.write('WAVEfmt ', 8); sound.writeUInt32LE(16, 16)
+    sound.writeUInt16LE(1, 20); sound.writeUInt16LE(1, 22); sound.writeUInt32LE(8000, 24); sound.writeUInt32LE(16_000, 28)
+    sound.writeUInt16LE(2, 32); sound.writeUInt16LE(16, 34); sound.write('data', 36); sound.writeUInt32LE(16_000, 40)
+    const files = {
+      'wide.png': ['image', 'image/png', picture(2400, 1500)], 'tall.jpg': ['image', 'image/jpeg', picture(600, 1400)],
+      'clip.webm': ['video', 'video/webm', { contentType: 'video/webm', body: await fs.readFile(root + '/tests/Harness.Server.Tests/Fixtures/video-view.webm') }],
+      'sound.wav': ['audio', 'audio/wav', { contentType: 'audio/wav', body: sound }], 'notes.txt': ['file', 'text/plain', null],
+      'a picture whose name says at length what it shows, when and for whom.png': ['image', 'image/png', picture(1200, 900)],
+    }
+    const names = Object.keys(files), staged = [], removed = []
+    const row = (index) => ({ id: uuid(530 + index), fileName: names[index], kind: files[names[index]][0], mediaType: files[names[index]][1],
+      previewable: files[names[index]][2] !== null, byteLength: 5, sha256: createHash('sha256').update('hello').digest('hex'),
+      workspacePath: `inbox/${uuid(530 + index)}/${names[index]}`, createdAt: stamp(9) })
+    await page.route(url => url.pathname.startsWith(`/api/conversations/${alpha}/attachments`), route => {
+      const method = route.request().method()
+      if (method === 'DELETE') { removed.push(new URL(route.request().url()).pathname.split('/').at(-1)); return route.fulfill({ status: 204 }) }
+      if (method !== 'POST') return route.fallback()
+      const value = row(staged.length)
+      staged.push(value.fileName)
+      return route.fulfill({ status: 201, headers: { Location: `/api/conversations/${alpha}/attachments/${value.id}` }, json: value })
+    })
+    await page.route(url => /^\/api\/attachments\/[^/]+\/preview$/.test(url.pathname), route =>
+      route.fulfill(files[names[Number(new URL(route.request().url()).pathname.split('/')[3].slice(-3)) - 530]][2]))
+    // A text model: each picture, the video and the sound also gets a notice of its own.
+    await page.route(url => url.pathname === '/api/providers/provider-a/models', route => route.fulfill({ json: { providerId: 'provider-a',
+      providerType: 'codex', availability: 'available', error: null, media: { ceilingBytes: 2 ** 28, fileBytes: 2 ** 25, maxFiles: 6, turnBytes: 2 ** 29,
+        mediaTypes: ['image/png', 'image/jpeg', 'video/webm', 'audio/wav'] }, models: [{ id: 'fixture-model', name: null, displayName: null, description: null,
+        contextMaximum: 262144, supportedReasoningEfforts: null, defaultReasoningEffort: null, inputModalities: ['text'], isDefault: true }] } }))
+    await page.route(url => url.pathname.endsWith('/node-selection'), route => route.fulfill({ json: companionFixtureBody(new URL(route.request().url()).pathname) }))
+    await page.goto(origin)
+    await page.locator('[data-transcript-key]').first().waitFor()
+    const list = page.getByRole('list', { name: 'Files ready to send' })
+    const remove = (name) => list.getByRole('button', { name: `Remove ${name}`, exact: true })
+    const whole = async (locator) => { const box = await locator.boundingBox()
+      return box !== null && box.x >= 0 && box.y >= 0 && box.x + box.width <= viewport.width && box.y + box.height <= viewport.height }
+
+    await check(`${device}: six staged files leave the transcript, Send and Attach files on the screen`, async () => {
+      const drag = await dragFiles(page, Object.fromEntries(names.map((name) => [name, 'hello'])))
+      await drag.drop(page.locator('.messages'))
+      await drag.end()
+      await list.getByText(names.at(-1), { exact: true }).waitFor()
+      await page.waitForFunction(() => [...document.querySelectorAll('.staged-attachments img')].some((image) => image.naturalWidth === 2400)
+        && document.querySelector('.staged-attachments video')?.readyState >= 1 && document.querySelector('.staged-attachments audio')?.readyState >= 1)
+      await page.locator('.attachment-notice').nth(4).waitFor()
+      assert.deepEqual([await whole(page.getByRole('button', { name: 'Send', exact: true })), await whole(page.locator('.attachment-controls button').first())], [true, true])
+      const transcript = await page.locator('.messages').boundingBox()
+      assert.ok(transcript.height >= transcriptHeight, `the transcript is ${transcript.height}px high`)
+      assert.deepEqual(await page.evaluate(() => { const list = document.querySelector('.staged-attachments')
+        return [list.scrollWidth - list.clientWidth, document.documentElement.scrollWidth - innerWidth] }), [0, 0])
+    })
+    await check(`${device}: every staged file shows its whole name, opens, and can be removed by touch and keyboard`, async () => {
+      for (const name of names) {
+        const text = list.getByText(name, { exact: true })
+        await text.scrollIntoViewIfNeeded()
+        const [frame, box, side] = await Promise.all([list.boundingBox(), text.boundingBox(), remove(name).boundingBox()])
+        assert.ok(box.x >= frame.x && box.x + box.width <= side.x + 1 && box.y >= frame.y - 1 && box.y + box.height <= frame.y + frame.height + 1,
+          `${name}: ${JSON.stringify({ frame, box, side })}`)
+        assert.ok(Math.min(side.width, side.height) >= (device === 'desktop' ? 24 : 40), `${name}: ${JSON.stringify(side)}`)
+      }
+      await list.getByRole('button', { name: 'tall.jpg', exact: true }).click()
+      const viewer = page.getByRole('dialog', { name: 'tall.jpg' })
+      await page.waitForFunction(() => document.querySelector('.media-viewer img')?.naturalWidth === 600)
+      // The server serves a file's content only once it was sent (a draft is not a published download): its preview always.
+      const download = viewer.getByRole('link', { name: 'Download' })
+      assert.match(await download.getAttribute('href'), new RegExp(`^/api/attachments/${uuid(531)}/preview`))
+      assert.equal(await download.getAttribute('download'), 'tall.jpg')
+      await page.keyboard.press('Escape')
+      await viewer.waitFor({ state: 'detached' })
+      const focused = () => page.evaluate(() => document.activeElement.getAttribute('aria-label') ?? document.activeElement.id)
+      await remove('notes.txt').focus()
+      await page.keyboard.press('Enter')
+      await remove('notes.txt').waitFor({ state: 'detached' })
+      await page.waitForFunction(() => document.activeElement !== document.body)
+      assert.equal(await focused(), `Remove ${names.at(-1)}`)
+      await page.keyboard.press('Enter')
+      await remove(names.at(-1)).waitFor({ state: 'detached' })
+      await page.waitForFunction(() => document.activeElement !== document.body)
+      assert.equal(await focused(), 'Remove sound.wav')
+      for (const name of ['wide.png', 'tall.jpg', 'clip.webm', 'sound.wav']) await (device === 'desktop' ? remove(name).click() : remove(name).tap())
+      await list.waitFor({ state: 'detached' })
+      assert.equal(removed.length, names.length)
+      assert.deepEqual(state.errors, [])
     })
     await context.close()
   })

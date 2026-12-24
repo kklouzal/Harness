@@ -106,7 +106,39 @@ public sealed class WebSearchTests
         Assert.Equal("https://docs.example.org/a?mode=1#details", result.Results[0].Url);
         Assert.Contains("Task<T> <value>", result.Results[0].Snippets[0]); Assert.Equal(2, result.Results[0].Snippets.Length);
         Assert.Equal("2026-09-10", result.Results[0].PageDate); Assert.Null(result.Results[1].PageDate);
-        Assert.Contains("source claims", result.Notice); Assert.Single(result.Warnings);
+        Assert.Contains("source claims", result.Notice);
+        Assert.Equal(["Brave reported low-quality matches; consider refining the query.", "Brave returned only 2 distinct results here, not 5."], result.Warnings);
+    }
+
+    [Fact]
+    public void AShortExcerptAndTooFewResultsAreToldApart()
+    {
+        using var json = JsonDocument.Parse(JsonSerializer.Serialize(new
+        {
+            type = "search",
+            query = new { original = "q" },
+            web = new
+            {
+                results = new object[]
+                {
+                    new { title = "Long", url = "https://example.org/long", description = new string('x', 900) },
+                    // More passages than the three shown is the documented bound, not a cut excerpt.
+                    new { title = "Short", url = "https://example.org/short", description = "One.", extra_snippets = new[] { "Two.", "Three.", "Four." } },
+                    new { title = "Beyond count", url = "https://example.org/beyond", description = "Not asked for." }
+                }
+            }
+        }));
+        JsonElement Search(int count) => JsonDocument.Parse(BraveSearchResults.Serialize(BraveSearchResults.Parse(json.RootElement, new("q", Count: count),
+            new(true, "moderate", "US", "en"), DateTimeOffset.UtcNow, TestContext.Current.CancellationToken))).RootElement;
+
+        var full = Search(2);
+        var rows = full.GetProperty("results").EnumerateArray().ToArray();
+        Assert.Equal(2, rows.Length);
+        Assert.True(rows[0].GetProperty("snippet_truncated").GetBoolean());
+        Assert.False(rows[1].TryGetProperty("snippet_truncated", out _));
+        Assert.Empty(full.GetProperty("warnings").EnumerateArray());
+        Assert.False(full.TryGetProperty("truncated", out _));
+        Assert.Equal(["Brave returned only 3 distinct results here, not 4."], Search(4).GetProperty("warnings").EnumerateArray().Select(item => item.GetString()));
     }
 
     [Theory]
@@ -117,7 +149,7 @@ public sealed class WebSearchTests
     {
         using var json = JsonDocument.Parse(body);
         var result = BraveSearchResults.Parse(json.RootElement, new("q"), new(true, "moderate", "US", "en"), DateTimeOffset.UtcNow, TestContext.Current.CancellationToken);
-        Assert.Empty(result.Results); Assert.Null(result.HasMore); Assert.False(result.Truncated);
+        Assert.Empty(result.Results); Assert.Null(result.HasMore); Assert.Empty(result.Warnings);
     }
 
     [Theory]
@@ -147,7 +179,8 @@ public sealed class WebSearchTests
         var result = BraveSearchResults.Parse(json.RootElement, new("q", Count: 10, Page: 9), new(true, "moderate", "US", "en"), DateTimeOffset.UtcNow, TestContext.Current.CancellationToken);
         var output = BraveSearchResults.Serialize(result);
         Assert.InRange(Encoding.UTF8.GetByteCount(output), 1, WebSearchTool.MaximumResultBytes);
-        Assert.True(result.Truncated); Assert.Null(result.NextPage); Assert.NotEmpty(result.Results);
+        Assert.Null(result.NextPage); Assert.NotEmpty(result.Results);
+        Assert.All(result.Results, row => Assert.True(row.SnippetTruncated));
         foreach (var row in result.Results)
         {
             Assert.True(BraveSearchResults.ValidUrl(row.Url)); Assert.EndsWith(new string('a', 1600), row.Url);

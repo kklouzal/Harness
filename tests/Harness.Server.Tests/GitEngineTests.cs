@@ -32,7 +32,7 @@ internal sealed class ManagedGitRuntime(WorkspaceSettings workspaces) : IExecRun
     }
 
     public Task<ExecTool.ExecResult> ExecuteAsync(ExecRootDescriptor root, Guid runId, string command, TimeSpan timeout,
-        Guid executionId, CancellationToken cancellationToken) => throw new NotSupportedException();
+        Guid executionId, CancellationToken cancellationToken, int maximumOutputBytes = ExecTool.MaxOutputBytes) => throw new NotSupportedException();
     public Task<InteractiveResult> ExecuteInteractiveAsync(ExecRootDescriptor root, Guid runId,
         ExecInteractiveTool.Arguments arguments, int? activeSessionLimit, CancellationToken cancellationToken) =>
         throw new NotSupportedException();

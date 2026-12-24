@@ -28,7 +28,7 @@ public sealed partial class MemoryWikiStorePostgreSqlTests
                 Assert.NotNull(pending);
                 Assert.Equal(action.ToContractValue(), pending.Action);
                 Assert.Equal("pending", pending.CurationStatus);
-                Assert.Equal(action == MemoryEditAction.Remember ? "receipt-only-content" : null, pending.Content);
+                Assert.Equal("receipt-only-content", pending.Content);
                 Assert.False(pending.RecallSuppressed);
                 Assert.Null(await queue.GetReceiptAsync(Guid.NewGuid(), agent, saved.Id));
                 Assert.Null(await queue.GetReceiptAsync(owner.Id, Guid.NewGuid(), saved.Id));
@@ -47,7 +47,7 @@ public sealed partial class MemoryWikiStorePostgreSqlTests
                 Assert.Empty(await queue.SearchAsync(owner.Id, agent, "receipt-only-content", 4));
                 // The receipt carries what curation did and the pages it touched, and a failure's category.
                 Assert.Null(completed.Outcome);
-                Assert.Empty(completed.Pages!);
+                Assert.Empty(completed.Pages);
                 await using var connection = new NpgsqlConnection(connectionString);
                 await connection.OpenAsync();
                 await using (var outcome = new NpgsqlCommand("""
@@ -59,9 +59,70 @@ public sealed partial class MemoryWikiStorePostgreSqlTests
                 }
                 var applied = (await queue.GetReceiptAsync(owner.Id, agent, saved.Id))!;
                 Assert.Equal("applied", applied.Outcome);
-                Assert.Equal(["people/neo.md"], applied.Pages);
+                // A page that is gone keeps only its path.
+                Assert.Equal([new MemoryEditQueue.MemoryReceiptPage("people/neo.md")], applied.Pages);
                 Assert.Null(applied.ErrorCategory);
             }
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    // memory_get with a request's id leads to the result in one step: the page with its own id, and what the request wrote there.
+    [PostgreSqlFact]
+    public async Task ACuratedReceiptCarriesThePagesAsTheyAreAndWhatTheRequestWrote()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"memory-receipt-pages-{Guid.NewGuid():N}", "Memory Receipt Pages"));
+        var agent = Guid.NewGuid();
+        try
+        {
+            await InsertAgent(connectionString, owner.Id, agent, "receipt-pages-agent");
+            var queue = new MemoryEditQueue(connectionString);
+            var wiki = new MemoryWikiStore(connectionString);
+            async Task<Guid> CurateAsync(MemoryEditAction action, string outcome, MemoryWikiStore.WikiPage? existing,
+                params MemoryEditQueue.CuratorPageOperation[] operations)
+            {
+                var saved = await queue.EnqueueAsync(owner.Id, agent, action, $"{outcome} {Guid.NewGuid():N}");
+                var claimed = await queue.ClaimBatchAsync(10);
+                Assert.Equal(saved.Id, Assert.Single(claimed).Id);
+                Assert.True(await queue.ApplyAndCompleteAsync(claimed, operations,
+                    existing is null ? [] : [new(existing.Path, existing.Id, existing.UpdatedAt)], [], [], default,
+                    [new(saved.Id, outcome, "Kept.", operations.Select(operation => operation.Path).ToArray())]));
+                return saved.Id;
+            }
+            async Task<JsonElement> GetAsync(Guid id)
+            {
+                using var result = JsonDocument.Parse(MemoryTools.RequestResult((await queue.GetReceiptAsync(owner.Id, agent, id))!));
+                return result.RootElement.Clone();
+            }
+
+            var first = await CurateAsync(MemoryEditAction.Remember, "applied", null,
+                new MemoryEditQueue.CuratorPageOperation(CuratorPageAction.Upsert, "pets/neo", "Neo", "Neo is a beagle.", null, null));
+            var page = (await wiki.GetAsync(owner.Id, agent, "pets/neo"))!;
+            var one = await GetAsync(first);
+            Assert.Equal(MemoryTools.StableId(page.Id), one.GetProperty("memory").GetProperty("id").GetString());
+            Assert.Equal("pets/neo", one.GetProperty("memory").GetProperty("path").GetString());
+            Assert.Equal("Neo is a beagle.", one.GetProperty("memory").GetProperty("content").GetString());
+            Assert.Equal(MemoryTools.StableId(first), one.GetProperty("receipt").GetProperty("id").GetString());
+            Assert.False(one.GetProperty("receipt").TryGetProperty("pages", out _));
+
+            var second = await CurateAsync(MemoryEditAction.Revise, "updated", page,
+                new MemoryEditQueue.CuratorPageOperation(CuratorPageAction.Upsert, "pets/neo", "Neo", "Neo is a beagle.\n\nNeo was born in 2019.", page.Id, page.UpdatedAt),
+                new MemoryEditQueue.CuratorPageOperation(CuratorPageAction.Upsert, "pets/index", "Pets", "Neo (2019).", null, null));
+            var several = await GetAsync(second);
+            Assert.False(several.TryGetProperty("memory", out _));
+            var pages = several.GetProperty("receipt").GetProperty("pages").EnumerateArray().ToArray();
+            Assert.Equal([MemoryTools.StableId(page.Id), MemoryTools.StableId((await wiki.GetAsync(owner.Id, agent, "pets/index"))!.Id)],
+                pages.Select(item => item.GetProperty("id").GetString()));
+            // Only what this request wrote: the sentence from the first request is not repeated.
+            Assert.Equal(["Neo was born in 2019.", "Neo (2019)."], pages.Select(item => item.GetProperty("snippet").GetString()));
+            Assert.Contains("memory_get", several.GetProperty("note").GetString());
+            // The withdrawn wording never comes back with a curated request.
+            Assert.False(several.GetProperty("receipt").TryGetProperty("request", out _));
         }
         finally
         {

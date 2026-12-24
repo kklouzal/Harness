@@ -2,6 +2,7 @@ import { createElement, useEffect, useState, type MouseEvent } from 'react'
 import { ApiError, api } from './appApi.ts'
 import type { ToolExecution } from './appTypes.ts'
 import { GeneratedToolImage } from './generatedToolImage.ts'
+import { MediaThumbnail } from './mediaThumbnail.ts'
 import { sessionResourceUrl } from './sessionTransport.ts'
 
 type PreviewTool = Pick<ToolExecution, 'id' | 'providerToolName' | 'status'>
@@ -72,20 +73,18 @@ function ViewedMediaPreview({ id }: { id: string }) {
 export function ViewedMediaContent({ id, media }: { id: string; media: ViewedMedia }) {
   const [failed, setFailed] = useState(false)
   const path = `/api/tool-executions/${encodeURIComponent(id)}/media/content`
-  const source = sessionResourceUrl(path)
+  const source = sessionResourceUrl(path), download = sessionResourceUrl(`${path}?download=true`)
   const content = failed
     ? createElement('p', { className: 'tool-phase-note' }, 'Your browser could not display this media. You can download the saved file.')
-    : media.kind === 'image'
-      ? createElement('img', { className: 'attachment-image', alt: 'Viewed image', loading: 'lazy', src: source, onError: () => setFailed(true) })
-      : media.kind === 'audio'
-        ? createElement('audio', { className: 'attachment-audio', 'aria-label': 'Captured audio', controls: true,
-          preload: 'metadata', src: source, onError: () => setFailed(true) })
-        : createElement('video', { className: 'attachment-video', 'aria-label': 'Viewed video', controls: true, playsInline: true,
-          preload: 'metadata', src: source, onError: () => setFailed(true) })
+    : media.kind === 'audio'
+      ? createElement('audio', { className: 'attachment-audio', 'aria-label': 'Captured audio', controls: true,
+        preload: 'metadata', src: source, onError: () => setFailed(true) })
+      : createElement(MediaThumbnail, { media: { kind: media.kind, name: media.kind === 'image' ? 'Viewed image' : 'Viewed video', source, download },
+        onError: () => setFailed(true) })
   return createElement('div', { tabIndex: -1 }, content,
     failed && createElement('button', { className: 'secondary-button', type: 'button', onClick: (event: MouseEvent<HTMLButtonElement>) => {
       event.currentTarget.parentElement?.focus({ preventScroll: true })
       setFailed(false)
     } }, 'Retry preview'),
-    createElement('a', { href: sessionResourceUrl(`${path}?download=true`), download: true }, 'Download viewed media'))
+    createElement('a', { href: download, download: true }, 'Download viewed media'))
 }

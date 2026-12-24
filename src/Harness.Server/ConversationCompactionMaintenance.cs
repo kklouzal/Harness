@@ -623,7 +623,8 @@ internal sealed class ConversationCompactionMaintenance(
             SELECT m.id, m.run_id, m.run_sequence, m.role,
                    {CompactedHistoryPayload.Column(omitCompactedPayloads, AttachmentSql.MessageContent)},
                    m.created_at, {HarnessReasoningReplaySql.MessageContent},
-                   {CompactedHistoryPayload.Column(omitCompactedPayloads, HarnessReasoningReplaySql.MessageReference)}{CompactedHistoryPayload.FlagColumn(omitCompactedPayloads)}
+                   {CompactedHistoryPayload.Column(omitCompactedPayloads, HarnessReasoningReplaySql.MessageReference)},
+                   {CompactedHistoryPayload.Column(omitCompactedPayloads, "m.delivered_inputs::text")}{CompactedHistoryPayload.FlagColumn(omitCompactedPayloads)}
             FROM messages m
             {CompactedHistoryPayload.Join("m", omitCompactedPayloads ? scopeSelection : null, isMessage: true)}
             WHERE m.conversation_id = @conversation_id AND m.owner_user_id = @owner_user_id
@@ -687,7 +688,7 @@ internal sealed class ConversationCompactionMaintenance(
         var messages = new List<HarnessDurableMessage>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
-            messages.Add(HarnessDurableMessage.Read(reader, omitCompactedPayloads ? 8 : null));
+            messages.Add(HarnessDurableMessage.Read(reader, omitCompactedPayloads ? 9 : null));
 
         var tools = new List<HarnessDurableToolExecution>();
         await reader.NextResultAsync(cancellationToken);
@@ -727,38 +728,18 @@ internal sealed class ConversationCompactionMaintenance(
         ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Unknown,
         IReadOnlyList<RuntimeStatusFrame>? statusFrames = null)
     {
+        foreach (var group in groups) HarnessTranscript.Create("", group.Messages, group.Tools, replayPolicy: replayPolicy);
+        // Together, for the groups split from one run share its input message and what was delivered during the run.
         var result = prefix.ToList();
-        var bytes = HarnessTranscript.MeasureUtf8(result, replayPolicy);
-        var anchors = new HashSet<Guid>();
-        void RequireBounded()
-        {
-            if (bytes > HarnessProviderLimits.MaxConversationRequestBytes)
-                throw new ProviderContextUnavailableException(
-                    "Conversation maintenance analysis exceeded its bounded transcript limit.");
-        }
-        RequireBounded();
-        foreach (var group in groups)
-        {
-            var rendered = HarnessTranscript.Create("", group.Messages, group.Tools, replayPolicy: replayPolicy);
-            var skip = 1; // Empty per-group instruction.
-            var anchor = group.Messages.SingleOrDefault(message =>
-                message.RunId.HasValue && message.RunSequence == 0);
-            if (anchor is not null && !anchors.Add(anchor.Id))
-            {
-                if (rendered.Count < 2 || rendered[1].Kind != HarnessMessageKind.User
-                    || rendered[1].Content != anchor.Content)
-                    throw new InvalidOperationException("Maintenance group did not begin with its durable task anchor.");
-                skip++;
-            }
-            var fragment = rendered.Skip(skip).ToArray();
-            bytes = checked(bytes + HarnessTranscript.MeasureUtf8(fragment, replayPolicy));
-            RequireBounded();
-            result.AddRange(fragment);
-        }
+        result.AddRange(HarnessTranscript.Create("",
+            groups.SelectMany(group => group.Messages).DistinctBy(message => message.Id).ToArray(),
+            groups.SelectMany(group => group.Tools).ToArray(),
+            maximumContentBytes: int.MaxValue, replayPolicy: replayPolicy).Skip(1)); // Without its empty instruction.
         result = RuntimeStatusFrames.Project(result, statusFrames ?? []);
         result = SkillContextSession.Project(result, skills ?? []);
-        bytes = HarnessTranscript.MeasureUtf8(result, replayPolicy);
-        RequireBounded();
+        if (HarnessTranscript.MeasureUtf8(result, replayPolicy) > HarnessProviderLimits.MaxConversationRequestBytes)
+            throw new ProviderContextUnavailableException(
+                "Conversation maintenance analysis exceeded its bounded transcript limit.");
         return result;
     }
 

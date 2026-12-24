@@ -900,7 +900,7 @@ export function CronJobsView({
       if (!cronAgentRequestIsCurrent(
         agentId, agentGeneration, currentAgentIdRef.current, currentAgentGenerationRef.current)) return
       const success = job.oneShot
-        ? 'Run requested. It starts within a few seconds; this one-shot job is removed after it.'
+        ? 'Run requested. It starts within a few seconds; this one-shot job is removed 3 days after it finishes.'
         : 'Run requested. It starts within a few seconds; the schedule is unchanged.'
       setNotice(success)
       await refreshAfterMutation(agentId, agentGeneration, success)
@@ -1203,7 +1203,7 @@ export function CronJobsView({
                 </label>
                 <label className="cron-option-control" htmlFor="cron-one-shot">
                   <input aria-describedby="cron-one-shot-help" aria-labelledby="cron-one-shot-label" checked={oneShot} disabled={saving} id="cron-one-shot" onChange={(event) => setOneShot(event.target.checked)} type="checkbox" />
-                  <span><strong id="cron-one-shot-label">One-shot</strong><small id="cron-one-shot-help">Run once at its first due time, then remove this job and its private execution history{selectedJob && cronJobDelivers(selectedJob) ? ' (after its result is delivered)' : ''}.</small></span>
+                  <span><strong id="cron-one-shot-label">One-shot</strong><small id="cron-one-shot-help">Run once at its first due time. This job and its private execution history are removed 3 days after it finishes.</small></span>
                 </label>
                 <p className="muted">{oneShot ? calendar ? 'Runs once, at the next chosen day and time.' : 'Cadence is retained only if this job is changed back to recurring before it runs.' : 'A running job never overlaps itself. At most one missed occurrence waits; additional missed occurrences are skipped.'}</p>
               </section>

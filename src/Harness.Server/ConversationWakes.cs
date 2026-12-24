@@ -1059,6 +1059,15 @@ internal sealed class ConversationWakeStore(
                 return null;
             }
         }
+        if (passiveOnly)
+        {
+            // Before the run's first request, which sends it with the input: it was never a message of its own (DeliveredInput).
+            await using var initial = new NpgsqlCommand(
+                "UPDATE messages SET delivered_inputs=NULL WHERE run_id=@run_id AND role='user' AND owner_user_id=@owner_user_id AND conversation_id=@conversation_id",
+                connection, transaction);
+            AddRunIdentity(initial, claim);
+            await initial.ExecuteNonQueryAsync(cancellationToken);
+        }
 
         await using var deliver = new NpgsqlCommand("""
             UPDATE conversation_wakes
@@ -1077,7 +1086,8 @@ internal sealed class ConversationWakeStore(
                 "Conversation wakes could not be delivered at the active provider boundary.");
 
         await transaction.CommitAsync(cancellationToken);
-        return new(content, wakes.Count);
+        // The stored text, as a rebuilt prompt sends it (DeliveredInput).
+        return new(addition.TrimStart('\n'), wakes.Count);
     }
 
     // Each active owner's earliest autonomous wake, read only for owners with an undelivered wake: an idle pass is

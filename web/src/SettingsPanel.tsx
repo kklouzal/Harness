@@ -824,7 +824,7 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
         <label htmlFor="settings-recent-summary-characters">Recent summary target</label>
         <div className="settings-input-suffix"><input aria-describedby={settingsRecentError ? 'settings-recent-summary-characters-error' : undefined} aria-invalid={Boolean(settingsRecentError)} id="settings-recent-summary-characters" min="512" max="32768" step="1" type="number" value={settingsRecentSummaryCharacters} onChange={(event) => { setSettingsRecentSummaryCharacters(event.target.value); setSettingsError(null); setSettingsStatus(null) }} /><span>chars</span></div>
         {settingsRecentError && <small className="field-error" id="settings-recent-summary-characters-error">{settingsRecentError}</small>}
-        <small>Newly compacted verbatim context enters this slot. Default: 8,192 characters. Each target permits up to 15% model spill before trimming.</small>
+        <small>Newly compacted verbatim context enters this slot. Default: 8,192 characters. Both targets guide the model: a longer summary is kept while it fits its slot (100,000 characters) and the context still shrinks.</small>
       </fieldset>
       <fieldset className="settings-timeouts">
         <legend id="runtime-command">Command and terminal limits</legend>

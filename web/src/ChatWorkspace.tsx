@@ -196,6 +196,7 @@ import { decodeServerTime, nextServerClockOffset } from './serverClock.ts'
 import { pendingSteeringNotice, type LocalPendingSteering } from './pendingSteering.ts'
 import { QUEUE_ENTRY_GONE, applyQueueEdit, composeQueueList, sameServerQueue, serverQueuePath, serverQueuedAttachmentCount, withServerEntry, type QueueHold, type ServerQueuedTurn } from './serverQueue.ts'
 import { ChatComposer, TranscriptViewToggles } from './ChatComposer.tsx'
+import { ConversationFileDrop } from './ConversationFileDrop.tsx'
 import { composerLimitsText, composerMediaLimits, stagedMediaNotice, uploadRefusal, type ComposerMediaLimits } from './mediaLimits.ts'
 import { ConversationNodeField, ConversationNodeNotes, useConversationNode } from './NodeControls.tsx'
 import { ChatLiveTail } from './ChatLiveTail.tsx'
@@ -3664,7 +3665,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const stableSubmitComposer = useStableCallback(submitComposer)
   const stableCancelQueuedTurnEdit = useStableCallback(cancelQueuedTurnEdit)
   const stableUploadAttachments = useStableCallback(uploadAttachments)
-  const stableRemoveStagedAttachment = useStableCallback((attachmentId: string) => { void removeStagedAttachment(attachmentId) })
+  const stableRemoveStagedAttachment = useStableCallback(removeStagedAttachment)
   const stableAttachSkill = useStableCallback((skill: SkillChip) => {
     if (selectedConversationId) setStagedSkills(selectedConversationId, withSkill(stagedSkills, skill))
   })
@@ -4386,7 +4387,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                     const removing = pendingAttachmentRemovalsRef.current.includes(attachment.id)
                     return <li key={attachment.id} data-staged-upload-id={attachment.id}>
                       <strong>{attachment.fileName}</strong><small>{compactByteCount(attachment.byteLength)} · {attachment.mediaType ?? 'type unknown'}</small>
-                      <a href={sessionResourceUrl(`/api/attachments/${encodeURIComponent(attachment.id)}/content?download=true`)} download>Inspect file</a>
+                      {/* /content answers only for sent files. */}
+                      {attachment.previewable && <a href={sessionResourceUrl(`/api/attachments/${encodeURIComponent(attachment.id)}/preview`)} rel="noopener noreferrer" target="_blank">Inspect file</a>}
                       <button type="button" aria-label={`Add ${attachment.fileName} to ready files`}
                         disabled={selected || queued || linked || removing || stagedReview.loading}
                         onClick={() => addReviewedAttachment(attachment, stagedReview)}>{selected ? 'Already selected' : queued || linked ? 'Queued or sent' : removing ? 'Removal pending' : 'Add to ready files'}</button>
@@ -4401,6 +4403,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             <small>Unsent files stay only in this tab. Discarding stops further uploads; files already uploaded are kept.</small>
           </div>
         </section>}
+        <ConversationFileDrop blocked={!selectedConversation ? 'Open a conversation to attach files'
+          : shownSubagent ? 'Files go to the main agent. Select Main to attach them.'
+          : editedQueuedTurn || editedTurn ? 'Finish or cancel your edit before attaching files' : null}
+          onFiles={stableUploadAttachments} onRefused={setAttachmentAdmissionError} />
       </WorkspaceContent>
       </QuestionWaitingForSelection>
       {selectedCoding && selectedConversationId ? <LazyView label="Coding inspector" wrap={content =>
@@ -4463,10 +4469,18 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     {codingDialog.kind === 'create-project' && <ProjectCreateDialog execution={execution} agents={agents} close={closeCodingDialog}
       reloadProjects={codingProjects.reloadProjects}
       storageObserved={codingProjects.storageObserved}
-      created={(result, summary) => {
-        codingProjects.upsertProject(result.project)
-        setRevealedProjectId(result.project.id)
-        setCodingNotice({ tone: 'success', text: summary, details: result.omittedFiles })
+      beginCreation={() => {
+        const explicitNavigationGeneration = explicitNavigationGenerationRef.current
+        return (result, summary) => {
+          codingProjects.upsertProject(result.project)
+          setRevealedProjectId(result.project.id)
+          setCodingNotice(result.worktreeError ? { tone: 'warning', details: result.omittedFiles,
+            text: `${summary} Its worktree is not ready: ${result.worktreeError} Harness retries before the next turn.` }
+            : { tone: 'success', text: summary, details: result.omittedFiles })
+          const moved = result.conversation
+          if (moved) openCreatedConversation({ agentId: moved.agentId, explicitNavigationGeneration },
+            { id: moved.conversationId, agentId: moved.agentId, projectId: result.project.id })
+        }
       }} defaultAgentId={selectedAgentId ?? agents[0]?.id ?? ''} />}
     {codingDialog.kind === 'new-conversation' && <CodingConversationDialog execution={execution} agents={agents} close={closeCodingDialog}
       beginCreation={agentId => {

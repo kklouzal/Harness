@@ -57,8 +57,11 @@ internal sealed partial class NodeRunSession
             {
                 destination = await DevicePathAsync(plan.To, plan.ToPath, cancellationToken);
                 await using var input = File.OpenRead(local);
-                var uploaded = await UploadAsync(plan.To, destination, input, size, digest, plan.ExpectedSha256, cancellationToken);
-                if (!uploaded.IsOk) return NodeToolOutcome.Failed(UploadRefusal(plan, uploaded, ToReceipt(plan.To, uploaded, book, "node_copy")));
+                var folders = await WriteFoldersAsync(plan.To, destination, cancellationToken);
+                var uploaded = await UploadAsync(plan.To, destination, input, size, digest, plan.ExpectedSha256, folders.Approved, cancellationToken);
+                if (!uploaded.IsOk)
+                    return NodeToolOutcome.Failed(UploadRefusal(plan, uploaded,
+                        MissingFolderRefusal(ToReceipt(plan.To, uploaded, book, "node_copy"), plan.ExpectedSha256, folders)));
             }
             else
             {
@@ -89,10 +92,11 @@ internal sealed partial class NodeRunSession
     // A publish whose answer was lost with its connection: the device journals it, so this asks again once it is back
     // (13.3). A transfer is never sent twice: it has one ID, and a new one finds the file and its precondition.
     private async Task<CompanionCallOutcome> UploadAsync(
-        NodeTarget target, string devicePath, Stream content, long size, string digest, string? expectedSha256, CancellationToken cancellationToken)
+        NodeTarget target, string devicePath, Stream content, long size, string digest, string? expectedSha256, string? createUnder,
+        CancellationToken cancellationToken)
     {
         var device = target.DeviceId!.Value;
-        var uploaded = await Router.UploadArtifactAsync(device, devicePath, content, size, digest, expectedSha256, cancellationToken);
+        var uploaded = await Router.UploadArtifactAsync(device, devicePath, content, size, digest, expectedSha256, createUnder, cancellationToken);
         return uploaded.Status == "unknown"
             ? await Service.Calls.ReconcileAsync(device, uploaded.CallId, uploaded, Service.Time.GetUtcNow() + Service.Options.ReconnectGrace, cancellationToken)
             : uploaded;

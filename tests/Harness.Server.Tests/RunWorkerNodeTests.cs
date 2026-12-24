@@ -426,7 +426,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal(code, (string)receipt["code"]!);
             Assert.Equal(executed, (bool)receipt["executed"]!);
             Assert.Equal(retryable, (bool)receipt["retryable"]!);
-            Assert.Equal("harness", (string)receipt["available_nodes"]![0]!);
+            Assert.Equal(state == "capability" ? ["harness", "dev-01"] : ["harness"], receipt["available_nodes"]!.AsArray().Select(node => (string)node!));
             Assert.False(results[0].Success);
             // No fallback: Harness ran nothing and the device got no process. The run still finished.
             Assert.Equal(0, harness.CallCount);
@@ -459,6 +459,37 @@ public sealed partial class RunWorkerPostgreSqlTests
             var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
             var results = await NodeTurnAsync(rig, claim, [(FileTools.SearchName, new { query = "needle", path = "/home/me/.config/app.conf", node = "dev-01" })]);
             Assert.Equal(3, (int)Assert.Single(JsonNode.Parse(results[0].Content)!["matches"]!.AsArray())!["line"]!);
+        }
+
+        [PostgreSqlFact]
+        public async Task ADeviceListingLeavesRepositoryContentsOutAndABoundedCommandReturnsItsEnd()
+        {
+            await using var rig = await NodeRigAsync();
+            var output = string.Concat(Enumerable.Range(1, 3000).Select(number => $"{number}\n"));
+            var inspects = 0;
+            rig.Router.OnCall = (call, _) => call.Method switch
+            {
+                CompanionProtocol.Methods.FileList => FakeDeviceRouter.Ok(call, new CompanionListResult(new[]
+                    { (".git", "directory"), (".git/HEAD", "file"), ("src", "directory"), ("src/a.cs", "file") }
+                    .Select(entry => new CompanionListEntry(((CompanionListParams)call.Params!).Path + "/" + entry.Item1, entry.Item2, entry.Item2 == "file" ? 7 : 4096)).ToArray(), false)),
+                CompanionProtocol.Methods.ProcessStart => FakeDeviceRouter.Ok(call, new CompanionStartResult("job-1", 7)),
+                CompanionProtocol.Methods.ProcessInspect => FakeDeviceRouter.Ok(call, ++inspects == 1
+                    ? new CompanionInspectResult("running", null, null, null, Stream(output), Stream(""), "2026-11-02T18:00:00Z", null)
+                    : new CompanionInspectResult("exited", 0, null, null, Stream("", output.Length), Stream(""), "2026-11-02T18:00:00Z", "2026-11-02T18:00:01Z")),
+                _ => FakeDeviceRouter.Ok(call, new { })
+            };
+            var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+            var results = await NodeTurnAsync(rig, claim, [
+                (FileTools.ListName, new { path = "/srv/app", recursive = true, include_hidden = true, node = "dev-01" }),
+                (ExecTool.Name, new { command = "seq 1 3000", max_output_bytes = 1024, node = "dev-01" })]);
+            var listing = JsonNode.Parse(results[0].Content)!;
+            Assert.Equal([("/srv/app/.git", null), ("/srv/app/src", null), ("/srv/app/src/a.cs", 7L)],
+                listing["entries"]!.AsArray().Select(entry => ((string)entry!["path"]!, (long?)entry["bytes"])));
+            Assert.Contains("The contents of 1 .git or Harness runtime directory are left out", results[0].Content, StringComparison.Ordinal);
+            var stdout = (string)JsonNode.Parse(results[1].Content)!["stdout"]!;
+            Assert.InRange(stdout.Length, 512, 1024);
+            Assert.Contains("HARNESS_SPILL", stdout, StringComparison.Ordinal);
+            Assert.EndsWith("2999\n3000\n", stdout, StringComparison.Ordinal);
         }
 
         [PostgreSqlFact]
@@ -1002,6 +1033,47 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.DoesNotContain(":null", results[1].Content);
             Assert.Null(results[1].Video);
             Assert.True(File.Exists(Path.Combine(rig.WorkspaceOf, (string)stop["workspace_path"]!)));
+        }
+
+        // inspect and stop describe one recording alike: running, ended on the device, and saved here.
+        [PostgreSqlFact]
+        public async Task InspectingARecordingSaysWhatIsLeftToDoAndWhereItWasSaved()
+        {
+            await using var rig = await NodeRigAsync();
+            var inspected = 0;
+            var ended = new CompanionRecordingResult("rec-1", "complete", "artifact-1", 4, 3, 1920, 1080, "video/mp4", null, null);
+            rig.Router.OnCall = (call, _) => call.Method switch
+            {
+                CompanionProtocol.Methods.DesktopAcquire => FakeDeviceRouter.Ok(call, new CompanionAcquireResult("desktop-1", 120)),
+                CompanionProtocol.Methods.RecordingStart => FakeDeviceRouter.Ok(call, new CompanionRecordingStartResult("rec-1")),
+                CompanionProtocol.Methods.RecordingInspect when inspected++ == 0 => FakeDeviceRouter.Ok(call, new CompanionRecordingResult("rec-1", "recording", null, 0, 0, 0, 0, null, null, null)),
+                CompanionProtocol.Methods.RecordingInspect or CompanionProtocol.Methods.RecordingStop => FakeDeviceRouter.Ok(call, ended),
+                _ => FakeDeviceRouter.Ok(call, new { })
+            };
+            var downloads = 0;
+            rig.Router.OnDownload = async (_, destination) =>
+            {
+                Assert.Equal(1, ++downloads); // The device drops the file once it was fetched.
+                await destination.WriteAsync(new byte[] { 0, 0, 0, 0 });
+                return new(new(Guid.NewGuid(), "ok", null, null, true), null, 4);
+            };
+            object Record(string action) => new { node = "dev-01", action, recording_id = "rec-1" };
+            var results = await NodeTurnAsync(rig, (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!, [
+                (NodeTools.DesktopRecordName, new { node = "dev-01", action = "start", seconds = 10 }),
+                (NodeTools.DesktopRecordName, Record("inspect")), (NodeTools.DesktopRecordName, Record("inspect")),
+                (NodeTools.DesktopRecordName, Record("stop")), (NodeTools.DesktopRecordName, Record("inspect")),
+                (NodeTools.DesktopRecordName, Record("stop"))], videos: false);
+            Assert.All(results, result => Assert.True(result.Success, result.Content));
+            var receipts = results.Select(result => JsonNode.Parse(result.Content)!.AsObject()).ToArray();
+            Assert.Contains("scaled down to fit 1920x1080", (string)receipts[0]["note"]!);
+            // The device's zeros for a running recording are not measurements.
+            Assert.Equal(["status", "node", "recording_id"], receipts[1].Select(property => property.Key));
+            Assert.Contains("action stop", (string)receipts[2]["note"]!);
+            Assert.False(receipts[2].ContainsKey("workspace_path"));
+            var path = (string)receipts[3]["workspace_path"]!;
+            Assert.All(receipts[4..], receipt => Assert.Equal((path, 1920), ((string)receipt["workspace_path"]!, (int)receipt["width"]!)));
+            // The run's end stops only a recording that is still the device's.
+            Assert.Single(rig.Router.Calls, call => call.Method == CompanionProtocol.Methods.RecordingStop);
         }
 
         [Fact]

@@ -40,9 +40,10 @@ internal sealed class AttachmentStaging(IConfiguration configuration, IServicePr
             FOR KEY SHARE OF a;
             """;
         const string conversationSql = """
-            SELECT agent_id FROM conversations
-            WHERE id=@conversation AND owner_user_id=@owner
-            FOR UPDATE;
+            SELECT 1 FROM conversations WHERE id=@conversation AND owner_user_id=@owner FOR UPDATE;
+            -- A statement of its own, so it sees a move into a project that held the lock before (ProjectFromConversation).
+            SELECT agent_id, EXISTS(SELECT 1 FROM coding_conversations cc WHERE cc.conversation_id=c.id) FROM conversations c
+            WHERE id=@conversation AND owner_user_id=@owner;
             """;
         const string stagedSql = $"""
             SELECT count(*), COALESCE(sum(byte_length), 0)
@@ -114,9 +115,12 @@ internal sealed class AttachmentStaging(IConfiguration configuration, IServicePr
             {
                 command.Parameters.AddWithValue("conversation", conversationId);
                 command.Parameters.AddWithValue("owner", owner);
-                var value = await command.ExecuteScalarAsync(cancellationToken);
-                if (value is not Guid currentAgent) return new(StageStatus.NotFound);
-                if (currentAgent != agentId) return new(StageStatus.AgentChanged);
+                await using var current = await command.ExecuteReaderAsync(cancellationToken);
+                await current.NextResultAsync(cancellationToken);
+                if (!await current.ReadAsync(cancellationToken)) return new(StageStatus.NotFound);
+                // A chat that moved into a project meanwhile has another root than this copy's.
+                if (current.GetGuid(0) != agentId || resolved.Kind == ExecutionRootKind.Agent && current.GetBoolean(1))
+                    return new(StageStatus.AgentChanged);
             }
             if (!await WithinTurnLimitAsync(connection, transaction)) return new(StageStatus.TurnLimit);
 
