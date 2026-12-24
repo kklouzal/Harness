@@ -498,7 +498,7 @@ internal sealed class ExecJobStore(
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             return new("", false, 0, Available: false,
-                Error: "Output tail could not be read: the log is unreadable or gone (Harness removes it 30 days after its last write). No empty-output conclusion is valid.");
+                Error: "Output tail could not be read: the log is unreadable or gone (Harness removes it 30 days after the job ended). No empty-output conclusion is valid.");
         }
     }
 

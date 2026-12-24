@@ -21,14 +21,14 @@ internal sealed class SavedOutputRetention(
         var removed = 0;
         foreach (var owner in await AccountDirectory.AllOwnersAsync(connectionString, cancellationToken))
         {
-            var (places, live) = await ReadAsync(connectionString, owner, cancellationToken);
+            var (places, kept) = await ReadAsync(connectionString, owner, (time.GetUtcNow() - Retention).UtcDateTime, cancellationToken);
             foreach (var (agent, worktree) in places)
             {
                 try
                 {
                     var root = worktree is { } conversation ? await roots.ResolveAsync(owner, agent, conversation, cancellationToken)
                         : roots.Agent(owner, agent);
-                    var (count, failure) = Sweep(root.ServerPath, live, time.GetUtcNow(), cancellationToken);
+                    var (count, failure) = Sweep(root.ServerPath, kept, time.GetUtcNow(), cancellationToken);
                     removed += count;
                     if (failure is not null && logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(failure,
                         "Some saved command output of agent {AgentId} could not be checked or removed; the next storage pass tries again", agent);
@@ -39,10 +39,10 @@ internal sealed class SavedOutputRetention(
         return removed;
     }
 
-    // Every agent workspace and present worktree of the account, and its jobs whose processes may still write: a service can
-    // be quiet for longer than the retention.
-    private static async Task<(List<(Guid Agent, Guid? Worktree)> Places, HashSet<Guid> Live)> ReadAsync(
-        string connectionString, Guid owner, CancellationToken cancellationToken)
+    // Every agent workspace and present worktree of the account, and the jobs whose log stays whatever its age: a service can
+    // be quiet for longer than the retention, and its log is wanted when it ends.
+    private static async Task<(List<(Guid Agent, Guid? Worktree)> Places, HashSet<Guid> Kept)> ReadAsync(
+        string connectionString, Guid owner, DateTime cutoff, CancellationToken cancellationToken)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken);
         await using var command = new NpgsqlCommand("""
@@ -50,22 +50,23 @@ internal sealed class SavedOutputRetention(
             UNION ALL
             SELECT agent_id, conversation_id FROM project_branches WHERE owner_user_id=@owner AND worktree_state='present';
             SELECT id FROM exec_jobs WHERE owner_user_id=@owner
-              AND (status IN ('queued','running') OR (started_at IS NOT NULL AND process_settled_at IS NULL));
+              AND (status IN ('queued','running') OR (started_at IS NOT NULL AND process_settled_at IS NULL) OR completed_at > @cutoff);
             """, ownerDb.Connection);
         command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("cutoff", cutoff);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         var places = new List<(Guid, Guid?)>();
         while (await reader.ReadAsync(cancellationToken)) places.Add((reader.GetGuid(0), reader.IsDBNull(1) ? null : reader.GetGuid(1)));
         await reader.NextResultAsync(cancellationToken);
-        var live = new HashSet<Guid>();
-        while (await reader.ReadAsync(cancellationToken)) live.Add(reader.GetGuid(0));
-        return (places, live);
+        var kept = new HashSet<Guid>();
+        while (await reader.ReadAsync(cancellationToken)) kept.Add(reader.GetGuid(0));
+        return (places, kept);
     }
 
     /// <summary>Removes the expired output of one execution root: the number of calls, and the first failure. One that fails
     /// (a command can close its directory) does not keep the others. No link is followed, and a name that is not Harness's own
     /// stays, as does a conversation's emptied job directory, where a job may be starting.</summary>
-    internal static (int Removed, Exception? Failure) Sweep(string root, IReadOnlySet<Guid> liveJobs, DateTimeOffset now, CancellationToken cancellationToken)
+    internal static (int Removed, Exception? Failure) Sweep(string root, IReadOnlySet<Guid> keptJobs, DateTimeOffset now, CancellationToken cancellationToken)
     {
         // In the filesystem's own unit: where that keeps them, a command can set a time past the year 9999, which DateTimeOffset refuses.
         var cutoff = (now - Retention).ToUnixTimeSeconds();
@@ -83,7 +84,7 @@ internal sealed class SavedOutputRetention(
                 Try(() =>
                 {
                     using var logs = OpenDirectory(jobs!, conversation);
-                    RemoveExpired(logs, "D", liveJobs);
+                    RemoveExpired(logs, "D", keptJobs);
                 });
         });
         return (removed, failure);

@@ -130,7 +130,7 @@ public sealed class SavedOutputRetentionTests
         var workspaces = TestWorkspaces.Create(root);
         var (broken, agent, conversation, run) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
         var (project, offlineProject, coding, offlineCoding) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
-        var (running, unsettled, ended, neverStarted) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        var (running, unsettled, ended, neverStarted, endedLately) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
         var blocked = Path.Combine(workspaces.OwnerRoot(owner.Id), $"{broken:D}/.harness/exec-output");
         try
         {
@@ -150,7 +150,7 @@ public sealed class SavedOutputRetentionTests
                         VALUES (@run, @owner, @conversation, 'succeeded',
                             (SELECT id FROM execution_scopes WHERE conversation_id=@conversation AND kind='ordinary'),
                             clock_timestamp(), clock_timestamp());
-                    WITH job AS (SELECT id, ordinality AS n FROM unnest(ARRAY[@running, @unsettled, @ended, @never_started]) WITH ORDINALITY AS t(id, ordinality)),
+                    WITH job AS (SELECT id, ordinality AS n FROM unnest(ARRAY[@running, @unsettled, @ended, @never_started, @ended_lately]) WITH ORDINALITY AS t(id, ordinality)),
                     tool AS (INSERT INTO tool_executions (id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence,
                             provider_call_id, command, status, stdout, stderr, exit_code, requested_at, completed_at)
                         SELECT id, @owner, @agent, @conversation, @run, n, n, 'call_' || n, 'true', 'succeeded', '', '', 0,
@@ -159,12 +159,13 @@ public sealed class SavedOutputRetentionTests
                             started_at, completed_at, exit_code, process_settled_at)
                         SELECT id, @owner, @agent, @conversation, @run, id, 'true',
                             CASE n WHEN 1 THEN 'running' WHEN 4 THEN 'cancelled' ELSE 'succeeded' END,
-                            CASE WHEN n < 4 THEN clock_timestamp() END, CASE WHEN n > 1 THEN clock_timestamp() END,
-                            CASE WHEN n IN (2, 3) THEN 0 END, CASE WHEN n = 3 THEN clock_timestamp() END FROM job;
+                            CASE WHEN n <> 4 THEN clock_timestamp() - interval '90 days' END,
+                            CASE WHEN n = 5 THEN clock_timestamp() WHEN n > 1 THEN clock_timestamp() - interval '31 days' END,
+                            CASE WHEN n IN (2, 3, 5) THEN 0 END, CASE WHEN n IN (3, 5) THEN clock_timestamp() END FROM job;
                     """, connection);
                 foreach (var (name, value) in new[] { ("owner", owner.Id), ("broken", broken), ("agent", agent), ("conversation", conversation),
                     ("coding", coding), ("offline_coding", offlineCoding), ("project", project), ("offline_project", offlineProject), ("run", run),
-                    ("running", running), ("unsettled", unsettled), ("ended", ended), ("never_started", neverStarted) })
+                    ("running", running), ("unsettled", unsettled), ("ended", ended), ("never_started", neverStarted), ("ended_lately", endedLately) })
                     seed.Parameters.AddWithValue(name, value);
                 await seed.ExecuteNonQueryAsync(token);
             }
@@ -181,6 +182,7 @@ public sealed class SavedOutputRetentionTests
             string[] kept =
             [
                 Save(agentRoot, Job(conversation, running), Old), Save(agentRoot, Job(conversation, unsettled), Old),
+                Save(agentRoot, Job(conversation, endedLately), Old),
                 Save(offline, $".harness/exec-output/{Guid.NewGuid():N}/stderr.log", Old)
             ];
             Directory.CreateDirectory(blocked);
