@@ -97,9 +97,15 @@ public sealed class ToolSchemaParityTests
         ["tts"] = ["""{"text":"Verified."}"""],
         ["image_generate"] =
         [
-            """{"prompt":"A cup","negative_prompt":"blur","mode":"txt2img"}""",
-            """{"prompt":"A cup","negative_prompt":"blur","mode":"img2img","source_image":"in.png"}"""
+            """{"prompt":"A cup","negative_prompt":"blur","size":"portrait"}"""
         ],
+        ["image_edit"] =
+        [
+            """{"source_image":"in.png","prompt":"A cup","negative_prompt":"blur","strength":0.5}""",
+            """{"source_image":"in.png","prompt":"A cup","negative_prompt":"blur","areas":[{"left":10,"top":20,"right":45.5,"bottom":60}],"invert_mask":true}""",
+            """{"source_image":"in.png","prompt":"A cup","negative_prompt":"blur","mask_image":"mask.png"}"""
+        ],
+        ["image_upscale"] = ["""{"source_image":"in.png","scale":4,"kind":"drawing"}"""],
         ["media_view"] = ["""{"path":"a.png"}"""],
         ["skill_lookup"] = ["""{"query":"PostgreSQL migration"}"""],
         ["skill_save"] = ["""{"note":"Restore a bundle's source and diff it."}"""],

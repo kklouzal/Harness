@@ -102,6 +102,8 @@ internal static class ChannelToolSwitches
             (PlaywrightPageTool.InspectName, "Web", "Browser: inspect pages"),
             (TextToSpeechTool.Name, "Media", "Text to speech"),
             (ImageGenerateTool.Name, "Media", "Generate images"),
+            (ImageEditTool.Name, "Media", "Edit images"),
+            (ImageUpscaleTool.Name, "Media", "Enlarge images"),
             (GenerateAudioTool.Name, "Media", "Generate music and sound effects"),
             (MediaViewTool.Name, "Media", "View images and video"),
             (MemoryTools.SearchName, "Memory", "Search memory"),

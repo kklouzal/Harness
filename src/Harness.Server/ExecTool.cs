@@ -37,7 +37,8 @@ internal static class ExecTool
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "Run builds/tests/installs or CLI/network in fresh workspace-root Bash; esbuild on PATH. " +
+        "Run builds/tests/installs or CLI/network in fresh workspace-root Bash. On PATH: esbuild, ffmpeg, ImageMagick, " +
+        "Inkscape, blender -b (no GPU: render with Cycles); python3 has Pillow, OpenCV. " +
         "HOME=.home (git-ignored); cwd/vars reset; umask 002. Use $TMPDIR; /tmp is shared volatile 1 GiB tmpfs. " +
         "Limits: /sys/fs/cgroup/{cpu.max,memory.max}. Foreground processes left running (cmd &, nohup) are " +
         "killed and fail the call; run servers with background.",

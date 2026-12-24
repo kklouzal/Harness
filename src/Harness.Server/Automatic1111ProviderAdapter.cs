@@ -22,6 +22,11 @@ internal sealed class Automatic1111ProviderAdapter(Automatic1111Transport transp
         GenerationProviderFailures.InvokeAsync(
             () => transport.GenerateAsync(provider, request, cancellationToken), provider, FailureWording, cancellationToken);
 
+    public Task<ProviderGeneratedImage> UpscaleAsync(ProviderConfig provider,
+        ProviderImageUpscaleRequest request, CancellationToken cancellationToken) =>
+        GenerationProviderFailures.InvokeAsync(
+            () => transport.UpscaleAsync(provider, request, cancellationToken), provider, FailureWording, cancellationToken);
+
     private static readonly GenerationFailureWording FailureWording = new("Image provider", "no image was generated",
         static provider => $"Image generation exceeded the provider's {GenerationProviderFailures.Seconds(provider)} s request timeout; " +
             "the server may still finish it. Do not automatically retry.",
@@ -40,16 +45,52 @@ internal sealed class Automatic1111ProviderAdapter(Automatic1111Transport transp
         transport.GetHealthAsync(provider, cancellationToken);
 }
 
+internal readonly record struct RunSeeds(long Seed, long Subseed);
+
 internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactory)
 {
     internal const string HttpClientName = "automatic1111";
-    // A1111 may echo the request (including ControlNet assets) alongside the image.
-    internal const int MaxResponseBytes = 14 * 1024 * 1024 + 512 * 1024 + MaxSnapshotBytes;
+    // One image; A1111 may echo the request (including ControlNet assets) alongside it.
+    internal const int MaxResponseBytes = MaxEncodedImageCharacters + MaxSnapshotBytes + 512 * 1024;
+    private const int MaxEncodedImageCharacters = (ProviderImageGenerationContract.MaxImageBytes + 2) / 3 * 4;
     private const int MaxCatalogBytes = 1024 * 1024;
     internal const int MaxSnapshotBytes = 40 * 1024 * 1024;
-    // A noisy 1024-square RGBA PNG can exceed 5 MiB after base64 encoding.
-    internal const int MaxEncodedInputBytes = 8 * 1024 * 1024;
-    private const int MaxAggregateEncodedInputBytes = 32 * 1024 * 1024;
+    // The source picture, its mask and a copy of the source per enabled ControlNet unit, in base64.
+    internal const int MaxEncodedInputCharacters = 64 * 1024 * 1024;
+    private const int MaxOwnRuns = 64;
+    // A settings-only snapshot is a few KiB; a larger one is used but not kept.
+    private const int MaxRememberedSnapshotBytes = 1024 * 1024;
+    private readonly Lock _ownRunsLock = new();
+    private readonly Queue<(Guid Provider, RunSeeds Seeds, JsonElement Snapshot)> _ownRuns = new();
+
+    // The server records every run as its last generation, Harness's own too, and an edit runs without the high-resolution
+    // pass and ControlNet units the user tuned. So each own run is remembered by its seeds with the settings it started from;
+    // when the server returns such a run, those settings are used again and only a run of the user's changes them. The subseed,
+    // which has no effect at strength 0, tells a run the user made with the seed of one of Harness's pictures from that one.
+    private JsonElement UserSettings(Guid provider, JsonElement snapshot)
+    {
+        if (snapshot.ValueKind != JsonValueKind.Object || !snapshot.TryGetProperty("settings_parameters", out var settings)
+            || settings.ValueKind != JsonValueKind.Object || Number(settings, "seed") is not { } seed
+            || Number(settings, "subseed") is not { } subseed) return snapshot;
+        lock (_ownRunsLock)
+            foreach (var run in _ownRuns)
+                if (run.Provider == provider && run.Seeds == new RunSeeds(seed, subseed)) return run.Snapshot;
+        return snapshot;
+
+        static long? Number(JsonElement settings, string name) =>
+            settings.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out var number) ? number : null;
+    }
+
+    private void RememberOwnRun(Guid provider, RunSeeds seeds, JsonElement snapshot)
+    {
+        if (System.Runtime.InteropServices.JsonMarshal.GetRawUtf8Value(snapshot).Length > MaxRememberedSnapshotBytes) return;
+        snapshot = snapshot.Clone();
+        lock (_ownRunsLock)
+        {
+            if (_ownRuns.Count == MaxOwnRuns) _ownRuns.Dequeue();
+            _ownRuns.Enqueue((provider, seeds, snapshot));
+        }
+    }
 
     internal async Task<ProviderGeneratedImage> GenerateAsync(ProviderConfig provider,
         ProviderImageGenerationRequest input, CancellationToken cancellationToken)
@@ -60,8 +101,10 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
         using var snapshotRequest = new HttpRequestMessage(HttpMethod.Get,
             new Uri(provider.RequireBaseUrl(), "sdapi/v1/generation/last?settings_only=true"));
         using var snapshot = await SendAsync(provider, snapshotRequest, MaxSnapshotBytes, timeout.Token);
-        var payload = PrepareReplay(snapshot.RootElement, input);
-        var generationType = input.Mode;
+        var settings = UserSettings(provider.Id, snapshot.RootElement);
+        // The seeds A1111 would draw for -1, drawn here to recognize the run afterwards even if its answer is lost.
+        var seeds = new RunSeeds(Random.Shared.NextInt64(uint.MaxValue), Random.Shared.NextInt64(uint.MaxValue));
+        var payload = PrepareReplay(settings, input, seeds);
         var checkpoint = payload["override_settings"]!["sd_model_checkpoint"]!.GetValue<string>();
         // A1111 silently ignores unknown checkpoint overrides and generates with its default.
         // Require a current exact catalog title instead of permitting ambiguous aliases.
@@ -91,13 +134,57 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
                 throw new ProviderUnavailableException("Last-generation VAE is no longer in the provider catalog. Complete a new A1111 generation; no image was generated.");
         }
         using var request = new HttpRequestMessage(HttpMethod.Post,
-            new Uri(provider.RequireBaseUrl(), "sdapi/v1/" + generationType))
+            new Uri(provider.RequireBaseUrl(), input.Edit is null ? "sdapi/v1/txt2img" : "sdapi/v1/img2img"))
         {
-            Content = JsonContent.Create(payload)
+            // The default encoder escapes base64's '+', which takes a buffer of 12 bytes for each character of a picture.
+            Content = JsonContent.Create(payload, options: ModelInputJson.Options)
         };
+        RememberOwnRun(provider.Id, seeds, settings);
         using var document = await SendAsync(provider, request, MaxResponseBytes, timeout.Token);
         ValidatePromptEcho(document.RootElement, input with { Prompt = payload["prompt"]!.GetValue<string>() });
-        return ParseImage(document.RootElement, 1024, 1024);
+        return ParseImage(document.RootElement, input);
+    }
+
+    /// <summary>One run of the server's upscaler, which leaves the last generation and its settings alone.</summary>
+    internal async Task<ProviderGeneratedImage> UpscaleAsync(ProviderConfig provider,
+        ProviderImageUpscaleRequest input, CancellationToken cancellationToken)
+    {
+        ProviderImageGenerationContract.Validate(input);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(provider.RequestTimeout);
+        using var catalogRequest = new HttpRequestMessage(HttpMethod.Get, new Uri(provider.RequireBaseUrl(), "sdapi/v1/upscalers"));
+        using var catalog = await SendAsync(provider, catalogRequest, MaxCatalogBytes, timeout.Token);
+        using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(provider.RequireBaseUrl(), "sdapi/v1/extra-single-image"))
+        {
+            Content = JsonContent.Create(new
+            {
+                image = Convert.ToBase64String(input.Source.Content),
+                resize_mode = 0,
+                upscaling_resize = input.Scale,
+                upscaler_1 = ChooseUpscaler(catalog.RootElement, input.Drawing)
+            }, options: ModelInputJson.Options)
+        };
+        using var document = await SendAsync(provider, request, MaxResponseBytes, timeout.Token);
+        if (document.RootElement.ValueKind != JsonValueKind.Object || !document.RootElement.TryGetProperty("image", out var image))
+            throw new ProviderProtocolException("Image provider returned no enlarged image.");
+        // A1111 rounds each enlarged side down to a multiple of 8.
+        return Decode(image, (input.Source.Width * input.Scale / 8 * 8, input.Source.Height * input.Scale / 8 * 8), null);
+    }
+
+    // The ESRGAN family takes seconds; transformer upscalers (SwinIR, DAT) took five times as long without a visible gain.
+    internal static string ChooseUpscaler(JsonElement catalog, bool drawing)
+    {
+        if (catalog.ValueKind != JsonValueKind.Array || catalog.GetArrayLength() > 1000)
+            throw new ProviderProtocolException("Image provider returned an invalid upscaler catalog.");
+        var names = catalog.EnumerateArray()
+            .Select(item => item.ValueKind == JsonValueKind.Object && item.TryGetProperty("name", out var name)
+                && name.ValueKind == JsonValueKind.String ? name.GetString()! : "")
+            .Where(name => name.Contains("ESRGAN", StringComparison.OrdinalIgnoreCase)).ToLookup(Anime);
+        return (drawing ? names[true].FirstOrDefault() : null)
+            ?? names[false].FirstOrDefault(name => name == "R-ESRGAN 4x+") ?? names[false].FirstOrDefault() ?? names[true].FirstOrDefault()
+            ?? throw new ProviderUnavailableException("The image server offers no ESRGAN upscaler; no image was enlarged. Resize with ImageMagick instead, or tell the user.");
+
+        static bool Anime(string name) => name.Contains("anime", StringComparison.OrdinalIgnoreCase);
     }
 
     internal static void ValidatePromptEcho(JsonElement response, ProviderImageGenerationRequest input)
@@ -127,20 +214,18 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
         }
     }
 
-    internal static JsonObject PrepareReplay(JsonElement snapshot, ProviderImageGenerationRequest input)
+    internal static JsonObject PrepareReplay(JsonElement snapshot, ProviderImageGenerationRequest input, RunSeeds seeds)
     {
-        try { return PrepareReplayCore(snapshot, input); }
+        try { return PrepareReplayCore(snapshot, input, seeds); }
         catch (InvalidOperationException exception) when (exception is not ProviderProtocolException)
         {
             throw new ProviderProtocolException("Image provider returned invalid last-generation snapshot text.", exception);
         }
     }
 
-    private static JsonObject PrepareReplayCore(JsonElement snapshot, ProviderImageGenerationRequest input)
+    private static JsonObject PrepareReplayCore(JsonElement snapshot, ProviderImageGenerationRequest input, RunSeeds seeds)
     {
         ValidateUniqueProperties(snapshot);
-        if (input.Mode is not ("txt2img" or "img2img"))
-            throw new ProviderProtocolException("Image generation mode must be txt2img or img2img.");
         if (snapshot.ValueKind == JsonValueKind.Object
             && snapshot.TryGetProperty("schema_version", out var legacyVersion)
             && legacyVersion.ValueKind == JsonValueKind.Number
@@ -154,7 +239,6 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
             || !snapshot.TryGetProperty("settings_limitations", out var limitations) || limitations.ValueKind != JsonValueKind.Array
             || !snapshot.TryGetProperty("settings_parameters", out var parameters) || parameters.ValueKind != JsonValueKind.Object)
             throw new ProviderProtocolException("Image provider returned an invalid or unsupported last-generation snapshot.");
-        var generationType = input.Mode;
         if (!replayable.GetBoolean() || limitations.GetArrayLength() != 0)
         {
             var details = limitations.EnumerateArray().Take(4).Select(item =>
@@ -178,22 +262,28 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
             || !parameters.TryGetProperty("sampler_name", out var sampler) || sampler.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(sampler.GetString()))
             throw new ProviderProtocolException("Last-generation snapshot is missing valid effective generation settings.");
         var payload = JsonNode.Parse(parameters.GetRawText())!.AsObject();
-        var inputBytes = 0;
-        // Never inherit the previous task's canvas or reference images.
-        payload.Remove("init_images");
-        if (input.SourceImageBase64 is not null)
-            ValidateInputImage(JsonValue.Create(input.SourceImageBase64), ref inputBytes);
-        if (generationType == "img2img")
+        // Never inherit the previous task's canvas, reference images or mask.
+        foreach (var key in new[] { "init_images", "mask", "image_mask", "latent_mask", "mask_blur", "mask_blur_x", "mask_blur_y",
+            "inpainting_fill", "inpaint_full_res", "inpaint_full_res_padding", "inpainting_mask_invert" })
+            payload.Remove(key);
+        var source = input.Edit is null ? null : Convert.ToBase64String(input.Edit.Source.Content);
+        if (input.Edit is { } edit)
         {
-            if (input.SourceImageBase64 is null)
-                throw new ProviderUnavailableException("img2img requires an explicit source_image; the previous A1111 input is never reused. No image was generated.");
-            payload["init_images"] = new JsonArray(input.SourceImageBase64);
-            payload["denoising_strength"] ??= 0.75;
-            if (payload["denoising_strength"] is not JsonValue denoising
-                || !denoising.TryGetValue<double>(out var strength)
-                || !double.IsFinite(strength) || strength is < 0 or > 1)
-                throw new ProviderProtocolException("Image-to-image replay requires valid denoising strength.");
+            payload["init_images"] = new JsonArray(source);
+            payload["denoising_strength"] = edit.Strength;
             payload["include_init_images"] = false;
+            payload["resize_mode"] = 0; // The canvas has the source's aspect ratio, or the masked part's own cut-out.
+            if (edit.Mask is not null)
+            {
+                payload["mask"] = Convert.ToBase64String(edit.Mask);
+                payload["inpainting_mask_invert"] = edit.InvertMask ? 1 : 0;
+                // Only the masked part, with 64 pixels of its surroundings, is painted on the canvas and set back into the
+                // untouched picture; the blur hides the seam. The part starts from what it shows now, not from noise.
+                payload["inpaint_full_res"] = true;
+                payload["inpaint_full_res_padding"] = 64;
+                payload["mask_blur"] = 8;
+                payload["inpainting_fill"] = 1;
+            }
         }
         else
         {
@@ -204,10 +294,6 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
             if (payload["enable_hr"] is not JsonValue hr || !hr.TryGetValue<bool>(out var enabledHr) || !enabledHr)
                 payload.Remove("denoising_strength");
         }
-        // A retained inpainting source is reused as ordinary full-image img2img.
-        foreach (var key in new[] { "mask", "image_mask", "latent_mask", "mask_blur", "mask_blur_x", "mask_blur_y",
-            "inpainting_fill", "inpaint_full_res", "inpaint_full_res_padding", "inpainting_mask_invert" })
-            payload.Remove(key);
         if (payload["enable_hr"] is not null
             && (payload["enable_hr"] is not JsonValue highResolution || !highResolution.TryGetValue<bool>(out _)))
             throw new ProviderProtocolException("Last-generation high-resolution setting is invalid.");
@@ -223,42 +309,42 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
         payload["prompt"] = effectivePrompt;
         payload["negative_prompt"] = input.NegativePrompt;
         // Styles and infotext can inject old prompts. HR sampling is retained, but both
-        // passes use the new prompts and an explicit square output target.
+        // passes use the new prompts and the requested output size.
         payload["styles"] = new JsonArray();
         payload.Remove("infotext");
         payload["hr_prompt"] = effectivePrompt;
         payload["hr_negative_prompt"] = input.NegativePrompt;
-        payload["seed"] = -1;
-        payload["subseed"] = -1;
+        payload["seed"] = seeds.Seed;
+        payload["subseed"] = seeds.Subseed;
         payload["subseed_strength"] = 0;
         payload["seed_resize_from_h"] = 0;
         payload["seed_resize_from_w"] = 0;
-        payload["width"] = 1024;
-        payload["height"] = 1024;
+        payload["width"] = input.Width;
+        payload["height"] = input.Height;
         payload["firstphase_width"] = 0;
         payload["firstphase_height"] = 0;
-        payload["hr_resize_x"] = 1024;
-        payload["hr_resize_y"] = 1024;
+        payload["hr_resize_x"] = input.Width;
+        payload["hr_resize_y"] = input.Height;
         payload["batch_size"] = 1;
         payload["n_iter"] = 1;
         payload["send_images"] = true;
         payload["save_images"] = true;
         payload["override_settings_restore_afterwards"] = true;
-        payload["override_settings"]!["return_grid"] = false;
+        // One image comes back: no grid, and no mask pictures beside an edit.
+        foreach (var key in new[] { "return_grid", "return_mask", "return_mask_composite" })
+            payload["override_settings"]![key] = false;
         payload["override_settings"]!["use_old_hires_fix_width_height"] = false;
         if (payload["override_settings"]!["sd_vae"] is JsonValue selectedVae
             && selectedVae.TryGetValue<string>(out var vaeName) && vaeName is not ("Automatic" or "auto" or ""))
             // An effective VAE snapshot must win over checkpoint-side preferences.
             payload["override_settings"]!["sd_vae_overrides_per_model_preferences"] = true;
-        if (generationType == "img2img")
+        if (source is not null)
         {
             foreach (var key in payload.Select(entry => entry.Key).Where(key => key.StartsWith("hr_", StringComparison.Ordinal)).ToArray())
                 payload.Remove(key);
             payload["enable_hr"] = false;
         }
-        if (generationType == "txt2img" && input.SourceImageBase64 is not null)
-            throw new ProviderUnavailableException("txt2img does not accept source_image or use ControlNet. Use img2img to transform that image; no image was generated.");
-        NormalizeScripts(payload, input.SourceImageBase64, generationType == "img2img", ref inputBytes);
+        NormalizeScripts(payload, input, source);
         return payload;
     }
 
@@ -315,33 +401,12 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
         return true;
     }
 
-    private static void ValidateInputImage(JsonNode? value, ref int totalBytes)
+    private static void NormalizeScripts(JsonObject payload, ProviderImageGenerationRequest input, string? source)
     {
-        if (value is not JsonValue encoded || !encoded.TryGetValue<string>(out var text)
-            || string.IsNullOrEmpty(text) || text.Length > MaxEncodedInputBytes)
-            throw new ProviderProtocolException("Snapshot image input must be bounded base64 PNG data.");
-        totalBytes = checked(totalBytes + text.Length);
-        if (totalBytes > MaxAggregateEncodedInputBytes)
-            throw new ProviderProtocolException("Snapshot image inputs exceeded their aggregate limit.");
-        byte[] bytes;
-        try { bytes = Convert.FromBase64String(text); }
-        catch (FormatException exception)
-        {
-            throw new ProviderProtocolException("Snapshot image input is not valid base64 PNG data.", exception);
-        }
-        // No remote URLs/local paths; validate the PNG header and bound decoded
-        // dimensions before handing provider-owned image data back to its decoder.
-        if (bytes.Length < 33 || !bytes.AsSpan(0, 8).SequenceEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 })
-            || !bytes.AsSpan(12, 4).SequenceEqual("IHDR"u8))
-            throw new ProviderProtocolException("Snapshot image input is not a PNG image.");
-        var width = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(16, 4));
-        var height = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(20, 4));
-        if (width is 0 or > 16384 || height is 0 or > 16384 || (ulong)width * height > 64 * 1024 * 1024)
-            throw new ProviderProtocolException("Snapshot image input dimensions exceeded their limit.");
-    }
-
-    private static void NormalizeScripts(JsonObject payload, string? sourceImage, bool allowControlNet, ref int inputBytes)
-    {
+        // A ControlNet unit guides by the source picture's structure. Text has no source, and a repainted part would keep the
+        // shape of what it replaces.
+        var guided = input.Edit is { Mask: null };
+        var encodedInput = (source?.Length ?? 0L) + (input.Edit?.Mask?.Length ?? 0L) * 4 / 3;
         if (payload.Any(entry => entry.Key.StartsWith("control_net_", StringComparison.Ordinal))
             && (payload["alwayson_scripts"] is not JsonObject declared
                 || !declared.Any(entry => entry.Key.Equals("controlnet", StringComparison.OrdinalIgnoreCase))))
@@ -357,8 +422,8 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
             {
                 case "seed":
                     if (args.Count != 6) throw UnsupportedScript(entry.Key);
-                    args[0] = -1;
-                    args[2] = -1;
+                    args[0] = payload["seed"]!.DeepClone();
+                    args[2] = payload["subseed"]!.DeepClone();
                     args[3] = 0;
                     args[4] = 0;
                     args[5] = 0;
@@ -381,8 +446,15 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
                     {
                         if (args[18] is not JsonValue regions || !regions.TryGetValue<bool>(out var regionEnabled) || regionEnabled)
                             throw UnsupportedScript("Tiled Diffusion region prompts/seeds");
-                        args[4] = 1024;
-                        args[5] = 1024;
+                        args[4] = input.Width;
+                        args[5] = input.Height;
+                        if (source is not null)
+                        {
+                            // Otherwise an edit is painted on a canvas of the source's own size (keep_input_size, on by
+                            // default) or of its enlarged copy (upscaler_name).
+                            args[3] = false;
+                            args[10] = "None";
+                        }
                     }
                     break;
                 case "demofusion":
@@ -406,7 +478,7 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
                         item.Remove("image");
                         item.Remove("mask");
                         item.Remove("effective_region_mask");
-                        if (!allowControlNet)
+                        if (!guided)
                         {
                             item["enabled"] = false;
                             continue;
@@ -428,16 +500,15 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
                         }
                         else
                         {
-                            if (sourceImage is null)
-                                throw new ProviderUnavailableException("Saved ControlNet settings require an explicit source_image reference. Supply one or disable ControlNet in A1111 and capture new settings; no image was generated.");
-                            item["image"] = sourceImage;
-                            ValidateInputImage(item["image"], ref inputBytes);
+                            if ((encodedInput += source!.Length) > MaxEncodedInputCharacters)
+                                throw new ProviderUnavailableException("The source image is too large for the saved ControlNet units, which each receive a copy. Use a smaller file; no image was generated.");
+                            item["image"] = source;
                         }
                         item["inpaint_crop_input_image"] = false;
                     }
                     break;
                 case "soft inpainting":
-                    if (!allowControlNet)
+                    if (source is null)
                     {
                         // This script only exists in the img2img runner. Even
                         // disabled arguments cause txt2img to reject the request.
@@ -693,16 +764,16 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
         catch (InvalidOperationException) { return " Validation details contained invalid text."; }
     }
 
-    internal static ProviderGeneratedImage ParseImage(JsonElement root, int width, int height)
+    internal static ProviderGeneratedImage ParseImage(JsonElement root, ProviderImageGenerationRequest input)
     {
-        try { return ParseImageCore(root, width, height); }
+        try { return ParseImageCore(root, input); }
         catch (InvalidOperationException exception) when (exception is not ProviderProtocolException)
         {
             throw new ProviderProtocolException("Image provider returned invalid image or metadata text.", exception);
         }
     }
 
-    private static ProviderGeneratedImage ParseImageCore(JsonElement root, int width, int height)
+    private static ProviderGeneratedImage ParseImageCore(JsonElement root, ProviderImageGenerationRequest input)
     {
         ValidateUniqueProperties(root);
         if (root.ValueKind != JsonValueKind.Object
@@ -711,23 +782,6 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
             throw new ProviderProtocolException("Image provider returned an invalid images array.");
         if (images.GetArrayLength() != 1)
             throw new ProviderProtocolException($"Image provider must return exactly one image; returned {images.GetArrayLength()}. Generation may have completed remotely; do not automatically retry.");
-        if (images[0].ValueKind != JsonValueKind.String)
-            throw new ProviderProtocolException("Image provider returned invalid image data.");
-        var encoded = images[0].GetString()!;
-        if (encoded.Length > ((ProviderImageGenerationContract.MaxImageBytes + 2) / 3) * 4)
-            throw new ProviderProtocolException("Generated image exceeded the size limit.");
-        byte[] content;
-        try { content = Convert.FromBase64String(encoded); }
-        catch (FormatException exception)
-        {
-            throw new ProviderProtocolException("Image provider returned invalid base64 image data.", exception);
-        }
-        var mediaType = content.AsSpan().StartsWith(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 })
-            ? "image/png"
-            : content.AsSpan().StartsWith(new byte[] { 255, 216, 255 }) ? "image/jpeg"
-            : content.Length >= 12 && content.AsSpan(0, 4).SequenceEqual("RIFF"u8)
-                && content.AsSpan(8, 4).SequenceEqual("WEBP"u8) ? "image/webp"
-            : throw new ProviderProtocolException("Image provider returned an unsupported image format.");
         long? seed = null;
         if (root.TryGetProperty("info", out var info))
         {
@@ -740,8 +794,12 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
                 ValidateUniqueProperties(metadata);
                 if (metadata.ValueKind != JsonValueKind.Object)
                     throw new ProviderProtocolException("Image provider returned invalid generation metadata.");
-                CheckDimension(metadata, "width", width);
-                CheckDimension(metadata, "height", height);
+                CheckDimension(metadata, "width", input.Width);
+                CheckDimension(metadata, "height", input.Height);
+                // A mask without anything to repaint makes A1111 repaint the whole picture instead.
+                if (input.Edit?.Mask is not null && metadata.TryGetProperty("extra_generation_params", out var extra)
+                    && extra.ValueKind == JsonValueKind.Object && !extra.TryGetProperty("Inpaint area", out _))
+                    throw new ProviderProtocolException("The mask leaves nothing to repaint: white marks the part, and invert_mask swaps the two. No image was saved.");
                 if (metadata.TryGetProperty("seed", out var value))
                 {
                     if (value.ValueKind != JsonValueKind.Number || !value.TryGetInt64(out var parsed) || parsed < 0)
@@ -754,9 +812,20 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
                 throw new ProviderProtocolException("Image provider returned invalid generation metadata.", exception);
             }
         }
-        var result = new ProviderGeneratedImage(content, mediaType, width, height, seed);
-        ProviderImageGenerationContract.Validate(result);
-        return result;
+        return Decode(images[0], input.Result, seed);
+    }
+
+    private static ProviderGeneratedImage Decode(JsonElement image, (int Width, int Height) size, long? seed)
+    {
+        if (image.ValueKind != JsonValueKind.String)
+            throw new ProviderProtocolException("Image provider returned invalid image data.");
+        if (System.Runtime.InteropServices.JsonMarshal.GetRawUtf8Value(image).Length > MaxEncodedImageCharacters + 2)
+            throw new ProviderProtocolException("Generated image exceeded the size limit.");
+        if (!image.TryGetBytesFromBase64(out var content))
+            throw new ProviderProtocolException("Image provider returned invalid base64 image data.");
+        // Validate accepts the three picture types only.
+        return ProviderImageGenerationContract.Validate(new ProviderGeneratedImage(
+            content, MediaViewTool.TryDetectMediaType(content) ?? "", size.Width, size.Height, seed));
     }
 
     private static void CheckDimension(JsonElement metadata, string key, int expected)

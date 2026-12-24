@@ -3096,10 +3096,10 @@ internal sealed class RunWorker(
                 ? new ParsedToolCall(call, null, null, null, null, null, null, AudioGeneration: arguments)
                 : Malformed(error);
         }
-        if (call.Name == ImageGenerateTool.Name)
+        if (ImageTools.Names.Contains(call.Name))
         {
-            return ImageGenerateTool.TryParseArguments(call.ArgumentsJson, out var arguments, out var error)
-                ? new ParsedToolCall(call, null, null, null, null, null, null, ImageGeneration: arguments)
+            return ImageTools.TryParse(call.Name, call.ArgumentsJson, out var arguments, out var error)
+                ? new ParsedToolCall(call, null, null, null, null, null, null, Image: arguments)
                 : Malformed(error);
         }
         if (call.Name == MemoryTools.SearchName)
@@ -4205,13 +4205,13 @@ internal sealed class RunWorker(
                 NotifyChanged();
                 return new(viewed.Content, true, Image: viewed.Image, Video: viewed.Video, Audio: viewed.Audio);
             }
-            else if (call.ImageGeneration is not null)
+            else if (call.Image is not null)
             {
                 if (context.AssistantAttachments is null)
                     throw new InvalidOperationException("Image attachment storage is unavailable for this run.");
                 content = await context.AssistantAttachments.GenerateImageAsync(
                     context.Claim, context.AgentId, call.ExecutionId,
-                    context.Workspace, call.ImageGeneration, cancellationToken);
+                    context.Workspace, call.Image, cancellationToken);
                 NotifyChanged();
                 return new(content, Success: true);
             }
@@ -7548,7 +7548,7 @@ internal sealed class RunWorker(
         PlaywrightPageTool.Arguments? Playwright = null,
         AttachFileArguments? Attachment = null,
         TextToSpeechArguments? TextToSpeech = null,
-        ProviderImageGenerationRequest? ImageGeneration = null,
+        ImageToolArguments? Image = null,
         ProviderAudioGenerationRequest? AudioGeneration = null,
         bool ContextStatus = false,
         ContextCompactArguments? ContextCompact = null,

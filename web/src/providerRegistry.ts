@@ -803,7 +803,7 @@ const baseUrlEndsInVersion = (type: string, url: URL) => type !== 'tensorfold' &
 /** Types whose model is fixed by the server they talk to, with what Settings says instead of a model field. */
 export const fixedProviderModels: Readonly<Record<string, { model: string; summary: string; detail: string }>> = {
   automatic1111: { model: 'last-generation', summary: 'Last A1111 generation settings',
-    detail: 'Reuses the last completed replayable text-to-image generation, including its checkpoint. Agents supply both prompts; Harness fixes output to one 1024×1024 image with a random seed.' },
+    detail: 'Reuses the settings of your last completed A1111 generation, including its checkpoint. Agents supply the prompts and the size; each call makes one image with a random seed.' },
   'stable-audio-music': { model: 'stable-audio-3-medium', summary: 'Stable Audio 3 Medium',
     detail: 'Music (1–380 s) and sound effects (1–30 s) from the Gradio server\'s generate endpoint, 8 steps. Clips are stored as Ogg Opus.' },
   'stable-audio-sound-effects': { model: 'stable-audio-3-small-sfx', summary: 'Stable Audio 3 Small SFX',

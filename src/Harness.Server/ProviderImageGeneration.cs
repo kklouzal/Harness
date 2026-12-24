@@ -1,62 +1,107 @@
-using System.Text;
 using System.Text.Json;
 
-internal sealed record ProviderImageGenerationRequest(
-    string Prompt, string NegativePrompt, string Mode = "txt2img",
-    string? SourceImagePath = null, string? SourceImageBase64 = null);
+/// <summary>
+/// One picture to make. Width and Height are the canvas the model paints; <see cref="Edit"/> starts from a picture
+/// instead of noise.
+/// </summary>
+internal sealed record ProviderImageGenerationRequest(string Prompt, string NegativePrompt,
+    int Width = ProviderImageGenerationContract.ImageSize, int Height = ProviderImageGenerationContract.ImageSize,
+    ProviderImageEdit? Edit = null)
+{
+    /// <summary>The result's size: a masked edit returns the whole source picture at its own size, everything else the canvas.</summary>
+    internal (int Width, int Height) Result => Edit is { Mask: not null } edit ? (edit.Source.Width, edit.Source.Height) : (Width, Height);
+}
 
-// Dimensions describe the requested canvas, not independently decoded image metadata.
+/// <param name="Strength">How far the result may depart from the source: 0 keeps it, 1 repaints it.</param>
+/// <param name="Mask">A PNG of the source's size, white where the picture is repainted; null repaints all of it.</param>
+/// <param name="InvertMask">Repaint what is black in the mask instead.</param>
+internal sealed record ProviderImageEdit(SourceImage Source, double Strength, byte[]? Mask = null, bool InvertMask = false);
+
+internal sealed record ProviderImageUpscaleRequest(SourceImage Source, int Scale, bool Drawing);
+
+// Width and Height are the size the picture must have; GeneratedImageSanitizer holds its container to them.
 internal sealed record ProviderGeneratedImage(byte[] Content, string MediaType, int Width, int Height, long? Seed);
 
 internal interface IProviderImageGenerationCapability
 {
     Task<ProviderGeneratedImage> GenerateAsync(
         ProviderConfig provider, ProviderImageGenerationRequest request, CancellationToken cancellationToken);
+
+    Task<ProviderGeneratedImage> UpscaleAsync(
+        ProviderConfig provider, ProviderImageUpscaleRequest request, CancellationToken cancellationToken);
 }
 
 internal static class ProviderImageGenerationContract
 {
     internal const int MaxPromptCharacters = 4_000;
-    internal const int MaxImageBytes = checked((int)AttachmentLimits.MaxFileBytes);
+    // A 16-megapixel photograph as PNG.
+    internal const int MaxImageBytes = 40 * 1024 * 1024;
+    // The square canvas. Every other canvas has about its area, which the supported models are trained on.
     internal const int ImageSize = 1024;
-    internal const int MaxSourceImageBytes = 6 * 1024 * 1024;
-    internal const int MaxSourceImageBase64Characters = 8 * 1024 * 1024;
+    internal const int MaxSide = 8192;
+    internal const int MaxPixels = 16_777_216;
+    // Longer canvases repeat their subject.
+    internal const int MaxCanvasRatio = 4;
+    internal const double MinStrength = 0.05;
 
-    internal static ProviderImageGenerationRequest Validate(ProviderImageGenerationRequest request, bool requireResolvedSource = true)
+    internal static ProviderImageGenerationRequest Validate(ProviderImageGenerationRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
-        if (!ValidPrompt(request.Prompt) || !ValidPrompt(request.NegativePrompt))
-            throw new ArgumentException("Image generation requires both positive and negative prompts, each 1–4000 Unicode characters.");
-        if (request.Mode is not ("txt2img" or "img2img"))
-            throw new ArgumentException("Image generation mode must be txt2img or img2img.");
-        if (request.Mode == "txt2img" && (request.SourceImagePath is not null || request.SourceImageBase64 is not null))
-            throw new ArgumentException("txt2img does not accept source_image or use ControlNet. Use img2img to transform an image.");
-        if (request.SourceImagePath is { } path && (string.IsNullOrWhiteSpace(path)
-            || path.Length > FileTools.MaxPathLength || Path.IsPathRooted(path)
-            || path.Split('/', '\\').Any(part => part == "..") || path.Any(char.IsControl)))
-            throw new ArgumentException("source_image must be a workspace-relative file path without parent traversal.");
-        if (request.SourceImageBase64 is { } source && (source.Length == 0
-            || source.Length > MaxSourceImageBase64Characters))
-            throw new ArgumentException("Source image exceeds the 6 MiB file / 8 MiB base64 limit or is empty.");
-        if (request.Mode == "img2img" && request.SourceImageBase64 is null
-            && (requireResolvedSource || request.SourceImagePath is null))
-            throw new ArgumentException("img2img requires source_image: a workspace-relative PNG file.");
-        if (requireResolvedSource && request.SourceImagePath is not null && request.SourceImageBase64 is null)
-            throw new ArgumentException("Source image has not been read from the workspace.");
+        RequirePrompts(request.Prompt, request.NegativePrompt);
+        if (request.Width is < 256 or > 2048 || request.Height is < 256 or > 2048 || request.Width % 8 != 0 || request.Height % 8 != 0)
+            throw new ArgumentException("An image canvas must be 256 to 2048 pixels per side, in steps of 8.");
+        if (request.Edit is { } edit && !ValidStrength(edit.Strength))
+            throw new ArgumentException($"strength must be from {MinStrength} to 1.");
         return request;
     }
 
-    internal static bool ValidDimension(int? value) => value == ImageSize;
+    internal static void RequirePrompts(string prompt, string negativePrompt)
+    {
+        if (!ValidPrompt(prompt) || !ValidPrompt(negativePrompt))
+            throw new ArgumentException($"Image generation requires both positive and negative prompts, each 1–{MaxPromptCharacters} Unicode characters.");
+    }
+
+    internal static ProviderImageUpscaleRequest Validate(ProviderImageUpscaleRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var (width, height) = (request.Source.Width, request.Source.Height);
+        if (!ValidScale(request.Scale)) throw new ArgumentException("scale must be 2, 3 or 4.");
+        if (!ValidSize(width * request.Scale, height * request.Scale))
+        {
+            var fits = Enumerable.Range(2, 3).LastOrDefault(scale => ValidSize(width * scale, height * scale));
+            throw new ArgumentException($"{width}×{height} enlarged {request.Scale} times exceeds {MaxSide} pixels per side or 16 megapixels. "
+                + (fits > 0 ? $"Use scale {fits}." : "Crop the picture first, or upscale a part of it."));
+        }
+        return request;
+    }
+
+    internal static bool ValidScale(int scale) => scale is >= 2 and <= 4;
+    internal static bool ValidStrength(double strength) => strength is >= MinStrength and <= 1;
+    internal static bool ValidSize(int width, int height) =>
+        width is > 0 and <= MaxSide && height is > 0 and <= MaxSide && (long)width * height <= MaxPixels;
     internal static bool ValidPrompt(string? value) => !string.IsNullOrWhiteSpace(value)
         && value.Length <= MaxPromptCharacters * 2 && value == value.Trim()
         && TextBounds.IsPersistable(value)
         && value.EnumerateRunes().Count() <= MaxPromptCharacters;
 
+    /// <summary>
+    /// The canvas for repainting a whole picture: its aspect ratio at the square canvas's area, in the steps of 8 the
+    /// models need. A masked edit paints its part on the square canvas and returns the picture's own size.
+    /// </summary>
+    internal static (int Width, int Height) EditCanvas(int width, int height)
+    {
+        var ratio = (double)width / height;
+        if (ratio is > MaxCanvasRatio or < 1.0 / MaxCanvasRatio)
+            throw new ArgumentException($"source_image is {width}×{height}: a whole picture may be at most {MaxCanvasRatio} times as long as wide. Crop it, or edit a part with areas or mask_image.");
+        return (Side(ratio), Side(1 / ratio));
+        static int Side(double ratio) => (int)Math.Round(ImageSize * Math.Sqrt(ratio) / 8) * 8;
+    }
+
     internal static ProviderGeneratedImage Validate(ProviderGeneratedImage? image)
     {
         if (image is null || image.Content is not { Length: > 0 and <= MaxImageBytes }
             || image.MediaType is not ("image/png" or "image/jpeg" or "image/webp")
-            || !ValidDimension(image.Width) || !ValidDimension(image.Height)
+            || !ValidSize(image.Width, image.Height)
             || image.Seed is < 0)
             throw new ProviderProtocolException("Image provider returned an invalid or oversized image result.");
         return image;
@@ -66,99 +111,31 @@ internal static class ProviderImageGenerationContract
 internal sealed class ProviderImageGenerationService(
     IProviderRegistryReader registry, ProviderAdapterCatalog adapters)
 {
-    internal async Task<ProviderGeneratedImage> GenerateAsync(
+    internal Task<ProviderGeneratedImage> GenerateAsync(
         Guid ownerUserId, ProviderImageGenerationRequest request, CancellationToken cancellationToken)
     {
-        if (ownerUserId == Guid.Empty) throw new ArgumentException("Owner user ID is required.", nameof(ownerUserId));
         ProviderImageGenerationContract.Validate(request);
+        return RunAsync(ownerUserId, (capability, provider) => capability.GenerateAsync(provider, request, cancellationToken), cancellationToken);
+    }
+
+    internal Task<ProviderGeneratedImage> UpscaleAsync(
+        Guid ownerUserId, ProviderImageUpscaleRequest request, CancellationToken cancellationToken)
+    {
+        ProviderImageGenerationContract.Validate(request);
+        return RunAsync(ownerUserId, (capability, provider) => capability.UpscaleAsync(provider, request, cancellationToken), cancellationToken);
+    }
+
+    private async Task<ProviderGeneratedImage> RunAsync(Guid ownerUserId,
+        Func<IProviderImageGenerationCapability, ProviderConfig, Task<ProviderGeneratedImage>> run, CancellationToken cancellationToken)
+    {
+        if (ownerUserId == Guid.Empty) throw new ArgumentException("Owner user ID is required.", nameof(ownerUserId));
         var provider = await registry.GetDefaultImageGenerationAsync(ownerUserId, cancellationToken);
         if (provider is null || !provider.Enabled
             || !adapters.TryResolveCapability<IProviderImageGenerationCapability>(provider.Type, out var capability))
             throw new ProviderUnavailableException("No image was generated: no enabled image-generation default is configured. An Administrator sets one in Settings → Providers; tell the user.");
-        var image = ProviderImageGenerationContract.Validate(await capability!.GenerateAsync(provider, request, cancellationToken));
+        var image = ProviderImageGenerationContract.Validate(await run(capability!, provider));
         cancellationToken.ThrowIfCancellationRequested();
         // Sanitize before any workspace file, attachment, hash, or channel sees image bytes.
         return GeneratedImageSanitizer.Sanitize(image);
-    }
-}
-
-internal static class ImageGenerateTool
-{
-    internal const string Name = "image_generate";
-    internal static readonly HarnessToolDefinition ToolDefinition = new(
-        Name,
-        "Create or transform images: enabled default; prompt and negative_prompt required; " +
-        "not scripts/direct API calls unless requested. 1024x1024; auto-attaches. " +
-        "Inspect with media_view (its path: the result's workspace_path). Cancelled work may run; no blind retry.",
-        JsonSerializer.SerializeToElement(new
-        {
-            type = "object",
-            properties = new
-            {
-                prompt = new
-                {
-                    type = "string",
-                    minLength = 1,
-                    maxLength = ProviderImageGenerationContract.MaxPromptCharacters,
-                    description = "Subject/action, setting, composition, lighting, style; exclusions in negative_prompt."
-                },
-                negative_prompt = new
-                {
-                    type = "string",
-                    minLength = 1,
-                    maxLength = ProviderImageGenerationContract.MaxPromptCharacters,
-                    description = "Unwanted terms (blur, watermark). Avoid negations and contradictions."
-                },
-                mode = new
-                {
-                    type = "string",
-                    @enum = new[] { "txt2img", "img2img" },
-                    @default = "txt2img"
-                },
-                source_image = new
-                {
-                    type = "string",
-                    minLength = 1,
-                    maxLength = FileTools.MaxPathLength,
-                    description = "PNG path, at most 6 MiB; img2img only/required, also feeds ControlNet. txt2img disables ControlNet. No inpainting."
-                }
-            },
-            required = new[] { "prompt", "negative_prompt" },
-            additionalProperties = false
-        }), RequiresStrictArguments: false);
-
-    internal static bool TryParseArguments(string json, out ProviderImageGenerationRequest? arguments, out string? error)
-    {
-        arguments = null;
-        if (!AttachmentToolJson.TryParseObject(json, Name,
-                ["prompt", "negative_prompt", "mode", "source_image"], out var document, out error))
-        {
-            error += " No image was generated. Use exactly prompt and negative_prompt (both required); optional fields: mode, source_image. Correct the arguments before retrying.";
-            return false;
-        }
-        using (document)
-        {
-            var root = document.RootElement;
-            if (!AttachmentToolJson.TryRequiredString(root, Name, "prompt",
-                    ProviderImageGenerationContract.MaxPromptCharacters * 2, true, out var prompt, out error)) return false;
-            if (!AttachmentToolJson.TryRequiredString(root, Name, "negative_prompt",
-                    ProviderImageGenerationContract.MaxPromptCharacters * 2, true, out var negativePrompt, out error)) return false;
-            if (!ProviderImageGenerationContract.ValidPrompt(prompt)
-                || !ProviderImageGenerationContract.ValidPrompt(negativePrompt))
-            {
-                error = $"Image prompts must contain 1–{ProviderImageGenerationContract.MaxPromptCharacters} Unicode characters.";
-                return false;
-            }
-            string? mode = "txt2img", sourceImage = null;
-            if (root.TryGetProperty("mode", out _) && !AttachmentToolJson.TryRequiredString(root, Name,
-                "mode", 7, false, out mode, out error)) return false;
-            if (root.TryGetProperty("source_image", out _) && !AttachmentToolJson.TryRequiredString(root, Name,
-                "source_image", FileTools.MaxPathLength, false, out sourceImage, out error)) return false;
-            var request = new ProviderImageGenerationRequest(prompt!, negativePrompt!, mode!, sourceImage);
-            try { ProviderImageGenerationContract.Validate(request, requireResolvedSource: false); }
-            catch (ArgumentException exception) { error = exception.Message; return false; }
-            arguments = request;
-            return true;
-        }
     }
 }

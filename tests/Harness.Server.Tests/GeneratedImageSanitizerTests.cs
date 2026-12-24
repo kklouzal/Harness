@@ -10,7 +10,7 @@ public sealed class GeneratedImageSanitizerTests
     // ImageMagick-generated 1024x1024 grayscale baseline JPEG, gzip-compressed only
     // to keep this fixture readable. WebP is a real 1024x1024 lossless gray image.
     private const string GzipJpeg = "H4sIAAAAAAAAA+3OOwqAMBCE4VlIEbCJ4H0shICe2sJD+Gi8yZqUamkn/7fdDAzrq59KUx6zzCQrJz80yL+a1cSgUGZb+aKuLt/VNL3TXbG+0j8LAAAAAADwQ75dEuWIlp4QAAA=";
-    private const string LosslessWebp = "UklGRlAAAABXRUJQVlA4TEMAAAAv/8P/AAdQv/rVr/8BgUCyv/kERfQ/4z//+c9//vOf//znP//5z3/+85///Oc///nPf/7zn//85z//+c9//vOf//zfAA==";
+    internal const string LosslessWebp = "UklGRlAAAABXRUJQVlA4TEMAAAAv/8P/AAdQv/rVr/8BgUCyv/kERfQ/4z//+c9//vOf//znP//5z3/+85///Oc///nPf/7zn//85z//+c9//vOf//zfAA==";
     private static readonly byte[] Secret = "private-generation-metadata"u8.ToArray();
 
     [Theory]
@@ -299,7 +299,7 @@ public sealed class GeneratedImageSanitizerTests
         return result;
     }
 
-    private static byte[] JpegWithoutApp0()
+    internal static byte[] JpegWithoutApp0()
     {
         using var input = new MemoryStream(Convert.FromBase64String(GzipJpeg));
         using var gzip = new GZipStream(input, CompressionMode.Decompress);
@@ -319,7 +319,7 @@ public sealed class GeneratedImageSanitizerTests
 
     private static byte[] WebpExtendedHeader(byte flags) => WebpChunk("VP8X", [flags, 0, 0, 0, 255, 3, 0, 255, 3, 0]);
 
-    private static byte[] WebpChunk(string type, byte[] data)
+    internal static byte[] WebpChunk(string type, byte[] data)
     {
         var result = new byte[8 + data.Length + (data.Length & 1)];
         Encoding.ASCII.GetBytes(type).CopyTo(result, 0);
@@ -327,7 +327,7 @@ public sealed class GeneratedImageSanitizerTests
         data.CopyTo(result, 8); return result;
     }
 
-    private static byte[] Webp(params byte[][] chunks)
+    internal static byte[] Webp(params byte[][] chunks)
     {
         var result = Concat("RIFF\0\0\0\0WEBP"u8.ToArray(), Concat(chunks));
         BinaryPrimitives.WriteUInt32LittleEndian(result.AsSpan(4), (uint)result.Length - 8);

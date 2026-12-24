@@ -56,7 +56,7 @@ public sealed class ModelFacingContractTests
     [Fact]
     public void PrivateFunctionsAreNotIntroducedIntoTheForegroundOrChildCatalog()
     {
-        Assert.Equal(32, HarnessToolCatalog.All.Count);
+        Assert.Equal(34, HarnessToolCatalog.All.Count);
         Assert.DoesNotContain(HarnessToolCatalog.All, tool => tool.Name.StartsWith("submit_", StringComparison.Ordinal));
         // A member loses subagent, yield_until and ask_user, and gains team.
         Assert.Equal(HarnessToolCatalog.All.Count - 2, HarnessToolCatalog.ChildTools.Count);
@@ -195,7 +195,8 @@ public sealed class ModelFacingContractTests
         Assert.Contains("No undo", ExecCancelTool.ToolDefinition.Description);
         Assert.Contains("not task success", ExecStatusTool.ToolDefinition.Description);
         Assert.Contains("Inspect with media_view", ImageGenerateTool.ToolDefinition.Description);
-        Assert.Contains("no blind retry", ImageGenerateTool.ToolDefinition.Description);
+        foreach (var tool in new[] { ImageGenerateTool.ToolDefinition, ImageEditTool.ToolDefinition })
+            Assert.Contains("no blind retry", tool.Description);
         Assert.Contains("tab: 0-based", PlaywrightPageTool.ToolDefinition.InputSchema.GetProperty("properties").GetProperty("index").GetProperty("description").GetString());
     }
 }
