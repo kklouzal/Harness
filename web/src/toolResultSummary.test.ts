@@ -29,9 +29,10 @@ test('memory_get, memory_list and memory_edit are told in words', () => {
   assert.deepEqual(toolResultSummary('memory_get', json({ id: 'memory:1' }), json({ found: false, memory: null })),
     { headline: 'Looked up a memory entry: not found.', items: [], note: null })
   assert.deepEqual(toolResultSummary('memory_get', null, json({ found: true, memory: { id: 'memory:1', content: 'Owner likes Lisbon.' },
-    receipt: { id: 'memory:1', action: 'remember', curation_status: 'curated', outcome: 'applied', pages: ['people/owner/travel.md'], recall_suppressed: false } })), {
+    receipt: { id: 'memory:1', action: 'remember', curation_status: 'curated', outcome: 'applied',
+      pages: ['people/owner/travel.md', { id: 'memory:2', title: 'Trips', path: 'trips', snippet: 'Lisbon in May.' }], recall_suppressed: false } })), {
     headline: 'Read a memory entry.',
-    items: ['Owner likes Lisbon.', 'Request: remember Curation: curated. Outcome: applied.', 'Page: people/owner/travel.md'], note: null,
+    items: ['Owner likes Lisbon.', 'Request: remember Curation: curated. Outcome: applied.', 'Page: people/owner/travel.md', 'Page: Trips (trips): Lisbon in May.'], note: null,
   })
   assert.deepEqual(toolResultSummary('memory_list', '{}', json({ memories: [
     { id: 'memory:1', title: 'Travel', path: 'people/owner/travel.md', snippet: 'Likes Lisbon.', updated_at: '2026-11-01T00:00:00Z', curation_status: 'pending' }] })), {

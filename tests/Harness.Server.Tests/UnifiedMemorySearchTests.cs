@@ -99,6 +99,29 @@ public sealed class UnifiedMemorySearchTests
             }
         });
 
+    [Fact]
+    public void APageIsOneResultWithItsTwoBestPassages()
+    {
+        Guid page = Guid.NewGuid(), other = Guid.NewGuid(), last = Guid.NewGuid();
+        ActiveMemoryCandidate Passage(Guid source, string header, string content) =>
+            new(Guid.NewGuid().ToString(), true, source, "Neo", header, content, DateTime.UtcNow, null, true, 1);
+        IReadOnlyList<(Guid Id, string Snippet)> Results(int limit, params ActiveMemoryCandidate[] ranked) =>
+            MemoryRecallSearch.ToolResults(ranked, limit, new HashSet<string>(StringComparer.Ordinal));
+
+        var results = Results(3,
+            Passage(page, "Page: Neo › Health", "Allergic to salmon."), Passage(page, "Page: Neo › Walks", "Walks at eight."),
+            Passage(page, "Page: Neo › Toys", "Likes a ball."), Passage(other, "Page: Max", "Eats salmon."), Passage(last, "Page: Vet", "Opens at nine."));
+        // The page's other passages take no place from other pages, and each kept one names its section.
+        Assert.Equal([page, other, last], results.Select(result => result.Id));
+        Assert.Equal("Page: Neo › Health\nAllergic to salmon.\n\nPage: Neo › Walks\nWalks at eight.", results[0].Snippet);
+        // Two passages of one section share its header.
+        Assert.Equal("Page: Neo › Health\nAllergic to salmon.\n…\nVaccinated in May.", Assert.Single(Results(4,
+            Passage(page, "Page: Neo › Health", "Allergic to salmon."), Passage(page, "Page: Neo › Health", "Vaccinated in May."))).Snippet);
+        // The limit counts pages, and a full result list ends the search.
+        Assert.Equal("Page: Neo › Health\nAllergic to salmon.", Assert.Single(Results(1,
+            Passage(page, "Page: Neo › Health", "Allergic to salmon."), Passage(page, "Page: Neo › Walks", "Walks at eight."))).Snippet);
+    }
+
     [PostgreSqlFact]
     public Task CurationReplacesCandidateWithWikiWithoutDuplicateRecall() =>
         WithScope(async (connectionString, owner, agent) =>

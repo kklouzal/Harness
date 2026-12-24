@@ -4213,13 +4213,12 @@ internal sealed class RunWorker(
                     MemoryRecallSearch.ListSize,
                     cancellationToken);
                 var seenContent = new HashSet<string>(StringComparer.Ordinal);
-                var results = MemoryRecallSearch.ToolResults(storedRecall.Candidates, call.Search.Limit, seenContent)
-                    .Select(result => new MemorySearchPayload(MemoryTools.StableId(result.Id), result.Snippet)).ToList();
+                var results = MemoryRecallSearch.ToolResults(storedRecall.Candidates, call.Search.Limit, seenContent);
                 void AddResult(Guid id, string memory)
                 {
                     if (results.Count == call.Search.Limit) return;
                     if (!seenContent.Add(MemoryRecallSearch.NormalizeBody(memory))) return;
-                    results.Add(new MemorySearchPayload(MemoryTools.StableId(id), MemoryTools.Snippet(memory)));
+                    results.Add((id, MemoryTools.Snippet(memory)));
                 }
 
                 // Conversation history needs the embedding provider and a current index. Report any reduced coverage so
@@ -4285,7 +4284,7 @@ internal sealed class RunWorker(
                 {
                     results = results.Select(result => new
                     {
-                        id = result.Id,
+                        id = MemoryTools.StableId(result.Id),
                         snippet = result.Snippet
                     })
                 }), recallNote);
@@ -4328,26 +4327,7 @@ internal sealed class RunWorker(
                 var rememberedId = page?.Id ?? result?.Id;
                 var rememberedContent = page?.Markdown ?? result?.Content;
                 content = stored is not null
-                    ? JsonSerializer.Serialize(new
-                    {
-                        found = true,
-                        memory = stored.Content is null ? null : new
-                        {
-                            id = MemoryTools.StableId(stored.Id),
-                            content = stored.Content
-                        },
-                        receipt = new
-                        {
-                            id = MemoryTools.StableId(stored.Id),
-                            action = stored.Action,
-                            curation_status = stored.CurationStatus,
-                            // What curation did with it and which pages it touched; the failure's category when it failed.
-                            outcome = stored.Outcome,
-                            pages = stored.Pages is { Count: > 0 } pages ? pages : null,
-                            error = stored.ErrorCategory,
-                            recall_suppressed = stored.RecallSuppressed
-                        }
-                    }, ModelInputJson.EscapedWithoutNulls)
+                    ? MemoryTools.RequestResult(stored)
                     : JsonSerializer.Serialize(rememberedId is null
                     ? new { found = false, memory = (object?)null }
                     : new
@@ -7504,7 +7484,6 @@ internal sealed class RunWorker(
         HarnessVideoInput? Video = null,
         HarnessAudioInput? Audio = null);
     private sealed record CronToolExecutionResult(string Content, bool Success, string? Error);
-    private sealed record MemorySearchPayload(string Id, string Snippet);
     private sealed record ToolExecutionContext(
         string ConnectionString,
         RunClaim Claim,

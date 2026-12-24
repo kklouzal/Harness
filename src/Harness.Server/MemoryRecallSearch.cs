@@ -271,25 +271,33 @@ internal sealed class MemoryRecallSearch(string connectionString)
     }
 
     /// <summary>
-    /// memory_search's results from fused candidates: an exact duplicate body takes one slot (separate identities stay
-    /// stored), at most two passages of one page, and each a Wiki page's (or explicit request's) memory id with its
-    /// passage under its header as the snippet.
+    /// memory_search's results from fused candidates: each Wiki page (or explicit request) once, by its memory id, in the
+    /// order of its best passage. The snippet is that passage under its header (page title and section) and, when it was
+    /// matched before the results were full, the page's second-best one. An exact duplicate body is left out (separate
+    /// identities stay stored).
     /// </summary>
-    internal static IReadOnlyList<(Guid Id, string Snippet)> ToolResults(IReadOnlyList<ActiveMemoryCandidate> candidates, int limit,
+    internal static List<(Guid Id, string Snippet)> ToolResults(IReadOnlyList<ActiveMemoryCandidate> candidates, int limit,
         ISet<string> seenContent)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(limit, MemoryTools.MaxLimit);
-        var results = new List<(Guid, string)>(limit);
-        var perPage = new Dictionary<Guid, int>();
+        var results = new List<(Guid Id, string Snippet)>(limit);
+        var pages = new Dictionary<Guid, (int Index, string Header, bool Complete)>();
         foreach (var candidate in candidates)
         {
             if (results.Count == limit) break;
-            perPage.TryGetValue(candidate.SourceId, out var shown);
-            if (shown == 2) continue;
-            if (!seenContent.Add(NormalizeBody(candidate.Content))) continue;
-            perPage[candidate.SourceId] = shown + 1;
-            results.Add((candidate.SourceId, MemoryTools.Snippet(candidate.Header.Length == 0 ? candidate.Content : candidate.Header + "\n" + candidate.Content)));
+            var known = pages.TryGetValue(candidate.SourceId, out var page);
+            if (page.Complete || !seenContent.Add(NormalizeBody(candidate.Content))) continue;
+            var headed = candidate.Header.Length == 0 ? candidate.Content : candidate.Header + "\n" + candidate.Content;
+            if (!known)
+            {
+                pages[candidate.SourceId] = (results.Count, candidate.Header, false);
+                results.Add((candidate.SourceId, MemoryTools.Snippet(headed)));
+                continue;
+            }
+            pages[candidate.SourceId] = page with { Complete = true };
+            results[page.Index] = (candidate.SourceId, results[page.Index].Snippet + (candidate.Header == page.Header
+                ? "\n…\n" + MemoryTools.Snippet(candidate.Content) : "\n\n" + MemoryTools.Snippet(headed)));
         }
         return results;
     }

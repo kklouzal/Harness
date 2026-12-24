@@ -6330,9 +6330,9 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Equal("pending", providerResult.RootElement.GetProperty("curation_status").GetString());
                 var candidateReference = providerResult.RootElement.GetProperty("id").GetString()!;
                 var candidateId = Guid.Parse(candidateReference["memory:".Length..]);
-                // queued, action, saved, searchable_now, curation_status, id: the receipt names what was queued.
+                // queued, action, saved, searchable_now, curation_status, id, note: the receipt names what was queued.
                 Assert.Equal("remember", providerResult.RootElement.GetProperty("action").GetString());
-                Assert.Equal(6, providerResult.RootElement.EnumerateObject().Count());
+                Assert.Equal(7, providerResult.RootElement.EnumerateObject().Count());
                 using var receiptResult = JsonDocument.Parse(executions[1].ProviderResultContent!);
                 Assert.True(receiptResult.RootElement.GetProperty("found").GetBoolean());
                 var remembered = receiptResult.RootElement.GetProperty("memory");

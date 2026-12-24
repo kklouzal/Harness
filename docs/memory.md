@@ -7,7 +7,7 @@ The model-facing contract uses neutral `memory:<uuid>` references, content and a
 | Tool | Behavior |
 |---|---|
 | `memory_search` | Bounded relevant recall; default four results, maximum twelve. A `note` reports reduced coverage: conversation-history recall unavailable (no usable embedding provider, unreachable/busy or unusable responses, or no query embedding within 2 s, when the Wiki is searched lexically) or other agent messages still queued for indexing. Saved memories are still returned; an empty result is never presented as complete recall. |
-| `memory_get` | Resolve a known current/legacy reference into the neutral result or explicit missing/suppressed receipt state. A bare UUID or padded reference is unambiguous (every result uses `memory:`) and resolves with a `note` naming the canonical `memory:<uuid>` form. |
+| `memory_get` | Resolve a known current/legacy reference into the neutral result or explicit missing/suppressed receipt state. A `memory_edit` request's ID leads to [what became of it](#what-became-of-a-request). A bare UUID or padded reference is unambiguous (every result uses `memory:`) and resolves with a `note` naming the canonical `memory:<uuid>` form. |
 | `memory_edit` | Queue `remember`, `revise` or `forget` with 1–32,768 trimmed Unicode scalar values. |
 | `memory_list` | Recent bounded entries, snippets and curation status without another model call. |
 
@@ -20,6 +20,15 @@ Failed `memory_search`/`memory_get`/`memory_list` calls say that nothing changed
 An explicit remember is durably saved and immediately eligible for lexical recall and direct retrieval. Bounded ranking does not guarantee inclusion in every search; use the acknowledged ID to verify that save. Revisions and forgetting require asynchronous curation, so a queued acknowledgement is not a completed mutation.
 
 Saved-memory recall ranks [Wiki passages](#wiki-passages) and eligible explicit remembers in one database snapshot rather than letting a separate first tier always crowd out fresh requests. Message recall combines configured semantic indexing with lexical and recency signals and diversity bounds. Exact duplicates and suppressed content are excluded. The joint lexical query gives identical Wiki/explicit-recall bodies one result slot before applying the limit; separate stored identities and curator page evidence remain intact. This is exact text deduplication, not semantic merging or a guarantee of completeness. Completed write receipts can remain readable while their original content is no longer eligible for recall; `curated` means reconciliation completed, not that the request was retained verbatim.
+
+### What became of a request
+
+`memory_get` with the ID a `memory_edit` returned answers in one step:
+
+- **Waiting or being curated:** a `remember` returns its saved text; a `revise` or `forget` says that nothing has changed yet and repeats the request (its first 500 characters). Curation starts at once but gives way to other work on its model server, so it may run only after the run that asked has ended; the receipts say so.
+- **Curated, one page:** `memory` is that page as it is now, with its own ID, title, path and content (up to 8,000 characters).
+- **Curated, a larger page or several pages (at most eight):** `receipt.pages` names each by ID, title and path, with the text this request wrote there (its first 500 characters) as `snippet` where [block provenance](#block-provenance) knows it. A page that has since been merged or removed has `exists: false`.
+- **Curated without a page, not kept, or failed:** the `note` says which. The submitted text is not returned again once curation is done with it.
 
 ## Active memory
 
@@ -85,7 +94,7 @@ Guardrails: at least 40 sampled messages and 8 relevant judgements, or nothing c
 
 Recall reads the Wiki as **passages**: each page is split on its headings, then into passages of at most about 600 characters (blocks first, then lines, sentences and words). Each passage keeps a contextual header, `Page: TITLE › SECTION › SUBSECTION`, which is part of its full-text vector and of the text it is embedded with, so a passage keeps its meaning outside its page. A page change queues the page (`memory_wiki_passage_jobs`, by trigger), and the memory index worker rebuilds its passages before message jobs: a passage whose text did not change keeps its vector, a changed one is embedded again. Passages belong to the page's current revision only, so text a page no longer has is never recalled, a deleted page takes its passages with it, and suppressed pages are excluded. Without an embedding provider the passages are still written and searched lexically; a later embedding profile re-queues them.
 
-`memory_search` reads the Wiki through the same index and hybrid ranking (plus the pending explicit remembers, lexically, in the same snapshot): a Wiki result is the passage under its header, with the page's `memory:` ID, and at most two passages of one page. A page whose passages are not yet built at its current revision is matched whole, lexically, so an edit is never invisible while the worker catches up. A query made only of stop words, such as a person named Will or May (English full text drops them on both sides), is matched word for word as written (PostgreSQL's `simple` configuration) instead; a query with any content word keeps English full text with its stemming, and a partial word is found only by its vector. The result shape and limits are unchanged.
+`memory_search` reads the Wiki through the same index and hybrid ranking (plus the pending explicit remembers, lexically, in the same snapshot): a Wiki result is a page, once, by its `memory:` ID, in the order of its best passage. Its snippet is that passage under its header (page title and section), followed by the page's second-best passage when that one was matched before the results were full; the limit counts pages, so a page's second passage takes no place from another page. A page whose passages are not yet built at its current revision is matched whole, lexically, so an edit is never invisible while the worker catches up. A query made only of stop words, such as a person named Will or May (English full text drops them on both sides), is matched word for word as written (PostgreSQL's `simple` configuration) instead; a query with any content word keeps English full text with its stemming, and a partial word is found only by its vector.
 
 ### Embedding task formats
 
