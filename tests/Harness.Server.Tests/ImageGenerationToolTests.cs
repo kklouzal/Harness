@@ -11,13 +11,13 @@ public sealed class ImageGenerationToolTests
     [Fact]
     public void MisspelledNegativePromptIsRejectedWithAnActionableSchemaCorrection()
     {
-        Assert.False(ImageTools.TryParse(ImageGenerateTool.Name, 
+        Assert.False(ImageTools.TryParse(ImageGenerateTool.Name,
             "{\"prompt\":\"subject\",\"et_negative_prompt\":\"blur\"}", out var arguments, out var error));
         Assert.Null(arguments);
         Assert.Contains("unsupported property 'et_negative_prompt'", error);
         Assert.Contains("Use exactly prompt and negative_prompt", error);
         Assert.Contains("No image was generated", error);
-        Assert.True(ImageTools.TryParse(ImageGenerateTool.Name, 
+        Assert.True(ImageTools.TryParse(ImageGenerateTool.Name,
             "{\"prompt\":\"subject\",\"negative_prompt\":\"blur\"}", out _, out _));
     }
 
