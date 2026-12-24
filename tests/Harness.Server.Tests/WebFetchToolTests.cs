@@ -272,6 +272,21 @@ public sealed class WebFetchToolTests
             """.ReplaceLineEndings("\n"), result.Markdown);
     }
 
+    // A wiki puts its language switcher into <main> without navigation markup; hreflang still says what the links are.
+    [Fact]
+    public void ALongLanguageSwitcherInsideTheContentIsNamedInsteadOfListed()
+    {
+        string List(params string[] languages) => "<ul>" + string.Concat(languages.Select((language, index) =>
+            $"""<li class="x"> <a hreflang="{language}" href="https://{language}.example.org/{index}"><span>Name {index}</span></a></li>""")) + "</ul>";
+        string Markdown(string list) => Convert($"<html><body><main><h1>Beagle</h1>{list}<p>Prose.</p></main></body></html>").Markdown;
+
+        Assert.Equal("# Beagle\n\n(5 links to other language versions left out)\n\nProse.", Markdown(List("de", "fr", "it", "pl", "sv")).Trim());
+        // Content stays: a few languages, a list of articles in one language, a list that says more than the links.
+        Assert.Contains("https://de.example.org/0", Markdown(List("de", "fr", "it", "pl")));
+        Assert.Contains("https://en.example.org/4", Markdown(List("en", "en", "en", "en", "en")));
+        Assert.Contains("https://de.example.org/0", Markdown(List("de", "fr", "it", "pl", "sv").Replace("Name 0</span></a>", "Name 0</span></a> (draft)", StringComparison.Ordinal)));
+    }
+
     [Fact]
     public void BodyFallbackRemovesPageChromeButKeepsLayoutTableContent()
     {

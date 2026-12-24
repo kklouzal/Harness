@@ -16,6 +16,7 @@ internal static class HtmlMarkdown
     private const int MaxAttributeValueLength = 4_096;
     private const int MaxTitleLength = 300;
     private const int MaxTableColumns = 64;
+    private const int MinLanguageVersions = 5; // a shorter language list costs less than it is worth leaving out
     private const int MaxCellText = 2_000; // more than this in one cell is prose in a layout table, not data
 
     internal sealed record Result(string Markdown, string? Title, bool Truncated, bool LittleText);
@@ -83,7 +84,7 @@ internal static class HtmlMarkdown
     private static readonly HashSet<string> BlockContent = new(StringComparer.Ordinal)
     { "table", "pre", "ul", "ol", "dl", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6" };
     private static readonly HashSet<string> KeptAttributes = new(StringComparer.Ordinal)
-    { "href", "src", "alt", "class", "id", "role", "hidden", "aria-hidden", "style", "start", "open", "colspan" };
+    { "href", "hreflang", "src", "alt", "class", "id", "role", "hidden", "aria-hidden", "style", "start", "open", "colspan" };
     private static readonly HashSet<string> Headings = new(StringComparer.Ordinal) { "h1", "h2", "h3", "h4", "h5", "h6" };
 
     private sealed class TreeBuilder(string html, CancellationToken token)
@@ -694,9 +695,33 @@ internal static class HtmlMarkdown
             return text.Replace("(", "%28", StringComparison.Ordinal).Replace(")", "%29", StringComparison.Ordinal);
         }
 
+        // The language switcher of a page that puts it in its content without navigation markup: a list whose items are each
+        // only a link to another language (hreflang, every one different). Its length, or 0 for any other list.
+        private static int LanguageVersions(Node list)
+        {
+            if (list.Children is null) return 0;
+            var languages = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in list.Children)
+            {
+                if (item.Tag is null && string.IsNullOrWhiteSpace(item.Text)) continue;
+                if (item.Tag != "li") return 0;
+                var link = item;
+                while (link is { Tag: not "a" }) link = link.Children?.FirstOrDefault(child => child.Tag is not null);
+                if (link?.Attribute("hreflang") is not { Length: > 0 } language || link.TextLength != item.TextLength
+                    || !languages.Add(language)) return 0;
+            }
+            return languages.Count >= MinLanguageVersions ? languages.Count : 0;
+        }
+
         private void List(Node node, bool ordered)
         {
             writer.Block();
+            if (LanguageVersions(node) is > 0 and var versions)
+            {
+                writer.Text($"({versions} links to other language versions left out)");
+                writer.Block();
+                return;
+            }
             var number = ordered && int.TryParse(node.Attribute("start"), out var start) && start is >= 0 and < 1_000_000
                 ? start : 1;
             if (node.Children is not null)
