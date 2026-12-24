@@ -7,6 +7,7 @@ import { composerActionLabel, queuedTurnPreview, type QueuedTurn } from './compo
 import { providerMetricsLabel } from './providerTelemetry.ts'
 import { QUEUE_EXPLANATION, STEER_EXPLANATION, idleContextActionBlocked, queueHoldExplanation, type QueueHold, type ServerQueuedTurn } from './serverQueue.ts'
 import { KeyboardScrollable } from './messageBody.ts'
+import { focusIfDropped } from './focusRestore.ts'
 import { AttachmentInlineMedia, ConfirmButton, Dialog, attachmentKindLabel } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
 import { Icon } from './icons.tsx'
@@ -94,7 +95,7 @@ type ChatComposerProps = {
   postMessage: (event: FormEvent) => void
   cancelQueuedTurnEdit: (keepDraft?: boolean) => void
   uploadAttachments: (files: Iterable<File> | null) => void
-  removeStagedAttachment: (attachmentId: string) => void
+  removeStagedAttachment: (attachmentId: string) => Promise<void>
   retryFailedQueuedTurn: () => void
   steerQueuedHead: (turn: QueuedTurn) => void
   beginQueuedTurnEdit: (turn: QueuedTurn) => void
@@ -425,15 +426,24 @@ export const ChatComposer = memo(function ChatComposer({
               </div>
               <button
                 aria-label={`Remove ${attachment.fileName}`}
-                onClick={() => void removeStagedAttachment(attachment.id)}
+                className="icon-button"
+                onClick={(event) => {
+                  // The button goes with its file: focus moves to the next file's, or to the message box after the last.
+                  const row = event.currentTarget.closest('li')
+                  const next = (row?.nextElementSibling ?? row?.previousElementSibling)?.querySelector<HTMLElement>(':scope > button')
+                  void removeStagedAttachment(attachment.id).then(() => focusIfDropped(() => next?.isConnected ? next : textarea.current))
+                }}
+                title="Remove"
                 type="button"
-              >Remove</button>
+              ><Icon name="close" /></button>
             </li>
           ))}
         </ul>
       )}
       {lengthNote && <p className="attachment-notice composer-length-note" role="status">{lengthNote}</p>}
-      {attachmentNotices.map((notice) => <p className="attachment-notice" key={notice} role="status">{notice}</p>)}
+      {attachmentNotices.length > 0 && <KeyboardScrollable as="div" className="attachment-notices" contentKey={attachmentNotices} label="Notices about the files">
+        {attachmentNotices.map((notice, index) => <p className="attachment-notice" key={index} role="status">{notice}</p>)}
+      </KeyboardScrollable>}
       {attachmentError && <p className="attachment-error" role="alert">{attachmentError}</p>}
       {/* With its usage hidden the status is one line, cut short if need be, except for the reason a queued message failed. */}
       <div className="queue-status" data-one-line={(hasUsage && !showUsage && !failedQueuedTurn) || undefined} id="message-queue-status">

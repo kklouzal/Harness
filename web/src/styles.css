@@ -2040,7 +2040,9 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .queue-latest-content p, .queue-explanation p { margin: 0; }
 .queue-latest-content p + p { margin-top: var(--space-1); }
 .staged-attachments, .message-attachments { margin: var(--space-2) 0 0; padding: 0; list-style: none; }
-.message-form > .staged-attachments { order: 5; }
+/* Small tiles in a list of bounded height: however many files wait, the transcript and Send stay on the screen. 35.5rem is what
+   the rest of the page and a strip of the transcript take on a phone; a lower screen shows one row. */
+.message-form > .staged-attachments { order: 5; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(15rem, 100%), 1fr)); gap: 0.375rem; max-height: clamp(3.5rem, calc(var(--visual-viewport-height, 100dvh) - 35.5rem), var(--staged-height, 11rem)); margin-inline: var(--space-3); overflow-y: auto; overscroll-behavior: contain; }
 /* Skills attached to the message: pills above the box. */
 /* Under the pills: which attached skill the delivery window would hold back. */
 .message-form > .attachment-notice.skill-size-warning { order: 3; }
@@ -2088,23 +2090,27 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
   .skill-picker { overflow-y: auto; overscroll-behavior: contain; position: fixed; left: 0; right: 0; bottom: 0; width: auto; max-height: 70dvh; padding: var(--space-3) var(--space-4) calc(var(--space-3) + env(safe-area-inset-bottom)); border-radius: var(--radius-surface) var(--radius-surface) 0 0; }
 }
 .staged-attachments li, .message-attachments li { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); padding: var(--space-2) var(--space-3); border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-frame); font-size: var(--text-xs); }
-.staged-attachments li + li, .message-attachments li + li { margin-top: 0.375rem; }
+.message-attachments li + li { margin-top: 0.375rem; }
 .staged-attachments span, .message-attachments span { min-width: 0; overflow-wrap: anywhere; }
 .staged-attachments strong, .message-attachments strong { font-weight: 550; }
-.staged-attachments button { min-height: 1.625rem; padding: 0 var(--space-2); font-size: var(--text-xs); }
 .staged-attachments small, .message-attachments small { display: block; margin-top: 0.15rem; color: var(--color-muted); font-size: var(--text-2xs); }
 .message-attachments a { flex: none; font-size: var(--text-xs); font-weight: 550; }
 .attachment-item-main { display: grid; min-width: 0; flex: 1; gap: var(--space-2); }
 .attachment-image, .attachment-video { display: block; width: auto; max-width: min(32rem, 100%); max-height: 24rem; border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-inset); object-fit: contain; }
 /* The button around either (mediaThumbnail.ts), limited like them: its width is otherwise what the media would take without that limit. */
-.media-thumbnail, .staged-attachments .media-thumbnail { display: block; position: relative; width: fit-content; max-width: min(32rem, 100%); min-height: 0; padding: 0; border: 0; border-radius: var(--radius-control); background: none; box-shadow: none; line-height: 0; cursor: zoom-in; }
+.media-thumbnail { display: block; position: relative; width: fit-content; max-width: min(32rem, 100%); min-height: 0; padding: 0; border: 0; border-radius: var(--radius-control); background: none; box-shadow: none; line-height: 0; cursor: zoom-in; }
 .media-thumbnail:hover > :is(img, video) { border-color: var(--color-accent-border); }
 .media-play { position: absolute; inset: 0; width: 3rem; height: 3rem; margin: auto; border: 1px solid var(--color-border-strong); border-radius: 50%; color: var(--color-text); background: var(--color-surface-raised); fill: currentColor; }
 .attachment-audio { display: block; width: min(32rem, 100%); }
 .generated-audio { margin: 0.5rem 0; }
 .media-recovery { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .media-recovery > span { flex-basis: 100%; }
-.staged-attachments .attachment-image, .staged-attachments .attachment-video { max-height: 12rem; }
+.staged-attachments li { gap: var(--space-2); padding: 0.375rem; }
+.staged-attachments .attachment-item-main { display: flex; flex-wrap: wrap; align-items: center; }
+.staged-attachments .attachment-item-main > span { flex: 1 1 6rem; }
+.staged-attachments :is(.attachment-image, .attachment-video) { width: var(--staged-preview, 3rem); height: var(--staged-preview, 3rem); object-fit: cover; }
+.staged-attachments .media-play { width: 1.5rem; height: 1.5rem; }
+.staged-attachments .attachment-audio { flex: 1 0 100%; height: 2rem; }
 .message-form > .attachment-error { order: 6; margin: var(--space-2) var(--space-4) 0; color: var(--color-danger); font-size: var(--text-xs); }
 .message-form > .queue-explanation { order: 7; margin: var(--space-2) var(--space-4) 0; color: var(--color-muted); font-size: var(--text-xs); line-height: 1.5; }
 .message-form > .queued-turn-list { order: 7; }
@@ -3086,6 +3092,9 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   .composer-actions > .composer-view-toggles { display: flex; flex-wrap: wrap; order: 8; grid-column: 1 / -1; gap: 0.25rem var(--space-4); margin: var(--space-2) var(--space-4) 0; }
   .message-form > .attachment-controls { order: 9; grid-column: 1; margin-right: 0; }
   .message-form > .attachment-controls button { width: 2.5rem; min-height: 2.5rem; padding: 0; }
+  /* Two files and the edge of a third, which says that there are more. */
+  .message-form > .staged-attachments { --staged-height: 8.5rem; --staged-preview: 2.5rem; }
+  .staged-attachments li > .icon-button { width: 2.5rem; min-height: 2.5rem; }
   .attach-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .context-inline { display: none; }
   .composer-actions > :is(.context-toggle, .message-submit) { display: inline-flex; order: 9; margin-block: var(--space-2); min-height: 2.5rem; }
@@ -3269,7 +3278,9 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
 .ssh-mismatch { margin: var(--space-2) 0; font-size: var(--text-sm); line-height: 1.55; }
 .warning-notice { padding: var(--space-2) var(--space-3); border: 1px solid var(--color-warning-soft-border); border-radius: var(--radius-control); color: var(--color-warning); background: var(--color-warning-soft-bg); }
 .https-settings p.warning-notice { margin: 0; }
-.message-form > .attachment-notice { order: 6; margin: var(--space-2) var(--space-4) 0; color: var(--color-warning); font-size: var(--text-xs); line-height: 1.5; }
+.message-form > :is(.attachment-notice, .attachment-notices) { order: 6; margin: var(--space-2) var(--space-4) 0; color: var(--color-warning); font-size: var(--text-xs); line-height: 1.5; }
+.attachment-notices { max-height: 3.75em; overflow-y: auto; overscroll-behavior: contain; }
+.attachment-notices > .attachment-notice { margin: 0; }
 .node-select-field { display: grid; gap: var(--space-1); min-width: 0; }
 .node-select-field label { margin: 0; }
 .node-select-note { color: var(--color-warning); }

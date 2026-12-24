@@ -46,12 +46,12 @@ function PausedCreation({ execution, message }: { execution: CodingExecution; me
 
 /** New project: an empty repository, a copy of a folder of an agent workspace (never moved), a chat that moves in with a
  * copy of its files, or a clone, on this server or a share. */
-export function ProjectCreateDialog({ execution, agents, defaultAgentId, created, reloadProjects, storageObserved, close }: {
+export function ProjectCreateDialog({ execution, agents, defaultAgentId, beginCreation, reloadProjects, storageObserved, close }: {
   execution: CodingExecution
   agents: readonly Agent[]
   defaultAgentId: string
-  /** With the notice text describing what was created and copied. */
-  created: (result: ProjectCreated, summary: string) => void
+  /** Bind the navigation intent at submission. The result comes with the notice text describing what was created and copied. */
+  beginCreation: () => (result: ProjectCreated, summary: string) => void
   reloadProjects: () => void
   /** The created remote project's first storage read, shared with the rail and the coding bar. */
   storageObserved: (projectId: string, location: StorageLocation) => void
@@ -110,6 +110,7 @@ export function ProjectCreateDialog({ execution, agents, defaultAgentId, created
       return
     }
     setBusy(true)
+    const created = beginCreation()
     let acknowledged = false
     let location: string | null = null
     let result: ProjectCreated

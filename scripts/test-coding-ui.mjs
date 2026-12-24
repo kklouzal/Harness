@@ -4126,6 +4126,7 @@ try {
   for (const width of [null, 390]) sections.add(async () => {
     const name = width ? `phone ${width}px` : 'desktop'
     const { context, page, state, emitState, shot } = await open({ navigation: coding, ...(width ? { viewport: { width, height: 844 } } : {}), setup: state => {
+      state.agentConversations[agentB].push(conversation(uuid(77), agentB, 'Review notes'))
       state.projectSources = { refusal: 'This conversation is still working: it has an active or queued turn.', truncated: false, entries: [
         { path: 'projects/site', kind: 'directory', changedFiles: 12, mentioned: true, otherConversations: 0, suggested: true },
         { path: 'deploy.py', kind: 'file', changedFiles: 0, mentioned: true, otherConversations: 0, suggested: true },
@@ -4146,13 +4147,32 @@ try {
       assert.deepEqual(await choice.locator('option').allTextContents(), ['Choose a conversation', 'Plain chat'])
       await choice.selectOption(plain)
       await dialog.getByText('This conversation is still working').waitFor()
-      assert.equal(await dialog.getByLabel('Name').inputValue(), 'Plain chat')
+      const projectName = dialog.getByLabel('Name')
+      assert.equal(await projectName.inputValue(), 'Plain chat')
+      // Another agent's conversation renames it; the name must not stay that of one that does not move.
+      const agent = dialog.getByRole('combobox', { name: 'Agent', exact: true })
+      await agent.selectOption(agentB)
+      assert.equal(await projectName.inputValue(), '')
+      await choice.locator('option', { hasText: 'Review notes' }).waitFor({ state: 'attached' })
+      await choice.selectOption(uuid(77))
+      assert.equal(await projectName.inputValue(), 'Review notes')
+      await agent.selectOption(agentA)
+      await choice.locator('option', { hasText: 'Plain chat' }).waitFor({ state: 'attached' })
+      await choice.selectOption(plain)
+      await dialog.getByText('This conversation is still working').waitFor()
+      assert.equal(await projectName.inputValue(), 'Plain chat')
       await create.click()
       await dialog.locator('.app-dialog-footer, .app-dialog-body').getByText('This conversation is still working').first().waitFor()
       assert.equal(state.bodies.some(item => item.path === '/api/projects'), false, 'nothing is created while it works')
       state.projectSources.refusal = null
-      await dialog.getByRole('button', { name: 'Check again' }).click()
+      const lists = () => state.requests.filter(item => item.path === `/api/agents/${agentA}/conversations`).length, listed = lists()
+      // The refused press gives its focus back a frame later (focusRestore.ts); the next one starts after that.
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0))))
+      await dialog.getByRole('button', { name: 'Check again' }).press('Enter')
       await file('projects/site/').waitFor()
+      // The pressed button is gone: focus stays beside it.
+      await choice.and(page.locator(':focus')).waitFor()
+      assert.equal(lists(), listed, 'the list of conversations is not read again')
       assert.deepEqual([await file('projects/site/').isChecked(), await file('deploy.py').isChecked()], [true, true])
       await dialog.getByText('12 files changed here').waitFor()
       assert.equal(await root.count(), 0, 'two entries have no common root')
@@ -4172,6 +4192,12 @@ try {
       await typed.press('Enter')
       await dialog.getByText('Added by you').waitFor()
       assert.equal(await file('docs/plan.md').isChecked(), true)
+      // One of the other files moves up to the chosen ones, out of a list that may be closed.
+      await typed.fill('notes.md')
+      await typed.press('Enter')
+      await dialog.locator('.workspace-files > ul').getByText('notes.md').waitFor()
+      assert.deepEqual([await file('notes.md').count(), await file('notes.md').isChecked()], [1, true])
+      await file('notes.md').uncheck()
       assert.equal(state.bodies.some(item => item.path === '/api/projects'), false, 'Enter adds the path and does not submit')
       await file('deploy.py').uncheck()
       await file('projects/site/').uncheck()
@@ -4198,6 +4224,37 @@ try {
       await rail.locator('.coding-row[aria-current="true"]', { hasText: 'Plain chat' }).waitFor()
     })
     await check(`${name}: no unexpected requests or page errors`, () => assert.deepEqual(state.errors, []))
+    await context.close()
+  })
+  sections.add(async () => {
+    const { context, page, state } = await open({ navigation: coding, setup: state => { state.projectSources = { entries: [] } } })
+    await check('a chat that became a project after the user went elsewhere does not take the page back', async () => {
+      const rail = page.locator('.project-rail'), dialog = page.getByRole('dialog', { name: 'New project' }), response = Promise.withResolvers()
+      await page.route('**/api/projects', async route => { if (route.request().method() === 'POST') await response.promise; return route.fallback() })
+      await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
+      await rail.getByRole('button', { name: /New project/ }).click()
+      await dialog.getByText('One conversation of a chat agent').click()
+      const choice = dialog.getByRole('combobox', { name: 'Conversation', exact: true })
+      await choice.locator('option', { hasText: 'Plain chat' }).waitFor({ state: 'attached' })
+      await choice.selectOption(plain)
+      await dialog.getByText('The agent’s workspace has no project files.').waitFor()
+      try {
+        const posted = page.waitForRequest(request => request.url().endsWith('/api/projects') && request.method() === 'POST')
+        await dialog.getByRole('button', { name: 'Create project and move conversation' }).click()
+        await posted
+        await page.evaluate(() => { location.hash = '#/help' })
+        await page.getByRole('dialog', { name: 'Discard unsaved changes?' }).getByRole('button', { name: 'Discard', exact: true }).click()
+        await page.locator('#help-content-title').waitFor()
+        await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
+        await rail.getByRole('button', { name: /New project/ }).waitFor()
+      } finally { response.resolve() }
+      // Its project and notice still arrive.
+      await rail.getByText(/Project “Plain chat” created: moved “Plain chat”/).waitFor()
+      await rail.locator('.project-toggle', { hasText: 'Plain chat' }).waitFor()
+      await page.waitForTimeout(300)
+      assert.match(await page.locator('#messages-title').innerText(), /Add the coding UI/)
+      assert.deepEqual(state.errors, [])
+    })
     await context.close()
   })
   await sections.settle()

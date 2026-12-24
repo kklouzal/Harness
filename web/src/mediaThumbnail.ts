@@ -7,6 +7,8 @@ export type ViewableMedia = {
   name: string
   source: string
   download: string
+  /** The name `download` is saved under, where its response names none. */
+  fileName?: string
 }
 
 /** Shows media in the page's viewer. */

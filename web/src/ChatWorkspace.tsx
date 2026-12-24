@@ -3665,7 +3665,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const stableSubmitComposer = useStableCallback(submitComposer)
   const stableCancelQueuedTurnEdit = useStableCallback(cancelQueuedTurnEdit)
   const stableUploadAttachments = useStableCallback(uploadAttachments)
-  const stableRemoveStagedAttachment = useStableCallback((attachmentId: string) => { void removeStagedAttachment(attachmentId) })
+  const stableRemoveStagedAttachment = useStableCallback(removeStagedAttachment)
   const stableAttachSkill = useStableCallback((skill: SkillChip) => {
     if (selectedConversationId) setStagedSkills(selectedConversationId, withSkill(stagedSkills, skill))
   })
@@ -4468,15 +4468,18 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     {codingDialog.kind === 'create-project' && <ProjectCreateDialog execution={execution} agents={agents} close={closeCodingDialog}
       reloadProjects={codingProjects.reloadProjects}
       storageObserved={codingProjects.storageObserved}
-      created={(result, summary) => {
-        codingProjects.upsertProject(result.project)
-        setRevealedProjectId(result.project.id)
-        setCodingNotice(result.worktreeError ? { tone: 'warning', details: result.omittedFiles,
-          text: `${summary} Its worktree is not ready: ${result.worktreeError} Harness retries before the next turn.` }
-          : { tone: 'success', text: summary, details: result.omittedFiles })
-        const moved = result.conversation
-        if (moved) openCreatedConversation({ agentId: moved.agentId, explicitNavigationGeneration: explicitNavigationGenerationRef.current },
-          { id: moved.conversationId, agentId: moved.agentId, projectId: result.project.id })
+      beginCreation={() => {
+        const explicitNavigationGeneration = explicitNavigationGenerationRef.current
+        return (result, summary) => {
+          codingProjects.upsertProject(result.project)
+          setRevealedProjectId(result.project.id)
+          setCodingNotice(result.worktreeError ? { tone: 'warning', details: result.omittedFiles,
+            text: `${summary} Its worktree is not ready: ${result.worktreeError} Harness retries before the next turn.` }
+            : { tone: 'success', text: summary, details: result.omittedFiles })
+          const moved = result.conversation
+          if (moved) openCreatedConversation({ agentId: moved.agentId, explicitNavigationGeneration },
+            { id: moved.conversationId, agentId: moved.agentId, projectId: result.project.id })
+        }
       }} defaultAgentId={selectedAgentId ?? agents[0]?.id ?? ''} />}
     {codingDialog.kind === 'new-conversation' && <CodingConversationDialog execution={execution} agents={agents} close={closeCodingDialog}
       beginCreation={agentId => {
