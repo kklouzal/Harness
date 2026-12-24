@@ -69,7 +69,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                         "{\"path\":\"does-not-exist.png\"}"), []), token);
                     Assert.False(result.Success);
                     Assert.Null(result.Image);
-                    Assert.Contains("No media was read or sent", result.Content);
+                    Assert.Contains("Nothing was read or sent", result.Content);
                     return new HarnessTurnResult("image-thread", "image-turn", "Image viewing unavailable.", null, [],
                         new(null, null, null), HarnessFinishReason.Completed);
                 });

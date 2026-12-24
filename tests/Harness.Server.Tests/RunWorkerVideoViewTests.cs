@@ -326,7 +326,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                         "{\"path\":\"does-not-exist.mp4\"}"), []), token);
                     Assert.False(result.Success);
                     Assert.Null(result.Video);
-                    Assert.Contains("No media was read or sent", result.Content);
+                    Assert.Contains("Nothing was read or sent", result.Content);
                     return new HarnessTurnResult("video-thread", "video-turn", "Video viewing unavailable.", null, [],
                         new(null, null, null), HarnessFinishReason.Completed);
                 });

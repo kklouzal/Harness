@@ -104,14 +104,14 @@ public sealed partial class RunWorkerPostgreSqlTests
                         var result = await request.OrderedToolCallback!(new(call, []), token);
                         Assert.False(result.Success);
                         Assert.Null(result.Image);
-                        Assert.Contains("No media was read or sent", result.Content);
+                        Assert.Contains("Nothing was read or sent", result.Content);
                         return new("restricted-thread", "restricted-turn", "Image viewing unavailable.", null, [],
                             new(null, null, null), HarnessFinishReason.Completed);
                     }
                     if (turns == 1)
                         return new(null, null, null, null, [call], new(null, null, null), HarnessFinishReason.ToolCalls);
                     var receipt = Assert.Single(request.Messages, message => message.ToolCallId == call.CallId);
-                    Assert.Contains("No media was read or sent", receipt.Content);
+                    Assert.Contains("Nothing was read or sent", receipt.Content);
                     Assert.All(request.Messages, message => Assert.False(message.HasMediaInput));
                     return new(null, null, "Image viewing unavailable.", null, [], new(null, null, null), HarnessFinishReason.Completed);
                 }, supportsImageToolResults: true, supportsVideoToolResults: true);
