@@ -56,6 +56,8 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
     // The source picture, its mask and a copy of the source per enabled ControlNet unit, in base64.
     internal const int MaxEncodedInputCharacters = 64 * 1024 * 1024;
     private const int MaxOwnRuns = 64;
+    // A settings-only snapshot is a few KiB; a larger one is used but not kept.
+    private const int MaxRememberedSnapshotBytes = 1024 * 1024;
     private readonly Lock _ownRunsLock = new();
     private readonly Queue<(Guid Provider, long Seed, JsonElement Snapshot)> _ownRuns = new();
 
@@ -75,6 +77,8 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
 
     private void RememberOwnRun(Guid provider, long seed, JsonElement snapshot)
     {
+        if (System.Runtime.InteropServices.JsonMarshal.GetRawUtf8Value(snapshot).Length > MaxRememberedSnapshotBytes) return;
+        snapshot = snapshot.Clone();
         lock (_ownRunsLock)
         {
             if (_ownRuns.Count == MaxOwnRuns) _ownRuns.Dequeue();
@@ -128,7 +132,7 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
         {
             Content = JsonContent.Create(payload)
         };
-        RememberOwnRun(provider.Id, seed, settings.Clone());
+        RememberOwnRun(provider.Id, seed, settings);
         using var document = await SendAsync(provider, request, MaxResponseBytes, timeout.Token);
         ValidatePromptEcho(document.RootElement, input with { Prompt = payload["prompt"]!.GetValue<string>() });
         return ParseImage(document.RootElement, input);
