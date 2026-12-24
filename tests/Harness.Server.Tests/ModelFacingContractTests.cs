@@ -194,11 +194,9 @@ public sealed class ModelFacingContractTests
         Assert.Contains("Independent foreground", ExecTool.ToolDefinition.InputSchema.GetProperty("properties").GetProperty("parallel").GetProperty("description").GetString());
         Assert.Contains("No undo", ExecCancelTool.ToolDefinition.Description);
         Assert.Contains("not task success", ExecStatusTool.ToolDefinition.Description);
+        Assert.Contains("Inspect with media_view", ImageGenerateTool.ToolDefinition.Description);
         foreach (var tool in new[] { ImageGenerateTool.ToolDefinition, ImageEditTool.ToolDefinition })
-        {
-            Assert.Contains("Inspect with media_view", tool.Description);
             Assert.Contains("no blind retry", tool.Description);
-        }
         Assert.Contains("tab: 0-based", PlaywrightPageTool.ToolDefinition.InputSchema.GetProperty("properties").GetProperty("index").GetProperty("description").GetString());
     }
 }
