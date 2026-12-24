@@ -531,7 +531,7 @@ public sealed class Automatic1111ProviderAdapterTests
     {
         var snapshot = SnapshotNode();
         var scripts = snapshot["settings_parameters"]!["alwayson_scripts"]!.AsObject();
-        scripts["Tiled Diffusion"] = JsonNode.Parse("""{"args":[true,"MultiDiffusion",true,true,2048,1536,96,96,48,4,"None",2,false,10,1,1,64,false,false,false,false]}""");
+        scripts["Tiled Diffusion"] = JsonNode.Parse("""{"args":[true,"MultiDiffusion",true,true,2048,1536,96,96,48,4,"R-ESRGAN 4x+",2,false,10,1,1,64,false,false,false,false]}""");
         scripts["Detail Daemon"] = JsonNode.Parse("""{"args":[true,false,false,"both",0.2,0.8,0.5,0.1,1,0,0,0,true]}""");
         using var document = JsonDocument.Parse(snapshot.ToJsonString());
         var replay = Replay(document.RootElement, new("new subject", "unwanted features", 832, 1216));
@@ -557,6 +557,10 @@ public sealed class Automatic1111ProviderAdapterTests
         Assert.Equal("Euler", replayScripts["Sampler"]!["args"]![1]!.GetValue<string>());
         Assert.Equal(832, replayScripts["Tiled Diffusion"]!["args"]![4]!.GetValue<int>());
         Assert.Equal(1216, replayScripts["Tiled Diffusion"]!["args"]![5]!.GetValue<int>());
+        // An edit is painted on its own canvas: not one of the source's size, nor of an enlarged copy's.
+        var editArgs = Replay(document.RootElement, Edit("new subject", "unwanted features"))["alwayson_scripts"]!["Tiled Diffusion"]!["args"]!;
+        Assert.False(editArgs[3]!.GetValue<bool>());
+        Assert.Equal("None", editArgs[10]!.GetValue<string>());
         Assert.True(JsonNode.DeepEquals(scripts["Detail Daemon"], replayScripts["Detail Daemon"]));
         Assert.True(JsonNode.DeepEquals(scripts["ControlNet"], replayScripts["ControlNet"]));
         Assert.Equal("old", snapshot["settings_parameters"]!["prompt"]!.GetValue<string>());
@@ -999,8 +1003,9 @@ public sealed class Automatic1111ProviderAdapterTests
             Assert.Equal("R-ESRGAN 4x+", body.RootElement.GetProperty("upscaler_1").GetString());
             return Json(JsonSerializer.Serialize(new { html_info = "", image = Convert.ToBase64String(Png) }));
         }, serveCatalog: false);
-        var image = await adapter.UpscaleAsync(Provider(), new(new(Png, 800, 600), 3, Drawing: false), CancellationToken.None);
-        Assert.Equal((2400, 1800, null), (image.Width, image.Height, image.Seed));
+        // The server rounds 2403 × 1815 down to steps of 8.
+        var image = await adapter.UpscaleAsync(Provider(), new(new(Png, 801, 605), 3, Drawing: false), CancellationToken.None);
+        Assert.Equal((2400, 1808, null), (image.Width, image.Height, image.Seed));
         Assert.Equal(["upscalers", "extra-single-image"], paths);
     }
 

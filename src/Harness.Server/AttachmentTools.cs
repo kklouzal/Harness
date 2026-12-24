@@ -247,15 +247,14 @@ internal sealed class AssistantAttachmentService(
         ImageToolArguments arguments, CancellationToken cancellationToken)
     {
         if (images is null) throw new InvalidOperationException("Image generation is unavailable for this run.");
+        using var held = new MediaMemoryLeases();
         // Every picture is read and checked before the provider is asked for anything.
         var (tool, name, image) = arguments switch
         {
             ImageGenerateArguments generate => (ImageGenerateTool.Name, "generated", await images.GenerateAsync(claim.OwnerUserId,
                 new(generate.Prompt, generate.NegativePrompt, generate.Width, generate.Height), cancellationToken)),
-            ImageEditArguments edit => (ImageEditTool.Name, "edited", await images.GenerateAsync(claim.OwnerUserId,
-                await EditRequestAsync(workspace, edit, cancellationToken), cancellationToken)),
-            ImageUpscaleArguments upscale => (ImageUpscaleTool.Name, "upscaled", await images.UpscaleAsync(claim.OwnerUserId,
-                new(await ReadImageAsync(workspace, upscale.SourceImage, "source_image", cancellationToken), upscale.Scale, upscale.Drawing), cancellationToken)),
+            ImageEditArguments edit => (ImageEditTool.Name, "edited", await EditAsync(edit)),
+            ImageUpscaleArguments upscale => (ImageUpscaleTool.Name, "upscaled", await UpscaleAsync(upscale)),
             _ => throw new InvalidOperationException("Unknown image tool call.")
         };
         var extension = image.MediaType switch
@@ -267,6 +266,31 @@ internal sealed class AssistantAttachmentService(
         };
         return await PersistAsync(claim, agentId, toolExecutionId, workspace, tool,
             name + extension, image.MediaType, image.Content, cancellationToken, image);
+
+        async Task<ProviderGeneratedImage> EditAsync(ImageEditArguments edit)
+        {
+            var request = await EditRequestAsync(workspace, edit, cancellationToken);
+            await HoldAsync(request.Edit!.Source.Content.Length + (request.Edit.Mask?.Length ?? 0), request.Result.Width, request.Result.Height);
+            return await images.GenerateAsync(claim.OwnerUserId, request, cancellationToken);
+        }
+
+        async Task<ProviderGeneratedImage> UpscaleAsync(ImageUpscaleArguments upscale)
+        {
+            var request = new ProviderImageUpscaleRequest(
+                await ReadImageAsync(workspace, upscale.SourceImage, "source_image", cancellationToken), upscale.Scale, upscale.Drawing);
+            await HoldAsync(request.Source.Content.Length, request.Source.Width * request.Scale, request.Source.Height * request.Scale);
+            return await images.UpscaleAsync(claim.OwnerUserId, request, cancellationToken);
+        }
+
+        // Until the result is stored, a call holds its pictures as base64 too, the server's answer and the result: measured at
+        // less than 16 MiB, 10 bytes for each byte sent and 5 for each byte of the result, a PNG of at most 3 bytes a pixel.
+        async Task HoldAsync(long sent, int width, int height)
+        {
+            var result = Math.Min(3L * width * height, ProviderImageGenerationContract.MaxImageBytes);
+            var weight = MediaMemoryGate.WeightOfCost(16L * 1024 * 1024 + 10 * sent + 5 * result);
+            held.Hold(await _memory.AcquireAsync(weight, MediaMemoryGate.ToolWait, cancellationToken)
+                ?? throw new MediaRefusalException(NodeErrors.MediaBusy, _memory.BusyMessage(weight), retryable: true));
+        }
     }
 
     private static async Task<SourceImage> ReadImageAsync(string workspace, string path, string argument, CancellationToken cancellationToken) =>

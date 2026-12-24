@@ -250,20 +250,37 @@ public sealed class ImageGenerationToolTests
         await InWorkspaceAsync(async workspace =>
         {
             await File.WriteAllBytesAsync(Path.Combine(workspace, "source.png"), oversized ? new byte[SourceImage.MaxBytes + 1] : "text"u8.ToArray());
-            var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
-            { ["ConnectionStrings:Postgres"] = "unused" }).Build();
-            var service = new AssistantAttachmentService(configuration, null!, new ProviderImageGenerationService(null!, null!));
-            var claim = new RunWorker.RunClaim(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "provider", "test", null, "model",
-                null, TimeSpan.FromSeconds(30), AgentId: Guid.NewGuid());
-            foreach (var arguments in new ImageToolArguments[]
-                     { new ImageEditArguments("source.png", "image", "blur", null, [], null, false), new ImageUpscaleArguments("source.png", 2, false) })
-            {
-                var error = await Assert.ThrowsAsync<IOException>(() => service.GenerateImageAsync(claim, Guid.NewGuid(),
-                    Guid.NewGuid(), workspace, arguments, CancellationToken.None));
-                Assert.Contains(oversized ? "byte limit" : "source_image must be a PNG, JPEG or WebP image", error.Message, StringComparison.Ordinal);
-            }
+            foreach (var call in SourceCalls(workspace, new()))
+                Assert.Contains(oversized ? "byte limit" : "source_image must be a PNG, JPEG or WebP image",
+                    (await Assert.ThrowsAsync<IOException>(call)).Message, StringComparison.Ordinal);
             Assert.False(Directory.Exists(Path.Combine(workspace, "outbox")));
         });
+    }
+
+    [Fact]
+    public async Task ACallWithASourceNeedsAShareOfTheMediaBudgetBeforeTheProviderIsAsked()
+    {
+        await InWorkspaceAsync(async workspace =>
+        {
+            await File.WriteAllBytesAsync(Path.Combine(workspace, "source.png"), ImageArea.Mask(64, 64, []));
+            var memory = new MediaMemoryGate(maximumWaiters: 0);
+            using var others = await memory.AcquireAsync(MediaMemoryGate.DefaultBudgetBytes, TimeSpan.Zero, CancellationToken.None);
+            foreach (var call in SourceCalls(workspace, memory))
+                Assert.Equal(NodeErrors.MediaBusy, (await Assert.ThrowsAsync<MediaRefusalException>(call)).Code);
+        });
+    }
+
+    // An edit and an upscale of source.png by a service without a provider.
+    private static IEnumerable<Func<Task>> SourceCalls(string workspace, MediaMemoryGate memory)
+    {
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        { ["ConnectionStrings:Postgres"] = "unused" }).Build();
+        var service = new AssistantAttachmentService(configuration, null!, new ProviderImageGenerationService(null!, null!), memory);
+        var claim = new RunWorker.RunClaim(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "provider", "test", null, "model",
+            null, TimeSpan.FromSeconds(30), AgentId: Guid.NewGuid());
+        return new ImageToolArguments[]
+            { new ImageEditArguments("source.png", "image", "blur", null, [], null, false), new ImageUpscaleArguments("source.png", 2, false) }
+            .Select(arguments => (Func<Task>)(() => service.GenerateImageAsync(claim, Guid.NewGuid(), Guid.NewGuid(), workspace, arguments, CancellationToken.None)));
     }
 
     private static async Task InWorkspaceAsync(Func<string, Task> test)
@@ -286,7 +303,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                 : GeneratedImageSanitizerTests.CreatePng(metadata: true);
             var expectedBytes = GeneratedImageSanitizerTests.CreatePng(metadata: false);
             var succeeds = configured && !invalidImage;
-            var capability = new StubImageGenerationProvider(bytes);
+            var memory = new MediaMemoryGate();
+            var capability = new StubImageGenerationProvider(bytes, memory);
             var provider = new ProviderConfig(Guid.NewGuid(), fixture.UserId, "Images",
                 capability.Descriptor.Type, new Uri("http://images.invalid/"), "checkpoint",
                 TimeSpan.FromSeconds(10), true, 0);
@@ -294,7 +312,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             var adapters = new ProviderAdapterCatalog([capability]);
             var service = new AssistantAttachmentService(
                 PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"),
-                new ProviderSpeechService(registry, adapters), new ProviderImageGenerationService(registry, adapters));
+                new ProviderSpeechService(registry, adapters), new ProviderImageGenerationService(registry, adapters), memory);
             var calls = new[]
             {
                 new
@@ -330,6 +348,9 @@ public sealed partial class RunWorkerPostgreSqlTests
             if (configured)
             {
                 Assert.Equal(provider.Id, Assert.Single(capability.Providers));
+                // A call with a source holds its share of the media budget while it runs, and gives it back.
+                Assert.Equal(tool != ImageGenerateTool.Name, capability.HeldMemory > 0);
+                Assert.Equal(0, memory.HeldBytes);
                 if (tool == ImageUpscaleTool.Name)
                 {
                     var upscale = Assert.Single(capability.Upscales);
@@ -442,11 +463,12 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
     }
 
-    private sealed class StubImageGenerationProvider(byte[] bytes) : IProviderPlugin, IProviderImageGenerationCapability
+    private sealed class StubImageGenerationProvider(byte[] bytes, MediaMemoryGate memory) : IProviderPlugin, IProviderImageGenerationCapability
     {
         internal List<Guid> Providers { get; } = [];
         internal List<ProviderImageGenerationRequest> Requests { get; } = [];
         internal List<ProviderImageUpscaleRequest> Upscales { get; } = [];
+        internal long HeldMemory { get; private set; }
         public ProviderPluginDescriptor Descriptor { get; } = new(
             "test-image-generation", "Test image generation", ProviderCapabilities.ImageGeneration, []);
         public Task<ProviderGeneratedImage> GenerateAsync(
@@ -454,6 +476,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         {
             Providers.Add(provider.Id);
             Requests.Add(request);
+            HeldMemory = memory.HeldBytes;
             return Task.FromResult(new ProviderGeneratedImage(bytes, "image/png", 1024, 1024, 42));
         }
         public Task<ProviderGeneratedImage> UpscaleAsync(
@@ -461,6 +484,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         {
             Providers.Add(provider.Id);
             Upscales.Add(request);
+            HeldMemory = memory.HeldBytes;
             return Task.FromResult(new ProviderGeneratedImage(bytes, "image/png", 1024, 1024, 42));
         }
     }

@@ -21,7 +21,6 @@ internal static class ImageTools
     /// <summary>The tools whose result is one attached picture, previewed at the call.</summary>
     internal static readonly string[] Names = [ImageGenerateTool.Name, ImageEditTool.Name, ImageUpscaleTool.Name];
 
-    internal const string Receipt = "Inspect with media_view (its path: the result's workspace_path). Cancelled work may run; no blind retry.";
     internal static readonly object NegativePrompt = new
     {
         type = "string",
@@ -118,7 +117,8 @@ internal static class ImageGenerateTool
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
         "Create an image from text: enabled default; prompt and negative_prompt required; " +
-        "not scripts/direct API calls unless requested. About 1 megapixel; auto-attaches. " + ImageTools.Receipt,
+        "not scripts/direct API calls unless requested. About 1 megapixel; auto-attaches. " +
+        "Inspect with media_view (its path: the result's workspace_path). Cancelled work may run; no blind retry.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -166,7 +166,7 @@ internal static class ImageEditTool
         Name,
         "Repaint an existing image from a prompt: all of it (variation, other style), or with areas or mask_image only that part " +
         "(inpainting: replace, add, retouch) while the rest and the size stay as they are. Keeps the source file; auto-attaches the result. " +
-        "Exact changes (crop, resize, colors, text, cut-outs): ImageMagick or Pillow with exec. " + ImageTools.Receipt,
+        "Exact changes (crop, resize, colors, text, cut-outs): ImageMagick or Pillow with exec. Cancelled work may run; no blind retry.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
