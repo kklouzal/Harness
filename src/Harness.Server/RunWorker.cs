@@ -1197,9 +1197,11 @@ internal sealed class RunWorker(
         var bounds = new RunPromptBounds(promptBounds ?? new(),
             PromptTokenBounds.Identity.From(context.ScopeId, provider, claim.ProviderReasoningEffort, replayPolicy),
             () => toolCatalog.Tools, conversationCompactionMaintenance is null ? null : conversationCompactionMaintenance.IsUnderPressure);
-        if (skillSession is not null)
-            messages = await PrepareSkillsAsync(skillSession, messages, logger, claim.Id, cancellationToken);
         var guidanceSystemRole = await GuidanceSystemRoleAsync(provider, runtimeContextStatusService, providerRuntimeSystemMessage, cancellationToken);
+        // A run that resumes in the middle has sent its input message already: a skill chosen now comes after its latest work.
+        if (skillSession is not null)
+            messages = await PrepareSkillsAsync(skillSession, messages, logger, claim.Id, cancellationToken,
+                atBoundary: runSequence > 1, systemRole: guidanceSystemRole);
         // Exact counting and completion admission of a request, at the start of the run and at every later boundary: a
         // provider that is down pauses the run here as its generation call does.
         async Task<T> OrPauseAsync<T>(Task<T> admission)
