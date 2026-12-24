@@ -48,6 +48,8 @@ public sealed class SavedOutputRetentionTests
                 // Not Harness's names, and other directories beside them.
                 Save(root, ".harness/exec-output/notes/stdout.log", Old),
                 Save(root, ".harness/exec-jobs/notes/a/stdout.log", Old),
+                Save(root, ".harness/exec-output/3F2504E04F8911D39A0C0305E82C3301/stdout.log", Old),
+                Save(root, ".harness/exec-output/3f2504e04f8911d39a0c0305e82c3301 /stdout.log", Old),
                 Save(root, $".harness/device-output/{Guid.NewGuid():N}/capture.png", Old),
                 Save(root, ".harness/plans/plan.md", Old)
             ];
@@ -56,13 +58,48 @@ public sealed class SavedOutputRetentionTests
             kept = [.. kept, Save(root, Job(conversation, half), Recent),
                 Save(root, ExecJobStore.JobOutputPath(conversation, half, "stderr.log"), Old)];
 
-            Assert.Equal(3, SavedOutputRetention.Sweep(root, new HashSet<Guid> { live }, Now, TestContext.Current.CancellationToken));
+            Assert.Equal((3, null), SavedOutputRetention.Sweep(root, new HashSet<Guid> { live }, Now, TestContext.Current.CancellationToken));
             Assert.All(expired, file => Assert.False(Directory.Exists(Path.GetDirectoryName(file))));
             Assert.All(kept, file => Assert.True(File.Exists(file), file));
-            Assert.Equal(0, SavedOutputRetention.Sweep(root, new HashSet<Guid> { live }, Now, TestContext.Current.CancellationToken));
-            Assert.Equal(0, SavedOutputRetention.Sweep(Path.Combine(root, "missing"), new HashSet<Guid>(), Now, TestContext.Current.CancellationToken));
+            Assert.Equal((0, null), SavedOutputRetention.Sweep(root, new HashSet<Guid> { live }, Now, TestContext.Current.CancellationToken));
+            Assert.Equal((0, null), SavedOutputRetention.Sweep(Path.Combine(root, "missing"), new HashSet<Guid>(), Now, TestContext.Current.CancellationToken));
         }
         finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Fact]
+    public void AnEntryThatFailsOrHasAnImpossibleTimeDoesNotKeepTheOthers()
+    {
+        // tmpfs keeps times past the year 9999, as other filesystems may; ext4 cuts them off.
+        var root = Directory.CreateDirectory(Path.Combine(Directory.Exists("/dev/shm") ? "/dev/shm" : Path.GetTempPath(), $"harness-saved-output-{Guid.NewGuid():N}")).FullName;
+        string[] closed = [];
+        try
+        {
+            var conversation = Guid.NewGuid();
+            var future = Save(root, $".harness/exec-output/{Guid.NewGuid():N}/stdout.log", Old);
+            using (var touch = System.Diagnostics.Process.Start("touch", ["-d", "@300000000000", future])) touch.WaitForExit();
+            closed = [Save(root, $".harness/exec-output/{Guid.NewGuid():N}/stdout.log", Old), Save(root, Job(Guid.NewGuid(), Guid.NewGuid()), Old),
+                Save(root, Job(conversation, Guid.NewGuid()), Old)];
+            closed = [Path.GetDirectoryName(closed[0])!, Path.GetDirectoryName(Path.GetDirectoryName(closed[1]))!, Path.GetDirectoryName(closed[2])!];
+            string[] expired = [.. Enumerable.Range(0, 8).SelectMany(_ => new[]
+            {
+                Save(root, $".harness/exec-output/{Guid.NewGuid():N}/stdout.log", Old),
+                Save(root, $".harness/mcp-output/{Guid.NewGuid():N}/result.json", Old),
+                Save(root, Job(conversation, Guid.NewGuid()), Old), Save(root, Job(Guid.NewGuid(), Guid.NewGuid()), Old)
+            })];
+            foreach (var directory in closed) File.SetUnixFileMode(directory, UnixFileMode.None);
+
+            var (removed, failure) = SavedOutputRetention.Sweep(root, new HashSet<Guid>(), Now, TestContext.Current.CancellationToken);
+            Assert.Equal(expired.Length, removed);
+            Assert.NotNull(failure);
+            Assert.All(expired, file => Assert.False(File.Exists(file), file));
+            Assert.True(File.Exists(future));
+        }
+        finally
+        {
+            foreach (var directory in closed.Where(Directory.Exists)) File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            Directory.Delete(root, recursive: true);
+        }
     }
 
     [Fact]
@@ -76,7 +113,7 @@ public sealed class SavedOutputRetentionTests
             Directory.CreateDirectory(linked);
             Directory.CreateSymbolicLink(Path.Combine(linked, Guid.NewGuid().ToString("N")), Path.GetDirectoryName(outside)!);
             Directory.CreateSymbolicLink(Path.Combine(root, ".harness/mcp-output"), Path.Combine(root, "elsewhere"));
-            Assert.Equal(0, SavedOutputRetention.Sweep(root, new HashSet<Guid>(), Now, TestContext.Current.CancellationToken));
+            Assert.Equal((0, null), SavedOutputRetention.Sweep(root, new HashSet<Guid>(), Now, TestContext.Current.CancellationToken));
             Assert.True(File.Exists(outside));
         }
         finally { Directory.Delete(root, recursive: true); }

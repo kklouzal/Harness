@@ -354,7 +354,7 @@ itself a separate mount point is not supported, and publication into it fails wi
 `write_failed` naming the layout instead of falling back to a name inside the root.
 Files left there by a crash are removed after 24 hours.
 
-**Retention.** Nothing here is kept for good: one call's saved output (`.harness/exec-output/`, `.harness/exec-jobs/` and `.harness/mcp-output/`, in agent workspaces and worktrees) is deleted 30 days after the last write in its directory, by the [storage maintenance](memory.md) pass every six hours (`SavedOutputRetention`). The log of a background job that is queued, running or not confirmed stopped stays, however quiet. The transcript keeps its preview; copy a log elsewhere in the workspace to keep it. A project whose share is offline is swept once it is back. Files on a device are the device's own.
+**Retention.** Nothing here is kept for good: one call's saved output (`.harness/exec-output/`, `.harness/exec-jobs/` and `.harness/mcp-output/`, in agent workspaces and worktrees) is deleted 30 days after the last write in its directory, by the [storage maintenance](memory.md) pass every six hours (`SavedOutputRetention`). The log of a background job that is queued, running or not confirmed stopped stays, however quiet. The transcript keeps its preview; copy a log elsewhere in the workspace to keep it. A project whose share is offline is swept once it is back. Deleting an agent leaves its workspace on disk, and that one is no longer swept. Files on a device are the device's own.
 
 ## Background jobs and wakes
 

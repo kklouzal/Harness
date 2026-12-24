@@ -708,10 +708,10 @@ internal sealed class StorageGovernanceWorker(
     StorageGovernanceStore store,
     DatabaseInitializationReadiness readiness,
     ILogger<StorageGovernanceWorker> logger,
+    SavedOutputRetention savedOutputs,
     SkillStore? skills = null,
     SkillMatchPass? skillMatches = null,
-    SkillCurationQueue? skillCuration = null,
-    SavedOutputRetention? savedOutputs = null) : BackgroundService
+    SkillCurationQueue? skillCuration = null) : BackgroundService
 {
     internal const int IntervalHours = 6;
     private static readonly TimeSpan Interval = TimeSpan.FromHours(IntervalHours);
@@ -772,7 +772,7 @@ internal sealed class StorageGovernanceWorker(
                     "memory-maintenance-runs", store.RemoveTerminalMaintenanceRunsAsync);
                 var wikiHistory = await RunClassAsync("wiki-history", store.RemoveExpiredWikiHistoryAsync);
                 var providerCalls = await RunClassAsync("provider-calls", store.RemoveExpiredProviderCallsAsync);
-                var outputs = savedOutputs is null ? 0 : await RunClassAsync("saved-outputs", savedOutputs.RunAsync);
+                var outputs = await RunClassAsync("saved-outputs", savedOutputs.RunAsync);
                 removed = (long)inactiveSkills + retired + staged + channel + topology + mutations + receipts + maintenanceRuns + wikiHistory
                     + providerCalls + outputs;
                 if (retired > 0 || staged > 0 || channel > 0 || topology > 0

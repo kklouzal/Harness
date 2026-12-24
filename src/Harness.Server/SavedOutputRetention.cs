@@ -2,9 +2,9 @@ using Npgsql;
 
 /// <summary>
 /// Expires the command and MCP output Harness saves under an execution root's <c>.harness/</c>: long foreground output,
-/// background command logs and MCP results (docs/execution.md, docs/mcp.md). Nothing else removes them, not even deleting
-/// their conversation. One directory belongs to one call and goes as a whole, <see cref="Retention"/> after the last write
-/// in it. Device outputs have their own setting (<see cref="MediaRetentionService"/>).
+/// background command logs and MCP results (docs/execution.md, docs/mcp.md). Otherwise they stay as long as their root, in an
+/// agent workspace also after their conversation was deleted. One directory belongs to one call and goes as a whole,
+/// <see cref="Retention"/> after the last write in it. Device outputs have their own setting (<see cref="MediaRetentionService"/>).
 /// </summary>
 internal sealed class SavedOutputRetention(
     IConfiguration configuration, ExecutionRootResolver roots, TimeProvider time, ILogger<SavedOutputRetention> logger)
@@ -13,8 +13,8 @@ internal sealed class SavedOutputRetention(
     private const string JobsDirectory = ".harness/exec-jobs";
     private static readonly string[] OutputDirectories = [".harness/exec-output", McpToolExecutor.OutputDirectory];
 
-    /// <summary>One pass over every account; the number of calls whose output was removed. A root that fails is logged and
-    /// tried again in the next pass; one on a share that is offline just waits for it.</summary>
+    /// <summary>One pass over every account; the number of calls whose output was removed. What fails is logged and tried
+    /// again in the next pass; a root on a share that is offline just waits for it.</summary>
     internal async Task<int> RunAsync(CancellationToken cancellationToken)
     {
         var connectionString = ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
@@ -28,14 +28,12 @@ internal sealed class SavedOutputRetention(
                 {
                     var root = worktree is { } conversation ? await roots.ResolveAsync(owner, agent, conversation, cancellationToken)
                         : roots.Agent(owner, agent);
-                    removed += Sweep(root.ServerPath, live, time.GetUtcNow(), cancellationToken);
+                    var (count, failure) = Sweep(root.ServerPath, live, time.GetUtcNow(), cancellationToken);
+                    removed += count;
+                    if (failure is not null && logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(failure,
+                        "Some saved command output of agent {AgentId} could not be checked or removed; the next storage pass tries again", agent);
                 }
                 catch (ProjectStorageOfflineException) { }
-                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-                {
-                    if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception,
-                        "Expired command output of agent {AgentId} could not be removed; the next storage pass tries again", agent);
-                }
             }
         }
         return removed;
@@ -64,34 +62,59 @@ internal sealed class SavedOutputRetention(
         return (places, live);
     }
 
-    /// <summary>Removes the expired output of one execution root; the number of calls. No link is followed, and a name that
-    /// is not Harness's own stays, as does a conversation's emptied job directory, where a job may be starting.</summary>
-    internal static int Sweep(string root, IReadOnlySet<Guid> liveJobs, DateTimeOffset now, CancellationToken cancellationToken)
+    /// <summary>Removes the expired output of one execution root: the number of calls, and the first failure. One that fails
+    /// (a command can close its directory) does not keep the others. No link is followed, and a name that is not Harness's own
+    /// stays, as does a conversation's emptied job directory, where a job may be starting.</summary>
+    internal static (int Removed, Exception? Failure) Sweep(string root, IReadOnlySet<Guid> liveJobs, DateTimeOffset now, CancellationToken cancellationToken)
     {
-        var removed = 0;
+        // In the filesystem's own unit: where that keeps them, a command can set a time past the year 9999, which DateTimeOffset refuses.
+        var cutoff = (now - Retention).ToUnixTimeSeconds();
+        var (removed, failure) = (0, (Exception?)null);
         foreach (var directory in OutputDirectories)
-            using (var executions = Open(root, directory)) removed += RemoveExpired(executions, "N", null);
-        using var jobs = Open(root, JobsDirectory);
-        if (jobs is null) return removed;
-        foreach (var conversation in jobs.EnumerateEntryNames().Where(name => Guid.TryParseExact(name, "D", out _)).ToArray())
-            using (var logs = OpenDirectory(jobs, conversation)) removed += RemoveExpired(logs, "D", liveJobs);
-        return removed;
-
-        int RemoveExpired(WorkspaceFileSystem.DirectoryHandle? parent, string format, IReadOnlySet<Guid>? keep)
-        {
-            var count = 0;
-            foreach (var name in parent?.EnumerateEntryNames().ToArray() ?? [])
+            Try(() =>
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (!Guid.TryParseExact(name, format, out var id) || keep?.Contains(id) == true) continue;
-                using (var output = OpenDirectory(parent!, name))
-                    if (output is null || now - LastWrite(output) < Retention) continue;
-                parent!.DeleteTree(name);
-                count++;
+                using var executions = Open(root, directory);
+                RemoveExpired(executions, "N", null);
+            });
+        Try(() =>
+        {
+            using var jobs = Open(root, JobsDirectory);
+            foreach (var (conversation, _) in Entries(jobs, "D"))
+                Try(() =>
+                {
+                    using var logs = OpenDirectory(jobs!, conversation);
+                    RemoveExpired(logs, "D", liveJobs);
+                });
+        });
+        return (removed, failure);
+
+        void RemoveExpired(WorkspaceFileSystem.DirectoryHandle? parent, string format, IReadOnlySet<Guid>? keep)
+        {
+            foreach (var (name, id) in Entries(parent, format))
+            {
+                if (keep?.Contains(id) == true) continue;
+                Try(() =>
+                {
+                    using (var output = OpenDirectory(parent!, name))
+                        if (output is null || LastWrite(output) > cutoff) return;
+                    parent!.DeleteTree(name);
+                    removed++;
+                });
             }
-            return count;
+        }
+
+        void Try(Action step)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try { step(); }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { failure ??= exception; }
         }
     }
+
+    // The entries named exactly as Harness writes an ID: parsing alone also takes upper case and surrounding white space.
+    private static (string Name, Guid Id)[] Entries(WorkspaceFileSystem.DirectoryHandle? directory, string format) =>
+        [.. (directory?.EnumerateEntryNames() ?? []).Select(name => (Name: name, Id: Guid.TryParseExact(name, format, out var id) ? id : default))
+            .Where(entry => entry.Id.ToString(format) == entry.Name)];
 
     private static WorkspaceFileSystem.DirectoryHandle? Open(string root, string directory)
     {
@@ -102,7 +125,8 @@ internal sealed class SavedOutputRetention(
     private static WorkspaceFileSystem.DirectoryHandle? OpenDirectory(WorkspaceFileSystem.DirectoryHandle parent, string name) =>
         parent.Inspect(name).Kind == WorkspaceFileSystem.EntryKind.Directory ? parent.TryOpenExistingDirectory(name) : null;
 
-    // The newest change of the directory or anything directly in it: a log is written long after its directory was made.
-    private static DateTimeOffset LastWrite(WorkspaceFileSystem.DirectoryHandle directory) =>
-        DateTimeOffset.FromUnixTimeSeconds(directory.EnumerateEntryNames().Append(".").Max(name => directory.Identity(name)?.ModificationSeconds ?? 0));
+    // The newest change of the directory or anything directly in it, in Unix seconds: a log is written long after its
+    // directory was made.
+    private static long LastWrite(WorkspaceFileSystem.DirectoryHandle directory) =>
+        directory.EnumerateEntryNames().Append(".").Max(name => directory.Identity(name)?.ModificationSeconds ?? 0);
 }
