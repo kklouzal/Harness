@@ -3993,8 +3993,12 @@ try {
   sections.add(async () => {
     const { context, page, requested, state } = await open()
     const originals = [{ id: uuid(110), runId: uuid(300), runSequence: 0, role: 'user', conversationId: alpha, createdAt: stamp(1), content: 'Original' }]
+    const photo = { id: uuid(520), fileName: 'photo.png', mediaType: 'image/png', kind: 'image', previewable: true, byteLength: 70,
+      sha256: 'b'.repeat(64), workspacePath: 'outbox/photo.png', createdAt: stamp(2) }
     await page.route(url => url.pathname === `/api/conversations/${alpha}/messages`, route =>
-      route.fulfill({ json: [...messages[alpha], ...originals] }))
+      route.fulfill({ json: [...messages[alpha], ...originals, { ...originals[0], id: uuid(111), runSequence: 1, role: 'assistant', content: 'Here it is', attachments: [photo] }] }))
+    await page.route(url => url.pathname === `/api/attachments/${photo.id}/preview`, route => route.fulfill({ contentType: 'image/png',
+      body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64') }))
     const uploads = []
     await page.route(url => url.pathname === `/api/conversations/${alpha}/attachments`, route => {
       if (route.request().method() !== 'POST') return route.fallback()
@@ -4016,6 +4020,17 @@ try {
         .dispatchEvent(new DragEvent(name, { dataTransfer: data, bubbles: true, cancelable: true }))
     }, types)
 
+    await check('a picture in a message opens over the page, not in a tab, and Escape returns to it', async () => {
+      const picture = page.getByRole('list', { name: 'Message files' }).getByRole('button', { name: 'photo.png', exact: true })
+      await picture.click()
+      const viewer = page.getByRole('dialog', { name: 'photo.png' })
+      await page.waitForFunction(() => document.querySelector('.media-viewer img')?.naturalWidth === 1)
+      assert.match(await viewer.getByRole('link', { name: 'Download' }).getAttribute('href'), new RegExp(`^/api/attachments/${photo.id}/content`))
+      await page.keyboard.press('Escape')
+      await viewer.waitFor({ state: 'detached' })
+      assert.equal(await picture.evaluate(element => element === document.activeElement), true)
+      assert.equal(context.pages().length, 1)
+    })
     await check('while a sent message is edited, a drag shows why no file can be added and a drop adds none', async () => {
       await page.locator(`[data-transcript-key="message:${originals[0].id}"] .message-edit`).click()
       await page.getByText('Edit sent message', { exact: true }).waitFor()

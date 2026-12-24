@@ -104,6 +104,7 @@ import { SettingsWorkspace, type SettingsWorkspaceHandle } from './SettingsWorks
 import { RootTransitionBanner } from './RootTransitionBanner.tsx'
 import { NotificationToasts, ShellErrors, ShellHeader, UnsentWorkNavigation } from './ShellChrome.tsx'
 import { FeedbackProvider } from './FeedbackDialog.tsx'
+import { MediaViewerProvider } from './MediaViewer.tsx'
 import { reconcilePushDelivery } from './DesktopNotifications.tsx'
 import { RoleDeniedView } from './RoleDeniedView.tsx'
 import { LeaveGuardContext, SessionDraftContext, useDiscardConfirmation } from './DiscardChangesDialog.tsx'
@@ -1332,6 +1333,7 @@ export function App({ session }: { session: AccountSession }) {
     <SessionDraftContext value={registerSessionDraft}>
     <FeedbackProvider administrator={administrator}>
     <LeaveGuardContext value={registerLeaveGuard}>
+    <MediaViewerProvider view={activeView}>
     <div className="app-shell">
       <a className="skip-link" href="#workspace">Skip to workspace</a>
       {activeView === 'chat' && conversations.some((conversation) => conversation.id === selectedConversationId) &&
@@ -1513,6 +1515,7 @@ export function App({ session }: { session: AccountSession }) {
       )}
       </main>
     </div>
+    </MediaViewerProvider>
     </LeaveGuardContext>
     </FeedbackProvider>
     </SessionDraftContext>
