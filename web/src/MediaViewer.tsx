@@ -49,7 +49,7 @@ function MediaViewer({ media, close }: { media: ViewableMedia; close: () => void
         setActual(!actual)
       }} type="button">Actual size</button>}
       <a className="button-link" href={media.source} rel="noopener noreferrer" target="_blank">Open in new tab</a>
-      <a className="button-link" download href={media.download}>Download</a>
+      <a className="button-link" download={media.fileName ?? true} href={media.download}>Download</a>
     </>}>
     {/* The room beside a picture closes the viewer, as the backdrop does; a video leaves none. At actual size the keyboard can scroll it. */}
     <div className="media-viewer-stage" data-actual={actual || undefined} ref={stage}

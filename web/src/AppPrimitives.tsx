@@ -1108,11 +1108,11 @@ export function ToolCallStartedGroupBubble({ toolCalls, expandTools }: { toolCal
 export function AttachmentInlineMedia({ attachment }: { attachment: Attachment }) {
   const [failed, setFailed] = useState(false)
   if (!attachment.previewable || failed) return null
-  const path = `/api/attachments/${encodeURIComponent(attachment.id)}`
-  const source = sessionResourceUrl(`${path}/preview`)
+  const source = sessionResourceUrl(`/api/attachments/${encodeURIComponent(attachment.id)}/preview`)
   if (attachment.kind === 'image' || attachment.kind === 'video') {
+    // The preview holds the file itself. Its /content route answers only once the file was sent.
     return <MediaThumbnail onError={() => setFailed(true)}
-      media={{ kind: attachment.kind, name: attachment.fileName, source, download: sessionResourceUrl(`${path}/content`) }} />
+      media={{ kind: attachment.kind, name: attachment.fileName, fileName: attachment.fileName, source, download: source }} />
   }
   if (attachment.kind === 'audio') {
     return <audio
