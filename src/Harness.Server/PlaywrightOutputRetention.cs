@@ -25,8 +25,9 @@ internal static partial class PlaywrightOutputRetention
         deleted += DeleteExpired(traces, name => TraceName().Match(name) is { Success: true } trace
             && long.TryParse(trace.Groups[1].ValueSpan, NumberStyles.None, CultureInfo.InvariantCulture, out var milliseconds)
                 ? DateTimeOffset.FromUnixTimeMilliseconds(milliseconds) : null, now);
-        // Traces share their resources, and a new trace reuses an older one's: they go with the last trace.
-        if (!traces.EnumerateEntryNames().Any(name => TraceName().IsMatch(name))) traces.DeleteTree(TraceResources);
+        // Traces share their resources, a copy under another name included, and a new trace reuses an older one's: they go
+        // when nothing is left beside them.
+        if (traces.EnumerateEntryNames().All(name => name == TraceResources)) traces.DeleteTree(TraceResources);
         return deleted;
     }
 
@@ -42,10 +43,10 @@ internal static partial class PlaywrightOutputRetention
 
     // The CLI's own "<prefix>-<ISO time with dashes>.<extension>"; a recording's further tabs add "-1", "-2". Its
     // storage-state files are logins an agent may still load, so they are not in the list.
-    [GeneratedRegex(@"^(?:page|element|console|network|request|response|result|find|annotations(?:-[0-9]{1,3})?|video)-([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}-[0-9]{3}Z)(?:-[0-9]{1,3})?\.[a-z0-9]{1,8}$",
+    [GeneratedRegex(@"^(?:page|element|console|network|request|response|result|find|annotations(?:-[0-9]{1,3})?|video)-([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}-[0-9]{3}Z)(?:-[0-9]{1,3})?\.[a-z0-9]{1,8}\z",
         RegexOptions.CultureInvariant)]
     private static partial Regex OutputName();
 
-    [GeneratedRegex(@"^trace-([0-9]{13})\b", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^trace-([0-9]{13})(?:-chunk[0-9]{1,4})?\.(?:trace|network|stacks)\z", RegexOptions.CultureInvariant)]
     private static partial Regex TraceName();
 }

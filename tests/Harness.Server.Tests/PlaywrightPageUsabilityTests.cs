@@ -106,9 +106,9 @@ public sealed class PlaywrightPageUsabilityTests : IDisposable
         var agent = Guid.NewGuid();
         var outside = Path.Combine(_workspaceRoot, "outside");
         string[] expired = [$"page-{old}.yml", $"page-{old}.png", $"element-{old}.jpeg", $"console-{old}.log", $"video-{old}.webm",
-            $"video-{old}-1.webm", $"{trace}.trace", $"{trace}.network"];
+            $"video-{old}-1.webm", $"{trace}.trace", $"{trace}-chunk1.trace", $"{trace}.network"];
         string[] kept = [$"page-{recent}.yml", $"storage-state-{old}.json", "login.png", "page-final.png", "invoice.pdf",
-            $"notes/page-{old}.png", "page-2020-13-01T00-00-00-000Z.png"];
+            $"notes/page-{old}.png", "page-2020-13-01T00-00-00-000Z.png", $"{trace}-findings.md"];
         string Output(string name) => Path.Combine(_workspaceRoot, agent.ToString("D"), ".playwright-cli", name);
         void Write(string path)
         {
@@ -132,9 +132,14 @@ public sealed class PlaywrightPageUsabilityTests : IDisposable
         // The idle sweep closes the browser first; the hourly check then finds none.
         await manager.SweepIdleAsync(checkedAt + TimeSpan.FromSeconds(30), default);
         Assert.All(expired, name => Assert.False(File.Exists(Output(name)), name));
-        Assert.False(Directory.Exists(Output("traces/resources")));
         Assert.All(kept, name => Assert.True(File.Exists(Output(name)), name));
         Assert.True(File.Exists(Path.Combine(outside, $"page-{old}.png")));
+
+        // What is still beside the shared trace resources, such as a trace kept under another name, may need them.
+        Assert.True(File.Exists(Output("traces/resources/a.jpeg")));
+        File.Delete(Output($"{trace}-findings.md"));
+        await manager.SweepIdleAsync(checkedAt + TimeSpan.FromHours(2), default);
+        Assert.False(Directory.Exists(Output("traces/resources")));
     }
 
     [Theory]

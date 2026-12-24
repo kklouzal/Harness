@@ -82,7 +82,7 @@ A screenshot/video artifact path is not visual evidence supplied to the LLM. Use
 
 ### Browser file retention
 
-The CLI writes a file for most page loads (snapshots, console logs) beside the ones an action asked for. The execution container deletes files in an agent workspace's `.playwright-cli/` that carry the CLI's own name (`page-<time>.png`, `console-<time>.log`, `video-<time>.webm`, `traces/trace-<time>.trace`, …) 7 days after the time in the name, checking hourly while the agent has no browser open (`PlaywrightOutputRetention`). A file with any other name stays: one saved with `path`, a download, or a saved login. Trace resources are shared between traces and go with the last trace.
+The CLI writes a file for most page loads (snapshots, console logs) beside the ones an action asked for. The execution container deletes files in an agent workspace's `.playwright-cli/` that carry the CLI's own name (`page-<time>.png`, `console-<time>.log`, `video-<time>.webm`, `traces/trace-<time>.trace`, …) 7 days after the time in the name, checking hourly while the agent has no browser open (`PlaywrightOutputRetention`). A file with any other name stays: one saved with `path`, a download, or a saved login. Traces share their resources, which go once nothing else is left in `traces/`.
 
 ### Browser files in coding conversations
 
