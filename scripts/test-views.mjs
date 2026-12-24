@@ -1578,7 +1578,7 @@ try {
         assert.match(await run.evaluate((element) => document.getElementById(element.getAttribute('aria-describedby'))?.textContent ?? ''), /provider is disabled or no longer used for chat/)
         await shot('cron-desktop-held')
         await row(4).click()
-        await page.getByText('No further runs: this one-shot job is removed once its work settles', { exact: true }).waitFor()
+        await page.getByText('No further runs: a one-shot job is removed 3 days after it finishes', { exact: true }).waitFor()
         assert.equal(await page.getByRole('button', { name: 'Run now', exact: true }).isDisabled(), true)
         assert.equal(await page.getByLabel('Next run').isDisabled(), true)
       })

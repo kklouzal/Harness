@@ -183,8 +183,11 @@ internal static class RuntimeStatusFrames
             var content = message.Content ?? "";
             if (notes.TryGetValue(source, out var anchoredNotes))
                 content = InsertNotes(content, anchoredNotes.Where(note => !delivered[source].Any(part => part.Contains(note.Offset)))
-                    .Select(note => note with { Offset = note.Offset - delivered[source].Where(part => part.End <= note.Offset)
-                        .Sum(part => part.End - part.Start) }).ToArray());
+                    .Select(note => note with
+                    {
+                        Offset = note.Offset - delivered[source].Where(part => part.End <= note.Offset)
+                        .Sum(part => part.End - part.Start)
+                    }).ToArray());
             if (byAnchor.TryGetValue(source, out var anchored))
                 content = anchored.Aggregate(content, (current, frame) => frame.Content + "\n\n" + current);
             return ReferenceEquals(content, message.Content) ? message : message.WithContent(content);
