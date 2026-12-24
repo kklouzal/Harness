@@ -170,11 +170,21 @@ internal static class RuntimeStatusFrames
             .GroupBy(frame => frame.AnchorMessageId)
             .ToDictionary(group => group.Key, group => group.ToArray());
         if (byAnchor.Count == 0 && notes.Count == 0) return messages.ToList();
+        var delivered = messages.Where(message => message.Delivery is not null)
+            .ToLookup(message => message.Delivery!.MessageId, message => message.Delivery!.Part);
         return messages.Select(message =>
         {
+            // A follow-up's note goes where the follow-up went: before its own message, as it was sent.
+            if (message.Delivery is { } delivery)
+                return notes.GetValueOrDefault(delivery.MessageId)?.Where(note => delivery.Part.Contains(note.Offset))
+                        .Select(note => note with { Offset = delivery.TextOffset(note.Offset) }).ToArray() is { Length: > 0 } own
+                    ? message.WithContent(InsertNotes(message.Content!, own)) : message;
             if (message.Kind != HarnessMessageKind.User || message.SourceMessageId is not { } source) return message;
             var content = message.Content ?? "";
-            if (notes.TryGetValue(source, out var anchoredNotes)) content = InsertNotes(content, anchoredNotes);
+            if (notes.TryGetValue(source, out var anchoredNotes))
+                content = InsertNotes(content, anchoredNotes.Where(note => !delivered[source].Any(part => part.Contains(note.Offset)))
+                    .Select(note => note with { Offset = note.Offset - delivered[source].Where(part => part.End <= note.Offset)
+                        .Sum(part => part.End - part.Start) }).ToArray());
             if (byAnchor.TryGetValue(source, out var anchored))
                 content = anchored.Aggregate(content, (current, frame) => frame.Content + "\n\n" + current);
             return ReferenceEquals(content, message.Content) ? message : message.WithContent(content);
@@ -183,8 +193,8 @@ internal static class RuntimeStatusFrames
 
     /// <summary>
     /// The active memory notes of one message, innermost: the note of the message itself precedes its text, and a note of a
-    /// steering append is inserted where that append starts, each across a blank line. Offsets come from append-only
-    /// content (an edit retires the notes), so one beyond the text is an invariant violation.
+    /// steering append kept in the text is inserted where that append starts, each across a blank line. Offsets come from
+    /// append-only content (an edit retires the notes), so one beyond the text is an invariant violation.
     /// </summary>
     internal static string InsertNotes(string content, IReadOnlyList<RuntimeStatusFrame> notes)
     {

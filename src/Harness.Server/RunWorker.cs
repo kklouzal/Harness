@@ -5859,7 +5859,8 @@ internal sealed class RunWorker(
             SELECT m.id, m.run_id, m.run_sequence, m.role,
                    {CompactedHistoryPayload.Column(payloadOmit, AttachmentSql.MessageContent)},
                    m.created_at, {HarnessReasoningReplaySql.MessageContent},
-                   {CompactedHistoryPayload.Column(payloadOmit, HarnessReasoningReplaySql.MessageReference)}{CompactedHistoryPayload.FlagColumn(payloadOmit)}
+                   {CompactedHistoryPayload.Column(payloadOmit, HarnessReasoningReplaySql.MessageReference)},
+                   {CompactedHistoryPayload.Column(payloadOmit, "m.delivered_inputs::text")}{CompactedHistoryPayload.FlagColumn(payloadOmit)}
             FROM messages m
             INNER JOIN runs r ON r.conversation_id = m.conversation_id
             {CompactedHistoryPayload.Join("m", payloadScope, isMessage: true, keep: "m.run_id = @run_id")}
@@ -5954,7 +5955,7 @@ internal sealed class RunWorker(
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            durableMessages.Add(HarnessDurableMessage.Read(reader, payloadOmit ? 8 : null));
+            durableMessages.Add(HarnessDurableMessage.Read(reader, payloadOmit ? 9 : null));
         }
 
         var durableTools = new List<HarnessDurableToolExecution>();
@@ -6602,8 +6603,8 @@ internal sealed class RunWorker(
     // existing Harness-authored input append (origin internal_wake, like boundary
     // wakes): it is appended to the run's user message with provenance, so replay,
     // compaction, provider translation and the UI see it as Harness input rather
-    // than user intent. Replay therefore carries it with the run's input, ahead of
-    // the reply; its wording does not depend on that position.
+    // than user intent. A rebuilt prompt sends it after the reply, as it was sent
+    // live (DeliveredInput); its wording does not depend on that position.
     private static async Task<int> PersistNonterminalReplyAsync(
         string connectionString,
         RunClaim claim,
@@ -6648,8 +6649,8 @@ internal sealed class RunWorker(
     }
 
     // Harness-authored input (origin internal_wake) appended to the run's input
-    // message with provenance, in the caller's run-locked transaction. Live it is
-    // sent after the latest output; replay carries it with the run's input.
+    // message with provenance, in the caller's run-locked transaction. It is sent
+    // after the latest output, live and in a rebuilt prompt (DeliveredInput).
     private static async Task<bool> AppendHarnessNoticeAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,

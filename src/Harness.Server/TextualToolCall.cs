@@ -96,9 +96,8 @@ internal static class TextualToolCall
     }
 
     // The model-facing notice. It names the tool(s) and the recognized defect but
-    // never echoes arguments, which may carry untrusted or bulky text. The wording
-    // is position-independent: live it follows the reply, while durable replay
-    // carries it with the run's input (see RunWorker.PersistNonterminalReplyAsync).
+    // never echoes arguments, which may carry untrusted or bulky text. It follows the
+    // reply (see RunWorker.PersistNonterminalReplyAsync).
     // Only a model that writes <tool_call> envelopes is told how many to write.
     internal static string Correction(Detection detection)
     {

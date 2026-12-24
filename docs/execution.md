@@ -101,14 +101,15 @@ Sign-in always starts from the owner's own empty or existing home. Nothing reads
 
 A provider reuses its cached prompt only up to the first difference, so each request of a run starts with exactly the messages and tools of the one before it, a retried or resumed request included. A note on a tool result (a pressure notice, or a lead's [reminder](coding.md#the-main-agent-leads)) therefore stays there once it was sent. It is recorded before that request (`tool_result_notes`, [`ToolResultNotes.cs`](../src/Harness.Server/ToolResultNotes.cs)) as a [frame](context.md#context_status) whose anchor is the tool call, and every rebuild of the context (a refresh, a checkpoint without a compaction, a restart, the conversation's next run) renders the same bytes. Like the other frames it belongs to the context window: a compaction, or another provider, model or effort, drops it, and a summarized tool pair has none.
 
+A wake, steering message or Harness notice delivered during a run is sent as a message of its own after the work done until then. It is stored at the end of the run's input message, and `messages.delivered_inputs` records the run sequence it followed (from schema 62; [`DeliveredInput.cs`](../src/Harness.Server/DeliveredInput.cs)), so a rebuilt prompt (a resumed run, a checkpoint, the next run) has it at the same place, as the same bytes. An input that a compaction inside the run already covers stays right after the run's input. For runs from before schema 62 the place is unknown: theirs stay in the run's input message.
+
 What still changes messages that were already sent:
 
 | Change | When | Effect |
 |---|---|---|
-| Released media | After the reply to the request that carried it | The image, video or audio and its evidence label go; the tool result stays. Media are processed again with every request, so they are not kept. |
+| Released media | After the reply to the request that carried it | The image, video or audio and its evidence label go; the tool result stays. The next request processes one step's reply and results again. Keeping media until a compaction would cost more: every request would send and count them again, and the next run, which is rebuilt without them, would differ from the first media view on. |
 | Compaction, tool-pair summaries | Their own [triggers](context.md) | The prefix is replaced on purpose. |
 | Reasoning of earlier turns | A provider whose reasoning is replayed for the current user turn only: any later user message, including a wake, steering or a Harness notice at a tool boundary | The reasoning before that message is no longer sent. |
-| Wakes, steering and notices delivered during a run | Sent as a message of their own at the tool boundary; a later rebuild (a resumed run, a checkpoint, the next run) reads them where they are stored, at the end of the run's input | The next request differs from that input on. |
 | The tool list | An owner event during the run, such as a language pack installed, a node or SSH host added, or a channel bound or unbound | The tools come first in the prompt, so nothing is reused. |
 | A withdrawn skill | Its deletion, or its source's removal | Its guidance is no longer sent. |
 | A continued partial reply | A resumed run on a provider that can continue a reply | The partial is the last message of that one request; the next has the whole reply. |
