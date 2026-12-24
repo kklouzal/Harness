@@ -45,6 +45,8 @@ internal sealed class Automatic1111ProviderAdapter(Automatic1111Transport transp
         transport.GetHealthAsync(provider, cancellationToken);
 }
 
+internal readonly record struct RunSeeds(long Seed, long Subseed);
+
 internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactory)
 {
     internal const string HttpClientName = "automatic1111";
@@ -59,30 +61,34 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
     // A settings-only snapshot is a few KiB; a larger one is used but not kept.
     private const int MaxRememberedSnapshotBytes = 1024 * 1024;
     private readonly Lock _ownRunsLock = new();
-    private readonly Queue<(Guid Provider, long Seed, JsonElement Snapshot)> _ownRuns = new();
+    private readonly Queue<(Guid Provider, RunSeeds Seeds, JsonElement Snapshot)> _ownRuns = new();
 
     // The server records every run as its last generation, Harness's own too, and an edit runs without the high-resolution
-    // pass and ControlNet units the user tuned. So each own run is remembered by its seed with the settings it started from;
-    // when the server returns such a run, those settings are used again and only a run of the user's changes them.
+    // pass and ControlNet units the user tuned. So each own run is remembered by its seeds with the settings it started from;
+    // when the server returns such a run, those settings are used again and only a run of the user's changes them. The subseed,
+    // which has no effect at strength 0, tells a run the user made with the seed of one of Harness's pictures from that one.
     private JsonElement UserSettings(Guid provider, JsonElement snapshot)
     {
         if (snapshot.ValueKind != JsonValueKind.Object || !snapshot.TryGetProperty("settings_parameters", out var settings)
-            || settings.ValueKind != JsonValueKind.Object || !settings.TryGetProperty("seed", out var last)
-            || last.ValueKind != JsonValueKind.Number || !last.TryGetInt64(out var seed)) return snapshot;
+            || settings.ValueKind != JsonValueKind.Object || Number(settings, "seed") is not { } seed
+            || Number(settings, "subseed") is not { } subseed) return snapshot;
         lock (_ownRunsLock)
             foreach (var run in _ownRuns)
-                if (run.Provider == provider && run.Seed == seed) return run.Snapshot;
+                if (run.Provider == provider && run.Seeds == new RunSeeds(seed, subseed)) return run.Snapshot;
         return snapshot;
+
+        static long? Number(JsonElement settings, string name) =>
+            settings.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out var number) ? number : null;
     }
 
-    private void RememberOwnRun(Guid provider, long seed, JsonElement snapshot)
+    private void RememberOwnRun(Guid provider, RunSeeds seeds, JsonElement snapshot)
     {
         if (System.Runtime.InteropServices.JsonMarshal.GetRawUtf8Value(snapshot).Length > MaxRememberedSnapshotBytes) return;
         snapshot = snapshot.Clone();
         lock (_ownRunsLock)
         {
             if (_ownRuns.Count == MaxOwnRuns) _ownRuns.Dequeue();
-            _ownRuns.Enqueue((provider, seed, snapshot));
+            _ownRuns.Enqueue((provider, seeds, snapshot));
         }
     }
 
@@ -96,9 +102,9 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
             new Uri(provider.RequireBaseUrl(), "sdapi/v1/generation/last?settings_only=true"));
         using var snapshot = await SendAsync(provider, snapshotRequest, MaxSnapshotBytes, timeout.Token);
         var settings = UserSettings(provider.Id, snapshot.RootElement);
-        // The seed A1111 would draw for -1, drawn here to recognize the run afterwards even if its answer is lost.
-        var seed = Random.Shared.NextInt64(uint.MaxValue);
-        var payload = PrepareReplay(settings, input, seed);
+        // The seeds A1111 would draw for -1, drawn here to recognize the run afterwards even if its answer is lost.
+        var seeds = new RunSeeds(Random.Shared.NextInt64(uint.MaxValue), Random.Shared.NextInt64(uint.MaxValue));
+        var payload = PrepareReplay(settings, input, seeds);
         var checkpoint = payload["override_settings"]!["sd_model_checkpoint"]!.GetValue<string>();
         // A1111 silently ignores unknown checkpoint overrides and generates with its default.
         // Require a current exact catalog title instead of permitting ambiguous aliases.
@@ -133,7 +139,7 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
             // The default encoder escapes base64's '+', which takes a buffer of 12 bytes for each character of a picture.
             Content = JsonContent.Create(payload, options: ModelInputJson.Options)
         };
-        RememberOwnRun(provider.Id, seed, settings);
+        RememberOwnRun(provider.Id, seeds, settings);
         using var document = await SendAsync(provider, request, MaxResponseBytes, timeout.Token);
         ValidatePromptEcho(document.RootElement, input with { Prompt = payload["prompt"]!.GetValue<string>() });
         return ParseImage(document.RootElement, input);
@@ -208,16 +214,16 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
         }
     }
 
-    internal static JsonObject PrepareReplay(JsonElement snapshot, ProviderImageGenerationRequest input, long seed)
+    internal static JsonObject PrepareReplay(JsonElement snapshot, ProviderImageGenerationRequest input, RunSeeds seeds)
     {
-        try { return PrepareReplayCore(snapshot, input, seed); }
+        try { return PrepareReplayCore(snapshot, input, seeds); }
         catch (InvalidOperationException exception) when (exception is not ProviderProtocolException)
         {
             throw new ProviderProtocolException("Image provider returned invalid last-generation snapshot text.", exception);
         }
     }
 
-    private static JsonObject PrepareReplayCore(JsonElement snapshot, ProviderImageGenerationRequest input, long seed)
+    private static JsonObject PrepareReplayCore(JsonElement snapshot, ProviderImageGenerationRequest input, RunSeeds seeds)
     {
         ValidateUniqueProperties(snapshot);
         if (snapshot.ValueKind == JsonValueKind.Object
@@ -308,8 +314,8 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
         payload.Remove("infotext");
         payload["hr_prompt"] = effectivePrompt;
         payload["hr_negative_prompt"] = input.NegativePrompt;
-        payload["seed"] = seed;
-        payload["subseed"] = -1;
+        payload["seed"] = seeds.Seed;
+        payload["subseed"] = seeds.Subseed;
         payload["subseed_strength"] = 0;
         payload["seed_resize_from_h"] = 0;
         payload["seed_resize_from_w"] = 0;
@@ -417,7 +423,7 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
                 case "seed":
                     if (args.Count != 6) throw UnsupportedScript(entry.Key);
                     args[0] = payload["seed"]!.DeepClone();
-                    args[2] = -1;
+                    args[2] = payload["subseed"]!.DeepClone();
                     args[3] = 0;
                     args[4] = 0;
                     args[5] = 0;

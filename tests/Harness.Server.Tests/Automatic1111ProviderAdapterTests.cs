@@ -541,7 +541,7 @@ public sealed class Automatic1111ProviderAdapterTests
         Assert.Equal("unwanted features", replay["hr_negative_prompt"]!.GetValue<string>());
         Assert.Empty(replay["styles"]!.AsArray());
         Assert.Equal(Seed, replay["seed"]!.GetValue<long>());
-        Assert.Equal(-1, replay["subseed"]!.GetValue<int>());
+        Assert.Equal(Subseed, replay["subseed"]!.GetValue<long>());
         foreach (var key in new[] { "width", "hr_resize_x" }) Assert.Equal(832, replay[key]!.GetValue<int>());
         foreach (var key in new[] { "height", "hr_resize_y" }) Assert.Equal(1216, replay[key]!.GetValue<int>());
         Assert.True(replay["enable_hr"]!.GetValue<bool>());
@@ -552,7 +552,7 @@ public sealed class Automatic1111ProviderAdapterTests
         Assert.Equal("vae.safetensors", replay["override_settings"]!["sd_vae"]!.GetValue<string>());
         var replayScripts = replay["alwayson_scripts"]!;
         Assert.Equal(Seed, replayScripts["Seed"]!["args"]![0]!.GetValue<long>());
-        Assert.Equal(-1, replayScripts["Seed"]!["args"]![2]!.GetValue<int>());
+        Assert.Equal(Subseed, replayScripts["Seed"]!["args"]![2]!.GetValue<long>());
         Assert.Equal(12, replayScripts["Sampler"]!["args"]![0]!.GetValue<int>());
         Assert.Equal("Euler", replayScripts["Sampler"]!["args"]![1]!.GetValue<string>());
         Assert.Equal(832, replayScripts["Tiled Diffusion"]!["args"]![4]!.GetValue<int>());
@@ -720,7 +720,8 @@ public sealed class Automatic1111ProviderAdapterTests
             Assert.Equal(1024, root.GetProperty("width").GetInt32());
             Assert.Equal(1024, root.GetProperty("height").GetInt32());
             Assert.InRange(root.GetProperty("seed").GetInt64(), 0, uint.MaxValue);
-            Assert.Equal(-1, root.GetProperty("subseed").GetInt32());
+            Assert.InRange(root.GetProperty("subseed").GetInt64(), 0, uint.MaxValue);
+            Assert.Equal(0, root.GetProperty("subseed_strength").GetInt32());
             Assert.Equal(1, root.GetProperty("batch_size").GetInt32());
             Assert.Equal(1, root.GetProperty("n_iter").GetInt32());
             if (mode == "img2img")
@@ -975,9 +976,10 @@ public sealed class Automatic1111ProviderAdapterTests
         await Run(new("text", "blur"));
         Assert.True(sent[3]["enable_hr"]!.GetValue<bool>());
 
-        // A run of the user's own changes them.
+        // A run of the user's own changes them, also one that reuses the seed of Harness's last picture.
         last = SnapshotNode();
-        last["settings_parameters"]!["seed"] = 987654;
+        last["settings_parameters"]!["seed"] = sent[3]["seed"]!.DeepClone();
+        last["settings_parameters"]!["subseed"] = 987654;
         last["settings_parameters"]!["steps"] = 33;
         await Run(Edit("edit", "blur"));
         await Run(new("text", "blur"));
@@ -1156,9 +1158,10 @@ public sealed class Automatic1111ProviderAdapterTests
     }
 
     private const long Seed = 4242;
+    private const long Subseed = 2424;
 
     private static JsonObject Replay(JsonElement snapshot, ProviderImageGenerationRequest request) =>
-        Automatic1111Transport.PrepareReplay(snapshot, request, Seed);
+        Automatic1111Transport.PrepareReplay(snapshot, request, new(Seed, Subseed));
 
     private static ProviderImageGenerationRequest Edit(string prompt, string negativePrompt) =>
         new(prompt, negativePrompt, Edit: new(new SourceImage(Png, 1024, 1024), 0.5));
