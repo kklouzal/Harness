@@ -35,17 +35,13 @@ public sealed class CompactionLiveTests(ITestOutputHelper output)
             Convert.ToHexStringLower(SHA256.HashData(bytes)), admission.ContextMaximum,
             prepared.PromptTokens, prepared.RequestedCompletionTokens, prepared.TargetCharacters);
 
-        if (Environment.GetEnvironmentVariable("HARNESS_TEST_COMPACTION_REPRODUCE_1024") == "1")
-        {
-            var failure = await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
-                service.SummarizePreparedConversationAsync(provider, prepared with { RequestedCompletionTokens = 1024 }, timeout.Token));
-            Assert.Contains("exhausted its output token limit", failure.Message);
-            output.WriteLine("old_budget_failure={0}", failure.Message);
-        }
+        // Cuts the first answer off, so the corrected request writes the summary.
+        if (Environment.GetEnvironmentVariable("HARNESS_TEST_COMPACTION_CUT_OFF") == "1")
+            prepared = prepared with { RequestedCompletionTokens = 1024 };
 
         var result = await service.SummarizePreparedConversationAsync(provider, prepared, timeout.Token);
         Assert.False(string.IsNullOrWhiteSpace(result.Content));
-        Assert.InRange(result.Content.Length, 1, ProviderCompactionService.SpillCeilingCharacters(8192));
+        Assert.InRange(result.Content.Length, 1, ProviderCompactionService.MaxConversationSummaryCharacters);
         output.WriteLine("completed; completion_tokens={0}; summary_characters={1}", result.CompletionTokens, result.Content.Length);
         // Source and summary may be private. Only write the summary at an explicitly supplied path.
         if (Environment.GetEnvironmentVariable("HARNESS_TEST_COMPACTION_SUMMARY") is { Length: > 0 } artifact)

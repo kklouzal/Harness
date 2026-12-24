@@ -109,7 +109,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 Assert.Equal("failed", outcome.Status);
                 Assert.Contains("exceeded its slot limit", outcome.Reason, StringComparison.Ordinal);
                 Assert.DoesNotContain("Material final constraint", outcome.Reason, StringComparison.Ordinal);
-                Assert.Single(plugin.CompletionSources);
+                Assert.Equal(2, plugin.CompletionSources.Count); // Asked for once more, and too long again.
                 await using var connection = new NpgsqlConnection(cs);
                 await connection.OpenAsync();
                 await using var verify = new NpgsqlCommand("""
