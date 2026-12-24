@@ -660,7 +660,10 @@ internal static class WorkspaceFileSystem
             OpenRetirementDirectory(_handle, attachmentId, fileName, privateMode: false);
 
         /// <summary>The identity of this handle's entry (<see cref="FileName"/>, not followed), or null when absent.</summary>
-        internal EntryIdentity? Identity() => ReadIdentity(_handle, FileName, AtSymlinkNoFollow);
+        internal EntryIdentity? Identity() => Identity(FileName);
+
+        /// <summary>The identity of an entry of this directory (not followed; "." is the directory itself), or null when absent.</summary>
+        internal EntryIdentity? Identity(string name) => ReadIdentity(_handle, name, AtSymlinkNoFollow);
 
         // Asks a network filesystem's server for this directory's attributes. When its entries changed there, the client
         // notices (NFS: a new change attribute) and looks its names up again rather than trusting cached ones. The times
