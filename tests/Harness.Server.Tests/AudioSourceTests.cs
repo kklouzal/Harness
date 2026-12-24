@@ -62,8 +62,11 @@ public sealed class AudioSourceTests : IDisposable
         Assert.Equal(wave.Length - 44, BitConverter.ToInt32(wave, 40));
         Assert.Equal("file", resolved.Receipt["kind"]);
         Assert.Equal(".harness/outbox/a/music.ogg", resolved.Receipt["reference"]);
-        // The workspace copy's private directory is gone once the source is decoded.
-        Assert.Equal(before, (Directory.Exists(scratch) ? Directory.GetDirectories(scratch) : []).ToHashSet());
+        // The workspace copy's private directory is gone once the source is decoded. Tests that run beside this one use the same
+        // parent; their directories go as well.
+        var left = Directory.Exists(scratch) ? Directory.GetDirectories(scratch).Except(before).ToArray() : [];
+        for (var wait = 0; wait < 200 && left.Any(Directory.Exists); wait++) await Task.Delay(50, TestContext.Current.CancellationToken);
+        Assert.DoesNotContain(left, Directory.Exists);
     }
 
     [Fact]
