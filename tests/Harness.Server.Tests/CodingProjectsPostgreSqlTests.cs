@@ -539,6 +539,34 @@ public sealed class CodingProjectsPostgreSqlTests
                     .Where(entry => entry.GetProperty("kind").GetString() == "directory")
                     .Select(entry => $"{entry.GetProperty("path").GetString()} {entry.GetProperty("otherConversations").GetInt32()} {entry.GetProperty("suggested").GetBoolean()}"));
         }
+
+        // A capture stays due wherever it lies: before the move's copy, and in the workspace a project on a share leaves it in.
+        [PostgreSqlFact]
+        public async Task ADeviceCaptureOfAMovedConversationExpiresInTheAgentWorkspaceToo()
+        {
+            SkipWithoutGit();
+            await using var harness = await StartAsync("coding-from-chat-capture");
+            var agent = await CreateAgentAsync(harness.Client);
+            var chat = await CreateChatAsync(harness, agent, "Captured");
+            var workspace = Path.Combine(harness.OwnerRoot, agent.ToString("D"));
+            var capture = (await InsertToolCallsAsync(harness, agent, chat, ("desktop_view", new { node = "dev-01" })))[0];
+            var path = $".harness/device-output/{capture:N}/screen.png";
+            using (var moved = await harness.Client.PostAsJsonAsync("/api/projects", new { name = "Captured", import = new { conversationId = chat, paths = Array.Empty<string>() } }, Token))
+                Assert.True(moved.StatusCode == HttpStatusCode.Created, await moved.Content.ReadAsStringAsync(Token));
+            var worktree = harness.Service.Worktree((await harness.Store.GetBranchAsync(harness.Owner.Id, chat, Token))!);
+            foreach (var root in new[] { workspace, worktree.ServerPath }) await WriteAsync(root, path, "PRIVATE");
+            await ExecuteAsync(harness, """
+                INSERT INTO companion_device_outputs (tool_execution_id, owner_user_id, agent_id, conversation_id, created_at)
+                VALUES (@capture, @owner, @agent, @conversation, clock_timestamp() - interval '400 days');
+                """, ("capture", capture), ("owner", harness.Owner.Id), ("agent", agent), ("conversation", chat));
+
+            var services = harness.Factory.Services;
+            await new MediaRetentionService(services.GetRequiredService<IConfiguration>(), services.GetRequiredService<WorkspaceSettings>(),
+                services.GetRequiredService<ExecutionRootResolver>(), services.GetRequiredService<DatabaseInitializationReadiness>(), TimeProvider.System,
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<MediaRetentionService>.Instance).SweepAsync(Token);
+
+            Assert.All([workspace, worktree.ServerPath], root => Assert.False(File.Exists(Path.Combine(root, path))));
+        }
     }
 
     /// <summary>One of CodingProjectsPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>

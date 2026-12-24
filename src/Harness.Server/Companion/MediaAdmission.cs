@@ -475,6 +475,9 @@ internal sealed class MediaRetentionService(IConfiguration configuration, Worksp
                 {
                     var root = await roots.ResolveAsync(owner, agent, conversation, cancellationToken);
                     WorkspaceFileSystem.DeleteTreeIfExists(root.ServerPath, MediaStorage.DeviceOutputDirectory(execution));
+                    // One of a conversation that moved into a project later: not carried yet, or left behind by a copy to a share.
+                    if (root.Kind == ExecutionRootKind.Worktree)
+                        WorkspaceFileSystem.DeleteTreeIfExists(root.AgentServerPath, MediaStorage.DeviceOutputDirectory(execution));
                 }
                 catch (ProjectStorageOfflineException) { continue; }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
