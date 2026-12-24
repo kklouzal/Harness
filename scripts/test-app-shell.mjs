@@ -4138,6 +4138,97 @@ try {
     await context.close()
   })
 
+  // Dropping several files at once is normal: whatever they are, the message box must not cover the conversation.
+  for (const [device, viewport, transcriptHeight] of [['desktop', { width: 1280, height: 860 }, 200], ['phone', { width: 390, height: 844 }, 120], ['small phone', { width: 320, height: 640 }, 30]]) sections.add(async () => {
+    const { context, page, state } = await open({ viewport, touch: device !== 'desktop' })
+    const picture = (width, height) => ({ contentType: 'image/svg+xml',
+      body: `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><rect width="100%" height="100%" fill="teal"/></svg>` })
+    const sound = Buffer.alloc(44 + 16_000)
+    sound.write('RIFF', 0); sound.writeUInt32LE(sound.length - 8, 4); sound.write('WAVEfmt ', 8); sound.writeUInt32LE(16, 16)
+    sound.writeUInt16LE(1, 20); sound.writeUInt16LE(1, 22); sound.writeUInt32LE(8000, 24); sound.writeUInt32LE(16_000, 28)
+    sound.writeUInt16LE(2, 32); sound.writeUInt16LE(16, 34); sound.write('data', 36); sound.writeUInt32LE(16_000, 40)
+    const files = {
+      'wide.png': ['image', 'image/png', picture(2400, 1500)], 'tall.jpg': ['image', 'image/jpeg', picture(600, 1400)],
+      'clip.webm': ['video', 'video/webm', { contentType: 'video/webm', body: await fs.readFile(root + '/tests/Harness.Server.Tests/Fixtures/video-view.webm') }],
+      'sound.wav': ['audio', 'audio/wav', { contentType: 'audio/wav', body: sound }], 'notes.txt': ['file', 'text/plain', null],
+      'a picture whose name says at length what it shows, when and for whom.png': ['image', 'image/png', picture(1200, 900)],
+    }
+    const names = Object.keys(files), staged = [], removed = []
+    const row = (index) => ({ id: uuid(530 + index), fileName: names[index], kind: files[names[index]][0], mediaType: files[names[index]][1],
+      previewable: files[names[index]][2] !== null, byteLength: 5, sha256: createHash('sha256').update('hello').digest('hex'),
+      workspacePath: `inbox/${uuid(530 + index)}/${names[index]}`, createdAt: stamp(9) })
+    await page.route(url => url.pathname.startsWith(`/api/conversations/${alpha}/attachments`), route => {
+      const method = route.request().method()
+      if (method === 'DELETE') { removed.push(new URL(route.request().url()).pathname.split('/').at(-1)); return route.fulfill({ status: 204 }) }
+      if (method !== 'POST') return route.fallback()
+      const value = row(staged.length)
+      staged.push(value.fileName)
+      return route.fulfill({ status: 201, headers: { Location: `/api/conversations/${alpha}/attachments/${value.id}` }, json: value })
+    })
+    await page.route(url => /^\/api\/attachments\/[^/]+\/preview$/.test(url.pathname), route =>
+      route.fulfill(files[names[Number(new URL(route.request().url()).pathname.split('/')[3].slice(-3)) - 530]][2]))
+    // A text model: each picture, the video and the sound also gets a notice of its own.
+    await page.route(url => url.pathname === '/api/providers/provider-a/models', route => route.fulfill({ json: { providerId: 'provider-a',
+      providerType: 'codex', availability: 'available', error: null, media: { ceilingBytes: 2 ** 28, fileBytes: 2 ** 25, maxFiles: 6, turnBytes: 2 ** 29,
+        mediaTypes: ['image/png', 'image/jpeg', 'video/webm', 'audio/wav'] }, models: [{ id: 'fixture-model', name: null, displayName: null, description: null,
+        contextMaximum: 262144, supportedReasoningEfforts: null, defaultReasoningEffort: null, inputModalities: ['text'], isDefault: true }] } }))
+    await page.route(url => url.pathname.endsWith('/node-selection'), route => route.fulfill({ json: companionFixtureBody(new URL(route.request().url()).pathname) }))
+    await page.goto(origin)
+    await page.locator('[data-transcript-key]').first().waitFor()
+    const list = page.getByRole('list', { name: 'Files ready to send' })
+    const remove = (name) => list.getByRole('button', { name: `Remove ${name}`, exact: true })
+    const whole = async (locator) => { const box = await locator.boundingBox()
+      return box !== null && box.x >= 0 && box.y >= 0 && box.x + box.width <= viewport.width && box.y + box.height <= viewport.height }
+
+    await check(`${device}: six staged files leave the transcript, Send and Attach files on the screen`, async () => {
+      const drag = await dragFiles(page, Object.fromEntries(names.map((name) => [name, 'hello'])))
+      await drag.drop(page.locator('.messages'))
+      await drag.end()
+      await list.getByText(names.at(-1), { exact: true }).waitFor()
+      await page.waitForFunction(() => [...document.querySelectorAll('.staged-attachments img')].some((image) => image.naturalWidth === 2400)
+        && document.querySelector('.staged-attachments video')?.readyState >= 1 && document.querySelector('.staged-attachments audio')?.readyState >= 1)
+      await page.locator('.attachment-notice').nth(4).waitFor()
+      assert.deepEqual([await whole(page.getByRole('button', { name: 'Send', exact: true })), await whole(page.locator('.attachment-controls button').first())], [true, true])
+      const transcript = await page.locator('.messages').boundingBox()
+      assert.ok(transcript.height >= transcriptHeight, `the transcript is ${transcript.height}px high`)
+      assert.deepEqual(await page.evaluate(() => { const list = document.querySelector('.staged-attachments')
+        return [list.scrollWidth - list.clientWidth, document.documentElement.scrollWidth - innerWidth] }), [0, 0])
+    })
+    await check(`${device}: every staged file shows its whole name, opens, and can be removed by touch and keyboard`, async () => {
+      for (const name of names) {
+        const text = list.getByText(name, { exact: true })
+        await text.scrollIntoViewIfNeeded()
+        const [frame, box, side] = await Promise.all([list.boundingBox(), text.boundingBox(), remove(name).boundingBox()])
+        assert.ok(box.x >= frame.x && box.x + box.width <= side.x + 1 && box.y >= frame.y - 1 && box.y + box.height <= frame.y + frame.height + 1,
+          `${name}: ${JSON.stringify({ frame, box, side })}`)
+        assert.ok(Math.min(side.width, side.height) >= (device === 'desktop' ? 24 : 40), `${name}: ${JSON.stringify(side)}`)
+      }
+      await list.getByRole('button', { name: 'tall.jpg', exact: true }).click()
+      const viewer = page.getByRole('dialog', { name: 'tall.jpg' })
+      await page.waitForFunction(() => document.querySelector('.media-viewer img')?.naturalWidth === 600)
+      // The server serves a file's content only once it was sent (a draft is not a published download): its preview always.
+      const download = viewer.getByRole('link', { name: 'Download' })
+      assert.match(await download.getAttribute('href'), new RegExp(`^/api/attachments/${uuid(531)}/preview`))
+      assert.equal(await download.getAttribute('download'), 'tall.jpg')
+      await page.keyboard.press('Escape')
+      const focused = () => page.evaluate(() => document.activeElement.getAttribute('aria-label') ?? document.activeElement.id)
+      await remove('notes.txt').focus()
+      await page.keyboard.press('Enter')
+      await remove('notes.txt').waitFor({ state: 'detached' })
+      await page.waitForFunction(() => document.activeElement !== document.body)
+      assert.equal(await focused(), `Remove ${names.at(-1)}`)
+      await page.keyboard.press('Enter')
+      await remove(names.at(-1)).waitFor({ state: 'detached' })
+      await page.waitForFunction(() => document.activeElement !== document.body)
+      assert.equal(await focused(), 'Remove sound.wav')
+      for (const name of ['wide.png', 'tall.jpg', 'clip.webm', 'sound.wav']) await (device === 'desktop' ? remove(name).click() : remove(name).tap())
+      await list.waitFor({ state: 'detached' })
+      assert.equal(removed.length, names.length)
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  })
+
   sections.add(async () => {
     // An earlier tab may have saved the skill selection before learning the conversation title.
     const storage = encodeComposerSession({ drafts: {}, queues: {}, conversations: {},

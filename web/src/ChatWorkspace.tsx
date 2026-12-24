@@ -3665,7 +3665,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const stableSubmitComposer = useStableCallback(submitComposer)
   const stableCancelQueuedTurnEdit = useStableCallback(cancelQueuedTurnEdit)
   const stableUploadAttachments = useStableCallback(uploadAttachments)
-  const stableRemoveStagedAttachment = useStableCallback((attachmentId: string) => { void removeStagedAttachment(attachmentId) })
+  const stableRemoveStagedAttachment = useStableCallback(removeStagedAttachment)
   const stableAttachSkill = useStableCallback((skill: SkillChip) => {
     if (selectedConversationId) setStagedSkills(selectedConversationId, withSkill(stagedSkills, skill))
   })
