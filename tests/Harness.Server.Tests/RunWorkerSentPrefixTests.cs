@@ -238,8 +238,9 @@ public sealed partial class RunWorkerPostgreSqlTests
                         case 0: return Sse(HttpStatusCode.OK, LengthStream("Cut " + Text()));
                         case 1 when ++corrections <= TextualToolCall.MaxCorrectionsPerRun:
                             return Sse(HttpStatusCode.OK, TextStream(TextualToolCallTests.DsmlReply));
-                        case 2: return Sse(HttpStatusCode.OK, ToolStream($"call-{++calls}", ExecTool.Name, "{\"command\":\"printf one\"}",
-                            assistantContent: Text()));
+                        case 2:
+                            return Sse(HttpStatusCode.OK, ToolStream($"call-{++calls}", ExecTool.Name, "{\"command\":\"printf one\"}",
+                                assistantContent: Text()));
                         default:
                             return Sse(HttpStatusCode.OK, ToolCallsStream(Enumerable.Range(0, random.Next(1, 4)).Select(index => new
                             {
