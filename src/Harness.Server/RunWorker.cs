@@ -1227,6 +1227,8 @@ internal sealed class RunWorker(
         // The last boundary offered new skill guidance, which the next request's admission may still drop.
         var newGuidance = false;
         var lastAutomaticAttemptSequence = -1;
+        // The last attempt that generated a summary without adopting it, and the compaction it left in place.
+        (ContextRequestMeasurement At, Guid? Compaction)? unadopted = null;
 
         async Task<PreparedPrompt?> MaintainRequestAsync(
             IReadOnlyList<HarnessMessage> measuredMessages, ContextRequestMeasurement measurement)
@@ -1235,11 +1237,21 @@ internal sealed class RunWorker(
                 || lastAutomaticAttemptSequence == toolSequence) return null;
             if (!conversationCompactionMaintenance.IsUnderPressure(measurement.PromptUsage,
                     measurement.MaximumUsage, measurement.ReservedResponseTokens ?? 0)) return null;
+            // A summary can take minutes, and the next step's would mostly end like the last: wait until the context has
+            // grown by a twentieth of its maximum, or leaves the reply no room.
+            if (unadopted is var (at, compaction) && compaction == context.Compaction?.Id && at.UsageUnit == measurement.UsageUnit
+                && measurement.PromptUsage < at.PromptUsage + at.MaximumUsage / 20
+                && ConversationCompactionMaintenance.HasResponseHeadroom(measurement.PromptUsage, measurement.MaximumUsage,
+                    measurement.ReservedResponseTokens ?? 0)) return null;
             lastAutomaticAttemptSequence = toolSequence;
             var outcome = await conversationCompactionMaintenance.MaintainAtBoundaryAsync(
                 claim.OwnerUserId, claim.ConversationId, claim.Id, provider, measurement, cancellationToken,
                 context.OmitCompactedPayloads);
-            if (outcome.Status != "compacted") return null;
+            if (outcome.Status != "compacted")
+            {
+                if (outcome.CompactionId is not null) unadopted = (measurement, context.Compaction?.Id);
+                return null;
+            }
             context = await DeliverFramesAsync(
                 await LoadContextAsync(connectionString, claim, cancellationToken, replayPolicy: replayPolicy,
                     omitCompactedPayloads: true),
