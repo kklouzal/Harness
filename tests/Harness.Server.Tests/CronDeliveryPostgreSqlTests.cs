@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Npgsql;
 using Xunit;
 using static Harness.Server.Tests.SchemaVersionFivePostgreSqlTests;
@@ -80,6 +81,45 @@ public sealed class CronDeliveryPostgreSqlTests
             new ConversationDeletionSettlement(configuration, new RunExecutionSettlement(), new TestOwnerRuntimes(new NoopExecRuntime()),
                 new RunWorkerWakeSignal(), Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance), NewYork);
         return new(cs, configuration, owner, agent, provider, store, new CronDelivery(configuration));
+    }
+
+    // A job that keeps its replies to itself still tells the agent how its runs went.
+    [PostgreSqlFact]
+    public async Task CronListShowsTheLastRunsOfOneJobWithTheirReplies()
+    {
+        var f = await CreateAsync("runs");
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            var job = (await f.Store.CreateAsync(f.Owner, f.Agent, f.Input("Watch quietly.", deliver: false), DateTime.UtcNow, token)).Job!;
+            for (var index = 0; index < CronTools.ListedRuns; index++) await f.RunAsync(job.Id, "succeeded", $"Older {index}. " + new string('o', 1_000));
+            await f.RunAsync(job.Id, "succeeded", "Newest. " + new string('n', 1_000));
+            await f.RunAsync(job.Id, "failed", null, "Provider unavailable.");
+
+            var runs = (await f.Store.ListRunsAsync(f.Owner, job.Id, token, CronTools.ListedRuns))!;
+            var replies = await f.Store.ReadRepliesAsync(f.Owner, [.. runs.Select(run => run.Id)], CronTools.NewestReplyLength + 1, token);
+            var page = (await f.Store.ListForToolAsync(f.Owner, f.Agent, new(job.Id, 1, 0), token))!;
+            using var list = JsonDocument.Parse(RunWorker.CronListProviderContent(page, new(job.Id, 1, 0), runs, replies));
+            var shown = list.RootElement.GetProperty("runs").EnumerateArray().ToArray();
+            Assert.Equal(CronTools.ListedRuns, shown.Length);
+            Assert.Equal("failed", shown[0].GetProperty("status").GetString());
+            Assert.Equal("Provider unavailable.", shown[0].GetProperty("error").GetString());
+            Assert.True(shown[0].TryGetProperty("started_at", out _) && shown[0].TryGetProperty("completed_at", out _));
+            Assert.False(shown[0].TryGetProperty("reply", out _));
+            // The newest reply is there at length, an older one as a glimpse that says so.
+            Assert.Equal("Newest. " + new string('n', 1_000), shown[1].GetProperty("reply").GetString());
+            Assert.False(shown[1].TryGetProperty("reply_truncated", out _));
+            Assert.Equal(CronTools.OlderReplyLength, shown[2].GetProperty("reply").GetString()!.Length);
+            Assert.True(shown[2].GetProperty("reply_truncated").GetBoolean());
+
+            // A conversation that may not look up memory learns how the runs went, not what they said.
+            using var withheld = JsonDocument.Parse(RunWorker.CronListProviderContent(page, new(job.Id, 1, 0), runs, null));
+            Assert.All(withheld.RootElement.GetProperty("runs").EnumerateArray(), run => Assert.False(run.TryGetProperty("reply", out _)));
+            Assert.Equal(RunWorker.CronRepliesWithheldNote, withheld.RootElement.GetProperty("note").GetString());
+            // Another owner's runs have no replies to read.
+            Assert.Empty(await f.Store.ReadRepliesAsync(Guid.NewGuid(), [.. runs.Select(run => run.Id)], 10, token));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(f.Cs, f.Owner); }
     }
 
     [PostgreSqlFact]

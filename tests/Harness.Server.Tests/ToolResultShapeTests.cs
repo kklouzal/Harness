@@ -282,6 +282,22 @@ public sealed class ToolResultShapeTests : IDisposable
     }
 
     [Fact]
+    public void AFinishedOneShotIsShortInTheListAndWholeWhenAskedFor()
+    {
+        var ended = DateTime.UtcNow;
+        var job = new CronJobRecord(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "Report.", 3600, 3600, false, true, ended.AddHours(1),
+            false, 1, ended, ended, Guid.NewGuid(), "Provider", "model", null,
+            new(Guid.NewGuid(), "failed", ended, ended, ended, "Out of quota.", ended, null, null), OneShotAdmitted: true);
+        JsonElement Payload(bool full) => JsonSerializer.SerializeToElement(RunWorker.CronJobProviderPayload(job, full), ModelInputJson.EscapedWithoutNulls);
+        Assert.Equal(["job_id", "revision", "prompt", "prompt_truncated", "one_shot", "finished_at", "last_run_status"], Names(Payload(full: false)));
+        var whole = Payload(full: true);
+        Assert.Equal(ended, whole.GetProperty("finished_at").GetDateTime());
+        Assert.Equal("model", whole.GetProperty("model").GetString());
+        Assert.False(whole.TryGetProperty("one_shot_admitted", out _));
+        Assert.False(whole.TryGetProperty("next_run_at", out _));
+    }
+
+    [Fact]
     public void CronJobForTheModelStatesAnAdmittedOneShotAndAHold()
     {
         CronJobRecord Job(bool oneShotAdmitted = false, string? held = null) => new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),

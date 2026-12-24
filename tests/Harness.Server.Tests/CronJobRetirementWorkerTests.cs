@@ -119,6 +119,20 @@ public sealed class CronJobRetirementWorkerTests
         Assert.True(await fixture.JobExistsAsync(due.Job));
     });
 
+    // An old job whose run ended an hour ago keeps its result; one that finished days ago goes, although it comes later.
+    [PostgreSqlFact]
+    public Task AJobThatFinishedRecentlyIsKept() => WithFixtureAsync(async fixture =>
+    {
+        var recent = await fixture.SeedCompletedAsync(1);
+        await fixture.ExecuteAsync("UPDATE cron_jobs SET created_at=now()-interval '30 days' WHERE id=@id", recent.Job);
+        await fixture.ExecuteAsync("UPDATE runs SET completed_at=now()-interval '1 hour' WHERE id=@id", recent.Run);
+        var old = await fixture.SeedCompletedAsync(1);
+        await fixture.StartRetirementAsync();
+
+        await fixture.WaitForAsync(async () => !await fixture.JobExistsAsync(old.Job));
+        Assert.True(await fixture.JobExistsAsync(recent.Job));
+    });
+
     [PostgreSqlFact]
     public Task FailedHeadDoesNotStarveMoreThanOneBatchAndWakeOrUtcChangesCannotEraseCooldown() => WithFixtureAsync(async fixture =>
     {
@@ -553,7 +567,7 @@ public sealed class CronJobRetirementWorkerTests
                 seed.Parameters.AddWithValue("count", count);
                 seed.Parameters.AddWithValue("owner", owner.Id);
                 seed.Parameters.AddWithValue("agent", Agent);
-                seed.Parameters.AddWithValue("created", DateTime.UtcNow.AddHours(-1));
+                seed.Parameters.AddWithValue("created", DateTime.UtcNow.AddDays(-CronJobStore.FinishedOneShotDays - 1));
                 await seed.ExecuteNonQueryAsync(Deadline.Token);
             }
             Seed first;

@@ -162,7 +162,7 @@ test('the next run is stated only when one will happen', () => {
   assert.equal(cronNextRunText({ ...scheduled, pending: true }, format), 'Next run <2026-11-11T16:00:00Z> · one occurrence waiting')
   // A one-shot's stored next run moves on when its occurrence is admitted; it never runs again.
   assert.equal(cronNextRunText({ ...scheduled, oneShot: true, oneShotAdmitted: true, lastRun: ended }, format),
-    'No further runs: this one-shot job is removed once its work settles')
+    'No further runs: a one-shot job is removed 3 days after it finishes')
   assert.equal(cronNextRunText({ ...scheduled, held: 'provider' }, format),
     'On hold until its provider is available · scheduled <2026-11-11T16:00:00Z>')
 })
