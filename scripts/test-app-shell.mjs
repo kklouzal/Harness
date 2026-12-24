@@ -19,7 +19,7 @@ const WORKSPACE_NAVIGATION_KEY = fixtureStorageKey(WORKSPACE_NAVIGATION_NAME)
 import { COMPOSER_SESSION_KEY as COMPOSER_SESSION_NAME, encodeComposerSession } from '../web/src/composerSession.ts'
 import { WORKSPACE_NAVIGATION_KEY as WORKSPACE_NAVIGATION_NAME } from '../web/src/workspaceNavigation.ts'
 import { sectionPool } from './smoke-pool-fixture.mjs'
-import { dragFiles } from './web-file-drag.mjs'
+import { dragFiles } from './file-drag-fixture.mjs'
 
 // The whole heading, exactly. Once the conversation's runs have loaded it also holds the last turn's timer, so an exact name
 // matched only if the wait saw the heading before they arrived, which left a load-dependent race in these two waits.
@@ -4009,6 +4009,13 @@ try {
     const transcript = page.locator('.messages'), rail = page.locator('.workspace-rail'), box = page.locator('#message')
     await page.locator('[data-transcript-key]').first().waitFor()
 
+    // Events made in the page, for what the browser's own drags cannot do here: leave the page, or offer a file from it.
+    const fire = (...types) => box.evaluate((element, names) => {
+      const data = new DataTransfer(); data.items.add(new File(['x'], 'own.png', { type: 'image/png' }))
+      for (const name of names) (name === 'dragstart' || name === 'dragend' ? document.body : element)
+        .dispatchEvent(new DragEvent(name, { dataTransfer: data, bubbles: true, cancelable: true }))
+    }, types)
+
     await check('while a sent message is edited, a drag shows why no file can be added and a drop adds none', async () => {
       await page.locator(`[data-transcript-key="message:${originals[0].id}"] .message-edit`).click()
       await page.getByText('Edit sent message', { exact: true }).waitFor()
@@ -4022,6 +4029,15 @@ try {
       assert.equal(uploads.length, 0)
       assert.equal(new URL(page.url()).origin, origin)
       assert.equal(requested(/\/(turns|queue)$/).length, 0)
+      await page.getByRole('button', { name: 'Cancel edit', exact: true }).click()
+    })
+    await check('an edit that starts during a drag changes the hint, which still goes when the drag leaves', async () => {
+      await fire('dragenter', 'dragover')
+      await hint.getByText('Drop files to attach them to your message').waitFor()
+      await page.locator(`[data-transcript-key="message:${originals[0].id}"] .message-edit`).evaluate(button => button.click())
+      await hint.getByText('Finish or cancel your edit before attaching files').waitFor()
+      await fire('dragleave')
+      await hint.waitFor({ state: 'hidden' })
       await page.getByRole('button', { name: 'Cancel edit', exact: true }).click()
     })
     await check('files dropped on the transcript or the message box are attached, in order', async () => {
@@ -4080,20 +4096,21 @@ try {
       await many.end()
       assert.equal(uploads.length, 3)
     })
-    await check('text dragged into the message box still lands there, and a drag that began in this page shows no hint', async () => {
-      await box.evaluate(element => {
-        const data = new DataTransfer(); data.setData('text/plain', 'text')
-        const event = new DragEvent('dragover', { dataTransfer: data, bubbles: true, cancelable: true })
-        element.dispatchEvent(event)
-        if (event.defaultPrevented) throw new Error('a text drag was taken')
-        const own = new DataTransfer(); own.items.add(new File(['x'], 'own.png', { type: 'image/png' }))
-        document.body.dispatchEvent(new DragEvent('dragstart', { bubbles: true }))
-        element.dispatchEvent(new DragEvent('dragover', { dataTransfer: own, bubbles: true, cancelable: true }))
-        element.dispatchEvent(new DragEvent('drop', { dataTransfer: own, bubbles: true, cancelable: true }))
-        document.body.dispatchEvent(new DragEvent('dragend', { bubbles: true }))
-      })
+    await check('text dragged into the message box still lands there', async () => {
+      const text = await dragFiles(page, {}, [{ mimeType: 'text/plain', data: 'dragged words' }])
+      await text.over(box)
+      assert.equal(await hint.isVisible(), false)
+      await text.drop(box)
+      await text.end()
+      assert.match(await box.inputValue(), /dragged words/)
+      assert.equal(uploads.length, 3)
+    })
+    await check('an image dragged from the page itself is not attached, also after it left the page and came back', async () => {
+      await fire('dragstart', 'dragenter', 'dragover', 'dragleave', 'dragenter', 'dragover')
       await page.waitForTimeout(100)
       assert.equal(await hint.isVisible(), false)
+      await fire('drop', 'dragend')
+      await page.waitForTimeout(100)
       assert.equal(uploads.length, 3)
       assert.deepEqual(state.errors, [])
     })

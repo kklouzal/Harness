@@ -14,7 +14,7 @@ import { authState, fixtureRoutes, clientBootstrap, fixtureStorageKey, installSe
 const WORKSPACE_NAVIGATION_KEY = fixtureStorageKey(WORKSPACE_NAVIGATION_NAME)
 import { WORKSPACE_NAVIGATION_KEY as WORKSPACE_NAVIGATION_NAME } from '../web/src/workspaceNavigation.ts'
 import { sectionPool } from './smoke-pool-fixture.mjs'
-import { dragFiles } from './web-file-drag.mjs'
+import { dragFiles } from './file-drag-fixture.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
@@ -3358,6 +3358,8 @@ try {
       await drag.over(page.locator('.messages'))
       await hint.getByText('Drop files to attach them to your message').waitFor()
       await shot('drop-files-desktop')
+      // This pane scrolls. Were it positioned, the hidden labels inside its own scrolling lists would lengthen it.
+      assert.equal(await page.locator('.workspace-content').evaluate(pane => getComputedStyle(pane).position), 'static')
       await drag.drop(page.locator('.messages'))
       await page.getByText(/Controlled upload refusal/).first().waitFor()
       await drag.end()

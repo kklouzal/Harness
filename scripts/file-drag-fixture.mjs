@@ -4,8 +4,9 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
-/** A drag of new files (name -> text) or folders (name -> null) over a page. `over` and `drop` take a locator, whose middle they use. */
-export async function dragFiles(page, entries) {
+/** A drag of new files (name -> text) or folders (name -> null) over a page, or of other `items` ({ mimeType, data }).
+ * `over` and `drop` take a locator, whose middle they use. */
+export async function dragFiles(page, entries, items = []) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'harness-drag-'))
   const files = []
   for (const [name, text] of Object.entries(entries)) {
@@ -15,7 +16,7 @@ export async function dragFiles(page, entries) {
     files.push(target)
   }
   const session = await page.context().newCDPSession(page)
-  const data = { items: [], files, dragOperationsMask: 1 }
+  const data = { items, files, dragOperationsMask: 1 }
   const send = async (type, locator) => {
     const box = locator ? await locator.boundingBox() : { x: 0, y: 0, width: 0, height: 0 }
     await session.send('Input.dispatchDragEvent', { type, x: box.x + box.width / 2, y: box.y + box.height / 2, data })

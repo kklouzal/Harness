@@ -2120,11 +2120,12 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .message-form .queue-discard { color: var(--color-danger); border-color: var(--color-danger-border); background: var(--color-danger-bg); box-shadow: none; }
 .message-form .queue-discard:hover:not(:disabled) { color: var(--color-danger); background: var(--color-danger-hover-bg); }
 .attachment-controls { display: flex; align-items: center; flex-wrap: wrap; min-width: 0; gap: var(--space-2); color: var(--color-muted); font-size: var(--text-2xs); }
-/* Files dragged over the conversation pane (ConversationFileDrop.tsx): covers the pane and takes no pointer events, so
-   the drag stays with the elements under it. */
-[data-view="chat"] .workspace-content { position: relative; }
-.file-drop { display: grid; position: absolute; left: 0; right: 0; z-index: var(--z-popover); place-items: center; padding: var(--space-4); border: 2px dashed var(--color-accent-border); border-radius: var(--radius-frame); background: color-mix(in srgb, var(--color-frame) 82%, transparent); pointer-events: none; }
-.file-drop[hidden] { display: none; }
+/* Files dragged over the conversation pane (ConversationFileDrop.tsx): the hint covers the visible part of the pane and takes
+   no pointer events, so the drag stays with the elements under it. Its empty anchor stays at the pane's visible bottom edge.
+   The pane itself must not be positioned: it would then hold the hidden labels inside its own scrolling lists (Team
+   messages, the transcript) and scroll past its end by their length. */
+.file-drop-anchor { position: sticky; bottom: 0; z-index: var(--z-popover); flex: none; height: 0; margin-top: auto; }
+.file-drop { display: grid; position: absolute; right: 0; bottom: 0; left: 0; place-items: center; padding: var(--space-4); border: 2px dashed var(--color-accent-border); border-radius: var(--radius-frame); background: color-mix(in srgb, var(--color-frame) 82%, transparent); pointer-events: none; }
 .file-drop[data-blocked] { border-color: var(--color-border-strong); }
 .file-drop p { display: flex; align-items: center; gap: var(--space-2); margin: 0; padding: var(--space-3) var(--space-4); border: 1px solid var(--color-border-strong); border-radius: var(--radius-frame); background: var(--color-surface-raised); color: var(--color-text); font-weight: 600; text-align: center; }
 .message-form > .attachment-controls { order: 8; grid-column: 1; flex-wrap: nowrap; margin-block: var(--space-2); margin-right: 0; }
