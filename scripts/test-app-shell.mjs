@@ -4211,6 +4211,7 @@ try {
       assert.match(await download.getAttribute('href'), new RegExp(`^/api/attachments/${uuid(531)}/preview`))
       assert.equal(await download.getAttribute('download'), 'tall.jpg')
       await page.keyboard.press('Escape')
+      await viewer.waitFor({ state: 'detached' })
       const focused = () => page.evaluate(() => document.activeElement.getAttribute('aria-label') ?? document.activeElement.id)
       await remove('notes.txt').focus()
       await page.keyboard.press('Enter')

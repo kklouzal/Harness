@@ -4166,6 +4166,8 @@ try {
       assert.equal(state.bodies.some(item => item.path === '/api/projects'), false, 'nothing is created while it works')
       state.projectSources.refusal = null
       const lists = () => state.requests.filter(item => item.path === `/api/agents/${agentA}/conversations`).length, listed = lists()
+      // The refused press gives its focus back a frame later (focusRestore.ts); the next one starts after that.
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0))))
       await dialog.getByRole('button', { name: 'Check again' }).press('Enter')
       await file('projects/site/').waitFor()
       // The pressed button is gone: focus stays beside it.
