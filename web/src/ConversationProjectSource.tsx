@@ -1,8 +1,9 @@
-import { useEffect, useId, useState, type KeyboardEvent } from 'react'
+import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react'
 import { api, failureText } from './appApi.ts'
 import type { Agent, Conversation } from './appTypes.ts'
-import { codingPaths, decodeProjectSources, workspaceFilePath, type ProjectDraft, type ProjectSource, type ProjectSources } from './codingApi.ts'
+import { codingPaths, decodeProjectSources, MAX_PROJECT_NAME_LENGTH, workspaceFilePath, type ProjectDraft, type ProjectSource, type ProjectSources } from './codingApi.ts'
 import type { Loadable } from './codingHooks.ts'
+import { useFocusAfter } from './focusRestore.ts'
 import { decodeConversations } from './workspaceContracts.ts'
 
 /** What the conversation did with it, as the reason to take it or leave it. */
@@ -46,8 +47,16 @@ export function ConversationProjectSource({ agents, draft, set, sources, setSour
   const [added, setAdded] = useState<string[]>([])
   const [typed, setTyped] = useState('')
   const [typedError, setTypedError] = useState<string | null>(null)
-  const [attempt, setAttempt] = useState(0)
+  const [listAttempt, setListAttempt] = useState(0)
+  const [sourcesAttempt, setSourcesAttempt] = useState(0)
   const errorId = useId()
+  // Reading again removes the button that asked for it: focus then goes to the last choice above it that can be made.
+  const selects = useRef<HTMLDivElement>(null)
+  const focusAfterRead = useFocusAfter(conversations.status === 'loading' || sources?.status === 'loading')
+  const readAgain = (read: (next: (attempt: number) => number) => void) => {
+    focusAfterRead(() => [...selects.current?.querySelectorAll<HTMLElement>('select:enabled') ?? []].at(-1))
+    read(attempt => attempt + 1)
+  }
   const { conversationAgentId: agentId, conversationId } = draft
 
   useEffect(() => {
@@ -63,7 +72,7 @@ export function ConversationProjectSource({ agents, draft, set, sources, setSour
       if (!abort.signal.aborted) setConversations({ status: 'failed', error: failureText(failure, 'The conversations could not be read.') })
     })
     return () => abort.abort()
-  }, [agentId, attempt])
+  }, [agentId, listAttempt])
 
   useEffect(() => {
     if (!conversationId) { setSources(null); return }
@@ -81,26 +90,25 @@ export function ConversationProjectSource({ agents, draft, set, sources, setSour
     })
     return () => abort.abort()
     // One read per chosen conversation; `set` and `setSources` are the dialog's state setters.
-  }, [conversationId, attempt])
+  }, [conversationId, sourcesAttempt])
 
-  const chooseAgent = (id: string) =>
-    set({ conversationAgentId: id, conversationId: '', conversationPaths: [], conversationRoot: null, defaultAgentId: id })
-  const chooseConversation = (id: string) => {
-    const previous = conversations.status === 'loaded' ? conversations.value.find(item => item.id === conversationId)?.title : undefined
-    const title = conversations.status === 'loaded' ? conversations.value.find(item => item.id === id)?.title ?? '' : ''
-    set({ conversationId: id, conversationPaths: [], conversationRoot: null,
-      // Named after the conversation, until the user types a name of their own.
-      ...(draft.name === '' || draft.name === previous?.slice(0, 100) ? { name: title.slice(0, 100) } : {}) })
-  }
+  const projectName = (id: string) =>
+    (conversations.status === 'loaded' && conversations.value.find(item => item.id === id)?.title || '').slice(0, MAX_PROJECT_NAME_LENGTH)
+  // Another conversation, or none ('') of another agent. The project is named after it, until the user types a name.
+  const choose = (id: string, agent: Partial<ProjectDraft> = {}) => set({ ...agent, conversationId: id, conversationPaths: [], conversationRoot: null,
+    ...(draft.name === '' || draft.name === projectName(conversationId) ? { name: projectName(id) } : {}) })
   const files = sources?.status === 'loaded' ? sources.value : null
-  const choose = (paths: string[], choices = roots) => { if (files) set(chosen(paths, files, choices)) }
+  // A path the user typed is listed with the proposed ones, where it is seen, also when it is one of the others.
+  const suggested = files?.entries.filter(entry => entry.suggested) ?? []
+  const others = files?.entries.filter(entry => !entry.suggested && !added.includes(entry.path)) ?? []
+  const choosePaths = (paths: string[], choices = roots) => { if (files) set(chosen(paths, files, choices)) }
   const toggle = (path: string, on: boolean) =>
-    choose(on ? [...draft.conversationPaths, path] : draft.conversationPaths.filter(item => item !== path))
+    choosePaths(on ? [...draft.conversationPaths, path] : draft.conversationPaths.filter(item => item !== path))
   const add = () => {
     try {
       const path = workspaceFilePath(typed)
       if (path === '') { setTypedError('Enter a file or folder of the workspace.'); return }
-      if (!files?.entries.some(entry => entry.path === path) && !added.includes(path)) setAdded([...added, path])
+      if (!suggested.some(entry => entry.path === path) && !added.includes(path)) setAdded([...added, path])
       if (!draft.conversationPaths.includes(path)) toggle(path, true)
       setTyped('')
       setTypedError(null)
@@ -111,24 +119,22 @@ export function ConversationProjectSource({ agents, draft, set, sources, setSour
       <input checked={draft.conversationPaths.includes(path)} onChange={event => toggle(path, event.target.checked)} type="checkbox" />
       <span><code>{path}{kind === 'directory' && '/'}</code>{reason && <small>{reason}</small>}</span>
     </label></li>
-  const suggested = files?.entries.filter(entry => entry.suggested) ?? []
-  const others = files?.entries.filter(entry => !entry.suggested) ?? []
   const only = files && rootCandidate(draft.conversationPaths, files)?.path
   const chooseRoot = (path: string, on: boolean) => {
     const choices = { ...roots, [path]: on }
     setRoots(choices)
-    choose(draft.conversationPaths, choices)
+    choosePaths(draft.conversationPaths, choices)
   }
 
   return <>
-    <div className="dialog-grid">
+    <div className="dialog-grid" ref={selects}>
       <label>Agent
-        <select onChange={event => chooseAgent(event.target.value)} required value={agentId}>
+        <select onChange={event => choose('', { conversationAgentId: event.target.value, defaultAgentId: event.target.value })} required value={agentId}>
           {!agents.some(agent => agent.id === agentId) && <option value="">Choose an agent</option>}
           {agents.map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
         </select></label>
       <label>Conversation
-        <select disabled={conversations.status !== 'loaded'} onChange={event => chooseConversation(event.target.value)} required value={conversationId}>
+        <select disabled={conversations.status !== 'loaded'} onChange={event => choose(event.target.value)} required value={conversationId}>
           <option value="">{conversations.status === 'loading' ? 'Loading…' : conversations.status === 'loaded' && conversations.value.length === 0
             ? 'This agent has no chats' : 'Choose a conversation'}</option>
           {conversations.status === 'loaded' && conversations.value.map(item => <option key={item.id} value={item.id}>{item.title}</option>)}
@@ -136,15 +142,17 @@ export function ConversationProjectSource({ agents, draft, set, sources, setSour
       <small className="dialog-grid-wide">The conversation moves here with its messages and attachments and leaves the agent’s chats. The agent’s
         other conversations and its workspace stay as they are.</small>
     </div>
-    {[conversations, sources].map((state, index) => state?.status === 'failed' && <p className="error" key={index} role="alert">{state.error}{' '}
-      <button className="link-button" onClick={() => setAttempt(attempt + 1)} type="button">Try again</button></p>)}
+    {([[conversations, setListAttempt], [sources, setSourcesAttempt]] as const).map(([state, read], index) => state?.status === 'failed'
+      && <p className="error" key={index} role="alert">{state.error}{' '}
+        <button className="link-button" onClick={() => readAgain(read)} type="button">Try again</button></p>)}
     {sources?.status === 'loading' && <p className="muted" role="status">Looking for the files this conversation worked on…</p>}
     {files?.refusal && <p className="coding-notice warning compact" role="alert">{files.refusal}{' '}
-      <button className="link-button" onClick={() => setAttempt(attempt + 1)} type="button">Check again</button></p>}
+      <button className="link-button" onClick={() => readAgain(setSourcesAttempt)} type="button">Check again</button></p>}
     {files && !files.refusal && <fieldset className="choice-group workspace-files">
       <legend>Files to copy into the project</legend>
       {suggested.length + added.length > 0
-        ? <ul>{suggested.map(entry => row(entry.path, entry.kind, sourceReason(entry)))}{added.map(path => row(path, null, 'Added by you'))}</ul>
+        ? <ul>{suggested.map(entry => row(entry.path, entry.kind, sourceReason(entry)))}{added.map(path =>
+          row(path, files.entries.find(entry => entry.path === path)?.kind ?? null, 'Added by you'))}</ul>
         : <p className="muted">{files.entries.length === 0 ? 'The agent’s workspace has no project files.'
           : 'Harness found no files that belong to this conversation. Choose them below, or start with an empty project.'}</p>}
       {others.length > 0 && <details className="dialog-more">
