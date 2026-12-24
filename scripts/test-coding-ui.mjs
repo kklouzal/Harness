@@ -4200,6 +4200,37 @@ try {
     await check(`${name}: no unexpected requests or page errors`, () => assert.deepEqual(state.errors, []))
     await context.close()
   })
+  sections.add(async () => {
+    const { context, page, state } = await open({ navigation: coding, setup: state => { state.projectSources = { entries: [] } } })
+    await check('a chat that became a project after the user went elsewhere does not take the page back', async () => {
+      const rail = page.locator('.project-rail'), dialog = page.getByRole('dialog', { name: 'New project' }), response = Promise.withResolvers()
+      await page.route('**/api/projects', async route => { if (route.request().method() === 'POST') await response.promise; return route.fallback() })
+      await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
+      await rail.getByRole('button', { name: /New project/ }).click()
+      await dialog.getByText('One conversation of a chat agent').click()
+      const choice = dialog.getByRole('combobox', { name: 'Conversation', exact: true })
+      await choice.locator('option', { hasText: 'Plain chat' }).waitFor({ state: 'attached' })
+      await choice.selectOption(plain)
+      await dialog.getByText('The agent’s workspace has no project files.').waitFor()
+      try {
+        const posted = page.waitForRequest(request => request.url().endsWith('/api/projects') && request.method() === 'POST')
+        await dialog.getByRole('button', { name: 'Create project and move conversation' }).click()
+        await posted
+        await page.evaluate(() => { location.hash = '#/help' })
+        await page.getByRole('dialog', { name: 'Discard unsaved changes?' }).getByRole('button', { name: 'Discard', exact: true }).click()
+        await page.locator('#help-content-title').waitFor()
+        await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
+        await rail.getByRole('button', { name: /New project/ }).waitFor()
+      } finally { response.resolve() }
+      // Its project and notice still arrive.
+      await rail.getByText(/Project “Plain chat” created: moved “Plain chat”/).waitFor()
+      await rail.locator('.project-toggle', { hasText: 'Plain chat' }).waitFor()
+      await page.waitForTimeout(300)
+      assert.match(await page.locator('#messages-title').innerText(), /Add the coding UI/)
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  })
   await sections.settle()
 } catch (error) {
   failures.push({ name: 'harness', error: error.stack ?? String(error) })
