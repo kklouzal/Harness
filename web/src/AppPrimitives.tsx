@@ -8,6 +8,7 @@ import {
 } from './appState.ts'
 import { KeyboardScrollable, MessageBody } from './messageBody.ts'
 import { userQuestionAnswer } from './askUser.ts'
+import { MediaThumbnail } from './mediaThumbnail.ts'
 import { ToolMediaPreview } from './toolMediaPreview.ts'
 import { GeneratedToolAudio } from './generatedToolImage.ts'
 import type { Attachment, ConversationCompaction, ToolExecution } from './appTypes.ts'
@@ -587,7 +588,8 @@ export function Dialog({ title, description, onClose, children, footer, size = '
     element.querySelector<HTMLElement>('[data-autofocus]')?.focus()
     return () => {
       if (element.open) element.close()
-      if (opener?.isConnected) opener.focus()
+      // The page behind may have moved on (a transcript following its end); returning focus must not scroll it back.
+      if (opener?.isConnected) opener.focus({ preventScroll: true })
     }
   }, [])
   return (
@@ -1106,27 +1108,11 @@ export function ToolCallStartedGroupBubble({ toolCalls, expandTools }: { toolCal
 export function AttachmentInlineMedia({ attachment }: { attachment: Attachment }) {
   const [failed, setFailed] = useState(false)
   if (!attachment.previewable || failed) return null
-  const source = sessionResourceUrl(`/api/attachments/${encodeURIComponent(attachment.id)}/preview`)
-  if (attachment.kind === 'image') {
-    // The inline image is capped in size; the link opens the picture itself in a new tab.
-    return <a className="attachment-image-link" href={source} rel="noopener noreferrer" target="_blank" title={`Open ${attachment.fileName} at full size in a new tab`}><img
-      alt={attachment.fileName}
-      className="attachment-image"
-      loading="lazy"
-      onError={() => setFailed(true)}
-      src={source}
-    /></a>
-  }
-  if (attachment.kind === 'video') {
-    return <video
-      aria-label={attachment.fileName}
-      className="attachment-video"
-      controls
-      onError={() => setFailed(true)}
-      playsInline
-      preload="metadata"
-      src={source}
-    />
+  const path = `/api/attachments/${encodeURIComponent(attachment.id)}`
+  const source = sessionResourceUrl(`${path}/preview`)
+  if (attachment.kind === 'image' || attachment.kind === 'video') {
+    return <MediaThumbnail onError={() => setFailed(true)}
+      media={{ kind: attachment.kind, name: attachment.fileName, source, download: sessionResourceUrl(`${path}/content`) }} />
   }
   if (attachment.kind === 'audio') {
     return <audio

@@ -12,14 +12,14 @@ const { chromium } = await import(root + '/src/Harness.BrowserRuntime/node_modul
 const htmlName = `.media-preview-check-${randomUUID()}.html`
 const htmlPath = root + '/web/' + htmlName
 const html = `<!doctype html><html><head><link rel="stylesheet" href="/src/styles.css"></head><body>
-<button id="retry">Retry case</button><button id="toggle">Expand/collapse</button><button id="image">Image</button><button id="video">Video</button><button id="audio">Audio</button><button id="old">Old</button><button id="broken">Broken</button><button id="slow">Slow</button><button id="slow-switch">Slow switch</button><main id="root"></main>
+<button id="retry">Retry case</button><button id="toggle">Expand/collapse</button><button id="image">Image</button><button id="video">Video</button><button id="audio">Audio</button><button id="large">Large</button><button id="old">Old</button><button id="broken">Broken</button><button id="slow">Slow</button><button id="slow-switch">Slow switch</button><main id="root"></main>
 <script type="module">
 import { sessionTransport } from '/src/sessionTransport.ts'
 sessionTransport.bind({ sessionContext: 'fixture-context', userId: 'fixture-user' })
-import {createElement} from 'react';import{createRoot}from'react-dom/client';import{ToolMediaPreview}from'/src/toolMediaPreview.ts';
-const root=createRoot(document.getElementById('root'));let expanded=false;let id='image';
-function render(){root.render(createElement(ToolMediaPreview,{tool:{id,providerToolName:id==='audio'?'cloak_capture':'media_view',status:'succeeded'},expanded}));}
-document.getElementById('toggle').onclick=()=>{expanded=!expanded;render()};for(const name of ['image','video','audio','old','broken','slow','slow-switch','retry'])document.getElementById(name).onclick=()=>{id=name;render()};render();window.ready=true;
+import {createElement} from 'react';import{createRoot}from'react-dom/client';import{ToolMediaPreview}from'/src/toolMediaPreview.ts';import{MediaViewerProvider}from'/src/MediaViewer.tsx';
+const root=createRoot(document.getElementById('root'));let expanded=false;let id='image';let view='chat';window.showView=name=>{view=name;render()};
+function render(){root.render(createElement(MediaViewerProvider,{view},createElement(ToolMediaPreview,{tool:{id,providerToolName:id==='audio'?'cloak_capture':'media_view',status:'succeeded'},expanded})));}
+document.getElementById('toggle').onclick=()=>{expanded=!expanded;render()};for(const name of ['image','video','audio','large','old','broken','slow','slow-switch','retry'])document.getElementById(name).onclick=()=>{id=name;render()};render();window.ready=true;
 </script></body></html>`
 // A generate_audio clip in the transcript: inline right after its call, between the text before and after it, not repeated
 // on the message it is published with, and started by itself only when the transcript saw the call finish while visible.
@@ -100,6 +100,9 @@ try {
   const png = spawnSync('ffmpeg', ['-nostdin','-v','error','-i',root+'/tests/Harness.Server.Tests/Fixtures/video-view.mp4','-frames:v','1','-f','image2pipe','-vcodec','png','pipe:1'], { maxBuffer: 1024*1024, timeout: 10_000, killSignal: 'SIGKILL' })
   if (png.error) throw png.error
   assert.equal(png.status, 0, png.stderr.toString())
+  const large = spawnSync('ffmpeg', ['-nostdin','-v','error','-f','lavfi','-i','testsrc=size=3000x2000','-frames:v','1','-f','image2pipe','-vcodec','png','pipe:1'], { maxBuffer: 16*1024*1024, timeout: 10_000, killSignal: 'SIGKILL' })
+  if (large.error) throw large.error
+  assert.equal(large.status, 0, large.stderr.toString())
   const video = await fs.readFile(root+'/tests/Harness.Server.Tests/Fixtures/video-view.webm')
   const wav = spawnSync('ffmpeg', ['-nostdin','-v','error','-f','lavfi','-i','sine=frequency=440:duration=0.25',
     '-ar','48000','-ac','2','-c:a','pcm_s16le','-f','wav','pipe:1'], { maxBuffer: 1024*1024, timeout: 10_000, killSignal: 'SIGKILL' })
@@ -108,7 +111,7 @@ try {
   server = await createServer({ root: root+'/web', server: { host:'127.0.0.1', port:0 }, logLevel:'error' })
   await server.listen()
   browser = await chromium.launch({ headless:true, executablePath: process.env.HARNESS_TEST_CHROMIUM_EXECUTABLE || undefined })
-  const page = await browser.newPage()
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, reducedMotion: 'reduce' })
   page.setDefaultTimeout(15_000)
   const origin = 'http://127.0.0.1:' + server.httpServer.address().port
   const requests=[];const errors=[]
@@ -139,7 +142,7 @@ try {
       if(id==='old') return route.fulfill({status:404})
       return route.fulfill({json:{kind:id==='video'?'video':id==='audio'?'audio':'image',mediaType:id==='video'?'video/x-matroska':id==='audio'?'audio/wav':'image/png',byteLength:100}})
     }
-    return route.fulfill({contentType:id==='video'?'video/x-matroska':id==='audio'?'audio/wav':'image/png',body:id==='video'?video:id==='audio'?wav.stdout:id==='broken'?Buffer.from('bad'):png.stdout})
+    return route.fulfill({contentType:id==='video'?'video/x-matroska':id==='audio'?'audio/wav':'image/png',body:id==='video'?video:id==='audio'?wav.stdout:id==='broken'?Buffer.from('bad'):id==='large'?large.stdout:png.stdout})
   })
   await page.goto(origin + '/' + htmlName)
   await page.waitForFunction(()=>window.ready)
@@ -153,7 +156,63 @@ try {
   assert.equal(requests.some(path=>path.includes('/video/')),false)
   await page.locator('#toggle').click()
   await page.waitForFunction(()=>document.querySelector('video')?.readyState>=1)
-  assert.equal(await page.locator('video').evaluate(video=>video.controls&&video.paused&&!video.autoplay),true)
+  assert.equal(await page.locator('video').evaluate(video=>!video.controls&&video.paused&&!video.autoplay),true)
+  // The first frame opens the video large, playing, with the keyboard on its controls.
+  const viewer = page.getByRole('dialog'), stage = viewer.locator('.media-viewer-stage')
+  const thumbnail = name => page.locator('#root').getByRole('button', { name, exact: true })
+  await thumbnail('Viewed video').click()
+  await page.getByRole('dialog', { name: 'Viewed video' }).waitFor()
+  await page.waitForFunction(()=>document.querySelector('dialog video')?.currentTime>0)
+  assert.equal(await viewer.locator('video').evaluate(video=>video.controls&&document.activeElement===video), true)
+  assert.equal(await viewer.getByRole('button', { name: 'Actual size' }).count(), 0)
+  const [room, playing] = await Promise.all([stage.boundingBox(), viewer.locator('video').boundingBox()])
+  assert.ok(room.width > 1000 && playing.width === room.width && playing.height === room.height, 'the video fills the viewer')
+  await page.keyboard.press('Escape')
+  await viewer.waitFor({ state: 'detached' })
+  assert.equal(await page.evaluate(()=>document.activeElement.classList.contains('media-thumbnail')), true, 'focus returns to the video')
+  // A picture smaller than the window has no larger size to show; the room beside it closes the viewer, except to the
+  // second click of a double click that opened it.
+  await page.locator('#image').click()
+  await thumbnail('Viewed image').dblclick()
+  await page.waitForFunction(()=>document.querySelector('dialog img')?.naturalWidth===64)
+  assert.equal(await viewer.getByRole('link', { name: 'Download' }).getAttribute('href'), '/api/tool-executions/image/media/content?download=true&sessionContext=fixture-context')
+  assert.equal(await viewer.getByRole('link', { name: 'Open in new tab' }).getAttribute('target'), '_blank')
+  await viewer.locator('img').click()
+  await page.waitForTimeout(100)
+  assert.equal(await viewer.getByRole('button', { name: 'Actual size' }).count(), 0)
+  await stage.click({ position: { x: 20, y: 20 } })
+  await viewer.waitFor({ state: 'detached' })
+  // One with more pixels than the window first fits it whole, then shows the clicked part at actual size.
+  await page.locator('#large').click()
+  await page.waitForFunction(()=>document.querySelector('#root img')?.naturalWidth===3000)
+  const [button, small] = await Promise.all([thumbnail('Viewed image').boundingBox(), page.locator('#root img').boundingBox()])
+  assert.deepEqual([small.width, button.width], [512, 512], 'the button is as wide as its picture')
+  await thumbnail('Viewed image').click()
+  await viewer.getByRole('button', { name: 'Actual size' }).waitFor()
+  const image = viewer.locator('img')
+  const inside = async () => { const [a, b] = await Promise.all([stage.boundingBox(), image.boundingBox()])
+    return b.x >= a.x - 1 && b.y >= a.y - 1 && b.x + b.width <= a.x + a.width + 1 && b.y + b.height <= a.y + a.height + 1 }
+  const shape = box => Math.round(box.width / box.height * 100) / 100
+  assert.equal(await inside(), true)
+  const fitted = await image.boundingBox()
+  assert.equal(shape(fitted), 1.5)
+  await image.click({ position: { x: fitted.width * 0.75, y: fitted.height * 0.25 } })
+  await viewer.getByRole('button', { name: 'Actual size', pressed: true }).waitFor()
+  const view = await stage.evaluate(element => ({ x: (element.scrollLeft + element.clientWidth / 2) / element.scrollWidth,
+    y: (element.scrollTop + element.clientHeight / 2) / element.scrollHeight, width: element.scrollWidth, height: element.scrollHeight }))
+  assert.deepEqual([view.width, view.height], [3000, 2000])
+  assert.ok(Math.abs(view.x - 0.75) < 0.01 && Math.abs(view.y - 0.25) < 0.01, JSON.stringify(view))
+  await image.click()
+  await viewer.getByRole('button', { name: 'Actual size', pressed: false }).waitFor()
+  assert.equal(await inside(), true)
+  await viewer.getByRole('button', { name: 'Actual size' }).press('Enter')
+  await viewer.getByRole('button', { name: 'Actual size', pressed: true }).waitFor()
+  // Leaving the view closes it, and nothing opened a tab.
+  await page.evaluate(()=>window.showView('cron'))
+  await viewer.waitFor({ state: 'detached' })
+  await page.evaluate(()=>window.showView('chat'))
+  assert.equal(await viewer.count(), 0)
+  assert.equal(page.context().pages().length, 1)
   await page.locator('#audio').click()
   await page.waitForFunction(()=>document.querySelector('audio')?.readyState>=1)
   assert.equal(await page.locator('audio').evaluate(audio=>audio.controls&&audio.paused&&!audio.autoplay&&audio.duration>0),true)

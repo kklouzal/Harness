@@ -47,7 +47,7 @@ test('image, video and audio previews use only the exact local snapshot with a d
   assert.match(image, /alt="Viewed image"/)
   const video = renderToStaticMarkup(createElement(ViewedMediaContent, { id: 'video-id', media: { kind: 'video', mediaType: 'video/mp4', byteLength: 10 } }))
   assert.match(video, /<video/)
-  assert.match(video, /controls=""/)
+  assert.doesNotMatch(video, /controls/)
   assert.match(video, /playsInline=""/)
   assert.match(video, /preload="metadata"/)
   assert.doesNotMatch(video, /autoplay/i)

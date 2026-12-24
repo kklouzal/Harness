@@ -394,7 +394,7 @@ export const ChatComposer = memo(function ChatComposer({
         />
         <button
           disabled={attachDisabled}
-          title={`Attach files · ${attachmentLimitsText}`}
+          title={`Attach files, or drop them on the conversation · ${attachmentLimitsText}`}
           onClick={() => attachmentInput.current?.click()}
           type="button"
         >
@@ -589,7 +589,7 @@ export const ChatComposer = memo(function ChatComposer({
     </Dialog>}
     {fileLimitsFor && fileLimitsFor === selectedConversationId && <Dialog title="File limits" size="small" onClose={() => setFileLimitsFor(null)}>
       <p>{attachmentLimitsText}</p>
-      <p>Choose Attach files or paste files into the message box.</p>
+      <p>Choose Attach files, drop files anywhere on the conversation, or paste them into the message box.</p>
     </Dialog>}
     {/* Outside the message form: the picker's template form must not nest in it or submit it. */}
     {resourcePickerFor !== null && resourcePickerFor === selectedConversationId && resourceServers.length > 0 && <LazyView label="MCP resources"

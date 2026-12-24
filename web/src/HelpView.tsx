@@ -165,7 +165,8 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <p>A conversation moves to the top when a turn starts, even from another tab, device or channel. A badge marks conversations linked to Cloak. Messages you type here stay out of that channel.</p>
             <h4>Write and edit</h4>
             <ul>
-              <li>Press <kbd>Enter</kbd> to send or <kbd>Shift</kbd>+<kbd>Enter</kbd> for a new line. Choose <strong>Attach files</strong> or paste a file into the box.</li>
+              <li>Press <kbd>Enter</kbd> to send or <kbd>Shift</kbd>+<kbd>Enter</kbd> for a new line. Choose <strong>Attach files</strong>, drop files anywhere on the conversation, or paste a file into the box.</li>
+              <li>Click a picture or video to see it large. <strong>Actual size</strong> shows every pixel of a big picture. Press <kbd>Esc</kbd> or click beside the picture to close.</li>
               <li><strong>Copy</strong> copies a message’s Markdown source. Each code block has its own copy button.</li>
               <li><strong>Edit</strong> puts a message back in the box. Sending the edit hides the original message and everything after it, then continues from there.</li>
             </ul>

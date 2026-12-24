@@ -196,6 +196,7 @@ import { decodeServerTime, nextServerClockOffset } from './serverClock.ts'
 import { pendingSteeringNotice, type LocalPendingSteering } from './pendingSteering.ts'
 import { QUEUE_ENTRY_GONE, applyQueueEdit, composeQueueList, sameServerQueue, serverQueuePath, serverQueuedAttachmentCount, withServerEntry, type QueueHold, type ServerQueuedTurn } from './serverQueue.ts'
 import { ChatComposer, TranscriptViewToggles } from './ChatComposer.tsx'
+import { ConversationFileDrop } from './ConversationFileDrop.tsx'
 import { composerLimitsText, composerMediaLimits, stagedMediaNotice, uploadRefusal, type ComposerMediaLimits } from './mediaLimits.ts'
 import { ConversationNodeField, ConversationNodeNotes, useConversationNode } from './NodeControls.tsx'
 import { ChatLiveTail } from './ChatLiveTail.tsx'
@@ -4401,6 +4402,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             <small>Unsent files stay only in this tab. Discarding stops further uploads; files already uploaded are kept.</small>
           </div>
         </section>}
+        <ConversationFileDrop blocked={!selectedConversation ? 'Open a conversation to attach files'
+          : shownSubagent ? 'Files go to the main agent. Select Main to attach them.'
+          : editedQueuedTurn || editedTurn ? 'Finish or cancel your edit before attaching files' : null}
+          onFiles={stableUploadAttachments} onRefused={setAttachmentAdmissionError} />
       </WorkspaceContent>
       </QuestionWaitingForSelection>
       {selectedCoding && selectedConversationId ? <LazyView label="Coding inspector" wrap={content =>

@@ -1650,7 +1650,6 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .tool-result-summary p { margin: 0 0 var(--space-1); }
 .tool-result-summary ul { margin: 0 0 var(--space-2); padding-left: 1.25rem; }
 .tool-result-summary li { overflow-wrap: anywhere; }
-.attachment-image-link { display: inline-block; max-width: 100%; line-height: 0; cursor: zoom-in; }
 /* Keep custom creation beside the one-click action. The form opens in flow
    below the two controls so it cannot cover search or pending requests. */
 .conversation-start { --options-width: 4.5rem; position: relative; flex: none; margin: var(--space-2) var(--space-3) 0; }
@@ -2097,6 +2096,10 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .message-attachments a { flex: none; font-size: var(--text-xs); font-weight: 550; }
 .attachment-item-main { display: grid; min-width: 0; flex: 1; gap: var(--space-2); }
 .attachment-image, .attachment-video { display: block; width: auto; max-width: min(32rem, 100%); max-height: 24rem; border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-inset); object-fit: contain; }
+/* The button around either (mediaThumbnail.ts), limited like them: its width is otherwise what the media would take without that limit. */
+.media-thumbnail, .staged-attachments .media-thumbnail { display: block; position: relative; width: fit-content; max-width: min(32rem, 100%); min-height: 0; padding: 0; border: 0; border-radius: var(--radius-control); background: none; box-shadow: none; line-height: 0; cursor: zoom-in; }
+.media-thumbnail:hover > :is(img, video) { border-color: var(--color-accent-border); }
+.media-play { position: absolute; inset: 0; width: 3rem; height: 3rem; margin: auto; border: 1px solid var(--color-border-strong); border-radius: 50%; color: var(--color-text); background: var(--color-surface-raised); fill: currentColor; }
 .attachment-audio { display: block; width: min(32rem, 100%); }
 .generated-audio { margin: 0.5rem 0; }
 .media-recovery { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
@@ -2120,6 +2123,14 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .message-form .queue-discard { color: var(--color-danger); border-color: var(--color-danger-border); background: var(--color-danger-bg); box-shadow: none; }
 .message-form .queue-discard:hover:not(:disabled) { color: var(--color-danger); background: var(--color-danger-hover-bg); }
 .attachment-controls { display: flex; align-items: center; flex-wrap: wrap; min-width: 0; gap: var(--space-2); color: var(--color-muted); font-size: var(--text-2xs); }
+/* Files dragged over the conversation pane (ConversationFileDrop.tsx): the hint covers the visible part of the pane and takes
+   no pointer events, so the drag stays with the elements under it. Its empty anchor stays at the pane's visible bottom edge.
+   The pane itself must not be positioned: it would then hold the hidden labels inside its own scrolling lists (Team
+   messages, the transcript) and scroll past its end by their length. */
+.file-drop-anchor { position: sticky; bottom: 0; z-index: var(--z-popover); flex: none; height: 0; margin-top: auto; }
+.file-drop { display: grid; position: absolute; right: 0; bottom: 0; left: 0; place-items: center; padding: var(--space-4); border: 2px dashed var(--color-accent-border); border-radius: var(--radius-frame); background: color-mix(in srgb, var(--color-frame) 82%, transparent); pointer-events: none; }
+.file-drop[data-blocked] { border-color: var(--color-border-strong); }
+.file-drop p { display: flex; align-items: center; gap: var(--space-2); margin: 0; padding: var(--space-3) var(--space-4); border: 1px solid var(--color-border-strong); border-radius: var(--radius-frame); background: var(--color-surface-raised); color: var(--color-text); font-weight: 600; text-align: center; }
 .message-form > .attachment-controls { order: 8; grid-column: 1; flex-wrap: nowrap; margin-block: var(--space-2); margin-right: 0; }
 .attachment-controls .file-limits { padding-inline: var(--space-1); border-color: transparent; color: var(--color-muted-strong); text-decoration: underline; text-underline-offset: 0.2em; }
 .context-file-limits summary { padding-block: var(--space-2); }
@@ -2385,6 +2396,17 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .app-dialog:not([open]) { display: none; }
 .app-dialog-small { width: min(30rem, calc(100vw - 2rem)); }
 .app-dialog-large { width: min(48rem, calc(100vw - 2rem)); }
+/* Media over the page (MediaViewer.tsx): the window but for a margin, on phones all of it. */
+.media-viewer { width: calc(100vw - 2rem); max-width: none; height: calc(100dvh - 2rem); max-height: none; }
+.media-viewer > .app-dialog-body { display: flex; padding: 0; overflow: hidden; }
+.media-viewer > .app-dialog-footer > * { min-height: var(--control-height); padding: 0 var(--space-3); flex: 0 1 auto; }
+.media-viewer button[aria-pressed="true"] { border-color: var(--color-accent); color: var(--color-text); }
+.media-viewer-stage { display: flex; flex: 1; min-width: 0; min-height: 0; overflow: auto; overscroll-behavior: contain; background: var(--color-inset); }
+.media-viewer-stage > * { margin: auto; }
+.media-viewer-stage > :is(img, video) { max-width: 100%; max-height: 100%; object-fit: contain; }
+.media-viewer-stage > video { width: 100%; height: 100%; }
+.media-viewer-stage > img[data-reduced] { cursor: zoom-in; }
+.media-viewer-stage[data-actual] > img { max-width: none; max-height: none; flex: none; cursor: zoom-out; }
 .app-dialog::backdrop { background: var(--color-backdrop); backdrop-filter: blur(3px); }
 @keyframes dialog-in { from { opacity: 0; transform: translateY(0.5rem) scale(0.985); } }
 .app-dialog-header { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-3); padding: var(--space-4) var(--space-4) var(--space-3) var(--space-5); flex: none; border-bottom: 1px solid var(--color-divider); }
