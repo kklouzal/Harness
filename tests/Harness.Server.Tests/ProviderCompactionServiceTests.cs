@@ -690,6 +690,27 @@ public sealed class ProviderCompactionServiceTests
         Assert.Equal(room ? 2 : 1, factory.Requests.Count(request => request.Path == "/compact/v1/chat/completions"));
     }
 
+    // The provider answered, so the notice must not send anyone to look for an outage, nor to a length limit that a summary
+    // that never began did not reach (a model whose reasoning used up the output).
+    [Theory]
+    [InlineData("", "length")]
+    [InlineData("\n\n", "length")]
+    [InlineData(null, "length")]
+    [InlineData(null, "stop")]
+    [InlineData("", "stop")]
+    [InlineData("partial", "content_filter")]
+    [InlineData("```\nfenced\n```", "stop")]
+    public async Task AnAnswerWithoutAUsableSummaryIsReportedAsSuchAndNotRepeated(string? content, string finishReason)
+    {
+        var (service, provider, prepared, factory) = await PrepareAnsweredAsync(131072, [4, 60], (content!, finishReason), ("complete summary", "stop"));
+
+        var error = await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
+            service.SummarizePreparedConversationAsync(provider, prepared, CancellationToken.None));
+
+        Assert.Equal("Provider returned invalid metadata or summary output; original context was retained.", ConversationMaintenanceFailures.Diagnostic(error));
+        Assert.Single(factory.Requests, request => request.Path == "/compact/v1/chat/completions");
+    }
+
     [Fact]
     public async Task ACorrectionThatTimesOutKeepsTheFirstFailureAndNamesTheTimeLimit()
     {

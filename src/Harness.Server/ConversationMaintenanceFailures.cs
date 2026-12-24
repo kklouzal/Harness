@@ -200,8 +200,8 @@ internal static class ConversationMaintenanceFailures
             => "The model's summary did not fit its limit; original context was retained.",
         CompactionProviderUnavailableException { InnerException: OperationCanceledException or ProviderUnavailableException { InnerException: OperationCanceledException } }
             => "The compaction provider did not answer within its time limit; original context was retained.",
+        ProviderProtocolException or CompactionProviderUnavailableException { InnerException: ProviderProtocolException } => "Provider returned invalid metadata or summary output; original context was retained.",
         CompactionProviderUnavailableException => "Compaction provider was unavailable; original context was retained.",
-        ProviderProtocolException => "Provider returned invalid metadata or summary output; original context was retained.",
         OperationCanceledException or TimeoutException => "Maintenance provider operation timed out; original context was retained.",
         NpgsqlException => "Maintenance storage operation failed; refresh durable state before retrying.",
         _ => "Maintenance preparation or persistence failed; refresh durable state before retrying."

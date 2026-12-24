@@ -222,7 +222,7 @@ internal sealed class ProviderCompactionService
             throw Unavailable("Configured compaction provider was unavailable.");
 
         try { return await CompleteConversationAsync(provider, prepared, attribution, cancellationToken); }
-        catch (CompactionProviderUnavailableException overlong) when (overlong.OverlongCharacters > 0)
+        catch (CompactionProviderUnavailableException overlong) when (overlong.OverlongCharacters is not null)
         {
             // How far a model overruns the target varies from one answer to the next. Repeating the request as it was could end
             // the same way; the correction follows the source, where it is read last and leaves the prompt before it cached.
@@ -619,7 +619,7 @@ internal sealed class ProviderCompactionService
         foreach (var sentinel in RequiredIntegritySentinels(sourceResult))
         {
             if (!summary.Contains(sentinel, StringComparison.Ordinal))
-                throw Unavailable(
+                throw Unusable(
                     "Compaction provider omitted or changed a tool-result integrity sentinel.");
         }
         return summary;
@@ -698,11 +698,14 @@ internal sealed class ProviderCompactionService
         (int Target, int Maximum)? characters)
     {
         if (response.FinishReason == HarnessFinishReason.OutputLimit)
-            throw new CompactionProviderUnavailableException(
-                FormattableString.Invariant($"Compaction summary exhausted its output token limit. requested_completion_tokens={requestedCompletionTokens}, completion_tokens={response.Usage?.CompletionTokens}, prompt_tokens={exactPromptTokens}, target_characters={characters?.Target}, output_characters={response.Content.Length}."),
-                overlongCharacters: response.Content.Length);
+        {
+            var exhausted = FormattableString.Invariant($"Compaction summary exhausted its output token limit. requested_completion_tokens={requestedCompletionTokens}, completion_tokens={response.Usage?.CompletionTokens}, prompt_tokens={exactPromptTokens}, target_characters={characters?.Target}, output_characters={response.Content.Length}.");
+            // Output that went elsewhere, such as into reasoning, is no summary that a correction could shorten.
+            throw string.IsNullOrWhiteSpace(response.Content) ? Unusable(exhausted)
+                : new CompactionProviderUnavailableException(exhausted, overlongCharacters: response.Content.Length);
+        }
         if (response.FinishReason != HarnessFinishReason.Completed)
-            throw Unavailable("Compaction provider returned an invalid completion finish reason.");
+            throw Unusable("Compaction provider returned an invalid completion finish reason.");
 
         var summary = response.Content.Trim();
         if (string.IsNullOrWhiteSpace(summary)
@@ -714,7 +717,7 @@ internal sealed class ProviderCompactionService
             || summary.Contains(ConversationSourceOpenDelimiter, StringComparison.Ordinal)
             || summary.Contains(ConversationSourceCloseDelimiter, StringComparison.Ordinal))
         {
-            throw Unavailable("Compaction provider returned invalid summary content.");
+            throw Unusable("Compaction provider returned invalid summary content.");
         }
 
         if (response.Usage is not { } usage
@@ -723,7 +726,7 @@ internal sealed class ProviderCompactionService
                 && completionTokens > requestedCompletionTokens
             || (long)promptTokens + completionTokens != usage.TotalTokens)
         {
-            throw Unavailable("Compaction provider returned invalid token metadata.");
+            throw Unusable("Compaction provider returned invalid token metadata.");
         }
 
         if (characters is var (target, maximum) && summary.Length > maximum)
@@ -796,6 +799,9 @@ internal sealed class ProviderCompactionService
         string message,
         Exception? inner = null) => new(message + (inner is null ? "" : $" Cause: {FailureReason(inner)}."), inner);
 
+    // The provider answered, but not with a summary that can be used.
+    private static CompactionProviderUnavailableException Unusable(string message) => new(message, new ProviderProtocolException(message));
+
     internal static string FailureReason(Exception exception) => exception switch
     {
         CompactionContextChangedException changed => changed.Message,
@@ -811,7 +817,7 @@ internal sealed class ProviderCompactionService
     };
 }
 
-/// <summary><c>OverlongCharacters</c>: the length of a summary that was cut off at its output limit or did not fit its slot; null for every other failure.</summary>
+/// <summary><c>OverlongCharacters</c>: the length of a summary that was cut off at its output limit or did not fit its slot; null for every other failure, also when none was begun.</summary>
 internal sealed class CompactionProviderUnavailableException(string message, Exception? inner = null, int? overlongCharacters = null)
     : InvalidOperationException(message, inner)
 {
