@@ -84,7 +84,8 @@ public sealed class ToolSchemaParityTests
         ["file_read"] =
         [
             """{"path":"a.txt","encoding":"utf8","start_line":1,"end_line":5,"line_numbers":true}""",
-            """{"path":"a.bin","encoding":"hex","start_byte":0}"""
+            """{"path":"a.bin","encoding":"hex","start_byte":0,"max_bytes":256}""",
+            """{"path":"a.log","tail_lines":50}"""
         ],
         ["file_edit"] =
         [

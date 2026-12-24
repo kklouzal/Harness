@@ -204,7 +204,7 @@ public sealed class FileToolsTests : IDisposable
         Assert.Equal("success", immediate.Outcome);
         Assert.Equal(
             [
-                new FileTools.ListFileEntry("alpha.txt", "file"),
+                new FileTools.ListFileEntry("alpha.txt", "file", 5),
                 new FileTools.ListFileEntry("src", "directory"),
                 new FileTools.ListFileEntry("src-link", "symlink")
             ],
@@ -214,8 +214,8 @@ public sealed class FileToolsTests : IDisposable
             new FileTools.ListFileArguments(".", "*.cs", true, false, 100), _workspace);
         Assert.Equal(
             [
-                new FileTools.ListFileEntry("src/nested/beta.cs", "file"),
-                new FileTools.ListFileEntry("src/zeta.cs", "file")
+                new FileTools.ListFileEntry("src/nested/beta.cs", "file", 4),
+                new FileTools.ListFileEntry("src/zeta.cs", "file", 4)
             ],
             recursive.Entries);
         Assert.DoesNotContain(recursive.Entries, entry => entry.Path.StartsWith("src-link/"));
@@ -361,7 +361,7 @@ public sealed class FileToolsTests : IDisposable
         Assert.Equal(".tmp/a13-smoke.txt", Assert.Single(broadHidden.Matches).Path);
         Assert.True(broadHidden.IncludeHidden);
         Assert.True(broadHidden.Truncated);
-        Assert.Contains("Search was incomplete", broadHidden.Warning,
+        Assert.Contains("Search stopped at its limit of 1 matching lines", broadHidden.Warning,
             StringComparison.Ordinal);
 
         using var provider = JsonDocument.Parse(FileTools.ProviderContent(broadHidden));
