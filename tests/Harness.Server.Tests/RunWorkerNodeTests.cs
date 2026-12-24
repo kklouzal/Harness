@@ -426,7 +426,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal(code, (string)receipt["code"]!);
             Assert.Equal(executed, (bool)receipt["executed"]!);
             Assert.Equal(retryable, (bool)receipt["retryable"]!);
-            Assert.Equal("harness", (string)receipt["available_nodes"]![0]!);
+            Assert.Equal(state == "capability" ? ["harness", "dev-01"] : ["harness"], receipt["available_nodes"]!.AsArray().Select(node => (string)node!));
             Assert.False(results[0].Success);
             // No fallback: Harness ran nothing and the device got no process. The run still finished.
             Assert.Equal(0, harness.CallCount);

@@ -139,7 +139,7 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
         {
             NodeReceipt refusal = deviceOnly ? NodeReceipts.Required(toolName, [NodeTarget.HarnessName])
                 : arguments.Node is { } named && !string.Equals(named, NodeTarget.HarnessName, StringComparison.OrdinalIgnoreCase)
-                    ? NodeReceipts.Unknown(named, [NodeTarget.HarnessName])
+                    ? NodeReceipts.Unknown(named, [NodeTarget.HarnessName], [])
                 : claim.DefaultNodeId is not null ? NodeReceipts.RegistrationRemoved(claim.DefaultNodeId.Value.ToString("D"), [NodeTarget.HarnessName])
                 : NodeReceipts.Required(toolName, [NodeTarget.HarnessName]);
             return arguments.Node is not null && refusal.Code == NodeErrors.NodeRequired ? HarnessRoute(arguments) : NodeRoute.Refused(refusal, arguments);
@@ -151,13 +151,13 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
         {
             if (!TryReadDeviceNode(argumentsJson, out requested, out var parseError))
                 return NodeRoute.Refused(NodeReceipts.Refusal(NodeTarget.HarnessName, CompanionProtocol.Errors.InvalidParams, parseError!,
-                    NodeResolver.AvailableNodes(claim.DefaultNodeId, claim.NodeScope, book)), arguments);
+                    session.Available(book)), arguments);
         }
-        var resolved = NodeResolver.Resolve(requested, claim.DefaultNodeId, claim.NodeScope, book);
+        var resolved = session.Resolve(requested, book);
         if (resolved.Failure is { } failure) return NodeRoute.Refused(failure, arguments);
         if (resolved.Target is { IsDevice: false })
             return deviceOnly
-                ? NodeRoute.Refused(NodeReceipts.Required(toolName, NodeResolver.AvailableNodes(claim.DefaultNodeId, claim.NodeScope, book)), arguments)
+                ? NodeRoute.Refused(NodeReceipts.Required(toolName, session.Available(book)), arguments)
                 : HarnessRoute(arguments);
         return new(resolved.Target, null, arguments, Book: book);
     }
@@ -199,7 +199,7 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
 
     private NodeRoute RouteCopy(string argumentsJson, NodeBook book)
     {
-        var available = NodeResolver.AvailableNodes(claim.DefaultNodeId, claim.NodeScope, book);
+        var available = Available(book);
         NodeRoute Refuse(string message) => NodeRoute.Refused(
             NodeReceipts.Refusal(NodeTarget.HarnessName, CompanionProtocol.Errors.InvalidParams, message, available), NodeArguments.None);
         NodeCopyArguments? copy;
@@ -213,10 +213,10 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
         NodeResolution ResolveSide(string? name, bool defaultSource)
         {
             if (name is null)
-                return defaultSource ? NodeResolver.Resolve(null, claim.DefaultNodeId, claim.NodeScope, book) : new(NodeTarget.Harness, null);
+                return defaultSource ? Resolve(null, book) : new(NodeTarget.Harness, null);
             if (claim.NodeScope == NodeScopes.Fixed && string.Equals(name, NodeTarget.HarnessName, StringComparison.OrdinalIgnoreCase))
                 return new(NodeTarget.Harness, null);
-            return NodeResolver.Resolve(name, claim.DefaultNodeId, claim.NodeScope, book);
+            return Resolve(name, book);
         }
         var from = ResolveSide(copy.FromNode, true);
         if (from.Failure is { } fromFailure) return NodeRoute.Refused(fromFailure, NodeArguments.None);
@@ -311,7 +311,14 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
         return null;
     }
 
-    private IReadOnlyList<string> Available(NodeBook book) => NodeResolver.AvailableNodes(claim.DefaultNodeId, claim.NodeScope, book);
+    private NodeResolution Resolve(string? requested, NodeBook book) =>
+        NodeResolver.Resolve(requested, claim.DefaultNodeId, claim.NodeScope, book, Reachable);
+
+    private IReadOnlyList<string> Available(NodeBook book) => NodeResolver.AvailableNodes(claim.DefaultNodeId, claim.NodeScope, book, Reachable);
+
+    // What Preflight refuses for the device itself, whatever the tool.
+    private bool Reachable(NodeBookEntry device) => !device.Updating && !Router.IsFenced(device.Id)
+        && Router.GetPresence(device.Id) is { AgentStopped: false } presence && presence.OwnerUserId == claim.OwnerUserId;
 
     private async Task<CompanionOrigin> OriginAsync(CancellationToken cancellationToken)
     {

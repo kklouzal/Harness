@@ -17,65 +17,81 @@ public sealed class NodeRoutingTests
         new(Win, "win-01", "active", null, null),
         new(Gone, "old-pc", "revoked", null, null)
     ]);
+    private static bool Online(NodeBookEntry device) => true;
 
     [Fact]
     public void AComputerEnrolledAgainKeepsItsNameOverItsTombstone()
     {
         var book = new NodeBook([new(Win, "dev-01", "revoked", null, null), new(Dev, "dev-01", "active", null, null)]);
-        var resolved = NodeResolver.Resolve("dev-01", null, NodeScopes.AnyDevice, book);
+        var resolved = NodeResolver.Resolve("dev-01", null, NodeScopes.AnyDevice, book, Online);
         Assert.Equal(Dev, resolved.Target?.DeviceId);
         // With no live device of that name, the removed one still answers, so the receipt can say so.
-        var removed = NodeResolver.Resolve("dev-01", null, NodeScopes.AnyDevice, new NodeBook([new(Win, "dev-01", "revoked", null, null)]));
+        var removed = NodeResolver.Resolve("dev-01", null, NodeScopes.AnyDevice, new NodeBook([new(Win, "dev-01", "revoked", null, null)]), Online);
         Assert.Equal(CompanionProtocol.Errors.RegistrationRemoved, removed.Failure?.Code);
     }
 
     [Fact]
     public void AnExplicitNodeWinsThenTheRunDefaultThenHarness()
     {
-        Assert.Equal(NodeTarget.Harness, NodeResolver.Resolve(null, null, NodeScopes.AnyDevice, Book).Target);
-        Assert.Equal(Dev, NodeResolver.Resolve(null, Dev, NodeScopes.AnyDevice, Book).Target!.DeviceId);
-        Assert.Equal(Win, NodeResolver.Resolve("win-01", Dev, NodeScopes.AnyDevice, Book).Target!.DeviceId);
+        Assert.Equal(NodeTarget.Harness, NodeResolver.Resolve(null, null, NodeScopes.AnyDevice, Book, Online).Target);
+        Assert.Equal(Dev, NodeResolver.Resolve(null, Dev, NodeScopes.AnyDevice, Book, Online).Target!.DeviceId);
+        Assert.Equal(Win, NodeResolver.Resolve("win-01", Dev, NodeScopes.AnyDevice, Book, Online).Target!.DeviceId);
         // A device default does not stop a call from naming Harness (A58).
-        Assert.False(NodeResolver.Resolve("harness", Dev, NodeScopes.AnyDevice, Book).Target!.IsDevice);
-        Assert.False(NodeResolver.Resolve("HARNESS", Dev, NodeScopes.AnyDevice, Book).Target!.IsDevice);
+        Assert.False(NodeResolver.Resolve("harness", Dev, NodeScopes.AnyDevice, Book, Online).Target!.IsDevice);
+        Assert.False(NodeResolver.Resolve("HARNESS", Dev, NodeScopes.AnyDevice, Book, Online).Target!.IsDevice);
         // By label in any case, or by device ID, but an ambiguous spelling names nothing.
-        Assert.Equal(Dev, NodeResolver.Resolve("DEV-01", null, NodeScopes.AnyDevice, Book).Target!.DeviceId);
-        Assert.Equal(Dev, NodeResolver.Resolve(Dev.ToString("D"), null, NodeScopes.AnyDevice, Book).Target!.DeviceId);
+        Assert.Equal(Dev, NodeResolver.Resolve("DEV-01", null, NodeScopes.AnyDevice, Book, Online).Target!.DeviceId);
+        Assert.Equal(Dev, NodeResolver.Resolve(Dev.ToString("D"), null, NodeScopes.AnyDevice, Book, Online).Target!.DeviceId);
         var twins = new NodeBook([new(Dev, "Same", "active", null, null), new(Win, "SAME", "active", null, null)]);
-        Assert.Equal(NodeErrors.NodeUnknown, NodeResolver.Resolve("same", null, NodeScopes.AnyDevice, twins).Failure!.Code);
+        Assert.Equal(NodeErrors.NodeUnknown, NodeResolver.Resolve("same", null, NodeScopes.AnyDevice, twins, Online).Failure!.Code);
     }
 
     [Fact]
     public void AFixedConversationStaysOnItsNodeAndLearnsOfNoOther()
     {
         // A binding on a device: that device works, and everything else is refused, even Harness (A60).
-        Assert.Equal(Dev, NodeResolver.Resolve(null, Dev, NodeScopes.Fixed, Book).Target!.DeviceId);
-        Assert.Equal(Dev, NodeResolver.Resolve("dev-01", Dev, NodeScopes.Fixed, Book).Target!.DeviceId);
+        Assert.Equal(Dev, NodeResolver.Resolve(null, Dev, NodeScopes.Fixed, Book, Online).Target!.DeviceId);
+        Assert.Equal(Dev, NodeResolver.Resolve("dev-01", Dev, NodeScopes.Fixed, Book, Online).Target!.DeviceId);
         foreach (var other in new[] { "win-01", "harness", "no-such-node" })
         {
-            var refused = NodeResolver.Resolve(other, Dev, NodeScopes.Fixed, Book).Failure!;
+            var refused = NodeResolver.Resolve(other, Dev, NodeScopes.Fixed, Book, Online).Failure!;
             Assert.Equal(NodeErrors.NodeNotPermitted, refused.Code);
             Assert.Equal(["dev-01"], refused.AvailableNodes);
             Assert.DoesNotContain("win-01", refused.AvailableNodes);
         }
         // A binding left at Harness: a raw call naming a device is refused, and naming Harness is fine (A59).
-        Assert.Equal(NodeErrors.NodeNotPermitted, NodeResolver.Resolve("dev-01", null, NodeScopes.Fixed, Book).Failure!.Code);
-        Assert.Equal([NodeTarget.HarnessName], NodeResolver.Resolve("dev-01", null, NodeScopes.Fixed, Book).Failure!.AvailableNodes);
-        Assert.False(NodeResolver.Resolve("harness", null, NodeScopes.Fixed, Book).Target!.IsDevice);
+        Assert.Equal(NodeErrors.NodeNotPermitted, NodeResolver.Resolve("dev-01", null, NodeScopes.Fixed, Book, Online).Failure!.Code);
+        Assert.Equal([NodeTarget.HarnessName], NodeResolver.Resolve("dev-01", null, NodeScopes.Fixed, Book, Online).Failure!.AvailableNodes);
+        Assert.False(NodeResolver.Resolve("harness", null, NodeScopes.Fixed, Book, Online).Target!.IsDevice);
     }
 
     [Fact]
     public void ARevokedSelectionFailsAndNothingFallsBack()
     {
-        var byDefault = NodeResolver.Resolve(null, Gone, NodeScopes.AnyDevice, Book);
+        var byDefault = NodeResolver.Resolve(null, Gone, NodeScopes.AnyDevice, Book, Online);
         Assert.Null(byDefault.Target);
         Assert.Equal(CompanionProtocol.Errors.RegistrationRemoved, byDefault.Failure!.Code);
         Assert.Contains("owner must select another node", byDefault.Failure.Error);
-        Assert.Equal(CompanionProtocol.Errors.RegistrationRemoved, NodeResolver.Resolve("old-pc", null, NodeScopes.AnyDevice, Book).Failure!.Code);
-        Assert.Equal(CompanionProtocol.Errors.RegistrationRemoved, NodeResolver.Resolve(null, Gone, NodeScopes.Fixed, Book).Failure!.Code);
-        Assert.Empty(NodeResolver.Resolve(null, Gone, NodeScopes.Fixed, Book).Failure!.AvailableNodes);
+        Assert.Equal(CompanionProtocol.Errors.RegistrationRemoved, NodeResolver.Resolve("old-pc", null, NodeScopes.AnyDevice, Book, Online).Failure!.Code);
+        Assert.Equal(CompanionProtocol.Errors.RegistrationRemoved, NodeResolver.Resolve(null, Gone, NodeScopes.Fixed, Book, Online).Failure!.Code);
+        Assert.Empty(NodeResolver.Resolve(null, Gone, NodeScopes.Fixed, Book, Online).Failure!.AvailableNodes);
         // A row deleted out from under the selection is the same failure, never a silent Harness run.
-        Assert.Equal(CompanionProtocol.Errors.RegistrationRemoved, NodeResolver.Resolve(null, Guid.NewGuid(), NodeScopes.AnyDevice, Book).Failure!.Code);
+        Assert.Equal(CompanionProtocol.Errors.RegistrationRemoved, NodeResolver.Resolve(null, Guid.NewGuid(), NodeScopes.AnyDevice, Book, Online).Failure!.Code);
+    }
+
+    // The prompt's list is from the run's start, so a refusal offers only what answers now.
+    [Fact]
+    public void ARefusalOffersOnlyNodesThatAnswerNow()
+    {
+        static bool OnlyWin(NodeBookEntry device) => device.Id == Win;
+        var unknown = NodeResolver.Resolve("dev01", null, NodeScopes.AnyDevice, Book, OnlyWin).Failure!;
+        Assert.Equal(["harness", "win-01"], unknown.AvailableNodes);
+        // The right name of a device that is away, for a name that was only misspelled.
+        Assert.EndsWith("Enrolled but not reachable now: dev-01.", unknown.Error);
+        Assert.DoesNotContain("not reachable", NodeResolver.Resolve("dev01", null, NodeScopes.AnyDevice, Book, Online).Failure!.Error);
+        Assert.Empty(NodeResolver.Resolve("harness", Dev, NodeScopes.Fixed, Book, OnlyWin).Failure!.AvailableNodes);
+        // Being away changes only what is offered: the call still goes to its node, which answers for itself.
+        Assert.Equal(Dev, NodeResolver.Resolve("dev-01", null, NodeScopes.AnyDevice, Book, OnlyWin).Target!.DeviceId);
     }
 
     private static JsonObject Parse(NodeReceipt receipt) => JsonNode.Parse(receipt.Content())!.AsObject();
