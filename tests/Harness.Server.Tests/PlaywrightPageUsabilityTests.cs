@@ -11,11 +11,11 @@ public sealed class PlaywrightPageUsabilityTests : IDisposable
     private readonly string _workspaceRoot = Directory.CreateDirectory(Path.Combine(
         Path.GetTempPath(), "harness-playwright-usability", Guid.NewGuid().ToString("N"))).FullName;
 
-    // Exact stdout of pinned @playwright/cli 0.1.19 `--json open -- http://127.0.0.1:8765/`
+    // Exact stdout of pinned @playwright/cli 0.1.27 `--json open -- http://127.0.0.1:8765/`
     // with nothing listening (exit code 1): the cause is nested under "result".
     private const string FailedOpenStdout =
         "{\n  \"session\": \"conversation-0123\",\n  \"pid\": 2290947,\n  \"result\": {\n    \"isError\": true,\n" +
-        "    \"error\": \"Error: net::ERR_CONNECTION_REFUSED at http://127.0.0.1:8765/\\nCall log:\\n\\u001b[2m  - navigating to " +
+        "    \"error\": \"net::ERR_CONNECTION_REFUSED at http://127.0.0.1:8765/\\nCall log:\\n\\u001b[2m  - navigating to " +
         "\\\"http://127.0.0.1:8765/\\\", waiting until \\\"domcontentloaded\\\"\\u001b[22m\\n\"\n  }\n}\n";
 
     [Fact]
@@ -25,7 +25,7 @@ public sealed class PlaywrightPageUsabilityTests : IDisposable
             "open", "default", "conversation-0123", 1, FailedOpenStdout, "");
 
         Assert.Equal("failed", result.Status);
-        Assert.StartsWith("Error: net::ERR_CONNECTION_REFUSED at http://127.0.0.1:8765/", result.Error);
+        Assert.StartsWith("net::ERR_CONNECTION_REFUSED at http://127.0.0.1:8765/", result.Error);
         Assert.DoesNotContain("exited with code", result.Error, StringComparison.Ordinal);
         Assert.DoesNotContain('\u001b', result.Error!);
         Assert.Contains("navigating to", result.Error, StringComparison.Ordinal);
@@ -78,7 +78,7 @@ public sealed class PlaywrightPageUsabilityTests : IDisposable
     {
         // The pinned CLI's own wording for a ref it no longer knows.
         var result = PlaywrightPageRunner.Interpret("click", "default", "conversation-0123", 1,
-            """{"isError":true,"error":"Error: Ref e3 not found in the current page snapshot. Try capturing new snapshot."}""", "");
+            """{"isError":true,"error":"Ref e3 not found in the current page snapshot. Try capturing new snapshot."}""", "");
         var guidance = JsonSerializer.SerializeToElement(PlaywrightPageTool.ToProviderPayload(result)).GetProperty("guidance").GetString()!;
         Assert.Contains("reload", guidance, StringComparison.Ordinal);
         Assert.Contains("find or snapshot", guidance, StringComparison.Ordinal);
@@ -368,9 +368,12 @@ public sealed class PlaywrightPageUsabilityTests : IDisposable
     }
 
     [Theory]
-    [InlineData("click", "Error: Tool \"browser_click\" does not handle the modal state.", "dialog_accept")]
-    [InlineData("click", "Error: \"button[name=\"Sign in\"]\" does not match any elements.", "pass its ref")]
-    [InlineData("dialog_accept", "Error: The tool \"browser_handle_dialog\" can only be used when there is related modal state present.", "No dialog or file chooser is open")]
+    [InlineData("click", "click is blocked by an open \"alert\" dialog with message \"boo\"; run dialog-accept or dialog-dismiss first.", "dialog_accept")]
+    [InlineData("snapshot", "snapshot is blocked by an open File chooser; run upload first.", "upload for a file chooser")]
+    [InlineData("click", "\"button[name=\"Sign in\"]\" does not match any elements.", "pass its ref")]
+    [InlineData("dialog_accept", "dialog-accept requires an open dialog.", "No dialog or file chooser is open")]
+    [InlineData("upload", "upload requires an open file chooser.", "No dialog or file chooser is open")]
+    [InlineData("open", "Error: Daemon pid=1: Daemon process exited with code 1\n    throw new Error(`Unknown device \"${device}\"`);\n\nError: Unknown device \"iPhone 99\"", "Playwright preset")]
     [InlineData("evaluate", "SyntaxError: Unexpected token 'const'\n    at eval (eval at evaluate (:311:30), <anonymous>:2:38)", "one JavaScript expression")]
     [InlineData("run_code", "SyntaxError: Unexpected identifier 'page'", "one JavaScript function expression")]
     [InlineData("run_code", "TypeError: __fn__ is not a function", "one JavaScript function expression")]
@@ -386,7 +389,7 @@ public sealed class PlaywrightPageUsabilityTests : IDisposable
     }
 
     [Theory]
-    [InlineData("run_code", "Error: page.evaluate: ReferenceError: process is not defined\n    at Game.update (http://127.0.0.1:8944/a.html:9:2)")]
+    [InlineData("run_code", "page.evaluate: ReferenceError: process is not defined\n    at Game.update (http://127.0.0.1:8944/a.html:9:2)")]
     [InlineData("evaluate", "SyntaxError: Unexpected token 'o', \"ok\" is not valid JSON\n    at JSON.parse (<anonymous>)")]
     public void PageOriginatedErrorsAreNotBlamedOnTheCallShape(string action, string error)
     {

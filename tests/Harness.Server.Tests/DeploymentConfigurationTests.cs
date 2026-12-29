@@ -221,11 +221,11 @@ public sealed class DeploymentConfigurationTests
         using var package = JsonDocument.Parse(packageJson);
         using var locked = JsonDocument.Parse(packageLock);
 
-        Assert.Equal("0.1.22", package.RootElement.GetProperty("dependencies")
+        Assert.Equal("0.1.27", package.RootElement.GetProperty("dependencies")
             .GetProperty("@playwright/cli").GetString());
-        Assert.Equal("0.1.22", locked.RootElement.GetProperty("packages")
+        Assert.Equal("0.1.27", locked.RootElement.GetProperty("packages")
             .GetProperty("node_modules/@playwright/cli").GetProperty("version").GetString());
-        Assert.Equal("1.64.0-alpha-1790635538000", locked.RootElement.GetProperty("packages")
+        Assert.Equal("1.67.0-alpha-2026-12-17", locked.RootElement.GetProperty("packages")
             .GetProperty("node_modules/playwright-core").GetProperty("version").GetString());
         Assert.Contains("FROM node:24.22.1-bookworm-slim AS browser-tools", dockerfile,
             StringComparison.Ordinal);
