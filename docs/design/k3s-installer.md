@@ -70,6 +70,29 @@ as `PUT /api/https`. The installer runs it in the server's container and restart
 `<hostname>.local`, announced over mDNS on the LAN interface only and over IPv4 only, because Harness serves only
 there. The companion is published on port 8443, and its URLs carry the port (`HttpsAutomation:CompanionPort`).
 
+## Windows
+
+`deploy/windows/harness.ps1` puts the same single machine inside Windows 11 Pro, Enterprise or Education: a Hyper-V virtual machine with Ubuntu 24.04, in which the unchanged Linux installer runs over SSH. The script owns only what Windows has to do: the checks, the virtual machine, its network, its address and the copies of the backups. The guide is [Installing on Windows](../install-windows.md).
+
+**Status.** The guest side ran from start to finish under QEMU/KVM, with the Hyper-V commands replaced by QEMU ones. Hyper-V itself, the external switch and the start with Windows have not been tried on a Windows computer.
+
+**Disk image.** The official cloud image (qcow2), from a dated release directory that Ubuntu keeps, is downloaded, checked against a pinned SHA-256 and unpacked by PowerShell itself: version 3, zlib, no backing file, anything else is refused. The unpacked disk has a pinned checksum too. A 512-byte VHD footer makes it a fixed VHD, which `Convert-VHD` and `Resize-VHD` turn into a growing VHDX. What was not chosen:
+
+| Alternative | Why not |
+|---|---|
+| Publishing a disk image of our own | About 600 MB to host, sign and rebuild for every Ubuntu fix |
+| Ubuntu's Azure VHD | Larger to download, 30 GiB unpacked, and set up for Azure (its kernel and agent) |
+| Ubuntu's OVA or VMDK | `Convert-VHD` does not read them |
+| qemu-img, or WSL | More software to install |
+
+To move to a newer image: take a newer dated directory under `https://cloud-images.ubuntu.com/releases/noble/`, check the signature of its `SHA256SUMS`, and set `$ImageUrl`, `$ImageBytes` and `$ImageSha256`. For `$DiskSha256`, use `qemu-img convert -O raw <image> disk.raw && sha256sum disk.raw`. A newer image is optional, because the first start installs all updates.
+
+**First start.** The script writes a small ISO 9660 disc named `CIDATA` with cloud-init's files. It is ejected and deleted afterwards, because it carries the machine's SSH host key. A systemd service in the guest updates Ubuntu, installs `linux-cloud-tools-virtual` (which reports the address to Windows and has to match the running kernel), restarts if needed, and then switches cloud-init off. That last file is also the sign that the first start is done, so an interruption at any point is continued by running `install` again.
+
+**Access.** Both SSH keys, the user's and the guest's host key, are made on the Windows computer; the host key is known before the first connection. There is no password. `vm` and `backups` under `C:\Program Files\Harness` are open to Administrators and SYSTEM only. Secure Boot is on, with Microsoft's UEFI certificate authority.
+
+**Address.** The guest is on the LAN through an external switch, because phones and other computers must reach it. Its MAC address is derived from the Windows installation, so a DHCP reservation survives a reinstall. Wired adapters are chosen on their own; Wi-Fi only by name.
+
 ## Out of scope
 
 Access from outside the LAN, arm64, and more than one node.
