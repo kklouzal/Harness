@@ -2,9 +2,7 @@
 """Python3.11+ unittest; isolated subprocess/control fakes, no Docker/model IO."""
 import asyncio
 import importlib.util
-import json
 from pathlib import Path
-import struct
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -28,8 +26,7 @@ class ExitedProcess:
     def __init__(self, ready):
         self.stdout = asyncio.StreamReader()
         if ready:
-            data = json.dumps({"type": "connection/ready", "selectedVersion": 1}).encode()
-            self.stdout.feed_data(struct.pack("<I", len(data)) + data)
+            self.stdout.feed_data(bytes([0, 0, 0, smoke.HostConnection.SETTINGS, 0, 0, 0, 0, 0]))
         self.stdout.feed_eof()
 
     async def wait(self):

@@ -285,20 +285,23 @@ internal sealed class CodexProviderAdapter(
                     if (model.IsDefault && models.Any(item => item.IsDefault == true))
                         throw new CodexAppServerProtocolException(
                             "Codex app-server model catalog contained multiple default models.");
+                    // "persistent" is a way of working, not a thinking level: the model goes on
+                    // after its final answer and may sleep for hours, longer than a Harness run.
+                    var efforts = model.SupportedReasoningEfforts
+                        .Select(option => option.ReasoningEffort)
+                        .Where(effort => effort != "persistent").ToArray();
                     // Native defaults and selectable efforts are independent (pinned
-                    // openai_models.rs:790-803). The shared UI default describes a
+                    // openai_models.rs ModelPreset). The shared UI default describes a
                     // selectable choice; null selection restores the native policy.
-                    var selectableDefault = model.SupportedReasoningEfforts.Any(option =>
-                        string.Equals(option.ReasoningEffort, model.DefaultReasoningEffort,
-                            StringComparison.Ordinal)) ? model.DefaultReasoningEffort : null;
+                    var selectableDefault = efforts.Contains(model.DefaultReasoningEffort, StringComparer.Ordinal)
+                        ? model.DefaultReasoningEffort : null;
                     models.Add(new ProviderModel(
                         model.Id,
                         Name: model.ModelName,
                         DisplayName: model.DisplayName,
                         Description: model.Description,
                         InputModalities: model.InputModalities.ToArray(),
-                        SupportedReasoningEfforts: model.SupportedReasoningEfforts
-                            .Select(option => option.ReasoningEffort).ToArray(),
+                        SupportedReasoningEfforts: efforts,
                         DefaultReasoningEffort: selectableDefault,
                         IsDefault: model.IsDefault));
                 }

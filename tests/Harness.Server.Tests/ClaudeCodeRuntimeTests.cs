@@ -18,6 +18,8 @@ public sealed class ClaudeCodeRuntimeTests
     public async Task ActualNativeRuntimeAdvertisesAndExecutesEveryHarnessToolBoundary()
     {
         await using var fixture = await NativeFixture.CreateAsync();
+        var tools = HarnessToolCatalog.All.Count;
+        fixture.ToolsToCall = tools;
         var calls = new List<HarnessToolCall>();
         var ordered = new List<string>();
         var streamed = new StringBuilder();
@@ -32,9 +34,9 @@ public sealed class ClaudeCodeRuntimeTests
                     invocation.Call.Name == "media_view", Image: invocation.Call.Name == "media_view" ? new("data:image/png;base64," + Png) : null));
             }, ContentDeltaCallback: text => { streamed.Append(text); return ValueTask.CompletedTask; }), CancellationToken.None);
 
-        Assert.Equal(32, calls.Count);
+        Assert.Equal(tools, calls.Count);
         Assert.Equal(HarnessToolCatalog.All.Select(tool => tool.Name).Order(), calls.Select(call => call.Name).Order());
-        Assert.Equal(32, calls.Select(call => call.CallId).Distinct(StringComparer.Ordinal).Count());
+        Assert.Equal(tools, calls.Select(call => call.CallId).Distinct(StringComparer.Ordinal).Count());
         Assert.All(calls, call => Assert.StartsWith("toolu_fixture_", call.CallId));
         Assert.Equal("Before tools.", Assert.Single(ordered));
         Assert.Equal("Before tools.After tools.", result.AssistantContent);
@@ -49,7 +51,7 @@ public sealed class ClaudeCodeRuntimeTests
         Assert.Equal("high", request.GetProperty("output_config").GetProperty("effort").GetString());
         Assert.Contains("/clear @/etc/hosts", request.GetProperty("messages").GetRawText());
         var advertised = request.GetProperty("tools").EnumerateArray().ToDictionary(tool => tool.GetProperty("name").GetString()!);
-        Assert.Equal(32, advertised.Count);
+        Assert.Equal(tools, advertised.Count);
         foreach (var definition in HarnessToolCatalog.All)
         {
             var native = advertised[ClaudeCodeProtocol.ToolPrefix + definition.Name];
@@ -60,8 +62,8 @@ public sealed class ClaudeCodeRuntimeTests
             .Where(message => message.GetProperty("content").ValueKind == JsonValueKind.Array)
             .SelectMany(message => message.GetProperty("content").EnumerateArray())
             .Where(block => block.GetProperty("type").GetString() == "tool_result").ToArray();
-        Assert.Equal(32, receipts.Length);
-        Assert.Equal(31, receipts.Count(receipt => receipt.TryGetProperty("is_error", out var failed) && failed.GetBoolean()));
+        Assert.Equal(tools, receipts.Length);
+        Assert.Equal(tools - 1, receipts.Count(receipt => receipt.TryGetProperty("is_error", out var failed) && failed.GetBoolean()));
         Assert.Single(receipts, receipt => receipt.GetProperty("content").ValueKind == JsonValueKind.Array
             && receipt.GetProperty("content").EnumerateArray().Any(block => block.GetProperty("type").GetString() == "image"));
     }
@@ -503,7 +505,7 @@ public sealed class ClaudeCodeRuntimeTests
                             id = "msg_fixture_" + Requests.Count,
                             type = "message",
                             role = "assistant",
-                            model = "claude-sonnet-5-5",
+                            model = request.GetProperty("model").GetString(),
                             content = Array.Empty<object>(),
                             stop_reason = (string?)null,
                             stop_sequence = (string?)null,

@@ -305,13 +305,14 @@ with (home/'launches.jsonl').open('a') as log:
     log.write(json.dumps({'argv':sys.argv[1:],'cwd':os.getcwd(),'home':str(home),'inherited':'HARNESS_RUNTIME_OWNER' in os.environ or 'DOTNET_ROOT' in os.environ})+'\n')
 args=sys.argv[1:]
 if args==['--version']:
-    print('2.1.311 (Claude Code)');sys.exit(0)
+    print('2.1.358 (Claude Code)');sys.exit(0)
 if args==['auth','status']:
     if (home/'signed-in').exists():
         print(json.dumps({'loggedIn':True,'authMethod':'claude.ai','email':'owner@example.test','subscriptionType':'max'}));sys.exit(0)
     print(json.dumps({'loggedIn':False,'authMethod':'none'}));sys.exit(1)
 if args==['auth','login']:
-    print("Opening browser to sign in\nIf the browser didn't open, visit: https://claude.com/cai/oauth/authorize?state=owned-state&code_challenge=synthetic\nPaste code here if prompted > ",end='',flush=True)
+    link='https://claude.com/cai/oauth/authorize?state=owned-state&code_challenge=synthetic' if os.environ.get('CLAUDE_CODE_FULL_SIGN_IN_LINK')=='1' else 'https://claude.ai/oauth/authorize?z-synthetic'
+    print("Opening browser to sign in\nIf the browser didn't open, visit:\n"+link+"\nPaste code here if prompted > ",end='',flush=True)
     line=sys.stdin.readline().strip()
     if line.startswith('good-code'):
         (home/'signed-in').write_text('');sys.exit(0)
@@ -325,7 +326,7 @@ for line in sys.stdin:
     with received.open('a') as log: log.write(line)
     x=json.loads(line)
     if x.get('type')=='control_request' and x['request']['subtype']=='initialize':
-        out({'type':'control_response','response':{'subtype':'success','request_id':x['request_id'],'response':{'claude_code_version':'2.1.311','models':[{'value':'probe-model','resolvedModel':'probe-model','displayName':'Fixture','description':'Synthetic known model'}]}}})
+        out({'type':'control_response','response':{'subtype':'success','request_id':x['request_id'],'response':{'claude_code_version':'2.1.358','models':[{'value':'probe-model','resolvedModel':'probe-model','displayName':'Fixture','description':'Synthetic known model'}]}}})
     elif x.get('type')=='user':
         if any(a.startswith('--allowedTools') for a in args):
             out({'type':'stream_event','event':{'type':'content_block_start','index':0,'content_block':{'type':'text'}}})
@@ -344,7 +345,7 @@ for line in sys.stdin:
 import json,os,sys,time,threading
 from pathlib import Path
 if sys.argv[1:]==['--version']:
-    print('codex-cli 0.164.0');sys.exit(0)
+    print('codex-cli 0.180.0');sys.exit(0)
 assert sys.argv[1:]==['app-server','--stdio']
 home=Path(os.environ['CODEX_HOME'])
 (home/'app-server-pid').write_text(str(os.getpid()))

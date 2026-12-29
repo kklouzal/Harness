@@ -31,7 +31,7 @@ public sealed partial class CodexAppServerClientTests
                 id = 1,
                 result = new
                 {
-                    userAgent = "codex-cli/0.164.0",
+                    userAgent = "codex-cli/0.180.0",
                     platformFamily = "unix",
                     platformOs = "linux",
                     codexHome = "/tmp/codex-home"
@@ -48,7 +48,7 @@ public sealed partial class CodexAppServerClientTests
             CodexAppServerLaunchOptions.Default, ClientInfo, TimeSpan.FromSeconds(5));
         await initialized.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-        Assert.Equal("codex-cli/0.164.0", connection.InitializeResponse!.UserAgent);
+        Assert.Equal("codex-cli/0.180.0", connection.InitializeResponse!.UserAgent);
         Assert.Equal("/tmp/codex-home", connection.InitializeResponse.CodexHome);
         Assert.Equal("codex", factory.Options!.FileName);
         Assert.Equal(["app-server", "--stdio"], factory.Options.Arguments);
@@ -2491,7 +2491,7 @@ public sealed partial class CodexAppServerClientTests
     [Fact]
     public async Task RuntimeAnswersConcurrentlyIssuedDynamicToolRequestsOneAtATimeInArrivalOrder()
     {
-        // Native 0.164.0 issues every dynamic call of one model response before any
+        // Native 0.180.0 issues every dynamic call of one model response before any
         // result returns. Harness keeps executing and recording them serially.
         var schema = JsonDocument.Parse("{\"type\":\"object\"}").RootElement.Clone();
         var bothQueued = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -3054,6 +3054,53 @@ public sealed partial class CodexAppServerClientTests
         Assert.Equal(acknowledgeOutput ? 0 : 2, result.OrderedOutput!.Count);
         Assert.Equal(acknowledgeOutput ? new[] { "first", "second" } : [],
             acknowledged.Select(item => item.Text));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RuntimeKeepsAnAsyncMessageThatCompletesWhileAnotherMessageStreams(bool streamedBefore)
+    {
+        var acknowledged = new List<string[]>();
+        var factory = RuntimeFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new { thread = new { id = "thread-async" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new { turn = new { id = "turn-async", status = "inProgress", items = Array.Empty<object>() } });
+            Task Send(string method, object item) => process.WriteServerMessageAsync(new { method, @params = new { threadId = "thread-async", turnId = "turn-async", item } });
+            Task Delta(string delta) => process.WriteServerMessageAsync(new { method = "item/agentMessage/delta", @params = new { threadId = "thread-async", turnId = "turn-async", itemId = "message", delta } });
+            async Task SendAsyncMessage(string id)
+            {
+                var item = new { id, type = "agentMessage", phase = "final_answer", delivery = "async", text = id };
+                await Send("item/started", item);
+                await Send("item/completed", item);
+            }
+            await SendAsyncMessage("async-1");
+            await Delta(streamedBefore ? "str" : "");
+            await SendAsyncMessage("async-2");
+            await SendAsyncMessage("async-3");
+            await Delta("eamed");
+            await Send("item/completed", new { id = "message", type = "agentMessage", text = "streamed" });
+            await process.WriteServerMessageAsync(new { method = "turn/completed", @params = new { threadId = "thread-async", turn = new { id = "turn-async", status = "completed", items = Array.Empty<object>() } } });
+            await process.ServerLifetime;
+        });
+        await using var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+
+        var result = await runtime.ExecuteAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo, new CodexAppServerExecution("hello",
+                OutputCompletedCallback: (output, _) =>
+                {
+                    acknowledged.Add([.. output.Select(item => item.Text)]);
+                    return Task.CompletedTask;
+                }),
+            timeout: TimeSpan.FromSeconds(5));
+
+        Assert.Equal("async-1\nasync-2\nasync-3\nstreamed", result.AssistantText);
+        Assert.Collection(acknowledged,
+            first => Assert.Equal(["async-1"], first),
+            second => Assert.Equal(["async-2", "async-3", "streamed"], second));
+        Assert.Empty(result.OrderedOutput!);
     }
 
     // An agent message without text is not saved as a message, as at a turn's end: the database refuses an empty one,
@@ -3953,7 +4000,6 @@ public sealed partial class CodexAppServerClientTests
             "features.goals",
             "features.image_generation",
             "features.in_app_browser",
-            "features.multi_agent",
             "features.multi_agent_v2",
             "features.plugins",
             "features.remote_plugin",

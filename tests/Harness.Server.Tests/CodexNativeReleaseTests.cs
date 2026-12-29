@@ -17,15 +17,15 @@ public sealed class CodexNativeReleaseTests
         try
         {
             var directory = Path.GetDirectoryName(fixture.Executable)!;
-            Assert.Equal("b93f6811d3f653f0fb83be4050d857fb9abbb111dfa2ce160563327daff7f306",
+            Assert.Equal("046cfe6da4cb02263537141873d63f8a7b457062aabc4a47d99a08c37ccec51b",
                 await HashAsync(fixture.Executable));
-            Assert.Equal("8ee4f472e92ac226a189e98998633b2d07f989f208515750764db660369f2926",
+            Assert.Equal("9bfdaf2e6b076332cef23bc463e7546688400a5cb2ea9ccce45d31c0be907012",
                 await HashAsync(Path.Combine(directory, "codex-code-mode-host")));
-            Assert.Equal("3a81c19ad10a70436529c58e77898e2a447abe80167f813fc20ec34bd9eafdeb",
+            Assert.Equal("91a245ea678a7ae642f383a22576c3c476d0d6d3e2321a553f3ed8d4d487ed74",
                 await HashAsync(Path.Combine(directory, "codex-resources", "bwrap")));
             var identity = await RunMetadataCommandAsync(fixture, fixture.Options(["--version"]));
             Assert.Equal(0, identity.Exit);
-            Assert.Equal("codex-cli 0.164.0", identity.Output.Trim());
+            Assert.Equal("codex-cli 0.180.0", identity.Output.Trim());
             var host = await RunMetadataCommandAsync(fixture, fixture.Options(["--help"]) with
             { FileName = Path.Combine(directory, "codex-code-mode-host") });
             Assert.Equal(0, host.Exit);
