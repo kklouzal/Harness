@@ -248,13 +248,13 @@ internal sealed class ExecJobWorker(
         command.Parameters.AddWithValue("service_limit", _scheduling.ServiceConcurrency);
         // Prepared: planning the claim costs ten times running it, and PostgreSQL keeps its generic plan.
         await command.PrepareAsync(token);
-        await using var reader = await command.ExecuteReaderAsync(token);
-        JobClaim? claim = await reader.ReadAsync(token)
-            ? new(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetGuid(3),
-                reader.GetString(4), reader.GetString(5), reader.GetInt32(6),
-                reader.IsDBNull(7) ? null : reader.GetGuid(7))
-            : null;
-        await reader.DisposeAsync();
+        JobClaim? claim;
+        await using (var reader = await command.ExecuteReaderAsync(token))
+            claim = await reader.ReadAsync(token)
+                ? new(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetGuid(3),
+                    reader.GetString(4), reader.GetString(5), reader.GetInt32(6),
+                    reader.IsDBNull(7) ? null : reader.GetGuid(7))
+                : null;
         if (claim is not null)
         {
             await ClaimCommit.CommitAsync(_connectionString, ownerDb,

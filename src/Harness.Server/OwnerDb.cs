@@ -7,6 +7,9 @@ using Npgsql;
 /// through <c>harness.owner_user_id</c>, so a statement outside such a transaction sees no private
 /// row. Commands may be given <see cref="Transaction"/> or not: Npgsql runs every command on the
 /// connection inside it. The setting ends with the transaction, so it cannot leak through the pool.
+/// A caller may end the scope early, before slow work, but only once the scopes of its readers have ended: Npgsql gives a
+/// connection's reader object to the next request that takes the connection, so an `await using` that disposes it again
+/// later reads that request's replies.
 /// </summary>
 internal sealed class OwnerTransaction : IAsyncDisposable
 {

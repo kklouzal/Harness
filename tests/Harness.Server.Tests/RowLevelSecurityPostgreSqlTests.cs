@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
@@ -551,6 +552,39 @@ public sealed class RowLevelSecurityPostgreSqlTests(PrivatePostgresSchema schema
             .Where(file => !file.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.Ordinal)
                 && File.ReadAllText(file).Contains("NpgsqlConnection(", StringComparison.Ordinal))
             .Select(file => Path.GetFileName(file)).Order(StringComparer.Ordinal));
+    }
+
+    // Npgsql gives a connection's reader object to the next request that takes the connection. A reader in an `await using`
+    // that ends after its connection was returned is disposed again while that request uses it, and then reads its replies
+    // (ContextLoadLeavesItsReturnedConnectionToTheNextRequest). So such a reader's scope ends first: `await using (…)`, or
+    // a method of its own. Scopes are followed by indentation. A commit helper returns the connection when the commit fails.
+    [Fact]
+    public void NoReaderIsStillInScopeWhereSomethingElseIsDisposedByHand()
+    {
+        var root = DeploymentConfigurationTests.RepositoryRoot;
+        var returned = new Regex(@"\b(?<name>\w+)\.(?:DisposeAsync|CloseAsync)\(\)|\b(?:ClaimCommit|ManagedAttachmentPublication|ManagedAttachmentRetirements)\.CommitAsync\(");
+        var opened = new Regex(@"^ *(?:await )?using var (?<name>\w+) = .*\bExecuteReader");
+        static int Indentation(string line) => line.Length - line.TrimStart().Length;
+        var held = new List<string>();
+        foreach (var file in Directory.EnumerateFiles(Path.Combine(root, "src", "Harness.Server"), "*.cs", SearchOption.AllDirectories)
+            .Where(file => !file.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.Ordinal)))
+        {
+            var lines = File.ReadAllLines(file);
+            var readers = lines.Select(line => opened.Match(line)).Where(match => match.Success).Select(match => match.Groups["name"].Value).ToHashSet();
+            for (var index = 0; index < lines.Length; index++)
+            {
+                if (returned.Match(lines[index]) is not { Success: true } match || readers.Contains(match.Groups["name"].Value)) continue;
+                var scope = Indentation(lines[index]);
+                for (var above = index - 1; above >= 0; above--)
+                {
+                    if (string.IsNullOrWhiteSpace(lines[above]) || Indentation(lines[above]) > scope) continue;
+                    scope = Indentation(lines[above]);
+                    if (opened.IsMatch(lines[above]))
+                        held.Add($"{Path.GetRelativePath(root, file)}:{index + 1} {lines[index].Trim()} (reader opened at line {above + 1})");
+                }
+            }
+        }
+        Assert.Empty(held);
     }
 
     // Attachment ids are global and a pending journal row reserves one, whoever owns it. The journal is private,

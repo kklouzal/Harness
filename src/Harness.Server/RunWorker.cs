@@ -862,22 +862,22 @@ internal sealed class RunWorker(
             NpgsqlDbType.Array | NpgsqlDbType.Uuid, deletingConversationRoots ?? []);
         // Prepared: PostgreSQL then keeps its generic plan instead of planning the claim (2 ms) at every attempt.
         await command.PrepareAsync(cancellationToken);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        var claim = await reader.ReadAsync(cancellationToken)
-            ? new RunClaim(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
-                reader.GetGuid(3), reader.GetString(4), reader.GetString(5),
-                reader.IsDBNull(6) ? null : new Uri(reader.GetString(6)),
-                reader.GetString(7), reader.IsDBNull(8) ? null : reader.GetString(8),
-                TimeSpan.FromSeconds(reader.GetInt32(9)), reader.GetString(10), reader.GetGuid(11),
-                reader.GetBoolean(12), reader.IsDBNull(13) ? null : reader.GetGuid(13),
-                reader.IsDBNull(14) ? null : reader.GetInt32(14), !reader.IsDBNull(15) && reader.GetBoolean(15),
-                reader.IsDBNull(16) ? null : reader.GetGuid(16), reader.IsDBNull(17) ? NodeScopes.AnyDevice : reader.GetString(17),
-                reader.IsDBNull(18) ? null : ChannelToolSwitches.Set(reader.GetFieldValue<string[]>(18)),
-                reader.GetBoolean(19), reader.IsDBNull(20) ? null : reader.GetString(20), reader.GetBoolean(21),
-                reader.IsDBNull(22) ? null : reader.GetDateTime(23).AddSeconds(reader.GetInt32(22)),
-                reader.IsDBNull(22) ? null : reader.GetInt32(22), reader.IsDBNull(24) ? null : reader.GetGuid(24))
-            : null;
-        await reader.DisposeAsync();
+        RunClaim? claim;
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+            claim = await reader.ReadAsync(cancellationToken)
+                ? new RunClaim(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
+                    reader.GetGuid(3), reader.GetString(4), reader.GetString(5),
+                    reader.IsDBNull(6) ? null : new Uri(reader.GetString(6)),
+                    reader.GetString(7), reader.IsDBNull(8) ? null : reader.GetString(8),
+                    TimeSpan.FromSeconds(reader.GetInt32(9)), reader.GetString(10), reader.GetGuid(11),
+                    reader.GetBoolean(12), reader.IsDBNull(13) ? null : reader.GetGuid(13),
+                    reader.IsDBNull(14) ? null : reader.GetInt32(14), !reader.IsDBNull(15) && reader.GetBoolean(15),
+                    reader.IsDBNull(16) ? null : reader.GetGuid(16), reader.IsDBNull(17) ? NodeScopes.AnyDevice : reader.GetString(17),
+                    reader.IsDBNull(18) ? null : ChannelToolSwitches.Set(reader.GetFieldValue<string[]>(18)),
+                    reader.GetBoolean(19), reader.IsDBNull(20) ? null : reader.GetString(20), reader.GetBoolean(21),
+                    reader.IsDBNull(22) ? null : reader.GetDateTime(23).AddSeconds(reader.GetInt32(22)),
+                    reader.IsDBNull(22) ? null : reader.GetInt32(22), reader.IsDBNull(24) ? null : reader.GetGuid(24))
+                : null;
         if (claim is not null)
             await ClaimCommit.CommitAsync(connectionString, ownerDb,
                 "SELECT started_at IS NOT NULL AND provider_wait_since IS NULL FROM runs WHERE id=@id FOR NO KEY UPDATE NOWAIT",
