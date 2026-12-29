@@ -35,6 +35,16 @@ internal sealed class RetainedExecRuntime(IOwnerRuntimes owners, Guid owner, Own
         await (await RuntimeAsync(cancellationToken)).ExecuteAsync(root, foregroundScopeId ?? runId, command, timeout, executionId, cancellationToken,
             maximumOutputBytes);
 
+    public async Task<ExecTool.ExecResult> ExecuteAsync(ExecRootDescriptor root, Guid runId, string command, TimeSpan timeout,
+        Guid executionId, ForegroundRequest request, int maximumOutputBytes) =>
+        await (await RuntimeAsync(request.Token)).ExecuteAsync(root, foregroundScopeId ?? runId, command, timeout, executionId, request, maximumOutputBytes);
+
+    // Only a command this run already started can move, so nothing here starts a Pod.
+    public Task<ExecFileMoveResult?> MoveToBackgroundAsync(ExecFileMoveRequest move, CancellationToken token) =>
+        Volatile.Read(ref _lease) is { } lease
+            ? lease.Runtime.MoveToBackgroundAsync(foregroundScopeId is { } scope ? move with { RunId = scope } : move, token)
+            : Task.FromResult<ExecFileMoveResult?>(new(move.Fence, move.ExecutionId, ExecFileMoveResult.NotRunning));
+
     public async Task<InteractiveResult> ExecuteInteractiveAsync(ExecRootDescriptor root, Guid runId, ExecInteractiveTool.Arguments arguments,
         int? activeSessionLimit, CancellationToken cancellationToken) =>
         await (await RuntimeAsync(cancellationToken)).ExecuteInteractiveAsync(root, foregroundScopeId ?? runId, arguments, activeSessionLimit, cancellationToken);

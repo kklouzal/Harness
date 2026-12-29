@@ -503,7 +503,9 @@ internal sealed class ExecJobStore(
     }
 
     internal static string JobOutputPath(Guid conversationId, Guid jobId, string fileName) =>
-        $".harness/exec-jobs/{conversationId:D}/{jobId:D}/{fileName}";
+        $"{JobOutputDirectory(conversationId, jobId)}/{fileName}";
+
+    internal static string JobOutputDirectory(Guid conversationId, Guid jobId) => $".harness/exec-jobs/{conversationId:D}/{jobId:D}";
 
     internal sealed record ProviderPayloadRead(object Payload, string? Status)
     {
