@@ -227,7 +227,7 @@ public sealed class DeploymentConfigurationTests
             .GetProperty("node_modules/@playwright/cli").GetProperty("version").GetString());
         Assert.Equal("1.64.0-alpha-1790635538000", locked.RootElement.GetProperty("packages")
             .GetProperty("node_modules/playwright-core").GetProperty("version").GetString());
-        Assert.Contains("FROM node:24.22.1-bookworm-slim AS browser-tools", dockerfile,
+        Assert.Contains("FROM node:24.24.0-bookworm-slim AS browser-tools", dockerfile,
             StringComparison.Ordinal);
         Assert.Contains("npm ci --ignore-scripts --omit=dev", dockerfile,
             StringComparison.Ordinal);
@@ -323,7 +323,7 @@ public sealed class DeploymentConfigurationTests
         var package = File.ReadAllText(Path.Combine(
             RepositoryRoot, "src/Harness.CloakAdapter/package.json"));
 
-        Assert.Contains("FROM node:24.22.1-bookworm-slim AS cloak-adapter", dockerfile,
+        Assert.Contains("FROM node:24.24.0-bookworm-slim AS cloak-adapter", dockerfile,
             StringComparison.Ordinal);
         Assert.Contains("\"@cloak-software/bot-sdk\": \"0.7.1\"", package,
             StringComparison.Ordinal);

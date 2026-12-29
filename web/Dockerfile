@@ -1,6 +1,6 @@
-FROM node:24.22.1-alpine AS build
+FROM node:24.24.0-alpine AS build
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
-ARG NPM_VERSION=12.2.1
+ARG NPM_VERSION=12.2.3
 WORKDIR /web
 RUN apk update \
     && apk upgrade \
@@ -14,11 +14,11 @@ RUN npm run build \
         -size +1k -exec gzip -9 -k -n {} + \
     && harness-record-container-packages apk
 
-FROM nginx:1.31.8-alpine
+FROM nginx:1.31.11-alpine
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
 RUN apk update \
     && apk upgrade \
-    && test "$(nginx -v 2>&1)" = "nginx version: nginx/1.31.8" \
+    && test "$(nginx -v 2>&1)" = "nginx version: nginx/1.31.11" \
     && harness-record-container-packages apk
 COPY deploy/nginx.conf /etc/nginx/conf.d/default.conf
 COPY deploy/nginx-security-headers.conf /etc/nginx/snippets/harness-security-headers.conf
