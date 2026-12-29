@@ -71,7 +71,7 @@ public sealed class SshKeysTests
         finally { directory.Delete(recursive: true); }
     }
 
-    // SSH.NET 2026.0.0 misreads PKCS#8 Ed25519 (the outer OCTET STRING), so it would not be the person's key.
+    // SSH.NET 2026.0.1 misreads PKCS#8 Ed25519 (the outer OCTET STRING), so it would not be the person's key.
     [Fact]
     public void RefusesPkcs8Ed25519Imports()
     {

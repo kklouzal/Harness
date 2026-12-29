@@ -55,7 +55,7 @@ internal static class SshKeys
             throw new SshKeyException("key_invalid", $"The passphrase can have at most {MaximumPassphraseCharacters} characters.");
         var material = new Material(privateKey.Replace("\r\n", "\n").Trim() + "\n", string.IsNullOrEmpty(passphrase) ? null : passphrase);
         var described = Describe(material);
-        // SSH.NET 2026.0.0 derives a different Ed25519 key from PKCS#8 than OpenSSH does (it reads the outer
+        // SSH.NET 2026.0.1 derives a different Ed25519 key from PKCS#8 than OpenSSH does (it reads the outer
         // OCTET STRING), so such a key would not be the person's key. The OpenSSH format is read correctly.
         if (described.Algorithm == "ssh-ed25519" && material.Pem.Contains("PRIVATE KEY-----", StringComparison.Ordinal)
             && !material.Pem.Contains("OPENSSH PRIVATE KEY", StringComparison.Ordinal))
