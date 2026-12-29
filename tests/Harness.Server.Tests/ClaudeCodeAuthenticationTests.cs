@@ -10,7 +10,7 @@ namespace Harness.Server.Tests;
 public sealed class ClaudeCodeAuthenticationTests
 {
     private const string NativeUrl = "https://claude.com/cai/oauth/authorize?state=owned-state&code_challenge=synthetic";
-    private const string Header = "Opening browser to sign in…\nIf the browser didn't open, visit: " + NativeUrl + "\nPaste code here if prompted > ";
+    private const string Header = "Opening browser to sign in…\nIf the browser didn't open, visit:\n" + NativeUrl + "\nPaste code here if prompted > ";
 
     [Fact]
     public async Task UnauthenticatedStatusUsesPinnedNativeCommandsAndPrivateControlledHome()
@@ -752,7 +752,7 @@ public sealed class ClaudeCodeAuthenticationTests
     public void ParserWaitsForCompleteNativePromptAndDoesNotExposeEarlierUrls()
     {
         var parser = new ClaudeCodeAuthenticationTerminal();
-        parser.Append("unrelated https://example.com\nIf the browser didn't open, visit: " + NativeUrl + "\n");
+        parser.Append("unrelated https://example.com\nIf the browser didn't open, visit:\n" + NativeUrl + "\n");
         Assert.Null(parser.VerificationUrl);
         parser.Append("Paste code here if prompted > ");
         Assert.Equal(NativeUrl, parser.VerificationUrl);
@@ -787,7 +787,7 @@ public sealed class ClaudeCodeAuthenticationTests
     {
         var parser = new ClaudeCodeAuthenticationTerminal();
         Assert.Throws<ProviderProtocolException>(() => parser.Append(
-            "If the browser didn't open, visit: " + url + "\nPaste code here if prompted > "));
+            "If the browser didn't open, visit:\n" + url + "\nPaste code here if prompted > "));
     }
 
     [Fact]

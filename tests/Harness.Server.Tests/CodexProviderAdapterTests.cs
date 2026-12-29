@@ -170,12 +170,13 @@ public sealed class CodexProviderAdapterTests
     [InlineData("none", false, null)]
     [InlineData("future-default", true, null)]
     [InlineData("none", true, null)]
+    [InlineData("persistent", true, null)]
     [InlineData("high", true, "high")]
     public async Task NativeCatalogDefaultsRemainIndependentOfSelectableUiChoices(
         string nativeDefault, bool advertiseHigh, string? selectableDefault)
     {
         CodexAppServerProtocol.ReasoningEffortOption[] efforts = advertiseHigh
-            ? [new("high", "High")]
+            ? [new("high", "High"), new("persistent", "Persistent")]
             : [];
         var nativeModel = new CodexAppServerProtocol.Model(
             "native-model", "native-model", null, null, null, "Native model",
@@ -191,7 +192,7 @@ public sealed class CodexProviderAdapterTests
             accountService, TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
 
         Assert.Equal("native-model", model.Id);
-        Assert.Equal(efforts.Select(effort => effort.ReasoningEffort), model.SupportedReasoningEfforts);
+        Assert.Equal(advertiseHigh ? ["high"] : [], model.SupportedReasoningEfforts!);
         Assert.DoesNotContain("none", model.SupportedReasoningEfforts!);
         Assert.DoesNotContain("future-default", model.SupportedReasoningEfforts!);
         Assert.Equal(selectableDefault, model.DefaultReasoningEffort);

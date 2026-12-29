@@ -21,7 +21,7 @@ mod linux {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{AtomEnum, ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask, InputFocus, Window, WindowClass};
     use x11rb::rust_connection::RustConnection;
-    use zbus::zvariant::{OwnedValue, Value};
+    use zbus::{OwnedObjectPath, OwnedVariant, Variant, block_on};
 
     #[derive(Default)]
     struct Host {
@@ -182,44 +182,46 @@ mod linux {
         }
     }
 
-    fn start_watcher(items: &Arc<Mutex<Vec<String>>>) -> zbus::blocking::Connection {
-        zbus::blocking::connection::Builder::session()
-            .unwrap()
+    fn start_watcher(items: &Arc<Mutex<Vec<String>>>) -> zbus::Connection {
+        let watcher = zbus::connection::Builder::session()
             .name("org.kde.StatusNotifierWatcher")
-            .unwrap()
             .serve_at("/StatusNotifierWatcher", Watcher { items: items.clone() })
-            .unwrap()
-            .build()
-            .unwrap()
+            .build();
+        block_on(watcher).unwrap()
     }
 
     type IconList = Vec<(i32, i32, Vec<u8>)>;
 
-    fn item_proxy<'a>(bus: &'a zbus::blocking::Connection, service: &'a str) -> zbus::blocking::Proxy<'a> {
-        zbus::blocking::Proxy::new(bus, service.to_owned(), "/StatusNotifierItem", "org.kde.StatusNotifierItem").unwrap()
+    async fn item_proxy<'a>(bus: &'a zbus::Connection, service: &'a str) -> zbus::Proxy<'a> {
+        zbus::Proxy::new(bus, service.to_owned(), "/StatusNotifierItem", "org.kde.StatusNotifierItem").await.unwrap()
     }
 
-    fn pixmap(bus: &zbus::blocking::Connection, service: &str) -> IconList {
-        item_proxy(bus, service).get_property("IconPixmap").unwrap()
+    async fn menu_proxy<'a>(bus: &'a zbus::Connection, service: &'a str) -> zbus::Proxy<'a> {
+        let path: OwnedObjectPath = item_proxy(bus, service).await.get_property("Menu").await.unwrap();
+        zbus::Proxy::new(bus, service.to_owned(), path, "com.canonical.dbusmenu").await.unwrap()
     }
 
-    fn tooltip(bus: &zbus::blocking::Connection, service: &str) -> String {
-        let (_, _, _, description): (String, IconList, String, String) = item_proxy(bus, service).get_property("ToolTip").unwrap();
+    fn pixmap(bus: &zbus::Connection, service: &str) -> IconList {
+        block_on(async { item_proxy(bus, service).await.get_property("IconPixmap").await }).unwrap()
+    }
+
+    fn tooltip(bus: &zbus::Connection, service: &str) -> String {
+        let (_, _, _, description): (String, IconList, String, String) =
+            block_on(async { item_proxy(bus, service).await.get_property("ToolTip").await }).unwrap();
         description
     }
 
     /// The menu's entries as (id, label), from `GetLayout`.
-    fn menu_entries(bus: &zbus::blocking::Connection, service: &str) -> Vec<(i32, String)> {
-        let path: zbus::zvariant::OwnedObjectPath = item_proxy(bus, service).get_property("Menu").unwrap();
-        let menu = zbus::blocking::Proxy::new(bus, service.to_owned(), path, "com.canonical.dbusmenu").unwrap();
-        type MenuNode = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
-        let (_, layout): (u32, MenuNode) = menu.call("GetLayout", &(0i32, -1i32, Vec::<String>::new())).unwrap();
+    fn menu_entries(bus: &zbus::Connection, service: &str) -> Vec<(i32, String)> {
+        type MenuNode = (i32, HashMap<String, OwnedVariant>, Vec<OwnedVariant>);
+        let (_, layout): (u32, MenuNode) =
+            block_on(async { menu_proxy(bus, service).await.call("GetLayout", &(0i32, -1i32, Vec::<String>::new())).await }).unwrap();
         let mut entries = Vec::new();
         for child in layout.2 {
-            let Value::Structure(structure) = &*child else { continue };
+            let Variant::Structure(structure) = &*child else { continue };
             let fields = structure.fields();
-            let Value::I32(id) = fields[0] else { continue };
-            let Value::Dict(properties) = &fields[1] else { continue };
+            let Variant::I32(id) = fields[0] else { continue };
+            let Variant::Dict(properties) = &fields[1] else { continue };
             let label: Option<String> = properties.get(&"label").ok().flatten();
             if let Some(label) = label {
                 entries.push((id, label));
@@ -228,12 +230,10 @@ mod linux {
         entries
     }
 
-    fn click_menu(bus: &zbus::blocking::Connection, service: &str, label: &str) {
+    fn click_menu(bus: &zbus::Connection, service: &str, label: &str) {
         let entries = menu_entries(bus, service);
         let id = entries.iter().find(|entry| entry.1 == label).unwrap_or_else(|| panic!("{label} is not in {entries:?}")).0;
-        let path: zbus::zvariant::OwnedObjectPath = item_proxy(bus, service).get_property("Menu").unwrap();
-        let menu = zbus::blocking::Proxy::new(bus, service.to_owned(), path, "com.canonical.dbusmenu").unwrap();
-        let _: () = menu.call("Event", &(id, "clicked", Value::from(0i32), 0u32)).unwrap();
+        let _: () = block_on(async { menu_proxy(bus, service).await.call("Event", &(id, "clicked", Variant::from(0i32), 0u32)).await }).unwrap();
     }
 
     /// With no watcher on the bus: the always-visible window, all four actions, and it refuses to close.
@@ -295,14 +295,14 @@ mod linux {
         let driver = std::thread::spawn(move || {
             let host = driver_host;
             let items = driver_items;
-            let bus = zbus::blocking::Connection::session().unwrap();
+            let bus = block_on(zbus::Connection::session()).unwrap();
             wait_until("the item to register", 20, || !items.lock().unwrap().is_empty());
             let service = items.lock().unwrap()[0].clone();
 
             // No window while a tray is hosted: nothing rendered until someone asks.
             assert!(windows_by_title(&display).is_empty(), "{:?}", windows_by_title(&display));
 
-            let labels = |bus: &zbus::blocking::Connection| -> Vec<String> { menu_entries(bus, &service).into_iter().map(|entry| entry.1).collect() };
+            let labels = |bus: &zbus::Connection| -> Vec<String> { menu_entries(bus, &service).into_iter().map(|entry| entry.1).collect() };
             wait_until("the menu", 10, || labels(&bus) == ["Activity", "Settings", "Stop Agent", "Exit"]);
 
             // Every state has its own icon, and the tooltip says what it means.

@@ -30,7 +30,7 @@ impl FrameSource for FakeSource {
         }
         std::thread::sleep(self.delay);
         let mut rgba = vec![0u8; (self.width * self.height * 4) as usize];
-        for (index, pixel) in rgba.chunks_exact_mut(4).enumerate() {
+        for (index, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let (x, y) = (index as u32 % self.width, index as u32 / self.width);
             let value = if self.noisy {
                 // A cheap generator; incompressible enough to drive the rate controller.
@@ -476,7 +476,7 @@ fn measure_pipeline_at_1080p() {
     let frames: Vec<Vec<u8>> = (0..8u32)
         .map(|shift| {
             let mut rgba = vec![255u8; (from.0 * from.1 * 4) as usize];
-            for (index, pixel) in rgba.chunks_exact_mut(4).enumerate() {
+            for (index, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let (x, y) = (index as u32 % from.0, index as u32 / from.0);
                 // Text-like edges over a flat background, with a band that moves.
                 let band = (x / 7 + shift * 40) % 200 < 20 && y % 24 < 14;

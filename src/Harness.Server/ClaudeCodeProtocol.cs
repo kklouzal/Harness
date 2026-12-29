@@ -13,7 +13,7 @@ internal static class ClaudeCodeProtocol
     // Harness's own bound on an advertised tool description (MCP definitions are fitted to it,
     // McpAdvertisedDefinition.MaxDescriptionCharacters). The native CLI cuts SDK-server tool
     // descriptions at 4096 characters unless CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH raises it
-    // (2.1.311), so the start environment passes this bound.
+    // (2.1.358), so the start environment passes this bound.
     internal const int MaxToolDescriptionLength = 10_000;
     internal const int MaxFrameBytes = HarnessProviderLimits.MaxMediaRequestBytes;
     internal static readonly string[] EffortLevels = ["low", "medium", "high", "xhigh", "max"];

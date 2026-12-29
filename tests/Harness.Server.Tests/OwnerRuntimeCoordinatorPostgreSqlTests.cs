@@ -109,6 +109,10 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests(PrivatePostgresSchema
     {
         internal ExecLiveWork Work { get; set; } = new(0, 0, 0);
         public override Task<ExecLiveWork> GetLiveWorkAsync(CancellationToken cancellationToken) => Task.FromResult(Work);
+        internal ExecFileRuntimeState? Tracking { get; set; }
+        internal bool FailTracking { get; set; }
+        public override Task<ExecFileRuntimeState?> GetFileExecutionStateAsync(CancellationToken cancellationToken) =>
+            FailTracking ? Task.FromException<ExecFileRuntimeState?>(new TimeoutException("No answer.")) : Task.FromResult(Tracking);
     }
 
     internal sealed class FakeNative : UnusedNativeWorker, IDisposable
@@ -387,6 +391,53 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests(PrivatePostgresSchema
         var never = await fixture.OwnerAsync();
         Assert.Equal(OwnerRuntimeStates.Stopped, (await fixture.Coordinator.StopForAccountAsync(never, Token)).State);
         Assert.Equal(creates, fixture.Pods.Creates);
+    }
+
+    [PostgreSqlFact]
+    public async Task APodWhoseExecutionRegistryIsFullIsReplacedDespiteItsLeases()
+    {
+        var recovery = new RecordingRecovery();
+        await using var fixture = await StartAsync(recovery: recovery);
+        var owner = await fixture.OwnerAsync();
+        await using var held = await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Job, Token);
+        var row = (await fixture.Store.GetAsync(owner, Token))!;
+        fixture.Connector.Runtime.Work = new(1, 0, 0);
+        var tracking = new ExecFileRuntimeState(new(Guid.NewGuid(), 1), false, 1, 65_535, 65_536);
+        fixture.Connector.Runtime.Tracking = tracking;
+        await fixture.Coordinator.ReconcileOnceAsync(Token);
+        Assert.Empty(fixture.Pods.Deletes);
+
+        fixture.Connector.Runtime.Tracking = tracking with { Retained = 65_536 };
+        fixture.Connector.ComponentsGone = false;
+        await fixture.Coordinator.ReconcileOnceAsync(Token);
+        var draining = (await fixture.Store.GetAsync(owner, Token))!;
+        Assert.Equal((OwnerRuntimeStates.Draining, "tracking_exhausted"), (draining.State, draining.ReasonCode));
+        Assert.Contains(row.PodName!, fixture.Pods.Deletes);
+        Assert.Null(fixture.Coordinator.TryRunning(owner));
+
+        // Its end is proved like any other, and the next work gets a fresh Pod.
+        fixture.Connector.ComponentsGone = true;
+        fixture.Connector.Runtime.Tracking = null;
+        await fixture.Coordinator.ReconcileOnceAsync(Token);
+        Assert.Contains(("stopped", owner, held.Generation), recovery.Calls);
+        await using var next = await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, Token);
+        Assert.NotEqual(held.Generation, next.Generation);
+    }
+
+    [PostgreSqlFact]
+    public async Task APodThatDoesNotAnswerForItsExecutionRegistryStillStopsWhenIdle()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        await using (await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, Token)) { }
+        var row = (await fixture.Store.GetAsync(owner, Token))!;
+        fixture.Connector.Runtime.FailTracking = true;
+        fixture.Time.Advance(TimeSpan.FromMinutes(11));
+
+        await fixture.Coordinator.ReconcileOnceAsync(Token);
+
+        Assert.Contains(row.PodName!, fixture.Pods.Deletes);
+        Assert.Null(fixture.Coordinator.TryRunning(owner));
     }
 
     [PostgreSqlTheory]
@@ -1571,6 +1622,7 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests(PrivatePostgresSchema
 internal abstract class NoopExecRuntimeBase : IExecRuntime
 {
     public abstract Task<ExecLiveWork> GetLiveWorkAsync(CancellationToken cancellationToken);
+    public virtual Task<ExecFileRuntimeState?> GetFileExecutionStateAsync(CancellationToken cancellationToken) => Task.FromResult<ExecFileRuntimeState?>(null);
     public Task<ExecTool.ExecResult> ExecuteAsync(ExecRootDescriptor root, Guid runId, string command, TimeSpan timeout, Guid executionId, CancellationToken cancellationToken, int maximumOutputBytes = ExecTool.MaxOutputBytes) => throw new NotSupportedException();
     public Task<InteractiveResult> ExecuteInteractiveAsync(ExecRootDescriptor root, Guid runId, ExecInteractiveTool.Arguments arguments, int? activeSessionLimit, CancellationToken cancellationToken) => throw new NotSupportedException();
     public Task<PlaywrightPageResult> ExecutePlaywrightAsync(Guid agentId, Guid runId, Guid conversationId, PlaywrightPageTool.Arguments arguments, CancellationToken cancellationToken) => throw new NotSupportedException();

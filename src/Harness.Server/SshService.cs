@@ -332,8 +332,8 @@ internal sealed class SshSessions(SshProxyRelay relay)
         return new(SshStatuses.Ok, true, ssh.ExitStatus, ssh.ExitSignal, stdout.Build(), stderr.Build());
     }
 
-    // SSH.NET 2026.0.0's output PipeStream has only a blocking Read (no ReadAsync override), so Stream.ReadAsync would
-    // hold a thread-pool thread for the whole command, up to 900 s, two per host. Each stream is read on its own
+    // SSH.NET 2026.0.1's output PipeStream completes ReadAsync itself only when data is waiting; otherwise the base
+    // Stream's blocking Read would hold a thread-pool thread for the whole command, up to 900 s, two per host. Each stream is read on its own
     // thread instead; the read ends when the command completes, is cancelled or is disposed (SSH.NET disposes both).
     private static Task Drain(Stream stream, SshCapture.Builder capture) => Task.Factory.StartNew(() =>
     {

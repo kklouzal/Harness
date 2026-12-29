@@ -912,7 +912,7 @@ internal sealed class ClaudeCodeAccountService(
 // is copied to a browser response or persisted.
 internal sealed class ClaudeCodeAuthenticationTerminal
 {
-    private const string UrlPrefix = "If the browser didn't open, visit: ";
+    private const string UrlPrefix = "If the browser didn't open, visit:\n";
     private const string Prompt = "Paste code here if prompted > ";
     private const int MaximumCharacters = 65_536;
     private readonly StringBuilder _text = new();

@@ -150,7 +150,7 @@ The [documentation index](docs/README.md) lists every guide.
 
 ## Building from source
 
-Harness targets **.NET 10 LTS** (SDK 10.0.403, pinned in `global.json`) and **Node.js 24 LTS**.
+Harness targets **.NET 10 LTS** (SDK 10.0.405, pinned in `global.json`) and **Node.js 24 LTS**.
 
 ```bash
 dotnet build Harness.slnx

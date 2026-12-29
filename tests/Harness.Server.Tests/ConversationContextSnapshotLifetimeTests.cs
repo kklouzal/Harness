@@ -57,5 +57,60 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
             }
         }
+
+        // Npgsql gives a connection's reader object to whoever takes the connection from the pool next. A reader disposed a
+        // second time after its connection went back ends that request's result, or reads it at the same moment.
+        [PostgreSqlFact]
+        public async Task ContextLoadLeavesItsReturnedConnectionToTheNextRequest()
+        {
+            var connectionString = InstanceScope.ConnectionString!;
+            var configuration = CompactionConfiguration(
+                connectionString, $"conversation-returned-{Guid.NewGuid():N}", "Returned owner");
+            var owner = await TestDatabase.InitializeAsync(configuration);
+            // One connection, so the request that runs during the lookup gets the one the load returned.
+            var onePooled = new NpgsqlConnectionStringBuilder(connectionString)
+            {
+                ApplicationName = $"harness-context-returned-{Guid.NewGuid():N}"[..40],
+                MaxPoolSize = 1
+            }.ConnectionString;
+            try
+            {
+                var token = TestContext.Current.CancellationToken;
+                var provider = Assert.IsType<ProviderConfig>(
+                    await new ProviderRegistryStore(configuration).GetDefaultChatAsync(owner.Id, token));
+                var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 100_000, limitedContextMaximum: 100_000);
+                OwnerTransaction? next = null;
+                NpgsqlCommand? command = null;
+                NpgsqlDataReader? rows = null;
+                var read = new List<int>();
+                plugin.DuringModelSupport = async () =>
+                {
+                    next = await OwnerDb.BeginAsync(onePooled, owner.Id, token);
+                    command = new NpgsqlCommand("SELECT generate_series(1, 3)", next.Connection, next.Transaction);
+                    rows = await command.ExecuteReaderAsync(token);
+                    Assert.True(await rows.ReadAsync(token));
+                    read.Add(rows.GetInt32(0));
+                };
+                var adapters = new ProviderAdapterCatalog([plugin]);
+                var contextService = new ConversationContextService(
+                    CompactionConfiguration(onePooled, $"conversation-returned-{Guid.NewGuid():N}", "Returned owner"),
+                    adapters, new ProviderPluginDescriptorCatalog(adapters));
+                var (conversationId, _) = await InsertConversationHistoryAsync(connectionString, owner.Id);
+
+                Assert.NotNull(await contextService.LoadAsync(conversationId, owner.Id, token, null));
+
+                // Its result is still open and complete.
+                Assert.False(rows!.IsClosed);
+                while (await rows.ReadAsync(token)) read.Add(rows.GetInt32(0));
+                Assert.Equal([1, 2, 3], read);
+                await rows.DisposeAsync();
+                await command!.DisposeAsync();
+                await next!.DisposeAsync();
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+            }
+        }
     }
 }

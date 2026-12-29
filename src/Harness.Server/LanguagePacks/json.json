@@ -1,7 +1,7 @@
 {
   "schema": "harness.language-pack/1",
   "id": "json",
-  "version": "2026.10.28",
+  "version": "2026.12.29",
   "language": "JSON",
   "summary": "VS Code JSON language server 1.95.3 syntax and local-schema diagnostics, offline; Prettier formatting.",
   "files": [
@@ -31,13 +31,13 @@
     {
       "id": "prettier",
       "name": "Prettier",
-      "version": "3.9.10",
+      "version": "3.10.3",
       "licence": "MIT",
       "licence_url": "https://github.com/prettier/prettier/blob/main/LICENSE",
       "artifact": {
-        "url": "https://registry.npmjs.org/prettier/-/prettier-3.9.10.tgz",
-        "bytes": 2801570,
-        "sha256": "9dc72045591793dff972432fb78722f7ab91aaa90a7fa8c1261ede55969246b7",
+        "url": "https://registry.npmjs.org/prettier/-/prettier-3.10.3.tgz",
+        "bytes": 3320483,
+        "sha256": "ffa3b7561988ecf005bf73684c2a04364470f11c8c12834224bc8915d797467c",
         "archive": "tar.gz",
         "strip_prefix": "package/",
         "max_unpacked_bytes": 32000000,

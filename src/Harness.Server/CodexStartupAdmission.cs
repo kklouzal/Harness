@@ -4,7 +4,7 @@ using System.Text;
 internal sealed record CodexSettings(string ExecutablePath, string HomePath, string RequiredVersion)
 {
     internal const string DefaultExecutablePath = "/usr/local/bin/codex";
-    internal const string DefaultRequiredVersion = "codex-cli 0.164.0";
+    internal const string DefaultRequiredVersion = "codex-cli 0.180.0";
 
     internal CodexAppServerLaunchOptions LaunchOptions(string? workingDirectory = null) =>
         new(ExecutablePath, ["app-server", "--stdio"], workingDirectory,

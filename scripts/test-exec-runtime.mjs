@@ -95,6 +95,22 @@ function settled(result, status) {
   settled(await request('/v1/execute', command(agent, randomUUID(), 'exit 7')), 'failed');
   settled(await request('/v1/execute', command(agent, randomUUID(), 'sleep 120', 1)), 'timed_out');
 
+  stage = 'request numbers reach every registered dispatch and cleanup';
+  const numbered = (route, body, number) => request(route, body, undefined, undefined, { 'X-Harness-Request-Number': number });
+  settled(await numbered('/v1/execute', command(agent, randomUUID(), 'printf numbered'), `${fence.generation}/1`), 'succeeded');
+  const jobLogs = `.harness/exec-jobs/${randomUUID()}/${randomUUID()}`;
+  for (const [route, body] of [
+    ['/v1/execute', command(agent, randomUUID(), 'touch forbidden')],
+    ['/v1/execute', command(agent, undefined, 'touch forbidden', 5, { stdoutRelativePath: `${jobLogs}/stdout.log`, stderrRelativePath: `${jobLogs}/stderr.log` })],
+    ['/v1/git', { root: { kind: 'project', agentId: agent, projectId: randomUUID(), conversationId: null, mode: null },
+      arguments: ['init', '--bare'], environment: null, stdin: null, timeoutSeconds: 5, executionId: randomUUID(), fileFence: fence }],
+    ['/v1/interactive', { action: 'start', agentId: agent, runId: randomUUID(), command: 'touch forbidden',
+      waitSeconds: 0, activeSessionLimit: 1, fileFence: fence, root: agentRoot(agent) }],
+    ['/v1/interactive', { action: 'close_run', agentId: agent, runId: randomUUID() }],
+    ['/v1/file-executions/cancel', { fence, executionId: randomUUID() }],
+  ]) assert.equal((await numbered(route, body, 'not-a-number')).status, 400, `${route} ignored its request number`);
+  await assert.rejects(readFile(path.join(workspace, agent, 'forbidden')), { code: 'ENOENT' });
+
   stage = 'worktree roots, sandbox policy and git runner';
   const projectId = randomUUID();
   const conversationId = randomUUID();
@@ -475,7 +491,7 @@ function settled(result, status) {
       'git-project-setup', 'git-worktree-commit', 'git-plan-read-only', 'git-subcommand-and-root-admission', 'scoped-close', 'unrelated-foreground', 'detached-background',
       'interactive-start-authority', 'interactive-pty-lifecycle', 'interactive-closed-scope-late-arrival',
       'interactive-startup-recovery-cutover', 'interactive-generation-fence',
-      'duplicate-no-replay', 'closed-scope-late-arrival', 'disconnect-join', 'forced-supervisor-death-quarantine',
+      'request-number-admission', 'duplicate-no-replay', 'closed-scope-late-arrival', 'disconnect-join', 'forced-supervisor-death-quarantine',
       'background-forced-supervisor-death-quarantine', 'failed-recovery-remains-closed', 'tcp-relay'] }));
 
 }, { stage: () => stage });

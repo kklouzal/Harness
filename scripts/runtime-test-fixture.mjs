@@ -76,12 +76,12 @@ async function docker(args, timeout = 30_000) {
   });
 }
 
-function request(route, body, selectedTimeout = 30_000, expose = false) {
+function request(route, body, selectedTimeout = 30_000, expose = false, headers = {}) {
   const operation = new Promise((resolve, reject) => {
     const wire = body === undefined ? undefined : JSON.stringify(body);
     const call = http.request({ socketPath: path.join(control, 'runtime.sock'), path: route,
       method: wire === undefined ? 'GET' : 'POST',
-      headers: { Authorization: `Bearer ${token}`, ...(wire === undefined ? {} : {
+      headers: { ...headers, Authorization: `Bearer ${token}`, ...(wire === undefined ? {} : {
         'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(wire) }) },
       signal: AbortSignal.any([overall, AbortSignal.timeout(selectedTimeout)]) }, async response => {
       try {

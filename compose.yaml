@@ -148,7 +148,9 @@ services:
       - no-new-privileges:true
 
   postgres:
-    image: pgvector/pgvector:pg18
+    # What the moving pg18 tag named on 2026-12-29. Another Debian release or an older pgvector cannot simply take over a
+    # volume (docs/setup.md), so this changes only on purpose.
+    image: pgvector/pgvector:1.0.0-pg18-trixie
     environment:
       POSTGRES_DB: harness
       POSTGRES_USER: harness

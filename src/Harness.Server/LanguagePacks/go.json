@@ -1,9 +1,9 @@
 {
   "schema": "harness.language-pack/1",
   "id": "go",
-  "version": "2026.10.28",
+  "version": "2026.12.29",
   "language": "Go",
-  "summary": "gopls 0.24.0 diagnostics and navigation (built into the image), gofmt formatting, go vet and staticcheck 2026.2.2 project checks.",
+  "summary": "gopls 0.25.0 diagnostics and navigation (built into the image), gofmt formatting, go vet and staticcheck 2026.2.2 project checks.",
   "files": [
     { "pattern": "*.go", "language_id": "go" },
     { "pattern": "go.mod", "language_id": "go.mod" },
@@ -46,7 +46,7 @@
   "formatter": { "id": "gofmt", "command": "${tool:gofmt}", "mode": "stdin", "timeout_seconds": 10 },
   "toolchain": { "path": ["${component:staticcheck}"] },
   "default_ignores": ["vendor/"],
-  "notes": "gopls uses go 1.27.3 from the execution image; download the module's dependencies first (go mod download with exec) so imports resolve. staticcheck is on PATH. The go vet and staticcheck project checks run offline against the module cache under .home/go/pkg/mod, with their build caches kept outside the worktree between runs; staticcheck reports every finding as a warning except packages that do not compile.",
+  "notes": "gopls uses go 1.27.5 from the execution image; download the module's dependencies first (go mod download with exec) so imports resolve. staticcheck is on PATH. The go vet and staticcheck project checks run offline against the module cache under .home/go/pkg/mod, with their build caches kept outside the worktree between runs; staticcheck reports every finding as a warning except packages that do not compile.",
   "project_checks": [
     {
       "id": "vet",

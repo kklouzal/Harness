@@ -9,7 +9,7 @@ const basic = { version: 3, sources: ['input.js'], names: [], mappings: 'AAAA', 
 const indexed = (line: unknown, map = basic) => ({ version: 3, sections: [{ offset: { line, column: 0 }, map }] })
 
 test('pinned source-map dependency rejects malicious section offsets without map expansion', () => {
-  assert.equal(require('source-map-js/package.json').version, '1.2.2')
+  assert.equal(require('source-map-js/package.json').version, '1.3.0')
   for (const offset of [100_000_000, -1, 0.5, Infinity, NaN, '1', Number.MAX_SAFE_INTEGER + 1]) {
     assert.throws(() => new SourceMapConsumer(indexed(offset)), /Section offset/)
   }

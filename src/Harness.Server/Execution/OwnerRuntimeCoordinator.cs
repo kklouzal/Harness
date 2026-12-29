@@ -1069,6 +1069,15 @@ internal sealed class OwnerRuntimeCoordinator(
             return;
         }
         await ReconcileAllowlistAsync(entry, cancellationToken);
+        // A full execution registry refuses every new command until its generation ends, and frees no room by itself. The
+        // Pod can then only be replaced, also under leases and live work, which would otherwise pin it for good.
+        if (await TrackingExhaustedAsync(entry, generation, cancellationToken))
+        {
+            if (!await entry.Gate.WaitAsync(0, cancellationToken)) return;
+            try { await BeginReadyDrainAsync(row, generation, entry, "tracking_exhausted", cancellationToken); }
+            finally { entry.Gate.Release(); }
+            return;
+        }
         if (Volatile.Read(ref entry.Leases) > 0 || entry.Connection is null) return;
         var last = new DateTimeOffset(Volatile.Read(ref entry.LastActivityTicks), TimeSpan.Zero);
         // Status reads the durable row, with the server's own clock; a client's timestamp never reaches this.
@@ -1084,6 +1093,23 @@ internal sealed class OwnerRuntimeCoordinator(
             await BeginReadyDrainAsync(row, generation, entry, null, cancellationToken);
         }
         finally { entry.Gate.Release(); }
+    }
+
+    // False too when the Pod does not answer: activity and idle stop do not depend on this, and the next pass asks again.
+    private async Task<bool> TrackingExhaustedAsync(Entry entry, Guid generation, CancellationToken cancellationToken)
+    {
+        if (entry.Connection is not { } connection) return false;
+        try
+        {
+            return await connection.Execution.GetFileExecutionStateAsync(cancellationToken) is { } tracking
+                && tracking.Retained >= tracking.Capacity;
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(exception, "Could not read the execution registry of generation {Generation}; trying again next pass.", generation);
+            return false;
+        }
     }
 
     // Called under the owner's admission gate. The conditional transition fences a stale review

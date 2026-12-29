@@ -40,7 +40,9 @@ internal static class MemoryWikiTidy
 
     // The rewritten page, or null when nothing merges or drops. Also null when
     // anything other than whitespace lies outside the top-level block spans,
-    // which a rewrite from those spans could not carry losslessly.
+    // which a rewrite from those spans could not carry losslessly, and for a page
+    // with top-level link reference definitions: the first definition of a label
+    // wins, so moving one could change where the page's links lead.
     private static string? TidyOnce(string markdown)
     {
         var document = Markdown.Parse(markdown, MemoryWikiEditorial.Pipeline);
@@ -53,7 +55,7 @@ internal static class MemoryWikiTidy
         foreach (var block in document)
         {
             var (start, end) = Lines(markdown, block);
-            if (start < cursor || !string.IsNullOrWhiteSpace(markdown[cursor..start])) return null;
+            if (block is LinkReferenceDefinition || start < cursor || !string.IsNullOrWhiteSpace(markdown[cursor..start])) return null;
             var previousBlockEnd = cursor;
             cursor = end;
             switch (block)

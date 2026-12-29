@@ -108,7 +108,7 @@ test('room disposal releases only its own FFI listener, once, after the room set
 
 test('real rtc-node rooms return the process FFI client to baseline after a server-initiated drop', async () => {
   // Native FFI runtime in its own joined process. Room.connect needs a server,
-  // so the subclass performs exactly its listener registration (room.ts:329);
+  // so the subclass performs exactly its listener registration (room.ts:347);
   // the drop runs rtc-node's own cleanupOnDisconnect, as its FFI 'disconnected'
   // event does, and Room.disconnect is the unmodified rtc-node method.
   const code = `
@@ -145,7 +145,7 @@ test('real rtc-node rooms return the process FFI client to baseline after a serv
     await dropped.disconnect();
     assert.equal(count(), baseline + 1);
     assert.ok(client.listeners(FfiClientEvent.FfiEvent).includes(inner[1].onFfiEvent));
-    // rtc-node's own client-initiated path (room.ts:405-418 after its native
+    // rtc-node's own client-initiated path (room.ts:426-443 after its native
     // reply) removes the listener first; Harness's removal is then a no-op.
     FfiClient.instance.removeListener(FfiClientEvent.FfiEvent, inner[1].onFfiEvent);
     await live.disconnect();
@@ -217,8 +217,8 @@ test('qualified RTC ESM and input source share the supported CJS runtime without
   assert.equal(rtc.Room, cjs.Room)
   assert.equal(typeof source.AudioStreamSource, 'function')
   const version = JSON.parse(await readFile(new URL('../package.json', entry), 'utf8'))
-  assert.equal(version.version, '1.2.1')
-  assert.equal(version.dependencies['@livekit/rtc-ffi-bindings'], '0.13.1')
+  assert.equal(version.version, '1.2.4')
+  assert.equal(version.dependencies['@livekit/rtc-ffi-bindings'], '0.18.0')
   await loadHarnessVoiceEngine()
   assert.equal(Object.keys(require.cache).some((path) => path.includes('/@cloak-software/bot-sdk/node_modules/@livekit/rtc-node/')
     || path.includes('/@cloak-software/bot-sdk/node_modules/@livekit/rtc-ffi-bindings/')), false)

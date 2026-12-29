@@ -7,8 +7,8 @@ using Markdig.Syntax;
 // A Wiki page as its top-level units (docs/memory.md "Block provenance"): the units the append tidy dedupes
 // (MemoryWikiTidy) and the units the change review addresses and Core records provenance for. Each item of a top-level
 // list (with its nested content) is a unit, and every other top-level block (heading, paragraph, table, code, quote, HTML)
-// is one; any other non-whitespace text between them (a link reference definition, which Markdig keeps outside the block
-// spans) is a unit of its own, so the units and the whitespace between them are the whole page.
+// is one; the text between those (link reference definitions, adjacent ones together) is a unit of its own, so the units and
+// the whitespace between them are the whole page. Stored provenance is matched by these units: changing them discards it.
 internal static partial class MemoryWikiBlocks
 {
     // Start/End: the unit's source span (Lines). Key: its identity for deduplication and provenance (Key). List: the index
@@ -26,6 +26,7 @@ internal static partial class MemoryWikiBlocks
         var lists = 0;
         foreach (var block in Markdown.Parse(markdown, MemoryWikiEditorial.Pipeline))
         {
+            if (block is LinkReferenceDefinition) continue;
             var (start, end) = Lines(markdown, block);
             if (block is ListBlock list)
             {

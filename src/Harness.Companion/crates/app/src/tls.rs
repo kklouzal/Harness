@@ -69,6 +69,9 @@ impl TrustSource {
     }
 }
 
+// rustls deprecates it only because *ring* has no post-quantum key exchange. The other provider, aws-lc-rs, brings a
+// C library to build for both targets.
+#[expect(deprecated)]
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }

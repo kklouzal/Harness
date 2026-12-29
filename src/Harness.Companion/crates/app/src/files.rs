@@ -43,12 +43,13 @@ fn io_error(path: &Path, error: std::io::Error) -> CallError {
     }
 }
 
-fn kind_of(metadata: &std::fs::Metadata) -> &'static str {
-    if metadata.is_dir() {
+/// From the three answers, because `std` and `walkdir` have metadata types of their own.
+fn kind_of(is_dir: bool, is_file: bool, is_symlink: bool) -> &'static str {
+    if is_dir {
         "directory"
-    } else if metadata.is_file() {
+    } else if is_file {
         "file"
-    } else if metadata.file_type().is_symlink() {
+    } else if is_symlink {
         "symlink"
     } else {
         "other"
@@ -78,7 +79,8 @@ pub fn regular_file(path: &Path) -> Result<std::fs::Metadata, CallError> {
 pub fn stat(params: &StatParams) -> Result<StatResult, CallError> {
     let path = absolute(&params.path)?;
     let metadata = std::fs::metadata(&path).map_err(|e| io_error(&path, e))?;
-    Ok(StatResult { path: params.path.clone(), kind: kind_of(&metadata).to_string(), size: metadata.len() as i64, modified_at: modified(&metadata), sha256: None })
+    let kind = kind_of(metadata.is_dir(), metadata.is_file(), metadata.is_symlink());
+    Ok(StatResult { path: params.path.clone(), kind: kind.to_string(), size: metadata.len() as i64, modified_at: modified(&metadata), sha256: None })
 }
 
 /// A range of a file, with the whole file's size and digest (empty above DIGEST_MAX_BYTES).
@@ -145,7 +147,7 @@ pub fn list(params: &ListParams, deadline: Instant, cancel: &CancelToken) -> Res
     if !metadata.is_dir() {
         return Err(CallError::new(codes::PATH_INVALID, format!("{} is not a directory.", path.display())));
     }
-    let mut walker = walkdir::WalkDir::new(&path).min_depth(1).sort_by_file_name();
+    let mut walker = walk(&path).min_depth(1);
     if params.recursive != Some(true) {
         walker = walker.max_depth(1);
     }
@@ -185,11 +187,16 @@ pub fn list(params: &ListParams, deadline: Instant, cancel: &CancelToken) -> Res
         let metadata = entry.metadata().ok();
         entries.push(ListEntry {
             path: text,
-            kind: metadata.as_ref().map(kind_of).unwrap_or("other").to_string(),
+            kind: metadata.as_ref().map(|m| kind_of(m.is_dir(), m.is_file(), m.is_symlink())).unwrap_or("other").to_string(),
             size: metadata.as_ref().map(|m| m.len() as i64).unwrap_or(0),
         });
     }
     Ok(ListResult { entries, truncated })
+}
+
+/// A folder in name order. It holds a bounded number of directories open, however deep the tree is.
+fn walk(path: &Path) -> walkdir::WalkDir {
+    walkdir::WalkDir::new(path).max_open(64).sort_by_file_name()
 }
 
 fn walk_error(path: &Path, error: walkdir::Error) -> CallError {
@@ -234,7 +241,7 @@ pub fn search(params: &SearchParams, deadline: Instant, cancel: &CancelToken) ->
     let mut matches = Vec::new();
     let mut budget = REPLY_BUDGET_BYTES;
     let mut truncated = false;
-    'files: for entry in walkdir::WalkDir::new(&path).sort_by_file_name() {
+    'files: for entry in walk(&path) {
         if cancel.is_cancelled() {
             return Err(CallError::new(codes::CANCELLED, "Search cancelled."));
         }

@@ -1,6 +1,28 @@
 using System.Diagnostics;
+using System.Globalization;
 
 internal sealed record ExecFileFence(Guid RuntimeInstanceId, long Generation);
+
+/// <summary>The place of a request among those the server issued to this generation: later requests have higher numbers.</summary>
+internal readonly record struct ExecRequestNumber(long Generation, long Value)
+{
+    internal const string Header = "X-Harness-Request-Number";
+
+    public override string ToString() => string.Create(CultureInfo.InvariantCulture, $"{Generation}/{Value}");
+
+    /// <summary>The number a request carries, or null from a server that does not number its requests.</summary>
+    internal static ExecRequestNumber? Read(HttpContext context)
+    {
+        if (!context.Request.Headers.TryGetValue(Header, out var values)) return null;
+        var parts = values.ToString().Split('/');
+        return parts.Length == 2
+            && long.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out var generation)
+            && long.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var value)
+            ? new(generation, value)
+            : throw new ArgumentException($"{Header} must be a generation and a number.");
+    }
+}
+
 internal sealed record ExecFileRuntimeState(ExecFileFence Fence, bool Resetting, int Occupied, int Retained, int Capacity);
 internal sealed record ForegroundExecutionScope(Guid AgentId, Guid RunId)
 {
@@ -9,9 +31,12 @@ internal sealed record ForegroundExecutionScope(Guid AgentId, Guid RunId)
         "The execution environment is already running as many foreground commands as it can; no command was dispatched. Run it again when others have finished.";
     internal const string ExhaustedCommandError =
         "Execution tracking capacity is exhausted; no command was dispatched. A controlled fenced recovery is required.";
+    internal const string LateCommandError =
+        "The request reached the execution environment too late to rule out a duplicate; no command was dispatched. Run it again if it is still needed.";
 
     /// <summary>The refusals that prove a foreground command never started.</summary>
-    internal static bool ProvesNotDispatched(string? error) => error is ClosedCommandError or BusyCommandError or ExhaustedCommandError;
+    internal static bool ProvesNotDispatched(string? error) =>
+        error is ClosedCommandError or BusyCommandError or ExhaustedCommandError or LateCommandError;
 }
 internal sealed record ExecFileControlRequest(ExecFileFence Fence, Guid? ExecutionId = null);
 internal sealed record ExecFileControlResult(ExecFileFence Fence, bool SettlementConfirmed, Guid? ExecutionId = null, string? Error = null,
@@ -19,8 +44,13 @@ internal sealed record ExecFileControlResult(ExecFileFence Fence, bool Settlemen
 internal sealed class ForegroundScopePendingException() : InvalidOperationException(
     "Foreground work is still owned and pending; no settlement is being claimed.");
 
-// One authenticated server owns this generation. Retained IDs are never evicted:
-// a late dispatch or a duplicate must not recreate an already-cancelled command.
+// One authenticated server owns this generation and numbers its requests as it
+// issues them. A late dispatch or a duplicate must not recreate a dispatched or
+// cancelled command, so an ID or closed run is forgotten only once every request
+// issued up to the one that recorded it is refused by number: a full registry
+// first refuses all but the newest half of its capacity in requests, then drops
+// the settled records only refused requests could repeat. Unsettled commands and
+// records of unnumbered requests stay until a reset.
 // Reset fences old requests before cancellation/join and reopens only on proof.
 internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity = 65_536, int activeCapacity = 32) : IAsyncDisposable
 {
@@ -30,7 +60,10 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
     internal const int MaximumOccupied = 32 + ForegroundCapacity;
     private readonly object _gate = new();
     private readonly Dictionary<Guid, Entry> _entries = [];
-    private readonly HashSet<ForegroundExecutionScope> _closedForegroundScopes = [];
+    // Each closed run with the number of the request that closed it.
+    private readonly Dictionary<ForegroundExecutionScope, long> _closedForegroundScopes = [];
+    private long _latestRequest;
+    private long _oldestAdmittedRequest;
     private long _generation;
     private bool _resetting;
     private Task<ExecFileControlResult>? _reset;
@@ -56,37 +89,86 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
             throw new InvalidOperationException("Background execution runtime/generation fence is stale; no dispatch or cleanup was performed.");
     }
 
+    // A number of another generation (a late close from an earlier server) says nothing about the order of this one's requests.
+    private long? ObserveRequestLocked(ExecRequestNumber? request)
+    {
+        if (request is not { } number || number.Generation != _generation) return null;
+        _latestRequest = Math.Max(_latestRequest, number.Value);
+        return number.Value;
+    }
+
+    // The number to record; what has none is never dropped.
+    private long AdmitRequestLocked(ExecRequestNumber? request)
+    {
+        var number = ObserveRequestLocked(request);
+        if ((number ?? 0) < _oldestAdmittedRequest) throw new InvalidOperationException(ForegroundExecutionScope.LateCommandError);
+        return number ?? long.MaxValue;
+    }
+
+    // Each numbered request records at most one ID, so this makes the older half of a full registry droppable.
+    private void RefuseOlderRequestsLocked() =>
+        _oldestAdmittedRequest = Math.Max(_oldestAdmittedRequest, _latestRequest - _capacity / 2);
+
+    // Frees the last slot rather than waiting for a refusal, so a registry reported full is one that cannot be freed.
+    private bool HasRoomLocked()
+    {
+        if (_entries.Count >= _capacity - 1)
+        {
+            RefuseOlderRequestsLocked();
+            foreach (var (id, entry) in _entries)
+                if (entry.Request < _oldestAdmittedRequest && entry.Settled && entry.Completion.Task.IsCompleted && TryRetire(entry))
+                    _entries.Remove(id);
+        }
+        return _entries.Count < _capacity;
+    }
+
+    // A proof file that cannot be removed keeps its entry, whose cleanup is then tried again.
+    private static bool TryRetire(Entry entry)
+    {
+        try { entry.Dispose(); return true; }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidOperationException) { return false; }
+    }
+
     // Interactive starts share the foreground run/generation authority. Their
     // manager holds its admission lock across this check and start registration;
     // close takes that lock after fencing, then joins every registered start.
-    internal void ValidateForegroundScope(ExecFileFence fence, Guid agentId, Guid runId)
+    // Only a start brings its number: a browser action's own dispatch below carries that.
+    internal void ValidateForegroundScope(ExecFileFence fence, Guid agentId, Guid runId, ExecRequestNumber? request = null)
     {
         lock (_gate)
         {
             Validate(fence);
             if (_resetting)
                 throw new InvalidOperationException("Execution recovery is in progress; interactive dispatch is closed.");
+            if (request is not null) _ = AdmitRequestLocked(request);
             var scope = new ForegroundExecutionScope(agentId, runId);
             if (agentId == Guid.Empty || runId == Guid.Empty)
                 throw new ArgumentException("Foreground execution requires an agent/run scope.");
-            if (_closedForegroundScopes.Contains(scope))
+            if (_closedForegroundScopes.ContainsKey(scope))
                 throw new InvalidOperationException("Foreground execution scope is closed; no interactive command was dispatched.");
         }
     }
 
-    internal void FenceForegroundScope(Guid agentId, Guid runId)
+    internal void FenceForegroundScope(Guid agentId, Guid runId, ExecRequestNumber? request = null)
     {
-        lock (_gate) FenceForegroundScopeLocked(new(agentId, runId));
+        lock (_gate) FenceForegroundScopeLocked(new(agentId, runId), request);
     }
 
-    private void FenceForegroundScopeLocked(ForegroundExecutionScope scope)
+    private void FenceForegroundScopeLocked(ForegroundExecutionScope scope, ExecRequestNumber? request)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (scope.AgentId == Guid.Empty || scope.RunId == Guid.Empty)
             throw new ArgumentException("Foreground cleanup requires an agent/run scope.");
-        if (!_closedForegroundScopes.Contains(scope) && _closedForegroundScopes.Count >= _capacity)
-            throw new InvalidOperationException("Foreground close fences are exhausted; controlled runtime recovery is required.");
-        _closedForegroundScopes.Add(scope);
+        var number = ObserveRequestLocked(request) ?? long.MaxValue;
+        if (!_closedForegroundScopes.ContainsKey(scope) && _closedForegroundScopes.Count >= _capacity)
+        {
+            RefuseOlderRequestsLocked();
+            foreach (var (closed, closedBy) in _closedForegroundScopes)
+                if (closedBy < _oldestAdmittedRequest) _closedForegroundScopes.Remove(closed);
+            if (_closedForegroundScopes.Count >= _capacity)
+                throw new InvalidOperationException("Foreground close fences are exhausted; controlled runtime recovery is required.");
+        }
+        _closedForegroundScopes[scope] = Math.Max(number, _closedForegroundScopes.GetValueOrDefault(scope));
     }
 
     internal Task<ExecFileResult> DispatchAsync(
@@ -94,17 +176,18 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
         Func<FileProcessOwner, CancellationToken, Task<ExecFileResult>> execute,
         CancellationToken runtimeLifetime, ForegroundExecutionScope? scope = null,
         CancellationToken caller = default, Task? externalSettlement = null,
-        Func<bool>? externalPendingLive = null, Func<Task>? externalRetry = null)
+        Func<bool>? externalPendingLive = null, Func<Task>? externalRetry = null, ExecRequestNumber? request = null)
     {
         Entry entry;
         lock (_gate)
         {
             Validate(fence);
             if (_resetting) throw new InvalidOperationException("Background execution recovery is in progress; dispatch is closed.");
+            var number = AdmitRequestLocked(request);
             if (executionId == Guid.Empty) throw new ArgumentException("A background execution ID is required.");
             if (scope is not null && (scope.AgentId == Guid.Empty || scope.RunId == Guid.Empty))
                 throw new ArgumentException("Foreground execution requires an agent/run scope.");
-            if (scope is not null && _closedForegroundScopes.Contains(scope))
+            if (scope is not null && _closedForegroundScopes.ContainsKey(scope))
                 throw new InvalidOperationException(ForegroundExecutionScope.ClosedCommandError);
             if (_entries.TryGetValue(executionId, out var previous))
             {
@@ -113,9 +196,9 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
             }
             if (scope is not null && _foregroundOccupied >= ForegroundCapacity)
                 throw new InvalidOperationException(ForegroundExecutionScope.BusyCommandError);
-            if (_entries.Count >= _capacity || scope is null && _occupied - _foregroundOccupied >= _activeCapacity)
+            if (!HasRoomLocked() || scope is null && _occupied - _foregroundOccupied >= _activeCapacity)
                 throw new InvalidOperationException(ForegroundExecutionScope.ExhaustedCommandError);
-            entry = new(executionId, fence.Generation, runtimeLifetime, scope, caller);
+            entry = new(executionId, fence.Generation, number, runtimeLifetime, scope, caller);
             if (externalSettlement is not null)
                 entry.Process.BindExternalSettlement(externalSettlement, externalPendingLive, externalRetry);
             else if (externalPendingLive is not null || externalRetry is not null)
@@ -172,7 +255,8 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
         });
     }
 
-    internal async Task<ExecFileControlResult> CancelAndJoinAsync(ExecFileFence fence, Guid executionId, CancellationToken token)
+    internal async Task<ExecFileControlResult> CancelAndJoinAsync(ExecFileFence fence, Guid executionId, CancellationToken token,
+        ExecRequestNumber? request = null)
     {
         Entry entry;
         lock (_gate)
@@ -189,9 +273,12 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
                     return new(fence, true, executionId); // Successful reset joined this entire fenced-out generation.
                 if (fence.Generation != _generation)
                     return new(fence, false, executionId, "Prior-generation recovery is still draining; absence is not proof.");
-                if (_entries.Count >= _capacity)
+                // Never dispatched, or settled and forgotten. Its dispatch was issued before this cancellation, so the
+                // reservation outlasts every request that could still bring it.
+                var number = ObserveRequestLocked(request) ?? long.MaxValue;
+                if (!HasRoomLocked())
                     return new(fence, false, executionId, "Tracking capacity cannot retain a cancellation fence; no settlement is being claimed.");
-                entry = new(executionId, fence.Generation, CancellationToken.None) { Settled = true, CancelledBeforeDispatch = true };
+                entry = new(executionId, fence.Generation, number, CancellationToken.None) { Settled = true, CancelledBeforeDispatch = true };
                 entry.Completion.TrySetResult(new("cancelled", null, "Cancelled before dispatch; ID remains fenced.", 0, 0, true, fence, executionId));
                 _entries.Add(executionId, entry);
             }
@@ -244,7 +331,7 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
                     SettleLocked(entry);
     }
 
-    internal async Task<int> CloseForegroundScopeAsync(Guid agentId, Guid runId, CancellationToken token)
+    internal async Task<int> CloseForegroundScopeAsync(Guid agentId, Guid runId, CancellationToken token, ExecRequestNumber? request = null)
     {
         var scope = new ForegroundExecutionScope(agentId, runId);
         (Guid Id, ExecFileFence Fence)[] targets;
@@ -252,11 +339,11 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
         {
             // Fence late RPC arrival BEFORE joining existing commands. The same
             // lock orders registration and this irreversible run closure.
-            FenceForegroundScopeLocked(scope);
+            FenceForegroundScopeLocked(scope, request);
             targets = _entries.Values.Where(entry => entry.Scope == scope)
                 .Select(entry => (entry.Id, new ExecFileFence(instanceId, entry.Generation))).ToArray();
         }
-        await JoinForegroundAsync(targets, token);
+        await JoinForegroundAsync(targets, token, request);
         return targets.Length;
     }
 
@@ -267,9 +354,9 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             var scopes = _entries.Values.Where(entry => entry.Scope is not null).Select(entry => entry.Scope!).Distinct().ToArray();
-            if (scopes.Count(scope => !_closedForegroundScopes.Contains(scope)) > _capacity - _closedForegroundScopes.Count)
+            if (scopes.Count(scope => !_closedForegroundScopes.ContainsKey(scope)) > _capacity - _closedForegroundScopes.Count)
                 throw new InvalidOperationException("Foreground close fences are exhausted; controlled runtime recovery is required.");
-            foreach (var scope in scopes) _closedForegroundScopes.Add(scope);
+            foreach (var scope in scopes) _closedForegroundScopes[scope] = long.MaxValue;
             targets = _entries.Values.Where(entry => entry.Scope is not null)
                 .Select(entry => (entry.Id, new ExecFileFence(instanceId, entry.Generation))).ToArray();
         }
@@ -279,9 +366,9 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
         return targets.Length;
     }
 
-    private async Task JoinForegroundAsync((Guid Id, ExecFileFence Fence)[] targets, CancellationToken token)
+    private async Task JoinForegroundAsync((Guid Id, ExecFileFence Fence)[] targets, CancellationToken token, ExecRequestNumber? request = null)
     {
-        var joined = await Task.WhenAll(targets.Select(target => CancelAndJoinAsync(target.Fence, target.Id, token)));
+        var joined = await Task.WhenAll(targets.Select(target => CancelAndJoinAsync(target.Fence, target.Id, token, request)));
         if (joined.Any(result => !result.SettlementConfirmed)
             && joined.All(result => result.SettlementConfirmed && result.Error is null
                 || !result.SettlementConfirmed && result.PendingLiveOwner))
@@ -350,6 +437,7 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
             }
             _entries.Clear();
             _closedForegroundScopes.Clear();
+            _latestRequest = _oldestAdmittedRequest = 0;
             _occupied = 0;
             _foregroundOccupied = 0;
             _resetting = false;
@@ -378,11 +466,12 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
         foreach (var entry in entries) entry.Dispose();
     }
 
-    private sealed class Entry(Guid id, long generation, CancellationToken lifetime,
+    private sealed class Entry(Guid id, long generation, long request, CancellationToken lifetime,
         ForegroundExecutionScope? scope = null, CancellationToken caller = default) : IDisposable
     {
         internal readonly Guid Id = id;
         internal readonly long Generation = generation;
+        internal readonly long Request = request;
         internal readonly OwnedCancellationSignal Cancellation = new(lifetime, caller);
         internal readonly ForegroundExecutionScope? Scope = scope;
         internal readonly TaskCompletionSource<ExecFileResult> Completion = new(TaskCreationOptions.RunContinuationsAsynchronously);

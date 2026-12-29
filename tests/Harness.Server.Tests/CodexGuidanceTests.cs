@@ -6,9 +6,10 @@ namespace Harness.Server.Tests;
 public sealed partial class CodexAppServerClientTests
 {
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task LiveNoticeUsesSteerAfterTheToolReceiptAndNeverCreatesAnotherTurn(bool reject)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task LiveNoticeUsesSteerAfterTheToolReceiptAndNeverCreatesAnotherTurn(bool reject, bool asyncMessage)
     {
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var settled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -22,6 +23,15 @@ public sealed partial class CodexAppServerClientTests
             Assert.Equal("turn/start", turn.RootElement.GetProperty("method").GetString());
             await ReplyAsync(process, turn, new { turn = new { id = "notice-turn", status = "inProgress", items = Array.Empty<object>() } });
             await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            // Labelled final_answer by native, but sent by a tool while the turn goes on.
+            if (asyncMessage)
+                foreach (var method in new[] { "item/started", "item/completed" })
+                    await process.WriteServerMessageAsync(new
+                    {
+                        method,
+                        @params = new
+                        { threadId = "notice-thread", turnId = "notice-turn", item = new { id = "async", type = "agentMessage", phase = "final_answer", delivery = "async", text = "Still working." } }
+                    });
             await process.WriteServerMessageAsync(new
             {
                 id = "tool",

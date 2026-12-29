@@ -99,7 +99,7 @@ mod tests {
     /// The glyph must survive at the smallest size, or the states differ only by color.
     #[test]
     fn the_glyph_differs_without_color_at_tray_size() {
-        let shape = |state| -> Vec<bool> { render_icon(state, 22).chunks_exact(4).map(|pixel| pixel[0] > 200 && pixel[1] > 200 && pixel[2] > 200).collect() };
+        let shape = |state| -> Vec<bool> { render_icon(state, 22).as_chunks::<4>().0.iter().map(|pixel| pixel[0] > 200 && pixel[1] > 200 && pixel[2] > 200).collect() };
         let shapes: Vec<Vec<bool>> = STATES.iter().map(|state| shape(*state)).collect();
         for (index, shape) in shapes.iter().enumerate() {
             assert!(shape.iter().filter(|&&white| white).count() >= 10, "state {index} has almost no glyph");
