@@ -47,7 +47,7 @@ internal static class SshEndpoints
     private static string? UnavailableReason(SshService ssh, IOwnerRuntimes runtimes)
     {
         if (runtimes is UnsupportedOwnerRuntimes)
-            return "This deployment has no per-account execution environment, so Harness cannot open SSH connections (Kubernetes only).";
+            return "Harness opens SSH connections from an account's execution environment. " + OwnerRuntimeUnavailableException.NoRuntimeMessage;
         return ssh.CredentialStorageAvailable(out var detail) ? null
             : $"Harness cannot store private keys: the credential key is not available ({detail}). An Administrator must provide it.";
     }

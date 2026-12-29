@@ -271,6 +271,36 @@ harness-mdns@my\x2dai.local.service'
   expect "the current one does not" refute called 'disable -q --now harness-mdns@companion.box.local.service'
 }
 
+checking_that_accounts_can_run_commands() {
+  installed 1
+  systemctl() { :; }
+  cilium() { :; }
+  policy_probe() { echo enforced; }
+  probe_says='' probe_status=0
+  server_exec() { printf 'server %s\n' "$*" >>"$HARNESS_LIB/calls"; printf '%s' "$probe_says"; return "$probe_status"; }
+  probe_says="an account's execution container is running"
+  attempt cmd_doctor
+  expect "a server too old to check it is not asked" refute called 'server --check-execution'
+  expect "and that is said" said "release $OLD cannot check"
+  echo 'server_exec --check-execution' >"$RELEASES/$OLD/k3s/harness"
+  attempt cmd_doctor
+  expect "it says that coding works: $(cat "$HARNESS_LIB/output")" said "coding and commands work: an account's execution container is running"
+  local probe; probe=$(sed -n 's/^server --check-execution //p' "$HARNESS_LIB/calls")
+  expect "the check has an account ID of its own" test ${#probe} = 36
+  expect "and only that account's container is removed" test "$(grep -F 'delete pod' "$HARNESS_LIB/calls")" = "-n harness-execution delete pod -l harness.kklouzal.com/owner=$probe --ignore-not-found --timeout=90s"
+  probe_says='this server has no execution settings' probe_status=78
+  attempt cmd_doctor
+  expect "missing settings are a problem" test "$result" != 0
+  expect "with what puts them back" said 'coding and commands are off: this server has no execution settings'
+  probe_says="an account's execution container does not start (ErrImagePull)" probe_status=1
+  attempt cmd_doctor
+  expect "a container that does not start is a problem" said 'coding and commands do not work: an account'
+  expect "with where to look" said 'harness-execution get events'
+  probe_says=''
+  attempt cmd_doctor
+  expect "so is a server that does not answer" said 'coding and commands do not work: the server did not answer'
+}
+
 test_case 'restoring the oldest backup keeps it' restoring_the_oldest_backup
 test_case 'a restore keeps waiting work from running again' restoring_keeps_waiting_work_from_running_again
 test_case 'a restore as it is changes nothing in the backup' restoring_as_it_is
@@ -287,4 +317,5 @@ test_case 'a repair that cannot apply is not reported as done' a_repair_that_can
 test_case 'the registry named at install is kept' the_registry_named_at_install
 test_case 'install does not move an installed release' installing_another_release_over_one
 test_case 'names announced on the network follow the host name' names_on_the_network
+test_case 'doctor checks that accounts can run commands' checking_that_accounts_can_run_commands
 exit "$failed"

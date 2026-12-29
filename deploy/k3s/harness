@@ -734,6 +734,15 @@ cmd_doctor() {
     open) bad "network policies are NOT enforced: the server reached the web proxy"; failures=$((failures+1)); info "see: sudo cilium status" ;;
     *) bad "could not check network policies (is the server running?)"; failures=$((failures+1)) ;;
   esac
+  local execution='' execution_status=0
+  execution=$(execution_probe "$release") || execution_status=$?
+  case $execution_status in
+    0) ok "coding and commands work: $execution" ;;
+    3) warn "$execution" ;;
+    78) bad "coding and commands are off: $execution"; failures=$((failures+1)); info "fix: sudo harness doctor --fix" ;;
+    *) bad "coding and commands do not work: ${execution:-the server did not answer}"; failures=$((failures+1))
+      info "see: sudo k3s kubectl -n harness-execution get events" ;;
+  esac
   # kubectl diff exits 0 for no difference, 1 for differences and above 1 when it could not compare.
   local difference='' diff_status=0
   difference=$(kc diff --server-side --force-conflicts -f "$RELEASES/$release/rendered.yaml" 2>/dev/null) || diff_status=$?
@@ -784,6 +793,19 @@ except OSError:
 connection = socket.socket()
 connection.settimeout(3)
 print("open" if connection.connect_ex(address) == 0 else "enforced")' 2>/dev/null || echo unknown
+}
+
+# Agents run commands, and coding works, in a container per account. One that is running proves it and is left alone; with none
+# running, the server starts one for an account ID that nobody has. Its folders go here: one of them belongs to root by then.
+execution_probe() { # release
+  # An older server would take the unknown argument for a normal start and run a second server beside the first.
+  grep -q -- '--check-execution' "$RELEASES/$1/k3s/harness" 2>/dev/null || { echo "release $1 cannot check that coding and commands work"; return 3; }
+  local probe; probe=$(cat /proc/sys/kernel/random/uuid)
+  (
+    trap 'kc -n harness-execution delete pod -l "harness.kklouzal.com/owner=$probe" --ignore-not-found --timeout=90s >/dev/null 2>&1 || true
+      rm -rf -- "$DATA/workspaces/users/$probe" "$DATA/native/$probe" "/run/hc/$probe"' EXIT
+    server_exec --check-execution "$probe" 2>/dev/null
+  )
 }
 
 cmd_upgrade() {
