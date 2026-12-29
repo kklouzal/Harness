@@ -4,7 +4,7 @@ import { copy, copyStrict, MaxDepthExceededError } from 'fast-copy'
 import { readFile } from 'node:fs/promises'
 
 test('maintained pinned fast-copy rejects excessive depth with explicit bounded error', async () => {
-  assert.equal(JSON.parse(await readFile(new URL('./node_modules/fast-copy/package.json', import.meta.url))).version, '4.1.2')
+  assert.equal(JSON.parse(await readFile(new URL('./node_modules/fast-copy/package.json', import.meta.url))).version, '4.3.6')
   let nested = { value: 'leaf' }
   for (let index = 0; index < 5000; index++) nested = { nested }
   for (const clone of [copy, copyStrict])
