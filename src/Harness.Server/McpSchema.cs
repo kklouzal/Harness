@@ -290,6 +290,23 @@ internal static class McpSchema
         END $mcp_definer_functions$;
         """;
 
+    // Schema 63: the selection can change while its conversation works (docs/mcp.md#changes-during-a-run). A save gives the
+    // servers it touches the conversation's next revision; a run records the one its snapshot has, so the run loop sees a
+    // change without comparing catalogues. The third note kind tells the agent of it.
+    internal const string SelectionRevisionSql = """
+        ALTER TABLE mcp_conversation_servers ADD COLUMN IF NOT EXISTS revision bigint NOT NULL DEFAULT 0;
+        ALTER TABLE mcp_conversation_servers ADD COLUMN IF NOT EXISTS changed_at timestamptz;
+        ALTER TABLE runs ADD COLUMN IF NOT EXISTS mcp_selection_revision bigint;
+        DO $mcp_change_note$ BEGIN
+            IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='tool_result_notes'::regclass
+                AND conname='tool_result_notes_kind_check' AND pg_get_constraintdef(oid) LIKE '%McpTools%') THEN
+                ALTER TABLE tool_result_notes DROP CONSTRAINT IF EXISTS tool_result_notes_kind_check;
+                ALTER TABLE tool_result_notes ADD CONSTRAINT tool_result_notes_kind_check
+                    CHECK(kind IN ('MemoryPressure','CpuPressure','MemoryAndCpuPressure','LeadReminder','McpTools'));
+            END IF;
+        END $mcp_change_note$;
+        """;
+
     // Reapplied by every migration after the module schemas, whose tables these read (DatabaseInitializer.MigrateAsync).
     internal const string RoutinesSql = """
         -- Among present servers a name is the tool prefix; a retired one frees it.
@@ -306,6 +323,13 @@ internal static class McpSchema
             LANGUAGE sql STABLE AS $body$
             SELECT COALESCE((SELECT parent_conversation_id FROM team_members WHERE conversation_id=p_conversation),
                 p_conversation)
+        $body$;
+
+        -- The revision of that selection: the last save's (McpSelectionStore.UpdateAsync), 0 before the first.
+        CREATE OR REPLACE FUNCTION harness_mcp_selection_revision(p_conversation uuid) RETURNS bigint
+            LANGUAGE sql STABLE AS $body$
+            SELECT COALESCE(max(revision), 0) FROM mcp_conversation_servers
+            WHERE conversation_id=harness_mcp_selection_conversation(p_conversation)
         $body$;
 
         -- A run's effective MCP tools, recorded at claim (RunWorker.ClaimAsync) in harness_name order,

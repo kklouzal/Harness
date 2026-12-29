@@ -1,11 +1,24 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Npgsql;
 using NpgsqlTypes;
 
 /// <summary>Identifies the MCP tool behind an advertised definition.</summary>
 internal sealed record McpToolBinding(Guid ServerId, string ServerName, string ToolName, string DefinitionSha256);
+
+/// <summary>One tool of a run's snapshot (<c>runs.mcp_tools</c>, harness_mcp_run_tools).</summary>
+/// <param name="Off">The user switched it off after the snapshot and the agent was told: it stays in the prompt, and a call of it is refused.</param>
+internal sealed record McpSnapshotTool(
+    [property: JsonPropertyName("server_id")] Guid ServerId,
+    [property: JsonPropertyName("tool_name")] string ToolName,
+    [property: JsonPropertyName("harness_name")] string HarnessName,
+    [property: JsonPropertyName("definition_sha256")] string DefinitionSha256,
+    [property: JsonPropertyName("off"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Off = false)
+{
+    internal bool IsSameTool(McpSnapshotTool other) => ServerId == other.ServerId && ToolName == other.ToolName;
+}
 
 /// <summary>
 /// A run's MCP catalogue, rebuilt from its claim-time snapshot (<c>runs.mcp_tools</c> and
@@ -30,10 +43,17 @@ internal sealed record McpRunCatalog(IReadOnlyList<HarnessToolDefinition> Tools,
         Guid owner, Guid conversation, Guid? runId, CancellationToken token)
     {
         var (toolsJson, instructionsJson) = await ReadSnapshotAsync(connection, transaction, owner, conversation, runId, token);
-        if (toolsJson is null) return Empty;
-        var entries = JsonSerializer.Deserialize<SnapshotEntry[]>(toolsJson) ?? [];
+        return toolsJson is null ? Empty : await BuildAsync(connection, transaction, Entries(toolsJson), instructionsJson, token);
+    }
+
+    internal static McpSnapshotTool[] Entries(string toolsJson) => JsonSerializer.Deserialize<McpSnapshotTool[]>(toolsJson) ?? [];
+
+    /// <summary>The catalogue of a snapshot: one a run has, or one it is about to take.</summary>
+    internal static async Task<McpRunCatalog> BuildAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction,
+        IReadOnlyCollection<McpSnapshotTool> entries, string? instructionsJson, CancellationToken token)
+    {
         var instructions = Frame(instructionsJson);
-        if (entries.Length == 0) return instructions is null ? Empty : new([], instructions);
+        if (entries.Count == 0) return instructions is null ? Empty : new([], instructions);
         await using var command = new NpgsqlCommand("""
             SELECT d.server_id, s.name, d.tool_name, d.definition_sha256, d.harness_name, d.description, d.input_schema::text
             FROM unnest(@servers, @tools, @shas) WITH ORDINALITY AS wanted(server_id, tool_name, sha, position)
@@ -45,7 +65,7 @@ internal sealed record McpRunCatalog(IReadOnlyList<HarnessToolDefinition> Tools,
         command.Parameters.AddWithValue("servers", entries.Select(entry => entry.ServerId).ToArray());
         command.Parameters.AddWithValue("tools", entries.Select(entry => entry.ToolName).ToArray());
         command.Parameters.AddWithValue("shas", entries.Select(entry => entry.DefinitionSha256).ToArray());
-        var tools = new List<HarnessToolDefinition>(entries.Length);
+        var tools = new List<HarnessToolDefinition>(entries.Count);
         await using (var reader = await command.ExecuteReaderAsync(token))
             while (await reader.ReadAsync(token))
                 // Here and not when a definition is pinned: a pinned one never changes, and older ones need it too.
@@ -102,12 +122,6 @@ internal sealed record McpRunCatalog(IReadOnlyList<HarnessToolDefinition> Tools,
         .Replace("</mcp_server", "<\\/mcp_server", StringComparison.OrdinalIgnoreCase)
         .Replace(FrameClose, "[/MCP server instructions (quoted)]", StringComparison.OrdinalIgnoreCase);
 
-    private sealed record SnapshotEntry(
-        [property: System.Text.Json.Serialization.JsonPropertyName("server_id")] Guid ServerId,
-        [property: System.Text.Json.Serialization.JsonPropertyName("tool_name")] string ToolName,
-        [property: System.Text.Json.Serialization.JsonPropertyName("harness_name")] string HarnessName,
-        [property: System.Text.Json.Serialization.JsonPropertyName("definition_sha256")] string DefinitionSha256);
-
     private sealed record InstructionsEntry(
         [property: System.Text.Json.Serialization.JsonPropertyName("server_id")] Guid ServerId,
         [property: System.Text.Json.Serialization.JsonPropertyName("name")] string Name,
@@ -132,7 +146,9 @@ internal sealed class McpSelectionStore(McpStore store)
         IReadOnlyList<ToolView> Tools, int EnabledToolCount, int TokenEstimate, McpServerFeatures? Capabilities, bool OfferPrompts,
         bool PerAccount = false, bool OwnCredential = false, string? OwnCredentialKind = null, bool OwnListingStale = false);
 
-    internal sealed record View(Guid ConversationId, Guid? InheritedFrom, bool ReadOnly, bool Locked,
+    /// <param name="ReachesRunningAgent">A tool switched on now reaches the conversation's running agent at its next model step
+    /// (docs/mcp.md#changes-during-a-run); otherwise it comes with the next turn.</param>
+    internal sealed record View(Guid ConversationId, Guid? InheritedFrom, bool ReadOnly, bool ReachesRunningAgent,
         IReadOnlyList<ServerView> Servers, int EnabledToolCount, int TokenEstimate);
 
     // Bounded so every native catalogue (Claude Code: 1000 tools) stays within its limit.
@@ -168,7 +184,7 @@ internal sealed class McpSelectionStore(McpStore store)
     private static async Task<View?> ReadAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid owner,
         Guid conversationId, Func<McpServerRow, bool, (string Status, string? Error)> status, CancellationToken token)
     {
-        if (await ResolveAsync(connection, transaction, owner, conversationId, lockRow: false, token) is not { } target) return null;
+        if (await ResolveAsync(connection, transaction, owner, conversationId, lockRow: false, token) is not { } effective) return null;
         var servers = (await McpStore.ListServersAsync(connection, transaction, token)).ToList();
         var ownCredentials = servers.Any(server => server.Config.PerAccount)
             ? await McpStore.ListAccountCredentialsAsync(connection, transaction, owner, token) : null;
@@ -179,7 +195,7 @@ internal sealed class McpSelectionStore(McpStore store)
             SELECT server_id, tool_name, enabled FROM mcp_conversation_tools WHERE conversation_id=@conversation;
             """, connection, transaction))
         {
-            command.Parameters.AddWithValue("conversation", target.Effective);
+            command.Parameters.AddWithValue("conversation", effective);
             await using var reader = await command.ExecuteReaderAsync(token);
             while (await reader.ReadAsync(token)) selectedServers[reader.GetGuid(0)] = reader.GetBoolean(1);
             await reader.NextResultAsync(token);
@@ -242,39 +258,41 @@ internal sealed class McpSelectionStore(McpStore store)
                 !server.Config.PerAccount ? null : server.Config.AuthKind == McpAuthKinds.OAuth ? "sign_in" : "credential",
                 own is not null && server.Config.Enabled && (own.ListedAt is null || server.LastCheckedAt > own.ListedAt)));
         }
-        return new(conversationId, target.Effective == conversationId ? null : target.Effective,
-            target.Effective != conversationId, target.Busy, views, views.Sum(view => view.EnabledToolCount),
+        return new(conversationId, effective == conversationId ? null : effective,
+            effective != conversationId, await ReachesRunningAgentAsync(connection, transaction, owner, effective, token), views, views.Sum(view => view.EnabledToolCount),
             views.Sum(view => view.TokenEstimate));
     }
 
-    private sealed record Target(Guid Effective, bool Busy);
-
-    // The conversation whose rows apply (a subagent child's parent) and whether the selection is
-    // locked by queued or running work there or in its children (whose runs snapshot it).
-    private static async Task<Target?> ResolveAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid owner,
+    // The conversation whose rows apply (a subagent child's parent). The lock orders saves; it lets the messages of a
+    // running turn refer to the conversation meanwhile.
+    private static async Task<Guid?> ResolveAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid owner,
         Guid conversationId, bool lockRow, CancellationToken token)
     {
         await using var command = new NpgsqlCommand($"""
             SELECT harness_mcp_selection_conversation(c.id) FROM conversations c
-            WHERE c.id=@conversation AND c.owner_user_id=@owner{(lockRow ? " FOR UPDATE" : "")}
+            WHERE c.id=@conversation AND c.owner_user_id=@owner{(lockRow ? " FOR NO KEY UPDATE" : "")}
             """, connection, transaction);
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("owner", owner);
-        if (await command.ExecuteScalarAsync(token) is not Guid effective) return null;
-        await using var busy = new NpgsqlCommand("""
-            SELECT EXISTS(SELECT 1 FROM runs WHERE owner_user_id=@owner AND status IN ('queued','running')
-                AND (conversation_id=@effective OR conversation_id IN (
-                    SELECT conversation_id FROM team_members WHERE parent_conversation_id=@effective)))
+        return await command.ExecuteScalarAsync(token) as Guid?;
+    }
+
+    // The loop of an HTTP provider's run takes a new tool in at its next step; a native agent's tools are fixed for its turn.
+    private static async Task<bool> ReachesRunningAgentAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid owner,
+        Guid conversationId, CancellationToken token)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT provider_type FROM runs WHERE owner_user_id=@owner AND conversation_id=@conversation AND status='running' LIMIT 1
             """, connection, transaction);
-        busy.Parameters.AddWithValue("owner", owner);
-        busy.Parameters.AddWithValue("effective", effective);
-        return new(effective, (bool)(await busy.ExecuteScalarAsync(token))!);
+        command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        return await command.ExecuteScalarAsync(token) is string provider && !ProviderScope.IsNative(provider);
     }
 
     /// <summary>
-    /// Applies a partial selection change. Like model selection it is refused while the conversation
-    /// (or a subagent child using its selection) has queued or running work, so a run's snapshot never
-    /// races a change; a subagent child's own selection is read-only.
+    /// Applies a partial selection change, also while the conversation works (docs/mcp.md#changes-during-a-run): a run keeps
+    /// the snapshot it has, refuses a switched-off tool when it is called (<see cref="McpToolExecutor"/>) and learns of the
+    /// change by the selection's revision (<see cref="McpRunSelection"/>). A subagent child's own selection is read-only.
     /// </summary>
     internal async Task<View?> UpdateAsync(Guid owner, Guid conversationId, IReadOnlyList<ServerChange> changes,
         Func<McpServerRow, bool, (string Status, string? Error)> status, CancellationToken token)
@@ -282,14 +300,18 @@ internal sealed class McpSelectionStore(McpStore store)
         await using var ownerDb = await store.BeginAsync(owner, token);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
-        if (await ResolveAsync(connection, transaction, owner, conversationId, lockRow: true, token) is not { } target) return null;
-        if (target.Effective != conversationId)
+        if (await ResolveAsync(connection, transaction, owner, conversationId, lockRow: true, token) is not { } effective) return null;
+        if (effective != conversationId)
             throw new McpException("inherited_selection",
                 "A subagent uses its parent conversation's MCP selection; change it in the parent conversation.");
-        if (target.Busy)
-            throw new McpException("conversation_busy",
-                "Conversation has queued or running work. Change its MCP tools after the current work finishes.");
         var before = await CountEnabledAsync(connection, transaction, conversationId, token);
+        // One revision for the whole save, under the conversation's lock.
+        long revision;
+        await using (var next = new NpgsqlCommand("SELECT harness_mcp_selection_revision(@conversation) + 1", connection, transaction))
+        {
+            next.Parameters.AddWithValue("conversation", conversationId);
+            revision = (long)(await next.ExecuteScalarAsync(token))!;
+        }
         foreach (var change in changes)
         {
             // Switching off always works; nothing new can reference a server that is off or removed (spec 9.4).
@@ -306,11 +328,13 @@ internal sealed class McpSelectionStore(McpStore store)
                 }
             }
             await using (var upsert = new NpgsqlCommand("""
-                INSERT INTO mcp_conversation_servers(conversation_id, owner_user_id, server_id, enabled)
-                VALUES(@conversation, @owner, @server, COALESCE(@enabled, false))
-                ON CONFLICT (conversation_id, server_id) DO UPDATE SET enabled=COALESCE(@enabled, mcp_conversation_servers.enabled)
+                INSERT INTO mcp_conversation_servers(conversation_id, owner_user_id, server_id, enabled, revision, changed_at)
+                VALUES(@conversation, @owner, @server, COALESCE(@enabled, false), @revision, clock_timestamp())
+                ON CONFLICT (conversation_id, server_id) DO UPDATE SET enabled=COALESCE(@enabled, mcp_conversation_servers.enabled),
+                    revision=EXCLUDED.revision, changed_at=EXCLUDED.changed_at
                 """, connection, transaction))
             {
+                upsert.Parameters.AddWithValue("revision", revision);
                 upsert.Parameters.AddWithValue("conversation", conversationId);
                 upsert.Parameters.AddWithValue("owner", owner);
                 upsert.Parameters.AddWithValue("server", change.ServerId);

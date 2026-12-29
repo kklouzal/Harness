@@ -134,7 +134,7 @@ public sealed partial class CronJobStorePostgreSqlTests
             var executor = McpTestServices.Executor(mcp, connections);
             var request = new McpToolExecutor.Request(owner.Id, job.ConversationId, with.Run, Guid.NewGuid(), "/nonexistent",
                 new(server.Id, "cronown", "echo", new string('a', 64)), """{"text":"x"}""", false, false);
-            await executor.ExecuteAsync(request, await executor.TargetAsync(owner.Id, request.Binding, token), token);
+            await executor.ExecuteAsync(request, await executor.TargetAsync(owner.Id, request.ConversationId, request.Binding, token), token);
             var carried = new List<string>();
             while (reference.RequestHeaders.TryDequeue(out var headers)) carried.Add(headers.Authorization.ToString());
             Assert.NotEmpty(carried);

@@ -269,7 +269,7 @@ public sealed class McpPerAccountPostgreSqlTests
         var executor = factory.Services.GetRequiredService<McpToolExecutor>();
         var request = new McpToolExecutor.Request(carol.Id, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "/nonexistent",
             new(id, "tickets", "echo", new string('a', 64)), """{"text":"x"}""", false, false);
-        var receipt = (await executor.ExecuteAsync(request, await executor.TargetAsync(carol.Id, request.Binding, Token), Token)).Content;
+        var receipt = (await executor.ExecuteAsync(request, await executor.SwitchedOnTargetAsync(carol.Id, request.Binding, Token), Token)).Content;
         Assert.Contains("needs your own credential", receipt, StringComparison.Ordinal);
         Assert.Empty(Received(reference));
 

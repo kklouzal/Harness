@@ -39,7 +39,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         return (store, connections, (await store.GetConfigAsync(row.Config.Id, TestContext.Current.CancellationToken))!);
     }
 
-    // Selection rows written directly: the fixture's run is already queued, which locks the API.
+    // Selection rows written directly, as a save wrote them before schema 63 (no revision).
     private static async Task EnableAsync(Fixture fixture, Guid serverId, params string[] tools)
     {
         await using var connection = new NpgsqlConnection(fixture.ConnectionString);
@@ -80,11 +80,11 @@ public sealed partial class RunWorkerPostgreSqlTests
             {
                 var (store, connections, server) = await McpServerAsync(fixture, reference, callTimeoutSeconds: 1);
                 var selections = new McpSelectionStore(store);
-                // Queued work locks the selection, like model selection.
-                Assert.Equal("conversation_busy", (await Assert.ThrowsAsync<McpException>(() => selections.UpdateAsync(fixture.UserId,
-                    fixture.ConversationId, [new(server.Id, true, [new("echo", true)])], (_, _) => (McpStatus.Unknown, null),
-                    TestContext.Current.CancellationToken))).Code);
-                await EnableAsync(fixture, server.Id, "echo", "slow");
+                // Queued work does not lock the selection: its run takes the snapshot at its claim, and a running one takes a change in
+                // as docs/mcp.md#changes-during-a-run says (RunWorkerMcpChangeCases).
+                Assert.NotNull(await selections.UpdateAsync(fixture.UserId, fixture.ConversationId,
+                    [new(server.Id, true, [new("echo", true), new("slow", true)])], (_, _) => (McpStatus.Unknown, null),
+                    TestContext.Current.CancellationToken));
 
                 var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
                 Assert.Equal(fixture.RunId, claim.Id);
@@ -125,7 +125,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.StartsWith("[MCP server 'ref'; third-party description]", advertised[0].GetProperty("description").GetString());
                 Assert.Contains(MessagesText(requests[0]), text => text.Contains("[MCP server instructions", StringComparison.Ordinal)
                     && text.Contains("<mcp_server name=\"ref\">\nPrefer echo.", StringComparison.Ordinal));
-                // Both requests carry the identical catalogue: the snapshot is fixed for the run.
+                // Both requests carry the identical catalogue: the run's snapshot.
                 Assert.Equal(requests[0].GetProperty("tools").GetRawText(), requests[1].GetProperty("tools").GetRawText());
 
                 var receipts = await ReadReceiptsAsync(fixture);

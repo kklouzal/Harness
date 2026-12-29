@@ -2,16 +2,16 @@ using System.Text;
 using Npgsql;
 
 /// <summary>What a note on a tool result reports.</summary>
-internal enum ToolResultNoteKind { MemoryPressure, CpuPressure, MemoryAndCpuPressure, LeadReminder }
+internal enum ToolResultNoteKind { MemoryPressure, CpuPressure, MemoryAndCpuPressure, LeadReminder, McpTools }
 
 /// <summary>
 /// A note Harness adds to a tool result it sends to the model: a pressure reading of the execution container
-/// (<see cref="ExecutionPressureNotice"/>) or a lead's reminder (<see cref="CodingLeadReminder"/>). It is no part of the
-/// stored result. It is recorded before the request that first carries it, and every later request renders the same bytes at
+/// (<see cref="ExecutionPressureNotice"/>), a lead's reminder (<see cref="CodingLeadReminder"/>) or a change of the
+/// conversation's MCP tools (<see cref="McpToolNotice"/>). It is no part of the stored result. It is recorded before the request that first carries it, and every later request renders the same bytes at
 /// the same result, so each request starts with exactly what the one before it sent and a provider's cached prefix stays
 /// valid. A note is a frame (<see cref="RuntimeStatusFrames"/>) whose anchor is a tool execution: it belongs to the
 /// retained-skill window, ends with it (a compaction, another provider or effort), and does not render on a summarized pair.
-/// The two sources bound how many a run can add.
+/// The first two sources bound how many a run can add; the third adds one for each change the user makes.
 /// </summary>
 internal static class ToolResultNotes
 {
@@ -51,8 +51,12 @@ internal static class ToolResultNotes
         if (content.StartsWith(HarnessTranscript.SummaryResultPrefix, StringComparison.Ordinal)
             || Encoding.UTF8.GetByteCount(content) > maximumBytes - Encoding.UTF8.GetByteCount(note) - 128)
             return content;
-        var noted = ToolCallNormalizer.WithNote(content, note,
-            kind == ToolResultNoteKind.LeadReminder ? CodingLead.ReminderKey : ExecutionPressureNotice.NoteKey);
+        var noted = ToolCallNormalizer.WithNote(content, note, kind switch
+        {
+            ToolResultNoteKind.LeadReminder => CodingLead.ReminderKey,
+            ToolResultNoteKind.McpTools => McpToolNotice.NoteKey,
+            _ => ExecutionPressureNotice.NoteKey
+        });
         return Encoding.UTF8.GetByteCount(noted) <= maximumBytes ? noted : content;
     }
 

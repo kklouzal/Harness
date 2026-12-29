@@ -794,6 +794,9 @@ internal sealed class RunWorker(
                 -- The run's MCP catalogue (docs/mcp.md#run-snapshot); a recovered or resumed run keeps its own.
                 mcp_tools = COALESCE(r.mcp_tools, harness_mcp_run_tools(r.owner_user_id, r.conversation_id)),
                 mcp_instructions = COALESCE(r.mcp_instructions, harness_mcp_run_instructions(r.owner_user_id, r.conversation_id)),
+                -- The selection's revision that snapshot has, of the same statement: a later save has a higher one.
+                mcp_selection_revision = CASE WHEN r.mcp_tools IS NULL THEN harness_mcp_selection_revision(r.conversation_id)
+                    ELSE COALESCE(r.mcp_selection_revision, 0) END,
                 -- Its multi-user channel prompt block (MultiUserChannel), kept the same way.
                 multi_user_channel = COALESCE(r.multi_user_channel, harness_multi_user_conversation(r.owner_user_id, r.conversation_id)),
                 -- Its default node and scope (companion specification 17.2). A null scope means not yet
@@ -988,7 +991,11 @@ internal sealed class RunWorker(
         }
         // Desktop ownership, interactive device sessions and the origin shown on the device: this run's alone.
         await using var nodeSession = nodeTools?.OpenRun(claim);
-        // The run's MCP tools are fixed at claim (runs.mcp_tools); selection changes apply from the next run.
+        // The run's MCP tools are its snapshot (runs.mcp_tools). The deferred loop below can take in a change of the selection
+        // at a step (docs/mcp.md#changes-during-a-run). A native agent's tools are fixed for the run, and a subagent waits for its
+        // next run, so that one change does not make every prompt of a team be read again.
+        var mcpSelection = mcpTools is null || claim.IsSubagent || (providerCapabilities & ProviderCapabilities.InlineToolExecution) != 0
+            ? null : new McpRunSelection(connectionString, claim);
         McpRunCatalog mcpCatalog;
         await using (var mcpScope = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken))
             mcpCatalog = await McpRunCatalog.LoadAsync(mcpScope.Connection, mcpScope.Transaction, claim.OwnerUserId, claim.ConversationId, claim.Id,
@@ -1002,11 +1009,11 @@ internal sealed class RunWorker(
                 SshStore.HasEnabledHostsAsync(connection, transaction, claim.OwnerUserId, token),
             claim.DisabledTools, connectionString,
             assistantAttachments?.GeneratesAudio == true ? AudioGenerationAvailability.ConfiguredAsync : null,
-            claim.MemberDelegates, ebay is null ? null : EbaySettingsStore.ConfiguredAsync);
+            claim.MemberDelegates, ebay is null ? null : EbaySettingsStore.ConfiguredAsync, mcpSelection);
         await toolCatalog.RefreshAsync(cancellationToken);
         var dynamicCatalog = claim.IsSubagent || cloakTools is not null || coding is not null || languageTools is not null
             || nodeTools is not null || ssh is not null || assistantAttachments?.GeneratesAudio == true || ebay is not null
-            || claim.DisabledTools.Count > 0 || mcpCatalog.Tools.Count > 0;
+            || claim.DisabledTools.Count > 0 || mcpCatalog.Tools.Count > 0 || mcpSelection is not null;
         if (providerPromptMetrics is not null && dynamicCatalog)
             providerPromptMetrics = new ConversationPromptMetrics(providerPromptMetrics, () => toolCatalog.Tools);
         if (providerRuntimeSystemMessage is not null && dynamicCatalog)
@@ -1282,6 +1289,53 @@ internal sealed class RunWorker(
         var leadReminder = context.Lead ? new CodingLeadReminder(connectionString, claim, toolSequence) : null;
         // The latest tool result of a completed group whose next request has not been sent: the one that can still get a note.
         Guid? noteReceipt = null;
+        // What the user switched among the MCP tools and the agent was not told yet.
+        var mcpNotice = new McpToolNotice();
+        // The selection whose new tools had no room, and the compaction then in place: they are tried again with another one.
+        (long Revision, Guid? Compaction)? mcpWithoutRoom = null;
+
+        // The user changed the MCP selection during this run (docs/mcp.md#changes-during-a-run). Only a tool that was switched on
+        // changes the prompt, once, with the server instructions; the step's own admission then counts and compacts as ever.
+        async Task ApplyMcpChangeAsync(McpRunSelection selection, long revision)
+        {
+            if (mcpWithoutRoom == (revision, context.Compaction?.Id)
+                || await selection.ReadAsync(cancellationToken) is not { } change) return;
+            if (change.Added.Length > 0)
+            {
+                var earlier = toolCatalog.Mcp;
+                var wanted = await selection.CatalogAsync(change, cancellationToken);
+                toolCatalog.UseMcp(wanted);
+                var rebuilt = messages.ToList();
+                rebuilt[0] = HarnessMessage.Instruction(HarnessTranscript.WithCompactionAwareness(context.SystemPrompt(wanted.Instructions)));
+                if (await OrPauseAsync(CountWithRoomAsync(rebuilt)) is { } counted && await selection.AdoptAsync(change, cancellationToken))
+                {
+                    messages = rebuilt;
+                    preparedMaxCompletionTokens = null;
+                    bounds.Record(messages, counted);
+                    mcpWithoutRoom = null;
+                    mcpNotice.Switched([.. change.Added, .. change.BackOn], change.SwitchedOff);
+                    deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
+                    return;
+                }
+                toolCatalog.UseMcp(earlier);
+                mcpWithoutRoom = (change.Revision, context.Compaction?.Id);
+            }
+            if (!await selection.KeepAsync(change, cancellationToken)) return;
+            mcpNotice.Switched(change.BackOn, change.SwitchedOff);
+            mcpNotice.NoRoomFor(change.Added);
+        }
+
+        // The size of a prompt that leaves the reply its reserve, else null.
+        async Task<int?> CountWithRoomAsync(List<HarnessMessage> candidate)
+        {
+            if (HarnessTranscript.MeasureUtf8(candidate, replayPolicy) > HarnessProviderLimits.MaxConversationContextContentBytes) return null;
+            await PrepareReasoningAsync(candidate, cancellationToken);
+            var tokens = ProviderResultContract.ValidatePromptTokenCount(await promptMetrics.CountPromptTokensAsync(provider, candidate,
+                HarnessToolChoice.Auto, toolCatalog.Tools, new HarnessPromptMeasurementOptions(claim.ProviderReasoningEffort), cancellationToken));
+            var reserved = (await runtimeSettingsAccessor!.GetAsync(cancellationToken)).ReservedCompletionTokens;
+            return ConversationCompactionMaintenance.HasResponseHeadroom(tokens,
+                await ReadContextMaximumAsync(promptMetrics, provider, cancellationToken), reserved) ? tokens : null;
+        }
 
         // At most one note, decided once per group for the request that first carries it. It then stays in messages, recorded
         // (ToolResultNotes), so a retry and every later request repeat the same bytes. counted: the reply's allowance of a prompt
@@ -1289,6 +1343,11 @@ internal sealed class RunWorker(
         // room for a note and is counted afterwards. Returns the note that was added, if any.
         async Task<NotedToolResult?> AddToolResultNoteAsync(Guid receipt, int? counted)
         {
+            if (mcpNotice.Note is { } change && await TryAddAsync(ToolResultNoteKind.McpTools, change) is { } besideChange)
+            {
+                mcpNotice.Delivered();
+                return besideChange;
+            }
             var sent = ToolResultNotes.SentBy(claim.Id, context.Frames);
             if (await pressureNotices.ReadAsync(sent, cancellationToken) is { } pressure
                 && await TryAddAsync(pressure.Kind, pressure.Text, () => pressureNotices.IsCurrent(pressure)) is { } besidePressure)
@@ -1342,6 +1401,10 @@ internal sealed class RunWorker(
                 stepLimitNoticeSent = true;
                 deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
             }
+            // Not for a call that is repeated, which sends the same request, and not for the last one, which may call no tool.
+            if (mcpSelection is not null && toolCatalog.NewMcpRevision is { } newMcpRevision && final is null
+                && transientRetries == 0 && retrySeed is null && pendingPartial is null)
+                await ApplyMcpChangeAsync(mcpSelection, newMcpRevision);
             const HarnessToolChoice toolChoice = HarnessToolChoice.Auto;
             int maxCompletionTokens;
             if (preparedMaxCompletionTokens is int prepared)
@@ -3608,7 +3671,7 @@ internal sealed class RunWorker(
             McpStore.CallTarget? mcpTarget = null;
             if (call.Mcp is { } mcpBinding)
                 mcpTarget = await (context.Mcp ?? throw new InvalidOperationException(
-                    "MCP tools are unavailable for this run; nothing was sent.")).TargetAsync(context.Claim.OwnerUserId, mcpBinding, cancellationToken);
+                    "MCP tools are unavailable for this run; nothing was sent.")).TargetAsync(context.Claim.OwnerUserId, context.Claim.ConversationId, mcpBinding, cancellationToken);
 
             // Where a node-capable call runs, resolved once before policies, which depend on it. A node
             // failure is a normal failed result the model can act on, and the run continues (17.4).
@@ -5509,6 +5572,7 @@ internal sealed class RunWorker(
             var team = await statusSink.ReadTeamAsync(cancellationToken);
             if (team is not null) status = RuntimeContextStatusService.WithTeam(status, team.Lines);
             if (statusSink.ScheduleLine is { } schedule) status = RuntimeContextStatusService.WithTeam(status, schedule);
+            if (statusSink.McpLine is { } mcpChange) status = RuntimeContextStatusService.WithTeam(status, mcpChange);
             if (!RuntimeStatusFrames.TryProject(
                     messages, status, useSystemRole, statusSink.AnchorMessageId, out var projected, replayPolicy)) return false;
             var projectedTokens = counted is null ? (int?)null : await CountPromptAsync(projected);
@@ -5997,6 +6061,7 @@ internal sealed class RunWorker(
             claim.Id, cancellationToken);
         var voiceChannel = await VoiceChannel.LoadAsync(connection, ownerDb.Transaction, claim.OwnerUserId, claim.ConversationId,
             claim.IsSubagent, cancellationToken, claim.Id);
+        var mcpChange = await McpRunSelection.SinceLastRunAsync(connection, ownerDb.Transaction, claim, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection, ownerDb.Transaction);
         command.Parameters.AddWithValue("run_id", claim.Id);
         command.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
@@ -6011,8 +6076,8 @@ internal sealed class RunWorker(
 
         var agentId = reader.GetGuid(0);
         var agentSystemPrompt = reader.GetString(1);
-        var systemPrompt = CodingOverlay.EffectiveSystemPrompt(agentSystemPrompt, claim.IsSubagent, codingOverlay, mcpInstructions,
-            multiUserChannel, claim.MemberDelegates, voiceChannel);
+        string SystemPrompt(string? instructions) => CodingOverlay.EffectiveSystemPrompt(agentSystemPrompt, claim.IsSubagent, codingOverlay,
+            instructions, multiUserChannel, claim.MemberDelegates, voiceChannel);
         var providerContinuationId = reader.IsDBNull(2)
             ? null
             : reader.GetString(2);
@@ -6064,7 +6129,7 @@ internal sealed class RunWorker(
         return new RunContext(
             agentId,
             RuntimeStatusFrames.Project(HarnessTranscript.CreateConversation(
-                systemPrompt, compaction,
+                SystemPrompt(mcpInstructions), compaction,
                 projected.Messages, projected.Tools, maximumContentBytes: maximumContentBytes, replayPolicy: replayPolicy),
                 statusFrames),
             durableMessages
@@ -6076,7 +6141,8 @@ internal sealed class RunWorker(
             compaction, projected.Messages, projected.Tools, replayPolicy, scopeId,
             statusWindow, statusAnchor, statusFrames.Any(frame =>
                 frame.AnchorMessageId == statusAnchor && frame.Kind == RuntimeFrameKind.Status), statusFrames,
-            agentSystemPrompt, omitNext, multiUserChannel, codingOverlay is { Lead: true }, codingOverlay is { Ledger: true });
+            agentSystemPrompt, SystemPrompt, omitNext, multiUserChannel, codingOverlay is { Lead: true }, codingOverlay is { Ledger: true },
+            mcpChange);
     }
 
     // Root project instructions are decided once per run and context window, before
@@ -7494,6 +7560,8 @@ internal sealed class RunWorker(
         IReadOnlyList<RuntimeStatusFrame> Frames,
         // The agent's own prompt (agents.system_prompt) the system instruction was built from.
         string AgentSystemPrompt,
+        // That system instruction for given MCP server instructions, the one part of it that can change during the run.
+        Func<string?, string> SystemPrompt,
         // CompactedHistoryPayload.OmitSql for this scope as of this load: the next load's form.
         bool OmitCompactedPayloads = false,
         // The run's multi-user channel decision (MultiUserChannel.LoadAsync), made once at claim.
@@ -7501,7 +7569,9 @@ internal sealed class RunWorker(
         // The run is a coding conversation's main agent (CodingLead).
         bool Lead = false,
         // That lead keeps a task ledger (TaskLedger).
-        bool Ledger = false)
+        bool Ledger = false,
+        // What the user switched among the MCP tools since the last run (McpRunSelection.SinceLastRunAsync).
+        string? McpChange = null)
     {
         // The team lines (SubagentStore.TeamStatusAsync) join the status when it is first created for the run.
         internal RuntimeStatusSink StatusSink(string connectionString, RunClaim claim) =>
@@ -7510,7 +7580,7 @@ internal sealed class RunWorker(
                 token => SubagentStore.TeamStatusAsync(connectionString, claim, Lead, Ledger, token),
                 (team, token) => SubagentStore.RecordDigestAsync(connectionString, claim, team, token), MultiUserChannel,
                 claim.CronDeadline is { } deadline && claim.CronMaxRunSeconds is { } seconds
-                    ? ScheduledRunTimeLimit.StatusLine(deadline, seconds, InstanceTimeZone.Current) : null);
+                    ? ScheduledRunTimeLimit.StatusLine(deadline, seconds, InstanceTimeZone.Current) : null, McpChange);
     }
     internal sealed record PreparedPrompt(
         List<HarnessMessage> Messages,

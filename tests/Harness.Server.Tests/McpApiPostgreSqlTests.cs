@@ -338,24 +338,28 @@ public sealed class McpApiPostgreSqlTests
             Assert.Equal("mcp", switched.GetProperty("command").GetString());
             Assert.Equal((true, true, true), Enabled(await SelectionAsync(existing.Id)));
 
-            // Queued work locks the selection for the API and /mcp alike.
+            // A running agent does not lock the selection, for the API and /mcp alike, and both say when a new tool reaches it.
+            Assert.Equal("next_turn", (await SelectionAsync(existing.Id)).GetProperty("newToolsAt").GetString());
             await using (var connection = new NpgsqlConnection(connectionString))
             {
                 await connection.OpenAsync();
                 await using var queue = new NpgsqlCommand(
-                    "INSERT INTO runs(id, owner_user_id, conversation_id, status) VALUES(gen_random_uuid(), @owner, @conversation, 'queued')", connection);
+                    "INSERT INTO runs(id, owner_user_id, conversation_id, status, started_at) VALUES(gen_random_uuid(), @owner, @conversation, 'running', clock_timestamp())", connection);
                 queue.Parameters.AddWithValue("owner", owner.Id);
                 queue.Parameters.AddWithValue("conversation", existing.Id);
                 await queue.ExecuteNonQueryAsync();
             }
-            McpWireContract.Conflict(await JsonAsync(await client.PutAsJsonAsync($"/api/conversations/{existing.Id}/mcp", new
+            var during = await JsonAsync(await client.PutAsJsonAsync($"/api/conversations/{existing.Id}/mcp", new
             {
                 servers = new[] { new { serverId = id, enabled = false } }
-            }), HttpStatusCode.Conflict));
-            var refused = await JsonAsync(await client.PostAsJsonAsync($"/api/conversations/{existing.Id}/commands",
-                new { name = "mcp", arguments = "off ref", requestId = Guid.NewGuid().ToString() }), HttpStatusCode.OK);
-            Assert.Equal("mcp_conversation_busy", refused.GetProperty("disposition").GetString());
-            Assert.Equal((true, true, true), Enabled(await SelectionAsync(existing.Id)));
+            }), HttpStatusCode.OK);
+            McpWireContract.Selection(during);
+            Assert.Equal("next_step", during.GetProperty("newToolsAt").GetString());
+            async Task<string> CommandAsync(string arguments) => (await JsonAsync(await client.PostAsJsonAsync($"/api/conversations/{existing.Id}/commands",
+                new { name = "mcp", arguments, requestId = Guid.NewGuid().ToString() }), HttpStatusCode.OK)).GetProperty("message").GetString()!;
+            Assert.Contains("the running agent gets it at its next step", await CommandAsync("on ref"), StringComparison.Ordinal);
+            Assert.Contains("calls are refused from now on", await CommandAsync("tool ref other off"), StringComparison.Ordinal);
+            Assert.Equal((true, true, false), Enabled(await SelectionAsync(existing.Id)));
         }
         finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
     }

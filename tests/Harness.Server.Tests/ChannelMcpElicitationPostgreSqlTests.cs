@@ -366,7 +366,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     var executor = McpTestServices.Executor(mcp, connections);
                     var request = new McpToolExecutor.Request(fixture.OwnerId, fixture.ConversationId, with.Run, Guid.NewGuid(), "/nonexistent",
                         new(server.Id, "chanown", "echo", new string('a', 64)), """{"text":"x"}""", false, false);
-                    await executor.ExecuteAsync(request, await executor.TargetAsync(fixture.OwnerId, request.Binding, token), token);
+                    await executor.ExecuteAsync(request, await executor.TargetAsync(fixture.OwnerId, request.ConversationId, request.Binding, token), token);
                     var carried = new List<string>();
                     while (reference.RequestHeaders.TryDequeue(out var headers)) carried.Add(headers.Authorization.ToString());
                     Assert.NotEmpty(carried);
