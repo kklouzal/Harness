@@ -20,7 +20,7 @@ import tls from 'node:tls';
 import { fileURLToPath } from 'node:url';
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const image = process.env.HARNESS_TEST_NGINX_IMAGE || 'nginx:1.31.8-alpine';
+const image = process.env.HARNESS_TEST_NGINX_IMAGE || 'nginx:1.31.11-alpine';
 const hostname = 'harness-companion.example.test';
 const companionKey = 'Ck_' + 'abcdefghijklmnopqrstuvwxyz0123456789ABCDEF';
 const deviceId = '2f1cf9b8-1d15-4ef1-b5bb-4d1f6e1a3a1c';

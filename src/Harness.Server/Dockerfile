@@ -1,4 +1,4 @@
-FROM mcr.microsoft.com/dotnet/sdk:10.0.403 AS build
+FROM mcr.microsoft.com/dotnet/sdk:10.0.405 AS build
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
 WORKDIR /src
 RUN apt-get -o APT::Update::Error-Mode=any update \
@@ -32,9 +32,9 @@ RUN --mount=type=cache,id=harness-bash-parser-archives,target=/var/cache/harness
     && harness-record-container-packages apt \
     && rm -rf /var/lib/apt/lists/*
 
-FROM node:24.22.1-bookworm-slim AS cloak-adapter
+FROM node:24.24.0-bookworm-slim AS cloak-adapter
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
-ARG NPM_VERSION=12.2.1
+ARG NPM_VERSION=12.2.3
 WORKDIR /cloak
 RUN apt-get -o APT::Update::Error-Mode=any update \
     && apt-get upgrade -y --with-new-pkgs \
@@ -75,7 +75,7 @@ RUN find node_modules/onnxruntime-node/bin -mindepth 3 -maxdepth 3 -type d ! -pa
     && find node_modules/onnxruntime-node/bin -mindepth 2 -maxdepth 2 -type d ! -name linux -exec rm -rf {} + \
     && node voice-turn-selftest.mjs
 
-FROM node:24.22.1-bookworm-slim AS cloak-supervisor
+FROM node:24.24.0-bookworm-slim AS cloak-supervisor
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
 RUN apt-get -o APT::Update::Error-Mode=any update \
     && apt-get upgrade -y --with-new-pkgs \
@@ -86,9 +86,9 @@ COPY src/Harness.CloakAdapter/supervisor.c /tmp/harness-cloak-supervisor.c
 RUN gcc -O2 -Wall -Wextra -Werror -static -s \
     -o /usr/local/bin/harness-cloak-supervisor /tmp/harness-cloak-supervisor.c
 
-FROM node:24.22.1-bookworm-slim AS browser-tools
+FROM node:24.24.0-bookworm-slim AS browser-tools
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
-ARG NPM_VERSION=12.2.1
+ARG NPM_VERSION=12.2.3
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/harness-browser/browsers
 WORKDIR /opt/harness-browser
 RUN apt-get -o APT::Update::Error-Mode=any update \
@@ -106,7 +106,7 @@ RUN npm ci --ignore-scripts --omit=dev \
     && harness-record-container-packages apt \
     && rm -rf /var/lib/apt/lists/*
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS codex
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.16 AS codex
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
 ARG CODEX_VERSION=0.164.0
 ARG CODEX_ARCHIVE_BYTES=114979035
@@ -157,7 +157,7 @@ RUN apt-get -o APT::Update::Error-Mode=any update \
     && harness-record-container-packages apt \
     && rm -rf /var/lib/apt/lists/*
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS claude-code
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.16 AS claude-code
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
 ARG CLAUDE_CODE_VERSION=2.1.311
 ARG CLAUDE_CODE_ARCHIVE_BYTES=132803556
@@ -178,16 +178,16 @@ RUN apt-get -o APT::Update::Error-Mode=any update \
     && harness-record-container-packages apt \
     && rm -rf /tmp/claude-code.tgz /tmp/package /var/lib/apt/lists/*
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS language-tools
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.16 AS language-tools
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
 COPY --chmod=0755 scripts/fetch-pinned-archive /usr/local/bin/harness-fetch-pinned-archive
-ARG RUST_VERSION=1.99.1
-ARG RUST_RELEASE_DATE=2026-10-15
-ARG RUST_ARCHIVE_BYTES=210515736
-ARG RUST_SHA256=231fcae47ee950621374725b5fc3b5441d2fbda2955ac45dd7dc816d8876cfe7
-ARG GO_VERSION=1.27.3
-ARG GO_ARCHIVE_BYTES=70588678
-ARG GO_SHA256=65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40
+ARG RUST_VERSION=1.101.0
+ARG RUST_RELEASE_DATE=2026-12-24
+ARG RUST_ARCHIVE_BYTES=212464732
+ARG RUST_SHA256=1ca5a637c974ee38f38baf6d2bc697d87dc9c221579982d00b44a179f67a8858
+ARG GO_VERSION=1.27.5
+ARG GO_ARCHIVE_BYTES=70771336
+ARG GO_SHA256=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
 RUN --mount=type=cache,id=harness-language-archives,target=/var/cache/harness-language-archives,sharing=locked \
     apt-get -o APT::Update::Error-Mode=any update \
     && apt-get upgrade -y --with-new-pkgs && apt-get install -y --no-install-recommends ca-certificates curl xz-utils \
@@ -208,7 +208,7 @@ RUN --mount=type=cache,id=harness-language-archives,target=/var/cache/harness-la
 # pinned module version with the pinned Go toolchain. Every module is verified against the Go
 # checksum database (sum.golang.org) and the go.sum of gopls itself; the module list with hashes is
 # recorded in the package audit.
-ARG GOPLS_VERSION=v0.24.0
+ARG GOPLS_VERSION=v0.25.0
 RUN --mount=type=cache,id=harness-go-modules,target=/root/go/pkg/mod,sharing=locked \
     GOTOOLCHAIN=local GOFLAGS=-trimpath GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org GONOSUMDB= GOINSECURE= \
         GOPRIVATE= CGO_ENABLED=0 GOBIN=/opt/harness-go-tools/bin \
@@ -221,11 +221,11 @@ RUN --mount=type=cache,id=harness-go-modules,target=/root/go/pkg/mod,sharing=loc
 # release bundles Python and the YouTube challenge solver scripts unpacked, so a run extracts
 # nothing into the server's memory-backed /tmp; the bridge's Node is its JavaScript runtime.
 # YouTube changes break old extractors, so this pin is bumped when /play downloads fail.
-FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS yt-dlp
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.16 AS yt-dlp
 COPY --chmod=0755 scripts/fetch-pinned-archive /usr/local/bin/harness-fetch-pinned-archive
-ARG YT_DLP_VERSION=2026.10.26
-ARG YT_DLP_ARCHIVE_BYTES=41236547
-ARG YT_DLP_ARCHIVE_SHA256=f34053415136e55073dd64ba5326d161ecc23ce0e98c081d8752867b37809450
+ARG YT_DLP_VERSION=2026.12.12
+ARG YT_DLP_ARCHIVE_BYTES=41508826
+ARG YT_DLP_ARCHIVE_SHA256=37490532c844b62736f0625b355ef7af7f9006ffc7a7fcb51a4a0edd07294367
 RUN --mount=type=cache,id=harness-yt-dlp,target=/var/cache/harness-yt-dlp,sharing=locked \
     apt-get -o APT::Update::Error-Mode=any update \
     && apt-get install -y --no-install-recommends ca-certificates curl unzip \
@@ -239,7 +239,7 @@ RUN --mount=type=cache,id=harness-yt-dlp,target=/var/cache/harness-yt-dlp,sharin
 
 # Blender for agents' commands: 3D models and renders without a display (docs/execution.md#creative-tools). The official
 # build brings its own Python and libraries; exec-runtime has the system libraries it needs.
-FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS blender
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.16 AS blender
 COPY --chmod=0755 scripts/fetch-pinned-archive /usr/local/bin/harness-fetch-pinned-archive
 ARG BLENDER_VERSION=5.2.6
 ARG BLENDER_ARCHIVE_BYTES=384196244
@@ -258,9 +258,9 @@ RUN --mount=type=cache,id=harness-blender,target=/var/cache/harness-blender,shar
 # own companions with no packaging host. The toolchain matches src/Harness.Companion/rust-toolchain.toml.
 # Windows is cross-compiled. Linux builds on the one distribution it supports, against that
 # distribution's PipeWire, with the same Rust copied in, so no separate download happens.
-FROM rust:1.97.1-slim-bookworm@sha256:2775a09d208ff0d7c1f50490c45b62db929e87ba1dcbc3f2132ac71a704bcdd3 AS companion-toolchain
-ARG COMPANION_RUST_VERSION=1.97.1
-ENV CARGO_HOME=/usr/local/cargo CARGO_NET_RETRY=5 RUSTUP_TOOLCHAIN=1.97.1
+FROM rust:1.101.0-slim-bookworm@sha256:caa025454039d15b7ee1b7b546feda744fd691614fb9a9299c92b33459e0d7de AS companion-toolchain
+ARG COMPANION_RUST_VERSION=1.101.0
+ENV CARGO_HOME=/usr/local/cargo CARGO_NET_RETRY=5 RUSTUP_TOOLCHAIN=1.101.0
 RUN apt-get -o APT::Update::Error-Mode=any update \
     && apt-get install -y --no-install-recommends gcc libc6-dev nasm gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 \
     && rustup target add x86_64-pc-windows-gnu \
@@ -272,8 +272,8 @@ COPY src/Harness.Companion/crates ./crates
 COPY src/Harness.Companion/protocol ./protocol
 RUN grep -Fqx "channel = \"${COMPANION_RUST_VERSION}\"" rust-toolchain.toml
 
-FROM ubuntu:26.04@sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c AS companion-linux
-ENV CARGO_HOME=/usr/local/cargo CARGO_NET_RETRY=5 RUSTUP_HOME=/usr/local/rustup RUSTUP_TOOLCHAIN=1.97.1 PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS companion-linux
+ENV CARGO_HOME=/usr/local/cargo CARGO_NET_RETRY=5 RUSTUP_HOME=/usr/local/rustup RUSTUP_TOOLCHAIN=1.101.0 PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 RUN apt-get -o APT::Update::Error-Mode=any update \
     && apt-get install -y --no-install-recommends ca-certificates gcc g++ libc6-dev nasm pkg-config clang libclang-dev libpipewire-0.3-dev libspa-0.2-dev \
     && rm -rf /var/lib/apt/lists/*
@@ -296,7 +296,7 @@ COPY --from=companion-windows /out/harness-companion.exe /tmp/harness-companion.
 COPY --chmod=0755 scripts/build-companion-payload-manifest /usr/local/bin/build-companion-payload-manifest
 RUN build-companion-payload-manifest /src/Harness.Companion /tmp/harness-companion /tmp/harness-companion.exe /opt/harness/companion
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS exec-runtime
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.16 AS exec-runtime
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
 WORKDIR /app
 USER root
@@ -430,7 +430,7 @@ ENTRYPOINT ["dotnet", "Harness.Server.dll", "--harness-exec-runtime"]
 
 # One owner's native-provider worker: the published server and the pinned native CLIs, and none of the toolchains,
 # Cloak, yt-dlp or companion payloads. It holds that owner's provider credentials and never runs a user's commands.
-FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS native-worker
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.16 AS native-worker
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
 WORKDIR /app
 USER root
@@ -459,7 +459,7 @@ USER $APP_UID
 ENV DOTNET_EnableDiagnostics=0
 ENTRYPOINT ["dotnet", "Harness.Server.dll", "--harness-native-worker"]
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS source-snapshot
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.16 AS source-snapshot
 # The feedback curator's read-only copy of Harness's own source (docs/design/feedback.md section 7.3): the text files of
 # the server, the web client, the Cloak adapter and the documentation, as built. The commit comes from git archive, which
 # writes it into source-commit (export-subst in .gitattributes); a build from a working tree records none.
@@ -480,7 +480,7 @@ RUN cd /snapshot \
     && printf 'commit=%s\nfiles=%s\n' "$commit" "$(find . -type f | wc -l)" > .harness-source-snapshot \
     && chmod -R a=rX /snapshot
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS deploy-bundle
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.16 AS deploy-bundle
 # What a single-machine install applies (deploy/k3s/harness): the generic manifests and the installer, never a site's own
 # overlay. COMMIT is the commit git archive writes into source-commit and RELEASE its first 12 characters, the release;
 # a build from a working tree carries none, so the installer refuses it. COMMITTED_AT orders releases for its upgrades.
@@ -497,7 +497,7 @@ RUN commit="$(tr -d '[:space:]' < /tmp/source-commit)" \
     && case "$at" in (*[!0-9]*|'') ;; (*) printf '%s\n' "$at" > /bundle/COMMITTED_AT ;; esac \
     && chmod -R a=rX /bundle && chmod a+x /bundle/k3s/*
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS esphome-adapter
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.16 AS esphome-adapter
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
 COPY src/Harness.EsphomeAdapter/requirements.txt /tmp/esphome-requirements.txt
 RUN apt-get -o APT::Update::Error-Mode=any update \

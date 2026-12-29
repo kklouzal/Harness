@@ -10,7 +10,7 @@ Thank you for helping. Harness is a single, opinionated codebase, so a little co
 
 ## Making a change
 
-1. Set up the toolchain described in [Development](docs/development.md): .NET SDK 10.0.403 (pinned by `global.json`), Node.js 24 LTS, and Docker for the database-backed tests.
+1. Set up the toolchain described in [Development](docs/development.md): .NET SDK 10.0.405 (pinned by `global.json`), Node.js 24 LTS, and Docker for the database-backed tests.
 2. Keep each pull request to one coherent change. Match the existing style: plain names, small focused types, and comments that explain *why* rather than *what*.
 3. Change behavior and its documentation together. The guides in [`docs/`](docs/) are the contract, so update the relevant one in the same pull request.
 4. Add or update tests for behavior you change. Database tests run against an isolated test PostgreSQL, never a real deployment's database.
