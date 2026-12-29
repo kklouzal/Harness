@@ -157,6 +157,7 @@ pub struct FakeHarness {
     pub tls: Arc<rustls::ServerConfig>,
 }
 
+#[expect(deprecated)] // As in the companion's own tls.rs.
 fn pki_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }

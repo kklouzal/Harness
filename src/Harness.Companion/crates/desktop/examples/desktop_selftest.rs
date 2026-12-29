@@ -77,7 +77,7 @@ fn run(command: &str, arguments: &[String]) -> Result<(), String> {
             let region = CaptureRegion { display_id: arguments.get(1).cloned(), crop: None };
             let frame = backend.capture(&region).map_err(text)?;
             let mut out = format!("P6\n{} {}\n255\n", frame.width, frame.height).into_bytes();
-            out.extend(frame.rgba.chunks_exact(4).flat_map(|pixel| [pixel[0], pixel[1], pixel[2]]));
+            out.extend(frame.rgba.as_chunks::<4>().0.iter().flat_map(|pixel| [pixel[0], pixel[1], pixel[2]]));
             std::fs::write(arguments.first().ok_or("missing file")?, out).map_err(|error| error.to_string())?;
             println!("display {} at {},{}: {}x{} generation {}", frame.display_id, frame.origin_x, frame.origin_y, frame.width, frame.height, frame.generation);
             Ok(())
@@ -382,14 +382,14 @@ mod windows_input {
 
     fn save_ppm(path: &str, frame: &harness_companion_desktop::RawFrame) -> Result<(), String> {
         let mut out = format!("P6\n{} {}\n255\n", frame.width, frame.height).into_bytes();
-        out.extend(frame.rgba.chunks_exact(4).flat_map(|pixel| [pixel[0], pixel[1], pixel[2]]));
+        out.extend(frame.rgba.as_chunks::<4>().0.iter().flat_map(|pixel| [pixel[0], pixel[1], pixel[2]]));
         std::fs::write(path, out).map_err(|error| error.to_string())
     }
 
     /// Whether Desktop Duplication ever returns another picture than the screen shows: each round uses a new
     /// backend, so a first frame, and the screen is left still in between, with the pointer moving on odd rounds.
     pub fn capture_compare(count: u32, directory: &str) -> Result<(), String> {
-        let mean = |frame: &harness_companion_desktop::RawFrame| frame.rgba.chunks_exact(4).step_by(97).map(|p| f64::from(p[0]) + f64::from(p[1]) + f64::from(p[2])).sum::<f64>() / 3.0 / (frame.rgba.len() as f64 / 4.0 / 97.0);
+        let mean = |frame: &harness_companion_desktop::RawFrame| frame.rgba.as_chunks::<4>().0.iter().step_by(97).map(|p| f64::from(p[0]) + f64::from(p[1]) + f64::from(p[2])).sum::<f64>() / 3.0 / (frame.rgba.len() as f64 / 4.0 / 97.0);
         let mut differing = 0;
         for round in 0..count {
             let backend = WindowsBackend::open();
@@ -425,7 +425,7 @@ mod windows_input {
         while started.elapsed() < Duration::from_secs(seconds) {
             let state = match backend.capture(&CaptureRegion::default()) {
                 Ok(frame) => {
-                    let bright = frame.rgba.chunks_exact(4).step_by(97).map(|p| u64::from(p[0]) + u64::from(p[1]) + u64::from(p[2])).sum::<u64>() / (frame.rgba.len() as u64 / 4 / 97) / 3;
+                    let bright = frame.rgba.as_chunks::<4>().0.iter().step_by(97).map(|p| u64::from(p[0]) + u64::from(p[1]) + u64::from(p[2])).sum::<u64>() / (frame.rgba.len() as u64 / 4 / 97) / 3;
                     format!("ok duplication={} black={}", backend.last_capture_used_duplication(), bright < 3)
                 }
                 Err(error) => format!("refused {error}"),

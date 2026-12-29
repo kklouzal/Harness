@@ -42,7 +42,7 @@ impl StreamFrame {
         let (width, height) = (self.width as usize, self.height as usize);
         let mut rgba = vec![0u8; width * height * 4];
         for (row, out) in self.data.chunks(self.stride).zip(rgba.chunks_exact_mut(width * 4)) {
-            let pixels = row.chunks_exact(4).zip(out.chunks_exact_mut(4));
+            let pixels = row.as_chunks::<4>().0.iter().zip(out.as_chunks_mut::<4>().0);
             match self.order {
                 PixelOrder::Bgrx => pixels.for_each(|(from, to)| to.copy_from_slice(&[from[2], from[1], from[0], 255])),
                 PixelOrder::Rgbx => pixels.for_each(|(from, to)| to.copy_from_slice(&[from[0], from[1], from[2], 255])),

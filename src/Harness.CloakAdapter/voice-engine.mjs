@@ -1,16 +1,16 @@
 import { readFile } from 'node:fs/promises'
 
-const RTC_VERSION = '1.2.1'
-const FFI_VERSION = '0.13.1'
+const RTC_VERSION = '1.2.4'
+const FFI_VERSION = '0.18.0'
 
 // Upstream's pinned setKey omits its required key argument. Use Cloak's engine
 // injection seam, never modify vendor files/prototypes. roomHandle is a known
 // TypeScript-private runtime field: exact pins and guards make drift fail closed.
 //
-// rtc-node 1.2.1 Room.connect registers its onFfiEvent arrow on the process-wide
-// FfiClient (room.ts:329). After a server-initiated disconnect (every voice
+// rtc-node 1.2.4 Room.connect registers its onFfiEvent arrow on the process-wide
+// FfiClient (room.ts:347). After a server-initiated disconnect (every voice
 // leave, SDK rejoin or moderator removal), cleanupOnDisconnect leaves it there
-// and disconnect() returns at room.ts:398, before the removal at room.ts:416, so
+// and disconnect() returns at room.ts:422, before the removal at room.ts:441, so
 // the dropped Room stays reachable for the process lifetime. ffiEvents is that
 // client (from ffi_client.cjs) and event name; disposal removes exactly this
 // room's registered function. A no-op when rtc-node already removed it.

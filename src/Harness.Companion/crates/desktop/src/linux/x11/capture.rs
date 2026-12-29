@@ -425,7 +425,7 @@ fn convert_to_rgba(data: &[u8], stride: usize, format: PixelFormat, width: usize
         && (format.red_mask, format.green_mask, format.blue_mask) == (0xff_0000, 0xff00, 0xff);
     for (row, out) in data.chunks(stride).zip(rgba.chunks_exact_mut(width * 4)) {
         if is_bgrx {
-            for (source, target) in row.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+            for (source, target) in row.as_chunks::<4>().0.iter().zip(out.as_chunks_mut::<4>().0) {
                 target.copy_from_slice(&[source[2], source[1], source[0], 255]);
             }
             continue;
@@ -440,7 +440,7 @@ fn convert_to_rgba(data: &[u8], stride: usize, format: PixelFormat, width: usize
             // Expand to eight bits so a full channel reads 255.
             (if bits >= 8 { shifted >> (bits - 8) } else { (shifted * 255) / ((1 << bits) - 1) }) as u8
         };
-        for (source, target) in row.chunks_exact(bytes).zip(out.chunks_exact_mut(4)) {
+        for (source, target) in row.chunks_exact(bytes).zip(out.as_chunks_mut::<4>().0) {
             let value = source.iter().enumerate().fold(0u32, |value, (index, &byte)| {
                 let shift = if format.big_endian { (bytes - 1 - index) * 8 } else { index * 8 };
                 value | (u32::from(byte) << shift)

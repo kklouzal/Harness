@@ -7,7 +7,6 @@ use ashpd::desktop::clipboard::{Clipboard, SetSelectionOptions};
 use ashpd::desktop::remote_desktop::{Axis, DeviceType, KeyState, RemoteDesktop, SelectDevicesOptions};
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
 use ashpd::desktop::{PersistMode, Session};
-use ashpd::enumflags2::BitFlags;
 use futures_util::StreamExt;
 use futures_util::stream::{LocalBoxStream, select_all};
 use std::io::{Read, Write};
@@ -271,7 +270,7 @@ async fn start_session(shared: &Arc<Shared>) -> Result<Live, Status> {
         .select_devices(
             &session,
             SelectDevicesOptions::default()
-                .set_devices(DeviceType::Keyboard | DeviceType::Pointer)
+                .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER)
                 .set_persist_mode(PersistMode::ExplicitlyRevoked)
                 .set_restore_token(token.as_deref()),
         )
@@ -290,7 +289,7 @@ async fn start_session(shared: &Arc<Shared>) -> Result<Live, Status> {
         let sources = screencast
             .select_sources(
                 &session,
-                SelectSourcesOptions::default().set_sources(BitFlags::from(SourceType::Monitor)).set_multiple(true).set_cursor_mode(CursorMode::Embedded),
+                SelectSourcesOptions::default().set_sources(SourceType::MONITOR).set_multiple(true).set_cursor_mode(CursorMode::EMBEDDED),
             )
             .await
             .map_err(unavailable);
@@ -326,7 +325,7 @@ async fn start_session(shared: &Arc<Shared>) -> Result<Live, Status> {
     } else {
         let _ = std::fs::remove_file(&shared.token_path);
     }
-    let required = DeviceType::Keyboard | DeviceType::Pointer;
+    let required = DeviceType::KEYBOARD | DeviceType::POINTER;
     if !selected.devices().contains(required) {
         let _ = session.close().await;
         return Err(denied("keyboard and pointer access were not both granted".into()));

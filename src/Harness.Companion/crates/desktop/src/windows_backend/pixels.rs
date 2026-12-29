@@ -5,7 +5,7 @@
 pub(crate) fn bgra_rows_to_rgba(source: &[u8], pitch: usize, width: usize, height: usize) -> Vec<u8> {
     let mut rgba = vec![0u8; width * height * 4];
     for (row, out) in source.chunks(pitch).take(height).zip(rgba.chunks_exact_mut(width * 4)) {
-        for (from, to) in row.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+        for (from, to) in row.as_chunks::<4>().0.iter().zip(out.as_chunks_mut::<4>().0) {
             to.copy_from_slice(&[from[2], from[1], from[0], 255]);
         }
     }
@@ -65,7 +65,7 @@ mod tests {
     }
 
     fn reds(image: &[u8]) -> Vec<u8> {
-        image.chunks_exact(4).map(|pixel| pixel[0]).collect()
+        image.as_chunks::<4>().0.iter().map(|pixel| pixel[0]).collect()
     }
 
     #[test]

@@ -122,7 +122,7 @@ fn run_producer(fd: OwnedFd, node: std::sync::mpsc::Sender<u32>, stop: Arc<Atomi
             // Blue, green, red, unused; the padding is a value that must never appear in a frame.
             for row in bytes.chunks_mut(STRIDE as usize).take(HEIGHT as usize) {
                 row.fill(0xee);
-                for pixel in row[..WIDTH as usize * 4].chunks_exact_mut(4) {
+                for pixel in row[..WIDTH as usize * 4].as_chunks_mut::<4>().0 {
                     pixel.copy_from_slice(&[10, 20, 30, 0]);
                 }
             }
@@ -169,7 +169,7 @@ fn frames_arrive_through_a_real_daemon_without_a_session_manager() {
     assert_eq!(frames.negotiated_size(node), Some((WIDTH, HEIGHT)));
     let rgba = frame.to_rgba_in_units((WIDTH, HEIGHT), (0, 0, WIDTH, HEIGHT));
     assert_eq!(rgba.len(), (WIDTH * HEIGHT * 4) as usize);
-    assert!(rgba.chunks_exact(4).all(|pixel| pixel == [30, 20, 10, 255]), "padding or channel order leaked into the frame");
+    assert!(rgba.as_chunks::<4>().0.iter().all(|pixel| *pixel == [30, 20, 10, 255]), "padding or channel order leaked into the frame");
     // Half size in OS units, as on a scaled output.
     let scaled = frame.to_rgba_in_units((WIDTH / 2, HEIGHT / 2), (0, 0, WIDTH / 2, HEIGHT / 2));
     assert_eq!(&scaled[..4], [30, 20, 10, 255]);

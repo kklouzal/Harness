@@ -24,7 +24,7 @@ impl SniItem {
 }
 
 fn menu_entry(label: String, command: TrayCommand) -> ksni::MenuItem<SniItem> {
-    StandardItem { label, activate: Box::new(move |item: &mut SniItem| item.send(command)), ..Default::default() }.into()
+    StandardItem { label, activate: Box::new(move |item: &mut SniItem, _xdg_token| item.send(command)), ..Default::default() }.into()
 }
 
 impl ksni::Tray for SniItem {
@@ -53,7 +53,7 @@ impl ksni::Tray for SniItem {
             .map(|&size| {
                 let mut data = render_icon(self.view.state, size);
                 // The specification wants ARGB in network byte order.
-                for pixel in data.chunks_exact_mut(4) {
+                for pixel in data.as_chunks_mut::<4>().0 {
                     pixel.rotate_right(1);
                 }
                 ksni::Icon { width: size as i32, height: size as i32, data }
@@ -65,7 +65,7 @@ impl ksni::Tray for SniItem {
         ksni::ToolTip { title: "Harness Companion".into(), description: self.view.tooltip.clone(), ..Default::default() }
     }
 
-    fn activate(&mut self, _x: i32, _y: i32) {
+    fn activate(&mut self, _x: i32, _y: i32, _xdg_token: Option<String>) {
         self.send(TrayCommand::Activity);
     }
 
@@ -78,11 +78,11 @@ impl ksni::Tray for SniItem {
         ]
     }
 
-    fn watcher_online(&self) {
+    fn tray_available(&self) {
         self.hosted.store(true, Ordering::SeqCst);
     }
 
-    fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
+    fn tray_unavailable(&self, _reason: ksni::Error) -> bool {
         self.hosted.store(false, Ordering::SeqCst);
         // Keep serving: the item registers again when a watcher returns.
         true
@@ -124,7 +124,7 @@ impl Tray for SniTray {
     }
 
     fn is_hosted(&self) -> bool {
-        self.hosted.load(Ordering::SeqCst) && !self.handle.is_closed()
+        self.hosted.load(Ordering::SeqCst) && !self.handle.is_stopped()
     }
 
     fn wait(&mut self, timeout: Duration) {
