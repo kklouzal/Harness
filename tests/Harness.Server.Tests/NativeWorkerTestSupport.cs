@@ -344,7 +344,7 @@ for line in sys.stdin:
 import json,os,sys,time,threading
 from pathlib import Path
 if sys.argv[1:]==['--version']:
-    print('codex-cli 0.164.0');sys.exit(0)
+    print('codex-cli 0.180.0');sys.exit(0)
 assert sys.argv[1:]==['app-server','--stdio']
 home=Path(os.environ['CODEX_HOME'])
 (home/'app-server-pid').write_text(str(os.getpid()))

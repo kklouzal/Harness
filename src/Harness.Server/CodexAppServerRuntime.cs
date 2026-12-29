@@ -125,7 +125,6 @@ internal sealed class CodexAppServerRuntime(
             ["features.goals"] = JsonSerializer.SerializeToElement(false),
             ["features.image_generation"] = JsonSerializer.SerializeToElement(false),
             ["features.in_app_browser"] = JsonSerializer.SerializeToElement(false),
-            ["features.multi_agent"] = JsonSerializer.SerializeToElement(false),
             ["features.multi_agent_v2"] = JsonSerializer.SerializeToElement(false),
             ["features.plugins"] = JsonSerializer.SerializeToElement(false),
             ["features.remote_plugin"] = JsonSerializer.SerializeToElement(false),
@@ -681,7 +680,8 @@ internal sealed class CodexAppServerRuntime(
                                         guidanceBoundary = false;
                                     }
                                     if (item.Item.TryGetProperty("type", out var agentType)
-                                        && agentType.ValueKind == JsonValueKind.String && ReadText(agentType) == "agentMessage")
+                                        && agentType.ValueKind == JsonValueKind.String && ReadText(agentType) == "agentMessage"
+                                        && !IsAsyncMessage(item.Item))
                                     {
                                         assistantItemStarted = true;
                                         if (item.Item.TryGetProperty("phase", out var phase)
@@ -737,11 +737,15 @@ internal sealed class CodexAppServerRuntime(
                                         composingTools.Remove(itemId);
                                     if (item.Item.TryGetProperty("type", out var type) && ReadText(type) == "agentMessage")
                                     {
-                                        assistantItemStarted = false;
-                                        var phase = item.Item.TryGetProperty("phase", out var declaredPhase)
-                                            && declaredPhase.ValueKind == JsonValueKind.String ? ReadText(declaredPhase) : null;
-                                        finalAnswer |= phase == "final_answer";
-                                        guidanceBoundary = !finalAnswer && phase == "commentary";
+                                        var asyncMessage = IsAsyncMessage(item.Item);
+                                        if (!asyncMessage)
+                                        {
+                                            assistantItemStarted = false;
+                                            var phase = item.Item.TryGetProperty("phase", out var declaredPhase)
+                                                && declaredPhase.ValueKind == JsonValueKind.String ? ReadText(declaredPhase) : null;
+                                            finalAnswer |= phase == "final_answer";
+                                            guidanceBoundary = !finalAnswer && phase == "commentary";
+                                        }
                                         if (!item.Item.TryGetProperty("text", out var text) || text.ValueKind != JsonValueKind.String)
                                             throw new CodexAppServerProtocolException("Codex app-server completed agent message omitted valid text.");
                                         var completedText = ReadText(text);
@@ -756,6 +760,23 @@ internal sealed class CodexAppServerRuntime(
                                                 assistant, completedText, assistantBytes,
                                                 HarnessProviderLimits.MaxAssistantContentBytes, "assistant");
                                             pendingOutput.Add(new(false, itemId, completedText!));
+                                        }
+                                        else if (asyncMessage)
+                                        {
+                                            // It goes before the item that still streams, and is saved with it.
+                                            var inserted = new StringBuilder();
+                                            var insertedBytes = AppendBoundedContent(
+                                                inserted, completedText + "\n", assistantBytes,
+                                                HarnessProviderLimits.MaxAssistantContentBytes, "assistant") - assistantBytes;
+                                            assistant.Insert(activeAssistantStartLength, inserted);
+                                            activeAssistantStartLength += inserted.Length;
+                                            activeAssistantStartBytes += insertedBytes;
+                                            assistantBytes += insertedBytes;
+                                            var active = pendingOutput.FindIndex(output => !output.Reasoning
+                                                && string.Equals(output.ItemId, activeAssistantItemId, StringComparison.Ordinal));
+                                            pendingOutput.Insert(active < 0 ? pendingOutput.Count : active,
+                                                new(false, itemId, completedText!));
+                                            break;
                                         }
                                         else
                                         {
@@ -1188,6 +1209,15 @@ internal sealed class CodexAppServerRuntime(
                 await callback(new(id, HarnessSubagentActivityKind.Stopped));
         }
     }
+
+    /// <summary>
+    /// A message the model sent with its send_message_to_user_async tool (GPT-6.2
+    /// and later). It arrives complete, at any point of the turn, also while another message streams.
+    /// Native labels it final_answer, but the turn goes on after it.
+    /// </summary>
+    private static bool IsAsyncMessage(JsonElement item) =>
+        item.TryGetProperty("delivery", out var delivery)
+        && delivery.ValueKind == JsonValueKind.String && ReadText(delivery) == "async";
 
     private static string RequireSubagentId(JsonElement value, string property) =>
         value.TryGetProperty(property, out var id) && id.ValueKind == JsonValueKind.String

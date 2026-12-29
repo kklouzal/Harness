@@ -486,7 +486,7 @@ choice, not a measured throughput limit; the reading it acts on can be up to 2 s
 
 ## Native Codex
 
-The native-worker image pins `codex-cli 0.164.0`, and each owner's worker runs it ([Native worker](execution.md#owner-pods)); each owner authenticates through the supported provider UI, and the private state persists in their native home. One authenticated app-server process per worker is shared lazily, with thread-scoped routing for concurrent conversations. New threads receive developer instructions, dynamic tools (including a run's selected [MCP tools](mcp.md#native-providers), whose changed snapshot starts a new thread) and the appropriate canonical history; an established thread resumes with its new input rather than receiving the whole transcript again. Codex's own `AGENTS.md` discovery is disabled; Harness delivers [project instructions](context.md#project-instructions) in the input instead.
+The native-worker image pins `codex-cli 0.180.0`, and each owner's worker runs it ([Native worker](execution.md#owner-pods)); each owner authenticates through the supported provider UI, and the private state persists in their native home. One authenticated app-server process per worker is shared lazily, with thread-scoped routing for concurrent conversations. New threads receive developer instructions, dynamic tools (including a run's selected [MCP tools](mcp.md#native-providers), whose changed snapshot starts a new thread) and the appropriate canonical history; an established thread resumes with its new input rather than receiving the whole transcript again. Codex's own `AGENTS.md` discovery is disabled; Harness delivers [project instructions](context.md#project-instructions) in the input instead.
 
 Fresh thread setup allows the full serialized conversation envelope for instructions, tool definitions, history, and user input. Harness injects history in one request, preserving tool-call and result order. A resumed thread omits its old turns from the resume response. If the app-server definitively reports the saved thread missing before starting the turn, Harness clears that continuation and rebuilds once from the canonical history. A failed turn that already streamed output, reported usage, or admitted a callback follows ordinary failure handling.
 
@@ -495,11 +495,17 @@ The account settings and conversation picker use the last verified visible text 
 Threads and turns run with no native execution environment, and the thread configuration turns
 off native shell, exec, image viewing, browser, web search, plugin, agent, goal, planning,
 user-input and permission-request tools. Since 0.164.0 the native `apply_patch` tool is offered to
-every bundled model whether or not an environment exists, and the release has no setting that
+every bundled model whether or not an environment exists, and 0.180.0 has no setting that
 withdraws it. A call cannot run without an environment: Codex answers the model with a
-"No usable execution environment" error, changes no files and sends Harness no request. Codex
-0.164.0 can also issue several dynamic-tool calls from one model response at once. Harness answers
+"No execution environment is selected for this turn." error, changes no files and sends Harness no
+request. Codex can also issue several dynamic-tool calls from one model response at once. Harness answers
 them one at a time in arrival order, the same order the Harness transcript records.
+
+GPT-6.2 and later also have a native tool that sends the user a message while the turn goes on
+(`send_message_to_user_async`). Harness saves it as an assistant message, before any message
+that still streams, and the turn stays open for tool calls and guidance. The `persistent`
+effort of GPT-6.3 Astra is not among the selectable efforts: with it the model keeps working after its final
+answer and may sleep for hours, which outlasts a Harness run.
 
 Account → Providers offers sign-in even when Codex is already authenticated, and is the only place that offers it (spec 9.1). The native
 device-code flow can replace expired access or choose another account without deleting
@@ -517,7 +523,7 @@ Expired. A fresh process then reports actual account presence. Those states desc
 settled interaction; they do not promise credential rollback. Cancellation can race with a
 native credential commit. Unknown retirement reports unavailable and quarantines the
 writer instead of admitting a replacement. Aborting a browser poll only stops that poll.
-The pinned 0.164.0 release also has a native 45-second stdio EOF watchdog. Its forced
+The pinned 0.180.0 release also has a native 45-second stdio EOF watchdog. Its forced
 nonzero exit cannot prove credential persistence completed and follows that unavailable,
 unresolved-scope path; Harness does not disable or patch the vendor watchdog.
 

@@ -878,7 +878,7 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
             return null;
         ValidateOversizedAssistantText(items[0], line.Length);
 
-        // Codex v0.164.0 repeats its last assistant item in the terminal
+        // Codex v0.180.0 repeats its last assistant item in the terminal
         // summary. Harness takes output from the scoped item stream.
         var projected = System.Text.Json.Nodes.JsonNode.Parse(line)!.AsObject();
         projected["params"]!["turn"]!.AsObject().Remove("items");
