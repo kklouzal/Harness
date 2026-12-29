@@ -4,7 +4,7 @@ An account can register the SSH hosts its agents may reach on **Devices → SSH*
 
 ## What the person sets up
 
-**Keys.** Harness generates the key; Ed25519 is the default. RSA 3072 is offered for appliances that predate Ed25519, such as RouterOS before 7.12. An existing private key can be imported instead, in OpenSSH, PEM, PKCS#8 or PuTTY format, with its passphrase. The exception is Ed25519 in PKCS#8: the library Harness uses (SSH.NET 2026.0.0) derives the wrong key from that format, so the import is refused. Convert it first with `ssh-keygen -p -f <file>`.
+**Keys.** Harness generates the key; Ed25519 is the default. RSA 3072 is offered for appliances that predate Ed25519, such as RouterOS before 7.12. An existing private key can be imported instead, in OpenSSH, PEM, PKCS#8 or PuTTY format, with its passphrase. The exception is Ed25519 in PKCS#8: the library Harness uses (SSH.NET 2026.0.1) derives the wrong key from that format, so the import is refused. Convert it first with `ssh-keygen -p -f <file>`.
 
 How Harness handles key material:
 
