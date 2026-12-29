@@ -426,7 +426,7 @@ internal static class DeviceApprovedFolders
 /// needs the owner becomes a pending <c>device_action_confirmations</c> row tied to its conversation, run, tool execution and
 /// device, shown as a card in the transcript (the conversation snapshot lists pending rows) and answered through
 /// <see cref="AnswerAsync"/>: once, for this conversation, by adding a folder, or declined. The wait is bounded
-/// (<c>Companion:ConfirmationTimeoutSeconds</c>, default 600) and then refused; runs nobody attends (cron runs and subagent
+/// (<c>Companion:ConfirmationTimeoutSeconds</c>, default 300) and then declined by itself; runs nobody attends (cron runs and subagent
 /// children) are refused at once. A pending confirmation lives in this process: after a restart its row is closed. It is a
 /// guardrail against accidents, not a sandbox.
 /// </summary>
@@ -435,6 +435,7 @@ internal sealed class DeviceConfirmationService(IConfiguration configuration, As
     UserNotificationBroadcaster? attention = null) : IHostedService
 {
     internal const string TimeoutSetting = "Companion:ConfirmationTimeoutSeconds";
+    internal const int DefaultTimeoutSeconds = 300;
     internal const int MaxTimeoutSeconds = 900;
     internal const int MaxPendingPerConversation = 8;
     internal const int MaxSummaryLength = 2000;
@@ -448,7 +449,7 @@ internal sealed class DeviceConfirmationService(IConfiguration configuration, As
     internal TimeSpan Timeout { get; init; } = TimeSpan.FromSeconds(configuration.GetValue<int?>(TimeoutSetting) is { } seconds
         ? seconds is >= 30 and <= MaxTimeoutSeconds ? seconds
             : throw new InvalidOperationException($"Configuration '{TimeoutSetting}' must be an integer from 30 to {MaxTimeoutSeconds} seconds.")
-        : 600);
+        : DefaultTimeoutSeconds);
 
     /// <summary>The device call a confirmation belongs to.</summary>
     internal sealed record CallContext(Guid OwnerUserId, Guid ConversationId, Guid RunId, Guid ToolExecutionId, Guid DeviceId, string Node,

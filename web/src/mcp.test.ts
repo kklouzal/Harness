@@ -84,7 +84,7 @@ import {
   readMcpElicitationAnswer,
   validateMcpElicitation,
 } from './mcpElicitationAnswers.ts'
-import { remainingText } from './answerDeadline.ts'
+import { countdownText, remainingText } from './answerDeadline.ts'
 
 const id = (n: number) => `10000000-0000-4000-8000-${String(n).padStart(12, '0')}`
 const stamp = '2026-10-26T09:00:00Z'
@@ -1058,6 +1058,8 @@ test('the remaining time counts down to the expiry', () => {
   assert.equal(remainingText(expires, at(3_900)), '1 h 05 min left')
   assert.equal(remainingText(expires, at(0)), 'Expired')
   assert.equal(remainingText(expires, at(-5)), 'Expired')
+  assert.deepEqual([300, 252, 9, 0, -5, 3_852].map(seconds => countdownText(expires, at(seconds))),
+    ['5:00', '4:12', '0:09', '0:00', '0:00', '1:04:12'])
 })
 
 // ---- M2: tool progress ----

@@ -78,14 +78,14 @@ internal static class ChannelDeviceConfirmations
         var budget = Math.Min(ChannelMcpElicitations.MaxQuestionTextCharacters - ChannelPresentationContract.QuestionFallback(Ask("")).Length,
             ChannelPresentationContract.MaxQuestionPromptCharacters);
         var question = Ask(Prompt(budget));
-        var footer = $"Not run if not answered by {deadline}";
+        var footer = $"Declined if not answered by {deadline}";
         var asked = new ChannelOutboxStore.ChannelPresentationProjection(
-            $"{ChannelPresentationContract.QuestionFallback(question)}\n\nIf it is not answered by {deadline}, nothing is run. You can also answer it in the Harness web UI.",
+            $"{ChannelPresentationContract.QuestionFallback(question)}\n\nIf it is not answered by {deadline}, it is declined and nothing is run. You can also answer it in the Harness web UI.",
             new(ChannelPresentationKind.Question, title,
                 TextBounds.Ellipsize($"Harness needs your confirmation before this runs on {node}", ChannelPresentationContract.MaxSummaryCharacters), [],
                 Tone: ChannelPresentationTone.Warning, Question: question, Footer: footer));
         var content = $"{Prompt(ChannelMcpElicitations.MaxNoticeMessageCharacters)}\n\nOn a multi-user channel only the owner can answer it, in the Harness web UI. " +
-            $"If it is not answered by {deadline}, nothing is run.";
+            $"If it is not answered by {deadline}, it is declined and nothing is run.";
         var notice = new ChannelOutboxStore.ChannelPresentationProjection(content, new(ChannelPresentationKind.Notice, title,
             TextBounds.Ellipsize($"{node} needs the owner's confirmation in the Harness web UI", ChannelPresentationContract.MaxSummaryCharacters),
             [new(ChannelPresentationSectionKind.Detail, "Details", content)], Tone: ChannelPresentationTone.Warning, Footer: footer));

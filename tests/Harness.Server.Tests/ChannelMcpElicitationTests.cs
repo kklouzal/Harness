@@ -130,6 +130,9 @@ public sealed class ChannelMcpElicitationTests
         // Pending past its expiry (nobody closed it), or a request whose row is gone.
         Assert.Equal("Request expired", ChannelMcpElicitationCardWorker.Outcome("pending", null));
         Assert.Equal("Request closed", ChannelMcpElicitationCardWorker.Outcome("closed", null));
+        Assert.Equal("Declined: Not answered within 5 minutes.",
+            ChannelMcpElicitationCardWorker.Outcome("expired", "Not answered within 5 minutes.", deviceConfirmation: true));
+        Assert.Equal("Declined", ChannelMcpElicitationCardWorker.Outcome("pending", null, deviceConfirmation: true));
         Assert.True(ChannelMcpElicitationCardWorker.Outcome("cancelled", new string('x', 500)).Length <= 220);
     }
 }
