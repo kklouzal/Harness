@@ -2682,6 +2682,20 @@ public sealed class CodingProjectsPostgreSqlTests
             var moved = (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!;
             Assert.Null(moved.RenamingDefaultBranch);
             Assert.Equal("trunk", moved.DefaultBranch);
+            // Maintenance tries a mark every pass, so it neither starts the owner's Pod nor counts as its activity.
+            await MarkAsync("main");
+            var owners = (TestOwnerRuntimes)harness.Factory.Services.GetRequiredService<IOwnerRuntimes>();
+            var maintenance = harness.Factory.Services.GetRequiredService<CodingMaintenance>();
+            var acquired = owners.AcquireAttempts;
+            owners.Stopped = true;
+            await maintenance.DiscardStaleCreationsAsync(Token);
+            Assert.Equal("main", (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!.RenamingDefaultBranch);
+            owners.Stopped = false;
+            await maintenance.DiscardStaleCreationsAsync(Token);
+            var settled = (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!;
+            Assert.Null(settled.RenamingDefaultBranch);
+            Assert.Equal("trunk", settled.DefaultBranch);
+            Assert.Equal(acquired, owners.AcquireAttempts);
         }
     }
 

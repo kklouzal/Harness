@@ -542,7 +542,12 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
             foreach (var (project, renaming, deleting) in stale)
                 try
                 {
-                    if (renaming is not null) await service.FinishInterruptedRenameAsync(owner, project, cancellationToken);
+                    if (renaming is not null)
+                    {
+                        // Tried every pass, so it neither starts nor keeps the owner's Pod; the next turn or conversation settles it too.
+                        if (owners.TryRunning(owner) is not null)
+                            await service.FinishInterruptedRenameAsync(owner, project, cancellationToken, passive: true);
+                    }
                     else if (deleting ? await service.DeleteProjectAsync(owner, project, cancellationToken)
                              : await service.DiscardUnfinishedCreationAsync(owner, project, cancellationToken)) discarded++;
                 }
