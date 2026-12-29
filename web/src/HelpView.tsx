@@ -221,6 +221,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
           <section className={workspaceClasses.surface} id="help-coding">
             <WorkspaceSurfaceHeader title="Coding" description="Open Chat → Coding to work on a Git repository managed by Harness." />
             <h4>Choose a project and branch</h4>
+            <p>Coding works on a one-machine installation (k3s) and on Kubernetes clusters. A server that runs with Docker Compose has no execution environments, so it offers Chat only.</p>
             <p>Create an empty project, copy an agent’s workspace or clone a GitHub repository. Store it on the server or a network share. Each coding conversation has its own branch and working folder.</p>
             <p>The bar above the messages shows the branch and its state. Use <strong>Plan</strong> to read and propose changes without editing files. Switch to <strong>Build</strong> to carry them out. Harness commits file changes to the conversation’s branch when a turn finishes.</p>
             <h4>Follow a long task</h4>
@@ -384,6 +385,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <ol>
               <li>Choose <strong>Add provider</strong> in Settings → Providers. Connections also offers it on a new installation. <strong>Discover models</strong> lists models the server offers.</li>
               <li>Harness uses the first chat-capable provider for new conversations. To change it, open <strong>Connections → Default providers</strong>. You can also assign providers for compaction, memory, embeddings, speech and other tasks.</li>
+              <li>Harness runs as many conversations and subagents at once as the provider says it serves. If it does not say, or you may use only part of it, set <strong>Requests at once</strong> on the provider. After a provider limits its rate, Harness sends less until it accepts more.</li>
               <li>Open <strong>Chat</strong> and select <strong>New conversation</strong>. Each account starts with an agent called Assistant. Rename it or create another in <strong>Agents</strong>. If all agents were deleted, Chat directs you there.</li>
             </ol>
             <p>Only administrators can add shared providers. Other users can ask an administrator or connect their own Codex or Claude Code subscription in Account.</p>
