@@ -4,7 +4,7 @@
 //   HARNESS_TEST_LANGUAGE_PACK_ARCHIVES=<archives> HARNESS_TEST_LANGUAGE_PACK_TOOLS=<dir> \
 //     dotnet test ... --filter-method '*EveryShippedPackInstallsFromItsPinnedArtifacts'
 // and HARNESS_TEST_ESLINT_DIR: a directory whose node_modules holds eslint (the container has no
-// network to install it), produced by `npm install --prefix <dir> eslint@10.13.0`.
+// network to install it), produced by `npm install --prefix <dir> eslint@10.17.0`.
 // The tools root is bind-mounted read-only at /opt/harness-tools exactly as in Kubernetes, the
 // container has no network, the production 4 CPU / 5 GiB limits and the trusted launcher.
 // Run as root (fixture ownership), from the repository root.
@@ -133,8 +133,8 @@ await withRuntimeFixture(async ({ workspace, request }) => {
     command: 'dotnet --version && ruff --version && printf "%s\\n" "$DOTNET_ROOT" "$UV_LINK_MODE" && ' +
       '! touch /opt/harness-tools/forbidden 2>/dev/null && echo tools-read-only' });
   assert.equal(run.status, 'succeeded', JSON.stringify(run));
-  assert.match(run.stdout, /^10\.0\.403\n/);
-  assert.match(run.stdout, /ruff 0\.17\.3/);
+  assert.match(run.stdout, /^10\.0\.405\n/);
+  assert.match(run.stdout, /ruff 0\.17\.8/);
   assert.match(run.stdout, /\/opt\/harness-tools\/packs\/csharp\/[^/]+\/components\/dotnet-sdk\nhardlink\ntools-read-only/);
   summary.exec = run.stdout.trim().split('\n');
   assert.deepEqual((await readdir(files)).filter(name => name === 'forbidden'), []);
