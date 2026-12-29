@@ -1294,19 +1294,22 @@ public sealed class ProviderRegistryTests
     }
 
     [Fact]
-    public void UseFor_IsLeftOutOfIdentityHashesByteForByte()
+    public void UseForAndRequestsAtOnce_AreLeftOutOfIdentityHashesByteForByte()
     {
         // PostgreSQL's jsonb text: the shortest key first, ", " and ": " separators.
         Assert.Equal("""{"baseUrl": "https://e.invalid/"}""",
-            ProviderUsage.WithoutUseFor("""{"useFor": "embeddings", "baseUrl": "https://e.invalid/"}"""));
+            ProviderUsage.WithoutRouting("""{"useFor": "embeddings", "baseUrl": "https://e.invalid/"}"""));
         Assert.Equal("""{"baseUrl": "https://e.invalid/", "embeddingDimensions": 8}""",
-            ProviderUsage.WithoutUseFor("""{"useFor": "both", "baseUrl": "https://e.invalid/", "embeddingDimensions": 8}"""));
-        Assert.Equal("""{"a": 1, "b": 2}""", ProviderUsage.WithoutUseFor("""{"a": 1, "useFor": "both", "b": 2}"""));
-        Assert.Equal("""{"a": {"useFor": 1}}""", ProviderUsage.WithoutUseFor("""{"a": {"useFor": 1}, "useFor": "both"}"""));
-        Assert.Equal("{}", ProviderUsage.WithoutUseFor("""{"useFor": "both"}"""));
-        Assert.Equal("""{"useFor":"x"}""".Replace("useFor", "useFor2"), ProviderUsage.WithoutUseFor("""{"useFor2":"x"}"""));
+            ProviderUsage.WithoutRouting("""{"useFor": "both", "baseUrl": "https://e.invalid/", "embeddingDimensions": 8}"""));
+        Assert.Equal("""{"a": 1, "b": 2}""", ProviderUsage.WithoutRouting("""{"a": 1, "useFor": "both", "b": 2}"""));
+        Assert.Equal("""{"a": {"useFor": 1}}""", ProviderUsage.WithoutRouting("""{"a": {"useFor": 1}, "useFor": "both"}"""));
+        Assert.Equal("{}", ProviderUsage.WithoutRouting("""{"useFor": "both"}"""));
+        Assert.Equal("""{"baseUrl": "https://e.invalid/"}""",
+            ProviderUsage.WithoutRouting("""{"useFor": "both", "baseUrl": "https://e.invalid/", "requestsAtOnce": 12}"""));
+        Assert.Equal("{}", ProviderUsage.WithoutRouting("""{"requestsAtOnce": 12}"""));
+        Assert.Equal("""{"useFor":"x"}""".Replace("useFor", "useFor2"), ProviderUsage.WithoutRouting("""{"useFor2":"x"}"""));
         foreach (var unchanged in new[] { "{}", """{"baseUrl": "https://e.invalid/"}""", """{"thinkingOnValue": "\"useFor\": \"both\""}""" })
-            Assert.Same(unchanged, ProviderUsage.WithoutUseFor(unchanged));
+            Assert.Same(unchanged, ProviderUsage.WithoutRouting(unchanged));
 
         var provider = new ProviderConfig(Guid.NewGuid(), null, "Embeddings", "llama.cpp", new Uri("https://e.invalid/"), "embed",
             TimeSpan.FromSeconds(30), true, 0, 8, """{"baseUrl": "https://e.invalid/", "embeddingDimensions": 8}""");

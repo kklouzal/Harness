@@ -18,7 +18,7 @@ internal static class ProviderRequestsAtOnce
     internal static readonly ProviderConfigurationFieldDescriptor LlamaCppField = Field(
         "Leave blank to use the number the server reports (its slots). Providers with the same address share the smallest number set.");
     internal static readonly ProviderConfigurationFieldDescriptor VllmField = Field(
-        "Leave blank to let Harness add work while the server has no request waiting (it reads /metrics), else 4. Set it for a hosted service, to what your plan allows. Providers with the same address share the smallest number set.");
+        "Leave blank to let Harness add work while the server has no request waiting (it reads /metrics), else 4. Set it when you may use only part of the server. Providers with the same address share the smallest number set.");
     internal static readonly ProviderConfigurationFieldDescriptor CodexField = Field(
         "Leave blank for 4. More subagents at once use up the account's limits faster. All your Codex providers share the smallest number set.");
     internal static readonly ProviderConfigurationFieldDescriptor ClaudeCodeField = Field(

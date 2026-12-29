@@ -16,6 +16,7 @@ public sealed class RunProviderPlacesTests
 {
     private const string TensorFoldUrl = "http://tensorfold.invalid/";
     private const string LlamaUrl = "http://llama.invalid/";
+    private const string VllmUrl = "http://vllm.invalid/";
 
     [Fact]
     public async Task AServerThatReportsItsLanesGetsThatManyRunsAndHoldsUpNoOther()
@@ -48,7 +49,7 @@ public sealed class RunProviderPlacesTests
     {
         var server = new Servers { Slots = 1 };
         var (places, _) = server.Places();
-        foreach (var provider in new[] { Provider(ProviderTypes.LlamaCpp, LlamaUrl), Provider(ProviderTypes.Vllm, "http://vllm.invalid/"),
+        foreach (var provider in new[] { Provider(ProviderTypes.LlamaCpp, LlamaUrl), Provider(ProviderTypes.Vllm, VllmUrl),
                      Provider(ProviderTypes.Codex, null) })
         {
             Take(places, provider, RunProviderPlaces.DefaultPerProvider - 1);
@@ -58,7 +59,7 @@ public sealed class RunProviderPlacesTests
             await places.SettleAsync();
             Assert.Equal(RunRoom.None, places.RoomFor(provider, Token));
         }
-        Assert.Equal(["/props"], server.Http.Paths);
+        Assert.Equal(["/props", "/metrics"], server.Http.Paths);
     }
 
     [Fact]
@@ -138,6 +139,227 @@ public sealed class RunProviderPlacesTests
         Assert.Equal(RunRoom.Any, places.RoomFor(Provider(ProviderTypes.LlamaCpp, LlamaUrl), Token));
     }
 
+    [Fact]
+    public void AStatedNumberReplacesTheReportedOneAndNeedsNoReading()
+    {
+        var server = new Servers { Slots = 32 };
+        var (places, _) = server.Places();
+        var provider = Provider(ProviderTypes.LlamaCpp, LlamaUrl);
+        Take(places, provider, 10, subagent: true);
+        Assert.Equal(RunRoom.Any, places.RoomFor(provider, Token, stated: 11));
+        Assert.Equal(RunRoom.Conversations, places.RoomFor(provider, Token, stated: 10));
+        // As many other runs as ever start beside a full team, or as many as the server takes when that is fewer.
+        Take(places, provider, 3);
+        Assert.Equal(RunRoom.Conversations, places.RoomFor(provider, Token, stated: 10));
+        Take(places, provider, 1);
+        Assert.Equal(RunRoom.None, places.RoomFor(provider, Token, stated: 10));
+        var small = Provider(ProviderTypes.Codex, null);
+        Take(places, small, 2, subagent: true);
+        Assert.Equal(RunRoom.Conversations, places.RoomFor(small, Token, stated: 2));
+        Take(places, small, 2);
+        Assert.Equal(RunRoom.None, places.RoomFor(small, Token, stated: 2));
+        Assert.Empty(server.Http.Paths);
+    }
+
+    [Fact]
+    public void ANativeAccountsProvidersShareItsPlacesAndClaudeCodeStaysWithinItsMemory()
+    {
+        var (places, _) = new Servers().Places();
+        var (owner, other) = (Guid.NewGuid(), Guid.NewGuid());
+        Take(places, Provider(ProviderTypes.ClaudeCode, null, owner), 4, subagent: true);
+        Assert.Equal(RunRoom.Conversations, places.RoomFor(Provider(ProviderTypes.ClaudeCode, null, owner), Token));
+        Assert.Equal(RunRoom.Any, places.RoomFor(Provider(ProviderTypes.Codex, null, owner), Token));
+        Assert.Equal(RunRoom.Any, places.RoomFor(Provider(ProviderTypes.ClaudeCode, null, other), Token));
+        // A larger number cannot be saved; one that is there all the same does not count.
+        var claude = Provider(ProviderTypes.ClaudeCode, null, owner);
+        Take(places, claude, ClaudeCodeSettings.MaximumRequestsAtOnce - 4, subagent: true);
+        Assert.Equal(RunRoom.Conversations, places.RoomFor(claude, Token, stated: 64));
+        Take(places, claude, ClaudeCodeSettings.MaximumSessions - ClaudeCodeSettings.MaximumRequestsAtOnce);
+        Assert.Equal(RunRoom.None, places.RoomFor(claude, Token, stated: 64));
+    }
+
+    [Fact]
+    public async Task VllmGetsMoreRunsOnlyWhileNothingWaitsForIt()
+    {
+        var server = new Servers { Vllm = (4, 0) };
+        var (places, wake) = server.Places();
+        var provider = Provider(ProviderTypes.Vllm, VllmUrl);
+        Take(places, provider, 4, subagent: true);
+        Assert.Equal(RunRoom.Conversations, places.RoomFor(provider, Token));
+        Assert.True(await wake.WaitAsync(TimeSpan.FromSeconds(10), Token));
+        Assert.Equal(RunRoom.Any, places.RoomFor(provider, Token));
+        Take(places, provider, 4, subagent: true);
+        Assert.Equal(RunRoom.Conversations, places.RoomFor(provider, Token));
+
+        server.Vllm = (6, 2); // Two of the eight wait: it has enough.
+        await RereadAsync();
+        Assert.Equal(RunRoom.Conversations, places.RoomFor(provider, Token));
+        server.Vllm = (8, 0);
+        await RereadAsync();
+        Assert.Equal(RunRoom.Any, places.RoomFor(provider, Token));
+        Take(places, provider, 4, subagent: true);
+        Assert.Equal(RunRoom.Conversations, places.RoomFor(provider, Token));
+
+        async Task RereadAsync()
+        {
+            server.Clock.Advance(RunProviderPlaces.ReadingLifetime);
+            places.RoomFor(provider, Token);
+            await places.SettleAsync();
+        }
+    }
+
+    [Fact]
+    public async Task VllmsGaugesAreSummedOverItsEngines()
+    {
+        var text = """
+            # HELP vllm:num_requests_running Number of requests in model execution batches.
+            # TYPE vllm:num_requests_running gauge
+            vllm:num_requests_running{engine="0",model_name="a} b"} 3.0
+            vllm:num_requests_running{engine="1",model_name="a} b"} 2.0
+            vllm:num_requests_waiting{engine="0",model_name="a} b"} 1.0 1700000000000
+            vllm:num_requests_waiting{engine="1",model_name="a} b"} 0.0
+            vllm:num_requests_waiting_by_reason{engine="0",reason="capacity"} 7.0
+            """;
+        var status = System.Net.HttpStatusCode.OK;
+        var reader = new VllmLoadReader(new TensorFoldServerStatsTests.Handler(_ => new(status) { Content = new StringContent(text) }));
+        var provider = Provider(ProviderTypes.Vllm, VllmUrl);
+        Assert.Equal(new VllmLoad(5, 1), await reader.ReadAsync(provider, Token));
+        text = "vllm:num_requests_running 3\n"; // Half an answer is none.
+        Assert.Null(await reader.ReadAsync(provider, Token));
+        status = System.Net.HttpStatusCode.NotFound;
+        Assert.Null(await reader.ReadAsync(provider, Token));
+        status = System.Net.HttpStatusCode.InternalServerError;
+        await Assert.ThrowsAsync<HttpRequestException>(() => reader.ReadAsync(provider, Token));
+    }
+
+    [Fact]
+    public async Task ARateLimitLetsRunsTakeTurnsAndGrowsByOneForEachAnswer()
+    {
+        var clock = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
+        var (places, _) = new Servers().Places(clock);
+        var provider = Provider(ProviderTypes.Vllm, VllmUrl);
+        var team = Take(places, provider, 8, subagent: true);
+        var calls = new List<RunProviderPlaces.Place.Call>();
+        foreach (var member in team) calls.Add(await EnterAsync(member));
+        // The server keeps three of eight and refuses the others.
+        for (var index = 7; index >= 3; index--) await RefuseAsync(calls[index], TimeSpan.FromSeconds(10));
+        Assert.Equal(RunRoom.Conversations, places.RoomFor(provider, Token, stated: 16));
+
+        // Nothing is sent before the Retry-After has passed, and then only as many as the server let through.
+        var waiting = team.Skip(3).Select(member => member.EnterAsync(Token).AsTask()).ToArray();
+        var lead = places.Take(provider, subagent: false).EnterAsync(Token).AsTask();
+        await AcceptAsync(calls[0]);
+        await Task.Delay(50, Token);
+        Assert.DoesNotContain(waiting.Append(lead), call => call.IsCompleted);
+        clock.Advance(TimeSpan.FromSeconds(10));
+        var leadCall = await lead.WaitAsync(TimeSpan.FromSeconds(10), Token); // The lead goes first.
+        await Task.Delay(50, Token);
+        Assert.DoesNotContain(waiting, call => call.IsCompleted); // Three requests again.
+
+        // One place for each that ends, in turn; no more than the limit let through until a minute is over.
+        await AcceptAsync(leadCall);
+        await AcceptAsync(await NextAsync(0));
+        await AcceptAsync(await NextAsync(1));
+        await Task.Delay(50, Token);
+        Assert.Equal(3, waiting.Count(call => call.IsCompleted));
+        clock.Advance(RunProviderPlaces.CeilingLifetime);
+        await AcceptAsync(await NextAsync(2)); // Its place and one more.
+        await NextAsync(3);
+        await NextAsync(4);
+        Assert.Equal(RunRoom.Conversations, places.RoomFor(provider, Token, stated: 16));
+
+        async Task<RunProviderPlaces.Place.Call> NextAsync(int index) => await waiting[index].WaitAsync(TimeSpan.FromSeconds(10), Token);
+    }
+
+    [Fact]
+    public async Task OnePersonsRequestGoesBeforeATeamsAndAnOldLimitIsForgotten()
+    {
+        var clock = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
+        var (places, _) = new Servers().Places(clock);
+        var provider = Provider(ProviderTypes.LlamaCpp, LlamaUrl);
+        var team = Take(places, provider, 2, subagent: true);
+        var people = Take(places, provider, 2);
+        await RefuseAsync(await EnterAsync(people[0]), retryAfter: null);
+        clock.Advance(ProviderTransientRetry.BaseDelay);
+        var first = await EnterAsync(people[0]);
+        var member = team[0].EnterAsync(Token).AsTask();
+        var person = people[1].EnterAsync(Token).AsTask();
+        await Task.Delay(50, Token);
+        Assert.False(member.IsCompleted || person.IsCompleted);
+        first.Dispose();
+        var second = await person.WaitAsync(TimeSpan.FromSeconds(10), Token);
+        Assert.False(member.IsCompleted);
+        second.Dispose();
+        (await member.WaitAsync(TimeSpan.FromSeconds(10), Token)).Dispose();
+        foreach (var place in team.Concat(people)) place.Dispose();
+        Take(places, provider, 3, subagent: true);
+        Assert.Equal(RunRoom.Conversations, places.RoomFor(provider, Token));
+        clock.Advance(RunProviderPlaces.LimitLifetime + TimeSpan.FromSeconds(1));
+        Assert.Equal(RunRoom.Any, places.RoomFor(provider, Token));
+    }
+
+    [Fact]
+    public async Task AProviderThatIsDownStartsNoSubagentAndGetsNoRequest()
+    {
+        var clock = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
+        await using var outages = new ProviderOutageTracker(new ProviderOutageTests.ScriptedProbe(), new ProviderOutageTests.RecordingOutageStore(),
+            NullLogger<ProviderOutageTracker>.Instance, clock);
+        var (places, _) = new Servers().Places(clock, outages);
+        var provider = Provider(ProviderTypes.Vllm, VllmUrl);
+        Assert.Equal(RunRoom.Any, places.RoomFor(provider, Token));
+        var place = places.Take(provider, subagent: true);
+        await outages.ReportAsync(provider, Guid.NewGuid(), new(ProviderTransientRetry.FailureKind.Connection, null, null), Token);
+        Assert.Equal(RunRoom.Conversations, places.RoomFor(provider, Token));
+        Assert.Equal(provider.Id, (await Assert.ThrowsAsync<ProviderHeldException>(() => place.EnterAsync(Token).AsTask())).Outage!.ProviderId);
+        // Another entry for the same server has an outage of its own, and a longer wait than a run stays active for pauses it.
+        var second = Provider(ProviderTypes.Vllm, VllmUrl);
+        var other = places.Take(second, subagent: false);
+        await RefuseAsync(await EnterAsync(other), ProviderTransientRetry.MaxRetryAfter + TimeSpan.FromSeconds(1));
+        Assert.Equal(ProviderTransientRetry.MaxRetryAfter + TimeSpan.FromSeconds(1),
+            (await Assert.ThrowsAsync<ProviderHeldException>(() => other.EnterAsync(Token).AsTask())).Failure!.RetryAfter);
+    }
+
+    // A native turn is one request to Harness and is not repeated, so it is never held back; its account's subagents are.
+    [Fact]
+    public async Task ANativeAccountsLimitStopsNewSubagentsUntilItResets()
+    {
+        var clock = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
+        var (places, _) = new Servers().Places(clock);
+        var provider = Provider(ProviderTypes.Codex, null, Guid.NewGuid());
+        var team = Take(places, provider, 4, subagent: true);
+        var turn = await EnterAsync(team[0]);
+        var failure = new CodexAppServerProtocolException("Limit reached.", new NativeRateLimitException("Limit reached.", TimeSpan.FromMinutes(5)));
+        await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => RunProviderPlaces.Place.Call.ObserveAsync(turn, Task.FromException<int>(failure)));
+        turn.Dispose();
+        foreach (var place in team) place.Dispose();
+        Assert.Equal(RunRoom.Conversations, places.RoomFor(provider, Token));
+        clock.Advance(TimeSpan.FromMinutes(5));
+        Assert.Equal(RunRoom.Any, places.RoomFor(provider, Token));
+        var one = places.Take(provider, subagent: true);
+        Assert.Equal(RunRoom.Conversations, places.RoomFor(provider, Token)); // One at a time until it answers.
+        var call = await EnterAsync(one);
+        await AcceptAsync(call);
+        clock.Advance(RunProviderPlaces.CeilingLifetime);
+        await AcceptAsync(await EnterAsync(one));
+        Assert.Equal(RunRoom.Any, places.RoomFor(provider, Token));
+    }
+
+    private static async Task<RunProviderPlaces.Place.Call> EnterAsync(RunProviderPlaces.Place place) =>
+        await place.EnterAsync(Token).AsTask().WaitAsync(TimeSpan.FromSeconds(10), Token);
+
+    private static async Task RefuseAsync(RunProviderPlaces.Place.Call call, TimeSpan? retryAfter)
+    {
+        await Assert.ThrowsAsync<ProviderHttpStatusException>(() => RunProviderPlaces.Place.Call.ObserveAsync(call,
+            Task.FromException<int>(new ProviderHttpStatusException("Too many requests.", 429, retryAfter))));
+        call.Dispose();
+    }
+
+    private static async Task AcceptAsync(RunProviderPlaces.Place.Call call)
+    {
+        Assert.Equal(1, await RunProviderPlaces.Place.Call.ObserveAsync(call, Task.FromResult(1)));
+        call.Dispose();
+    }
+
     [Theory]
     [InlineData(null, 64, 4)]
     [InlineData("12", 12, 12)]
@@ -181,6 +403,35 @@ public sealed class RunProviderPlacesTests
             var execution = Assert.IsType<RunExecutionSettlement.Execution>(await settlement.ClaimAsync(scene.Cs, () => { }, Token, places: places));
             claims.Add((execution, places.Take(execution.Claim.Provider, execution.Claim.IsSubagent)));
             return execution.Claim;
+        }
+    }
+
+    // Read where a run is claimed, so a change needs no restart and reaches runs that were queued before it.
+    [PostgreSqlFact]
+    public async Task EntriesOfOneServerUseTheSmallestStatedNumber()
+    {
+        await using var scene = await Scene.CreateAsync();
+        var (places, _) = new Servers { Lanes = 32 }.Places();
+        var settlement = new RunExecutionSettlement();
+        for (var i = 0; i < 9; i++) await scene.QueueAsync(scene.TensorFold, subagent: i > 0);
+        Assert.Equal(4, await ClaimAllAsync());
+        await scene.StateRequestsAsync(scene.TensorFold, 6);
+        Assert.Equal(2, await ClaimAllAsync());
+        // The same server under another address form, and another server.
+        await scene.AddProviderAsync("tensorfold", TensorFoldUrl + "v1/", requestsAtOnce: 7);
+        await scene.StateRequestsAsync(scene.LlamaCpp, 1);
+        await scene.StateRequestsAsync(scene.TensorFold, 8);
+        Assert.Equal(1, await ClaimAllAsync());
+
+        async Task<int> ClaimAllAsync()
+        {
+            var claimed = 0;
+            while (await settlement.ClaimAsync(scene.Cs, () => { }, Token, places: places) is { } execution)
+            {
+                places.Take(execution.Claim.Provider, execution.Claim.IsSubagent);
+                claimed++;
+            }
+            return claimed;
         }
     }
 
@@ -265,10 +516,10 @@ public sealed class RunProviderPlacesTests
 
     private static CancellationToken Token => TestContext.Current.CancellationToken;
 
-    private static List<IDisposable> Take(RunProviderPlaces places, ProviderConfig provider, int count, bool subagent = false) =>
+    private static List<RunProviderPlaces.Place> Take(RunProviderPlaces places, ProviderConfig provider, int count, bool subagent = false) =>
         [.. Enumerable.Range(0, count).Select(_ => places.Take(provider, subagent))];
 
-    private static ProviderConfig Provider(string type, string? url) => new(Guid.NewGuid(), null, type, type,
+    private static ProviderConfig Provider(string type, string? url, Guid? owner = null) => new(Guid.NewGuid(), owner, type, type,
         url is null ? null : new Uri(url), "test-model", TimeSpan.FromSeconds(30), true, 0);
 
     private static IConfiguration Configuration(params (string Key, string? Value)[] values) => new ConfigurationBuilder()
@@ -279,6 +530,7 @@ public sealed class RunProviderPlacesTests
         internal int? Lanes { get; set; }
         internal int? Slots { get; set; }
         internal bool HeldForMemory { get; set; }
+        internal (int Running, int Waiting)? Vllm { get; set; }
         internal TensorFoldServerStatsTests.ManualClock Clock { get; } = new();
         internal TensorFoldServerStatsTests.Handler Http { get; }
 
@@ -287,18 +539,26 @@ public sealed class RunProviderPlacesTests
             "/v1/stats" when Lanes is { } lanes => TensorFoldServerStatsTests.Json(
                 $$$"""{"object":"tensorfold.stats","schema_version":1,"limits":{"lanes":{{{lanes}}}},"load":{"held_for_memory":{{{(HeldForMemory ? "true" : "false")}}}}}"""),
             "/props" when Slots is { } slots => TensorFoldServerStatsTests.Json($$"""{"total_slots":{{slots}}}"""),
+            "/metrics" when Vllm is { } load => new(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent($"vllm:num_requests_running{{engine=\"0\"}} {load.Running}\nvllm:num_requests_waiting{{engine=\"0\"}} {load.Waiting}\n")
+            },
             _ => new(System.Net.HttpStatusCode.ServiceUnavailable)
         });
 
-        internal (RunProviderPlaces Places, RunWorkerWakeSignal Wake) Places(params (string Key, string? Value)[] settings)
+        internal (RunProviderPlaces Places, RunWorkerWakeSignal Wake) Places(params (string Key, string? Value)[] settings) =>
+            Places(Clock, null, settings);
+
+        internal (RunProviderPlaces Places, RunWorkerWakeSignal Wake) Places(TimeProvider clock, ProviderOutageTracker? outages = null,
+            params (string Key, string? Value)[] settings)
         {
             var wake = new RunWorkerWakeSignal();
-            return (new(Configuration(settings), new(Http, NullLogger<TensorFoldServerStatsReader>.Instance, Clock),
-                new(new OpenAiCompatibleContextService(Http), Clock), wake, NullLogger<RunProviderPlaces>.Instance, Clock), wake);
+            return (new(Configuration(settings), new(Http, NullLogger<TensorFoldServerStatsReader>.Instance, clock),
+                new(new OpenAiCompatibleContextService(Http), clock), new(Http), wake, NullLogger<RunProviderPlaces>.Instance, outages, clock), wake);
         }
     }
 
-    private sealed class Scene : IAsyncDisposable
+    internal sealed class Scene : IAsyncDisposable
     {
         private readonly PrivatePostgresSchema _schema = new();
         private readonly Guid _agent = Guid.NewGuid();
@@ -351,6 +611,15 @@ public sealed class RunProviderPlacesTests
         internal Task MoveTensorFoldAsync(string url) => ExecuteAsync(
             "UPDATE providers SET base_url=@url,configuration=jsonb_build_object('baseUrl',@url) WHERE id=@provider",
             ("url", url), ("provider", TensorFold));
+
+        internal Task StateRequestsAsync(Guid provider, int requests) => ExecuteAsync(
+            "UPDATE providers SET configuration=configuration || jsonb_build_object('requestsAtOnce',@requests) WHERE id=@provider",
+            ("provider", provider), ("requests", requests));
+
+        internal Task AddProviderAsync(string type, string url, int requestsAtOnce) => ExecuteAsync("""
+            INSERT INTO providers(id,owner_user_id,name,type,base_url,model,request_timeout_seconds,enabled,display_order,configuration)
+            VALUES(gen_random_uuid(),NULL,'Another',@type,@url,'test-model',30,TRUE,82,jsonb_build_object('baseUrl',@url,'requestsAtOnce',@requests))
+            """, ("type", type), ("url", url), ("requests", requestsAtOnce));
 
         internal async Task<long> CountAsync(string status) => (long)(await ScalarAsync("SELECT count(*) FROM runs WHERE status=@status", ("status", status)))!;
 
