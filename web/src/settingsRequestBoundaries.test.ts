@@ -46,7 +46,7 @@ function fixture(editing: string | null = idA) {
     settingsRequestGenerationRef: { current: 0 }, settingsWritePendingRef: { current: false }, settingsDraftGenerationRef: { current: 0 },
     settingsDraftPopulatedGenerationRef: { current: 0 },
     providerFormRef: { current: null as any }, providerDiscoveryRequestRef: { current: null }, providerDiscoveryAbortRef: { current: null },
-    selectedSettingsProviderIdRef: { current: editing }, selectedAgentIdRef: { current: null },
+    selectedSettingsProviderIdRef: { current: editing },
     providerFormReturnFocusRef: { current: null },
   }
   const state: Record<string, any> = {

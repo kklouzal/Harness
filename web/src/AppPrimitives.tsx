@@ -832,7 +832,7 @@ type QuestionInteractionState = 'active' | 'queued' | 'closed'
 export const QuestionWaitingForSelection = createContext<string | null>(null)
 
 /**
- * A one-step answer a surface offers for one question, beside its choices: Coding mode's
+ * A one-step answer a surface offers for one question, beside its choices: a coding conversation's
  * "Switch to Build" for a Plan-mode request (`ask_user` intent `request_build_mode`).
  */
 export type QuestionAction = { questionId: string; label: string; detail: string; busy: boolean; run: () => void }

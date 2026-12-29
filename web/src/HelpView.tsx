@@ -91,7 +91,7 @@ const applePlatform = typeof navigator !== 'undefined' && isApplePlatform(naviga
 
 /** The views in navigation order with what each is for; the two administrative ones say so. */
 const viewPurposes: Record<WorkspaceViewId, string> = {
-  chat: 'Talk with an agent in Chat or work on a project in Coding.',
+  chat: 'Talk with your agents, or work with one on a coding project.',
   cron: 'Prompts an agent runs on a schedule.',
   agents: 'Each agent’s name, system prompt, step limit and active memory.',
   devices: 'Connect computers, SSH hosts and voice satellites.',
@@ -132,7 +132,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <h4>Send your first message</h4>
             <ol>
               <li>Open <strong>Chat</strong>. On a phone, use the menu beside the Harness logo.</li>
-              <li>Open <strong>Conversations</strong>, choose an agent and select <strong>New conversation</strong>.</li>
+              <li>Select <strong>New conversation</strong>, choose an agent and select <strong>Start chat</strong>. With one agent the chat starts at once.</li>
               <li>Type your message and select <strong>Send</strong> or press <kbd>Enter</kbd>.</li>
             </ol>
             <h4>Find a view or conversation</h4>
@@ -147,11 +147,11 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
                 <dd>{viewPurposes[view]}</dd>
               </div>)}
             </dl>
-            <p>Go to searches views, agents, your Account panels and the current agent’s conversations. After two characters it also searches conversation titles across all your agents. Administrators can find Settings sections here.</p>
-            <p>You can switch between <strong>Chat</strong> and <strong>Coding</strong>, start a <strong>New conversation</strong>, open the current agent’s <strong>Memory status</strong>, <strong>Add cron job</strong> or <strong>Send feedback</strong> from the results.</p>
+            <p>Go to searches views, agents, your Account panels and your conversations. Choosing an agent starts a new conversation with it. Administrators can find Settings sections here.</p>
+            <p>You can start a <strong>New conversation</strong> or a <strong>New project</strong>, open the current agent’s <strong>Memory status</strong>, <strong>Add cron job</strong> or <strong>Send feedback</strong> from the results.</p>
             <h4>Return to your work</h4>
             <p>On a phone, the back button at the top of the page opens its list of conversations, jobs or sections. Use the button with the current view’s name to switch views.</p>
-            <p>Browser Back and Forward revisit views, Settings sections and Help topics. Reloading restores the current view, agent and conversation. Harness remembers each agent’s last conversation and Wiki page.</p>
+            <p>Browser Back and Forward revisit views, Settings sections and Help topics. Reloading restores the current view and conversation. Harness remembers each agent’s last Wiki page.</p>
             <h4>Check status or report a problem</h4>
             <p>Open <strong>System status</strong> for the API, database, and default provider and model for new chats. If a provider is down, check the number of paused conversations and the next connection attempt. Conversations resume automatically when the provider returns.</p>
             <p>Use <strong>Feedback</strong> at the right of the top bar to send administrators a problem, idea or question, optionally with a screenshot. Track it in Account → Feedback.</p>
@@ -160,8 +160,9 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
           <section className={workspaceClasses.surface} id="help-chat">
             <WorkspaceSurfaceHeader title="Chat" description="Each conversation keeps its own provider, model and thinking level." />
             <h4>Start or find a conversation</h4>
-            <p>Choose an agent above the list. <strong>New conversation</strong> opens the message box and uses your first message as the title. On a phone, <strong>New chat</strong> starts another chat with the same agent. To choose an agent and title together, open <strong>Options</strong>. Use <strong>Manage selected</strong> to rename or delete the current chat.</p>
-            <p><strong>Search chats</strong> looks through titles and messages across all your agents. A message result briefly highlights the matching message. <strong>Jump to latest</strong> returns to the newest message and follows new output again.</p>
+            <p><strong>Conversations</strong> lists everything in one place. <strong>Projects</strong> holds your coding conversations, each under its project. <strong>Chats</strong> holds the chats with all your agents, the latest first, with the agent’s name under the title. Select a conversation to open it. <strong>Show older</strong> lists earlier chats.</p>
+            <p><strong>New conversation</strong> asks which agent to talk with. The one you used last is already chosen, so <kbd>Enter</kbd> starts the chat. Your first message becomes the title unless you type one. On a phone, <strong>New chat</strong> above the messages does the same. Use <strong>Manage selected</strong> to rename or delete the open conversation.</p>
+            <p>The search box looks through titles, agent names and messages. A message result briefly highlights the matching message. <strong>Jump to latest</strong> returns to the newest message and follows new output again.</p>
             <p>A conversation moves to the top when a turn starts, even from another tab, device or channel. A badge marks conversations linked to Cloak. Messages you type here stay out of that channel.</p>
             <h4>Write and edit</h4>
             <ul>
@@ -176,7 +177,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
               <li><strong>Queue</strong> adds a separate turn. You can edit or delete a waiting message until it is sent.</li>
               <li><strong>Steer</strong> gives the first waiting message to the running agent at its next pause. Messages with files always wait for their own turn.</li>
               <li>With Claude Code, <strong>Interrupt</strong> stops the work and sends that message as the next turn.</li>
-              <li><strong>Stop</strong> ends the current run. The next queued message follows. When viewing a subagent, <strong>Stop main</strong> stops the parent run.</li>
+              <li><strong>Stop</strong> or <kbd>Esc</kbd> ends the current run. The next queued message follows. When viewing a subagent, <kbd>Esc</kbd> and <strong>Stop subagent</strong> stop only that subagent. <strong>Stop main</strong> stops the parent run.</li>
             </ul>
             <p>Up to 20 messages per conversation wait on the server, in order, across tabs and devices. They still run if you close the page. Additional messages wait in this tab for room. If the agent has stopped to ask a question and all 20 slots are full, answer or delete a queued message before adding another.</p>
             <p>Editing a queued message keeps its place in line. If it changes in another tab, select <strong>Review the current message</strong> to compare it with your text. <strong>Use text as draft</strong> keeps your text without sending it or moving the queued files and skills. <strong>Cancel edit</strong> leaves the queue alone.</p>
@@ -219,9 +220,9 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
           </section>
 
           <section className={workspaceClasses.surface} id="help-coding">
-            <WorkspaceSurfaceHeader title="Coding" description="Open Chat → Coding to work on a Git repository managed by Harness." />
+            <WorkspaceSurfaceHeader title="Coding" description="Work with an agent on a Git repository managed by Harness." />
             <h4>Choose a project and branch</h4>
-            <p>Create an empty project, copy an agent’s workspace or clone a GitHub repository. Store it on the server or a network share. Each coding conversation has its own branch and working folder.</p>
+            <p>In Chat, select <strong>New project</strong>. Create an empty project, copy an agent’s workspace or clone a GitHub repository. Store it on the server or a network share. Open the project under <strong>Projects</strong> and select <strong>New conversation</strong> there. Each coding conversation has its own branch and working folder.</p>
             <p>The bar above the messages shows the branch and its state. Use <strong>Plan</strong> to read and propose changes without editing files. Switch to <strong>Build</strong> to carry them out. Harness commits file changes to the conversation’s branch when a turn finishes.</p>
             <h4>Follow a long task</h4>
             <p>For a longer task, the main agent keeps a <strong>Task ledger</strong> above the messages: the goal, its parts, and which subagents work on them. Open it to read each part, or choose a subagent’s name to see its work. A part marked <strong>Needs you</strong> says what you must decide or provide. Answer in a message.</p>
@@ -241,7 +242,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
 
           <section className={workspaceClasses.surface} id="help-teams">
             <WorkspaceSurfaceHeader title="Subagents" description="An agent can hand parts of a task to a team of subagents it starts itself." />
-            <p>In a coding conversation, the main agent leads. It splits larger work into parts, gives them to subagents, then checks and combines the results. It makes small changes itself. In Chat mode, the agent decides when a subagent helps.</p>
+            <p>In a coding conversation, the main agent leads. It splits larger work into parts, gives them to subagents, then checks and combines the results. It makes small changes itself. In a chat, the agent decides when a subagent helps.</p>
             <p>Each member’s row shows its state and token use. Open it to read the transcript, then choose <strong>Back to Main</strong> to return. Only the main conversation takes your messages. <strong>Team messages</strong> shows what members sent each other.</p>
             <p><strong>Stop subagent</strong> stops that member’s current run. The main agent learns that you stopped it and may resume it later. An ended row shows who stopped it or which time or token limit it reached.</p>
             <p>The <strong>turn budget</strong> covers the whole team. Once it runs out, all members stop and no others start. Administrators set limits in Settings → Runtime → Subagents. Ended members retire after the configured inactivity period (one hour by default). Each row shows when, and Harness keeps the transcript.</p>
@@ -250,7 +251,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
           <section className={workspaceClasses.surface} id="help-agents">
             <WorkspaceSurfaceHeader title="Agents and memory" description="An agent is a name, a system prompt and its own memory and workspace." />
             <h4>Configure an agent</h4>
-            <p>In <strong>Agents</strong>, edit the name, system prompt and step limit. Voice channels use the gender setting to distinguish speech about the agent from speech addressed to it. Choose <strong>Open chat</strong> to see this agent’s conversations.</p>
+            <p>In <strong>Agents</strong>, edit the name, system prompt and step limit. Voice channels use the gender setting to distinguish speech about the agent from speech addressed to it. Choose <strong>New chat</strong> to start a conversation with this agent.</p>
             <p><strong>Instruction files</strong> previews the workspace instructions for each run. Harness reads <code>AGENTS.md</code>, falling back to <code>CLAUDE.md</code>. Subagents use <code>SUBAGENTS.md</code> when present. Coding conversations use the project’s files.</p>
             <p>Deleting an agent removes its conversations, history, memory, cron jobs and channel bindings. Your skills stay in the Skill Library.</p>
             <h4>Check what the agent recalls</h4>
@@ -410,7 +411,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
               <div><dt><kbd>{shortcut}</kbd></dt><dd>Open Go to from anywhere. In a terminal the key stays with the terminal.</dd></div>
               <div><dt><kbd>Enter</kbd> / <kbd>Shift</kbd>+<kbd>Enter</kbd></dt><dd>In the message box: send, or start a new line.</dd></div>
               <div><dt><kbd>/</kbd></dt><dd>At the start of a message: open the command menu. <kbd>↑</kbd> <kbd>↓</kbd> choose, <kbd>Tab</kbd> completes, <kbd>Enter</kbd> completes or, once the name is typed in full, runs the command; <kbd>Esc</kbd> closes.</dd></div>
-              <div><dt><kbd>Esc</kbd></dt><dd>Close the open dialog, menu or status panel, or take back an armed Confirm.</dd></div>
+              <div><dt><kbd>Esc</kbd></dt><dd>Close the open dialog, menu or status panel, or take back an armed Confirm. While you edit a message, cancel the edit. With nothing open and the message box or the page in use, stop the running response. In a terminal the key stays with the terminal.</dd></div>
               <div><dt><kbd>Tab</kbd> from the top</dt><dd>The first stops are <strong>Skip to workspace</strong> and, in a conversation, <strong>Skip to message composer</strong>.</dd></div>
             </dl>
             <p>For a destructive action, the first press shows <strong>Confirm</strong> and <strong>Cancel</strong>. Choose Confirm to proceed. Moving away with the keyboard cancels the confirmation.</p>

@@ -1,6 +1,5 @@
-// The Coding mode's views, loaded as one code-split chunk by ChatWorkspace: Chat mode
-// (the default) never downloads them. Snapshot decoding and the coding hooks stay in the main bundle.
-export { ProjectRail } from './ProjectRail.tsx'
+// The coding conversation's views and the project dialogs, loaded as one code-split chunk by ChatWorkspace: someone who
+// only chats never downloads them. The list's Projects section, snapshot decoding and the coding hooks stay in the main bundle.
 export { CodingBar } from './CodingBar.tsx'
 export { CodingInspector } from './CodingInspector.tsx'
-export { CodingConversationDialog, ProjectCreateDialog, ProjectSettingsDialog } from './ProjectDialogs.tsx'
+export { CodingConversationDialog, NewProjectDialog, ProjectSettingsDialog } from './ProjectDialogs.tsx'

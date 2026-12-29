@@ -1,7 +1,7 @@
 import type { Dispatch, FormEvent, SetStateAction } from 'react'
 import { AcknowledgedResponseError, ApiError, api as defaultApi, jsonRequest } from './appApi.ts'
 import { latestRequestGuard } from './appState.ts'
-import type { Conversation, ProviderStatus, RegistryProviderStatus, RuntimeSettings } from './appTypes.ts'
+import type { ProviderStatus, RegistryProviderStatus, RuntimeSettings } from './appTypes.ts'
 import { isRecord } from './jsonValues.ts'
 import { decodeProviderDeletionPreview, providerDeletionBlocker, providerDeletionPath, type ProviderDeletionPreview } from './providerDeletion.ts'
 import { captureProviderDiscoverySource, providerDiscoveryRequestIsCurrent, providerDiscoverySourceMatches, type ProviderDiscoverySource } from './providerDiscovery.ts'
@@ -24,7 +24,6 @@ import {
 } from './providerRegistry.ts'
 import { decodeProviderModelCatalog, type ProviderModelCatalog } from './providerSelection.ts'
 import { decodeRuntimeSettings, reservePercentage } from './runtimeSettings.ts'
-import { decodeConversations } from './workspaceContracts.ts'
 import type { SettingsRegistryId } from './workspaceNavigation.ts'
 
 type Setter<T> = Dispatch<SetStateAction<T>>
@@ -121,7 +120,6 @@ export type ProviderRegistryEnvironment = SettingsDom & {
   providerEditorGenerationRef: Ref<number>
   providerFormReturnFocusRef: Ref<HTMLElement | null>
   selectedSettingsProviderIdRef: Ref<string | null>
-  selectedAgentIdRef: { readonly current: string | null }
   setProvidersLoading: Setter<boolean>
   setProviderError: Setter<string | null>
   setProviderNotice: Setter<string | null>
@@ -139,7 +137,6 @@ export type ProviderRegistryEnvironment = SettingsDom & {
   setRegistryStatusLoading: Setter<boolean>
   setProviderStatus: Setter<ProviderStatus | null>
   setProviderRemovalReview: Setter<ProviderDeletionPreview | null>
-  setConversations: Setter<Conversation[]>
   setContextEstimate: (value: null) => void
   acknowledgeContextControlChange: (editedProviderId?: string) => void
   refreshRegistryProviderStatus: (providerId: string) => void
@@ -152,11 +149,11 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
     providers, providerPlugins, providerMutation, providerFormMode, editingProviderId, providerForm,
     providerModelCatalogLoading, providerRemovalReview, providerFormRef, providerDiscoveryRequestRef, providerDiscoveryAbortRef,
     providerMutationPendingRef, providerLoadGenerationRef, providerEditorGenerationRef, providerFormReturnFocusRef,
-    selectedSettingsProviderIdRef, selectedAgentIdRef, setProvidersLoading, setProviderError, setProviderNotice,
+    selectedSettingsProviderIdRef, setProvidersLoading, setProviderError, setProviderNotice,
     setProviderMutation, setProviderForm, setProviderFormErrors, setProviderFormMode, setEditingProviderId,
     setProviderModelCatalog, setProviderModelCatalogLoading, setProviderDiscoveryConnectionStatus,
     setSelectedSettingsProviderId, setSettingsRegistry, setRegistryProviderStatus,
-    setRegistryStatusLoading, setProviderStatus, setProviderRemovalReview, setConversations, setContextEstimate,
+    setRegistryStatusLoading, setProviderStatus, setProviderRemovalReview, setContextEstimate,
     acknowledgeContextControlChange, refreshRegistryProviderStatus, loadProviders, api,
     window, document, HTMLElement,
   } = environment
@@ -500,23 +497,14 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
       setProviderRemovalReview(null)
       if (selectedSettingsProviderIdRef.current === provider.id) closeProviderForm()
       await loadProviders()
-      const agentId = selectedAgentIdRef.current
-      if (agentId) {
-        const updated = decodeConversations(await api<unknown>(`/api/agents/${encodeURIComponent(agentId)}/conversations`), agentId)
-        if (selectedAgentIdRef.current === agentId) {
-          const byId = new Map(updated.map((conversation) => [conversation.id, conversation]))
-          setConversations((current) => current.map((conversation) => conversation.providerId === provider.id
-            ? byId.get(conversation.id) ?? conversation
-            : conversation))
-          setContextEstimate(null)
-        }
-      }
+      // The server announces every conversation it moved to another provider (conversationDirectory.ts).
+      setContextEstimate(null)
       setProviderNotice(isRecord(removal) && removal.status === 'retiring'
         ? 'Provider disabled. Its removal finishes when other accounts\' work on it settles; conversations and historical attribution are preserved.'
         : 'Provider removed. Conversations and historical attribution were preserved.')
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Provider removal failed.'
-      setProviderError(removed ? `Provider was removed, but refreshing the updated conversations failed: ${message}` : message)
+      setProviderError(removed ? `Provider was removed, but refreshing the provider list failed: ${message}` : message)
     } finally {
       providerMutationPendingRef.current = false
       setProviderMutation(null)

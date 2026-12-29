@@ -127,7 +127,7 @@ export function CommandPalette({ destinations, searchConversations, shortcut, on
         ))}
       </div>
       <p className="muted command-palette-empty" role="status">{searching ? 'Searching conversations…'
-        : current?.failed ? <>Could not search other agents’ conversations. <button className="link-button" onClick={() => {
+        : current?.failed ? <>Could not search older conversations. <button className="link-button" onClick={() => {
           list.current?.closest('dialog')?.querySelector('input')?.focus()
           setFound(null)
           setSearchAttempt(value => value + 1)

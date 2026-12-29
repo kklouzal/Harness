@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { decodeAgent, decodeAgents, decodeConversation, decodeConversations, decodeExecutionScopes } from './workspaceContracts.ts'
+import { decodeAgent, decodeAgents, decodeConversation, decodeConversationPage, decodeExecutionScopes } from './workspaceContracts.ts'
 
 const agent = { id: 'a1', ownerUserId: 'u1', name: 'Builder', systemPrompt: '', stepLimit: null, gender: 'female' }
 const conversation = { id: 'c1', ownerUserId: 'u1', agentId: 'a1', title: 'Plan', providerId: 'p1',
@@ -24,14 +24,19 @@ test('agents decode to exactly the response fields and reject malformed or dupli
   assert.throws(() => decodeAgents([agent, agent]), /duplicate/)
 })
 
-test('conversation lists must belong to the requested agent', () => {
-  assert.deepEqual(decodeConversations([conversation], 'a1'), [{ ...conversation, channelChatter: false }])
+test('a page of conversations covers all agents, or only the requested one', () => {
+  const other = { ...conversation, id: 'c2', agentId: 'a2' }
+  assert.deepEqual(decodeConversationPage({ conversations: [conversation, other], nextCursor: 'cursor' }),
+    { conversations: [{ ...conversation, channelChatter: false }, { ...other, channelChatter: false }], nextCursor: 'cursor' })
+  assert.equal(decodeConversationPage({ conversations: [conversation], nextCursor: null }, 'a1').conversations.length, 1)
+  for (const invalid of [null, [conversation], { conversations: [conversation] }, { conversations: [conversation], nextCursor: '' }, { conversations: {}, nextCursor: null }])
+    assert.throws(() => decodeConversationPage(invalid), /Conversation list returned an invalid response/)
   assert.deepEqual(decodeConversation({ ...conversation, reasoningEffort: 'high' }).reasoningEffort, 'high')
-  assert.throws(() => decodeConversations([conversation], 'a2'), /Conversation data is invalid/)
+  assert.throws(() => decodeConversationPage({ conversations: [conversation, other], nextCursor: null }, 'a1'), /Conversation data is invalid/)
   for (const invalid of [{ ...conversation, title: '' }, { ...conversation, providerId: null }, { ...conversation, selectedModel: '' },
     { ...conversation, reasoningEffort: '' }, { ...conversation, providerName: 7 }])
     assert.throws(() => decodeConversation(invalid), /Conversation data is invalid/)
-  assert.throws(() => decodeConversations([conversation, conversation], 'a1'), /duplicate/)
+  assert.throws(() => decodeConversationPage({ conversations: [conversation, conversation], nextCursor: null }), /duplicate/)
 })
 
 test('a conversation says whether it has channel chatter; absent is none', () => {
@@ -44,10 +49,17 @@ test('a conversation says whether it has channel chatter; absent is none', () =>
 test('a conversation names its coding project, or null for an ordinary conversation', () => {
   assert.equal(decodeConversation({ ...conversation, projectId: 'project-1' }).projectId, 'project-1')
   assert.equal(decodeConversation(conversation).projectId, null)
-  // Absent is not ordinary: a list without the field cannot be split between Conversation and Coding mode.
+  // Absent is not ordinary: a list without the field cannot tell chats from coding conversations.
   const { projectId: _omitted, ...legacy } = conversation
   for (const invalid of [legacy, { ...conversation, projectId: '' }, { ...conversation, projectId: 4 }])
     assert.throws(() => decodeConversation(invalid), /Conversation data is invalid/)
+})
+
+test('a conversation read by its ID names its scheduled job; absent is none', () => {
+  assert.equal(decodeConversation({ ...conversation, cronJobId: 'job-1' }).cronJobId, 'job-1')
+  assert.equal('cronJobId' in decodeConversation({ ...conversation, cronJobId: null }), false)
+  assert.equal('cronJobId' in decodeConversation(conversation), false)
+  for (const cronJobId of ['', 4]) assert.throws(() => decodeConversation({ ...conversation, cronJobId }), /Conversation data is invalid/)
 })
 
 test('a subagent child names its parent conversation; the field is required and a child has no project', () => {

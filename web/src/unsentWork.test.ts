@@ -7,13 +7,10 @@ import {
   describeLocalUnsentWork,
   removeAgentFromComposerSession,
   removeConversationsFromComposerSession,
-  resolveUnsentNavigation,
-  safeUnsentRoute,
   summarizeAgentUnsentWork,
   summarizeConversationUnsentWork,
   summarizeSessionUnsentWork,
   summarizeUnsentWork,
-  unsentNavigationMatchesLoad,
 } from './unsentWork.ts'
 
 const deletionPolicy = {
@@ -60,27 +57,25 @@ test('recovered prototype-named queues summarize without inherited drafts or met
   const recovered = decodeComposerSession('{"version":2,"drafts":{"keep":"draft"},"queues":{"constructor":[{"id":"queued","content":"work","phase":"failed"}],"__proto__":[{"id":"other","content":"more","phase":"failed"}]},"conversations":{}}')
   const items = summarizeUnsentWork(recovered, 'keep')
   assert.equal(items.length, 2)
-  assert.ok(items.every(item => !item.draft && item.queuedCount === 1 && item.agentId === null && item.title === 'Unavailable conversation'))
+  assert.ok(items.every(item => !item.draft && item.queuedCount === 1 && item.routeStatus === 'unresolved' && item.title === 'Unavailable conversation'))
   assert.equal(summarizeConversationUnsentWork(recovered, 'constructor').queuedTurnCount, 1)
   assert.equal(summarizeConversationUnsentWork(recovered, 'toString').conversationCount, 0)
 })
 
-test('summary exposes no message bodies and distinguishes exact, unresolved, and stale targets', () => {
-  const items = summarizeUnsentWork(state, 'selected', knownA, 'a')
-  assert.deepEqual(items.map(({ title, draft, queuedCount, headStatus, routeStatus, orphan }) => (
-    { title, draft, queuedCount, headStatus, routeStatus, orphan }
-  )), [
-    { title: 'Both', draft: true, queuedCount: 1, headStatus: 'ambiguous', routeStatus: 'unresolved', orphan: true },
-    { title: 'Draft current', draft: true, queuedCount: 0, headStatus: 'ready', routeStatus: 'routable', orphan: false },
-    { title: 'Failed current', draft: false, queuedCount: 1, headStatus: 'failed', routeStatus: 'routable', orphan: false },
-    { title: 'Unavailable conversation', draft: true, queuedCount: 0, headStatus: 'ready', routeStatus: 'unresolved', orphan: true },
+test('unsent work is listed without message bodies, and says whether its conversation can be opened', () => {
+  const items = summarizeUnsentWork(state, 'selected', [...knownA, ...knownB], new Set(['orphan']))
+  assert.deepEqual(items.map(({ title, draft, queuedCount, headStatus, routeStatus }) => ({ title, draft, queuedCount, headStatus, routeStatus })), [
+    { title: 'Both current', draft: true, queuedCount: 1, headStatus: 'ambiguous', routeStatus: 'routable' },
+    { title: 'Draft current', draft: true, queuedCount: 0, headStatus: 'ready', routeStatus: 'routable' },
+    { title: 'Failed current', draft: false, queuedCount: 1, headStatus: 'failed', routeStatus: 'routable' },
+    // The server was asked for this one and does not know it.
+    { title: 'Unavailable conversation', draft: true, queuedCount: 0, headStatus: 'ready', routeStatus: 'missing' },
   ])
   assert.equal(JSON.stringify(items).includes('secret'), false)
-
-  const missing = summarizeUnsentWork(state, 'selected', knownA.filter(({ id }) => id !== 'draft'), 'a')
-    .find(({ conversationId }) => conversationId === 'draft')
-  assert.equal(missing?.routeStatus, 'missing')
-  assert.equal(missing?.orphan, true)
+  // A conversation that is not loaded says nothing about its existence: only an answer that lacks it does.
+  const unread = summarizeUnsentWork(state, 'selected', knownA.filter(({ id }) => id !== 'draft'))
+  assert.deepEqual(unread.map(({ title, routeStatus }) => [title, routeStatus]),
+    [['Both', 'unresolved'], ['Draft only', 'unresolved'], ['Failed current', 'routable'], ['Unavailable conversation', 'unresolved']])
 })
 
 test('skill selections alone keep one routable draft and retire with the right agent', () => {
@@ -93,65 +88,14 @@ test('skill selections alone keep one routable draft and retire with the right a
   const summary = summarizeSessionUnsentWork(restored, null)
   assert.equal(summary.draftCount, 1)
   assert.equal(summary.conversationCount, 1)
-  const items = summarizeUnsentWork(restored, 'both', knownB, 'b')
+  const items = summarizeUnsentWork(restored, 'both', knownB)
   assert.equal(items.length, 1)
-  assert.equal(items[0]?.agentId, 'a')
+  assert.equal(items[0]?.title, 'Draft current')
   assert.equal(items[0]?.draft, true)
   assert.equal(JSON.stringify(items).includes(chip.title), false)
   assert.deepEqual(removeAgentFromComposerSession(restored, 'b').skills, restored.skills)
   assert.equal(removeAgentFromComposerSession(restored, 'a').skills, undefined)
   assert.equal(removeConversationsFromComposerSession(restored, ['draft']).skills, undefined)
-})
-
-test('safe routing requires an exact live agent and conversation reconciliation', () => {
-  const agents = [{ id: 'a' }, { id: 'b' }]
-  assert.deepEqual(safeUnsentRoute({ agentId: 'b', conversationId: 'both' }, agents, knownB, 'b'),
-    { agentId: 'b', conversationId: 'both' })
-  assert.equal(safeUnsentRoute({ agentId: 'b', conversationId: 'both' }, agents, knownA, 'a'), null)
-  assert.equal(safeUnsentRoute({ agentId: 'a', conversationId: 'both' }, agents, knownB, 'b'), null)
-  assert.equal(safeUnsentRoute({ agentId: null, conversationId: 'orphan' }, agents, knownA, 'a'), null)
-})
-
-test('navigation consumes only the exact request generation and intended agent load', () => {
-  const first = { generation: 1, agentId: 'a', conversationId: 'draft' }
-  const latest = { generation: 2, agentId: 'b', conversationId: 'both' }
-
-  const staleAgentLoad = { generation: 10, agentId: 'a', navigationGeneration: first.generation }
-  const supersededLoad = { generation: 11, agentId: 'b', navigationGeneration: latest.generation }
-  const wrongRequestLoad = { generation: 12, agentId: 'b', navigationGeneration: first.generation }
-  const matchingLoad = { generation: 12, agentId: 'b', navigationGeneration: latest.generation }
-  assert.equal(unsentNavigationMatchesLoad(latest, staleAgentLoad, 10), false)
-  assert.equal(unsentNavigationMatchesLoad(latest, supersededLoad, 12), false)
-  assert.equal(unsentNavigationMatchesLoad(latest, wrongRequestLoad, 12), false)
-  assert.equal(unsentNavigationMatchesLoad(latest, matchingLoad, 12), true)
-  assert.equal(resolveUnsentNavigation(latest, staleAgentLoad, 10, knownA), null)
-  assert.equal(resolveUnsentNavigation(latest, supersededLoad, 12, knownB), null)
-  assert.equal(resolveUnsentNavigation(latest, wrongRequestLoad, 12, knownB), null)
-  assert.deepEqual(resolveUnsentNavigation(latest, matchingLoad, 12, knownB),
-    { agentId: 'b', conversationId: 'both' })
-})
-
-test('a mode-switch navigation that names no conversation consumes its load without a target', () => {
-  // Restoring a Chat page mode whose last selection had no conversation: the load is matched (so no
-  // default conversation is chosen) but nothing is opened.
-  const request = { generation: 4, agentId: 'b', conversationId: null, mode: 'coding' as const }
-  const load = { generation: 21, agentId: 'b', navigationGeneration: request.generation }
-  assert.equal(unsentNavigationMatchesLoad(request, load, 21), true)
-  assert.equal(resolveUnsentNavigation(request, load, 21, knownB), null)
-})
-
-test('same-agent absence does not fall back and a moved target is removable', () => {
-  const request = { generation: 3, agentId: 'a', conversationId: 'draft' }
-  const moved = [{ id: 'draft', agentId: 'b', title: 'Moved' }]
-  assert.equal(resolveUnsentNavigation(request,
-    { generation: 20, agentId: 'a', navigationGeneration: request.generation }, 20, []), null)
-  assert.equal(resolveUnsentNavigation(request,
-    { generation: 20, agentId: 'a', navigationGeneration: request.generation }, 20, moved), null)
-
-  const item = summarizeUnsentWork(state, 'selected', moved, 'a')
-    .find(({ conversationId }) => conversationId === 'draft')
-  assert.equal(item?.routeStatus, 'missing')
-  assert.equal(item?.orphan, true)
 })
 
 test('local removal description reports counts and ambiguous delivery without message bodies', () => {

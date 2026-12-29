@@ -75,14 +75,14 @@ export function SettingsPanel({ active, bindingsActive, settings }: {
   bindingsActive: boolean
   settings: SettingsController
 }) {
-  const { agents, openChannelConversation, openSettingsSection, providerPlugins, providers, settingsRegistry } = settings
+  const { agents, openConversation, openSettingsSection, providerPlugins, providers, settingsRegistry } = settings
   return (
     <ChannelSettings
       active={bindingsActive || active && settingsRegistry === 'channels' && settings.settingsSection === 'channels'}
       bindingsActive={bindingsActive}
       agents={agents}
       agentListState={settings.agentListState}
-      onOpenConversation={openChannelConversation}
+      onOpenConversation={(_agentId, conversationId) => openConversation(conversationId)}
       onSelectAccount={proceed => { if (!bindingsActive) openSettingsSection('channels', proceed); else proceed() }}
       providerPlugins={providerPlugins}
       providers={providers}

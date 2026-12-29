@@ -1,12 +1,15 @@
 import { memo, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { api } from './appApi.ts'
-import { conversationSearchPath, decodeConversationSearch, decodeMessageSearch, messageSearchPath, type ConversationSearchHit, type ConversationDirectoryStatus, type MessageSearchHit } from './conversationCreation.ts'
-import { formatDateTime } from './dateTime.ts'
+import { conversationSearchPath, decodeConversationSearch, decodeMessageSearch, messageSearchPath, type ConversationSearchHit, type MessageSearchHit } from './conversationCreation.ts'
+import { formatDate, formatDateTime, formatTime } from './dateTime.ts'
 import type { Agent, Conversation } from './appTypes.ts'
 import { memoryRequestAttentionText, type AttentionPage } from './notifications.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { channelConversationBadge, type ChannelConversation } from './channelConversations.ts'
-import { AgentSelector, ConfirmButton, CountBadge, WorkspaceEmptyState, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
+import type { ConversationDirectoryView } from './conversationDirectory.ts'
+import { ProjectSection, type ProjectSectionProps } from './ProjectSection.tsx'
+import { ConfirmButton, WorkspaceEmptyState, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
+import { useFocusAfter } from './focusRestore.ts'
 import { Icon } from './icons.tsx'
 import { chatSetupCopy, type ChatSetupNeed, type ChatSetupTarget } from './chatSetup.ts'
 
@@ -22,135 +25,114 @@ export type AttentionView = {
 
 type ConversationRailProps = {
   agents: Agent[]
-  conversations: Conversation[]
+  /** The Chats section: chats of every agent, newest activity first (chatSelection.ts listedChats). */
+  chats: Conversation[]
+  directory: Pick<ConversationDirectoryView<Conversation>, 'status' | 'reachesBackTo' | 'older'>
+  showOlder: () => void
+  /** The Projects section. */
+  projects: Omit<ProjectSectionProps, 'agents' | 'selectedConversationId'>
   /** The conversations a channel binding writes to, by conversation ID (empty for a User). */
   channelConversations: ReadonlyMap<string, ChannelConversation>
   attention: AttentionView
-  selectedAgent: Agent | null
-  selectedConversation: Conversation | null
   selectedConversationId: string | null
-  loadingAgents: boolean
   /** The agent list could not be read: not the same as having no agent. */
   agentsLoadFailed: boolean
   loadingConversations: boolean
-  directoryStatus: ConversationDirectoryStatus
   /** What a conversation still needs before it can start (chatSetup.ts): shown here on phones, where the rail is the
    * first thing seen; wider screens show it in the content pane, or here too while that pane shows a conversation. */
   setup: ChatSetupNeed | null
   administrator: boolean
   openSetup: (target: ChatSetupTarget) => void
-  editConversationTitle: string
-  conversationEditStatus: string | null
-  savingConversationId: string | null
-  deletingConversationId: string | null
-  selectedConversationMutating: boolean
-  selectedAgentMutating: boolean
-  conversationDeletionAllowed: boolean
-  conversationDeletionLabel: string | undefined
-  deletionKey: string
-  conversationDeletionMessage: () => string
-  conversationTitle: string
-  newConversationAgentId: string
-  creatingConversation: boolean
-  newConversationAgentMutating: boolean
-  setEditConversationTitle: (value: string) => void
-  setConversationTitle: (value: string) => void
-  setNewConversationAgentId: (value: string) => void
-  updateConversation: (event: FormEvent) => void
-  createConversation: (event: FormEvent) => void
-  /** Creates an untitled conversation of the selected agent in one step. */
-  createQuickConversation: () => void
-  deleteConversation: () => void
-  selectConversation: (conversationId: string) => void
-  selectAgent: (agentId: string) => void
-  openChannelConversation: (agentId: string, conversationId: string) => void
+  /** A conversation is being created, or the only agent is being changed. */
+  creating: boolean
+  /** Asks which agent to chat with; with one agent the conversation is created at once. */
+  newConversation: () => void
+  newProject: () => void
+  openConversation: (conversationId: string) => void
   /** Opens Memory Wiki → Memory status for an agent whose memory request failed. */
   openMemoryStatus: (agentId: string) => void
   /** Opens a message-search hit's conversation at that message. */
   openMessageHit: (hit: MessageSearchHit) => void
-  /** The Chat page's Conversation/Coding switch. */
-  modeSwitch: ReactNode
+  /** What the last project action did. */
+  notice: ReactNode
+  /** Rename and delete for the selected conversation. */
+  manageControls: ReactNode
 }
 
-/** Conversation directory and per-conversation controls. Memoized so transcript
- * streaming and composer typing in the chat owner do not re-render the rail. */
+/** When a chat was last active: the time today, else the day. */
+function activityLabel(conversation: Conversation): string {
+  const at = conversation.lastActivityAt ?? conversation.createdAt
+  if (!at) return ''
+  return new Date(at).toDateString() === new Date().toDateString() ? formatTime(at) : formatDate(at)
+}
+
+/**
+ * The one conversation list: what waits for the person, projects with their coding conversations, and the chats of
+ * every agent. The chosen conversation decides whether the page shows the coding controls. Memoized so transcript
+ * streaming and composer typing in the chat owner do not re-render it.
+ */
 export const ConversationRail = memo(function ConversationRail({
-  agents, conversations, channelConversations, attention, selectedAgent, selectedConversation, selectedConversationId,
-  loadingAgents, agentsLoadFailed, loadingConversations, directoryStatus, setup, administrator, openSetup, editConversationTitle, conversationEditStatus, savingConversationId,
-  deletingConversationId, selectedConversationMutating, selectedAgentMutating, conversationDeletionAllowed,
-  conversationDeletionLabel, conversationDeletionMessage, deletionKey, conversationTitle, newConversationAgentId,
-  creatingConversation, newConversationAgentMutating, setEditConversationTitle, setConversationTitle,
-  setNewConversationAgentId, updateConversation, createConversation, createQuickConversation, deleteConversation,
-  selectConversation, selectAgent, openChannelConversation, openMemoryStatus, openMessageHit, modeSwitch,
+  agents, chats, directory, showOlder, projects, channelConversations, attention, selectedConversationId, agentsLoadFailed, loadingConversations,
+  setup, administrator, openSetup, creating, newConversation, newProject, openConversation, openMemoryStatus, openMessageHit, notice, manageControls,
 }: ConversationRailProps) {
   const page = attention.page
-  const duplicateTitles = useMemo(() => {
-    const seen = new Set<string>()
-    const duplicates = new Set<string>()
-    for (const { title } of conversations) {
-      if (seen.has(title)) duplicates.add(title)
-      else seen.add(title)
-    }
-    return duplicates
-  }, [conversations])
-  // Badges come from the selected agent's pending set, never from page membership.
-  const pendingConversations = useMemo(() => new Set(
-    page?.agent?.agentId === selectedAgent?.id ? page?.agent?.pendingConversationIds : []), [page, selectedAgent?.id])
+  const agentNames = useMemo(() => new Map(agents.map((agent) => [agent.id, agent.name])), [agents])
+  const onlyAgent = agents.length === 1 ? agents[0]! : null
+  // With one agent its name on every row would say nothing.
+  const rows = useMemo(() => {
+    const listed = chats.map((conversation) => ({ conversation,
+      detail: [onlyAgent ? null : agentNames.get(conversation.agentId), activityLabel(conversation)].filter(Boolean).join(' · ') }))
+    const seen = new Map<string, number>()
+    const looks = (row: typeof listed[number]) => JSON.stringify([row.conversation.title, row.detail])
+    for (const row of listed) seen.set(looks(row), (seen.get(looks(row)) ?? 0) + 1)
+    // Two rows that would read the same are told apart by their IDs.
+    return listed.map((row) => ({ ...row, alike: seen.get(looks(row))! > 1 }))
+  }, [agentNames, chats, onlyAgent])
+  // Badges come from the pending set of all agents, never from page membership.
+  const pendingConversations = useMemo(() => new Set(page?.pendingConversationIds), [page])
   // Device calls waiting for an approval, by conversation (the page lists every conversation holding one, up to 50).
   const approvals = page?.deviceConfirmations.conversations ?? []
-  const approvalConversations = useMemo(() => new Set((page?.deviceConfirmations.conversations ?? [])
-    .filter((item) => item.agentId === selectedAgent?.id).map((item) => item.conversationId)), [page, selectedAgent?.id])
+  const approvalConversations = useMemo(() => new Set(page?.deviceConfirmations.conversations.map((item) => item.conversationId)), [page])
   const approvalTotal = page?.deviceConfirmations.totalCount ?? 0
   // Failed explicit memory requests, across agents (the newest 50 listed).
   const failedMemory = page?.memoryRequests.requests ?? []
   const failedMemoryTotal = page?.memoryRequests.totalCount ?? 0
   const totalCount = page?.totalCount ?? 0
-  // Without a provider a new conversation is refused: the hint replaces the ways to start one.
+  // Without a provider a new conversation is refused: the hint replaces the way to start one.
   const providerNeeded = setup === 'provider' || setup === 'provider-choice'
+  const focusAfterOlder = useFocusAfter(directory.older.loading)
+  // The projects arrive beside the first chats: both sections appear together, so neither pushes the other away. A later
+  // read of the projects (Retry) leaves the chats in place.
+  const projectsStatus = projects.coding.projects?.status
+  const [projectsRead, setProjectsRead] = useState(false)
+  if (!projectsRead && (projectsStatus === 'loaded' || projectsStatus === 'failed')) setProjectsRead(true)
+  const loading = loadingConversations || directory.status === 'ready' && !projectsRead
+  const readOlder = () => { focusAfterOlder(); showOlder() }
   return (
-    <WorkspaceRail labelledBy="conversations-title">
-      <WorkspaceHeader
-        actions={!loadingConversations && directoryStatus !== 'unavailable' && <CountBadge count={conversations.length} label={`${conversations.length} ${conversations.length === 1 ? 'conversation' : 'conversations'}`} />}
-        title="Conversations"
-        titleId="conversations-title"
-      />
-      {modeSwitch}
-      <AgentSelector agents={agents} id="chat-agent" loading={loadingAgents} onSelect={selectAgent} selectedAgentId={selectedAgent?.id ?? null} />
-      {selectedAgent && providerNeeded && <div className="chat-setup-rail" data-shown={selectedConversation ? 'always' : undefined}><ChatSetupNotice administrator={administrator} headingLevel="h3" need={setup!} open={openSetup} /></div>}
-      {selectedAgent && !providerNeeded && directoryStatus === 'ready' && <div className="conversation-start">
-        <button className="rail-new-conversation" disabled={loadingConversations || creatingConversation || selectedAgentMutating}
-          onClick={createQuickConversation} title="Start a new conversation with this agent. Its first message becomes its title." type="button">
-          <Icon name="plus" /><span>New conversation</span><span className="compact-new-chat">New chat</span>
-          <span className="visually-hidden"> with {selectedAgent.name}</span>
+    <WorkspaceRail className="conversation-rail" labelledBy="conversations-title">
+      <WorkspaceHeader title="Conversations" titleId="conversations-title" />
+      {agents.length > 0 && providerNeeded && <div className="chat-setup-rail" data-shown={selectedConversationId ? 'always' : undefined}><ChatSetupNotice administrator={administrator} headingLevel="h3" need={setup!} open={openSetup} /></div>}
+      {agents.length > 0 && <div className="conversation-start">
+        {!providerNeeded && <button aria-haspopup={onlyAgent ? undefined : 'dialog'} className="rail-new-conversation" disabled={creating} onClick={newConversation}
+          title={onlyAgent ? `Start a new conversation with ${onlyAgent.name}. Its first message becomes its title.` : 'Choose an agent and start a new conversation'} type="button">
+          <Icon name="chat" /><span>New conversation</span>
+        </button>}
+        <button aria-haspopup="dialog" className="rail-new-conversation" onClick={newProject} title="Code with an agent in a Git repository: a new one, your files or a clone" type="button">
+          <Icon name="code" /><span>New project</span>
         </button>
-        <details className="conversation-controls">
-          <summary aria-label="New conversation options" title="Choose an agent and optional title">
-            <span>Options</span><span>New conversation options</span>
-          </summary>
-          <form className="create-form" onSubmit={createConversation}>
-            {agents.length > 1 && <label>
-              Agent for this chat
-              <select disabled={creatingConversation} required value={newConversationAgentId} onChange={(event) => setNewConversationAgentId(event.target.value)}>
-                {agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
-              </select>
-            </label>}
-            <label>Title (optional)<input disabled={creatingConversation} maxLength={200} placeholder="Uses the first message" value={conversationTitle} onChange={(e) => setConversationTitle(e.target.value)} /></label>
-            <button disabled={!newConversationAgentId || loadingConversations || creatingConversation || newConversationAgentMutating} type="submit">
-              {creatingConversation ? 'Creating…' : 'Create conversation'}
-            </button>
-          </form>
-        </details>
       </div>}
-      {selectedAgent && <ConversationSearch open={openChannelConversation} openMessage={openMessageHit} selectedConversationId={selectedConversationId} />}
+      {agents.length > 0 && <ConversationSearch open={openConversation} openMessage={openMessageHit} selectedConversationId={selectedConversationId} />}
+      {notice}
+      <div className={workspaceClasses.list}>
       {approvalTotal > 0 && <>
-        <p className="context-label">Needs approval ({approvalTotal})</p>
-        <div aria-label="Conversations with device actions waiting for approval" className={workspaceClasses.list}>
+        <h3 className="context-label">Needs approval ({approvalTotal})</h3>
+        <div aria-label="Conversations with device actions waiting for approval">
           {approvals.map((item) => (
             <button
               aria-current={item.conversationId === selectedConversationId ? 'true' : undefined}
               className={`${workspaceClasses.row} conversation-needs-input`}
               key={item.conversationId}
-              onClick={() => openChannelConversation(item.agentId, item.conversationId)}
+              onClick={() => openConversation(item.conversationId)}
               type="button"
             >
               <span className="agent-list-copy">
@@ -163,8 +145,8 @@ export const ConversationRail = memo(function ConversationRail({
         </div>
       </>}
       {failedMemoryTotal > 0 && <>
-        <p className="context-label">Memory requests failed ({failedMemoryTotal})</p>
-        <div aria-label="Memory requests that failed" className={workspaceClasses.list}>
+        <h3 className="context-label">Memory requests failed ({failedMemoryTotal})</h3>
+        <div aria-label="Memory requests that failed">
           {failedMemory.map((request) => {
             const text = memoryRequestAttentionText(request)
             return <button
@@ -184,20 +166,19 @@ export const ConversationRail = memo(function ConversationRail({
         </div>
       </>}
       {(totalCount > 0 || attention.cursor !== null) && page && <>
-        <p className="context-label">Needs input ({totalCount})</p>
+        <h3 className="context-label">Needs input ({totalCount})</h3>
         {attention.stale && <p className="muted" role="status">
           Could not refresh; showing the last loaded list.{' '}
           <button className="link-button" onClick={attention.retry} type="button">Retry</button>
         </p>}
-        <div aria-label="Conversations needing input" className={workspaceClasses.list}>
+        <div aria-label="Conversations needing input">
           {page.pendingQuestions.map((question) => (
             <button
               aria-current={question.conversationId === selectedConversationId
                 ? 'true' : undefined}
               className={`${workspaceClasses.row} conversation-needs-input`}
               key={question.executionId}
-              onClick={() => openChannelConversation(
-                question.agentId, question.conversationId)}
+              onClick={() => openConversation(question.conversationId)}
               type="button"
             >
               <span className="agent-list-copy">
@@ -217,58 +198,51 @@ export const ConversationRail = memo(function ConversationRail({
               <button onClick={() => attention.showPage(page.nextCursor)} type="button">Next</button>}
           </div>}
       </>}
-      {!selectedAgent && (loadingAgents
-        ? <p className="muted" role="status">Loading agents…</p>
+      {agents.length === 0 ? loading
+        ? <p className="muted" role="status">Loading conversations…</p>
         : agentsLoadFailed
           ? <WorkspaceEmptyState description="The agent list could not be read, so no conversation can be shown. Check your connection and choose Retry loading agents." headingLevel="h3" title="Agents could not be loaded" />
           : <div className="chat-setup-rail"><ChatSetupNotice administrator={administrator} headingLevel="h3" need="agent" open={openSetup} /></div>
-      )}
-      {selectedAgent && (
-        <>
-          <div className={workspaceClasses.list}>
-            {loadingConversations && <p className="muted" role="status">Loading conversations…</p>}
-            {directoryStatus === 'unavailable' && <p className="muted" role="status">Conversation list unavailable</p>}
-            {directoryStatus === 'ready' && !loadingConversations && conversations.length === 0 && <p className="muted">No conversations yet.</p>}
-            {conversations.map((conversation) => (
-              <button
-                aria-current={conversation.id === selectedConversationId ? 'true' : undefined}
-                className={`${workspaceClasses.row}${pendingConversations.has(conversation.id) || approvalConversations.has(conversation.id)
-                  ? ' conversation-needs-input' : ''}`}
-                key={conversation.id}
-                onClick={() => selectConversation(conversation.id)}
-                type="button"
-              >
+      : <>
+        {!loading && <ProjectSection {...projects} agents={agents} selectedConversationId={selectedConversationId} />}
+        <section aria-labelledby="chats-title" className="rail-section">
+          <div className="rail-section-heading"><h3 className="context-label" id="chats-title">Chats</h3></div>
+          {loading ? <p className="muted" role="status">Loading conversations…</p>
+            : directory.status === 'failed' && rows.length === 0 ? <p className="muted" role="status">Conversation list unavailable</p>
+            : rows.length === 0 && directory.reachesBackTo === null && <p className="muted">No chats yet.</p>}
+          {!loading && rows.map(({ conversation, detail, alike }) => (
+            <button
+              aria-current={conversation.id === selectedConversationId ? 'true' : undefined}
+              className={`${workspaceClasses.row} conversation-row${pendingConversations.has(conversation.id) || approvalConversations.has(conversation.id)
+                ? ' conversation-needs-input' : ''}`}
+              key={conversation.id}
+              onClick={() => openConversation(conversation.id)}
+              type="button"
+            >
+              <Icon name="chat" />
+              <span className="agent-list-copy">
                 <strong title={conversation.title}>{conversation.title}</strong>
-                {duplicateTitles.has(conversation.title) && <small className="conversation-distinction">
-                  {conversation.lastActivityAt && <>{formatDateTime(conversation.lastActivityAt)} · </>}
-                  <span title={conversation.id}>#{conversation.id.slice(-6)}</span>
-                </small>}
-                {channelConversations.has(conversation.id) &&
-                  <span className="channel-conversation-badge">{channelConversationBadge(channelConversations.get(conversation.id)!)}</span>}
-                {pendingConversations.has(conversation.id) &&
-                  <span className="needs-input-label">Needs input</span>}
-                {approvalConversations.has(conversation.id) &&
-                  <span className="needs-input-label">Needs approval</span>}
-              </button>
-            ))}
-          </div>
-          {selectedConversation && <ConversationManageControls
-            deletionKey={deletionKey}
-            savedTitle={selectedConversation.title}
-            conversationDeletionAllowed={conversationDeletionAllowed}
-            conversationDeletionLabel={conversationDeletionLabel}
-            conversationDeletionMessage={conversationDeletionMessage}
-            conversationEditStatus={conversationEditStatus}
-            deleting={deletingConversationId === selectedConversation.id}
-            editConversationTitle={editConversationTitle}
-            deleteConversation={deleteConversation}
-            saveDisabled={selectedConversationMutating || selectedAgentMutating}
-            saving={savingConversationId === selectedConversation.id}
-            setEditConversationTitle={setEditConversationTitle}
-            updateConversation={updateConversation}
-          />}
-        </>
-      )}
+                <small>{detail}{alike && <span title={conversation.id}> · #{conversation.id.slice(-6)}</span>}</small>
+              </span>
+              {(channelConversations.has(conversation.id) || pendingConversations.has(conversation.id) || approvalConversations.has(conversation.id))
+                && <span className="conversation-row-badges">
+                  {channelConversations.has(conversation.id) &&
+                    <span className="channel-conversation-badge">{channelConversationBadge(channelConversations.get(conversation.id)!)}</span>}
+                  {pendingConversations.has(conversation.id) &&
+                    <span className="needs-input-label">Needs input</span>}
+                  {approvalConversations.has(conversation.id) &&
+                    <span className="needs-input-label">Needs approval</span>}
+                </span>}
+            </button>
+          ))}
+          {!loading && directory.older.error && <p className="muted" role="alert">Older chats could not be loaded. {directory.older.error}{' '}
+            <button className="link-button" onClick={readOlder} type="button">Retry</button></p>}
+          {!loading && directory.reachesBackTo !== null && !directory.older.error && <button className="link-button rail-more" onClick={readOlder} type="button">
+            {directory.older.loading ? 'Loading older chats…' : 'Show older'}</button>}
+        </section>
+      </>}
+      </div>
+      {manageControls}
     </WorkspaceRail>
   )
 })
@@ -292,11 +266,11 @@ export function ChatSetupNotice({ need, administrator, open, headingLevel = 'h2'
 /**
  * Finds a conversation by title, or by the text of a message, across every agent of the account (GET
  * /api/conversations/search and …/message-search). Results replace nothing: they are listed under the box while it
- * holds text, and choosing one opens it (switching agent or mode as needed), a message hit at that message. Escape,
+ * holds text, and choosing one opens it, a message hit at that message. An agent's name finds its conversations. Escape,
  * or clearing the box, closes them.
  */
 function ConversationSearch({ open, openMessage, selectedConversationId }: {
-  open: (agentId: string, conversationId: string) => void; openMessage: (hit: MessageSearchHit) => void; selectedConversationId: string | null
+  open: (conversationId: string) => void; openMessage: (hit: MessageSearchHit) => void; selectedConversationId: string | null
 }) {
   const [query, setQuery] = useState('')
   const search = useRef<HTMLInputElement>(null)
@@ -322,7 +296,7 @@ function ConversationSearch({ open, openMessage, selectedConversationId }: {
     return () => { window.clearTimeout(timer); controller.abort() }
   }, [text, attempt])
   const current = found?.query === text ? found : null
-  const choose = (agentId: string, conversationId: string) => { open(agentId, conversationId); setQuery('') }
+  const choose = (conversationId: string) => { open(conversationId); setQuery('') }
   const nothing = current !== null && current.error === null && current.titles?.length === 0 && current.messages?.length === 0
   return <div className="conversation-search" onKeyDown={event => {
     if (!query || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229
@@ -348,8 +322,8 @@ function ConversationSearch({ open, openMessage, selectedConversationId }: {
     const destination = hits[next] ?? search.current
     destination?.focus()
   }}>
-    <input aria-label="Search titles and messages of all agents' conversations" maxLength={100} onChange={(event) => setQuery(event.target.value)}
-      placeholder="Search chats" ref={search} title="Search titles and messages across all agents" type="search" value={query} />
+    <input aria-label="Search titles, agents and messages of all conversations" maxLength={100} onChange={(event) => setQuery(event.target.value)}
+      placeholder="Search chats and agents" ref={search} title="Search titles, agent names and messages" type="search" value={query} />
     {text && <div aria-label="Search results" className={workspaceClasses.list} role="group">
       <p className="context-label">Results across all agents</p>
       {!current && <p className="muted" role="status">Searching…</p>}
@@ -361,13 +335,13 @@ function ConversationSearch({ open, openMessage, selectedConversationId }: {
           setAttempt(value => value + 1)
         }}>Retry search</button>
       </p>}
-      {nothing && <p className="muted" role="status">No title or message contains “{text}”.</p>}
+      {nothing && <p className="muted" role="status">No title, agent or message contains “{text}”.</p>}
       {current && !nothing && !current.error && <span className="visually-hidden" role="status">
         {current.titles?.length} title matches and {current.messages?.length} message matches. Use the arrow keys to browse or Enter to open the first match.
       </span>}
       {current?.titles && current.titles.length > 0 && <p className="context-label">Titles</p>}
       {current?.titles?.map((hit) => <button aria-current={hit.id === selectedConversationId ? 'true' : undefined} className={workspaceClasses.row}
-        key={hit.id} onClick={() => choose(hit.agentId, hit.id)} type="button">
+        key={hit.id} onClick={() => choose(hit.id)} type="button">
         <span className="agent-list-copy"><strong>{hit.title}</strong><small>{hit.agentName}{hit.projectId ? ' · coding' : ''}</small></span>
       </button>)}
       {current?.messages && current.messages.length > 0 && <p className="context-label">Messages</p>}
@@ -381,7 +355,7 @@ function ConversationSearch({ open, openMessage, selectedConversationId }: {
   </div>
 }
 
-/** Rename and delete for the selected conversation; shared by the conversation and project rails. */
+/** Rename and delete for the selected conversation, a chat or a coding one. */
 export function ConversationManageControls({
   deletionKey, savedTitle, editConversationTitle, conversationEditStatus, saving, deleting, saveDisabled, conversationDeletionAllowed,
   conversationDeletionLabel, conversationDeletionMessage, setEditConversationTitle, updateConversation, deleteConversation,
