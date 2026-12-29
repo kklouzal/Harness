@@ -85,6 +85,8 @@ public sealed class ActiveMemoryUnitTests
         // A closing '#' run is markup; a '#' of the title is not.
         Assert.Equal(["Page: Languages › C#", "Page: Languages › F#", "Page: Languages › #general"],
             WikiPassages.Split("Languages", "## C#\nOne.\n\n## F# ##\nTwo.\n\n#general\n---\nThree.\n").Select(passage => passage.Header));
+        // A link definition is markup, not text.
+        Assert.Equal(["See [the guide][g]."], WikiPassages.Split("Links", "See [the guide][g].\n\n[g]: https://example.test/guide\n").Select(passage => passage.Content));
         // A single unbroken run is cut too.
         Assert.All(WikiPassages.Split("Links", new string('u', 3000)), passage => Assert.True(passage.Content.Length <= WikiPassages.MaximumContentLength));
     }
