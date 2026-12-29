@@ -433,7 +433,9 @@ builder.Services.AddSingleton<IProjectAnalysisExecutor, ProjectAnalysisExecutor>
 builder.Services.AddSingleton<ProjectDiagnosticsScheduler>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<ProjectDiagnosticsScheduler>());
 builder.Services.AddSingleton<ProjectDiagnosticsService>();
-builder.Services.AddHostedService<ExecJobWorker>();
+builder.Services.AddSingleton<ExecJobWorker>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<ExecJobWorker>());
+builder.Services.AddSingleton<ForegroundCommands>();
 // GitHub upstream and pull requests; the coding store is the upstream's project directory.
 builder.Services.AddSingleton<IUpstreamProjectDirectory, CodingUpstreamDirectory>();
 builder.Services.AddSingleton(UpstreamEndpoints.GitHub);

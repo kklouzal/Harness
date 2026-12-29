@@ -625,7 +625,7 @@ internal static class ConversationEvents
                        THEN te.provider_arguments_json ELSE NULL END,
                    te.command, te.status,
                    {{ToolOutputColumns.Output("te", includeToolOutput, transactionTime: true)}}, te.error, te.exit_code, te.requested_at, te.started_at,
-                   te.completed_at, NOT {{TranscriptVisibility.ToolSql("te")}}{{ToolOutputColumns.Sizes("te", includeToolOutput)}}
+                   te.completed_at, NOT {{TranscriptVisibility.ToolSql("te")}}{{MovedCommandResponse.Sql("te")}}{{ToolOutputColumns.Sizes("te", includeToolOutput)}}
                    {{(liveWindow ? ", te.window_count, te.window_bytes" : "")}}
             FROM (
               SELECT te.*, selected_tools.run_created_at, selected_tools.ordered_run_id,
@@ -814,7 +814,7 @@ internal static class ConversationEvents
         while (await reader.ReadAsync(cancellationToken))
         {
             tools.Add(ToolExecutionResponse.Read(reader));
-            if (liveWindow) toolsComplete = reader.GetInt64(includeToolOutput ? 21 : 23) <= MaxTools && reader.GetDecimal(includeToolOutput ? 22 : 24) <= MaxWindowContentBytes;
+            if (liveWindow) toolsComplete = reader.GetInt64(includeToolOutput ? 22 : 24) <= MaxTools && reader.GetDecimal(includeToolOutput ? 23 : 25) <= MaxWindowContentBytes;
         }
 
         await reader.NextResultAsync(cancellationToken);

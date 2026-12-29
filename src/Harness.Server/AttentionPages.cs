@@ -287,7 +287,7 @@ internal static class AttentionPages
                    te.provider_tool_name, te.provider_arguments_json,
                    te.command, te.status, {ToolOutputColumns.Output("te", false)},
                    te.error, te.exit_code, te.requested_at, te.started_at, te.completed_at,
-                   NOT {TranscriptVisibility.ToolSql("te")}{ToolOutputColumns.Sizes("te", false)}
+                   NOT {TranscriptVisibility.ToolSql("te")}{MovedCommandResponse.Sql("te")}{ToolOutputColumns.Sizes("te", false)}
             FROM pending_user_questions q
             JOIN tool_executions te ON te.id=q.tool_execution_id AND te.owner_user_id=q.owner_user_id
                 AND te.conversation_id=q.conversation_id AND te.run_id=q.run_id

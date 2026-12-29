@@ -54,6 +54,8 @@ internal static class FeatureEndpoints
         app.MapGet("/api/conversations/{conversationId:guid}/exec-jobs", ListExecJobsAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/exec-jobs/{jobId:guid}", GetExecJobAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/exec-jobs/{jobId:guid}/cancel", CancelExecJobAsync);
+        app.MapGet("/api/conversations/{conversationId:guid}/tool-executions/{executionId:guid}/background", GetBackgroundMove);
+        app.MapPost("/api/conversations/{conversationId:guid}/tool-executions/{executionId:guid}/background", MoveToBackgroundAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/exec-jobs/{jobId:guid}/settle", SettleExecJobAsync);
         app.MapGet("/api/runs/{runId:guid}", GetRunAsync);
         app.MapPost("/api/runs/{runId:guid}/cancel", CancelRunAsync);
@@ -1288,7 +1290,7 @@ internal static class FeatureEndpoints
         CancellationToken cancellationToken)
     {
         const string sql = """
-            SELECT id, owner_user_id, name, system_prompt, step_limit, gender
+            SELECT id, owner_user_id, name, system_prompt, step_limit, gender, background_after_seconds
             FROM agents
             WHERE owner_user_id = @owner_user_id
             ORDER BY name, id;
@@ -1326,13 +1328,15 @@ internal static class FeatureEndpoints
         }
         if (!RunStepLimit.IsValid(request.StepLimit))
             return Invalid(StepLimitError);
+        if (!ForegroundCommands.IsValidAfterSeconds(request.BackgroundAfterSeconds))
+            return Invalid(BackgroundAfterError);
         if (!AgentGender.TryRead(request.Gender, out _, out var gender))
             return Invalid(AgentGender.Error);
 
         const string sql = """
-            INSERT INTO agents (id, owner_user_id, name, system_prompt, step_limit, gender)
-            VALUES (@id, @owner_user_id, @name, @system_prompt, @step_limit, @gender)
-            RETURNING id, owner_user_id, name, system_prompt, step_limit, gender;
+            INSERT INTO agents (id, owner_user_id, name, system_prompt, step_limit, gender, background_after_seconds)
+            VALUES (@id, @owner_user_id, @name, @system_prompt, @step_limit, @gender, @background_after)
+            RETURNING id, owner_user_id, name, system_prompt, step_limit, gender, background_after_seconds;
             """;
 
         await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
@@ -1345,6 +1349,8 @@ internal static class FeatureEndpoints
         command.Parameters.Add("step_limit", NpgsqlTypes.NpgsqlDbType.Integer).Value =
             (object?)request.StepLimit ?? DBNull.Value;
         command.Parameters.Add("gender", NpgsqlTypes.NpgsqlDbType.Text).Value = (object?)gender ?? DBNull.Value;
+        command.Parameters.Add("background_after", NpgsqlTypes.NpgsqlDbType.Integer).Value =
+            (object?)request.BackgroundAfterSeconds ?? DBNull.Value;
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         await reader.ReadAsync(cancellationToken);
 
@@ -1371,6 +1377,8 @@ internal static class FeatureEndpoints
         }
         if (!RunStepLimit.IsValid(request.StepLimit))
             return Invalid(StepLimitError);
+        if (!ForegroundCommands.IsValidAfterSeconds(request.BackgroundAfterSeconds))
+            return Invalid(BackgroundAfterError);
         // An omitted gender stays as it is; null clears it.
         if (!AgentGender.TryRead(request.Gender, out var genderPresent, out var gender))
             return Invalid(AgentGender.Error);
@@ -1381,9 +1389,10 @@ internal static class FeatureEndpoints
             WITH updated AS (
                 UPDATE agents
                 SET name = @name, system_prompt = @system_prompt, step_limit = @step_limit,
-                    gender = CASE WHEN @gender_present THEN @gender ELSE gender END
+                    gender = CASE WHEN @gender_present THEN @gender ELSE gender END,
+                    background_after_seconds = @background_after
                 WHERE id = @id AND owner_user_id = @owner_user_id
-                RETURNING id, owner_user_id, name, system_prompt, step_limit, gender
+                RETURNING id, owner_user_id, name, system_prompt, step_limit, gender, background_after_seconds
             ), reset_continuations AS (
                 UPDATE execution_scopes c
                 SET provider_continuation_id = NULL,
@@ -1393,7 +1402,7 @@ internal static class FeatureEndpoints
                   AND EXISTS (SELECT 1 FROM updated)
                   AND c.provider_continuation_id IS NOT NULL
             )
-            SELECT id, owner_user_id, name, system_prompt, step_limit, gender FROM updated;
+            SELECT id, owner_user_id, name, system_prompt, step_limit, gender, background_after_seconds FROM updated;
             """;
 
         await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
@@ -1407,6 +1416,8 @@ internal static class FeatureEndpoints
             (object?)request.StepLimit ?? DBNull.Value;
         command.Parameters.AddWithValue("gender_present", genderPresent);
         command.Parameters.Add("gender", NpgsqlTypes.NpgsqlDbType.Text).Value = (object?)gender ?? DBNull.Value;
+        command.Parameters.Add("background_after", NpgsqlTypes.NpgsqlDbType.Integer).Value =
+            (object?)request.BackgroundAfterSeconds ?? DBNull.Value;
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
         {
@@ -2306,10 +2317,7 @@ internal static class FeatureEndpoints
                    p.id, p.name, p.type, p.base_url, c.selected_model,
                    p.request_timeout_seconds, p.configuration::text,
                    EXISTS (SELECT 1 FROM runs WHERE conversation_id=c.id
-                       AND owner_user_id=c.owner_user_id AND status IN ('queued','running'))
-                   OR EXISTS (SELECT 1 FROM exec_jobs WHERE conversation_id=c.id
-                       AND owner_user_id=c.owner_user_id AND (status IN ('queued','running')
-                           OR (started_at IS NOT NULL AND process_settled_at IS NULL))),
+                       AND owner_user_id=c.owner_user_id AND status IN ('queued','running')),
                    EXISTS (SELECT 1 FROM conversation_compactions WHERE conversation_id=c.id
                        AND owner_user_id=c.owner_user_id AND status='pending'),
                    (SELECT m.id FROM messages m WHERE m.conversation_id=c.id
@@ -2317,7 +2325,10 @@ internal static class FeatureEndpoints
                        ORDER BY m.created_at DESC, m.id DESC LIMIT 1),
                    (SELECT m.run_id FROM messages m WHERE m.conversation_id=c.id
                        AND m.owner_user_id=c.owner_user_id AND {TranscriptVisibility.MessageSql("m")}
-                       ORDER BY m.created_at DESC, m.id DESC LIMIT 1)
+                       ORDER BY m.created_at DESC, m.id DESC LIMIT 1),
+                   EXISTS (SELECT 1 FROM exec_jobs WHERE conversation_id=c.id
+                       AND owner_user_id=c.owner_user_id AND (status IN ('queued','running')
+                           OR (started_at IS NOT NULL AND process_settled_at IS NULL)))
             FROM conversations c
             INNER JOIN execution_scopes scope ON scope.conversation_id=c.id
                 AND scope.owner_user_id=c.owner_user_id AND scope.kind='ordinary'
@@ -2334,6 +2345,10 @@ internal static class FeatureEndpoints
         await using var reader = await read.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return ApiErrors.NotFound("conversation");
         if (reader.GetBoolean(9)) return Results.Conflict(new { error = "Conversation has queued or running work." });
+        if (reader.GetBoolean(13)) return Results.Conflict(new
+        {
+            error = "A background command of this conversation is still running. Wait for it to end or cancel it under Background jobs, then clear the context."
+        });
         if (reader.GetBoolean(10)) return Results.Conflict(new { error = "Conversation compaction is already in progress." });
         if (reader.IsDBNull(11)) return Results.Ok(new { status = "not_needed" });
 
@@ -3025,7 +3040,7 @@ internal static class FeatureEndpoints
                    provider_tool_name, provider_arguments_json,
                    command, status, stdout, stderr,
                    error, exit_code, requested_at, started_at, completed_at,
-                   NOT {TranscriptVisibility.ToolSql("tool_executions")}
+                   NOT {TranscriptVisibility.ToolSql("tool_executions")}{MovedCommandResponse.Sql("tool_executions")}
             FROM tool_executions
             WHERE run_id = @run_id AND owner_user_id = @owner_user_id
             ORDER BY run_sequence, id;
@@ -3085,7 +3100,7 @@ internal static class FeatureEndpoints
                    te.provider_tool_name, te.provider_arguments_json,
                    te.command, te.status,
                    {ToolOutputColumns.Output("te", withOutput)}, te.error, te.exit_code, te.requested_at, te.started_at,
-                   te.completed_at, NOT {TranscriptVisibility.ToolSql("te")}{ToolOutputColumns.Sizes("te", withOutput)}
+                   te.completed_at, NOT {TranscriptVisibility.ToolSql("te")}{MovedCommandResponse.Sql("te")}{ToolOutputColumns.Sizes("te", withOutput)}
             FROM runs recent_runs
             CROSS JOIN LATERAL (
                 SELECT id, owner_user_id, agent_id, conversation_id, run_id,
@@ -3463,6 +3478,24 @@ internal static class FeatureEndpoints
             ExecJobSchedulingPolicy.Describe(result.Status, result.StartedAt is not null, result.TimeoutSeconds!.Value, result.Capacity!, result.ProcessSettledAt is not null)));
     }
 
+    /// <summary>Whether the call is a command this server runs in the foreground, which can move to the background.</summary>
+    private static IResult GetBackgroundMove(
+        Guid conversationId, Guid executionId, CurrentIdentity identity, ForegroundCommands commands) =>
+        Results.Ok(new { available = commands.IsRunning(identity.User.Id, conversationId, executionId) });
+
+    /// <summary>Moves a running command to the background. Its job has the call's ID; asking again after that changes nothing.</summary>
+    private static async Task<IResult> MoveToBackgroundAsync(
+        Guid conversationId, Guid executionId, CurrentIdentity identity, ForegroundCommands commands, CancellationToken cancellationToken)
+    {
+        var move = await commands.MoveAsync(identity.User.Id, conversationId, executionId, cancellationToken);
+        return move.State switch
+        {
+            ForegroundCommands.MoveState.Moved => Results.Ok(new { jobId = executionId }),
+            ForegroundCommands.MoveState.NotFound => ApiErrors.NotFound("tool call"),
+            _ => Results.Conflict(new { error = move.Error })
+        };
+    }
+
     private static async Task<IResult> SettleExecJobAsync(Guid conversationId, Guid jobId, CurrentIdentity identity,
         ExecJobStore store, CancellationToken token)
     {
@@ -3514,7 +3547,7 @@ internal static class FeatureEndpoints
 
     // Gender (AgentGender): "female", "male" or null; omitted on create is not set, omitted on update keeps it (an
     // element, so an omitted field and a JSON null differ).
-    internal sealed record CreateAgentRequest(string? Name, string? SystemPrompt, int? StepLimit = null, JsonElement Gender = default);
+    internal sealed record CreateAgentRequest(string? Name, string? SystemPrompt, int? StepLimit = null, JsonElement Gender = default, int? BackgroundAfterSeconds = null);
     internal sealed record CreateConversationRequest(string? Title);
     internal sealed record CreateMessageRequest(string? Content);
     internal sealed record CreateTurnRequest(
@@ -3666,14 +3699,18 @@ internal static class FeatureEndpoints
         internal static readonly ComposerMediaLimits Current = new(AttachmentLimits.MediaCeilingBytes, AttachmentLimits.MaxFileBytes, global::MediaLimits.DefaultBytes,
             AttachmentLimits.MaxFilesPerTurn, AttachmentLimits.MaxTurnBytes, global::MediaLimits.PreviewBytes, global::MediaLimits.ModelMediaTypes);
     }
-    private sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt, int? StepLimit, string? Gender);
+    private sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt, int? StepLimit, string? Gender, int? BackgroundAfterSeconds);
+
+    private static readonly string BackgroundAfterError =
+        $"The time after which commands move to the background must be omitted or null for never, or an integer from {ForegroundCommands.MinimumAfterSeconds} to {ForegroundCommands.MaximumAfterSeconds} seconds.";
 
     private static readonly string StepLimitError =
         $"Step limit must be omitted or null for unlimited, or an integer from {RunStepLimit.Minimum} to {RunStepLimit.Maximum}.";
 
     private static AgentResponse ReadAgentResponse(NpgsqlDataReader reader) => new(
         reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3),
-        reader.IsDBNull(4) ? null : reader.GetInt32(4), reader.IsDBNull(5) ? null : reader.GetString(5));
+        reader.IsDBNull(4) ? null : reader.GetInt32(4), reader.IsDBNull(5) ? null : reader.GetString(5),
+        reader.IsDBNull(6) ? null : reader.GetInt32(6));
     /// <summary>
     /// A conversation as every conversation endpoint returns it. <paramref name="ProjectId"/> names the
     /// coding project of a coding conversation (its <c>coding_conversations</c> row, from its creation or since the

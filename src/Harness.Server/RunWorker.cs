@@ -53,7 +53,8 @@ internal sealed class RunWorker(
     RunProviderPauses? pauses = null,
     ActiveMemoryService? activeMemory = null,
     EbayService? ebay = null,
-    PromptTokenBounds? promptBounds = null) : BackgroundService
+    PromptTokenBounds? promptBounds = null,
+    ForegroundCommands? foregroundCommands = null) : BackgroundService
 {
     internal const int MaxAssistantContentBytes = HarnessProviderLimits.MaxAssistantContentBytes;
     internal const int MaxReasoningContentBytes = HarnessProviderLimits.MaxReasoningContentBytes;
@@ -207,7 +208,8 @@ internal sealed class RunWorker(
                     voiceOutboxWakeSignal: voiceWakeSignal, webFetch: webFetch, executionRoots: executionRoots,
                     notificationBroadcaster: notificationBroadcaster, toolPolicy: toolPolicy, coding: coding,
                     languageTools: languageTools, mcpTools: mcpTools, nodeTools: nodeTools, ssh: ssh, pauses: pauses,
-                    activeMemory: activeMemory, ownerRuntimes: ownerRuntimes, ebay: ebay, promptBounds: promptBounds);
+                    activeMemory: activeMemory, ownerRuntimes: ownerRuntimes, ebay: ebay, promptBounds: promptBounds,
+                    foregroundCommands: foregroundCommands);
                 deltaBroadcaster.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -826,7 +828,8 @@ internal sealed class RunWorker(
                           JOIN cron_jobs job ON job.id=cr.cron_job_id AND job.owner_user_id=cr.owner_user_id
                           WHERE cr.run_id=r.id AND cr.owner_user_id=r.owner_user_id),
                       r.started_at,
-                      (SELECT team_conversation_id FROM team_members WHERE conversation_id=r.conversation_id);
+                      (SELECT team_conversation_id FROM team_members WHERE conversation_id=r.conversation_id),
+                      (SELECT background_after_seconds FROM agents WHERE id=candidate.agent_id);
             """;
 
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, ownerUserId, cancellationToken);
@@ -876,7 +879,8 @@ internal sealed class RunWorker(
                     reader.IsDBNull(18) ? null : ChannelToolSwitches.Set(reader.GetFieldValue<string[]>(18)),
                     reader.GetBoolean(19), reader.IsDBNull(20) ? null : reader.GetString(20), reader.GetBoolean(21),
                     reader.IsDBNull(22) ? null : reader.GetDateTime(23).AddSeconds(reader.GetInt32(22)),
-                    reader.IsDBNull(22) ? null : reader.GetInt32(22), reader.IsDBNull(24) ? null : reader.GetGuid(24))
+                    reader.IsDBNull(22) ? null : reader.GetInt32(22), reader.IsDBNull(24) ? null : reader.GetGuid(24),
+                    reader.IsDBNull(25) ? null : reader.GetInt32(25))
                 : null;
         if (claim is not null)
             await ClaimCommit.CommitAsync(connectionString, ownerDb,
@@ -974,7 +978,8 @@ internal sealed class RunWorker(
         ActiveMemoryService? activeMemory = null,
         IOwnerRuntimes? ownerRuntimes = null,
         EbayService? ebay = null,
-        PromptTokenBounds? promptBounds = null)
+        PromptTokenBounds? promptBounds = null,
+        ForegroundCommands? foregroundCommands = null)
     {
         // A paused run the tracker could not let continue (its provider was disabled, removed or changed model) ends
         // here, its interrupted output saved exactly as a failure saves partial output, before anything is sent.
@@ -1151,7 +1156,7 @@ internal sealed class RunWorker(
                 contextTools,
                 conversationCompactionMaintenance, skillStore, skillSession, skillActivity, subagents, webSearch, cloakTools, toolCatalog,
                 voiceOutboxWakeSignal, webFetch, toolPolicy, languageTools, mcpTools, nodeSession, nodeTools?.Media, ssh, DeliverFramesAsync,
-                ownerRuntimes, ebay);
+                ownerRuntimes, ebay, foregroundCommands);
             return;
         }
         if ((providerCapabilities & ProviderCapabilities.DeferredToolExecution) == 0)
@@ -1904,7 +1909,7 @@ internal sealed class RunWorker(
                 SupportsAudioToolResults: modelSupport.Audio && nodeTools?.Media.RefusesSound(provider) != true,
                 PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools, ToolPolicy: toolPolicy,
                 Coding: contextTools.Coding, LanguageTools: languageTools, Mcp: mcpTools, Nodes: nodeSession, Media: nodeTools?.Media, ModelMediaLimits: modelSupport.MediaLimits, MediaLeases: mediaLeases,
-                Ssh: ssh, ReasoningEfforts: modelSupport.ReasoningEfforts, OwnerRuntimes: ownerRuntimes, Ebay: ebay);
+                Ssh: ssh, ReasoningEfforts: modelSupport.ReasoningEfforts, OwnerRuntimes: ownerRuntimes, Ebay: ebay, ForegroundCommands: foregroundCommands);
 
             for (var callIndex = 0; callIndex < acceptedCalls.Length; callIndex++)
             {
@@ -1937,6 +1942,7 @@ internal sealed class RunWorker(
                         messages.Add(HarnessMessage.ToolResult(waveCall.Call.ProviderCallId,
                             replay.ResultContent(ModelFacingResult(waveCall, waveResult.Content)),
                             waveResult.Image, waveResult.Video, waveResult.Audio).WithSource(waveCall.ExecutionId));
+                        if (waveResult.Moved) toolContext = toolContext with { AfterMovedCommand = true };
                     }
 
                     callIndex = waveEnd - 1;
@@ -1960,6 +1966,7 @@ internal sealed class RunWorker(
                     parsedCall.Call.ProviderCallId,
                     replays[callIndex].ResultContent(ModelFacingResult(parsedCall, result.Content)),
                     result.Image, result.Video, result.Audio).WithSource(parsedCall.ExecutionId));
+                if (result.Moved) toolContext = toolContext with { AfterMovedCommand = true };
             }
 
             noteReceipt = messages.LastOrDefault(message => message.Kind == HarnessMessageKind.ToolResult)?.SourceMessageId;
@@ -2073,7 +2080,7 @@ internal sealed class RunWorker(
         ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal, WebFetchService? webFetch, ToolCallPolicyChain? toolPolicy,
         LanguageToolService? languageTools, McpToolExecutor? mcpTools, NodeRunSession? nodeSession, MediaAdmission? mediaAdmission,
         SshService? ssh, Func<RunContext, CancellationToken, Task<RunContext>> deliverFrames, IOwnerRuntimes? ownerRuntimes = null,
-        EbayService? ebay = null)
+        EbayService? ebay = null, ForegroundCommands? foregroundCommands = null)
     {
         Task PrepareReasoningAsync(List<HarnessMessage> input, CancellationToken token) => HarnessReasoningReplay.MaterializeAsync(
             input, context.ReplayPolicy, connectionString, claim.OwnerUserId, claim.ConversationId, context.ScopeId, token);
@@ -2185,7 +2192,7 @@ internal sealed class RunWorker(
             contextTools, modelSupport.Images, SupportsVideoToolResults: modelSupport.Videos, Skills: skillStore, Subagents: subagents, WebSearch: webSearch, WebFetch: webFetch, CloakTools: cloakTools, SupportsAudioToolResults: modelSupport.Audio,
             PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools, NativeContinuation: supportsNativeContinuation,
             ToolPolicy: toolPolicy, Coding: contextTools.Coding, LanguageTools: languageTools, Mcp: mcpTools, Nodes: nodeSession, Media: mediaAdmission, ModelMediaLimits: modelSupport.MediaLimits, MediaLeases: mediaLeases,
-            Ssh: ssh, ReasoningEfforts: modelSupport.ReasoningEfforts, OwnerRuntimes: ownerRuntimes, Ebay: ebay);
+            Ssh: ssh, ReasoningEfforts: modelSupport.ReasoningEfforts, OwnerRuntimes: ownerRuntimes, Ebay: ebay, ForegroundCommands: foregroundCommands);
         async Task<GuidanceOffer?> PrepareNativeGuidanceAsync(CancellationToken token)
         {
             if (skillSession is null || pendingTerminalContent is not null || contextTools.Pending is not null) return null;
@@ -2306,6 +2313,7 @@ internal sealed class RunWorker(
             Exception? callbackFailure = null;
             var outputPersistenceFailed = false;
             string? completedAssistantContent = null;
+            string? movedStep = null; // The step (HarnessToolInvocation.Step) whose command moved to the background.
             Task<HarnessToolResult> AdmitToolAsync(
                 HarnessToolInvocation invocation, CancellationToken token) =>
                 AdmitCallback(() => HandleToolAsync(invocation, token));
@@ -2449,8 +2457,10 @@ internal sealed class RunWorker(
                         toolContext with
                         {
                             CurrentPrompt = skillSession?.KnownInput(messages) ?? messages,
-                            KnownSkillRevisions = skillSession?.KnownRevisions
+                            KnownSkillRevisions = skillSession?.KnownRevisions,
+                            AfterMovedCommand = movedStep is not null && invocation.Step == movedStep
                         }, parsedCall, callbackCancellationToken);
+                    if (toolResult.Moved) movedStep = invocation.Step;
                     if (parsedCall.SkillLookup is not null && toolResult.Success)
                         skillSession?.ObserveLookup(toolResult.Content, parsedCall.ExecutionId);
                     // D1.7: each native callback is its own tool group.
@@ -3604,6 +3614,22 @@ internal sealed class RunWorker(
             Guid? observedExecJobId = null;
             (string Path, bool Directory)? instructionTarget = null;
 
+            // It was asked for together with a command that has not ended yet, and may count on its result.
+            if (context.AfterMovedCommand)
+            {
+                const string NotStarted = "Not started: an earlier command of this step was moved to the background and is still running.";
+                content = ModelInputJson.Serialize(new
+                {
+                    status = "not_started",
+                    error = NotStarted,
+                    next = "Call it again now if it does not depend on that command. If it does, wait for the command's result."
+                });
+                await PersistStructuredToolCompletedAsync(context.ConnectionString, context.Claim,
+                    call.ExecutionId, content, "execution_failed", NotStarted, cancellationToken);
+                NotifyChanged();
+                return new(content, Success: false);
+            }
+
             // An MCP call's live target supplies the read-only flag Plan mode checks.
             McpStore.CallTarget? mcpTarget = null;
             if (call.Mcp is { } mcpBinding)
@@ -3904,7 +3930,18 @@ internal sealed class RunWorker(
                         : (await context.RuntimeSettingsAccessor.GetAsync(cancellationToken))
                             .ForegroundExecTimeoutSeconds);
                 var timeout = TimeSpan.FromSeconds(timeoutSeconds);
-                var result = await RequireRuntime(context).ExecuteAsync(
+                ExecTool.ExecResult result;
+                if (context.ForegroundCommands is { } commands && !context.Claim.IsSubagent)
+                {
+                    var outcome = await commands.ExecuteAsync(new(context.Claim, context.AgentId, context.Root, call.ExecutionId, call.Command,
+                        timeout, call.MaxOutputBytes ?? ExecTool.MaxOutputBytes,
+                        context.Claim is { CronConversation: false, BackgroundAfterSeconds: { } seconds } ? TimeSpan.FromSeconds(seconds) : null),
+                        RequireRuntime(context), cancellationToken);
+                    // Saved with its job (ForegroundCommands). As with any background job, no worktree guard follows it.
+                    if (outcome.Receipt is { } receipt) return new(receipt, Success: true, Moved: true);
+                    result = outcome.Result!;
+                }
+                else result = await RequireRuntime(context).ExecuteAsync(
                     context.Root.Descriptor,
                     context.Claim.Id,
                     command,
@@ -7376,7 +7413,9 @@ internal sealed class RunWorker(
         // (ScheduledRunTimeLimit).
         DateTime? CronDeadline = null, int? CronMaxRunSeconds = null,
         // A subagent child's team: the conversation at its root (team_members.team_conversation_id).
-        Guid? TeamConversationId = null)
+        Guid? TeamConversationId = null,
+        // The agent's setting when the run started: a foreground command still running after this long moves to the background.
+        int? BackgroundAfterSeconds = null)
     {
         // The provider as snapshotted at admission.
         internal ProviderConfig Provider => new(ProviderId, OwnerUserId, ProviderName, ProviderType, ProviderBaseUrl, ProviderModel,
@@ -7576,7 +7615,9 @@ internal sealed class RunWorker(
         string? TerminalContent = null,
         HarnessImageInput? Image = null,
         HarnessVideoInput? Video = null,
-        HarnessAudioInput? Audio = null);
+        HarnessAudioInput? Audio = null,
+        // Its command goes on as a background job; the rest of its step does not start (AfterMovedCommand).
+        bool Moved = false);
     private sealed record CronToolExecutionResult(string Content, bool Success, string? Error);
     private sealed record ToolExecutionContext(
         string ConnectionString,
@@ -7628,7 +7669,9 @@ internal sealed class RunWorker(
         IOwnerRuntimes? OwnerRuntimes = null,
         EbayService? Ebay = null,
         // In a read wave: decides, in call order, which call delivers a nested instruction file.
-        InstructionDeliveryOrder? InstructionOrder = null)
+        InstructionDeliveryOrder? InstructionOrder = null,
+        ForegroundCommands? ForegroundCommands = null,
+        bool AfterMovedCommand = false)
     {
         internal string Workspace => Root.ServerPath;
         // What this run's provider and model may be sent (companion specification 16.3).
