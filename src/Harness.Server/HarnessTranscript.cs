@@ -319,9 +319,13 @@ internal sealed record HarnessToolResult(string Content, bool Success, bool Cont
 
 internal sealed record HarnessOutputItem(bool Reasoning, string Content);
 
+/// <param name="Step">
+/// Equal for the calls one model response asked for, or null when the native provider's messages do not tell.
+/// </param>
 internal sealed record HarnessToolInvocation(
     HarnessToolCall Call,
-    IReadOnlyList<HarnessOutputItem> PrecedingOutput);
+    IReadOnlyList<HarnessOutputItem> PrecedingOutput,
+    string? Step = null);
 
 internal enum HarnessSubagentActivityKind
 {

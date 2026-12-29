@@ -333,13 +333,15 @@ internal sealed class NativeTurnSession : IAsyncDisposable
     private readonly Task _heartbeat;
     private readonly TimeSpan _heartbeatInterval;
     private readonly List<Task> _steeringOutcomes = [];
+    private readonly bool _steps;
     private HarnessTurnUsage? _pendingUsage;
     private long _sequence;
     private int _dead;
 
-    internal NativeTurnSession(Stream output, CancellationToken aborted, TimeSpan? heartbeat = null)
+    internal NativeTurnSession(Stream output, CancellationToken aborted, TimeSpan? heartbeat = null, bool steps = false)
     {
         _output = output;
+        _steps = steps;
         _abort = aborted;
         _cancel = CancellationTokenSource.CreateLinkedTokenSource(aborted);
         _heartbeatInterval = heartbeat ?? NativeBridgeLimits.Heartbeat;
@@ -523,7 +525,7 @@ internal sealed class NativeTurnSession : IAsyncDisposable
     private async Task<HarnessToolResult> OnToolAsync(HarnessToolInvocation invocation, CancellationToken token)
     {
         var reply = await RequestAsync(next => new(next, NativeFrameTypes.Tool,
-            Call: NativeWireToolCall.From(invocation.Call), Output: invocation.PrecedingOutput), token);
+            Call: NativeWireToolCall.From(invocation.Call), Output: invocation.PrecedingOutput, Step: _steps ? invocation.Step : null), token);
         return (reply.Tool ?? throw new ProviderProtocolException("The server answered a tool callback with no result.")).ToResult();
     }
 

@@ -396,7 +396,8 @@ internal sealed class CodexProviderAdapter(
                     new HarnessToolCall(call.CallId, call.Tool, call.Arguments.GetRawText())
                     { OversizedArgumentBytes = call.OversizedArgumentBytes },
                     precedingOutput.Select(item =>
-                        new HarnessOutputItem(item.Reasoning, item.Text)).ToArray()),
+                        new HarnessOutputItem(item.Reasoning, item.Text)).ToArray(),
+                    call.Step.ToString(System.Globalization.CultureInfo.InvariantCulture)),
                 token);
             if (toolResult is null)
                 throw new InvalidOperationException("Provider ordered-tool callback returned no result.");

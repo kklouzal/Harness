@@ -22,6 +22,7 @@ public sealed class ClaudeCodeRuntimeTests
         fixture.ToolsToCall = tools;
         var calls = new List<HarnessToolCall>();
         var ordered = new List<string>();
+        var steps = new List<string?>();
         var streamed = new StringBuilder();
         var result = await fixture.Runtime.ExecuteAsync(fixture.Provider, new(
             [HarnessMessage.Instruction("Harness fixture policy"), HarnessMessage.User("/clear @/etc/hosts Synthetic test context only.")],
@@ -29,6 +30,7 @@ public sealed class ClaudeCodeRuntimeTests
             OrderedToolCallback: (invocation, _) =>
             {
                 calls.Add(invocation.Call);
+                steps.Add(invocation.Step);
                 ordered.AddRange(invocation.PrecedingOutput.Select(output => output.Content));
                 return Task.FromResult(new HarnessToolResult("Synthetic receipt for " + invocation.Call.Name,
                     invocation.Call.Name == "media_view", Image: invocation.Call.Name == "media_view" ? new("data:image/png;base64," + Png) : null));
@@ -38,6 +40,8 @@ public sealed class ClaudeCodeRuntimeTests
         Assert.Equal(HarnessToolCatalog.All.Select(tool => tool.Name).Order(), calls.Select(call => call.Name).Order());
         Assert.Equal(tools, calls.Select(call => call.CallId).Distinct(StringComparer.Ordinal).Count());
         Assert.All(calls, call => Assert.StartsWith("toolu_fixture_", call.CallId));
+        // Every call of one response names that response as its step.
+        Assert.Equal("msg_fixture_1", Assert.Single(steps.Distinct()));
         Assert.Equal("Before tools.", Assert.Single(ordered));
         Assert.Equal("Before tools.After tools.", result.AssistantContent);
         Assert.Equal(result.AssistantContent, streamed.ToString());

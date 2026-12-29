@@ -12,6 +12,8 @@ using System.Text.Json.Serialization;
 internal static class NativeBridgeLimits
 {
     internal const string EnvelopeHeader = "X-Harness-Native-Envelope";
+    // On a turn: the server reads NativeFrame.Step. A server without it refuses a tool frame that has one, so a worker sends none unasked.
+    internal const string StepsHeader = "X-Harness-Native-Steps";
     internal const int MaxEnvelopeHeaderBytes = 4 * 1024;
     // Terminal frames carry both output bounds twice (aggregate and ordered), JSON-escaped.
     internal const int MaxFrameBytes = HarnessProviderLimits.MaxConversationRequestBytes;
@@ -217,7 +219,7 @@ internal static class NativeFrameTypes
 internal sealed record NativeFrame(
     long Seq, string Type, string? Text = null, bool? Flag = null, Guid? Id = null, long? Target = null,
     HarnessSubagentActivity? Subagent = null, HarnessTurnUsage? Usage = null, IReadOnlyList<HarnessOutputItem>? Output = null,
-    NativeWireToolCall? Call = null, NativeWireResult? Result = null, NativeFailure? Failure = null);
+    NativeWireToolCall? Call = null, NativeWireResult? Result = null, NativeFailure? Failure = null, string? Step = null);
 
 internal sealed record NativeWireResult(
     string? ContinuationId, string? NativeTurnId, string? AssistantContent, string? ReasoningContent, HarnessTurnUsage Usage,
