@@ -463,7 +463,7 @@ internal sealed class SubagentStore(
         {
             handle,
             part,
-            state = occupied < settings.ActiveChildrenPerAgent && teamOccupied < settings.ActiveMembersPerTeam ? "starting" : "queued",
+            state = SubagentSettings.Allows(settings.ActiveChildrenPerAgent, occupied) && SubagentSettings.Allows(settings.ActiveMembersPerTeam, teamOccupied) ? "starting" : "queued",
             branch,
             note
         }, ModelInputJson.EscapedWithoutNulls);
