@@ -1687,16 +1687,18 @@ internal static class FeatureEndpoints
         }
         catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.NotNullViolation && exception.ColumnName == "provider_id")
         {
-            // No personal or instance default exists yet, as on a new installation (spec AC21). The person can act on this; a 500 says nothing.
-            return Results.Conflict(new
-            {
-                error = currentIdentity.User.Role == AccountRoles.Administrator
-                    ? "No provider is set up for new conversations yet. Add one under Settings → Connections (it is chosen for new conversations there), or sign in to a personal provider under Account."
-                    : "No provider is available to your account yet. Ask an Administrator to add one, or sign in to a personal provider under Account.",
-                code = "no_chat_provider"
-            });
+            return NoChatProvider(currentIdentity.User);
         }
     }
+
+    // No personal or instance default exists yet, as on a new installation (spec AC21). The person can act on this; a 500 says nothing.
+    internal static IResult NoChatProvider(CurrentUser user) => Results.Conflict(new
+    {
+        error = user.Role == AccountRoles.Administrator
+            ? "No provider is set up for new conversations yet. Add one under Settings → Connections (it is chosen for new conversations there), or sign in to a personal provider under Account."
+            : "No provider is available to your account yet. Ask an Administrator to add one, or sign in to a personal provider under Account.",
+        code = "no_chat_provider"
+    });
 
     private static async Task<IResult> ListMessagesAsync(
         Guid conversationId,

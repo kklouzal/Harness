@@ -502,6 +502,9 @@ internal static class CodingEndpoints
             if (await RefusedConversationProvider.UnusablePersonalDefaultAsync(
                     ownerDb.Connection, ownerDb.Transaction, identity.User.Id, providerPlugins, cancellationToken) is { } unusable)
                 return Results.Conflict(new { error = unusable, code = "default_provider_unusable" });
+            await using var effective = new NpgsqlCommand("SELECT harness_effective_chat_provider(@owner) IS NULL", ownerDb.Connection, ownerDb.Transaction);
+            effective.Parameters.AddWithValue("owner", identity.User.Id);
+            if (await effective.ExecuteScalarAsync(cancellationToken) is true) return FeatureEndpoints.NoChatProvider(identity.User);
         }
         var created = await service.CreateConversationAsync(identity.User.Id, project, request.AgentId, title,
             request.ForkFromCheckpointId, cancellationToken);
