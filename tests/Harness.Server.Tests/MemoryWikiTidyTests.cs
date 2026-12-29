@@ -155,4 +155,14 @@ public sealed class MemoryWikiTidyTests
         const string paragraph = "## A\n- item one here\n\n## B\nb text here\n\n## A\nA paragraph after the list.\n";
         Assert.Equal("## A\n- item one here\n\nA paragraph after the list.\n\n## B\nb text here\n", MemoryWikiTidy.Tidy(paragraph));
     }
+
+    // The first definition of a label wins, so merging these sections would point B's link at A's second definition.
+    [Fact]
+    public void APageWithLinkReferenceDefinitionsKeepsItsOrderAndAdjacentDefinitionsAreOneUnit()
+    {
+        const string page = "## A\nOne text here.\n\n## B\nBee [y] text here.\n\n[y]: https://example.test/bee\n[z]: https://example.test/zed\n\n## A\nMore [y] text.\n\n[y]: https://example.test/other\n";
+        Assert.Same(page, MemoryWikiTidy.Tidy(page));
+        Assert.Equal(["## A", "One text here.", "## B", "Bee [y] text here.", "[y]: https://example.test/bee\n[z]: https://example.test/zed",
+            "## A", "More [y] text.", "[y]: https://example.test/other"], MemoryWikiBlocks.Parse(page).Select(unit => unit.Text));
+    }
 }

@@ -110,7 +110,9 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests(PrivatePostgresSchema
         internal ExecLiveWork Work { get; set; } = new(0, 0, 0);
         public override Task<ExecLiveWork> GetLiveWorkAsync(CancellationToken cancellationToken) => Task.FromResult(Work);
         internal ExecFileRuntimeState? Tracking { get; set; }
-        public override Task<ExecFileRuntimeState?> GetFileExecutionStateAsync(CancellationToken cancellationToken) => Task.FromResult(Tracking);
+        internal bool FailTracking { get; set; }
+        public override Task<ExecFileRuntimeState?> GetFileExecutionStateAsync(CancellationToken cancellationToken) =>
+            FailTracking ? Task.FromException<ExecFileRuntimeState?>(new TimeoutException("No answer.")) : Task.FromResult(Tracking);
     }
 
     internal sealed class FakeNative : UnusedNativeWorker, IDisposable
@@ -420,6 +422,22 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests(PrivatePostgresSchema
         Assert.Contains(("stopped", owner, held.Generation), recovery.Calls);
         await using var next = await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, Token);
         Assert.NotEqual(held.Generation, next.Generation);
+    }
+
+    [PostgreSqlFact]
+    public async Task APodThatDoesNotAnswerForItsExecutionRegistryStillStopsWhenIdle()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        await using (await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, Token)) { }
+        var row = (await fixture.Store.GetAsync(owner, Token))!;
+        fixture.Connector.Runtime.FailTracking = true;
+        fixture.Time.Advance(TimeSpan.FromMinutes(11));
+
+        await fixture.Coordinator.ReconcileOnceAsync(Token);
+
+        Assert.Contains(row.PodName!, fixture.Pods.Deletes);
+        Assert.Null(fixture.Coordinator.TryRunning(owner));
     }
 
     [PostgreSqlTheory]

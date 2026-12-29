@@ -56,7 +56,7 @@ internal static partial class WikiPassages
                 if (text.Length > 0) headings.Add((heading.Level, text));
                 continue;
             }
-            if (block is ThematicBreakBlock or LinkReferenceDefinitionGroup) continue;
+            if (block is ThematicBreakBlock or LinkReferenceDefinition) continue;
             var source = Source(markdown, block).Trim();
             if (source.Length > 0) blocks.Add(source);
         }
