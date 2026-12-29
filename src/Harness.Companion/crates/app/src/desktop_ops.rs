@@ -70,6 +70,8 @@ pub fn fit_within(width: u32, height: u32, max_width: Option<i32>, max_height: O
 }
 
 /// Area-averaged downscale of top-left RGBA8. Accuracy matters because models read text from this.
+// `as_chunks` made this loop about 5% slower (2560x1440 to 1366x768, rustc 1.101.0, x86-64).
+#[expect(clippy::chunks_exact_to_as_chunks)]
 pub fn downscale_rgba(pixels: &[u8], width: u32, height: u32, target_width: u32, target_height: u32) -> Vec<u8> {
     if (width, height) == (target_width, target_height) {
         return pixels.to_vec();

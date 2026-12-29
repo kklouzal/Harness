@@ -77,8 +77,8 @@ pub fn validate_response(response: &CertificateResponse, instance_id: &str, devi
     if response.certificate_chain_pem.len() < 2 || response.certificate_chain_pem.len() > 4 {
         return Err(bad("Harness returned a chain of unexpected length.".into()));
     }
-    let leaf_der = pem_to_der(&response.certificate_chain_pem[0]).map_err(&bad)?;
-    let facts = LeafFacts::parse(&leaf_der).map_err(&bad)?;
+    let leaf_der = pem_to_der(&response.certificate_chain_pem[0]).map_err(bad)?;
+    let facts = LeafFacts::parse(&leaf_der).map_err(bad)?;
     if facts.is_ca || !facts.client_auth {
         return Err(bad("The returned leaf is not a client-authentication leaf.".into()));
     }
@@ -93,8 +93,8 @@ pub fn validate_response(response: &CertificateResponse, instance_id: &str, devi
     if normalized(&facts.serial) != normalized(&response.serial) {
         return Err(bad("The returned serial does not match its certificate.".into()));
     }
-    let leaf = Cert::parse(&leaf_der).map_err(&bad)?;
-    let issuer = Cert::from_pem(&response.certificate_chain_pem[1]).map_err(&bad)?;
+    let leaf = Cert::parse(&leaf_der).map_err(bad)?;
+    let issuer = Cert::from_pem(&response.certificate_chain_pem[1]).map_err(bad)?;
     if !issuer.is_ca || !leaf.signed_directly_by(&issuer) {
         return Err(bad("The returned certificate is not signed by the returned device CA.".into()));
     }
@@ -109,8 +109,8 @@ pub fn validate_response(response: &CertificateResponse, instance_id: &str, devi
 
 fn to_credential(response: &CertificateResponse) -> Result<Credential, Failure> {
     let bad = |m: String| Failure::new(codes::CERTIFICATE_INVALID, m);
-    let leaf = pem_to_der(&response.certificate_chain_pem[0]).map_err(&bad)?;
-    let facts = LeafFacts::parse(&leaf).map_err(&bad)?;
+    let leaf = pem_to_der(&response.certificate_chain_pem[0]).map_err(bad)?;
+    let facts = LeafFacts::parse(&leaf).map_err(bad)?;
     Ok(Credential { chain_pem: response.certificate_chain_pem.clone(), serial: facts.serial, not_before: facts.not_before, not_after: facts.not_after, device_ca_generation: response.device_ca_generation })
 }
 

@@ -628,9 +628,11 @@ fn clipboard_targets_as_client(display: &str) -> Vec<String> {
     let reply = conn.get_property(false, window, property, AtomEnum::ANY, 0, 1024).unwrap().reply().unwrap();
     reply
         .value
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|atom| {
-            let name = conn.get_atom_name(u32::from_ne_bytes(atom.try_into().unwrap())).unwrap().reply().unwrap();
+            let name = conn.get_atom_name(u32::from_ne_bytes(*atom)).unwrap().reply().unwrap();
             String::from_utf8_lossy(&name.name).into_owned()
         })
         .collect()
@@ -801,7 +803,7 @@ fn live_display_capture_is_read_only_evidence() {
         let started = Instant::now();
         let frame = backend.capture(&CaptureRegion::default()).unwrap();
         times.push(started.elapsed());
-        assert!(frame.rgba.chunks_exact(4).any(|pixel| pixel[..3] != [0, 0, 0]), "the frame is not blank");
+        assert!(frame.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[..3] != [0, 0, 0]), "the frame is not blank");
     }
     times.sort();
     println!("{:?}; shared memory {}; median {:?} max {:?}", layout.displays, backend.uses_shared_memory(), times[20], times[39]);

@@ -106,7 +106,7 @@ pub(super) fn read_clipboard(display: &str) -> Result<Previous, DesktopError> {
     let Some(targets) = convert(&conn, window, &atoms, atoms.targets, deadline)? else {
         return Ok(Previous::Unrestorable("the clipboard's owner did not answer in time, so it was not restored".into()));
     };
-    let offered: Vec<Atom> = targets.chunks_exact(4).map(|bytes| u32::from_ne_bytes(bytes.try_into().unwrap())).collect();
+    let offered: Vec<Atom> = targets.as_chunks::<4>().0.iter().map(|bytes| u32::from_ne_bytes(*bytes)).collect();
     let text_targets = [atoms.utf8_string, atoms.text_plain_utf8];
     let Some(&target) = text_targets.iter().find(|target| offered.contains(target)) else {
         return Ok(Previous::Unrestorable("the clipboard held no UTF-8 text, so its contents were not restored".into()));
