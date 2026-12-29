@@ -1,7 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { Agent } from './appTypes.ts'
 import type { CodingConversation, CodingConversationRow, CodingMode, CodingProject, CodingSnapshot, CodingState, PullRequest } from './codingApi.ts'
-import { branchStatusPresentation, codingAlternative, isFinishedConversation, readShowFinished, storageKindLabel, writeShowFinished } from './codingModel.ts'
+import { branchStatusPresentation, codingAlternative, codingReadOnly, isFinishedConversation, readShowFinished, storageKindLabel, writeShowFinished } from './codingModel.ts'
 import { useAccountSession } from './AccountSessionContext.ts'
 import { scopedStorage } from './accountStorage.ts'
 import { AheadBehind } from './CodingBar.tsx'
@@ -107,7 +107,7 @@ export const ProjectRail = memo(function ProjectRail({
         <span>Show finished</span>
       </label>}
       {execution.unsupported ? <p className="coding-notice compact" role="status">
-        {count > 0 ? 'Open a project below to read its conversations. Creating a new branch requires Kubernetes.' : codingAlternative}
+        {count > 0 ? codingReadOnly : codingAlternative}
       </p> : !execution.checking && <button aria-haspopup="dialog" className="rail-action" onClick={createProject} type="button">
         <span className="rail-action-icon"><Icon name="plus" /></span>
         <span><strong>New project</strong><small>Empty, from an agent’s files or one of its conversations, or cloned from GitHub</small></span>
