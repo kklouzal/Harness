@@ -207,7 +207,7 @@ internal sealed class RunWorker(
                     voiceOutboxWakeSignal: voiceWakeSignal, webFetch: webFetch, executionRoots: executionRoots,
                     notificationBroadcaster: notificationBroadcaster, toolPolicy: toolPolicy, coding: coding,
                     languageTools: languageTools, mcpTools: mcpTools, nodeTools: nodeTools, ssh: ssh, pauses: pauses,
-                    activeMemory: activeMemory, ownerRuntimes: ownerRuntimes, ebay: ebay, promptBounds: promptBounds);
+                    activeMemory: activeMemory, ownerRuntimes: ownerRuntimes, ebay: ebay, promptBounds: promptBounds, place: place);
                 deltaBroadcaster.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -280,7 +280,7 @@ internal sealed class RunWorker(
 
     // One idle worker looks for the next run and the others wait here for their turn, so idle workers cost no queries. The
     // worker that finds a run lets the next one look at once: a single admission signal may represent several queued runs.
-    private async Task<(RunExecutionSettlement.Execution Execution, IDisposable Place)> NextRunAsync(CancellationToken stoppingToken)
+    private async Task<(RunExecutionSettlement.Execution Execution, RunProviderPlaces.Place Place)> NextRunAsync(CancellationToken stoppingToken)
     {
         await _search.WaitAsync(stoppingToken);
         try
@@ -701,7 +701,7 @@ internal sealed class RunWorker(
             FROM runs
             WHERE owner_user_id=@owner
               AND (status='queued' OR status='running' AND provider_wait_since IS NOT NULL AND provider_wait_resume_at <= clock_timestamp());
-            """;
+            """ + ProviderRequestsAtOnce.StatedSql;
         // Whether the run's provider has a place for it: any run, or only one that is not a subagent's.
         const string roomSql = """
             (@all_providers OR EXISTS (
@@ -836,16 +836,24 @@ internal sealed class RunWorker(
             await using var waiting = new NpgsqlCommand(waitingSql, ownerDb.Connection, ownerDb.Transaction);
             waiting.Parameters.AddWithValue("owner", ownerUserId);
             await waiting.PrepareAsync(cancellationToken);
+            var wanted = new List<ProviderConfig>();
+            Dictionary<string, int> stated;
             await using (var providers = await waiting.ExecuteReaderAsync(cancellationToken))
+            {
                 while (await providers.ReadAsync(cancellationToken))
                 {
                     var url = providers.IsDBNull(4) ? null : providers.GetString(4);
-                    var provider = new ProviderConfig(providers.GetGuid(0), providers.GetGuid(1), providers.GetString(2), providers.GetString(3),
+                    wanted.Add(new ProviderConfig(providers.GetGuid(0), providers.GetGuid(1), providers.GetString(2), providers.GetString(3),
                         url is null ? null : new Uri(url), providers.GetString(5), TimeSpan.FromSeconds(providers.GetInt32(6)),
-                        Enabled: true, DisplayOrder: 0);
-                    if (places.RoomFor(provider, cancellationToken) is var found and not RunRoom.None)
-                        room.Add((provider.Id, url, found == RunRoom.Any));
+                        Enabled: true, DisplayOrder: 0));
                 }
+                await providers.NextResultAsync(cancellationToken);
+                stated = await ProviderRequestsAtOnce.ReadStatedAsync(providers, cancellationToken);
+            }
+            foreach (var provider in wanted)
+                if (places.RoomFor(provider, cancellationToken, stated.TryGetValue(RunProviderPlaces.ServerKey(provider), out var requests) ? requests : null)
+                    is var found and not RunRoom.None)
+                    room.Add((provider.Id, provider.BaseUrl?.OriginalString, found == RunRoom.Any));
             if (room.Count == 0) return null;
         }
         await using var command = new NpgsqlCommand(sql, ownerDb.Connection, ownerDb.Transaction);
@@ -974,7 +982,8 @@ internal sealed class RunWorker(
         ActiveMemoryService? activeMemory = null,
         IOwnerRuntimes? ownerRuntimes = null,
         EbayService? ebay = null,
-        PromptTokenBounds? promptBounds = null)
+        PromptTokenBounds? promptBounds = null,
+        RunProviderPlaces.Place? place = null)
     {
         // A paused run the tracker could not let continue (its provider was disabled, removed or changed model) ends
         // here, its interrupted output saved exactly as a failure saves partial output, before anything is sent.
@@ -986,6 +995,9 @@ internal sealed class RunWorker(
                     new HarnessPartialTurn(interrupted.Content, interrupted.Reasoning), cancellationToken);
             throw new InvalidOperationException(resumeFailure);
         }
+        // A provider that is already down gets no request: the run waits for it with the others, and its conversation says so.
+        if (pauses?.Tracker.Get(claim.ProviderId) is { } down)
+            throw await PauseHeldRunAsync(pauses, connectionString, claim, claim.Provider, new(down), resume ?? new(), logger, cancellationToken);
         // Desktop ownership, interactive device sessions and the origin shown on the device: this run's alone.
         await using var nodeSession = nodeTools?.OpenRun(claim);
         // The run's MCP tools are fixed at claim (runs.mcp_tools); selection changes apply from the next run.
@@ -1036,6 +1048,7 @@ internal sealed class RunWorker(
         }
         catch (Exception exception) when (PreTurnOutage(pauses, provider, exception, cancellationToken) is { } outage)
         {
+            if (outage.Kind == ProviderTransientRetry.FailureKind.RateLimited) place?.Refused(outage.RetryAfter);
             throw await PauseRunAsync(pauses!, connectionString, claim, provider, outage, resume ?? new(), logger, cancellationToken);
         }
         if (provider.Type == ProviderTypes.Codex
@@ -1151,7 +1164,7 @@ internal sealed class RunWorker(
                 contextTools,
                 conversationCompactionMaintenance, skillStore, skillSession, skillActivity, subagents, webSearch, cloakTools, toolCatalog,
                 voiceOutboxWakeSignal, webFetch, toolPolicy, languageTools, mcpTools, nodeSession, nodeTools?.Media, ssh, DeliverFramesAsync,
-                ownerRuntimes, ebay);
+                ownerRuntimes, ebay, place);
             return;
         }
         if ((providerCapabilities & ProviderCapabilities.DeferredToolExecution) == 0)
@@ -1209,6 +1222,7 @@ internal sealed class RunWorker(
             try { return await admission; }
             catch (Exception exception) when (PreTurnOutage(pauses, provider, exception, cancellationToken) is { } outage)
             {
+                if (outage.Kind == ProviderTransientRetry.FailureKind.RateLimited) place?.Refused(outage.RetryAfter);
                 throw await PauseRunAsync(pauses!, connectionString, claim, provider, outage, ResumeState(pendingPartial), logger, cancellationToken);
             }
         }
@@ -1423,6 +1437,13 @@ internal sealed class RunWorker(
             ProviderTransientRetry.Failure? pauseFailure = null;
             RunResumePartial? pausePartial = null;
             var continuationRefusal = false;
+            // While the provider limits its rate, the runs on it take turns (RunProviderPlaces).
+            RunProviderPlaces.Place.Call? providerCall;
+            try { providerCall = place is null ? null : await place.EnterAsync(cancellationToken); }
+            catch (ProviderHeldException held) when (pauses is not null)
+            {
+                throw await PauseHeldRunAsync(pauses, connectionString, claim, provider, held, ResumeState(pendingPartial), logger, cancellationToken);
+            }
             activityTracker?.BeginProviderTurn(claim.Id);
             try
             {
@@ -1440,7 +1461,7 @@ internal sealed class RunWorker(
                 providerDeadline.CancelAfter(provider.RequestTimeout);
                 using var foregroundActivity = skillActivity?.BeginForeground(provider);
                 providerCallStarted = true;
-                attemptTurn = await providerTurnExecutor.ExecuteTurnAsync(
+                attemptTurn = await RunProviderPlaces.Place.Call.ObserveAsync(providerCall, providerTurnExecutor.ExecuteTurnAsync(
                     provider,
                     new HarnessTurnRequest(
                         continuationMessage is null ? messages : [.. messages, continuationMessage],
@@ -1506,7 +1527,7 @@ internal sealed class RunWorker(
                         Steering: steering,
                         SamplingSeed: retrySeed,
                         ContinueFinalMessage: continuationMessage is not null),
-                    providerTimeout.Token);
+                    providerTimeout.Token));
                 if (skillSession is not null) await AcceptSkillsAsync(skillSession, logger, claim.Id, cancellationToken);
             }
             // Retry only an attempt that produced nothing: no content, reasoning or
@@ -1516,7 +1537,8 @@ internal sealed class RunWorker(
                 && streamedAssistantBytes == 0 && streamedReasoningBytes == 0 && !toolCallStarted
                 && (exception is not IHarnessProviderStreamFailure partial || IsEmptyPartial(partial.PartialTurn))
                 && ProviderTransientRetry.Classify(exception, providerTimeout.IsCancellationRequested) is { } transient
-                && (transientRetry = ProviderTransientRetry.Decide(transient, transientRetries,
+                // Refused by a provider that serves others meanwhile, the run only waits for its turn: that is no outage.
+                && (transientRetry = ProviderTransientRetry.Decide(transient, providerCall?.Contended == true ? 0 : transientRetries,
                     transientTimeoutRetries, claim.Id, runSequence)) is not null)
             {
                 LogTransientProviderRetry(logger, claim, runSequence, transientRetry, exception);
@@ -1620,6 +1642,7 @@ internal sealed class RunWorker(
             }
             finally
             {
+                providerCall?.Dispose();
                 if (skillSession is not null) await ReleaseSkillsAsync(skillSession, logger, claim.Id);
                 activityTracker?.EndProviderTurn(claim.Id);
             }
@@ -1634,7 +1657,7 @@ internal sealed class RunWorker(
             }
             if (transientRetry is not null)
             {
-                transientRetries++;
+                transientRetries = transientRetry.Attempt;
                 if (transientRetry.Failure.Kind == ProviderTransientRetry.FailureKind.Timeout) transientTimeoutRetries++;
                 // Progress telemetry may have been streamed; the retried call starts afresh.
                 deltaBroadcaster?.ResetProviderTurn(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -2073,7 +2096,7 @@ internal sealed class RunWorker(
         ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal, WebFetchService? webFetch, ToolCallPolicyChain? toolPolicy,
         LanguageToolService? languageTools, McpToolExecutor? mcpTools, NodeRunSession? nodeSession, MediaAdmission? mediaAdmission,
         SshService? ssh, Func<RunContext, CancellationToken, Task<RunContext>> deliverFrames, IOwnerRuntimes? ownerRuntimes = null,
-        EbayService? ebay = null)
+        EbayService? ebay = null, RunProviderPlaces.Place? place = null)
     {
         Task PrepareReasoningAsync(List<HarnessMessage> input, CancellationToken token) => HarnessReasoningReplay.MaterializeAsync(
             input, context.ReplayPolicy, connectionString, claim.OwnerUserId, claim.ConversationId, context.ScopeId, token);
@@ -2509,6 +2532,7 @@ internal sealed class RunWorker(
             // when the call then fails, so a failed turn's consumed tokens are not lost.
             HarnessTurnUsage? reportedUsage = null;
             HarnessTurnResult result;
+            using var providerCall = place is null ? null : await place.EnterAsync(cancellationToken);
             activityTracker?.BeginProviderTurn(claim.Id);
             try
             {
@@ -2521,7 +2545,7 @@ internal sealed class RunWorker(
                     contextInjections.CaptureRequest(messages, toolCatalog.Tools, mediaEvidenceLabels: false,
                         wireTexts: NativeWireTexts(provider.Type, resumeContextCheckpoint, continuationId, messages));
                     using var foregroundActivity = skillActivity?.BeginForeground(provider);
-                    result = await providerTurnExecutor.ExecuteTurnAsync(
+                    result = await RunProviderPlaces.Place.Call.ObserveAsync(providerCall, providerTurnExecutor.ExecuteTurnAsync(
                         provider,
                         new HarnessTurnRequest(
                         messages,
@@ -2595,7 +2619,7 @@ internal sealed class RunWorker(
                             },
                             OutputCompletedCallback: AdmitOutputAsync,
                             Guidance: guidanceTransport),
-                        cancellationToken);
+                        cancellationToken));
                     if (skillSession is not null) await AcceptSkillsAsync(skillSession, logger, claim.Id, cancellationToken);
                 }
                 catch (Exception failure)
@@ -3273,12 +3297,23 @@ internal sealed class RunWorker(
     // authority meanwhile (cancelled, stopped) cannot pause: that surfaces as the ordinary cancellation.
     private static async Task<RunPausedException> PauseRunAsync(RunProviderPauses pauses, string connectionString,
         RunClaim claim, ProviderConfig provider, ProviderTransientRetry.Failure failure, RunResumeState state,
-        ILogger<RunWorker>? logger, CancellationToken cancellationToken)
+        ILogger<RunWorker>? logger, CancellationToken cancellationToken) =>
+        Paused(await pauses.PauseAsync(connectionString, claim, provider, failure, state, cancellationToken),
+            ProviderTransientRetry.Describe(failure), claim, state, logger);
+
+    // The same for a run whose request was held back: it joins the outage there is, or opens one for the wait it was asked for.
+    private static async Task<RunPausedException> PauseHeldRunAsync(RunProviderPauses pauses, string connectionString,
+        RunClaim claim, ProviderConfig provider, ProviderHeldException held, RunResumeState state,
+        ILogger<RunWorker>? logger, CancellationToken cancellationToken) => held.Outage is { } outage
+        ? Paused(await pauses.JoinAsync(connectionString, claim, outage, state, cancellationToken), "no request sent", claim, state, logger)
+        : await PauseRunAsync(pauses, connectionString, claim, provider, held.Failure!, state, logger, cancellationToken);
+
+    private static RunPausedException Paused(ProviderOutageSnapshot outage, string failure, RunClaim claim, RunResumeState state,
+        ILogger<RunWorker>? logger)
     {
-        var outage = await pauses.PauseAsync(connectionString, claim, provider, failure, state, cancellationToken);
         if (logger?.IsEnabled(LogLevel.Information) == true)
             logger.LogInformation("Run {RunId} paused at output position {RunSequence} while provider {ProviderId} is down ({Failure}); partial output kept: {PartialBytes} bytes",
-                claim.Id, state.RunSequence, provider.Id, ProviderTransientRetry.Describe(failure),
+                claim.Id, state.RunSequence, outage.ProviderId, failure,
                 Encoding.UTF8.GetByteCount(state.Partial?.Content ?? "") + Encoding.UTF8.GetByteCount(state.Partial?.Reasoning ?? ""));
         return new RunPausedException(outage);
     }

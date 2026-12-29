@@ -256,6 +256,9 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
         private HarnessTurnRequest? _request;
         private string? _selectedModel;
         private bool _checkpoint;
+        // What Claude Code said about an API error that ends the turn: its kind, and when the account's limit resets.
+        private string? _apiError;
+        private DateTimeOffset? _limitResets;
         // The checkpoint interrupt is one request with one response. Later MCP replies
         // (e.g. to the cancellation native sends for the aborted call) must not resend it.
         private bool _interruptSent;
@@ -409,7 +412,7 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
                             }
                             catch (ProviderProtocolException) { }
                             if (failedUsage is not null) request.UsageUpdatedCallback?.Invoke(failedUsage);
-                            throw new ClaudeCodeStreamException("Claude native turn failed.", Partial());
+                            throw ApiFailure(frame) ?? new ClaudeCodeStreamException("Claude native turn failed.", Partial());
                         }
                         if (_pendingCalls.Count != 0 && !_checkpoint)
                             throw ClaudeCodeProtocol.Failure("a terminal result with unsettled tools");
@@ -518,6 +521,14 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
             }
             else if (type == "control_request") await McpAsync(frame, token);
             else if (type == "assistant") await AssistantAsync(frame, token);
+            else if (type == "rate_limit_event")
+            {
+                if (frame.TryGetProperty("rate_limit_info", out var limit) && limit.ValueKind == JsonValueKind.Object
+                    && limit.TryGetProperty("status", out var status) && status.ValueKind == JsonValueKind.String && status.ValueEquals("rejected")
+                    && limit.TryGetProperty("resetsAt", out var resets) && resets.ValueKind == JsonValueKind.Number
+                    && resets.TryGetInt64(out var seconds) && seconds is > 0 and < 253_402_300_800)
+                    _limitResets = DateTimeOffset.FromUnixTimeSeconds(seconds);
+            }
             else if (type == "stream_event" && _request is { } request)
             {
                 var stream = frame.GetProperty("event");
@@ -556,6 +567,22 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
             // pinned SDK requires. Unknown control requests never execute anything.
         }
 
+        // The failure of a turn that an API error ended, in Claude Code's own words; null for any other failure.
+        private ClaudeCodeStreamException? ApiFailure(JsonElement result)
+        {
+            var status = result.TryGetProperty("api_error_status", out var code) && code.ValueKind == JsonValueKind.Number
+                && code.TryGetInt32(out var number) ? number : (int?)null;
+            if (status is null && _apiError is null) return null;
+            var message = result.TryGetProperty("result", out var text) && ConfigurationJson.TryReadString(text, out var words)
+                && !string.IsNullOrWhiteSpace(words) && TextBounds.IsPersistable(words)
+                ? "Claude Code: " + TextBounds.Truncate(words.Trim(), MaxApiErrorCharacters)
+                : $"Claude Code's request failed ({_apiError ?? $"HTTP {status}"}).";
+            var limited = status is 429 or 529 || _apiError is "rate_limit" or "overloaded";
+            return new(message, Partial(), limited ? new NativeRateLimitException(message, _limitResets - DateTimeOffset.UtcNow) : null);
+        }
+
+        private const int MaxApiErrorCharacters = 500;
+
         private static string DeltaText(JsonElement value, string name, ref int total, int maximum)
         {
             if (!ConfigurationJson.TryReadString(value.GetProperty(name), out var text)) throw ClaudeCodeProtocol.Failure("invalid native delta");
@@ -571,6 +598,13 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
             if (frame.TryGetProperty("parent_tool_use_id", out var parent) && parent.ValueKind != JsonValueKind.Null)
                 throw ClaudeCodeProtocol.Failure("unsupported native subagent output");
             var message = frame.GetProperty("message");
+            // Claude Code writes an API error as a message of its own, under no model. It is not a reply: the result follows.
+            if (ClaudeCodeProtocol.OptionalString(frame, "error", 100) is { } apiError
+                && ClaudeCodeProtocol.String(message, "model", ProviderConfig.MaxModelLength) == "<synthetic>")
+            {
+                _apiError = apiError;
+                return;
+            }
             if (ClaudeCodeProtocol.String(message, "model", ProviderConfig.MaxModelLength) != _selectedModel)
                 throw ClaudeCodeProtocol.Failure("an unexpected model switch");
             var outputId = ClaudeCodeProtocol.String(frame, "uuid", 100);

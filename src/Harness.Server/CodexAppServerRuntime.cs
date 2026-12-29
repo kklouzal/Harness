@@ -836,10 +836,14 @@ internal sealed class CodexAppServerRuntime(
                                     if (status is not ("completed" or "failed" or "interrupted"))
                                         throw new CodexAppServerProtocolException("Codex app-server turn/completed returned a non-terminal status.");
                                     if (status == "failed")
+                                    {
                                         // Native error text is unbounded; keep it to the native error-message bound.
-                                        throw new CodexAppServerProtocolException(completedTurn.Turn.Error?.Message is { } nativeError
+                                        var failure = completedTurn.Turn.Error?.Message is { } nativeError
                                             ? TextBounds.Truncate(nativeError, CodexAppServerClient.MaxErrorLength)
-                                            : "Codex app-server turn failed.");
+                                            : "Codex app-server turn failed.";
+                                        throw new CodexAppServerProtocolException(failure, completedTurn.Turn.Error?.Limited == true
+                                            ? new NativeRateLimitException(failure, retryAfter: null) : null);
+                                    }
                                     if (status == "interrupted" && !contextCheckpoint)
                                         throw new OperationCanceledException("Codex app-server turn was interrupted.");
                                     break;

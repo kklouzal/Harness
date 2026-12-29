@@ -11,6 +11,7 @@ internal sealed class TensorFoldProviderAdapter(
         ConfigurationFields.Where(field => field.Projection is not (ProviderConfigurationProjection.EmbeddingDimensions
             or ProviderConfigurationProjection.UseFor))
             .Select(field => field.Projection == ProviderConfigurationProjection.BaseUrl ? field with { HelpText = TensorFoldBaseUrlHelp } : field)
+            .Append(ProviderRequestsAtOnce.TensorFoldField)
             .ToArray());
 
     public override ProviderPluginDescriptor Descriptor => PluginDescriptor;

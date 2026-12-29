@@ -423,6 +423,24 @@ internal sealed class ProviderHttpStatusException(string message, int statusCode
     internal TimeSpan? RetryAfter { get; } = retryAfter;
 }
 
+/// <summary>
+/// A native provider (Codex, Claude Code) ended its turn because the account reached a usage or rate limit, or the service had
+/// no capacity. RetryAfter is when it takes requests again, where it said so. The turn is not repeated: it may have run tools.
+/// </summary>
+internal sealed class NativeRateLimitException(string message, TimeSpan? retryAfter, HarnessPartialTurn? partial = null)
+    : ProviderUnavailableException(message), IHarnessProviderStreamFailure
+{
+    internal TimeSpan? RetryAfter { get; } = retryAfter;
+    public HarnessPartialTurn PartialTurn { get; } = partial ?? new(null, null);
+
+    internal static NativeRateLimitException? Find(Exception exception)
+    {
+        for (var cause = exception; cause is not null; cause = cause.InnerException)
+            if (cause is NativeRateLimitException limit) return limit;
+        return null;
+    }
+}
+
 internal class ProviderContextUnavailableException : ProviderUnavailableException
 {
     internal ProviderContextUnavailableException(string message) : base(message) { }

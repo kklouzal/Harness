@@ -49,7 +49,7 @@ internal sealed class CodexProviderAdapter(
         ProviderCapabilities.InteractiveAuthentication |
         ProviderCapabilities.PromptCaching |
         ProviderCapabilities.RunSteering,
-        []);
+        [ProviderRequestsAtOnce.CodexField]);
 
     public string ProviderType => ProviderTypes.Codex;
     public bool SupportsGuidance => true;
