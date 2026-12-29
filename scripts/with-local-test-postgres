@@ -3,8 +3,8 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-# The cluster's PostgreSQL 17.10 with pgvector 0.8.2, pinned by digest.
-readonly IMAGE='pgvector/pgvector:0.8.2-pg17@sha256:feb68f4f15446397d8cac7f4fe48fe4586de83160d1fc48b46283312d1a33966'
+# The cluster's PostgreSQL 17.12 with pgvector 0.8.7, pinned by digest.
+readonly IMAGE='pgvector/pgvector:0.8.7-pg17-bookworm@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd'
 readonly LABEL='harness.local-test-postgres'
 container="${HARNESS_LOCAL_TEST_POSTGRES_CONTAINER:-harness-local-test-postgres}"
 
@@ -54,6 +54,8 @@ owned() {
 
 if docker inspect "$container" >/dev/null 2>&1; then
   owned || die "container $container exists and was not created by this script"
+  running_image="$(docker inspect --format '{{.Config.Image}}' "$container")"
+  [[ "$running_image" == "$IMAGE" ]] || printf 'warning: %s runs %s, not %s; --remove (with no run active) recreates it\n' "$container" "$running_image" "$IMAGE" >&2
   [[ "$(docker inspect --format '{{.State.Running}}' "$container")" == "true" ]] || docker start "$container" >/dev/null
 else
   password="$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')"

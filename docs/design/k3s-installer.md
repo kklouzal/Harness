@@ -10,8 +10,8 @@ network policy and admission policy behave the same as on a cluster.
 
 ## Platform facts (measured on Ubuntu 24.04, 4 vCPU, 8 GiB)
 
-- k3s v1.36.7+k3s1 with `--flannel-backend=none --disable-network-policy --disable-kube-proxy --disable=traefik
-  --disable=servicelb`, then cilium-cli 0.20.3 installing Cilium 1.19.4 (kube-proxy replacement, cluster pool
+- k3s v1.36.8+k3s1 with `--flannel-backend=none --disable-network-policy --disable-kube-proxy --disable=traefik
+  --disable=servicelb`, then cilium-cli 0.20.3 installing Cilium 1.19.12 (kube-proxy replacement, cluster pool
   10.42.0.0/16, `k8sServiceHost=127.0.0.1`). The node is Ready with CoreDNS running in about two minutes.
 - **k3s ServiceLB must be disabled.** It writes the node's own address into a LoadBalancer Service's status. Cilium's
   kube-proxy replacement then treats the node address as a load-balancer address and drops every packet to a port

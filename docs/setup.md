@@ -47,7 +47,16 @@ Open the printed link, choose a password and sign in at `http://localhost:8080` 
 
 Set chat and compaction import values together when they should use the same service. The Compose overrides are independent; changing only `HARNESS_LLAMACPP_BASE_URL` does not rewrite `HARNESS_COMPACTION_BASE_URL`. Configure a real embedding provider before expecting semantic message indexing. Exact prompt metrics and proper tools are required for the corresponding provider paths; an arbitrary API-compatible text endpoint is not sufficient.
 
-The service dependency chain initializes workspace-volume ownership, starts PostgreSQL, applies the schema (`migrate-schema`), then starts the server and web. PostgreSQL uses `pgvector/pgvector:pg18`; a privileged first-volume initialization script creates `vector`. Ordinary application startup does not install extensions.
+The service dependency chain initializes workspace-volume ownership, starts PostgreSQL, applies the schema (`migrate-schema`), then starts the server and web. PostgreSQL uses `pgvector/pgvector:1.0.0-pg18-trixie`; a privileged first-volume initialization script creates `vector`. Ordinary application startup does not install extensions.
+
+A volume first started before 2026-12-08 comes from the same image on Debian 12, whose C library sorts some text differently. PostgreSQL then warns of a collation version mismatch. Back up the database, stop the server and rebuild the indexes once:
+
+```bash
+docker compose stop server
+docker compose exec postgres sh -ceu \
+  'psql --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" --set=ON_ERROR_STOP=1 --command="REINDEX DATABASE \"$POSTGRES_DB\";" --command="ALTER DATABASE \"$POSTGRES_DB\" REFRESH COLLATION VERSION;" --command="ALTER EXTENSION vector UPDATE;"'
+docker compose start server
+```
 
 For an older existing Compose volume that lacks the extension, back up the database, stop application writes and run the idempotent extension command through the already-privileged bootstrap role:
 

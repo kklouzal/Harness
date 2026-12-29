@@ -12,7 +12,7 @@ IFS=$'\n\t'
 
 repository=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 readonly repository
-readonly kubernetes_version=${HARNESS_ADMISSION_KUBERNETES_VERSION:-v1.36.6}
+readonly kubernetes_version=${HARNESS_ADMISSION_KUBERNETES_VERSION:-v1.36.8}
 readonly etcd_image=${HARNESS_ADMISSION_ETCD_IMAGE:-registry.k8s.io/etcd:3.6.6-0}
 readonly overlay=${1:-$repository/deploy/kubernetes/sites/home}
 readonly name="harness-admission-$$"

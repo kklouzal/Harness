@@ -85,8 +85,9 @@ spec:
           type: RuntimeDefault
       containers:
         - name: postgres
-          # pgvector/pgvector:pg17, the image the reference deployment runs.
-          image: docker.io/pgvector/pgvector@sha256:feb68f4f15446397d8cac7f4fe48fe4586de83160d1fc48b46283312d1a33966
+          # pgvector/pgvector:0.8.7-pg17-bookworm (PostgreSQL 17.12). Stay on bookworm: the plain pg17 tag moved to
+          # trixie, whose newer glibc sorts text differently, which breaks the text indexes of an existing database.
+          image: docker.io/pgvector/pgvector@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd
           ports:
             - name: postgres
               containerPort: 5432
