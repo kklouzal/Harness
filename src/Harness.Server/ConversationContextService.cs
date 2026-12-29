@@ -139,6 +139,27 @@ internal sealed class ConversationContextService(
         Guid? resumeRunId,
         bool? omitCompactedPayloads = null)
     {
+        // The read has ended its snapshot and returned its pooled connection before the model-support lookup, which can be
+        // a remote provider request.
+        if (await ReadStoredAsync(conversationId, ownerUserId, cancellationToken, resumeRunId, omitCompactedPayloads) is not { } stored)
+            return null;
+        var replayPolicy = ProviderReasoningReplayPolicy.Unknown;
+        if (!providerAdapters.GetDescriptor(stored.Provider.Type).Supports(ProviderCapabilities.NativeContinuation)
+            && providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(stored.Provider.Type, out var metrics))
+            replayPolicy = HarnessProviderModelSupport.Validate(await metrics!.GetModelSupportAsync(stored.Provider, cancellationToken)).ReplayPolicy;
+        var replayHistory = HarnessReasoningReplay.Project(stored.Messages, stored.Tools, replayPolicy);
+        var projected = ConversationCompactionProjection.Apply(replayHistory.Messages, replayHistory.Tools, stored.Compaction);
+        return stored with { Messages = projected.Messages, Tools = projected.Tools, ReplayPolicy = replayPolicy };
+    }
+
+    // Every durable input in one snapshot: the history as stored, with no replay policy or compaction applied yet.
+    private async Task<LoadedConversation?> ReadStoredAsync(
+        Guid conversationId,
+        Guid ownerUserId,
+        CancellationToken cancellationToken,
+        Guid? resumeRunId,
+        bool? omitCompactedPayloads)
+    {
         string Sql(bool payloadOmit)
         {
             var payloadScope = payloadOmit ? "@scope_id" : null;
@@ -278,18 +299,9 @@ internal sealed class ConversationContextService(
             cancellationToken, connection, transaction,
             providerAdapters.GetDescriptor(provider.Type).Supports(ProviderCapabilities.NativeContinuation));
         var statusFrames = await RuntimeStatusFrames.LoadAsync(connection, transaction, scopeId, window, cancellationToken);
-        // Every durable input is read. End the snapshot and return its pooled connection before the
-        // model-support lookup, which can be a remote provider request.
         await transaction.CommitAsync(cancellationToken);
-        await connection.DisposeAsync();
-        var replayPolicy = ProviderReasoningReplayPolicy.Unknown;
-        if (!providerAdapters.GetDescriptor(provider.Type).Supports(ProviderCapabilities.NativeContinuation)
-            && providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(provider.Type, out var metrics))
-            replayPolicy = HarnessProviderModelSupport.Validate(await metrics!.GetModelSupportAsync(provider, cancellationToken)).ReplayPolicy;
-        var replayHistory = HarnessReasoningReplay.Project(messages, tools, replayPolicy);
-        var projected = ConversationCompactionProjection.Apply(replayHistory.Messages, replayHistory.Tools, compaction);
-        return new(systemPrompt, provider, compaction, projected.Messages, projected.Tools,
-            scopeId, agentId, reasoningEffort, isSubagent, skills, replayPolicy, statusFrames, delegates);
+        return new(systemPrompt, provider, compaction, messages, tools, scopeId, agentId, reasoningEffort, isSubagent, skills,
+            ProviderReasoningReplayPolicy.Unknown, statusFrames, delegates);
     }
 
     internal sealed record LoadedConversation(
