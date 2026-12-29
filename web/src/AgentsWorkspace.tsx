@@ -55,10 +55,10 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
   active, controls, agents, loadingAgents, agentsLoadFailed = false, agentMutations, conversations, composerSession, pendingAttachmentWork,
 }: AgentsWorkspaceProps) {
   const {
-    selectedAgentIdRef: chatAgentIdRef, conversationsRef, composerSessionRef, agentMutationsRef, setAgents,
-    setConversations, setSelectedConversationId, setComposerDrafts, setQueuedTurnsByConversation,
+    selectedAgentIdRef: chatAgentIdRef, directory, composerSessionRef, agentMutationsRef, setAgents,
+    setSelectedConversationId, setComposerDrafts, setQueuedTurnsByConversation,
     setComposerConversations, setComposerSkills, acknowledgeContextControlChange, tryAcquireAgentMutation,
-    releaseAgentMutation, resetConversationState, selectAgent, selectView,
+    releaseAgentMutation, resetConversationState, startConversation,
   } = controls
   // Editor selection stays local: changing it must not navigate the chat owner.
   const [editingAgentId, setEditingAgentId] = useState<string | null>(null)
@@ -282,7 +282,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
     if (!editingAgent) return
     const agentId = editingAgent.id
     if (agentMutationsRef.current.has(agentId)) return
-    const knownAgentConversations = conversationsRef.current.filter((conversation) => conversation.agentId === agentId)
+    const knownAgentConversations = directory.held().filter((conversation) => conversation.agentId === agentId)
     if (!tryAcquireAgentMutation(agentId)) return
     setDeletingAgentId(agentId)
     setAgentError(null)
@@ -313,9 +313,9 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
         { ...composerSessionRef.current, skills: current }, conversationIds,
       ).skills ?? {})
       setAgents((current) => current.filter((agent) => agent.id !== agentId))
-      if (chatAgentIdRef.current === agentId) {
-        setConversations([]); setSelectedConversationId(null); resetConversationState()
-      }
+      directory.remove(knownAgentConversations.map((conversation) => conversation.id))
+      // The open conversation is the agent's: Chat shows none until another is chosen.
+      if (chatAgentIdRef.current === agentId) { setSelectedConversationId(null); resetConversationState() }
     } catch (reason) {
       if (editingAgentIdRef.current === agentId)
         setAgentError(reason instanceof Error ? reason.message : 'Could not delete agent.')
@@ -434,8 +434,8 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
                 {savingAgentId === editingAgent.id ? 'Saving…' : agentEditStatus ?? (editingAgentDirty ? 'Unsaved changes' : 'Up to date')}
               </span>}
               actions={<>
-                {/* Chat shows the agent as saved; an unsaved draft stays here (drafts survive switching views). */}
-                <button className="secondary-button" onClick={() => { selectAgent(editingAgent.id); selectView('chat') }} title={`Open Chat with ${editingAgent.name} selected`} type="button">Open chat</button>
+                {/* Chat uses the agent as saved; an unsaved draft stays here (drafts survive switching views). */}
+                <button className="secondary-button" onClick={() => startConversation(editingAgent.id)} title={`Start a new conversation with ${editingAgent.name} in Chat`} type="button">New chat</button>
                 <button disabled={editingAgentMutating || !editingAgentDirty || editSystemPromptTooLarge || editStepLimitError !== null} type="submit">
                   {savingAgentId === editingAgent.id ? 'Saving…' : 'Save changes'}
                 </button>
