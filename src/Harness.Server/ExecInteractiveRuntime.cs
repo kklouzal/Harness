@@ -26,7 +26,8 @@ internal sealed class InteractiveSessionManager(
         CancellationToken cancellationToken,
         ExecFileFence? fence = null,
         Func<PreparedSandboxRoot>? prepareRoot = null,
-        string retention = InteractiveRetention.Bounded)
+        string retention = InteractiveRetention.Bounded,
+        ExecRequestNumber? request = null)
     {
         if (arguments.Action == "start")
         {
@@ -36,7 +37,7 @@ internal sealed class InteractiveSessionManager(
             if (!InteractiveRetention.IsValid(retention))
                 return Error(null, "Interactive output retention is invalid.");
             return await StartAsync(
-                agentId, runId, workspace, arguments, limit, cancellationToken, fence, prepareRoot, retention);
+                agentId, runId, workspace, arguments, limit, cancellationToken, fence, prepareRoot, retention, request);
         }
 
         InteractiveSession? session;
@@ -86,14 +87,14 @@ internal sealed class InteractiveSessionManager(
             : await session.ReadAsync(offset, waitSeconds, cancellationToken);
     }
 
-    internal async Task<int> CloseRunAsync(Guid agentId, Guid runId)
+    internal async Task<int> CloseRunAsync(Guid agentId, Guid runId, ExecRequestNumber? request = null)
     {
         InteractiveSession[] sessions;
         Task startCompletion;
         Exception? fenceFailure;
         lock (_gate)
         {
-            fenceFailure = FenceRunsLocked([(agentId, runId)]);
+            fenceFailure = FenceRunsLocked([(agentId, runId)], request);
             startCompletion = _startingRuns.TryGetValue((agentId, runId), out var start)
                 ? start.Close() : Task.CompletedTask;
             sessions = _sessions.Values
@@ -118,12 +119,12 @@ internal sealed class InteractiveSessionManager(
         return await CloseOwnedAsync(sessions, starts, fenceFailure);
     }
 
-    private Exception? FenceRunsLocked(IEnumerable<(Guid AgentId, Guid RunId)> runs)
+    private Exception? FenceRunsLocked(IEnumerable<(Guid AgentId, Guid RunId)> runs, ExecRequestNumber? request = null)
     {
         try
         {
             foreach (var run in runs)
-                executionScopes.FenceForegroundScope(run.AgentId, run.RunId);
+                executionScopes.FenceForegroundScope(run.AgentId, run.RunId, request);
             return null;
         }
         catch (InvalidOperationException failure)
@@ -178,7 +179,8 @@ internal sealed class InteractiveSessionManager(
         CancellationToken cancellationToken,
         ExecFileFence? fence,
         Func<PreparedSandboxRoot>? prepareRoot,
-        string retention)
+        string retention,
+        ExecRequestNumber? request)
     {
         InteractiveSession[] retired;
         string? admissionError = null;
@@ -191,7 +193,7 @@ internal sealed class InteractiveSessionManager(
                 return Error(null, "The interactive runtime is closing; no command was dispatched.");
             if (fence is null)
                 return Error(null, "Interactive execution requires a current runtime/generation fence; no command was dispatched.");
-            executionScopes.ValidateForegroundScope(fence, agentId, runId);
+            executionScopes.ValidateForegroundScope(fence, agentId, runId, request);
             retired = _sessions.Values.Where(session =>
                     session.AgentId == agentId && session.RunId == runId && session.IsTerminal)
                 .ToArray();

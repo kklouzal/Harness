@@ -336,6 +336,7 @@ public sealed partial class ExecRuntimeClientFileExecutionTests
     [InlineData(ForegroundExecutionScope.ClosedCommandError)]
     [InlineData(ForegroundExecutionScope.BusyCommandError)]
     [InlineData(ForegroundExecutionScope.ExhaustedCommandError)]
+    [InlineData(ForegroundExecutionScope.LateCommandError)]
     public async Task AnExplicitRejectionConfirmsNoCommandWasDispatched(string error)
     {
         using var fixture = new RuntimeFixture(request => request.Path switch
@@ -802,6 +803,42 @@ public sealed partial class ExecRuntimeClientFileExecutionTests
         Assert.Null(fixture.Client.FileExecutionFence);
     }
 
+    [Fact]
+    public async Task RequestsAreNumberedAsIssuedWithinTheRecoveredGeneration()
+    {
+        var generation = 7L;
+        using var fixture = new RuntimeFixture(request => JsonResponse(request.Path switch
+        {
+            "/v1/file-executions/state" => State(generation: generation),
+            "/v1/file-executions/reset" => Proof(Fence with { Generation = ++generation }),
+            "/v1/file-executions/cancel" => Proof(Fence with { Generation = generation }, executionId: Execution),
+            "/v1/interactive" => CleanupProtocolReply("{\"closed\":0,\"foregroundClosed\":0,\"foregroundSettlementConfirmed\":true}"),
+            _ => throw new Xunit.Sdk.XunitException("Unexpected runtime route")
+        }));
+        // Before a generation is confirmed there is nothing to order.
+        await fixture.Client.CloseAllInteractiveSessionsAsync(default);
+        for (var recovery = 0; recovery < 2; recovery++)
+        {
+            await fixture.Client.RecoverFileExecutionsAsync(default);
+            await fixture.Client.CancelFileExecutionAsync(fixture.Client.FileExecutionFence!, Execution, default);
+            await fixture.Client.CloseInteractiveSessionsAsync(Guid.NewGuid(), Guid.NewGuid(), default);
+        }
+        Assert.Equal([null, null, "8/1", "8/2", null, "9/3", "9/4"],
+            fixture.Handler.Requests.Where(request => request.Method == HttpMethod.Post).Select(request => request.Number));
+    }
+
+    [Fact]
+    public async Task TheRegistryFillIsReadWithoutTouchingTheGeneration()
+    {
+        var state = State();
+        using var fixture = new RuntimeFixture(_ => JsonResponse(state));
+        Assert.Equal(new ExecFileRuntimeState(Fence, false, 0, 0, 65_536), await fixture.Client.GetFileExecutionStateAsync(default));
+        state = InvalidState("negative_generation");
+        await Assert.ThrowsAsync<JsonException>(() => fixture.Client.GetFileExecutionStateAsync(default));
+        Assert.All(fixture.Handler.Requests, request => Assert.Equal((HttpMethod.Get, "/v1/file-executions/state"), (request.Method, request.Path)));
+        Assert.Null(fixture.Client.FileExecutionFence);
+    }
+
     private static string State(bool resetting = false, long generation = 7) => JsonSerializer.Serialize(
         new ExecFileRuntimeState(new(Instance, generation), resetting, 0, 0, 65_536), JsonSerializerOptions.Web);
 
@@ -906,7 +943,7 @@ public sealed partial class ExecRuntimeClientFileExecutionTests
         }
     }
 
-    private sealed record RecordedRequest(HttpMethod Method, string Path, string? Body);
+    private sealed record RecordedRequest(HttpMethod Method, string Path, string? Body, string? Number = null);
 
     private sealed class RecordingHandler(Func<RecordedRequest, CancellationToken, Task<HttpResponseMessage>> send) : HttpMessageHandler
     {
@@ -917,7 +954,8 @@ public sealed partial class ExecRuntimeClientFileExecutionTests
             Assert.Equal("Bearer", request.Headers.Authorization?.Scheme);
             Assert.Equal(new string('t', 32), request.Headers.Authorization?.Parameter);
             var recorded = new RecordedRequest(request.Method, request.RequestUri!.AbsolutePath,
-                request.Content is null ? null : await request.Content.ReadAsStringAsync(token));
+                request.Content is null ? null : await request.Content.ReadAsStringAsync(token),
+                request.Headers.TryGetValues(ExecRequestNumber.Header, out var numbers) ? Assert.Single(numbers) : null);
             Requests.Add(recorded);
             return await send(recorded, token);
         }

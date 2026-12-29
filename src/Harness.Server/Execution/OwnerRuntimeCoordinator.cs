@@ -1069,6 +1069,15 @@ internal sealed class OwnerRuntimeCoordinator(
             return;
         }
         await ReconcileAllowlistAsync(entry, cancellationToken);
+        // A full execution registry refuses every new command until its generation ends, and frees no room by itself. The
+        // Pod can then only be replaced, also under leases and live work, which would otherwise pin it for good.
+        if (await TrackingExhaustedAsync(entry, cancellationToken))
+        {
+            if (!await entry.Gate.WaitAsync(0, cancellationToken)) return;
+            try { await BeginReadyDrainAsync(row, generation, entry, "tracking_exhausted", cancellationToken); }
+            finally { entry.Gate.Release(); }
+            return;
+        }
         if (Volatile.Read(ref entry.Leases) > 0 || entry.Connection is null) return;
         var last = new DateTimeOffset(Volatile.Read(ref entry.LastActivityTicks), TimeSpan.Zero);
         // Status reads the durable row, with the server's own clock; a client's timestamp never reaches this.
@@ -1085,6 +1094,11 @@ internal sealed class OwnerRuntimeCoordinator(
         }
         finally { entry.Gate.Release(); }
     }
+
+    private static async Task<bool> TrackingExhaustedAsync(Entry entry, CancellationToken cancellationToken) =>
+        entry.Connection is { } connection
+        && await connection.Execution.GetFileExecutionStateAsync(cancellationToken) is { } tracking
+        && tracking.Retained >= tracking.Capacity;
 
     // Called under the owner's admission gate. The conditional transition fences a stale review
     // before any connection is dropped or UID-bound Kubernetes delete is sent.

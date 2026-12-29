@@ -696,7 +696,7 @@ internal sealed partial class CodingService(
         }
         catch
         {
-            await FinishRenameAsync(project, current, newName);
+            await FinishRenameAsync(project, root, current, newName);
             throw;
         }
         if (renamed.Status != "succeeded")
@@ -726,10 +726,10 @@ internal sealed partial class CodingService(
     }
 
     // Whether the ref moved decides: the row follows the repository.
-    private async Task FinishRenameAsync(CodingProject project, string current, string newName)
+    private async Task FinishRenameAsync(CodingProject project, ExecRootDescriptor root, string current, string newName)
     {
-        var moved = await engine.ResolveAsync(ProjectRoot(project), $"refs/heads/{newName}", CancellationToken.None) is not null
-                    && await engine.ResolveAsync(ProjectRoot(project), $"refs/heads/{current}", CancellationToken.None) is null;
+        var moved = await engine.ResolveAsync(root, $"refs/heads/{newName}", CancellationToken.None) is not null
+                    && await engine.ResolveAsync(root, $"refs/heads/{current}", CancellationToken.None) is null;
         await Store.SettleDefaultBranchRenameAsync(project.OwnerUserId, project.Id, moved ? newName : null, CancellationToken.None);
     }
 
@@ -744,7 +744,8 @@ internal sealed partial class CodingService(
         await FinishInterruptedRenameAsync(branch.OwnerUserId, branch.ProjectId, cancellationToken);
     }
 
-    internal async Task FinishInterruptedRenameAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
+    /// <summary>Settles a mark a crash left; passive (maintenance), only with the git of an environment already running.</summary>
+    internal async Task FinishInterruptedRenameAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken, bool passive = false)
     {
         using var lane = await gates.EnterAsync(projectId, cancellationToken);
         var project = await Store.GetProjectAsync(ownerUserId, projectId, cancellationToken);
@@ -758,7 +759,9 @@ internal sealed partial class CodingService(
             command.Parameters.AddWithValue("owner", ownerUserId);
             target = await command.ExecuteScalarAsync(cancellationToken) as string;
         }
-        if (target is not null) await FinishRenameAsync(project, project.DefaultBranch, target);
+        if (target is null) return;
+        var root = ProjectRoot(project);
+        await FinishRenameAsync(project, passive ? root.IfRunning() : root, project.DefaultBranch, target);
     }
 
     /// <summary>The conversation's git lane, which every change to its worktree's files holds.</summary>

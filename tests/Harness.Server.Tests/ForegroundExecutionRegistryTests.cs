@@ -22,6 +22,31 @@ public sealed class ForegroundExecutionRegistryTests
     }
 
     [Fact]
+    public async Task ARunStaysClosedAfterItsFenceIsForgottenAndClosingNeverRunsOut()
+    {
+        await using var registry = new TrackedFileExecutionRegistry(Guid.NewGuid(), 8, 1);
+        var fence = registry.State().Fence;
+        var scope = new ForegroundExecutionScope(Guid.NewGuid(), Guid.NewGuid());
+        Task<ExecFileResult> Start(ForegroundExecutionScope selected, long number) => registry.DispatchAsync(fence, Guid.NewGuid(),
+            (_, _) => Task.FromResult(Success()), default, selected, request: new(fence.Generation, number));
+
+        // Two starts of the run (1 and 2) are still on their way when its close (3) arrives.
+        await registry.CloseForegroundScopeAsync(scope.AgentId, scope.RunId, default, new(fence.Generation, 3));
+        Assert.Equal(ForegroundExecutionScope.ClosedCommandError, (await Assert.ThrowsAsync<InvalidOperationException>(() => Start(scope, 1))).Message);
+        for (var number = 4; number < 200; number += 2)
+        {
+            var other = new ForegroundExecutionScope(Guid.NewGuid(), Guid.NewGuid());
+            Assert.True((await Start(other, number)).ProcessSettlementConfirmed);
+            await registry.CloseForegroundScopeAsync(other.AgentId, other.RunId, default, new(fence.Generation, number + 1));
+            Assert.Equal(ForegroundExecutionScope.ClosedCommandError, (await Assert.ThrowsAsync<InvalidOperationException>(() => Start(other, number))).Message);
+        }
+        Assert.Equal(ForegroundExecutionScope.LateCommandError, (await Assert.ThrowsAsync<InvalidOperationException>(() => Start(scope, 1))).Message);
+        Assert.Equal(ForegroundExecutionScope.LateCommandError, Assert.Throws<InvalidOperationException>(() =>
+            registry.ValidateForegroundScope(fence, scope.AgentId, scope.RunId, new(fence.Generation, 2))).Message);
+        Assert.Equal(0, registry.State().Occupied);
+    }
+
+    [Fact]
     public async Task ScopedCleanupJoinsOnlyOwnedForegroundAndLeavesBackgroundRunning()
     {
         await using var registry = new TrackedFileExecutionRegistry(Guid.NewGuid());

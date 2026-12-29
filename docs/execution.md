@@ -79,11 +79,13 @@ The server's coordinator keeps one durable row per owner (`user_execution_runtim
 
 **What starts a Pod.** Shell, PTY, browser, language, git and compression work, native inference, a Codex sign-in and an explicit native refresh, through a lease from `IOwnerRuntimes.AcquireAsync`; acquisition failure is an ordinary tool error with `executed: false`, and nothing runs anywhere else. A run acquires at its first tool that needs the runtime and keeps its lease across the gaps between tool calls until its resources close; each background job and project terminal holds its own; other work holds one for the call. Waiting for a start spends none of a tool's own timeout. Harness-side file tools do not need a Pod, and Compose has no owner Pods: there every such operation reports `execution_unsupported`.
 
-**What does not.** `GET /api/runtime` and `GET /api/language-packs/runtime` (which report `stopped`), the conversation stream's session list, the resource line of a run's status frame, the 5 s lifecycle observation, a project's branch counts and the branch view of `GET .../coding` (whose `git` is then null, which is not an error), coding maintenance (deferred until the owner's Pod next runs), and automatic project analysis (a person's request does start it). Automatic analysis runs only while the Pod runs, and its git, language listing and project checks never start it either: git goes through `TryRunning`, the language calls through `AcquireIfRunningAsync`, a lease that holds a running Pod and refuses with `execution_stopped` otherwise. A Pod that idle-stops while an automatic analysis runs ends that analysis unrecorded; the next turn queues it again. Browsing a ref with the files API, a diff or a checkpoint is a person's explicit action, so it may start the Pod.
+**What does not.** `GET /api/runtime` and `GET /api/language-packs/runtime` (which report `stopped`), the conversation stream's session list, the resource line of a run's status frame, the 5 s lifecycle observation, a project's branch counts and the branch view of `GET .../coding` (whose `git` is then null, which is not an error), coding maintenance (deferred until the owner's Pod next runs; its git takes no lease and is not activity, so a task that keeps failing never holds off the idle stop), and automatic project analysis (a person's request does start it). Automatic analysis runs only while the Pod runs, and its git, language listing and project checks never start it either: git goes through `TryRunning`, the language calls through `AcquireIfRunningAsync`, a lease that holds a running Pod and refuses with `execution_stopped` otherwise. A Pod that idle-stops while an automatic analysis runs ends that analysis unrecorded; the next turn queues it again. Browsing a ref with the files API, a diff or a checkpoint is a person's explicit action, so it may start the Pod.
 
 **Idle stop.** With no lease, no live work in either container (tracked executions, compressions, terminals, browsers, native operations, pending Codex sign-ins, credential writers) and 10 minutes since activity, the coordinator moves the row to draining and deletes the Pod by its exact UID, 60 s grace. Workspace and native state stay. Work arriving meanwhile waits for the next generation, which starts as soon as the old Pod's end is proved. Live handles do not survive a generation: a terminal reports it ended, and a browser or PTY session is gone.
 
 **Foreground cleanup recovery.** A provider can recover while the paused turn still waits for the previous attempt's execution scope to close. While a live owner can still provide proof, Harness waits for that scope. If the close fails and the generation is quarantined for foreground cleanup, the coordinator automatically drains that exact owner Pod on its next pass. This can interrupt other commands, terminals, or browsers in that Pod. Harness keeps the conversation fenced until the generation's termination is proved, then wakes the paused turn under a fresh execution scope. The recovery preserves recorded tool history and never replays commands from the old scope.
+
+**Tracking exhaustion recovery.** The execution registry [frees its own room](#output-and-file-operations) while the server numbers its requests. A registry that is full all the same (a Pod of a release before request numbers, or proof files that cannot be removed) refuses every new command until its generation ends. Each pass reads its fill, and the coordinator then drains that exact owner Pod with reason `tracking_exhausted`, also under leases and live work: background jobs end as interrupted, a turn that loses its environment resumes once, and the next work starts a fresh Pod.
 
 **Recovery.** At server start, only the database: every interrupted run is failed, and each owner's running background jobs are settled unless they belong to that owner's live generation. Stopped owners need no runtime for any of this. When a generation connects, new or after a server restart, it closes its sessions, takes a fresh fence and settles that owner's jobs dispatched into earlier generations, plus its terminals; when one is proved terminated, its rows settle even if no new generation follows. Until its owner's generation from before a restart has been reconnected and recovered or proved stopped, a run's tools wait (Harness-side file and coding tools need no Pod, so they could otherwise act beside a command of the interrupted run), and so does a coding run's worktree preparation before its provider call; a run that only talks to its provider never waits. An owner without such a generation never waits, and a tool still waiting at the start deadline is refused with `execution_quarantined` while the run goes on. `exec_jobs.execution_lifecycle_generation` names the Pod a job went to, which is not `execution_runtime_generation`, the fence counter that advances at each reset inside one process. A runtime's reports (lifecycle events, its boot notice) are that tenant's claims: they wake only that owner's conversations, under an ID derived with the owner in it, at a time no later than now.
 
@@ -255,10 +257,23 @@ and the run's record says so.
 Foreground admission is bounded to 64 concurrently occupied commands (matching
 the declared maximum run-worker count), independently of the background allowance
 (at most 32). Parallel waves share this allowance; exhaustion rejects before any
-process starts. The registry retains at most 65,536 execution IDs and closed-run
-fences until confirmed generation recovery. Background and foreground recovery
+process starts. Background and foreground recovery
 must both finish before workers dispatch new work. Physical confirmation does not
 prove task success or make repeating external effects safe.
+
+The registry holds at most 65,536 execution IDs and as many closed-run fences, and
+never runs out of either in a long-lived Pod. The server numbers every request as
+it issues it (`X-Harness-Request-Number: <generation>/<number>`). When the
+registry is full it first refuses, for the rest of the generation, every start
+numbered below the newest 32,768 requests, and then forgets the settled IDs and
+closed runs recorded below that number. A dispatch is always issued before the
+cancellation of its ID or the close of its run, so whatever could still bring a
+forgotten command, a duplicate or a delayed first arrival, is refused as too late,
+which confirms that nothing was dispatched. A command that has not settled, or
+whose proof file could not be removed, is never forgotten. Requests without a
+number (an older server) keep their records until generation recovery, and the
+coordinator replaces a Pod whose registry they filled
+([Tracking exhaustion recovery](#owner-pods)).
 
 Interactive PTY starts carry the same runtime identity/generation fence and consult
 the shared closed-run authority. A delayed start after run closure or generation
@@ -289,7 +304,9 @@ root descriptors on execute/interactive-start and the git runner, and the
 another version is refused at connection. Interactive
 start requests may add `retention` and session listings report it; this is
 additive, and the server refuses project terminals from a runtime whose listing
-does not report `window` rather than running them with bounded retention. These private
+does not report `window` rather than running them with bounded retention. Request
+numbers are additive too: a runtime that does not know them ignores the header, and
+one that gets none keeps every record until recovery. These private
 server/execution-container protocol changes (`/v1/media/compress` now also takes the fence; `/v1/file-executions/query` is gone) require matching new server and
 execution images at an authorized cutover. Mixed-version cleanup responses are
 rejected, not interpreted as confirmation. Source development does not alter the
