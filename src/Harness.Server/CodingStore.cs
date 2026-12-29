@@ -389,6 +389,9 @@ internal sealed record CodingProject(
     internal bool IsRemote => Storage is not null;
 }
 
+/// <summary>A project as the project list shows it, with what its conversations add up to.</summary>
+internal sealed record CodingProjectListing(CodingProject Project, int ConversationCount, DateTime? LastActivityAt);
+
 /// <summary>
 /// A project's language-pack settings (docs/language-packs.md#project-settings): <c>Packs</c> null =
 /// every installed pack applies; <c>FormatOnEdit</c> null = the root's <c>.harness/format.json</c> decides.
@@ -765,16 +768,32 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
             : null;
     }
 
-    internal async Task<IReadOnlyList<CodingProject>> ListProjectsAsync(Guid ownerUserId, CancellationToken cancellationToken)
+    /// <summary>
+    /// The owner's projects by name, each with the number of its conversations and when one of them was last active: its
+    /// newest turn's start, else its creation, as in the chat list (<see cref="ConversationDirectory.LastActivitySql"/>).
+    /// The conversations are those the project's list shows: existing ones, without isolated subagents' own. No git call.
+    /// </summary>
+    internal async Task<IReadOnlyList<CodingProjectListing>> ListProjectsAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {
         await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand(
-            $"SELECT {ProjectColumns} FROM projects p WHERE p.owner_user_id = @owner ORDER BY lower(p.name), p.id;", connection);
+        await using var command = new NpgsqlCommand($"""
+            SELECT {ProjectColumns}, COALESCE(work.conversations, 0), work.last_activity_at
+            FROM projects p
+            LEFT JOIN (
+                SELECT b.project_id, count(*)::integer AS conversations, max({ConversationDirectory.LastActivitySql}) AS last_activity_at
+                FROM project_branches b
+                JOIN conversations c ON c.id = b.conversation_id
+                WHERE b.owner_user_id = @owner AND b.source_conversation_id IS NULL
+                GROUP BY b.project_id
+            ) work ON work.project_id = p.id
+            WHERE p.owner_user_id = @owner ORDER BY lower(p.name), p.id;
+            """, connection);
         command.Parameters.AddWithValue("owner", ownerUserId);
-        var projects = new List<CodingProject>();
+        var projects = new List<CodingProjectListing>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        while (await reader.ReadAsync(cancellationToken)) projects.Add(ReadProject(reader, 0));
+        while (await reader.ReadAsync(cancellationToken))
+            projects.Add(new(ReadProject(reader, 0), reader.GetInt32(18), reader.IsDBNull(19) ? null : reader.GetDateTime(19)));
         return projects;
     }
 

@@ -934,6 +934,11 @@ public sealed class FeatureEndpointTests
             var all = await Search("o");
             Assert.Equal(trip.Id, all[0].GetProperty("id").GetGuid());
             Assert.Equal(3, all.GetArrayLength());
+            // An agent's name finds its conversations too, after those whose own title matches, however recent.
+            Assert.Equal([trip.Id, percent.Id], (await Search("planner")).EnumerateArray().Select(item => item.GetProperty("id").GetGuid()));
+            var titled = await Create(first.AgentId, "Ask the planner");
+            Assert.Equal([titled.Id, trip.Id, percent.Id], (await Search("PLANNER")).EnumerateArray().Select(item => item.GetProperty("id").GetGuid()));
+            using (var removed = await client.DeleteAsync($"/api/conversations/{titled.Id}")) Assert.Equal(HttpStatusCode.NoContent, removed.StatusCode);
             // The text is literal: LIKE wildcards match themselves.
             Assert.Equal([percent.Id], (await Search("100%")).EnumerateArray().Select(item => item.GetProperty("id").GetGuid()));
             Assert.Equal([percent.Id], (await Search("e_n")).EnumerateArray().Select(item => item.GetProperty("id").GetGuid()));
@@ -976,7 +981,7 @@ public sealed class FeatureEndpointTests
             using var noText = await client.GetAsync("/api/conversations/message-search?q=");
             Assert.Equal(HttpStatusCode.BadRequest, noText.StatusCode);
 
-            // The agent's list says when each conversation was created and last active: its newest turn, else its
+            // The list says when each conversation was created and last active: its newest turn, else its
             // creation. Only a conversation from before schema 21 that has no turn has no time at all.
             var legacy = await Create(planner.Id, "Legacy done");
             await using (var connection = new NpgsqlConnection(connectionString))
@@ -986,8 +991,9 @@ public sealed class FeatureEndpointTests
                 undate.Parameters.AddWithValue("id", legacy.Id);
                 Assert.Equal(1, await undate.ExecuteNonQueryAsync());
             }
-            using var list = JsonDocument.Parse(await client.GetStringAsync($"/api/agents/{planner.Id}/conversations"));
-            var listed = list.RootElement.EnumerateArray().ToDictionary(item => item.GetProperty("id").GetGuid());
+            var listed = (await client.GetFromJsonAsync<ConversationPage<JsonElement>>($"/api/conversations?agentId={planner.Id}"))!.Conversations
+                .ToDictionary(item => item.GetProperty("id").GetGuid());
+            Assert.DoesNotContain(first.Id, listed.Keys);
             Assert.True(listed[trip.Id].GetProperty("lastActivityAt").GetDateTimeOffset() > listed[trip.Id].GetProperty("createdAt").GetDateTimeOffset());
             Assert.Equal(listed[percent.Id].GetProperty("createdAt").GetDateTimeOffset(), listed[percent.Id].GetProperty("lastActivityAt").GetDateTimeOffset());
             Assert.True(listed[percent.Id].GetProperty("createdAt").GetDateTimeOffset() > DateTimeOffset.UtcNow.AddMinutes(-10));
@@ -1694,8 +1700,6 @@ public sealed class FeatureEndpointTests
             var agents = await client.GetFromJsonAsync<AgentResponse[]>("/api/agents");
             Assert.Collection(agents!, item => Assert.Equal(agent, item));
 
-            using var missingAgentList = await client.GetAsync($"/api/agents/{Guid.NewGuid()}/conversations");
-            Assert.Equal(HttpStatusCode.NotFound, missingAgentList.StatusCode);
             using var missingAgentCreate = await client.PostAsJsonAsync(
                 $"/api/agents/{Guid.NewGuid()}/conversations",
                 new { title = "Missing" });
@@ -1729,9 +1733,8 @@ public sealed class FeatureEndpointTests
             await AssertNotFound(client.PutAsJsonAsync(
                 $"/api/conversations/{Guid.NewGuid()}", new { title = "Missing" }));
 
-            var conversations = await client.GetFromJsonAsync<ConversationResponse[]>(
-                $"/api/agents/{agent.Id}/conversations");
-            Assert.Collection(conversations!, item => Assert.Equal(conversation, item));
+            var conversations = await client.GetFromJsonAsync<ConversationPage<ConversationResponse>>("/api/conversations");
+            Assert.Collection(conversations!.Conversations, item => Assert.Equal(conversation, item));
 
             using var invalidMessage = await client.PostAsJsonAsync(
                 $"/api/conversations/{conversation.Id}/messages",
@@ -1771,9 +1774,8 @@ public sealed class FeatureEndpointTests
             Assert.Equal(agent.Id, renamed.AgentId);
             Assert.Equal("Renamed conversation", renamed.Title);
 
-            conversations = await client.GetFromJsonAsync<ConversationResponse[]>(
-                $"/api/agents/{agent.Id}/conversations");
-            Assert.Collection(conversations!, item => Assert.Equal(renamed, item));
+            conversations = await client.GetFromJsonAsync<ConversationPage<ConversationResponse>>("/api/conversations");
+            Assert.Collection(conversations!.Conversations, item => Assert.Equal(renamed, item));
             var persistedMessages = await client.GetFromJsonAsync<MessageResponse[]>(
                 $"/api/conversations/{conversation.Id}/messages");
             Assert.Equal(
@@ -1817,7 +1819,7 @@ public sealed class FeatureEndpointTests
             using var conflict = await client.DeleteAsync($"/api/agents/{agent.Id}");
             Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
             Assert.Equal("Cannot delete an agent while a conversation has an active run or queued, running, or process-unsettled background exec job.", (await conflict.Content.ReadFromJsonAsync<ErrorResponse>())?.Error);
-            Assert.Equal(2, (await client.GetFromJsonAsync<ConversationResponse[]>($"/api/agents/{agent.Id}/conversations"))!.Length);
+            Assert.Equal(2, (await client.GetFromJsonAsync<ConversationPage<ConversationResponse>>($"/api/conversations?agentId={agent.Id}"))!.Conversations.Length);
             await SetRunStatus(connectionString, activeRun.Id, "succeeded");
             await InsertToolExecutions(connectionString, owner.Id, conversations[0], activeRun.Id);
             var terminalRun = (await CreateTurn(client, conversations[1].Id, "terminal work")).Run;
@@ -2078,13 +2080,14 @@ public sealed class FeatureEndpointTests
             await AssertNotFound(secondClient.PutAsJsonAsync(
                 $"/api/agents/{agent.Id}", new { name = "Intrusion", systemPrompt = "Intrusion" }));
             Assert.Equal("Private agent", (await firstClient.GetFromJsonAsync<AgentResponse[]>("/api/agents"))!.Single().Name);
-            await AssertNotFound(secondClient.GetAsync($"/api/agents/{agent.Id}/conversations"));
+            foreach (var foreign in new[] { "", $"?agentId={agent.Id}", $"?ids={conversation.Id}" })
+                Assert.Empty((await secondClient.GetFromJsonAsync<ConversationPage<ConversationResponse>>("/api/conversations" + foreign))!.Conversations);
             await AssertNotFound(secondClient.PostAsJsonAsync(
                 $"/api/agents/{agent.Id}/conversations", new { title = "Intrusion" }));
             await AssertNotFound(secondClient.PutAsJsonAsync(
                 $"/api/conversations/{conversation.Id}", new { title = "Intrusion" }));
-            Assert.Equal("Private conversation", (await firstClient.GetFromJsonAsync<ConversationResponse[]>(
-                $"/api/agents/{agent.Id}/conversations"))!.Single().Title);
+            Assert.Equal("Private conversation", (await firstClient.GetFromJsonAsync<ConversationPage<ConversationResponse>>(
+                "/api/conversations"))!.Conversations.Single().Title);
             await AssertNotFound(secondClient.GetAsync($"/api/conversations/{conversation.Id}/messages"));
             await AssertNotFound(secondClient.PostAsJsonAsync(
                 $"/api/conversations/{conversation.Id}/messages", new { content = "Intrusion" }));

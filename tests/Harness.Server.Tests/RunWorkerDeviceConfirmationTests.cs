@@ -527,7 +527,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 finally { await worker.StopAsync(token); }
             }
             while (subscription.Reader.TryRead(out _)) { }
-            var page = await AttentionPages.ReadAsync(rig.Fixture.ConnectionString, rig.Fixture.UserId, null, null, null, token);
+            var page = await AttentionPages.ReadAsync(rig.Fixture.ConnectionString, rig.Fixture.UserId, null, null, token);
             Assert.Equal(1L, page.DeviceConfirmations.TotalCount);
             var waiting = Assert.Single(page.DeviceConfirmations.Conversations);
             Assert.Equal((rig.Fixture.ConversationId, rig.Fixture.AgentId, 1), (waiting.ConversationId, waiting.AgentId, waiting.Count));
@@ -535,7 +535,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             await confirmations.AnswerAsync(rig.Fixture.UserId, rig.Fixture.ConversationId, card.Id, "once", null, "web", null, token);
             await asked;
             Assert.True(subscription.Reader.TryRead(out var changed) && changed.InvalidatesAttention);
-            page = await AttentionPages.ReadAsync(rig.Fixture.ConnectionString, rig.Fixture.UserId, null, null, null, token);
+            page = await AttentionPages.ReadAsync(rig.Fixture.ConnectionString, rig.Fixture.UserId, null, null, token);
             Assert.Equal(0L, page.DeviceConfirmations.TotalCount);
             Assert.Empty(page.DeviceConfirmations.Conversations);
         }
@@ -557,7 +557,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             var card = await PendingConfirmationAsync(rig);
             var web = new JsonSerializerOptions(JsonSerializerDefaults.Web);
             var folders = (await DeviceApprovedFolders.ReadAsync(rig.Fixture.ConnectionString, rig.Fixture.UserId, rig.Device, token))!;
-            var page = await AttentionPages.ReadAsync(rig.Fixture.ConnectionString, rig.Fixture.UserId, null, null, null, token);
+            var page = await AttentionPages.ReadAsync(rig.Fixture.ConnectionString, rig.Fixture.UserId, null, null, token);
             var actual = new JsonObject
             {
                 ["pendingCard"] = JsonNode.Parse(ConversationEvents.SerializeBounded(card).Span),

@@ -1515,7 +1515,7 @@ public sealed class ProviderRegistryTests
                     Assert.Equal($"Your default provider Preferred {cause}. Choose another under Account → Providers.", refusal.GetProperty("error").GetString());
                     Assert.Equal("default_provider_unusable", refusal.GetProperty("code").GetString());
                 }
-                Assert.Single((await client.GetFromJsonAsync<JsonElement[]>($"/api/agents/{agent}/conversations"))!);
+                Assert.Single((await client.GetFromJsonAsync<ConversationPage<JsonElement>>("/api/conversations"))!.Conversations);
                 // The conversation that already has it says the same at its next turn.
                 Assert.Equal($"Your default provider Preferred {cause}. Choose another under Account → Providers, "
                     + "then choose a provider for this conversation or start a new one.", await TurnRefusalAsync(started));
@@ -2202,7 +2202,7 @@ public sealed class ProviderRegistryTests
             await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync($"/api/conversations/{conversation.Id}/provider/{disabled.Id}", null));
             await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/conversations/{conversation.Id}/provider/{selected.Id}", null));
 
-            var listed = Assert.Single((await client.GetFromJsonAsync<ProviderConversationResponse[]>($"/api/agents/{agent.Id}/conversations"))!);
+            var listed = Assert.Single((await client.GetFromJsonAsync<ConversationPage<ProviderConversationResponse>>("/api/conversations"))!.Conversations);
             Assert.Equal(selected.Id, listed.ProviderId);
             Assert.Equal("Selected", listed.ProviderName);
 
@@ -2423,8 +2423,8 @@ public sealed class ProviderRegistryTests
             Assert.Null(await ScalarStringAsync(connection,
                 "SELECT provider_continuation_id FROM execution_scopes WHERE conversation_id=@id", conversation.Id));
 
-            var listed = Assert.Single((await client.GetFromJsonAsync<ProviderConversationResponse[]>(
-                $"/api/agents/{agent.Id}/conversations"))!);
+            var listed = Assert.Single((await client.GetFromJsonAsync<ConversationPage<ProviderConversationResponse>>(
+                "/api/conversations"))!.Conversations);
             Assert.Equal("codex-b", listed.SelectedModel);
             Assert.Equal("low", listed.ReasoningEffort);
 

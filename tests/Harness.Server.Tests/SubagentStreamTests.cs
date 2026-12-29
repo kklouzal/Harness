@@ -119,11 +119,12 @@ public sealed partial class ConversationEventsTests
                 Assert.Equal(childId, Assert.Single(child.GetProperty("runs").EnumerateArray()).GetProperty("id").GetGuid());
                 Assert.False(child.TryGetProperty("subagents", out _));
             }
-            // The conversation list names the child's parent (the web shows it only there), and the parent has none.
-            using (var list = await client.GetAsync($"/api/agents/{conversation.AgentId}/conversations", token))
+            // The chat list has no child; a read by ID names its parent (the web shows it only there), and the parent has none.
+            Assert.Equal([conversation.Id], (await client.GetFromJsonAsync<ConversationPage<ConversationResponse>>("/api/conversations", token))!
+                .Conversations.Select(row => row.Id));
             {
-                using var body = JsonDocument.Parse(await list.Content.ReadAsStringAsync(token));
-                var rows = body.RootElement.EnumerateArray().ToDictionary(row => row.GetProperty("id").GetGuid());
+                var rows = (await client.GetFromJsonAsync<ConversationPage<JsonElement>>(
+                    $"/api/conversations?ids={conversation.Id},{childConversation}", token))!.Conversations.ToDictionary(row => row.GetProperty("id").GetGuid());
                 Assert.Equal(conversation.Id, rows[childConversation].GetProperty("parentConversationId").GetGuid());
                 Assert.Equal(JsonValueKind.Null, rows[conversation.Id].GetProperty("parentConversationId").ValueKind);
                 Assert.Equal(JsonValueKind.Null, rows[childConversation].GetProperty("projectId").ValueKind);
@@ -154,11 +155,13 @@ public sealed partial class ConversationEventsTests
             // Another owner can read neither the parent's list nor the child.
             foreach (var path in new[] { $"/api/conversations/{conversation.Id}/events", $"/api/conversations/{childConversation}/events",
                 $"/api/conversations/{childConversation}/messages", $"/api/conversations/{childConversation}/tool-executions",
-                $"/api/conversations/{conversation.Id}/subagents?subagent={handle}", $"/api/agents/{conversation.AgentId}/conversations" })
+                $"/api/conversations/{conversation.Id}/subagents?subagent={handle}" })
             {
                 using var refused = await strangerClient.GetAsync(path, token);
                 Assert.Equal(HttpStatusCode.NotFound, refused.StatusCode);
             }
+            Assert.Empty((await strangerClient.GetFromJsonAsync<ConversationPage<JsonElement>>(
+                $"/api/conversations?ids={conversation.Id},{childConversation}", token))!.Conversations);
         }
         finally
         {

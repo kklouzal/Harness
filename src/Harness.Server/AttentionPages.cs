@@ -4,12 +4,10 @@ using System.Text.RegularExpressions;
 using Npgsql;
 
 // Bounded attention delivery (docs/api.md, "Attention and push"). Instead of every retained
-// question, this owned protocol returns one keyset page plus the exact total, the
-// pending conversations of one agent (a subset of that agent's directory) and the selected
-// conversation's question, so a browser never materializes the whole retained set.
+// question, this owned protocol returns one keyset page plus the exact total, the IDs of the
+// conversations that wait (for the list's badges) and the selected conversation's question, so a
+// browser never materializes the whole retained set.
 internal sealed record AttentionSelected(Guid ConversationId, PendingUserQuestion? PendingQuestion);
-
-internal sealed record AttentionAgent(Guid AgentId, IReadOnlyList<Guid> PendingConversationIds);
 
 internal sealed record AttentionPage(
     string Protocol,
@@ -17,7 +15,7 @@ internal sealed record AttentionPage(
     IReadOnlyList<PendingUserQuestion> PendingQuestions,
     string? PreviousCursor,
     string? NextCursor,
-    AttentionAgent? Agent,
+    IReadOnlyList<Guid> PendingConversationIds,
     AttentionSelected? Selected,
     AttentionDeviceConfirmations DeviceConfirmations,
     AttentionMemoryRequests MemoryRequests);
@@ -75,6 +73,8 @@ internal static class AttentionPages
 {
     internal const string Protocol = "attention-pages-v1";
     internal const int PageSize = 50;
+    // Conversations with a question whose list row can show it: the newest questions, far beyond what a person leaves open.
+    internal const int MaxPendingConversations = 1000;
     // Characters of a failed memory request shown in its attention row.
     internal const int MemoryRequestSnippetLength = 120;
     // Of the requeue-eligible failures (which already leave out those a later identical request is curating or has
@@ -92,12 +92,12 @@ internal static class AttentionPages
         """;
 
     internal static async Task<AttentionPage> ReadAsync(
-        string? connectionString, Guid owner, AttentionCursor? cursor, Guid? agentId, Guid? conversationId,
+        string? connectionString, Guid owner, AttentionCursor? cursor, Guid? conversationId,
         CancellationToken cancellationToken)
     {
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString!, owner, cancellationToken, IsolationLevel.RepeatableRead);
         var connection = ownerDb.Connection;
-        // One short read-only snapshot: the count, page, agent set and selected point agree.
+        // One short read-only snapshot: the count, page, waiting conversations and selected point agree.
         var transaction = ownerDb.Transaction;
         await using (var readOnly = new NpgsqlCommand("SET TRANSACTION READ ONLY", connection, transaction))
             await readOnly.ExecuteNonQueryAsync(cancellationToken);
@@ -121,17 +121,13 @@ internal static class AttentionPages
         page.Parameters.AddWithValue("at", cursor?.CreatedAt ?? DateTime.UnixEpoch);
         page.Parameters.AddWithValue("execution", cursor?.ExecutionId ?? Guid.Empty);
         batch.BatchCommands.Add(page);
-        if (agentId is { } agent)
-        {
-            var pending = Command("""
-                SELECT q.conversation_id FROM pending_user_questions q
-                JOIN conversations c ON c.id=q.conversation_id AND c.owner_user_id=q.owner_user_id
-                WHERE q.owner_user_id=@owner AND c.agent_id=@agent
-                ORDER BY q.conversation_id
-                """, owner);
-            pending.Parameters.AddWithValue("agent", agent);
-            batch.BatchCommands.Add(pending);
-        }
+        // One question at most per conversation: the table is keyed by it.
+        batch.BatchCommands.Add(Command($"""
+            SELECT q.conversation_id FROM pending_user_questions q
+            WHERE q.owner_user_id=@owner
+            ORDER BY q.created_at DESC, q.tool_execution_id DESC
+            LIMIT {MaxPendingConversations}
+            """, owner));
         if (conversationId is { } conversation)
         {
             // A missing or foreign conversation has no question for this owner; both read as
@@ -184,7 +180,7 @@ internal static class AttentionPages
         var failedMemory = new List<AttentionMemoryRequest>();
         var confirmations = new List<AttentionDeviceConfirmationConversation>();
         var rows = new List<PendingUserQuestion>(PageSize + 1);
-        var agentConversations = new List<Guid>();
+        var pendingConversations = new List<Guid>();
         PendingUserQuestion? selectedQuestion = null;
         await using (var reader = await batch.ExecuteReaderAsync(cancellationToken))
         {
@@ -193,11 +189,8 @@ internal static class AttentionPages
             total = reader.GetInt64(0);
             await reader.NextResultAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken)) rows.Add(ReadQuestion(reader));
-            if (agentId is not null)
-            {
-                await reader.NextResultAsync(cancellationToken);
-                while (await reader.ReadAsync(cancellationToken)) agentConversations.Add(reader.GetGuid(0));
-            }
+            await reader.NextResultAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken)) pendingConversations.Add(reader.GetGuid(0));
             if (conversationId is not null)
             {
                 await reader.NextResultAsync(cancellationToken);
@@ -238,8 +231,7 @@ internal static class AttentionPages
             if (newerExists) next = last.Format();
         }
         await transaction.CommitAsync(cancellationToken);
-        return new(Protocol, total, rows, previous, next,
-            agentId is { } requestedAgent ? new(requestedAgent, agentConversations) : null,
+        return new(Protocol, total, rows, previous, next, pendingConversations,
             conversationId is { } requested ? new(requested, selectedQuestion) : null,
             new(confirmationTotal, confirmations), new(memoryTotal, failedMemory));
 
