@@ -1,7 +1,7 @@
 {
   "schema": "harness.language-pack/1",
   "id": "python",
-  "version": "2026.10.28",
+  "version": "2026.12.29",
   "language": "Python",
   "summary": "Pyright type checking and navigation, Ruff lint, format and project check.",
   "files": [
@@ -29,13 +29,13 @@
     {
       "id": "ruff",
       "name": "Ruff",
-      "version": "0.17.3",
+      "version": "0.17.8",
       "licence": "MIT",
       "licence_url": "https://github.com/astral-sh/ruff/blob/main/LICENSE",
       "artifact": {
-        "url": "https://github.com/astral-sh/ruff/releases/download/0.17.3/ruff-x86_64-unknown-linux-musl.tar.gz",
-        "bytes": 10407681,
-        "sha256": "85e76bbb60e708a22624b31efb227e8bdaa6978177b93c146d352de4caf37ba1",
+        "url": "https://github.com/astral-sh/ruff/releases/download/0.17.8/ruff-x86_64-unknown-linux-musl.tar.gz",
+        "bytes": 10459518,
+        "sha256": "fdd7fac9ac7658db5c045c6683438e08e3f524f9bad68ed7e898b96e3915b96e",
         "archive": "tar.gz",
         "strip_prefix": "ruff-x86_64-unknown-linux-musl/",
         "max_unpacked_bytes": 64000000,
