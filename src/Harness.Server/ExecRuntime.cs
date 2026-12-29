@@ -35,6 +35,10 @@ internal interface IExecRuntime
     Task<ExecLiveWork> GetLiveWorkAsync(CancellationToken cancellationToken) =>
         Task.FromResult(new ExecLiveWork(0, 0, 0));
 
+    /// <summary>How full the generation's execution registry is; null when this runtime keeps none.</summary>
+    Task<ExecFileRuntimeState?> GetFileExecutionStateAsync(CancellationToken cancellationToken) =>
+        Task.FromResult<ExecFileRuntimeState?>(null);
+
     /// <summary>The started runtime itself, so a deadline that follows (an SSH connect) does not include a cold start.</summary>
     Task<IExecRuntime> ReadyAsync(CancellationToken cancellationToken) => Task.FromResult(this);
 
@@ -141,6 +145,7 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
     private readonly SemaphoreSlim _tokenGate = new(1, 1);
     private volatile bool _tokenLoaded;
     private ExecFileFence? _fileFence;
+    private long _requestNumber;
     private readonly TimeProvider _timeProvider = TimeProvider.System;
     internal static readonly TimeSpan MetadataResponseTimeout = TimeSpan.FromSeconds(5);
     internal static readonly TimeSpan RuntimeResponseGrace = TimeSpan.FromSeconds(20);
@@ -166,16 +171,9 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
     private async Task<ExecFileControlResult> RecoverFileExecutionsCoreAsync(CancellationToken token)
     {
         Volatile.Write(ref _fileFence, null);
-        await EnsureTokenAsync(token);
         // Not retried: a generation is admitted only after it proved its identity over this socket, so a refusal
         // here means the component ended, which no wait can change.
-        using var response = await _client.GetAsync("v1/file-executions/state", HttpCompletionOption.ResponseHeadersRead, token);
-        var state = await ReadFileControlAsync<ExecFileRuntimeState>(response, token);
-        if (state.Fence is null || state.Fence.RuntimeInstanceId == Guid.Empty || state.Fence.Generation < 0
-            || state.Fence.Generation == long.MaxValue || state.Capacity is < 1 or > 65_536
-            || state.Occupied is < 0 or > TrackedFileExecutionRegistry.MaximumOccupied
-            || state.Retained < state.Occupied || state.Retained > state.Capacity)
-            throw new JsonException("Background runtime state is outside its supported bounds.");
+        var state = await ReadFileExecutionStateAsync(token);
         var proof = await PostFileControlAsync<ExecFileControlResult>("v1/file-executions/reset", new ExecFileControlRequest(state.Fence), token);
         if (proof.Fence is null || proof.Fence.RuntimeInstanceId != state.Fence.RuntimeInstanceId || proof.ExecutionId is not null
             || (state.Resetting ? proof.Fence.Generation < state.Fence.Generation : proof.Fence.Generation != state.Fence.Generation + 1)
@@ -183,6 +181,22 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
             throw new JsonException("Background recovery proof does not match its runtime/generation.");
         if (proof.SettlementConfirmed) Volatile.Write(ref _fileFence, proof.Fence);
         return proof;
+    }
+
+    public async Task<ExecFileRuntimeState?> GetFileExecutionStateAsync(CancellationToken cancellationToken) =>
+        await WithinDeadlineAsync(ReadFileExecutionStateAsync, MetadataResponseTimeout, cancellationToken);
+
+    private async Task<ExecFileRuntimeState> ReadFileExecutionStateAsync(CancellationToken token)
+    {
+        await EnsureTokenAsync(token);
+        using var response = await _client.GetAsync("v1/file-executions/state", HttpCompletionOption.ResponseHeadersRead, token);
+        var state = await ReadFileControlAsync<ExecFileRuntimeState>(response, token);
+        if (state.Fence is null || state.Fence.RuntimeInstanceId == Guid.Empty || state.Fence.Generation < 0
+            || state.Fence.Generation == long.MaxValue || state.Capacity is < 1 or > 65_536
+            || state.Occupied is < 0 or > TrackedFileExecutionRegistry.MaximumOccupied
+            || state.Retained < state.Occupied || state.Retained > state.Capacity)
+            throw new JsonException("Background runtime state is outside its supported bounds.");
+        return state;
     }
 
     public async Task<ExecFileControlResult> CancelFileExecutionAsync(ExecFileFence fence, Guid id, CancellationToken token)
@@ -217,9 +231,19 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
     private async Task<T> PostFileControlAsync<T>(string path, object request, CancellationToken token)
     {
         await EnsureTokenAsync(token);
-        using var message = new HttpRequestMessage(HttpMethod.Post, path) { Content = JsonContent.Create(request) };
+        using var message = NumberedPost(path, request);
         using var response = await _client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, token);
         return await ReadFileControlAsync<T>(response, token);
+    }
+
+    // Numbered once, as it is issued: the runtime forgets an execution only by refusing every request issued before it
+    // (TrackedFileExecutionRegistry). Without a confirmed generation there is nothing to order.
+    private HttpRequestMessage NumberedPost(string path, object request)
+    {
+        var message = new HttpRequestMessage(HttpMethod.Post, path) { Content = JsonContent.Create(request) };
+        if (FileExecutionFence is { } fence)
+            message.Headers.Add(ExecRequestNumber.Header, new ExecRequestNumber(fence.Generation, Interlocked.Increment(ref _requestNumber)).ToString());
+        return message;
     }
 
     private static async Task<T> ReadFileControlAsync<T>(HttpResponseMessage response, CancellationToken token)
@@ -709,7 +733,7 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         {
             throw new ForegroundSettlementException("The execution environment ended before this command could be sent.", exception);
         }
-        using var message = new HttpRequestMessage(HttpMethod.Post, path) { Content = JsonContent.Create(request) };
+        using var message = NumberedPost(path, request);
         Task<HttpResponseMessage> pending;
         try { pending = _client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, cancellationToken); }
         catch (ObjectDisposedException exception) when (foregroundCommand)
@@ -896,7 +920,8 @@ internal static class ExecRuntimeHost
                             return new ExecFileResult(foreground.Status, foreground.ExitCode, foreground.Error,
                                 foreground.StdoutByteCount, foreground.StderrByteCount);
                         }, app.Lifetime.ApplicationStopping,
-                        new ForegroundExecutionScope(request.Root.AgentId, request.RunId!.Value), context.RequestAborted);
+                        new ForegroundExecutionScope(request.Root.AgentId, request.RunId!.Value), context.RequestAborted,
+                        request: ExecRequestNumber.Read(context));
                     foreground ??= new(receipt.Status, "", "", receipt.ExitCode, receipt.Error);
                     return Results.Ok(foreground with
                     {
@@ -919,7 +944,7 @@ internal static class ExecRuntimeHost
                             request.StdoutRelativePath, request.StderrRelativePath!,
                             request.TimeoutSeconds is null ? null : TimeSpan.FromSeconds(request.TimeoutSeconds.Value),
                             token, useTrustedLauncher: true, processOwner: owner, policy: root.Policy);
-                    }, app.Lifetime.ApplicationStopping);
+                    }, app.Lifetime.ApplicationStopping, request: ExecRequestNumber.Read(context));
                 return Results.Ok(fileResult);
             }
             catch (ArgumentException exception)
@@ -946,7 +971,8 @@ internal static class ExecRuntimeHost
                         git = await GitRunner.ExecuteAsync(root, request, token, useTrustedLauncher: true, owner);
                         return new ExecFileResult(git.Status, git.ExitCode, git.Error, git.Stdout.Length, git.Stderr.Length);
                     }, app.Lifetime.ApplicationStopping,
-                    new ForegroundExecutionScope(request.Root.AgentId, request.ExecutionId), context.RequestAborted);
+                    new ForegroundExecutionScope(request.Root.AgentId, request.ExecutionId), context.RequestAborted,
+                    request: ExecRequestNumber.Read(context));
                 git ??= new(receipt.Status, receipt.ExitCode, [], [], false, false, 0, receipt.Error);
                 return Results.Ok(git with
                 {
@@ -977,7 +1003,8 @@ internal static class ExecRuntimeHost
                         outcome = await MediaCompressionRunner.RunAsync(workspaces.RootPath, request.Attempt, token);
                         return new ExecFileResult(outcome.Succeeded ? "succeeded" : "failed", outcome.Succeeded ? 0 : 1, outcome.Error, 0, 0);
                     }, app.Lifetime.ApplicationStopping,
-                    new ForegroundExecutionScope(request.Attempt.JobId, request.ExecutionId), context.RequestAborted);
+                    new ForegroundExecutionScope(request.Attempt.JobId, request.ExecutionId), context.RequestAborted,
+                    request: ExecRequestNumber.Read(context));
                 return Results.Ok(outcome ?? new MediaCompressionOutcome(false, receipt.Error ?? "The compression attempt did not run."));
             }
             catch (ArgumentException exception) { return Results.BadRequest(new { error = exception.Message }); }
@@ -1005,7 +1032,8 @@ internal static class ExecRuntimeHost
         app.MapPost("/v1/file-executions/cancel", async (ExecFileControlRequest request, HttpContext context) =>
         {
             if (request.ExecutionId is not { } id || id == Guid.Empty) return Results.BadRequest();
-            try { return Results.Ok(await fileExecutions.CancelAndJoinAsync(request.Fence, id, context.RequestAborted)); }
+            try { return Results.Ok(await fileExecutions.CancelAndJoinAsync(request.Fence, id, context.RequestAborted, ExecRequestNumber.Read(context))); }
+            catch (ArgumentException exception) { return Results.BadRequest(new { error = exception.Message }); }
             catch (InvalidOperationException exception) { return Results.Conflict(new { error = exception.Message }); }
         });
         app.MapPost("/v1/interactive", async (
@@ -1015,6 +1043,7 @@ internal static class ExecRuntimeHost
             try
             {
                 var arguments = ValidateInteractive(request);
+                var number = ExecRequestNumber.Read(context);
                 if (request.Action == "close_all")
                 {
                     var foreground = fileExecutions.CloseAllForegroundAsync(context.RequestAborted);
@@ -1026,8 +1055,8 @@ internal static class ExecRuntimeHost
                     return Results.Ok(interactiveSessions.List(request.AgentId, request.RunId));
                 if (request.Action == "close_run")
                 {
-                    var foreground = fileExecutions.CloseForegroundScopeAsync(request.AgentId, request.RunId, context.RequestAborted);
-                    var interactive = interactiveSessions.CloseRunAsync(request.AgentId, request.RunId);
+                    var foreground = fileExecutions.CloseForegroundScopeAsync(request.AgentId, request.RunId, context.RequestAborted, number);
+                    var interactive = interactiveSessions.CloseRunAsync(request.AgentId, request.RunId, number);
                     return Results.Ok(await JoinScopeCleanupAsync(foreground, interactive));
                 }
                 if (request.Action == "read")
@@ -1049,7 +1078,7 @@ internal static class ExecRuntimeHost
                     request.ActiveSessionLimit,
                     context.RequestAborted, request.FileFence,
                     request.Action == "start" ? () => ExecSandboxRoots.Prepare(workspaces, request.Root!) : null,
-                    request.Retention ?? InteractiveRetention.Bounded));
+                    request.Retention ?? InteractiveRetention.Bounded, number));
             }
             catch (ArgumentException exception)
             {
@@ -1104,7 +1133,8 @@ internal static class ExecRuntimeHost
                     new ForegroundExecutionScope(request.AgentId, request.RunId.Value),
                     externalSettlement: operation.Settlement,
                     externalPendingLive: () => operation.PendingLive,
-                    externalRetry: operation.SealAndWaitAsync);
+                    externalRetry: operation.SealAndWaitAsync,
+                    request: ExecRequestNumber.Read(context));
                 return Results.Ok(await reply.Task.WaitAsync(observerCancellation));
             }
             catch (ArgumentException exception)

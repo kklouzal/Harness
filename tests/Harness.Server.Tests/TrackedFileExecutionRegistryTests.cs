@@ -686,18 +686,163 @@ public sealed class TrackedFileExecutionRegistryTests
         Assert.Equal(0, registry.State().Occupied);
     }
 
+    // The bound of the production registry, reached several times over, with a command that runs through all of it.
+    [Theory]
+    [InlineData(8, 200)]
+    [InlineData(65_536, 200_000)]
+    public async Task NumberedRequestsNeverExhaustTheRegistryAndNeverForgetUnsettledWork(int capacity, int commands)
+    {
+        await using var registry = new TrackedFileExecutionRegistry(Guid.NewGuid(), capacity, 2);
+        var fence = registry.State().Fence;
+        var id = Guid.NewGuid();
+        var run = new ControlledRun();
+        var held = registry.DispatchAsync(fence, id, run.ExecuteAsync, CancellationToken.None, request: Number(fence, 1));
+        for (var number = 2; number < commands; number++)
+        {
+            // Every third ID is only ever cancelled, as when its dispatch never arrives.
+            if (number % 3 == 0)
+                Assert.True((await registry.CancelAndJoinAsync(fence, Guid.NewGuid(), CancellationToken.None, Number(fence, number))).SettlementConfirmed);
+            else
+                Assert.True((await registry.DispatchAsync(fence, Guid.NewGuid(), (_, _) => Task.FromResult(Succeeded()),
+                    CancellationToken.None, request: Number(fence, number))).ProcessSettlementConfirmed);
+            Assert.True(registry.State().Retained < capacity);
+        }
+        Assert.False(held.IsCompleted);
+        Assert.Equal(1, registry.State().Occupied);
+        AssertDispatchRejected(registry, fence, id, Number(fence, commands));
+        var cancellation = registry.CancelAndJoinAsync(fence, id, CancellationToken.None, Number(fence, commands + 1));
+        await run.CancellationRequested.Task.WaitAsync(Deadline);
+        Assert.False(cancellation.IsCompleted);
+        run.Release.TrySetResult();
+        Assert.True((await cancellation.WaitAsync(Deadline)).SettlementConfirmed);
+        Assert.True((await held.WaitAsync(Deadline)).ProcessSettlementConfirmed);
+        Assert.Equal(0, registry.State().Occupied);
+        Assert.Equal(fence, registry.State().Fence);
+    }
+
+    [Fact]
+    public async Task ALateOrDuplicateDispatchOfAForgottenCommandNeverRuns()
+    {
+        await using var registry = new TrackedFileExecutionRegistry(Guid.NewGuid(), 8, 2);
+        var fence = registry.State().Fence;
+        var (completed, cancelled) = (Guid.NewGuid(), Guid.NewGuid());
+        await registry.DispatchAsync(fence, completed, (_, _) => Task.FromResult(Succeeded()), CancellationToken.None, request: Number(fence, 1));
+        // The dispatch of the second ID (2) is still on its way when its cancellation (3) arrives.
+        Assert.True((await registry.CancelAndJoinAsync(fence, cancelled, CancellationToken.None, Number(fence, 3))).SettlementConfirmed);
+        AssertDispatchRejected(registry, fence, completed, Number(fence, 1));
+        Assert.Equal("cancelled", (await registry.DispatchAsync(fence, cancelled,
+            (_, _) => throw new Xunit.Sdk.XunitException("A cancelled command ran."), CancellationToken.None, request: Number(fence, 2))).Status);
+
+        await SettleAsync(registry, fence, 4, 20);
+        AssertLate(registry, fence, completed, Number(fence, 1));
+        AssertLate(registry, fence, cancelled, Number(fence, 2));
+        AssertLate(registry, fence, Guid.NewGuid(), null);
+        // Cancelling a forgotten command again confirms what was proved before it was forgotten, and opens nothing.
+        Assert.True((await registry.CancelAndJoinAsync(fence, completed, CancellationToken.None, Number(fence, 21))).SettlementConfirmed);
+        AssertLate(registry, fence, completed, Number(fence, 1));
+    }
+
+    [Fact]
+    public async Task ARequestNumberCountsOnlyWithinItsGeneration()
+    {
+        await using var registry = new TrackedFileExecutionRegistry(Guid.NewGuid(), 8, 2);
+        var old = registry.State().Fence;
+        await SettleAsync(registry, old, 1_000, 1_020);
+        AssertLate(registry, old, Guid.NewGuid(), Number(old, 1));
+        var fence = (await registry.ResetAsync(old, CancellationToken.None).WaitAsync(Deadline)).Fence;
+        // A new server numbers from one again. A close its predecessor sent late must not make those numbers look old.
+        await registry.CloseForegroundScopeAsync(Guid.NewGuid(), Guid.NewGuid(), CancellationToken.None, Number(old, 1_000_000));
+        await SettleAsync(registry, fence, 1, 20);
+        AssertDispatchRejected(registry, old, Guid.NewGuid(), Number(old, 1_000_001));
+    }
+
+    [Fact]
+    public async Task ACommandWhoseCleanupIsUnfinishedIsKeptUntilItCanBeRetired()
+    {
+        await using var registry = new TrackedFileExecutionRegistry(Guid.NewGuid(), 8, 2);
+        var fence = registry.State().Fence;
+        var id = Guid.NewGuid();
+        var release = NewSignal();
+        Task? cleanup = null;
+        var receipt = await registry.DispatchAsync(fence, id, (owner, _) =>
+        {
+            cleanup = owner.RetryCleanupAsync();
+            return Task.FromResult(Succeeded());
+        }, CancellationToken.None, externalSettlement: Task.CompletedTask, externalRetry: () => release.Task, request: Number(fence, 1));
+        Assert.True(receipt.ProcessSettlementConfirmed);
+        try
+        {
+            await SettleAsync(registry, fence, 2, 40);
+            var kept = await registry.CancelAndJoinAsync(fence, id, CancellationToken.None, Number(fence, 41));
+            Assert.True(kept.SettlementConfirmed);
+            Assert.NotNull(kept.Error);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await cleanup!.WaitAsync(Deadline);
+        }
+    }
+
+    // A server that does not number its requests: nothing is forgotten, and the full registry says so.
+    [Fact]
+    public async Task UnnumberedRequestsKeepEveryRecordUntilAReset()
+    {
+        await using var registry = new TrackedFileExecutionRegistry(Guid.NewGuid(), 8, 2);
+        var fence = registry.State().Fence;
+        var first = Guid.NewGuid();
+        await registry.DispatchAsync(fence, first, (_, _) => Task.FromResult(Succeeded()), CancellationToken.None);
+        for (var index = 1; index < 8; index++)
+            await registry.DispatchAsync(fence, Guid.NewGuid(), (_, _) => Task.FromResult(Succeeded()), CancellationToken.None);
+        Assert.Equal(registry.State().Capacity, registry.State().Retained);
+        var refusal = Assert.Throws<InvalidOperationException>(() => { _ = registry.DispatchAsync(fence, Guid.NewGuid(), (_, _) => Task.FromResult(Succeeded()), CancellationToken.None); });
+        Assert.Equal(ForegroundExecutionScope.ExhaustedCommandError, refusal.Message);
+        AssertDispatchRejected(registry, fence, first);
+        Assert.Equal(8, registry.State().Retained);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("7")]
+    [InlineData("7/")]
+    [InlineData("7/-1")]
+    [InlineData("7/1/2")]
+    [InlineData("7/ 1")]
+    [InlineData("7/9223372036854775808")]
+    public void AMalformedRequestNumberIsRefused(string value)
+    {
+        var context = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+        Assert.Null(ExecRequestNumber.Read(context));
+        context.Request.Headers[ExecRequestNumber.Header] = new ExecRequestNumber(7, 42).ToString();
+        Assert.Equal(new ExecRequestNumber(7, 42), ExecRequestNumber.Read(context));
+        context.Request.Headers[ExecRequestNumber.Header] = value;
+        Assert.Throws<ArgumentException>(() => ExecRequestNumber.Read(context));
+    }
+
+    private static ExecRequestNumber Number(ExecFileFence fence, long value) => new(fence.Generation, value);
+
+    private static async Task SettleAsync(TrackedFileExecutionRegistry registry, ExecFileFence fence, int from, int through)
+    {
+        for (var number = from; number <= through; number++)
+            Assert.True((await registry.DispatchAsync(fence, Guid.NewGuid(), (_, _) => Task.FromResult(Succeeded()),
+                CancellationToken.None, request: Number(fence, number))).ProcessSettlementConfirmed);
+    }
+
+    private static void AssertLate(TrackedFileExecutionRegistry registry, ExecFileFence fence, Guid id, ExecRequestNumber? request) =>
+        Assert.Equal(ForegroundExecutionScope.LateCommandError, AssertDispatchRejected(registry, fence, id, request).Message);
+
     private sealed class FailingDecoderEncoding : UTF8Encoding
     {
         public override Decoder GetDecoder() => throw new IOException("Synthetic failure after the child started.");
     }
 
-    private static void AssertDispatchRejected(TrackedFileExecutionRegistry registry, ExecFileFence fence, Guid id)
-    {
+    private static InvalidOperationException AssertDispatchRejected(TrackedFileExecutionRegistry registry, ExecFileFence fence, Guid id,
+        ExecRequestNumber? request = null) =>
         Assert.Throws<InvalidOperationException>(() =>
         {
-            _ = registry.DispatchAsync(fence, id, (_, _) => throw new Xunit.Sdk.XunitException("Rejected dispatch executed a callback."), CancellationToken.None);
+            _ = registry.DispatchAsync(fence, id, (_, _) => throw new Xunit.Sdk.XunitException("Rejected dispatch executed a callback."),
+                CancellationToken.None, request: request);
         });
-    }
 
     private static ExecFileResult Succeeded() => new("succeeded", 0, null, 0, 0);
     private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);

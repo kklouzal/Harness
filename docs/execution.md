@@ -85,6 +85,8 @@ The server's coordinator keeps one durable row per owner (`user_execution_runtim
 
 **Foreground cleanup recovery.** A provider can recover while the paused turn still waits for the previous attempt's execution scope to close. While a live owner can still provide proof, Harness waits for that scope. If the close fails and the generation is quarantined for foreground cleanup, the coordinator automatically drains that exact owner Pod on its next pass. This can interrupt other commands, terminals, or browsers in that Pod. Harness keeps the conversation fenced until the generation's termination is proved, then wakes the paused turn under a fresh execution scope. The recovery preserves recorded tool history and never replays commands from the old scope.
 
+**Tracking exhaustion recovery.** The execution registry [frees its own room](#output-and-file-operations) while the server numbers its requests. A registry that is full all the same (a Pod of a release before request numbers, or proof files that cannot be removed) refuses every new command until its generation ends. Each pass reads its fill, and the coordinator then drains that exact owner Pod with reason `tracking_exhausted`, also under leases and live work: background jobs end as interrupted, a turn that loses its environment resumes once, and the next work starts a fresh Pod.
+
 **Recovery.** At server start, only the database: every interrupted run is failed, and each owner's running background jobs are settled unless they belong to that owner's live generation. Stopped owners need no runtime for any of this. When a generation connects, new or after a server restart, it closes its sessions, takes a fresh fence and settles that owner's jobs dispatched into earlier generations, plus its terminals; when one is proved terminated, its rows settle even if no new generation follows. Until its owner's generation from before a restart has been reconnected and recovered or proved stopped, a run's tools wait (Harness-side file and coding tools need no Pod, so they could otherwise act beside a command of the interrupted run), and so does a coding run's worktree preparation before its provider call; a run that only talks to its provider never waits. An owner without such a generation never waits, and a tool still waiting at the start deadline is refused with `execution_quarantined` while the run goes on. `exec_jobs.execution_lifecycle_generation` names the Pod a job went to, which is not `execution_runtime_generation`, the fence counter that advances at each reset inside one process. A runtime's reports (lifecycle events, its boot notice) are that tenant's claims: they wake only that owner's conversations, under an ID derived with the owner in it, at a time no later than now.
 
 **Native worker.** The Pod's second container is the only place a native CLI runs: `dotnet Harness.Server.dll --harness-native-worker`, PID 1, one owner per process, no database connection or server secret, and no workspace mount. Its mounts are that owner's native state at `/var/lib/harness/native` (Codex in `codex/`, Claude in `claude/`), its own control leaf and bounded memory scratch. Every launch and protocol working directory is a managed directory inside the kind's home (`<home>/work`, where nothing is ever written by Harness), never a project path: on `thread/start`, `thread/resume`, `config/read` and `turn/start` for Codex, on the process for Claude. Composed instructions and owner-validated inputs arrive over the bridge; the canonical project, root, node and tool decisions stay in the server.
@@ -255,10 +257,23 @@ and the run's record says so.
 Foreground admission is bounded to 64 concurrently occupied commands (matching
 the declared maximum run-worker count), independently of the background allowance
 (at most 32). Parallel waves share this allowance; exhaustion rejects before any
-process starts. The registry retains at most 65,536 execution IDs and closed-run
-fences until confirmed generation recovery. Background and foreground recovery
+process starts. Background and foreground recovery
 must both finish before workers dispatch new work. Physical confirmation does not
 prove task success or make repeating external effects safe.
+
+The registry holds at most 65,536 execution IDs and as many closed-run fences, and
+never runs out of either in a long-lived Pod. The server numbers every request as
+it issues it (`X-Harness-Request-Number: <generation>/<number>`). When the
+registry is full it first refuses, for the rest of the generation, every start
+numbered below the newest 32,768 requests, and then forgets the settled IDs and
+closed runs recorded below that number. A dispatch is always issued before the
+cancellation of its ID or the close of its run, so whatever could still bring a
+forgotten command, a duplicate or a delayed first arrival, is refused as too late,
+which confirms that nothing was dispatched. A command that has not settled, or
+whose proof file could not be removed, is never forgotten. Requests without a
+number (an older server) keep their records until generation recovery, and the
+coordinator replaces a Pod whose registry they filled
+([Tracking exhaustion recovery](#owner-pods)).
 
 Interactive PTY starts carry the same runtime identity/generation fence and consult
 the shared closed-run authority. A delayed start after run closure or generation
@@ -289,7 +304,9 @@ root descriptors on execute/interactive-start and the git runner, and the
 another version is refused at connection. Interactive
 start requests may add `retention` and session listings report it; this is
 additive, and the server refuses project terminals from a runtime whose listing
-does not report `window` rather than running them with bounded retention. These private
+does not report `window` rather than running them with bounded retention. Request
+numbers are additive too: a runtime that does not know them ignores the header, and
+one that gets none keeps every record until recovery. These private
 server/execution-container protocol changes (`/v1/media/compress` now also takes the fence; `/v1/file-executions/query` is gone) require matching new server and
 execution images at an authorized cutover. Mixed-version cleanup responses are
 rejected, not interpreted as confirmation. Source development does not alter the
