@@ -5,7 +5,7 @@ internal sealed record ClaudeCodeSettings(string ExecutablePath, string HomePath
 {
     internal const string DefaultExecutablePath = "/usr/local/bin/claude";
     // The image pins this exact official native release (Dockerfile claude-code stage).
-    internal const string NativeVersion = "2.1.311";
+    internal const string NativeVersion = "2.1.358";
     internal const string DefaultRequiredVersion = NativeVersion + " (Claude Code)";
     private const UnixFileMode PrivateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
 
@@ -47,6 +47,8 @@ internal sealed record ClaudeCodeSettings(string ExecutablePath, string HomePath
         start.Environment["ENABLE_TOOL_SEARCH"] = "false";
         start.Environment["CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH"] =
             ClaudeCodeProtocol.MaxToolDescriptionLength.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        // The short sign-in link leaves out the state that a pasted code is checked against.
+        start.Environment["CLAUDE_CODE_FULL_SIGN_IN_LINK"] = "1";
         start.Environment["TERM"] = "dumb";
         foreach (var argument in arguments) start.ArgumentList.Add(argument);
         return start;

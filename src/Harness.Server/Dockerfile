@@ -159,10 +159,10 @@ RUN apt-get -o APT::Update::Error-Mode=any update \
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS claude-code
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
-ARG CLAUDE_CODE_VERSION=2.1.311
-ARG CLAUDE_CODE_ARCHIVE_BYTES=132803556
-ARG CLAUDE_CODE_ARCHIVE_SHA256=4353c611f9a33063c5525348a15f1212bdc0085e4a7a81b8370b790003df1b56
-ARG CLAUDE_CODE_BINARY_SHA256=86dc1fcc69498159eaf15f446613e847010f9036bfbbdffd4c49350be8489ada
+ARG CLAUDE_CODE_VERSION=2.1.358
+ARG CLAUDE_CODE_ARCHIVE_BYTES=165747343
+ARG CLAUDE_CODE_ARCHIVE_SHA256=2da49c7c61ec87f27789f9f2e0cbd40b39a1dffa156f10df74c3e674cd83368a
+ARG CLAUDE_CODE_BINARY_SHA256=b4867406bbf4053e627d466a46dde08b509962e4f0cd240deefc08ed440617d5
 RUN apt-get -o APT::Update::Error-Mode=any update \
     && apt-get upgrade -y --with-new-pkgs \
     && apt-get install -y --no-install-recommends ca-certificates curl \

@@ -708,7 +708,7 @@ process reuse and admission continue to use the server's authentication evidence
 ## Native Claude Code
 
 The native-worker image pins the unmodified official Linux x64 Claude Code CLI to
-`2.1.311`, and each owner's worker runs it ([Native worker](execution.md#owner-pods)). Harness invokes `-p` with bidirectional `stream-json`; `-d` is a debugging
+`2.1.358`, and each owner's worker runs it ([Native worker](execution.md#owner-pods)). Harness invokes `-p` with bidirectional `stream-json`; `-d` is a debugging
 flag. The native CLI owns subscription authentication, token refresh and its private
 persistent account/session state. This provider does not extract subscription OAuth
 credentials for a generic Anthropic HTTP adapter.
