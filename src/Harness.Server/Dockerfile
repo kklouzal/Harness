@@ -238,7 +238,8 @@ RUN --mount=type=cache,id=harness-yt-dlp,target=/var/cache/harness-yt-dlp,sharin
     && rm -rf /var/lib/apt/lists/*
 
 # Blender for agents' commands: 3D models and renders without a display (docs/execution.md#creative-tools). The official
-# build brings its own Python and libraries; exec-runtime has the system libraries it needs.
+# build brings its own Python and libraries; exec-runtime has the system libraries it needs. download.blender.org answers
+# 403 to some GitHub Actions runners (2026-12-29), so a mirror can serve the same pinned bytes.
 FROM mcr.microsoft.com/dotnet/aspnet:10.0.16 AS blender
 COPY --chmod=0755 scripts/fetch-pinned-archive /usr/local/bin/harness-fetch-pinned-archive
 ARG BLENDER_VERSION=5.2.6
@@ -247,9 +248,9 @@ ARG BLENDER_ARCHIVE_SHA256=cb46b4a3f2cb033e4a1813d024ca5b184bd8738194e5aca8e6d31
 RUN --mount=type=cache,id=harness-blender,target=/var/cache/harness-blender,sharing=locked \
     apt-get -o APT::Update::Error-Mode=any update \
     && apt-get install -y --no-install-recommends ca-certificates curl xz-utils \
-    && harness-fetch-pinned-archive \
-        "https://download.blender.org/release/Blender${BLENDER_VERSION%.*}/blender-${BLENDER_VERSION}-linux-x64.tar.xz" \
-        "${BLENDER_ARCHIVE_BYTES}" "${BLENDER_ARCHIVE_SHA256}" /var/cache/harness-blender/blender.tar.xz \
+    && archive="release/Blender${BLENDER_VERSION%.*}/blender-${BLENDER_VERSION}-linux-x64.tar.xz" \
+    && fetch() { harness-fetch-pinned-archive "$1/$archive" "${BLENDER_ARCHIVE_BYTES}" "${BLENDER_ARCHIVE_SHA256}" /var/cache/harness-blender/blender.tar.xz; } \
+    && { fetch https://download.blender.org || fetch https://mirrors.ocf.berkeley.edu/blender; } \
     && mkdir /opt/blender \
     && tar -xJf /var/cache/harness-blender/blender.tar.xz -C /opt/blender --strip-components=1 --no-same-owner \
     && rm -rf /var/lib/apt/lists/*
