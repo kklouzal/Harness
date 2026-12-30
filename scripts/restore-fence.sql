@@ -96,7 +96,8 @@ WHERE next_run_at <= clock_timestamp() OR pending_due_at IS NOT NULL;
 UPDATE cron_job_runs SET delivery = 'unavailable', delivered_at = clock_timestamp(),
         delivery_detail = 'This database was restored from a backup; whether this result was delivered is unknown. It was not sent again.'
 FROM cron_jobs WHERE cron_jobs.id = cron_job_runs.cron_job_id AND delivery IS NULL
-    AND (deliver_to_origin OR delivery_binding_id IS NOT NULL OR kind = 'heartbeat');
+    -- Read this way because a backup from before heartbeats (schema 62) has no such column.
+    AND (deliver_to_origin OR delivery_binding_id IS NOT NULL OR to_jsonb(cron_jobs)->>'kind' = 'heartbeat');
 
 -- Channel delivery: unsent is failed, a send in progress is unknown. Ending every route and connection generation also
 -- fences anything still queued, and makes later redelivery of a pre-cutoff or undated event fail provenance even when
