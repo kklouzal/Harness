@@ -318,10 +318,10 @@ internal static class McpSchema
         CREATE UNIQUE INDEX IF NOT EXISTS mcp_server_prompts_command_idx
             ON mcp_server_prompts(command_name) WHERE removed_at IS NULL AND command_error IS NULL;
 
-        -- The conversation whose selection applies: a subagent child uses its parent's.
+        -- The conversation whose selection applies: a subagent, at any depth, uses the conversation's it works for.
         CREATE OR REPLACE FUNCTION harness_mcp_selection_conversation(p_conversation uuid) RETURNS uuid
             LANGUAGE sql STABLE AS $body$
-            SELECT COALESCE((SELECT parent_conversation_id FROM team_members WHERE conversation_id=p_conversation),
+            SELECT COALESCE((SELECT team_conversation_id FROM team_members WHERE conversation_id=p_conversation),
                 p_conversation)
         $body$;
 

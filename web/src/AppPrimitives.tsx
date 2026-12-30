@@ -792,7 +792,7 @@ function ToolBubble({ tool, groupOpen, outputLoader, mcpResourceLinks }: {
       <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
         <summary>{presentation.summary}</summary>
         {presentation.phaseNote && <p className="tool-phase-note">{presentation.phaseNote}</p>}
-        {groupOpen && open && <ToolMediaPreview tool={tool} expanded={true} />}
+        {groupOpen && open && <ToolMediaPreview tool={tool} expanded={true} receipt={output?.stdout} />}
         {diff && <FileDiffView diff={diff} />}
         {summary && <div className="tool-result-summary">
           <p>{summary.headline}</p>

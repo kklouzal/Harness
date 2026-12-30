@@ -3878,7 +3878,7 @@ internal sealed class RunWorker(
                 await PersistStructuredToolCompletedAsync(context.ConnectionString, context.Claim,
                     call.ExecutionId, called.Content, called.Success ? "succeeded" : "execution_failed",
                     called.Success ? null : $"MCP tool {binding.ServerName}/{TextBounds.BoundDiagnostic(binding.ToolName, 100)} failed or has an uncertain outcome; see the tool receipt.",
-                    cancellationToken, mediaPreview: called.MediaPreview);
+                    cancellationToken, mediaPreview: called.Success ? called.MediaPreview : null);
                 NotifyChanged();
                 return new(called.Content, called.Success, Image: called.Image, Audio: called.Audio);
             }
@@ -6658,7 +6658,7 @@ internal sealed class RunWorker(
     {
         // Preview insertion is part of the same statement as completion. Ordinary
         // tool results avoid touching the preview table altogether.
-        var previewGuard = mediaPreview is null ? "" : "AND provider_tool_name IN ('media_view', 'cloak_capture', 'desktop_view', 'desktop_act', 'desktop_record') AND @status='succeeded'";
+        var previewGuard = mediaPreview is null ? "" : "AND @status='succeeded'";
         var previewSql = mediaPreview is null ? "" : """
             , preview_saved AS (
                 INSERT INTO tool_media_previews (tool_execution_id, media_type, content, sha256)
