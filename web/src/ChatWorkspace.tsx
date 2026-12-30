@@ -33,6 +33,7 @@ import { decodeReasoningContentRow, mergeReasoningMessages, reasoningContentPath
 import { decodeToolOutputRow, toolOutputPath, type ToolOutput } from './toolOutput.ts'
 import { CompactionSnapshotProtocolError, compareCompactions, latestFailedCompaction as findLatestFailedCompaction, loadSuccessfulCompaction, loadRecentCompactions, mergeHistoricalCompactions, reconcileCompactionSnapshot } from './compactionHistory.ts'
 import { decodeExecJobsScheduling } from './execJobScheduling.ts'
+import { BackgroundCommandContext, withMovedCommandJobs, type BackgroundCommandActions } from './backgroundCommand.ts'
 import { createExecJobActions, execJobNoticeForSelection, type ExecJobAction, type ExecJobNotice } from './execJobActions.ts'
 import { stagedAttachmentRetirementConfirmed } from './attachmentRetirement.ts'
 import { confirmedAttachmentPublicationId, decodeUploadedAttachment, decodeUploadInventory, MAX_UPLOAD_FILES, uploadDefiniteRefusal,
@@ -1425,7 +1426,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       setMessages((current) => mergeOrdered(current, held.messages))
       setReasoningMessages((current) => mergeReasoningMessages(current, held.reasoningMessages))
       setRuns((current) => reconcileRuns(current, held.runs))
-      setToolExecutions((current) => reconcileToolExecutions(current, held.toolExecutions))
+      setToolExecutions((current) => withMovedCommandJobs(reconcileToolExecutions(current, held.toolExecutions), snapshot.execJobs))
       if (membershipAuthoritative) compactionSnapshotRef.current = { items: snapshot.compactions, complete: compactionsComplete }
       setCompactions(nextCompactions)
       setMaintenanceFailures(snapshot.maintenanceFailures ?? [])
@@ -3701,6 +3702,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const stableCompactConversation = useStableCallback(compactConversation)
   const stableCancelExecJob = useStableCallback((job: ExecJob) => { void cancelExecJob(job) })
   const stableSettleExecJob = useStableCallback((job: ExecJob) => { void settleExecJob(job) })
+  const stableCancelMovedCommand = useStableCallback((id: string) => { void cancelExecJob({ id }) })
+  const backgroundCommands = useMemo((): BackgroundCommandActions | null => selectedConversationId === null ? null : {
+    conversationId: selectedConversationId, cancel: stableCancelMovedCommand, cancellingJobId: cancellingExecJobId,
+    notice: execJobNotice?.conversationId === selectedConversationId ? execJobNotice : null,
+  }, [cancellingExecJobId, execJobNotice, selectedConversationId, stableCancelMovedCommand])
   const toggleExecJobs = useStableCallback(() => setExecJobsOpen((open) => !open))
   // Nothing to summarize or clear while history is unknown or the conversation is empty.
   const conversationContextEmpty = loadingMessages || (messages.length === 0 && reasoningMessages.length === 0
@@ -4171,7 +4177,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         {shownSubagent ? <SubagentTranscript active={active} assistantName={conversationAgentName} back={showMain}
           coding={selectedCoding !== null} conversationId={shownSubagent.conversationId} details={shownSubagent}
           expandReasoningBlocks={expandReasoningBlocks} expandTools={expandTools} key={shownSubagent.conversationId} showInjections={showInjections} />
-        : <AnswerClock value={serverClockOffset}><McpLiveContext.Provider value={mcpLive}><div
+        : <AnswerClock value={serverClockOffset}><McpLiveContext.Provider value={mcpLive}><BackgroundCommandContext.Provider value={backgroundCommands}><div
           className="messages"
           ref={chatHistory.scrollerRef}
         >
@@ -4251,7 +4257,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           </div>
         </div>
         <JumpToLatest following={chatHistory.following} jump={chatHistory.jumpToLatest} />
-        </McpLiveContext.Provider></AnswerClock>}
+        </BackgroundCommandContext.Provider></McpLiveContext.Provider></AnswerClock>}
         {!shownSubagent && <>
         {selectedConversation && !currentExecutionScopes && !currentExecutionScopeRead?.error && <p className="conversation-context-loading" id="conversation-context-status" role="status">Loading conversation contexts…</p>}
         {selectedConversation && currentExecutionScopeRead?.error && <p id="conversation-context-status" role="status">
