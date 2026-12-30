@@ -190,6 +190,19 @@ public sealed class DeviceActionPolicyTests
     [InlineData("printf x > ~/.config/autostart/a.desktop", "protected")]
     [InlineData("echo 'exec-once = x' >> ~/.config/hypr/hyprland.conf", "protected")]
     [InlineData("echo 'exec x' >> ~/.config/sway/config", "protected")]
+    // The other places these files have: Sway reads i3's, a settings folder can be a link into dotfiles, and XDG_CONFIG_HOME
+    // can name it.
+    [InlineData("echo 'exec x' >> ~/.sway/config", "protected")]
+    [InlineData("echo 'exec x' >> ~/.config/i3/config", "protected")]
+    [InlineData("echo x >> ~/dotfiles/hypr/hyprland.lua", "protected")]
+    [InlineData("echo x >> \"${XDG_CONFIG_HOME:-$HOME/.config}/hypr/startup.lua\"", "protected")]
+    [InlineData("echo x > $XDG_CONFIG_HOME/autostart/a.desktop", "protected")]
+    [InlineData("cp x.service \"${XDG_CONFIG_HOME}\"/systemd/user/", "protected")]
+    [InlineData("echo x > \"${XDG_DATA_HOME:-$HOME/.local/share}/harness-companion/state/config.json\"", "protected")]
+    [InlineData("echo x > \"${XDG_CONFIG_HOME:-$HOME/.config}/app/settings.json\"", "")]
+    [InlineData("echo x > ~/Harness/sway/config.md", "")]
+    // What the variable holds is not known, so it frees no delete.
+    [InlineData("rm -rf \"$XDG_CONFIG_HOME/app\"", "delete")]
     [InlineData("printf x > ~/.config/systemd/user/a.service", "protected")]
     [InlineData("echo x > ~/.gitconfig", "protected")]
     [InlineData("echo x > ~/.npmrc", "protected")]

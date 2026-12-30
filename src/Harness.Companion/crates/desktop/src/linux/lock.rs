@@ -57,6 +57,8 @@ impl Source {
 
 #[derive(Default)]
 struct Sources {
+    /// The desktop has its own lock screen, and says when it shows it.
+    desktop_locks: bool,
     screensaver: Source,
     logind: Source,
     compositor: Source,
@@ -69,7 +71,7 @@ pub(crate) struct LockWatch(Option<Arc<Sources>>);
 
 impl LockWatch {
     pub fn start() -> Self {
-        let sources = Arc::new(Sources::default());
+        let sources = Arc::new(Sources { desktop_locks: has_own_lock_screen(), ..Sources::default() });
         let (known, wait_known) = mpsc::channel();
         let (watched, first) = (sources.clone(), known.clone());
         let services = std::thread::Builder::new().name("session-lock-watch".into()).spawn(move || {
@@ -95,7 +97,7 @@ impl LockWatch {
 
     fn state(&self, programs_valid: Duration) -> LockState {
         let Some(sources) = &self.0 else { return LockState::Unlocked };
-        settle([sources.screensaver.get(), sources.logind.get()], sources.compositor.get(), || sources.lock_program_runs(programs_valid))
+        settle([sources.screensaver.get(), sources.logind.get()], sources.desktop_locks, sources.compositor.get(), || sources.lock_program_runs(programs_valid))
     }
 
     /// For showing.
@@ -114,12 +116,17 @@ impl LockWatch {
     }
 }
 
+fn has_own_lock_screen() -> bool {
+    super::desktop_is("KDE") || super::desktop_is("GNOME")
+}
+
 /// One that knows of a lock is enough. A desktop that locks by itself settles it with its own "unlocked". Elsewhere a
 /// program locks, and it has the keyboard some milliseconds before the compositor's signal is here, so the running
-/// program counts even while the compositor still says "unlocked".
-fn settle(desktop: [LockState; 2], compositor: LockState, lock_program_runs: impl FnOnce() -> bool) -> LockState {
+/// program counts whatever the others say. That includes the screen saver interface: hypridle answers it for others, and
+/// knows of Hyprland's locks only, so on Sway it says "unlocked" behind a lock screen.
+fn settle(desktop: [LockState; 2], desktop_locks: bool, compositor: LockState, lock_program_runs: impl FnOnce() -> bool) -> LockState {
     let states = [desktop[0], desktop[1], compositor];
-    if states.contains(&LockState::Locked) || (!desktop.contains(&LockState::Unlocked) && lock_program_runs()) {
+    if states.contains(&LockState::Locked) || (!(desktop_locks && desktop.contains(&LockState::Unlocked)) && lock_program_runs()) {
         LockState::Locked
     } else if states.contains(&LockState::Unlocked) {
         LockState::Unlocked
@@ -190,7 +197,7 @@ async fn follow_logind(source: &Source, known: &mpsc::Sender<()>) -> zbus::Resul
     let path: zbus::wire::OwnedObjectPath = manager.call("GetSession", &(id,)).await?;
     let session = zbus::Proxy::new(&connection, SERVICE, path, SESSION).await?;
     // The hint starts as "not locked" everywhere, so that answer counts only where something keeps it.
-    let mut kept = super::desktop_is("KDE") || super::desktop_is("GNOME");
+    let mut kept = has_own_lock_screen();
     let mut answer = |locked: bool| {
         kept |= locked;
         source.set(if kept { LockState::from_answer(locked) } else { LockState::Unknown });
@@ -202,6 +209,20 @@ async fn follow_logind(source: &Source, known: &mpsc::Sender<()>) -> zbus::Resul
         answer(change.get().await?);
     }
     Ok(())
+}
+
+#[cfg(test)]
+impl LockWatch {
+    /// One that says what a test tells it.
+    pub fn told(locked: bool) -> Self {
+        let watch = Self(Some(Arc::new(Sources { desktop_locks: true, ..Sources::default() })));
+        watch.tell(locked);
+        watch
+    }
+
+    pub fn tell(&self, locked: bool) {
+        self.0.as_ref().expect("it has sources").screensaver.set(LockState::from_answer(locked));
+    }
 }
 
 #[cfg(test)]
@@ -221,10 +242,14 @@ mod tests {
             ([Unlocked, Unknown], Locked, false, Locked),
             ([Unknown, Unknown], Unknown, true, Locked),
             ([Unknown, Unknown], Unlocked, true, Locked),
+            // hypridle on Sway, and on Hyprland before its signal is here.
+            ([Unlocked, Unknown], Unknown, true, Locked),
+            ([Unlocked, Unlocked], Unlocked, true, Locked),
         ] {
-            assert_eq!(settle(desktop, compositor, || program_runs), expected, "{desktop:?}, {compositor:?}, {program_runs}");
+            assert_eq!(settle(desktop, false, compositor, || program_runs), expected, "{desktop:?}, {compositor:?}, {program_runs}");
         }
-        assert_eq!(settle([Unlocked, Unknown], Unknown, || panic!("a desktop that answers needs no look at the programs")), Unlocked);
+        assert_eq!(settle([Unlocked, Unknown], true, Unknown, || panic!("a desktop that answers needs no look at the programs")), Unlocked);
+        assert_eq!(settle([Unknown, Unknown], true, Unknown, || true), Locked, "one that does not answer needs it");
         assert_eq!(LockWatch::default().state(PROGRAMS_VALID), Unlocked, "a display that is not watched");
         assert_eq!(Source::default().get(), Unknown);
     }

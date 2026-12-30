@@ -61,7 +61,12 @@ impl WaylandInput {
         Self { shared, gnome, typing_interval: Duration::from_secs_f64(1.0 / f64::from(rate.max(1))), held_keys: Vec::new(), held_buttons: Vec::new() }
     }
 
+    /// Asks about a lock before every event, not once per text: KDE keeps the session while its screen is locked, and the
+    /// rest of a text would go into the password field. Letting go is always allowed.
     fn send(&self, op: InputOp) -> Result<(), DesktopError> {
+        if !matches!(op, InputOp::Key { down: false, .. } | InputOp::KeyCode { down: false, .. } | InputOp::Button { down: false, .. }) {
+            self.shared.refuse_while_locked()?;
+        }
         let (reply, receive) = channel();
         self.shared.commands.try_send(Command::Input(op, reply)).map_err(failed)?;
         receive.recv_timeout(REPLY_TIMEOUT).map_err(failed)?.map_err(failed)
@@ -248,6 +253,43 @@ mod tests {
         drop(input);
         drop(shared);
         assert_eq!(portal.join().unwrap(), [(CTRL_L, true), (CTRL_L, false), (0x77, true), (0x77, false), (CTRL_L, true), (CTRL_L, false)]);
+    }
+
+    /// KDE keeps the session behind its lock screen.
+    #[test]
+    fn a_lock_in_the_middle_of_a_text_stops_the_rest_and_lets_go_of_what_is_held() {
+        let (commands, receiver) = async_channel::unbounded();
+        let lock = LockWatch::told(false);
+        let shared = Arc::new(Shared::new(commands, Default::default(), SessionKind::InputOnly, lock.clone()));
+        shared.state.lock().unwrap().status = Status::Granted(Vec::new());
+        let portal = std::thread::spawn(move || {
+            let mut sent = Vec::new();
+            while let Ok(Command::Input(op, reply)) = receiver.recv_blocking() {
+                sent.push(match op {
+                    InputOp::Key { keysym, down } => (keysym, down),
+                    InputOp::Button { code, down } => (code, down),
+                    _ => panic!("neither a key nor a button"),
+                });
+                // The person locks the screen while "b" is down.
+                if sent.last() == Some(&(0x62, true)) {
+                    lock.tell(true);
+                }
+                let _ = reply.send(Ok(()));
+            }
+            sent
+        });
+        let mut input = WaylandInput::new(shared.clone(), 10_000);
+        input.key("SHIFT", true).unwrap();
+        input.button(Button::Left, true).unwrap();
+        let error = input.type_text("abc").unwrap_err().to_string();
+        assert!(error.starts_with(errors::NO_INTERACTIVE_DESKTOP), "{error}");
+        drop(input);
+        drop(shared);
+        const SHIFT_L: i32 = 0xffe1;
+        assert_eq!(
+            portal.join().unwrap(),
+            [(SHIFT_L, true), (BTN_LEFT, true), (SHIFT_L, false), (0x61, true), (0x61, false), (0x62, true), (0x62, false), (SHIFT_L, false), (BTN_LEFT, false)]
+        );
     }
 
     /// GNOME ends the session when the screen is locked. Only that is taken up again, and only with a remembered grant.

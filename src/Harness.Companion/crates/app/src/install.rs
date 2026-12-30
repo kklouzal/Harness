@@ -562,10 +562,12 @@ async fn attempt_remote_revocation(store: &ConfigStore, keys: &dyn KeyStore) {
     let _ = tokio::time::timeout(Duration::from_secs(5), call).await;
 }
 
-/// Everything under the install root and app data. The running launcher is the last to go.
+/// Everything under the install root and app data, and the desktop's remembered permission to share the screen: the next
+/// companion here must ask for its own. The running launcher is the last to go.
 #[cfg(unix)]
 fn remove_install_tree(paths: &Paths) -> Result<(), Failure> {
-    for dir in [&paths.install_root, &paths.data, &paths.runtime] {
+    let permissions = harness_companion_desktop::linux::wayland::permissions_dir();
+    for dir in permissions.iter().chain([&paths.install_root, &paths.data, &paths.runtime]) {
         match std::fs::remove_dir_all(dir) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
