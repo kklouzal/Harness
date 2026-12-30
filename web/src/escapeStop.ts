@@ -57,13 +57,17 @@ export const panelOpen = () => openAny(panels)
 /** What Escape closes or leaves, wherever the focus is: search results as well, which lie beside the conversation. */
 const somethingOpen = () => openAny(`${panels}, .conversation-search [role="group"]`)
 
+/** A closed select. It keeps the focus after a choice made with the mouse, although the person is done with it. A browser that
+ * cannot tell whether its list is open counts it as open. */
+export const isClosedList = (element: Element): boolean => element.localName === 'select' && CSS.supports('selector(:open)') && !element.matches(':open')
+
 function focusedPlace(): EscapePress['focus'] {
   const focused = document.activeElement
   if (!focused) return 'page'
   if (focused.closest('.xterm')) return 'terminal'
   if (focused.id === 'message') return 'message'
-  // A checkbox keeps the focus after a click, but Escape means nothing to it.
-  return focused.matches('input:not([type="checkbox"], [type="radio"]), textarea, select, [contenteditable]:not([contenteditable="false"])') ? 'field' : 'page'
+  // A checkbox and a closed list keep the focus after a click, but Escape means nothing to them.
+  return !isClosedList(focused) && focused.matches('input:not([type="checkbox"], [type="radio"]), textarea, select, [contenteditable]:not([contenteditable="false"])') ? 'field' : 'page'
 }
 
 /**
