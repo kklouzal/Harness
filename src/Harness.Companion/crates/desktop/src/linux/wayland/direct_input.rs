@@ -35,7 +35,7 @@ impl DirectInput {
         result.and(held_again)
     }
 
-    fn type_characters(&self, text: &[char]) -> Result<(), DesktopError> {
+    fn type_characters(&self, text: &[char], typed: &mut bool) -> Result<(), DesktopError> {
         let mut next = Instant::now();
         for piece in text.chunks(PIECE) {
             while let Some(pause) = self.with(|control| control.prepare(piece))? {
@@ -43,6 +43,7 @@ impl DirectInput {
             }
             for &character in piece {
                 self.with(|control| control.character(character))?;
+                *typed = true;
                 next += self.typing_interval;
                 std::thread::sleep(next.saturating_duration_since(Instant::now()));
             }
@@ -79,7 +80,9 @@ impl Input for DirectInput {
         if let Some(character) = text.iter().find(|character| keysym_of_char(**character).is_none()) {
             return Err(keys::untypable(*character));
         }
-        self.with_modifiers_released(|input| input.type_characters(&text))
+        let mut typed = false;
+        let result = self.with_modifiers_released(|input| input.type_characters(&text, &mut typed));
+        result.map_err(|error| if typed { ended_halfway(error) } else { error })
     }
 
     fn paste_text(&mut self, text: &str) -> Result<Option<String>, DesktopError> {
@@ -87,11 +90,24 @@ impl Input for DirectInput {
             return Err(DesktopError::Failed { code: errors::CAPABILITY_MISSING, message: "this desktop gives no access to its clipboard; use typed text".into() });
         }
         clipboard::paste(&DirectClipboard(&self.shared), text, || {
-            self.with_modifiers_released(|input| {
-                let (control, v) = (keys::lookup("CTRL")?.evdev, keys::lookup("V")?.evdev);
-                [(control, true), (v, true), (v, false), (control, false)].into_iter().try_for_each(|(code, down)| input.with(|control| control.key(code, down)))
-            })
+            let (control, v) = (keys::lookup("CTRL")?.evdev, keys::lookup("V")?.evdev);
+            let mut pressed = false;
+            let result = self.with_modifiers_released(|input| {
+                input.with(|direct| [(control, true), (v, true), (v, false), (control, false)].into_iter().try_for_each(|(code, down)| direct.key(code, down)))?;
+                pressed = true;
+                Ok(())
+            });
+            result.map_err(|error| if pressed { ended_halfway(error) } else { error })
         })
+    }
+}
+
+/// `CAPABILITY_MISSING` tells the agent that nothing was sent. When the switch goes off or the sharing ends in the
+/// middle, something was, and this code says so.
+fn ended_halfway(error: DesktopError) -> DesktopError {
+    match error {
+        DesktopError::Failed { code: errors::CAPABILITY_MISSING, message } => DesktopError::Failed { code: errors::PERMISSION_REQUIRED, message },
+        other => other,
     }
 }
 

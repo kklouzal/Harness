@@ -217,19 +217,24 @@ impl DirectControl {
     }
 
     pub fn scroll_clicks(&mut self, dx: i32, dy: i32) -> Result<(), DesktopError> {
-        self.scroll(dx, dy, AxisSource::Wheel, |pointer, axis, clicks| pointer.axis_discrete(now(), axis, f64::from(clicks) * WHEEL_CLICK, clicks))
+        for (axis, clicks) in [(Axis::VerticalScroll, dy), (Axis::HorizontalScroll, dx)] {
+            let one = clicks.signum();
+            // Each click is an event of its own, as from a real wheel: Hyprland takes several in one event for one click.
+            for _ in 0..clicks.unsigned_abs() {
+                self.pointer.axis_discrete(now(), axis, f64::from(one) * WHEEL_CLICK, one);
+                self.pointer.axis_source(AxisSource::Wheel);
+                self.pointer.frame();
+            }
+        }
+        self.flush()
     }
 
     pub fn scroll_pixels(&mut self, dx: i32, dy: i32) -> Result<(), DesktopError> {
-        self.scroll(dx, dy, AxisSource::Continuous, |pointer, axis, pixels| pointer.axis(now(), axis, f64::from(pixels)))
-    }
-
-    fn scroll(&mut self, dx: i32, dy: i32, source: AxisSource, event: impl Fn(&ZwlrVirtualPointerV1, Axis, i32)) -> Result<(), DesktopError> {
-        for (axis, amount) in [(Axis::VerticalScroll, dy), (Axis::HorizontalScroll, dx)] {
-            if amount != 0 {
-                event(&self.pointer, axis, amount);
+        for (axis, pixels) in [(Axis::VerticalScroll, dy), (Axis::HorizontalScroll, dx)] {
+            if pixels != 0 {
+                self.pointer.axis(now(), axis, f64::from(pixels));
                 // Compositors keep the source with the axis named last.
-                self.pointer.axis_source(source);
+                self.pointer.axis_source(AxisSource::Continuous);
             }
         }
         self.pointer.frame();
