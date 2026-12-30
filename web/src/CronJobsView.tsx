@@ -1177,7 +1177,7 @@ export function CronJobsView({
                 <p className="muted cron-delivery">{cronDestinationText(selectedJob)}</p>
                 {selectedJob.lastRun && cronDeliveryText(selectedJob.lastRun, cronJobDelivers(selectedJob)) && <p className="muted cron-delivery">{cronDeliveryText(selectedJob.lastRun, cronJobDelivers(selectedJob))}</p>}
               </section>}
-              <section aria-labelledby="cron-prompt-title" className={workspaceClasses.surface}>
+              <section aria-labelledby="cron-prompt-title" className={`${workspaceClasses.surface} editor-prompt`}>
                 <WorkspaceSurfaceHeader description="Sent as a user turn in this job’s private execution history." meta={`${prompt.length.toLocaleString()} / 20,000`} title="Prompt" titleId="cron-prompt-title" />
                 <label className="visually-hidden" htmlFor="cron-prompt">Scheduled prompt</label>
                 <textarea aria-describedby={shownPromptError ? 'cron-prompt-error' : undefined} aria-invalid={Boolean(shownPromptError)} id="cron-prompt" maxLength={20_000} required rows={10} value={prompt} onChange={(event) => { setPrompt(event.target.value); setPromptEdited(true); setError(null) }} />
