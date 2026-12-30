@@ -425,7 +425,7 @@ internal static partial class MemoryCuratorChangeReview
         return text.ToString();
     }
 
-    private static bool Reported(string text) =>
+    internal static bool Reported(string text) =>
         new[] { "unverified", "reported", "according to", "claimed", "claims", "notice said", "not verified" }
             .Any(word => text.Contains(word, StringComparison.OrdinalIgnoreCase));
 

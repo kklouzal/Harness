@@ -53,9 +53,14 @@ public sealed class SchemaVersionSixtyFivePostgreSqlTests
         await ExecuteAsync(cs, SchemaSixtyFourRestore.Sql);
         await ExecuteAsync(cs, SchemaSixtyFourRestore.Sql);
         Assert.Equal(64, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
+        // A writer that has the agent's editorial lock and waits for the table, which the migration holds, must not stop it.
+        await using var writer = new NpgsqlConnection(cs);
+        await writer.OpenAsync(token);
+        await using var writing = await writer.BeginTransactionAsync(token);
+        await MemoryWikiEditorial.AcquireAsync(writer, writing, owner, agent, token);
         for (var pass = 0; pass < 2; pass++)
         {
-            await DatabaseInitializer.MigrateAsync(configuration, token);
+            await DatabaseInitializer.MigrateAsync(configuration, token).WaitAsync(TimeSpan.FromMinutes(2), token);
             Assert.Equal(DatabaseInitializer.SchemaVersion, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
             Assert.Equal(freshCatalog, await CatalogAsync(cs));
         }
@@ -100,5 +105,57 @@ public sealed class SchemaVersionSixtyFivePostgreSqlTests
         await ExecuteAsync(cs, "DELETE FROM memory_consolidation_page_state;");
         Assert.Equal(2, await store.RefreshConsolidationIndexAsync(run, token));
         Assert.Equal(carried, await Derived());
+    }
+
+    [PostgreSqlFact]
+    public async Task AReportStaysMarkedAndAPageBeingReviewedIsReviewedAgain()
+    {
+        var token = TestContext.Current.CancellationToken;
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        var cs = schema.ConnectionString;
+        var configuration = PostgresTestSupport.Configuration(cs, $"schema65-{Guid.NewGuid():N}", "Page wording");
+        var owner = (await TestDatabase.InitializeAsync(configuration, token)).Id;
+        var agent = Guid.NewGuid();
+        await ExecuteAsync(cs, "INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Nova','Nova')", ("agent", agent), ("owner", owner));
+        var wiki = new MemoryWikiStore(cs);
+        const string opener = "- According to a direct dream nomination (2026-12-12; unverified report), the user is a chess fan.";
+        // Two blocks a report wrote (the first is marked nowhere else), one the user stated.
+        var reported = await wiki.UpsertAsync(owner, agent, "user/profile", "Profile", $"{opener}\n- Likes tea.\n{opener}", token);
+        var reviewed = await wiki.UpsertAsync(owner, agent, "user/games", "Games", $"# Games\n\n{opener}", token);
+        var at = new DateTime(2026, 12, 12, 0, 0, 0, DateTimeKind.Utc);
+        MemoryWikiProvenance.BlockSource Source(string origin) => new(origin, Guid.NewGuid(), null, null, at);
+        MemoryWikiProvenance.BlockSource[] sources = [Source(MemoryWikiProvenance.Reported), Source(MemoryWikiProvenance.Reported), Source(MemoryWikiProvenance.Direct)];
+        await ExecuteAsync(cs, "UPDATE agent_memory_wiki_pages SET block_provenance=@provenance::jsonb WHERE id=@page", ("page", reported.Id),
+            ("provenance", MemoryWikiProvenance.Serialize(MemoryWikiProvenance.Carry(MemoryWikiProvenance.Pairs(reported.Markdown, sources), reported.Markdown, sources[0]))));
+        // The other page has unusable provenance, and its review stopped inside its text.
+        await ExecuteAsync(cs, "UPDATE agent_memory_wiki_pages SET block_provenance='{\"v\":\"x\"}'::jsonb WHERE id=@page", ("page", reviewed.Id));
+        var store = new MemoryMaintenanceStore(cs, MaintenanceTestClock.Shared);
+        await store.EnsureDueRunsAsync(token);
+        var run = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(await store.ClaimAsync(token));
+        Assert.Equal(2, await store.RefreshConsolidationIndexAsync(run, token));
+        await ExecuteAsync(cs, """
+            UPDATE memory_consolidation_page_state SET chunk_offset=5, chunk_keep_page_id=@keep, chunk_keep_revision=1, chunk_snapshot_revision=indexed_revision
+            WHERE page_id=@page
+            """, ("page", reviewed.Id), ("keep", reported.Id));
+
+        await ExecuteAsync(cs, SchemaSixtyFourRestore.Sql);
+        await DatabaseInitializer.MigrateAsync(configuration, token);
+
+        Assert.Equal("- The user is a chess fan. (unverified report)\n- Likes tea.\n- The user is a chess fan.",
+            (await wiki.GetByIdAsync(owner, agent, reported.Id, token))!.Markdown);
+        Assert.Equal("# Games\n\n- The user is a chess fan.", (await wiki.GetByIdAsync(owner, agent, reviewed.Id, token))!.Markdown);
+        await using (var connection = new NpgsqlConnection(cs))
+        {
+            await connection.OpenAsync(token);
+            await using var transaction = await connection.BeginTransactionAsync(token);
+            var provenance = (await MemoryWikiProvenance.LoadAsync(connection, transaction, owner, agent, [reported.Id], token))[reported.Id];
+            Assert.Equal(sources.Select(source => source.Request), provenance.Blocks.Select(block => block.Request));
+        }
+        await ExecuteAsync(cs, "DELETE FROM memory_maintenance_runs; UPDATE agent_memory_wiki_state SET last_consolidated_revision=0;");
+        await store.EnsureDueRunsAsync(token);
+        run = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(await store.ClaimAsync(token));
+        Assert.Equal(1, await store.RefreshConsolidationIndexAsync(run, token));
+        Assert.Equal(0, await ScalarAsync<int>(cs, "SELECT chunk_offset FROM memory_consolidation_page_state WHERE page_id=@page", ("page", reviewed.Id)));
     }
 }

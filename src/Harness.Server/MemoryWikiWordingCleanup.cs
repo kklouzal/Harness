@@ -1,3 +1,4 @@
+using System.Text;
 using Npgsql;
 
 internal static partial class MemoryWikiWording
@@ -6,6 +7,8 @@ internal static partial class MemoryWikiWording
     /// The one-time cleanup of the pages stored before schema 65, in the migration's transaction. Each page keeps its blocks'
     /// provenance, its earlier version in the page history (restorable) and its consolidation state: the same knowledge in other
     /// words needs no new model review. Only its changed search passages are embedded again.
+    /// It takes no editorial lock (MemoryWikiEditorial.AcquireAsync): the migration already holds the pages table exclusively, so
+    /// no page changes, and a writer that has the lock and waits for the table would deadlock with it.
     /// </summary>
     internal static async Task CleanStoredPagesAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken token)
     {
@@ -16,11 +19,10 @@ internal static partial class MemoryWikiWording
             while (await reader.ReadAsync(token)) scopes.Add((reader.GetGuid(0), reader.GetGuid(1)));
         foreach (var (owner, agent) in scopes)
         {
-            await MemoryWikiEditorial.AcquireAsync(connection, transaction, owner, agent, token);
             var pages = new List<(Guid Id, long Revision, Page Page)>();
             await using (var command = new NpgsqlCommand("""
                 SELECT id, revision, markdown FROM agent_memory_wiki_pages WHERE owner_user_id=@owner AND agent_id=@agent
-                ORDER BY id FOR UPDATE;
+                ORDER BY id;
                 """, connection, transaction))
             {
                 command.Parameters.AddWithValue("owner", owner);
@@ -35,7 +37,9 @@ internal static partial class MemoryWikiWording
             foreach (var (id, revision, page) in pages)
             {
                 var sources = page.Kept.Select(index => provenance[id].Blocks[index]).ToArray();
-                var stored = MemoryWikiProvenance.Carry(MemoryWikiProvenance.Pairs(page.Markdown, sources), page.Markdown, sources[0]);
+                var markdown = Marked(provenance[id].Markdown, page, sources);
+                if (Encoding.UTF8.GetByteCount(markdown) > MemoryWikiValidation.MaxMarkdownBytes) continue;
+                var stored = MemoryWikiProvenance.Carry(MemoryWikiProvenance.Pairs(markdown, sources), markdown, sources[0]);
                 // The smallest step of updated_at: a page being curated now is seen as changed, while its date stays its content's.
                 await using var write = new NpgsqlCommand("""
                     WITH written AS (
@@ -61,10 +65,24 @@ internal static partial class MemoryWikiWording
                     """, connection, transaction);
                 write.Parameters.AddWithValue("id", id);
                 write.Parameters.AddWithValue("revision", revision);
-                write.Parameters.AddWithValue("markdown", page.Markdown);
+                write.Parameters.AddWithValue("markdown", markdown);
                 write.Parameters.AddWithValue("provenance", MemoryWikiProvenance.Serialize(stored));
                 await write.ExecuteNonQueryAsync(token);
             }
         }
+    }
+
+    // A reported block that said so in its own words was stored without "(unverified report)" (QualifyReported). Where the cleanup
+    // took those words out, the block gets the marker, so it does not become a plain fact.
+    private static string Marked(string original, Page page, IReadOnlyList<MemoryWikiProvenance.BlockSource> sources)
+    {
+        var before = MemoryWikiBlocks.Parse(original);
+        var units = MemoryWikiBlocks.Parse(page.Markdown);
+        var marked = new Dictionary<int, string>();
+        for (var index = 0; index < units.Count; index++)
+            if (sources[index].Origin == MemoryWikiProvenance.Reported && MemoryCuratorChangeReview.Reported(before[page.Kept[index]].Text)
+                && MemoryCuratorChangeReview.Qualify(units[index].Text) is var text && text != units[index].Text)
+                marked[index] = text;
+        return marked.Count == 0 ? page.Markdown : MemoryCuratorChangeReview.Apply(page.Markdown, units, marked, new Dictionary<int, List<string>>());
     }
 }

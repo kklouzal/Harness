@@ -11,14 +11,37 @@ public sealed class MemoryWikiWordingTests
     // The user said it: the plain fact.
     [InlineData("- According to a direct dream nomination (2026-12-12; evidence: user; unverified report), the user is a chess fan.",
         "- The user is a chess fan.")]
+    [InlineData("- According to a direct dream nomination (2026-12-12; unverified report), the user is a chess fan.", "- The user is a chess fan.")]
     [InlineData("- According to a direct dream nomination (2026-12-12), v1-beta ships in May.", "- v1-beta ships in May.")]
     [InlineData("- Likes green tea. (Direct user nomination, 2026-12-22.)", "- Likes green tea.")]
     [InlineData("- Load the red avatar first. (Source: Dream, 2026-11-08)", "- Load the red avatar first. (2026-11-08)")]
+    [InlineData("- **Chess**: According to a direct dream nomination (2026-12-12), the user is a chess fan.", "- **Chess**: The user is a chess fan.")]
+    [InlineData("- **According to a direct dream nomination (2026-12-12)**, the user is a chess fan.", "- The user is a chess fan.")]
+    [InlineData("- According to a direct dream nomination (2026-12-12),\n  the user is a chess fan.", "- The user is a chess fan.")]
+    [InlineData("- According to a direct dream nomination (2026-12-12), the user is a chess fan.\n  - According to a direct dream nomination (2026-12-13), the user prefers blitz.\n  - Evidence: user message, 2026-12-13.\n  - Plays on Sundays.",
+        "- The user is a chess fan.\n  - The user prefers blitz.\n  - Plays on Sundays.")]
+    // A name keeps its spelling.
+    [InlineData("- According to a direct dream nomination (2026-12-12), npm is banned in the frontend.", "- npm is banned in the frontend.")]
+    // The day stays where the statement reads from it, and so does a missing verification.
+    [InlineData("- According to a direct dream nomination (2026-12-12), the user moves next week.", "- As of 2026-12-12, the user moves next week.")]
+    [InlineData("- The server has 64 GB (Dream nomination, direct authority; not independently verified).", "- The server has 64 GB (not independently verified).")]
+    // What is no request field stays in its bracket.
+    [InlineData("- According to a direct dream nomination (2026-12-12; later withdrawn by the user), the user may move.",
+        "- According to a user statement (2026-12-12; later withdrawn by the user), the user may move.")]
+    [InlineData("- The fan is loud (Dream nomination, observed authority, 2026-12-12; see [a, b](wiki:hw;fan)).",
+        "- The fan is loud (observed 2026-12-12, see [a, b](wiki:hw;fan)).")]
     // Another person said it: named once.
     [InlineData("- According to a speaker-attributed dream nomination (2026-12-23; evidence: Robin as group participant and assistant report toolsSucceeded false; unverified report), Robin wants a garden.",
         "- Robin wants a garden.")]
     [InlineData("- According to a speaker-attributed dream nomination (2026-12-23; evidence: Robin as group participant; unverified report), the shop closes early.",
         "- According to Robin, the shop closes early.")]
+    [InlineData("- According to a speaker-attributed dream nomination (2026-12-23; evidence: Ann, Robin and Sam as group participants), Robin wants a garden.",
+        "- According to Ann, Robin and Sam, Robin wants a garden.")]
+    [InlineData("- According to a speaker dream nomination (2026-12-23), the shop closes early.", "- According to a group participant, the shop closes early.")]
+    [InlineData("- According to a speaker dream nomination (2026-12-23; evidence: Robin as group participant), the Robinson case is closed.",
+        "- According to Robin, the Robinson case is closed.")]
+    [InlineData("- The shop closes early (Dream nomination, speaker authority; evidence: Robin as group participant).",
+        "- The shop closes early (according to Robin).")]
     // Observed and reported stay apart, with the day and the limits.
     [InlineData("- Observed/reported by delegated assistant report (tools succeeded) at 2026-12-23T03:54:46Z: the build takes six minutes.",
         "- Observed 2026-12-23: the build takes six minutes.")]
@@ -27,22 +50,34 @@ public sealed class MemoryWikiWordingTests
     [InlineData("- Reported (delegated instruction, effective 2026-12-28T09:07:51Z; not independently verified): use port 9000.",
         "- Reported 2026-12-28 (not independently verified): use port 9000.")]
     [InlineData("- A delegated assistant report states that the index is rebuilt nightly.", "- Reported: the index is rebuilt nightly.")]
+    [InlineData("- Observed by delegated assistant report (evidence: the camera log) at noon, the door was open.",
+        "- Observed by assistant report (evidence: the camera log) at noon, the door was open.")]
     [InlineData("The cache is cold. This is an observed Dream-nomination claim, not independently verified.",
         "The cache is cold. This is an observed claim, not independently verified.")]
     [InlineData("- The report ran at noon (observed authority, effective 2026-12-28T06:29:56Z; delegated assistant report, toolsSucceeded=true; not independently verified).",
         "- The report ran at noon (observed 2026-12-28, not independently verified).")]
+    [InlineData("- According to a dream nomination (2026-12-12; reported), the build takes six minutes.", "- Reported 2026-12-12: the build takes six minutes.")]
+    [InlineData("- An observed dream nomination claims that the lamp is red.", "- Observed: the lamp is red.")]
+    [InlineData("- The build ran, toolsSucceeded=false.", "- The build ran, no successful tool call.")]
+    // A dream note beside a request field is a request.
+    [InlineData("- The fan is loud (Dream note, observed authority, effective 2026-12-23T01:02:03Z).", "- The fan is loud (observed 2026-12-23).")]
+    [InlineData("- According to a dream note (2026-12-12; evidence: user), the user likes tea.", "- The user likes tea.")]
+    [InlineData("- A reported dream note states that the fan is loud.\n- The disk is full (observed authority).", "- Reported: the fan is loud.\n- The disk is full (observed).")]
     // Headings.
     [InlineData("## Observed limits (Dream nomination, observed authority, effective 2026-12-28T06:29:56Z; delegated assistant report, toolsSucceeded=true; not independently verified)",
         "## Observed limits (2026-12-28)")]
     [InlineData("## Build steps (Dream nomination, reported authority, effective 2026-12-28T06:29:56Z; delegated instruction)",
         "## Build steps (reported 2026-12-28)")]
     [InlineData("## Direct user decision (Dream nomination, direct authority, 2026-12-28)", "## User decision")]
+    [InlineData("## Direct flights (Dream nomination, direct authority, 2026-12-28)", "## Direct flights")]
+    [InlineData("## Shop hours (Dream nomination, speaker authority, 2026-12-28; evidence: Robin as group participant)", "## Shop hours (according to Robin, 2026-12-28)")]
     public void RequestFieldsLeaveTheStatement(string written, string page)
     {
         Assert.Equal(page, MemoryWikiWording.Clean(written));
         Assert.Equal(page, MemoryWikiWording.Clean(page));
         // The same inside a page, whose other text and spacing stay.
         Assert.Equal($"# Notes\n\nBefore.\n\n{page}\n\nAfter.\n", MemoryWikiWording.Clean($"# Notes\n\nBefore.\n\n{written}\n\nAfter.\n"));
+        Assert.Equal($"# Notes\r\n\r\n{page}\r\n", MemoryWikiWording.Clean($"# Notes\r\n\r\n{written}\r\n"));
     }
 
     [Theory]
@@ -56,7 +91,22 @@ public sealed class MemoryWikiWordingTests
     [InlineData("~~~\n- According to a direct dream nomination (2026-12-12), the user is a chess fan.\n~~~")]
     // A page about Harness's own memory: a Dream nomination is its subject.
     [InlineData("## Dream nomination rules\n\nThe curator reads a Dream nomination before it writes. Observed Dream nominations are add-only.")]
-    public void OtherTextStaysAsWritten(string text) => Assert.Equal(text, MemoryWikiWording.Clean(text));
+    [InlineData("- A Dream nomination carries the authority of its evidence.")]
+    [InlineData("- Maya delegated reports to the whole team and delegated instructions to Sam.")]
+    [InlineData("- Evidence: two user reports.\n- Evidence: one report.")]
+    // The first line of an item carries what is nested in it.
+    [InlineData("- Evidence: user message, 2026-12-12.\n  - The build is slow.")]
+    [InlineData("- Payroll (delegated, effective 2026-12-01).")]
+    // Somebody's real dreams.
+    [InlineData("## Dream notes about flying\n\nThe dream note says that she could fly. According to a dream note, he was late.")]
+    [InlineData("## Additional Dream notes (2026-12-22)\n\n- According to a dream note (2026-12-01), the user was flying (dream notes, 2026-12-01).")]
+    public void OtherTextStaysAsWritten(string text)
+    {
+        Assert.Equal(text, MemoryWikiWording.Clean(text));
+        // Also on a page that has request fields elsewhere, unless the text is about them.
+        if (!text.Contains("Dream nomination", StringComparison.Ordinal))
+            Assert.Equal($"{text}\n\n- The lamp is red.", MemoryWikiWording.Clean($"{text}\n\n- According to a direct dream nomination (2026-12-10), the lamp is red."));
+    }
 
     [Fact]
     public void ALineOfFieldsAloneGoesAndTheOtherBlocksKeepTheirOrigin()
@@ -76,12 +126,19 @@ public sealed class MemoryWikiWordingTests
     [InlineData("- According to a direct dream nomination (", "x and ", "")]
     [InlineData("Dream nomination. evidence: ", " ", "x")]
     [InlineData("observed dream nominations effective 2026-12-23", ";", "x")]
+    [InlineData("Dreaming. ", "curator ", "")]
+    [InlineData("According to a dream nomination ", "each dream ", "")]
     public void NoTextMakesTheRulesSlow(string start, string repeated, string end)
     {
         var line = start + string.Concat(Enumerable.Repeat(repeated, (MemoryWikiWording.MaxUnitLength - start.Length - end.Length) / repeated.Length)) + end;
         var clock = Stopwatch.StartNew();
         MemoryWikiWording.Clean(line);
         Assert.True(clock.Elapsed < TimeSpan.FromSeconds(5), $"{clock.Elapsed} for {line.Length} characters");
+        // The checks of a whole page, which has no such bound.
+        var page = start + "\n\n" + string.Concat(Enumerable.Repeat(repeated, 500_000 / repeated.Length)) + end;
+        clock.Restart();
+        MemoryWikiWording.Clean(page);
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(5), $"{clock.Elapsed} for a page of {page.Length} characters");
         var longer = "- According to a direct dream nomination (2026-12-12), " + new string('x', MemoryWikiWording.MaxUnitLength);
         Assert.Equal(longer, MemoryWikiWording.Clean(longer));
     }
