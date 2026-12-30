@@ -229,7 +229,7 @@ internal sealed class ForegroundCommands(
 
             // The end of its run no longer ends the command, so from here it becomes a job or is ended here.
             dispatch.Fence = fence;
-            jobClaim = new(command.ExecutionId, claim.OwnerUserId, command.AgentId, claim.ConversationId, command.Text, "default", limitSeconds);
+            jobClaim = new(command.ExecutionId, claim.OwnerUserId, command.AgentId, claim.ConversationId, command.Text, "default", limitSeconds, Moved: true);
             try
             {
                 if (running.Request.TryMoveTo(job.Token, ExecRuntimeClient.ReplyBudget(TimeSpan.FromSeconds(limitSeconds)))

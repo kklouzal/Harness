@@ -156,11 +156,51 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal(2, processes.Length);
             Assert.Equal(processes[0], processes[1]);
             Assert.Equal((1L, 1L), (await rig.JobsAsync(), await rig.NoticesAsync()));
+            // The notice is the result: nothing has to be asked for.
+            var notice = (await ScalarAsync<string>(rig.Fixture.ConnectionString, "SELECT content FROM conversation_wakes WHERE source_id=@id AND kind='exec_job'", id))!;
+            Assert.Contains($"Job ID: {id:D}\nStatus: succeeded\n", notice, StringComparison.Ordinal);
+            Assert.Contains("Exit code: 0\n", notice, StringComparison.Ordinal);
+            Assert.Contains($"stdout, complete (11 bytes in {ExecJobStore.JobOutputPath(rig.Fixture.ConversationId, id, "stdout.log")}):\nbeforeafter\n", notice, StringComparison.Ordinal);
+            Assert.DoesNotContain("Use exec_status", notice, StringComparison.Ordinal);
             // What the model was given stays as it was, and a late second click changes nothing.
             Assert.Equal(receipt, await ScalarAsync<string>(rig.Fixture.ConnectionString, "SELECT provider_result_content FROM tool_executions WHERE id=@id", id));
             Assert.Equal(ForegroundCommands.MoveState.Moved, (await rig.MoveAsync(id)).State);
             Assert.Equal((1L, 1L, 1), (await rig.JobsAsync(), await rig.NoticesAsync(), rig.Runtime.Moves));
             await rig.AssertNothingLeftAsync();
+        }
+
+        [PostgreSqlFact]
+        public async Task CommandsThatEndCloseTogetherWakeTheConversationForOneTurn()
+        {
+            await using var rig = await MoveRig.StartAsync();
+            var ids = new List<Guid>();
+            foreach (var word in new[] { "first", "second" })
+            {
+                var (id, outcome) = await rig.RunAsync($"echo $$ >> pid; touch started; while [ ! -e go ]; do sleep 0.02; done; printf {word}-output; exit 4");
+                Assert.Equal(ForegroundCommands.MoveState.Moved, (await rig.MoveAsync(id)).State);
+                await outcome.WaitAsync(MoveDeadline);
+                ids.Add(id);
+            }
+            await ExecuteAsync(rig.Fixture.ConnectionString, "UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@id", rig.Fixture.RunId);
+            rig.Go();
+            foreach (var id in ids) await rig.SettledAsync(id);
+
+            using var signal = new ConversationWakeSignal();
+            var store = new ConversationWakeStore(PostgresTestSupport.Configuration(rig.Fixture.ConnectionString, "unused", "unused"), signal);
+            var later = DateTime.UtcNow.AddSeconds(5);
+            var due = Assert.IsType<ConversationWakeCandidate>(await store.PeekDueAsync(rig.Fixture.UserId, later, CancellationToken.None));
+            Assert.Equal(2, due.Wakes.Count);
+            Task<ConversationWakeQueuedRun?> QueueAsync() =>
+                store.TryQueueDueRunAsync(rig.Fixture.UserId, rig.Fixture.ConversationId, due.ProviderType, due.ChannelOriginEventId, later, CancellationToken.None);
+            var turn = Assert.IsType<ConversationWakeQueuedRun>(await QueueAsync());
+            Assert.Null(await QueueAsync());
+            var input = (await ScalarAsync<string>(rig.Fixture.ConnectionString, "SELECT content FROM messages WHERE run_id=@id AND role='user'", turn.RunId))!;
+            foreach (var (id, word) in ids.Zip(["first", "second"]))
+            {
+                Assert.Contains($"Job ID: {id:D}\nStatus: failed\n", input, StringComparison.Ordinal);
+                Assert.Contains($":\n{word}-output\n", input, StringComparison.Ordinal);
+            }
+            Assert.Equal(2L, await rig.CountAsync("SELECT count(*) FROM conversation_wakes WHERE conversation_id=@id AND kind='exec_job' AND delivered_at IS NOT NULL", rig.Fixture.ConversationId));
         }
 
         [PostgreSqlFact]

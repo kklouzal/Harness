@@ -122,7 +122,8 @@ internal static class SubagentSchema
         ALTER TABLE conversation_wakes DROP CONSTRAINT IF EXISTS conversation_wakes_content_check;
         ALTER TABLE conversation_wakes ADD CONSTRAINT conversation_wakes_content_check CHECK (
             content=btrim(content) AND char_length(content) BETWEEN 1
-                AND CASE kind WHEN 'subagent' THEN 10000 WHEN 'agent_message' THEN {{MaximumWakeCharacters}} ELSE 2000 END);
+                AND CASE kind WHEN 'subagent' THEN 10000 WHEN 'agent_message' THEN {{MaximumWakeCharacters}}
+                    WHEN 'exec_job' THEN {{MovedCommandNotice.MaximumContentCharacters}} ELSE 2000 END);
 
         -- Existing children become depth-1 members of their parent's team (one activation each). Finished ones are retired
         -- by the first sweep; in-flight ones continue and retire once they have reported.

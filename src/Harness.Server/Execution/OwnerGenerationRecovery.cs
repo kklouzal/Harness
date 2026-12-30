@@ -47,7 +47,7 @@ internal sealed class ExecJobRecovery(
     private readonly string _connectionString = ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
 
     private sealed record Interrupted(Guid Id, Guid ConversationId, string Command, string Status, DateTime CompletedAt,
-        int? ExitCode, string? Error, long StdoutBytes, long StderrBytes);
+        int? ExitCode, string? Error, long StdoutBytes, long StderrBytes, bool Moved);
 
     /// <summary>Reads no table, so it needs no owner.</summary>
     internal async Task<DateTime> ReadDatabaseClockAsync(CancellationToken token)
@@ -85,7 +85,7 @@ internal sealed class ExecJobRecovery(
                 error = @error
             WHERE owner_user_id = @owner AND status = 'running' AND device_id IS NULL
               AND id<>ALL(@active) AND {selection.Sql}
-            RETURNING id, conversation_id, command, status, completed_at, exit_code, error, stdout_bytes, stderr_bytes;
+            RETURNING id, conversation_id, command, status, completed_at, exit_code, error, stdout_bytes, stderr_bytes, moved;
             """, connection, transaction))
         {
             AddSelection(command, ownerUserId, selection, excluded);
@@ -94,14 +94,14 @@ internal sealed class ExecJobRecovery(
             while (await reader.ReadAsync(token))
                 interrupted.Add(new(reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3), reader.GetDateTime(4),
                     reader.IsDBNull(5) ? null : reader.GetInt32(5), reader.IsDBNull(6) ? null : reader.GetString(6),
-                    reader.GetInt64(7), reader.GetInt64(8)));
+                    reader.GetInt64(7), reader.GetInt64(8), reader.GetBoolean(9)));
         }
         if (conversationWakeStore is not null)
             foreach (var job in interrupted)
                 await conversationWakeStore.EnqueueExecCompletionAsync(
                     connection, transaction, job.Id, ownerUserId, job.ConversationId,
                     job.Command, job.Status, job.CompletedAt, job.ExitCode, job.Error,
-                    job.StdoutBytes, job.StderrBytes, token);
+                    job.StdoutBytes, job.StderrBytes, token, job.Moved ? new() : null);
         await transaction.CommitAsync(token);
         foreach (var job in interrupted)
         {

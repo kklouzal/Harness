@@ -347,12 +347,13 @@ internal sealed class ConversationWakeStore(
         string? error,
         long stdoutBytes,
         long stderrBytes,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        MovedCommandNotice? moved = null)
     {
         var content = ExecCompletionContent(
-            jobId, command, status, completedAt, exitCode, error,
-            stdoutBytes, stderrBytes);
-        EnsureContent(content);
+            jobId, conversationId, command, status, completedAt, exitCode, error,
+            stdoutBytes, stderrBytes, moved);
+        EnsureContent(content, moved is null ? MaximumContentCharacters : MovedCommandNotice.MaximumContentCharacters);
         await using var insert = new NpgsqlCommand("""
             INSERT INTO conversation_wakes (
                 id, owner_user_id, conversation_id, execution_scope_id, kind, source_id,
@@ -1176,13 +1177,15 @@ internal sealed class ConversationWakeStore(
 
     private static string ExecCompletionContent(
         Guid jobId,
+        Guid conversationId,
         string command,
         string status,
         DateTime completedAt,
         int? exitCode,
         string? error,
         long stdoutBytes,
-        long stderrBytes)
+        long stderrBytes,
+        MovedCommandNotice? moved)
     {
         var compactCommand = string.Join(' ', command.Split(
             (char[]?)null, StringSplitOptions.RemoveEmptyEntries));
@@ -1192,13 +1195,15 @@ internal sealed class ConversationWakeStore(
             : string.Join(' ', error.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
         if (compactError?.Length > 300) compactError = TextBounds.Truncate(compactError, 299) + "…";
         var interrupted = status == "interrupted";
-        return (interrupted ? "[Harness background job interrupted]\n" : "[Harness background job completed]\n") +
+        var heading = (interrupted ? "[Harness background job interrupted]\n" : "[Harness background job completed]\n") +
                $"Job ID: {jobId:D}\n" +
                $"Status: {status}\n" +
                $"Command: {compactCommand}\n" +
                $"{(interrupted ? "Interrupted" : "Completed")} at: {YieldUntilTool.FormatUtc(completedAt)}\n" +
                (exitCode is null ? "" : $"Exit code: {exitCode}\n") +
-               (compactError is null ? "" : $"Error: {compactError}\n") +
+               (compactError is null ? "" : $"Error: {compactError}\n");
+        if (moved is not null) return heading + moved.Describe(conversationId, jobId, status);
+        return heading +
                $"Captured output: stdout {stdoutBytes} bytes; stderr {stderrBytes} bytes\n\n" +
                $"Use exec_status with job_id {jobId:D} only if the output is relevant. " +
                (interrupted
@@ -1206,9 +1211,9 @@ internal sealed class ConversationWakeStore(
                    : "Continue the existing task; do not merely acknowledge this event.");
     }
 
-    private static void EnsureContent(string content)
+    private static void EnsureContent(string content, int maximum = MaximumContentCharacters)
     {
-        if (string.IsNullOrWhiteSpace(content) || content.Length > MaximumContentCharacters)
+        if (string.IsNullOrWhiteSpace(content) || content.Length > maximum)
             throw new InvalidOperationException("Conversation wake content exceeded its durable bound.");
     }
 

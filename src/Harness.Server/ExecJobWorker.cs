@@ -423,12 +423,13 @@ internal sealed class ExecJobWorker(
             }
         }
 
-        if (!outputMeasured && dispatch.Workspace is { } workspace)
+        var moved = claim.Moved ? new MovedCommandNotice() : null;
+        if ((!outputMeasured || claim.Moved) && dispatch.Workspace is { } workspace)
         {
-            stdoutBytes = ExecJobStore.ReadTail(
-                workspace, claim.ConversationId, claim.Id, claim.StdoutPath, "stdout.log").Bytes;
-            stderrBytes = ExecJobStore.ReadTail(
-                workspace, claim.ConversationId, claim.Id, claim.StderrPath, "stderr.log").Bytes;
+            var stdout = ExecJobStore.ReadTail(workspace, claim.ConversationId, claim.Id, claim.StdoutPath, "stdout.log");
+            var stderr = ExecJobStore.ReadTail(workspace, claim.ConversationId, claim.Id, claim.StderrPath, "stderr.log");
+            if (!outputMeasured) (stdoutBytes, stderrBytes) = (stdout.Bytes, stderr.Bytes);
+            if (claim.Moved) moved = new(stdout, stderr);
         }
 
         try
@@ -438,6 +439,7 @@ internal sealed class ExecJobWorker(
                 stderrBytes,
                 outputMeasured,
                 processSettled,
+                moved,
                 CancellationToken.None);
         }
         finally
@@ -512,7 +514,7 @@ internal sealed class ExecJobWorker(
 
     private async Task CompleteAsync(JobClaim claim, string status, int? exitCode, string? error,
         string stdoutPath, string stderrPath, long stdoutBytes, long stderrBytes, bool outputDrained,
-        bool processSettled, CancellationToken token)
+        bool processSettled, MovedCommandNotice? moved, CancellationToken token)
     {
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, claim.OwnerId, token);
         var connection = ownerDb.Connection;
@@ -556,7 +558,7 @@ internal sealed class ExecJobWorker(
                 connection, transaction, completed.Id, completed.OwnerUserId,
                 completed.ConversationId, completed.Command, completed.Status,
                 completed.CompletedAt, completed.ExitCode, completed.Error,
-                completed.StdoutBytes, completed.StderrBytes, token);
+                completed.StdoutBytes, completed.StderrBytes, token, moved);
         }
         await transaction.CommitAsync(token);
         wakeSignal.SignalCompleted(claim.Id);
@@ -579,7 +581,7 @@ internal sealed class ExecJobWorker(
     private static string Bound(string value, int length) => TextBounds.BoundDiagnostic(value, length);
     internal sealed record JobClaim(
         Guid Id, Guid OwnerId, Guid AgentId, Guid ConversationId, string Command,
-        string TimeoutPolicy, int TimeoutSeconds, Guid? VoiceOriginRunId = null)
+        string TimeoutPolicy, int TimeoutSeconds, Guid? VoiceOriginRunId = null, bool Moved = false)
     {
         internal string StdoutPath => ExecJobStore.JobOutputPath(ConversationId, Id, "stdout.log");
         internal string StderrPath => ExecJobStore.JobOutputPath(ConversationId, Id, "stderr.log");
