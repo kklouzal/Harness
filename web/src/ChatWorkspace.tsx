@@ -825,11 +825,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     storage: { report: reportCodingStorage, suspect: suspectCodingStorage },
     treeReadable: codingTreeWait === null,
   })
-  const { reloadUpstream: reloadCodingUpstream } = codingProjects
+  const { readUpstream: readCodingUpstream } = codingProjects
   const codingUpstreamKnown = codingUpstream !== undefined
   useEffect(() => {
-    if (selectedCodingProjectId && !codingUpstreamKnown) reloadCodingUpstream(selectedCodingProjectId)
-  }, [codingUpstreamKnown, reloadCodingUpstream, selectedCodingProjectId])
+    if (selectedCodingProjectId && !codingUpstreamKnown) readCodingUpstream(selectedCodingProjectId)
+  }, [codingUpstreamKnown, readCodingUpstream, selectedCodingProjectId])
   const codingStorageKnown = codingStorage !== null
   useEffect(() => {
     if (selectedCodingProjectId && codingStorageRemote && !codingStorageKnown) void checkStorage(selectedCodingProjectId)

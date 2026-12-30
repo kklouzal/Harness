@@ -1193,6 +1193,8 @@ try {
       assert.equal(await row('Add the coding UI').getByText('Working', { exact: true }).count(), 0)
       await shot('desktop-rail-activity')
     })
+    await check('the list and the open conversation share one read of the project’s GitHub settings', () =>
+      assert.equal(state.requests.filter(r => r.path === `/api/projects/${p1}/upstream`).length, 1))
     await check('a turn starting in the selected conversation shows Working on its row and re-reads the list once', async () => {
       const bar = page.locator('.coding-bar')
       const plan = bar.getByRole('button', { name: 'Plan', exact: true })

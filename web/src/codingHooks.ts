@@ -143,6 +143,11 @@ export function useCodingProjects(enabled: boolean) {
       .finally(() => { if (upstreamReads.current.get(projectId) === controller) upstreamReads.current.delete(projectId) })
   }, [])
 
+  /** For what is only not known yet: the list and the open conversation both ask, and again until the answer is there. */
+  const readUpstream = useCallback((projectId: string) => {
+    if (!upstreamReads.current.has(projectId)) reloadUpstream(projectId)
+  }, [reloadUpstream])
+
   const observe = useCallback((projectId: string, event: StorageObservation) =>
     setStorage(current => ({ ...current, [projectId]: observeStorage(current[projectId], event) })), [])
 
@@ -218,6 +223,7 @@ export function useCodingProjects(enabled: boolean) {
     for (const controller of upstreamReads.current.values()) controller.abort()
     for (const read of storageReads.current.values()) read.controller.abort()
     for (const controller of storagePolls.current.values()) controller.abort()
+    upstreamReads.current.clear()
     storageReads.current.clear()
     storagePolls.current.clear()
   }, [])
@@ -265,9 +271,9 @@ export function useCodingProjects(enabled: boolean) {
   const setUpstream = useCallback((projectId: string, view: UpstreamView) =>
     setUpstreams(current => ({ ...current, [projectId]: { status: 'loaded', value: view } })), [])
 
-  return useMemo(() => ({ projects, conversations, upstreams, storage, reloadProjects, reloadConversations, reloadUpstream, upsertProject, stampProject, markWorking,
+  return useMemo(() => ({ projects, conversations, upstreams, storage, reloadProjects, reloadConversations, reloadUpstream, readUpstream, upsertProject, stampProject, markWorking,
     removeProject, removeConversations, setUpstream, checkStorage, storageObserved, reportStorageFailure }), [checkStorage, conversations, markWorking, projects,
-    reloadConversations, reloadProjects, reloadUpstream, removeConversations, removeProject, reportStorageFailure, setUpstream, stampProject, storage,
+    readUpstream, reloadConversations, reloadProjects, reloadUpstream, removeConversations, removeProject, reportStorageFailure, setUpstream, stampProject, storage,
     storageObserved, upsertProject, upstreams])
 }
 
