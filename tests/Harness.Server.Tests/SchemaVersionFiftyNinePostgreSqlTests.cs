@@ -8,7 +8,8 @@ namespace Harness.Server.Tests;
 /// <summary>Schema 59 removes the goal ledger's own tables, columns, triggers and functions, and nothing else.</summary>
 public sealed class SchemaVersionFiftyNinePostgreSqlTests
 {
-    // What the names below still belong to: the evidence order that skill learning reads.
+    // What the names below still belong to: the evidence order that skill learning reads. A conversation's own goal (/goal,
+    // schema 63) is another feature and is left out by its exact names.
     private const string RemainingNamesSql = """
         SELECT string_agg(name, ' ' ORDER BY name) FROM (
             SELECT relname::text AS name FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relname LIKE '%goal%'
@@ -17,6 +18,7 @@ public sealed class SchemaVersionFiftyNinePostgreSqlTests
                 WHERE c.relnamespace=current_schema()::regnamespace AND NOT tgisinternal AND tgname LIKE '%goal%'
             UNION SELECT c.relname || '.' || attname FROM pg_attribute JOIN pg_class c ON c.oid=attrelid AND c.relkind='r'
                 WHERE c.relnamespace=current_schema()::regnamespace AND NOT attisdropped AND attname LIKE '%goal%') named
+        WHERE name !~ '^(conversation_goals($|[._])|harness_pause_goal_after_(run|stop)$|(execution_scopes|runs)_pause_goal$|runtime_settings\.goal_maximum_follow_ups$)'
         """;
 
     [PostgreSqlFact]
