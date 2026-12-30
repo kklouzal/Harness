@@ -101,7 +101,11 @@ internal sealed class ConversationTurnAdmissionService(
         pendingRewinds ?? NoPendingConversationRewindSource.Instance;
     private const string ActiveSql = "SELECT EXISTS (SELECT 1 FROM runs WHERE conversation_id = @conversation_id AND status IN ('queued', 'running'))";
     private const string CompactionSql = "SELECT EXISTS (SELECT 1 FROM conversation_compactions WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id AND status = 'pending')";
-    private static readonly string DueWakeSql = $"SELECT EXISTS (SELECT 1 FROM conversation_wakes wake WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id AND delivered_at IS NULL AND wake_at <= clock_timestamp() AND {ConversationWakeStore.AutonomousWakeSql})";
+    // The rest of a long delivery (reports an earlier turn had no room for, the next part of one) lets the user go first.
+    private static string DueWake(string only) => $"SELECT EXISTS (SELECT 1 FROM conversation_wakes wake WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id AND delivered_at IS NULL AND wake_at <= clock_timestamp() AND offered_run_id IS NULL AND part_ends IS NULL AND {ConversationWakeStore.AutonomousWakeSql}{only})";
+    private static readonly string DueWakeSql = DueWake("");
+    // A /goal that comes between two turns of a goal: its turn replaces the follow-up that is due (UnsuppressedWakeSql).
+    private static readonly string DueBesideFollowUpSql = DueWake(" AND wake.kind NOT IN ('goal','ledger')");
 
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
@@ -175,7 +179,8 @@ internal sealed class ConversationTurnAdmissionService(
         Guid? expectedQuestionId = null,
         Guid? resumeRunId = null,
         CommandModelSelection? modelSelection = null,
-        IReadOnlyList<Guid>? skillIds = null)
+        IReadOnlyList<Guid>? skillIds = null,
+        ConversationGoalStart? goal = null)
     {
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
@@ -186,7 +191,7 @@ internal sealed class ConversationTurnAdmissionService(
             outcome = await AdmitInTransactionAsync(
                 connection, transaction, ownerUserId, conversationId,
                 content, requestId, attachmentIds, cancellationToken, expectedQuestionId, resumeRunId,
-                modelSelection, skillIds: skillIds);
+                modelSelection, skillIds: skillIds, goal: goal);
         }
         catch (PostgresException exception) when (
             exception.SqlState == PostgresErrorCodes.UniqueViolation
@@ -234,7 +239,9 @@ internal sealed class ConversationTurnAdmissionService(
         // editRewind, it continues that context and is never asked to choose one.
         bool editedTurn = false,
         // Skills the person attached to this message (SkillStore.MaximumAttachedSkills at most), delivered with it.
-        IReadOnlyList<Guid>? skillIds = null)
+        IReadOnlyList<Guid>? skillIds = null,
+        // The goal this message gives the conversation (/goal), stored with its turn.
+        ConversationGoalStart? goal = null)
     {
         var skills = skillIds?.ToArray() ?? [];
         if (expectedQuestionId is not null && resumeRunId is not null)
@@ -463,7 +470,7 @@ internal sealed class ConversationTurnAdmissionService(
         // Due internal wakes have priority over user/channel queues, but remain
         // invisible to those queue surfaces. The shared conversation row lock
         // makes this check serialize with wake-run admission.
-        await using (var dueWake = new NpgsqlCommand(DueWakeSql, connection, transaction))
+        await using (var dueWake = new NpgsqlCommand(goal is null ? DueWakeSql : DueBesideFollowUpSql, connection, transaction))
         {
             dueWake.Parameters.AddWithValue("conversation_id", conversationId);
             dueWake.Parameters.AddWithValue("owner_user_id", ownerUserId);
@@ -531,6 +538,8 @@ internal sealed class ConversationTurnAdmissionService(
             message.Parameters.AddWithValue("content", content);
             await message.ExecuteNonQueryAsync(cancellationToken);
         }
+        if (goal is not null)
+            await ConversationGoals.StartAsync(connection, transaction, ownerUserId, conversationId, runId, goal, told: true, cancellationToken);
         if (attachments.Length > 0)
         {
             var attachSql = $"""

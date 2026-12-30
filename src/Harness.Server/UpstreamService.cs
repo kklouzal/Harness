@@ -368,7 +368,7 @@ internal sealed class UpstreamService(
 
     // ---- Pull requests ----
 
-    /// <summary>Number, state and link of each pull request of a project's conversations (the Coding rail rows).</summary>
+    /// <summary>Number, state and link of each pull request of a project's conversations (the rows of the Projects section).</summary>
     internal Task<IReadOnlyDictionary<Guid, (int Number, string State, string Url)>> ListPullRequestSummariesAsync(Guid ownerUserId,
         Guid projectId, CancellationToken cancellationToken) =>
         store.ListPullRequestSummariesAsync(ownerUserId, projectId, cancellationToken);

@@ -886,18 +886,14 @@ internal sealed class ChannelInboxWorker(
         // "/name args" text naming a turn command (a template, /init) is admitted as
         // that command's expanded turn, keeping this message's provenance and order.
         var messageCommand = await commandService.ResolveMessageAsync(receipt, cancellationToken);
-        if (messageCommand?.Failure is { } commandFailure)
+        if (messageCommand?.Reply is { } commandReply)
         {
-            if (!commandFailure.Authorized)
-            {
-                await DiscardAttachmentsAsync(receipt, cancellationToken);
+            await DiscardAttachmentsAsync(receipt, cancellationToken);
+            if (!commandReply.Authorized)
                 await IgnoreAsync(receipt, "not_authorized", null, cancellationToken);
-            }
             else
-            {
-                await FailWithResponseAsync(receipt, commandFailure.Disposition,
-                    commandFailure.Response!, cancellationToken);
-            }
+                await store.FinishWithResponseAsync(receipt, commandReply.Status, commandReply.Disposition,
+                    commandReply.Response!, cancellationToken);
             return;
         }
         // Files the command turn carries (an MCP prompt's images and audio) join the message's own,
@@ -1243,7 +1239,8 @@ internal sealed class ChannelInboxWorker(
         var outcome = await turnAdmission.AdmitInTransactionAsync(
             connection, transaction, receipt.OwnerUserId, conversationId, projected,
             $"channel:{receipt.Id:N}:{turnRevision}", attachmentIds,
-            cancellationToken, receipt.QuestionId, modelSelection: commandTurn?.Model, channelSourceEventId: receipt.Id);
+            cancellationToken, receipt.QuestionId, modelSelection: commandTurn?.Model, channelSourceEventId: receipt.Id,
+            goal: commandTurn?.Goal);
         if (outcome.Status == ConversationTurnAdmissionStatus.Busy && commandTurn is null
             && receipt.ChannelMode == "text"
             && attachmentIds.Count == 0 && receipt.Attachments.Count == 0 && receipt.QuestionId is null

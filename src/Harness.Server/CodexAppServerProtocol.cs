@@ -214,7 +214,22 @@ internal static class CodexAppServerProtocol
         [property: JsonPropertyName("status")] string Status,
         [property: JsonPropertyName("items")] IReadOnlyList<JsonElement>? Items = null,
         [property: JsonPropertyName("error")] TurnError? Error = null);
-    internal sealed record TurnError([property: JsonPropertyName("message")] string Message);
+    internal sealed record TurnError([property: JsonPropertyName("message")] string Message,
+        [property: JsonPropertyName("codexErrorInfo")] JsonElement? Info = null)
+    {
+        /// <summary>
+        /// Whether the turn failed on the account's usage or rate limit, or for lack of capacity: Codex names the error, or
+        /// passes on the HTTP status that ended its own retries.
+        /// </summary>
+        internal bool Limited => Info switch
+        {
+            { ValueKind: JsonValueKind.String } name => name.GetString() is "usageLimitExceeded" or "rateLimitExceeded" or "serverOverloaded",
+            { ValueKind: JsonValueKind.Object } detail => detail.EnumerateObject().Any(error => error.Value.ValueKind == JsonValueKind.Object
+                && error.Value.TryGetProperty("httpStatusCode", out var status) && status.ValueKind == JsonValueKind.Number
+                && status.TryGetInt32(out var code) && code == 429),
+            _ => false
+        };
+    }
     internal sealed record TurnCompletedNotification(
         [property: JsonPropertyName("threadId")] string ThreadId,
         [property: JsonPropertyName("turn")] Turn Turn);
@@ -265,6 +280,8 @@ internal static class CodexAppServerProtocol
         // Arguments is an omission placeholder when the received document exceeded
         // the foreground bound; the shared tool path returns the failed receipt.
         [JsonIgnore] internal int? OversizedArgumentBytes { get; init; }
+        // Which of the turn's model responses asked for it (HarnessToolInvocation.Step).
+        [JsonIgnore] internal int Step { get; init; }
     }
 
     internal sealed record DynamicToolCallResponse(

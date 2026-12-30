@@ -1,7 +1,5 @@
 import { isRecord, isUuid } from './jsonValues.ts'
 
-export type ConversationDirectoryStatus = 'ready' | 'missing-creation' | 'unavailable'
-
 /** A 201 Location identifies the new row. Never resolve or fetch a URL supplied by a response. */
 export function createdConversationId(location: string | null): string | null {
   const prefix = '/api/conversations/'
@@ -20,37 +18,6 @@ export function conflictsWithChatCreation(value: unknown, agentId: string, locat
     || ('parentConversationId' in value && value.parentConversationId !== null)
 }
 
-type CreatedConversation = {
-  id: string
-  agentId: string
-}
-
-type CreatedConversationNavigation = {
-  agentId: string
-  conversationId: string
-  reloadCurrentAgent: boolean
-}
-
-type ConversationCreationRequest = {
-  agentId: string
-  explicitNavigationGeneration: number
-}
-
-export function createdConversationNavigation(
-  request: ConversationCreationRequest,
-  currentAgentId: string | null,
-  currentExplicitNavigationGeneration: number,
-  created: CreatedConversation,
-): CreatedConversationNavigation | null {
-  if (created.agentId !== request.agentId ||
-      currentExplicitNavigationGeneration !== request.explicitNavigationGeneration) return null
-  return {
-    agentId: request.agentId,
-    conversationId: created.id,
-    reloadCurrentAgent: currentAgentId === request.agentId,
-  }
-}
-
 /** The title a conversation gets when none is typed (the server's `/new` uses the same). The first message replaces it. */
 export const DEFAULT_CONVERSATION_TITLE = 'New conversation'
 
@@ -58,13 +25,13 @@ const AUTO_TITLE_LENGTH = 60
 
 /**
  * A title for an untitled conversation from its first message: the first line, cut at a word. A command turn is
- * titled by its command (its text opens with a `[Harness command /name · source]` header). Null when the message has
- * no usable text.
+ * titled by its command (its text opens with a `[Harness command /name · source]` header), and one that sets a goal by
+ * the goal. Null when the message has no usable text.
  */
 export function autoConversationTitle(firstMessage: string): string | null {
   const command = /^\[Harness command (\/[a-z0-9][a-z0-9_-]*)/.exec(firstMessage)
-  if (command) return command[1]!
-  const line = firstMessage.split(/\r?\n/).map((part) => part.replace(/\s+/g, ' ').trim()).find((part) => part.length > 0)
+  if (command && command[1] !== '/goal') return command[1]!
+  const line = firstMessage.split(/\r?\n/).slice(command ? 1 : 0).map((part) => part.replace(/\s+/g, ' ').trim()).find((part) => part.length > 0)
   if (!line) return null
   if (line.length <= AUTO_TITLE_LENGTH) return line
   // Never half of a surrogate pair (an emoji at the cut): the server refuses text it cannot store.
@@ -82,18 +49,19 @@ export function conversationActivityTime(conversation: { lastActivityAt?: string
 
 /**
  * The rail's order: conversations by when they were last active (their newest turn, else their creation), newest
- * first, so one just created leads. Conversations without any time go last. Conversations with equal times keep the
- * order they were listed in (the server lists by title).
+ * first, so one just created leads. Conversations without any time go last, and equal times are ordered by ID, the
+ * highest first, as the server pages them.
  */
-export function orderConversationsByActivity<T extends { lastActivityAt?: string | null; createdAt?: string | null }>(conversations: readonly T[]): T[] {
+export function orderConversationsByActivity<T extends { id: string; lastActivityAt?: string | null; createdAt?: string | null }>(conversations: readonly T[]): T[] {
   const time = (conversation: T) => conversationActivityTime(conversation) ?? Number.NEGATIVE_INFINITY
   return [...conversations].sort((left, right) => {
     const newer = time(right), older = time(left)
-    return newer === older ? 0 : newer > older ? 1 : -1
+    return newer !== older ? newer > older ? 1 : -1 : right.id === left.id ? 0 : right.id > left.id ? 1 : -1
   })
 }
 
-/** One hit of `GET /api/conversations/search`: a conversation of any of the caller's agents whose title matches. */
+/** One hit of `GET /api/conversations/search`: a conversation of any of the caller's agents whose title, or whose agent's
+ * name, matches. */
 export type ConversationSearchHit = { id: string; agentId: string; agentName: string; title: string; projectId: string | null; lastActivityAt: string | null; createdAt: string | null }
 
 export const conversationSearchPath = (query: string, limit = 20) =>

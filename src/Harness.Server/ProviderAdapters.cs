@@ -497,7 +497,7 @@ internal sealed class LlamaCppProviderAdapter(
         OpenAiCompatibleProviderAdapter.Capabilities | ProviderCapabilities.Reranking,
         [.. OpenAiCompatibleProviderAdapter.ConfigurationFields.Select(field =>
                 field.Projection == ProviderConfigurationProjection.UseFor ? ProviderUsage.RerankingField : field),
-            .. EmbeddingTaskFormats.Fields]);
+            .. EmbeddingTaskFormats.Fields, ProviderRequestsAtOnce.LlamaCppField]);
 
     public override ProviderPluginDescriptor Descriptor => PluginDescriptor;
 
@@ -548,7 +548,8 @@ internal sealed class VllmProviderAdapter(
         OpenAiCompatibleProviderAdapter.Capabilities,
         [.. OpenAiCompatibleProviderAdapter.ConfigurationFields, .. EmbeddingTaskFormats.Fields,
             new("vllmRenderer", "vLLM prompt preparation", ProviderConfigurationFieldType.String,
-                HelpText: "Optional verified serving contract for every selected model: hf requires an HF renderer/parser that adds no output-format or forced-choice prompt inputs. kimi_k3 records native preparation; forced/schema exact counts remain unavailable. Leave blank when unverified.", MaximumLength: 32)]);
+                HelpText: "Optional verified serving contract for every selected model: hf requires an HF renderer/parser that adds no output-format or forced-choice prompt inputs. kimi_k3 records native preparation; forced/schema exact counts remain unavailable. Leave blank when unverified.", MaximumLength: 32),
+            ProviderRequestsAtOnce.VllmField]);
 
     public override ProviderPluginDescriptor Descriptor => PluginDescriptor;
     protected override bool IsVllm => true;

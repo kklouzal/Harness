@@ -43,7 +43,7 @@ Each release tag is the source commit's first 12 characters.
 | Command | What it does |
 |---|---|
 | `install` | Preflight (Ubuntu or Debian amd64, systemd, memory, disk, free ports, no other Kubernetes), then k3s, Cilium and cert-manager at pinned, checksummed versions. Registry credentials go in `/etc/rancher/k3s/registries.yaml`, node-wide, because owner Pods carry no pull secrets. Then: fetch the release bundle, write `/etc/harness/site.env` (the answers and the registry), generate the Secrets, deploy PostgreSQL and Harness, configure HTTPS, and print the first Administrator's one-time link. Run again, it keeps the running release. |
-| `doctor [--fix]` | Checks platform health, rollouts, certificate expiry, that network policy is enforced (the server must not reach the web proxy), drift from the release (`kubectl diff`), the workspace-store markers, the machine's address, free disk, backup age and the mDNS announcements. `--fix` makes only safe repairs: restart, reapply, re-announce. Anything that touches data or certificates is reported with the command to run. |
+| `doctor [--fix]` | Waits up to 5 minutes for parts that started that recently (with k3s after a boot, or as a new Pod), so that nothing is called broken or restarted while it starts. Checks platform health, rollouts, certificate expiry, that the web proxy answers HTTPS by the site's name with a certificate of the installed authority, that an account's execution Pod can start, that network policy is enforced (the server must not reach the web proxy), drift from the release (`kubectl diff`), the workspace-store markers, the machine's address, free disk, backup age and the mDNS announcements. `--fix` makes only safe repairs: restart, reapply, re-announce. Anything that touches data or certificates is reported with the command to run. |
 | `upgrade [--to <tag>]` | Resolves `stable` or the given tag, hands off to the new release's script, pulls the images, stops the server, backs up, applies, waits for readiness. A stop or backup that fails starts the server again and changes nothing. A release committed before the installed one is refused before anything stops (`COMMITTED_AT`; one that carries none counts as older), because an older server may not read a newer database; when it is only `stable` that moved back, there is nothing to do. |
 | `backup`, `restore` | The database dump plus the Secrets a restored database needs (credential key, CA keys, database logins), so devices that trust this Harness keep trusting it. The newest seven backups are kept; the one being restored is never pruned. `restore` runs the [restore fence and the companion reset](../setup.md#restoring-a-database) before the server starts, from the backup's release or, for one from before releases carried them, the running one. `--as-is` leaves them out, for a backup after which nothing ran. The backup is restored and fenced in a database of its own, which then takes the live one's place: a failure before that starts Harness again unchanged, a later one prints the command that goes back. It needs room for both until then. |
 | `status`, `logs`, `admin`, `recover`, `login`, `uninstall` | Day-to-day operation. `uninstall` keeps the data unless told otherwise, stops the server before its backup so that nothing runs after it, and asks again when it cannot back up. |
@@ -69,6 +69,29 @@ On a fresh machine nobody can sign in yet, so the server has an operator mode,
 as `PUT /api/https`. The installer runs it in the server's container and restarts the server. The default name is the machine's
 `<hostname>.local`, announced over mDNS on the LAN interface only and over IPv4 only, because Harness serves only
 there. The companion is published on port 8443, and its URLs carry the port (`HttpsAutomation:CompanionPort`).
+
+## Windows
+
+`deploy/windows/harness.ps1` puts the same single machine inside Windows 11 Pro, Enterprise or Education: a Hyper-V virtual machine with Ubuntu 24.04, in which the unchanged Linux installer runs over SSH. The script owns only what Windows has to do: the checks, the virtual machine, its network, its address and the copies of the backups. The guide is [Installing on Windows](../install-windows.md).
+
+**Status.** The guest side ran from start to finish under QEMU/KVM, with the Hyper-V commands replaced by QEMU ones. Hyper-V itself, the external switch and the start with Windows have not been tried on a Windows computer.
+
+**Disk image.** The official cloud image (qcow2), from a dated release directory that Ubuntu keeps, is downloaded, checked against a pinned SHA-256 and unpacked by PowerShell itself: version 3, zlib, no backing file, anything else is refused. The unpacked disk has a pinned checksum too. A 512-byte VHD footer makes it a fixed VHD, which `Convert-VHD` and `Resize-VHD` turn into a growing VHDX. What was not chosen:
+
+| Alternative | Why not |
+|---|---|
+| Publishing a disk image of our own | About 600 MB to host, sign and rebuild for every Ubuntu fix |
+| Ubuntu's Azure VHD | Larger to download, 30 GiB unpacked, and set up for Azure (its kernel and agent) |
+| Ubuntu's OVA or VMDK | `Convert-VHD` does not read them |
+| qemu-img, or WSL | More software to install |
+
+To move to a newer image: take a newer dated directory under `https://cloud-images.ubuntu.com/releases/noble/`, check the signature of its `SHA256SUMS`, and set `$ImageUrl`, `$ImageBytes` and `$ImageSha256`. For `$DiskSha256`, use `qemu-img convert -O raw <image> disk.raw && sha256sum disk.raw`. A newer image is optional, because the first start installs all updates.
+
+**First start.** The script writes a small ISO 9660 disc named `CIDATA` with cloud-init's files. It is ejected and deleted afterwards, because it carries the machine's SSH host key. A systemd service in the guest updates Ubuntu, installs `linux-cloud-tools-virtual` (which reports the address to Windows and has to match the running kernel), restarts if needed, and then switches cloud-init off. That last file is also the sign that the first start is done, so an interruption at any point is continued by running `install` again.
+
+**Access.** Both SSH keys, the user's and the guest's host key, are made on the Windows computer; the host key is known before the first connection. There is no password. `vm` and `backups` under `C:\Program Files\Harness` are open to Administrators and SYSTEM only. Secure Boot is on, with Microsoft's UEFI certificate authority.
+
+**Address.** The guest is on the LAN through an external switch, because phones and other computers must reach it. Its MAC address is derived from the Windows installation, so a DHCP reservation survives a reinstall. Wired adapters are chosen on their own; Wi-Fi only by name.
 
 ## Out of scope
 

@@ -194,10 +194,10 @@ test('the server’s approved-folders view decodes field for field', () => {
 })
 
 test('the server’s attention device confirmations decode field for field', () => {
-  const page = { protocol: 'attention-pages-v1', totalCount: 0, pendingQuestions: [], previousCursor: null, nextCursor: null, agent: null,
+  const page = { protocol: 'attention-pages-v1', totalCount: 0, pendingQuestions: [], previousCursor: null, nextCursor: null, pendingConversationIds: [],
     selected: null, deviceConfirmations: wire.attentionDeviceConfirmations,
     memoryRequests: { totalCount: 0, requests: [] } }
-  assert.deepEqual(decodeAttentionPage(page, { cursor: null, agentId: null, conversationId: null })?.deviceConfirmations, wire.attentionDeviceConfirmations)
+  assert.deepEqual(decodeAttentionPage(page, { cursor: null, conversationId: null })?.deviceConfirmations, wire.attentionDeviceConfirmations)
 })
 
 const ok = (os: DevicePathOs, input: string, existing: string[] = [], home: string | null = null) => {

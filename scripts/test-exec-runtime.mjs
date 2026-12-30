@@ -108,6 +108,7 @@ function settled(result, status) {
       waitSeconds: 0, activeSessionLimit: 1, fileFence: fence, root: agentRoot(agent) }],
     ['/v1/interactive', { action: 'close_run', agentId: agent, runId: randomUUID() }],
     ['/v1/file-executions/cancel', { fence, executionId: randomUUID() }],
+    ['/v1/file-executions/move', { fence, executionId: randomUUID(), agentId: agent, runId: randomUUID(), conversationId: randomUUID(), timeoutSeconds: 60 }],
   ]) assert.equal((await numbered(route, body, 'not-a-number')).status, 400, `${route} ignored its request number`);
   await assert.rejects(readFile(path.join(workspace, agent, 'forbidden')), { code: 'ENOENT' });
 
@@ -382,6 +383,74 @@ function settled(result, status) {
   await assert.rejects(disconnected, /Intentional owned fixture disconnect/);
   assert.equal((await close(agent, disconnectedRun)).foregroundClosed, 1);
 
+  stage = 'running command moved to the background';
+  const move = (executionId, runId, conversationId, additional = {}) => request('/v1/file-executions/move',
+    { fence, executionId, agentId: agent, runId, conversationId, timeoutSeconds: 3600, ...additional });
+  // Its foreground limit of three seconds must not end it, and the end of its run must not reach it. The larger output is
+  // above the limit at which a foreground command starts to keep its output in files.
+  for (const [root, directory, filler] of [
+    [agentRoot(agent), path.join(workspace, agent), 0],
+    [agentRoot(agent), path.join(workspace, agent), 400_000],
+    [worktreeRoot('plan'), hostWorktree, 400_000],
+  ]) {
+    const movedRun = randomUUID();
+    const conversation = randomUUID();
+    const scratch = `.tmp/moved-${randomUUID()}`;
+    const payload = { ...command(agent, movedRun, [
+      `mkdir -p ${scratch}; echo start >> ${scratch}/starts; echo $$ > ${scratch}/pid`,
+      `printf before; head -c ${filler} /dev/zero | tr '\\0' a; printf warning >&2; touch ${scratch}/ready`,
+      `until [ -e ${scratch}/go ]; do sleep 0.05; done`,
+      `head -c ${filler} /dev/zero | tr '\\0' b; printf after; printf last >&2; exit 3`].join('\n'), 3), root };
+    const moved = request('/v1/execute', payload);
+    const until = async file => {
+      for (let attempt = 0; ; attempt++) {
+        try { return await readFile(path.join(directory, scratch, file), 'utf8'); }
+        catch (error) { if (error.code !== 'ENOENT' || attempt >= 200) throw error; }
+        await delay(25, undefined, { signal: fixture.overall });
+      }
+    };
+    await until('ready');
+    const pid = (await until('pid')).trim();
+    for (let click = 0; click < 2; click++) {
+      const answer = await move(payload.executionId, movedRun, conversation);
+      assert.equal(answer.status, 200, JSON.stringify(answer.value));
+      assert.equal(answer.value.outcome, 'moved', JSON.stringify(answer.value));
+      assert.deepEqual([answer.value.executionId, answer.value.fence], [payload.executionId, fence]);
+    }
+    assert.equal((await close(agent, movedRun)).foregroundClosed, 0, 'A closed run still owned the command that moved');
+    await delay(3_500, undefined, { signal: fixture.overall });
+    assert.equal((await request('/v1/file-executions/state')).value.occupied, 1, 'The moved command ended with its foreground limit');
+    assert.equal(await until('pid'), `${pid}\n`);
+    await writeFile(path.join(directory, scratch, 'go'), '');
+    const ended = await moved;
+    settled(ended, 'failed');
+    assert.equal(ended.value.exitCode, 3);
+    const logs = path.join(directory, '.harness', 'exec-jobs', conversation, payload.executionId);
+    assert.equal(await readFile(path.join(logs, 'stdout.log'), 'utf8'), `before${'a'.repeat(filler)}${'b'.repeat(filler)}after`);
+    assert.equal(await readFile(path.join(logs, 'stderr.log'), 'utf8'), 'warninglast');
+    assert.equal(await until('starts'), 'start\n', 'The command was started again');
+    assert.equal((await move(payload.executionId, movedRun, conversation)).value.outcome, 'moved', 'The answer changed after the end');
+  }
+  const cancelledRun = randomUUID();
+  const cancelledPayload = command(agent, cancelledRun, 'touch moved-started; sleep 120', 120);
+  const cancelledMove = request('/v1/execute', cancelledPayload);
+  await marker(agent, 'moved-started');
+  assert.equal((await move(cancelledPayload.executionId, randomUUID(), randomUUID())).value.outcome, 'not_running',
+    'Another run moved the command');
+  assert.equal((await move(cancelledPayload.executionId, cancelledRun, randomUUID(), { timeoutSeconds: 0 })).status, 400);
+  assert.equal((await move(cancelledPayload.executionId, cancelledRun, randomUUID(), { fence: { ...fence, generation: fence.generation - 1 } })).status, 409);
+  assert.equal((await move(cancelledPayload.executionId, cancelledRun, randomUUID())).value.outcome, 'moved');
+  assert.equal((await request('/v1/file-executions/cancel', { fence, executionId: cancelledPayload.executionId })).value.settlementConfirmed, true);
+  settled(await cancelledMove, 'cancelled');
+  const stoppedRun = randomUUID();
+  const stoppedPayload = command(agent, stoppedRun, 'touch stopped-started; sleep 120', 120);
+  const stopped = request('/v1/execute', stoppedPayload);
+  await marker(agent, 'stopped-started');
+  assert.equal((await close(agent, stoppedRun)).foregroundClosed, 1);
+  assert.equal((await move(stoppedPayload.executionId, stoppedRun, randomUUID())).value.outcome, 'not_running');
+  settled(await stopped, 'cancelled');
+  assert.equal((await request('/v1/file-executions/state')).value.occupied, 0);
+
   // Kill only the supervisor named by this isolated fixture command. Its child
   // has a different session/group. Neither TERM/KILL nor closed stdout is proof.
   const damagedRun = randomUUID();
@@ -491,7 +560,8 @@ function settled(result, status) {
       'git-project-setup', 'git-worktree-commit', 'git-plan-read-only', 'git-subcommand-and-root-admission', 'scoped-close', 'unrelated-foreground', 'detached-background',
       'interactive-start-authority', 'interactive-pty-lifecycle', 'interactive-closed-scope-late-arrival',
       'interactive-startup-recovery-cutover', 'interactive-generation-fence',
-      'request-number-admission', 'duplicate-no-replay', 'closed-scope-late-arrival', 'disconnect-join', 'forced-supervisor-death-quarantine',
+      'request-number-admission', 'duplicate-no-replay', 'closed-scope-late-arrival', 'disconnect-join',
+      'move-to-background-agent-root', 'move-to-background-large-output', 'move-to-background-plan-worktree', 'move-to-background-cancel', 'move-to-background-after-close', 'forced-supervisor-death-quarantine',
       'background-forced-supervisor-death-quarantine', 'failed-recovery-remains-closed', 'tcp-relay'] }));
 
 }, { stage: () => stage });

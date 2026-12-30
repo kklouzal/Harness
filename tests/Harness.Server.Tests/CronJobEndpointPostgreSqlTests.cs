@@ -245,6 +245,135 @@ public sealed class CronJobEndpointPostgreSqlTests
         }
     }
 
+    // The agent and its heartbeat are saved apart: neither write touches the other, and only the agent's resets native threads.
+    [PostgreSqlFact]
+    public async Task AHeartbeatIsSavedApartFromItsAgentAndIsReadOnlyAsACronJob()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(connectionString, $"heartbeat-api-{Guid.NewGuid():N}", "Heartbeat API User");
+        var owner = await TestDatabase.InitializeAsync(configuration);
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"heartbeat-api-other-{Guid.NewGuid():N}", "Other Heartbeat User"));
+        try
+        {
+            var token = TestContext.Current.CancellationToken;
+            var handler = new ModelCatalogHandler();
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner, configureServices: services =>
+                services.AddHttpClient(OpenAiCompatibleContextService.HttpClientName).ConfigurePrimaryHttpMessageHandler(() => handler));
+            using var client = factory.CreateClient();
+            using var agentResponse = await client.PostAsJsonAsync("/api/agents", new { name = "Watcher", systemPrompt = "Work carefully." }, token);
+            var agent = (await agentResponse.Content.ReadFromJsonAsync<AgentResponse>(token))!;
+            var path = $"/api/agents/{agent.Id}/heartbeat";
+            var provider = (await new ProviderRegistryStore(configuration).GetDefaultChatAsync(owner.Id, token))!;
+            Dictionary<string, object?> Body(params (string Name, object? Value)[] fields)
+            {
+                var body = new Dictionary<string, object?>
+                {
+                    ["enabled"] = true,
+                    ["prompt"] = "Look at the build server.",
+                    ["intervalSeconds"] = 1_800,
+                    ["providerId"] = provider.Id,
+                    ["model"] = provider.Model,
+                    ["reasoningEffort"] = null,
+                    ["expectedRevision"] = null
+                };
+                foreach (var (name, value) in fields) body[name] = value;
+                return body;
+            }
+
+            var empty = await client.GetFromJsonAsync<JsonElement>(path, token);
+            Assert.Equal(JsonValueKind.Null, empty.GetProperty("heartbeat").ValueKind);
+            using (var none = await client.PostAsync($"{path}/run", null, token)) Assert.Equal(HttpStatusCode.NotFound, none.StatusCode);
+            foreach (var invalid in new[]
+            {
+                Body(("prompt", " ")), Body(("prompt", "bad\0text")), Body(("prompt", new string('x', CronTools.MaxPromptLength + 1))),
+                Body(("intervalSeconds", 299)), Body(("intervalSeconds", 604_801)), Body(("activeFrom", "09:00")), Body(("activeFrom", "09:00"), ("activeUntil", "09:00")),
+                Body(("activeFrom", "9am"), ("activeUntil", "17:00")), Body(("activeDays", 0)), Body(("activeDays", 128)), Body(("model", "unknown-model")),
+                Body(("conversationId", Guid.NewGuid()), ("deliveryBindingId", Guid.NewGuid())), Body(("conversationId", Guid.NewGuid())),
+                Body(("deliveryBindingId", Guid.NewGuid()))
+            })
+            {
+                using var refused = await client.PutAsJsonAsync(path, invalid, token);
+                Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+            }
+
+            // A conversation of this agent with a native provider thread.
+            var conversation = Guid.NewGuid();
+            await using var connection = new Npgsql.NpgsqlConnection(connectionString);
+            await connection.OpenAsync(token);
+            await using (var seed = new Npgsql.NpgsqlCommand("""
+                INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@id,@owner,@agent,'Thread');
+                UPDATE execution_scopes SET provider_continuation_id='thread-1',provider_continuation_fingerprint=repeat('a',64) WHERE conversation_id=@id;
+                """, connection))
+            {
+                seed.Parameters.AddWithValue("id", conversation);
+                seed.Parameters.AddWithValue("owner", owner.Id);
+                seed.Parameters.AddWithValue("agent", agent.Id);
+                await seed.ExecuteNonQueryAsync(token);
+            }
+            async Task<string?> ThreadAsync()
+            {
+                await using var read = new Npgsql.NpgsqlCommand("SELECT provider_continuation_id FROM execution_scopes WHERE conversation_id=@id", connection);
+                read.Parameters.AddWithValue("id", conversation);
+                return await read.ExecuteScalarAsync(token) as string;
+            }
+
+            using var created = await client.PutAsJsonAsync(path, Body(("activeFrom", "08:00"), ("activeUntil", "22:00"), ("activeDays", 127), ("conversationId", conversation)), token);
+            Assert.Equal(HttpStatusCode.OK, created.StatusCode);
+            var saved = (await created.Content.ReadFromJsonAsync<JsonElement>(token)).GetProperty("heartbeat");
+            Assert.Equal(("08:00", "22:00", JsonValueKind.Null), (saved.GetProperty("activeFrom").GetString(), saved.GetProperty("activeUntil").GetString(), saved.GetProperty("activeDays").ValueKind));
+            Assert.Equal((true, "Thread"), (saved.GetProperty("enabled").GetBoolean(), saved.GetProperty("conversationTitle").GetString()));
+            Assert.Equal("thread-1", await ThreadAsync());
+
+            using (var agentSave = await client.PutAsJsonAsync($"/api/agents/{agent.Id}", new { name = "Watcher", systemPrompt = "Work very carefully.", stepLimit = 5 }, token))
+                Assert.Equal(HttpStatusCode.OK, agentSave.StatusCode);
+            Assert.Null(await ThreadAsync());
+            Assert.Equal(saved.GetRawText(), (await client.GetFromJsonAsync<JsonElement>(path, token)).GetProperty("heartbeat").GetRawText());
+
+            // Saving the same provider and model again asks no provider, so it also works while the provider is away.
+            var asked = handler.Paths.Count;
+            using (var again = await client.PutAsJsonAsync(path, Body(("enabled", false), ("expectedRevision", saved.GetProperty("revision").GetInt64())), token))
+                saved = (await again.Content.ReadFromJsonAsync<JsonElement>(token)).GetProperty("heartbeat");
+            Assert.Equal(asked, handler.Paths.Count);
+            Assert.Equal((false, JsonValueKind.Null), (saved.GetProperty("enabled").GetBoolean(), saved.GetProperty("nextRunAt").ValueKind));
+            using (var stale = await client.PutAsJsonAsync(path, Body(), token)) Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+
+            // In the Cron list it is marked, and that route changes nothing about it.
+            var job = saved.GetProperty("jobId").GetGuid();
+            var listed = (await client.GetFromJsonAsync<JsonElement[]>($"/api/agents/{agent.Id}/cron-jobs", token))!.Single();
+            Assert.Equal((job, "heartbeat"), (listed.GetProperty("id").GetGuid(), listed.GetProperty("kind").GetString()));
+            var refusals = new List<HttpResponseMessage>
+            {
+                await client.DeleteAsync($"/api/cron-jobs/{job}", token),
+                await client.PutAsJsonAsync($"/api/cron-jobs/{job}", new { prompt = "Other.", intervalSeconds = 60, maxRunDurationSeconds = 60, isolated = true, oneShot = false,
+                    providerId = provider.Id, model = provider.Model, expectedRevision = saved.GetProperty("revision").GetInt64() }, token)
+            };
+            foreach (var action in new[] { "pause", "resume", "run" }) refusals.Add(await client.PostAsync($"/api/cron-jobs/{job}/{action}", null, token));
+            foreach (var refusal in refusals)
+                using (refusal)
+                {
+                    Assert.Equal(HttpStatusCode.Conflict, refusal.StatusCode);
+                    Assert.Equal("heartbeat", (await refusal.Content.ReadFromJsonAsync<JsonElement>(token)).GetProperty("code").GetString());
+                }
+
+            await using (var otherFactory = new DatabaseApplicationFactory(connectionString, other))
+            using (var foreign = otherFactory.CreateClient())
+            {
+                using var hidden = await foreign.GetAsync(path, token);
+                Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode);
+                using var hiddenRun = await foreign.PostAsync($"{path}/run", null, token);
+                Assert.Equal(HttpStatusCode.NotFound, hiddenRun.StatusCode);
+            }
+
+            // Off, it still runs by hand, once at a time.
+            using (var run = await client.PostAsync($"{path}/run", null, token)) Assert.Equal(HttpStatusCode.NoContent, run.StatusCode);
+            using (var twice = await client.PostAsync($"{path}/run", null, token)) Assert.Equal(HttpStatusCode.Conflict, twice.StatusCode);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id);
+        }
+    }
+
     [PostgreSqlFact]
     public async Task CrudIsOwnerScopedValidatedAndDoesNotExposeHiddenSchedulePhase()
     {
@@ -412,8 +541,11 @@ public sealed class CronJobEndpointPostgreSqlTests
             // The run history reads that conversation through the ordinary conversation routes, which the Chat list leaves out.
             using var transcript = await client.GetAsync($"/api/conversations/{conversationId}/messages", token);
             Assert.Equal(HttpStatusCode.OK, transcript.StatusCode);
-            Assert.DoesNotContain((await client.GetFromJsonAsync<JsonElement[]>($"/api/agents/{agent.Id}/conversations", token))!,
+            Assert.DoesNotContain((await client.GetFromJsonAsync<ConversationPage<JsonElement>>("/api/conversations", token))!.Conversations,
                 item => item.GetProperty("id").GetGuid() == conversationId);
+            // A read by ID says whose run history it is, so a link to it opens there.
+            Assert.Equal(jobId, Assert.Single((await client.GetFromJsonAsync<ConversationPage<JsonElement>>(
+                $"/api/conversations?ids={conversationId}", token))!.Conversations).GetProperty("cronJobId").GetGuid());
 
             using var keep = await client.PutAsJsonAsync($"/api/cron-jobs/{jobId}", Body(null, 0), token);
             Assert.Equal(chosen, (await keep.Content.ReadFromJsonAsync<JsonElement>(token)).GetProperty("nextRunAt").GetDateTimeOffset());

@@ -1,6 +1,6 @@
 # Installing Harness on one machine
 
-One Linux computer runs all of Harness: its own small Kubernetes (k3s), its database, and the web app every device on your network opens. The `harness` command installs, checks, upgrades, backs up and repairs it. (For a multi-node cluster, see [Deploying Harness to a Kubernetes cluster](../deploy/kubernetes/README.md).)
+One Linux computer runs all of Harness: its own small Kubernetes (k3s), its database, and the web app every device on your network opens. It does everything a cluster installation does, [coding](#coding) included. The `harness` command installs, checks, upgrades, backs up and repairs it. (For Windows, see [Installing Harness on Windows](install-windows.md); for a multi-node cluster, [Deploying Harness to a Kubernetes cluster](../deploy/kubernetes/README.md).)
 
 ## What you need
 
@@ -31,7 +31,7 @@ Harness serves HTTPS with a certificate from its own certificate authority, crea
 - **macOS**: open the file (Keychain Access adds it to *login*), double-click it → *Trust* → *When using this certificate: Always Trust*.
 - **iPhone / iPad**: open the link in Safari → *Allow*; *Settings → General → VPN & Device Management* → install the profile; then *Settings → General → About → Certificate Trust Settings* → turn it on.
 - **Android**: *Settings → Security → More security settings → Encryption & credentials → Install a certificate → CA certificate*, and pick the file. (Menu names vary by maker.)
-- **Linux**: `sudo cp harness-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates`. Firefox keeps its own list: *Settings → Privacy & Security → Certificates → View Certificates → Authorities → Import*.
+- **Linux**: `sudo cp harness-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates`. On Arch Linux: `sudo cp harness-ca.crt /etc/ca-certificates/trust-source/anchors/ && sudo update-ca-trust`. Firefox keeps its own list: *Settings → Privacy & Security → Certificates → View Certificates → Authorities → Import*.
 
 Computers with the [Harness companion](companion.md) keep this trust up to date by themselves. The companion reaches Harness at `https://companion.<name>:8443`.
 
@@ -42,7 +42,7 @@ Computers with the [Harness companion](companion.md) keep this trust up to date 
 | Command | What it does |
 |---|---|
 | `sudo harness status` | the running release, where to open it, what is running, the latest backup |
-| `sudo harness doctor` | checks everything: k3s, networking and its policies, the database, the server, the certificate, the disk, backups. `--fix` repairs what is safe to repair |
+| `sudo harness doctor` | checks everything: k3s, networking and its policies, the database, the server, the certificate, whether Harness answers at its address over HTTPS, whether agents can run commands and work on code, the disk, backups. `--fix` repairs what is safe to repair |
 | `sudo harness upgrade` | moves to the newest release: stops the server, backs up, then starts the new one. If the backup fails, nothing changes and the server starts again. `--to <release>` picks one; an older one than is installed is refused, because the database only moves forward (to go back, restore the backup from before the upgrade) |
 | `sudo harness backup` | backs up the database and its keys now, to `/var/lib/harness/backups` (the newest 7 are kept) |
 | `sudo harness restore <backup>` | puts a backup back, including the release it was taken on (backs up the current state first). Work that was waiting in it does not run, everyone signs in again and each computer is added again; `--as-is` skips that when nothing ran since the backup ([below](#going-back-to-a-backup)). On a new machine, or after `uninstall`, install first, then restore; the machine keeps the name you gave it at install |
@@ -67,10 +67,23 @@ A backup holds what was waiting when it was taken, and Harness cannot know what 
 
 ## When something is wrong
 
-Run `sudo harness doctor`. Every problem it finds comes with what to run next; `sudo harness doctor --fix` restarts what has stopped and puts back a configuration that has drifted from the release. If an upgrade goes wrong, `harness upgrade` printed the backup it took: `sudo harness restore <that backup>` returns to the release and data from before it ([what that means](#going-back-to-a-backup)).
+Run `sudo harness doctor`. Every problem it finds comes with what to run next; `sudo harness doctor --fix` restarts what has stopped and puts back a configuration that has drifted from the release. After a restart of the machine, Harness needs a few minutes: doctor waits up to 5 minutes for parts that are still starting before it judges them. If an upgrade goes wrong, `harness upgrade` printed the backup it took: `sudo harness restore <that backup>` returns to the release and data from before it ([what that means](#going-back-to-a-backup)).
 
 If downloads fail with `lookup ghcr.io: Try again` while the machine otherwise reaches the internet, its DNS server mishandles IPv6 (AAAA) lookups for names that have none, which the downloader treats as a temporary failure. Point the machine at another DNS server (for example `DNS=1.1.1.1` in `/etc/systemd/resolved.conf`, then `sudo systemctl restart systemd-resolved`) and run the command again.
 
+## Coding
+
+Coding works on this installation as it does on a cluster, with nothing to turn on: add a [model](#models), open *Chat* and choose *New project*. A project starts empty, from an agent's files, or as a clone from GitHub ([coding projects](coding.md)).
+
+Each account's commands, terminals, browser and git run in a container of that account's own, which starts when work needs it and stops when it has been idle. Two things to know on one machine:
+
+- **Memory.** One account's container may use up to 6 GiB while it builds or tests something, beside the server and the database. 8 GiB is enough for chat and light coding; 16 GiB or more is better for builds and tests, and for several people coding at once.
+- **`sudo harness doctor`** checks that such a container can start. If one is already running, it leaves that one alone; otherwise it starts one for a few seconds under an account ID that nobody has, and removes it again.
+
+If the Projects list says that the server runs with Docker Compose, the server's configuration has lost its execution settings: `sudo harness doctor --fix` puts them back.
+
 ## Models
 
-Harness talks to AI models through providers you add in *Settings → Providers* (a hosted API key, or a model server on your network). If you named a llama.cpp server at install, it is already there as the default.
+Harness talks to AI models through providers. An Administrator adds the shared ones under *Settings → Providers*: a [llama.cpp, vLLM or TensorFold](providers.md) server that you or someone else runs, by its address, with a password or token if it needs one. Everyone can also sign in to their own Codex (ChatGPT) or Claude Code account under *Account → Providers*. Other hosted APIs are not supported, including ones that call themselves OpenAI-compatible: a provider's type tells Harness how to count tokens, read limits and continue a reply, and those APIs offer no such calls. If you named a llama.cpp server at install, it is already there as the default.
+
+How many conversations and subagents work at once follows what each model server says it serves. For one that does not say, set [*Requests at once*](providers.md#runs-at-once) on the provider.

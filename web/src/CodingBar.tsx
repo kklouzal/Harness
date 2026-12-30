@@ -10,6 +10,7 @@ import {
 } from './codingModel.ts'
 import { STORAGE_RECOVERY_POLL_MS, type Loadable } from './codingHooks.ts'
 import { Dialog, SegmentedControl } from './AppPrimitives.tsx'
+import { AheadBehind } from './ProjectSection.tsx'
 import { KeyboardScrollable, MessageBody } from './messageBody.ts'
 import { Icon } from './icons.tsx'
 import { formatDateTime, formatTime } from './dateTime.ts'
@@ -206,15 +207,6 @@ function SyncNotice({ outcome, base, dismiss, askAgent }: {
       </ul>
     </NoticeDetails>}
   </div>
-}
-
-/** Commits ahead of and behind the base branch: arrows on screen, the sentence for assistive technology. */
-export function AheadBehind({ ahead, behind, base }: { ahead: number; behind: number; base: string }) {
-  const label = aheadBehindLabel(ahead, behind, base)
-  return <span className="ahead-behind" title={label}>
-    <span aria-hidden="true">↑{ahead} ↓{behind}</span>
-    <span className="visually-hidden">{label}</span>
-  </span>
 }
 
 /** A pane's or settings tab's failed read, with its retry. */

@@ -1437,6 +1437,31 @@ try {
     }
     return null
   }
+  // An agent's heartbeat is listed with its jobs, read-only: the agent's settings are the only place that changes it.
+  const heartbeatJob = cronJob(6, { kind: 'heartbeat', prompt: 'Look at the build server.', intervalSeconds: 1_800, maxRunDurationSeconds: 600, isolated: true, activeFrom: '08:00', activeUntil: '22:00',
+    activeDays: 31, pausedByFailures: false, instanceTimeZone: null, lastRun: cronRun('succeeded', { delivery: 'nothing', deliveryDetail: 'The run had nothing to report.', deliveredAt: '2026-10-01T16:03:02Z' }) })
+  await scenario('Cron heartbeat', 'cron', { agent: { id: agentId, name: 'Fixture agent' }, providers: [provider], providerPlugins: [providerPlugin] }, (request) =>
+    request.path === `/api/agents/${agentId}/cron-jobs` ? { json: [cronJob(1), heartbeatJob] }
+      : request.path === `/api/providers/${providerId}/models` ? { json: catalog } : null,
+  async ({ page, check, shot }) => {
+    const row = page.getByRole('complementary', { name: 'Cron jobs' }).getByRole('button', { name: /^Heartbeat/ })
+    await check('it is named, with its hours, and opens without any control that changes it', async () => {
+      await row.waitFor()
+      assert.match(await row.locator('small').last().textContent(), /^Every 30m, Weekdays, 8:00\sAM to 10:00\sPM · next /)
+      await row.click()
+      await page.getByRole('heading', { name: 'Heartbeat', exact: true }).waitFor()
+      const detail = page.locator('.cron-editor-body')
+      assert.match(await detail.textContent(), /Look at the build server\./)
+      assert.equal(await detail.locator('input, select, textarea').count(), 0)
+      for (const name of [/Save/, /Run now/, /Pause/, /Delete/]) assert.equal(await page.getByRole('button', { name }).count(), 0, String(name))
+      await page.getByRole('button', { name: 'Open agent settings', exact: true }).waitFor()
+      await shot('cron-heartbeat')
+    })
+    await check('an ordinary job opens in the editor after it', async () => {
+      await page.getByRole('complementary', { name: 'Cron jobs' }).getByRole('button', { name: /Scheduled prompt 1/ }).click()
+      await page.waitForFunction(() => document.querySelector('#cron-prompt')?.value === 'Scheduled prompt 1')
+    })
+  })
   await scenario('Cron job runs', 'cron', { agent: { id: agentId, name: 'Fixture agent' }, providers: [provider], providerPlugins: [providerPlugin] }, cronRunsRoutes,
     async ({ page, check, shot }) => {
       const rail = page.getByRole('complementary', { name: 'Cron jobs' })

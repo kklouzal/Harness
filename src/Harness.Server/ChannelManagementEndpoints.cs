@@ -1969,7 +1969,7 @@ internal static partial class ChannelManagementEndpoints
     }
 
     // Without an explicit selection a coding binding starts with the project's pinned provider
-    // and model (the same default a project conversation created in Coding mode gets), falling
+    // and model (the same default a new conversation of the project gets), falling
     // back to the owner's default chat provider when the project pins none.
     private static async Task<bool> TryInsertProjectConversationAsync(
         NpgsqlConnection connection,

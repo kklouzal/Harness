@@ -4,7 +4,7 @@
 
 Use a LAN you control and a Linux container host with functioning Landlock support. In Kubernetes, Harness runs each owner's commands in that owner's own on-demand Pod, non-root, with dropped capabilities, a read-only system tree and authenticated local control sockets ([Owner Pods](execution.md#owner-pods)). Failure to establish confinement is an error, not permission to run unconstrained.
 
-**Compose has no execution.** Commands, terminals, the browser, git and language servers need the Kubernetes deployment; under Compose those tools and coding projects report `execution_unsupported`, and nothing runs on the server instead. Compose remains for the web interface, chat with HTTP providers and development.
+**Compose has no execution.** Commands, terminals, the browser, git and language servers need a Kubernetes deployment, which is a cluster or the [one-machine installer](install.md) (k3s); under Compose those tools and coding projects report `execution_unsupported`, and nothing runs on the server instead. Compose remains for the web interface, chat with HTTP providers and development.
 
 Every API route but the probes and the sign-in routes needs a signed-in session ([Accounts](accounts.md)). Sessions exist only on `Accounts:PublicOrigin`, which is `https` except on a loopback address. Compose defaults to `http://localhost:<port>` and terminates no TLS. To reach it from another machine, give the web container a certificate and publish its TLS port 8443 ([an override that does](voice-devices.md#compose-development)), and set `HARNESS_PUBLIC_ORIGIN` to that `https` address. Its port 80 serves pages only to a loopback name and sends any other to HTTPS, so a TLS proxy of your own has to forward to port 8443 too. The Compose database credentials are development defaults, and Compose's server logs in as the schema owner, so row-level security does not bind it there: use Kubernetes for more than one person. Compose publishes the web port on `127.0.0.1` unless `HARNESS_BIND_ADDRESS` names another address.
 
@@ -80,16 +80,25 @@ docker compose logs --tail=100 server
 
 Liveness identifies the responding runtime. Readiness checks database availability. The other diagnostics need a signed-in session, so read them in the app rather than with `curl`: runtime status (`GET /api/runtime`, Administrator only) exposes execution-side availability and lifecycle data. Provider status/capabilities diagnose model reachability and supported primitives; none of these is a substitute for a bounded real tool turn or the test suite. Keep diagnostics scoped and do not paste credential-bearing logs into public issues.
 
-## Choose an agent in Chat
+## Start and find conversations in Chat
 
-On **Chat**, use the **Agent** dropdown directly below **Conversations** to
-switch agents and see their conversations. The **Agents** page manages agent
-creation, editing and deletion; choosing an agent there does not change Chat or
-discard its draft, and **Open chat** in the editor's header goes to Chat with
-that agent selected. Chat keeps its selection across view changes and same-tab
-reloads, and returning to an agent reopens the conversation you last had open
-with it. If its selected agent is deleted, Chat selects a remaining agent, or
-shows the empty state when none remain. **Memory Wiki** has its own Agent
+**Chat** lists the conversations of all your agents on the left. **New
+conversation** asks which agent to chat with; the one you used last is already
+chosen, so Enter is enough. With one agent the conversation starts at once.
+**New project** starts work on code ([Coding](coding.md)). Projects are listed
+above the chats, each with its coding conversations. The conversation you
+choose decides whether the page shows the coding tools.
+
+Chats are ordered by their latest activity, each with its agent's name; **Show
+older** loads more. The search box finds a conversation by its title, its agent
+or the words of a message. Press **Esc** to stop the response you see, as
+**Stop** does. Chat keeps the open conversation across view changes and
+same-tab reloads.
+
+The **Agents** page manages agent creation, editing and deletion. Choosing an
+agent there does not change Chat or discard its draft, and **New chat** in the
+editor's header starts a conversation with that agent. Deleting an agent
+removes its conversations from the list. **Memory Wiki** has its own Agent
 dropdown; see [Wiki navigation](memory.md#wiki-navigation-and-maintenance-status).
 
 The editor holds the agent's name, optional [gender](api.md#agent-gender) (Not set,

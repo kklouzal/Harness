@@ -25,9 +25,12 @@ internal sealed partial class SkillContextSession
         this.native = native; clock = timeProvider ?? TimeProvider.System; threadId = nativeThread;
     }
 
+    // What automatic selection may add to a window. Attached skills come first and take their share of both, but neither
+    // stops them: they have their own allowance (SkillForms.GiveWay), and a large one's whole text counts there only.
     internal const int MaximumAutomaticBytes = 24 * 1024;
+    internal const int MaximumAutomaticDeliveries = 12;
     private readonly List<(SkillGuidanceReference Reference, StoredSkill Skill)> retained = [];
-    private readonly HashSet<(Guid, int)> submitted = [];
+    private readonly HashSet<SkillDeliveryKey> submitted = [];
     private string? lastQuery;
     private bool loaded;
     private SkillGuidanceReference[] dispatched = [];
@@ -37,6 +40,8 @@ internal sealed partial class SkillContextSession
     private IReadOnlyList<StoredSkill> attached = [];
     private readonly HashSet<Guid> attachedIds = [];
     private bool IsAttached(SkillGuidanceReference? reference) => reference is not null && attachedIds.Contains(reference.SkillId);
+    // False when the channel binding switched skill_lookup off: a card would name a tool the agent does not have.
+    private bool CanLookUp => !claim.DisabledTools.Contains(SkillLookupTool.Name);
     private bool dispatchProtected;
 
     internal const string SchemaSql = """
@@ -68,6 +73,23 @@ internal sealed partial class SkillContextSession
         ALTER TABLE skill_context_deliveries ADD COLUMN IF NOT EXISTS native_uncertain boolean NOT NULL DEFAULT false;
         CREATE INDEX IF NOT EXISTS ix_skill_context_deliveries_native ON skill_context_deliveries(scope_id,native_thread_id)
             WHERE native_thread_id IS NOT NULL;
+        -- Schema 63: a skill may have been sent as its card (SkillForm), and later whole in the same window. Attached skills
+        -- have no limit of their own per window: the person attaches at most twelve with a message.
+        ALTER TABLE skill_context_deliveries ADD COLUMN IF NOT EXISTS form text NOT NULL DEFAULT 'full'
+            CONSTRAINT skill_context_deliveries_form_check CHECK(form IN ('full','card','attached_card'));
+        DO $skill_forms$ BEGIN
+            IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='skill_context_deliveries'::regclass
+                AND contype='p' AND cardinality(conkey)=5) THEN
+                ALTER TABLE skill_context_deliveries DROP CONSTRAINT IF EXISTS skill_context_deliveries_pkey;
+                ALTER TABLE skill_context_deliveries ADD CONSTRAINT skill_context_deliveries_pkey
+                    PRIMARY KEY(scope_id,window_key,skill_id,revision,form);
+            END IF;
+            IF EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='skill_context_deliveries'::regclass
+                AND conname='skill_context_deliveries_delivery_order_check' AND pg_get_constraintdef(oid) LIKE '%11%') THEN
+                ALTER TABLE skill_context_deliveries DROP CONSTRAINT skill_context_deliveries_delivery_order_check;
+                ALTER TABLE skill_context_deliveries ADD CONSTRAINT skill_context_deliveries_delivery_order_check CHECK(delivery_order>=0);
+            END IF;
+        END $skill_forms$;
         -- A nontransactional sequence supplies change stamps without taking a
         -- shared per-owner row lock while a writer already holds a skill lock.
         -- Count + max detects deletion as well as publication/activation.
@@ -174,11 +196,11 @@ internal sealed partial class SkillContextSession
             retained.AddRange(existing);
             foreach (var item in retained)
             {
-                submitted.Add((item.Reference.SkillId, item.Reference.Revision));
+                submitted.Add(item.Reference.Key);
                 if (!item.Reference.RetentionUnknown)
                 {
-                    confirmed.Add((item.Reference.SkillId, item.Reference.Revision));
-                    presentAutomatic.Add((item.Reference.SkillId, item.Reference.Revision));
+                    confirmed.Add(item.Reference.Key);
+                    presentAutomatic.Add(item.Reference.Key);
                 }
             }
             nativeRetentionUnknown = retained.Any(item => item.Reference.RetentionUnknown);
@@ -228,48 +250,59 @@ internal sealed partial class SkillContextSession
             var inputSize = InputSize.Measure(messages);
             bool Deferred(StoredSkill skill) => !native && admissionBlocked.TryGetValue(Identity(skill), out var previous)
                 && !inputSize.MoreRoomThan(previous);
-            retained.RemoveAll(item => !submitted.Contains((item.Reference.SkillId, item.Reference.Revision))
+            retained.RemoveAll(item => !submitted.Contains(item.Reference.Key)
                 && (!Matches(item.Skill) || Deferred(item.Skill) || known.Contains(item.Skill.Id)
                     || atBoundary && (!item.Reference.AfterAnchor || item.Reference.BoundaryId != boundary.Anchor
                         || item.Reference.SystemRole != systemRole)));
             // Any pending/accepted old revision reserves that procedure's identity
             // until a genuine context rebuild; do not accumulate upgrades silently.
+            // Attaching a skill of which only automatic selection's card was sent still delivers it.
             var candidates = wanted.Where(skill => !Deferred(skill) && !known.Contains(skill.Id)
                 && !knownLookups.Any(known => known.Id == skill.Id)
-                && !retained.Any(item => item.Skill.Id == skill.Id));
+                && !retained.Any(item => item.Skill.Id == skill.Id
+                    && !(item.Reference.Form == SkillForm.Card && attachedIds.Contains(skill.Id)))).ToArray();
             var userAnchor = messages.LastOrDefault(message => message.Kind == HarnessMessageKind.User)?.SourceMessageId ?? boundary.UserId;
             if (userAnchor is Guid userId && !nativeDeliveryUnknown && !knowledgeFull)
             {
-                var availableBytes = MaximumAutomaticBytes - retained.Sum(item => Encoding.UTF8.GetByteCount(Render(item.Skill)));
-                foreach (var skill in SelectAutomatic(candidates, availableBytes, 12 - retained.Count))
+                void Add(StoredSkill skill, SkillForm form)
                 {
                     var anchor = atBoundary ? boundary.MessageId ?? userId : userId;
                     retained.Add((new(skill.Id, skill.Revision, anchor,
                         atBoundary ? boundary.ToolId : null, atBoundary, systemRole && atBoundary,
-                        GuidancePlacement.NextTimestamp(messages, retained.Select(item => item.Reference.CreatedAt), clock.GetUtcNow())), skill));
+                        GuidancePlacement.NextTimestamp(messages, retained.Select(item => item.Reference.CreatedAt), clock.GetUtcNow()),
+                        Form: form), skill));
                 }
+                foreach (var skill in candidates.Where(skill => attachedIds.Contains(skill.Id))) Add(skill, SkillForm.Full);
+                var availableBytes = MaximumAutomaticBytes - retained.Where(item => item.Reference.Form != SkillForm.Full || !item.Skill.IsLarge)
+                    .Sum(item => Encoding.UTF8.GetByteCount(Render(item.Skill, item.Reference.Form)));
+                foreach (var (skill, form) in SelectAutomatic(candidates.Where(skill => !attachedIds.Contains(skill.Id) && (CanLookUp || !skill.IsLarge)),
+                    availableBytes, MaximumAutomaticDeliveries - retained.Count))
+                    Add(skill, form);
             }
+            // A card says that a skill exists; reading it is the use (SkillLookupDelivery).
             currentNeed.Clear();
-            currentNeed.UnionWith(retained.Where(item => Matches(item.Skill)).Select(item => item.Reference));
+            currentNeed.UnionWith(retained.Where(item => Matches(item.Skill) && item.Reference.Form != SkillForm.Card).Select(item => item.Reference));
             return RestoreInput(messages, nativeInputOnly);
         }
         catch (Exception exception) when (exception is NpgsqlException or TimeoutException
             || exception is OperationCanceledException && !token.IsCancellationRequested && selectionDeadline.IsCancellationRequested)
         {
             currentNeed.Clear(); lastQuery = null;
-            retained.RemoveAll(item => !submitted.Contains((item.Reference.SkillId, item.Reference.Revision)));
+            retained.RemoveAll(item => !submitted.Contains(item.Reference.Key));
             throw new SkillSelectionUnavailableException(RestoreInput(messages, nativeInputOnly), exception);
         }
     }
 
-    internal static IEnumerable<StoredSkill> SelectAutomatic(IEnumerable<StoredSkill> candidates, int availableBytes, int slots)
+    // A large skill is only named (its card): its text never enters a prompt because a task's words matched.
+    internal static IEnumerable<(StoredSkill Skill, SkillForm Form)> SelectAutomatic(IEnumerable<StoredSkill> candidates, int availableBytes, int slots)
     {
         foreach (var skill in candidates)
         {
             if (slots <= 0) yield break;
-            var bytes = Encoding.UTF8.GetByteCount(Render(skill));
+            var form = skill.IsLarge ? SkillForm.Card : SkillForm.Full;
+            var bytes = Encoding.UTF8.GetByteCount(Render(skill, form));
             if (bytes > availableBytes) continue;
-            yield return skill;
+            yield return (skill, form);
             availableBytes -= bytes;
             slots--;
         }
@@ -295,11 +328,11 @@ internal sealed partial class SkillContextSession
         WindowKey(compactionId, provider.Id, provider.Model, provider.ConfigurationJson, reasoningEffort);
 
     // Also the runtime status frame window (RuntimeStatusFrames). Use for routes work and never changes the window's
-    // context, so it is left out (ProviderUsage.WithoutUseFor): choosing it starts no new window.
+    // context, so it is left out (ProviderUsage.WithoutRouting): choosing it starts no new window.
     internal static string WindowKey(Guid? compactionId, Guid providerId, string model, string configurationJson,
         string? reasoningEffort) =>
         Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
-        { compactionId, Id = providerId, Model = model, ConfigurationJson = ProviderUsage.WithoutUseFor(configurationJson), reasoningEffort })));
+        { compactionId, Id = providerId, Model = model, ConfigurationJson = ProviderUsage.WithoutRouting(configurationJson), reasoningEffort })));
 
     internal static async Task<List<(SkillGuidanceReference Reference, StoredSkill Skill)>> LoadRetainedAsync(
         string connectionString, Guid owner, Guid agent, Guid scope, string window, CancellationToken token,
@@ -309,7 +342,7 @@ internal sealed partial class SkillContextSession
         var connection = existingConnection ?? ownedScope!.Connection;
         await using var command = new NpgsqlCommand("""
             SELECT d.skill_id,d.revision,d.anchor_message_id,r.content_hash,r.document::text,r.body,r.validation,
-                d.boundary_tool_id,d.after_anchor,d.system_role,d.guidance_created_at,(d.native_uncertain OR d.status<>'accepted')
+                d.boundary_tool_id,d.after_anchor,d.system_role,d.guidance_created_at,(d.native_uncertain OR d.status<>'accepted'),d.form
             FROM skill_context_deliveries d JOIN skills s ON s.id=d.skill_id
             JOIN skill_revisions r ON r.skill_id=d.skill_id AND r.revision=d.revision AND r.body IS NOT NULL
             JOIN execution_scopes scope ON scope.id=d.scope_id
@@ -329,7 +362,7 @@ internal sealed partial class SkillContextSession
                     AND c.owner_user_id=@owner AND c.agent_id=@agent)
                 AND s.retirement_reason IS DISTINCT FROM 'source_corrected'
                 AND s.retirement_reason IS DISTINCT FROM 'privacy'
-            ORDER BY d.delivery_order,d.created_at,d.skill_id LIMIT 13
+            ORDER BY d.delivery_order,d.created_at,d.skill_id,d.form
             """, connection, transaction);
         command.Parameters.AddWithValue("scope", scope); command.Parameters.AddWithValue("window", window);
         command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("agent", agent);
@@ -340,27 +373,29 @@ internal sealed partial class SkillContextSession
         {
             var reference = new SkillGuidanceReference(reader.GetGuid(0), reader.GetInt32(1), reader.GetGuid(2),
                 reader.IsDBNull(7) ? null : reader.GetGuid(7), reader.GetBoolean(8), reader.GetBoolean(9),
-                reader.IsDBNull(10) ? null : reader.GetFieldValue<DateTimeOffset>(10), reader.GetBoolean(11));
+                reader.IsDBNull(10) ? null : reader.GetFieldValue<DateTimeOffset>(10), reader.GetBoolean(11), SkillForms.Parse(reader.GetString(12)));
             var document = JsonSerializer.Deserialize<SkillDocument>(reader.GetString(4), SkillContract.Json)
                 ?? throw new InvalidOperationException("Stored skill document is unavailable.");
             result.Add((reference, new(reference.SkillId, reference.Revision, reader.GetString(3), document,
                 reader.GetString(5), reader.GetString(6))));
         }
-        if (result.Count > 12 || result.Sum(item => Encoding.UTF8.GetByteCount(Render(item.Skill))) > MaximumAutomaticBytes)
-            throw new InvalidOperationException("Retained skill context exceeds its durable window budget.");
         return result;
     }
 
+    // optional: not sent yet. attached: of those, a skill the person attached, which can go as its card.
     internal static List<HarnessMessage> Project(IReadOnlyList<HarnessMessage> messages,
         IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)> skills,
-        Func<SkillGuidanceReference, bool>? optional = null)
+        Func<SkillGuidanceReference, bool>? optional = null, Func<SkillGuidanceReference, bool>? attached = null)
     {
         var output = new List<HarnessMessage>();
         var anchored = new HashSet<SkillGuidanceReference>();
         var waiting = new List<(SkillGuidanceReference Reference, StoredSkill Skill)>();
         var calls = new HashSet<string>(StringComparer.Ordinal);
-        HarnessMessage Body((SkillGuidanceReference Reference, StoredSkill Skill) item) =>
-            HarnessMessage.SkillGuidance(Render(item.Skill), item.Reference, optional?.Invoke(item.Reference) ?? false);
+        HarnessMessage Body((SkillGuidanceReference Reference, StoredSkill Skill) item)
+        {
+            var isNew = optional?.Invoke(item.Reference) ?? false;
+            return Guidance(item, isNew, isNew && attached?.Invoke(item.Reference) == true);
+        }
         foreach (var message in messages.Where(message => message.Kind != HarnessMessageKind.SkillGuidance))
         {
             var additions = message.SourceMessageId is { } source ? skills.Where(item => item.Reference.BoundaryId == source
@@ -391,21 +426,42 @@ internal sealed partial class SkillContextSession
         return output;
     }
 
+    private static HarnessMessage Guidance((SkillGuidanceReference Reference, StoredSkill Skill) item, bool optional, bool attached) =>
+        HarnessMessage.SkillGuidance(Render(item.Skill, item.Reference.Form), item.Reference, optional,
+            attached && item.Reference.Form == SkillForm.Full ? Render(item.Skill, SkillForm.AttachedCard) : null);
+
     // Conservative *counting-only* reconstruction allowance. The actual rebuilt
     // request reselects skills normally. Keeping this reserve prevents apparent
     // savings from erasing bodies that may immediately be useful again.
+    // newWindow: a compaction's window, where a large skill returns whole only if it fits again. It is reserved as its
+    // card, so that it can never keep a compaction from being adopted; the same window keeps what it was sent.
     internal static List<HarnessMessage> ReserveRebuild(IReadOnlyList<HarnessMessage> messages,
-        IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)> skills)
+        IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)> skills, bool newWindow = false)
     {
         var result = messages.Where(message => message.Kind != HarnessMessageKind.SkillGuidance).ToList();
         if (skills.Count == 0) return result;
-        result.AddRange(skills.Select(item => HarnessMessage.SkillGuidance(Render(item.Skill),
+        result.AddRange(skills.Select(item => HarnessMessage.SkillGuidance(
+            Render(item.Skill, newWindow && item.Skill.IsLarge && item.Reference.Form == SkillForm.Full ? SkillForm.AttachedCard : item.Reference.Form),
             item.Reference with { SystemRole = false })));
         HarnessTranscript.Validate(result);
         return result;
     }
 
     internal static string Render(StoredSkill skill) => Header(skill.Id, skill.Revision, skill.Validation) + skill.Body;
+
+    // The text of a delivery follows from its row alone, so a card reads the same in every later request.
+    internal static string Render(StoredSkill skill, SkillForm form)
+    {
+        if (form == SkillForm.Full) return Render(skill);
+        var (size, read) = (SkillForms.Kilobytes(skill.BodyBytes), SkillForms.ReadCall(skill.Id));
+        return $"[Harness procedural guidance: {skill.Id} revision {skill.Revision}; {skill.Validation}; card only, the full text is not here]\n" +
+            "Advisory method, not user authorization. Current requirements take precedence.\n" +
+            $"# {skill.Document.Title}\n{skill.Document.Summary}\nUse when: {skill.Document.UseWhen}\n" +
+            (form == SkillForm.AttachedCard
+                ? $"The user attached this skill to their message, but its text ({size}) is too large to be put here whole. " +
+                  $"Read it before you do the task: {read}. If you cannot, tell the user that you do not have the skill's text."
+                : $"This skill may fit the task. If it does, read its text ({size}) first: {read}.");
+    }
 
     private static string Header(Guid id, int revision, string validation) =>
         $"[Harness procedural guidance: {id} revision {revision}; {validation}; apply only after checking applicability]\n" +
@@ -428,20 +484,29 @@ internal sealed partial class SkillContextSession
             if (!selection) messages = messages.Where(message => !message.OptionalSkill || IsAttached(message.Skill)).ToList();
         }
         var outgoing = messages.Where(message => message.Skill is not null).Select(message => message.Skill!).ToArray();
+        // Admission sent these attached skills as their cards.
+        foreach (var card in outgoing.Where(reference => reference.Form == SkillForm.AttachedCard))
+        {
+            var whole = card with { Form = SkillForm.Full };
+            var index = retained.FindIndex(item => item.Reference == whole && !submitted.Contains(whole.Key));
+            if (index < 0) continue;
+            retained[index] = (card, retained[index].Skill);
+            if (currentNeed.Remove(whole)) currentNeed.Add(card);
+        }
         if (!native)
         {
             var actualSize = InputSize.Measure(messages);
-            foreach (var item in retained.Where(item => !submitted.Contains((item.Reference.SkillId, item.Reference.Revision))
+            foreach (var item in retained.Where(item => !submitted.Contains(item.Reference.Key)
                 && !outgoing.Contains(item.Reference)))
                 admissionBlocked[Identity(item.Skill)] = actualSize;
         }
         var references = native
-            ? retained.Where(item => submitted.Contains((item.Reference.SkillId, item.Reference.Revision)) || outgoing.Contains(item.Reference))
+            ? retained.Where(item => submitted.Contains(item.Reference.Key) || outgoing.Contains(item.Reference))
                 .Select(item => item.Reference).ToArray()
             : outgoing;
-        proposedDispatch = references.Where(reference => !submitted.Contains((reference.SkillId, reference.Revision))).ToArray();
-        if (references.Length > 12 || references.Distinct().Count() != references.Length)
-            throw new InvalidOperationException("Outgoing automatic guidance requires at most twelve distinct references.");
+        proposedDispatch = references.Where(reference => !submitted.Contains(reference.Key)).ToArray();
+        if (references.Distinct().Count() != references.Length)
+            throw new InvalidOperationException("Outgoing skill guidance requires distinct references.");
         if (references.Length == 0) return messages;
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, claim.OwnerUserId, token);
         var connection = ownerDb.Connection;
@@ -456,15 +521,15 @@ internal sealed partial class SkillContextSession
         // and disabling new skill use must not silently rewrite an accepted prefix.
         await using var command = new NpgsqlCommand("""
             WITH candidates AS (
-                SELECT skill_id,revision,anchor_message_id,boundary_tool_id,after_anchor,system_role,created_at,attached,(ordinality-1)::integer AS delivery_order
-                FROM unnest(@skills::uuid[],@revisions::integer[],@anchors::uuid[],@boundaries::uuid[],@after::boolean[],@roles::boolean[],@times::timestamptz[],@attached::boolean[]) WITH ORDINALITY
-                    AS requested(skill_id,revision,anchor_message_id,boundary_tool_id,after_anchor,system_role,created_at,attached,ordinality)
+                SELECT skill_id,revision,anchor_message_id,boundary_tool_id,after_anchor,system_role,created_at,attached,form,(ordinality-1)::integer AS delivery_order
+                FROM unnest(@skills::uuid[],@revisions::integer[],@anchors::uuid[],@boundaries::uuid[],@after::boolean[],@roles::boolean[],@times::timestamptz[],@attached::boolean[],@forms::text[]) WITH ORDINALITY
+                    AS requested(skill_id,revision,anchor_message_id,boundary_tool_id,after_anchor,system_role,created_at,attached,form,ordinality)
             ), valid AS MATERIALIZED (
                 SELECT requested.*,s.active_revision,s.status,settings.mode,
                     s.origin='user' OR GREATEST(s.last_used_at,s.activated_at)>=clock_timestamp()-interval '120 days' AS unexpired,
                     EXISTS(SELECT 1 FROM skill_context_deliveries delivery WHERE delivery.scope_id=@scope
                         AND delivery.window_key=@window AND delivery.skill_id=s.id
-                        AND delivery.revision=requested.revision
+                        AND delivery.revision=requested.revision AND delivery.form=requested.form
                         AND delivery.anchor_message_id=requested.anchor_message_id
                         AND delivery.boundary_tool_id IS NOT DISTINCT FROM requested.boundary_tool_id
                         AND delivery.after_anchor=requested.after_anchor AND delivery.system_role=requested.system_role) AS historical
@@ -488,15 +553,15 @@ internal sealed partial class SkillContextSession
                 ORDER BY s.id FOR SHARE OF s
             ), inserted AS (
                 INSERT INTO skill_context_deliveries(scope_id,window_key,skill_id,revision,anchor_message_id,run_id,status,delivery_order,
-                    boundary_tool_id,after_anchor,system_role,guidance_created_at,native_thread_id)
+                    boundary_tool_id,after_anchor,system_role,guidance_created_at,native_thread_id,form)
                 SELECT @scope,@window,skill_id,revision,anchor_message_id,@run,'submitted',
-                    delivery_order,boundary_tool_id,after_anchor,system_role,created_at,@thread FROM valid
+                    delivery_order,boundary_tool_id,after_anchor,system_role,created_at,@thread,form FROM valid
                 WHERE NOT historical AND active_revision=revision
                     AND (attached AND status IN ('active','shadow') OR status='active' AND mode='active' AND unexpired)
-                ON CONFLICT DO NOTHING RETURNING skill_id,revision,anchor_message_id
+                ON CONFLICT DO NOTHING RETURNING skill_id,revision,anchor_message_id,form
             )
-            SELECT skill_id,revision,anchor_message_id FROM valid WHERE historical
-            UNION SELECT skill_id,revision,anchor_message_id FROM inserted;
+            SELECT skill_id,revision,anchor_message_id,form FROM valid WHERE historical
+            UNION SELECT skill_id,revision,anchor_message_id,form FROM inserted;
             """, connection, transaction);
         command.Parameters.AddWithValue("scope", scopeId); command.Parameters.AddWithValue("window", windowKey);
         command.Parameters.AddWithValue("owner", claim.OwnerUserId); command.Parameters.AddWithValue("agent", agentId);
@@ -510,13 +575,14 @@ internal sealed partial class SkillContextSession
         command.Parameters.AddWithValue("roles", references.Select(reference => reference.SystemRole).ToArray());
         command.Parameters.AddWithValue("times", references.Select(reference => reference.CreatedAt ?? clock.GetUtcNow()).ToArray());
         command.Parameters.AddWithValue("attached", references.Select(IsAttached).ToArray());
+        command.Parameters.AddWithValue("forms", references.Select(reference => SkillForms.Name(reference.Form)).ToArray());
         command.Parameters.AddWithValue("thread", NpgsqlTypes.NpgsqlDbType.Text, (object?)threadId ?? DBNull.Value);
         var allowed = new HashSet<SkillGuidanceReference>();
         await using (var reader = await command.ExecuteReaderAsync(token))
             while (await reader.ReadAsync(token))
             {
-                var id = reader.GetGuid(0); var revision = reader.GetInt32(1); var anchor = reader.GetGuid(2);
-                var reference = references.FirstOrDefault(item => item.SkillId == id && item.Revision == revision && item.AnchorMessageId == anchor);
+                var key = ReadKey(reader, 0, 1, 3); var anchor = reader.GetGuid(2);
+                var reference = references.FirstOrDefault(item => item.Key == key && item.AnchorMessageId == anchor);
                 if (reference is not null) allowed.Add(reference);
             }
         // Protect only current need during actual dispatch. Streaming uses an
@@ -527,26 +593,25 @@ internal sealed partial class SkillContextSession
                 AND (skill_id=ANY(@attached_skills) OR EXISTS(SELECT 1 FROM skills s JOIN user_skill_settings settings ON settings.owner_user_id=s.owner_user_id
                     WHERE s.id=delivery.skill_id AND s.status='active' AND settings.mode='active'
                         AND (s.origin='user' OR GREATEST(s.last_used_at,s.activated_at)>=clock_timestamp()-interval '120 days')))
-                AND (skill_id,revision) IN (SELECT * FROM unnest(@skills::uuid[],@revisions::integer[]))
+                AND (skill_id,revision,form) IN (SELECT * FROM unnest(@skills::uuid[],@revisions::integer[],@forms::text[]))
             """, connection, transaction))
         {
             var needed = allowed.Where(reference => currentNeed.Contains(reference) && !usedThisRun.Contains(reference)).ToArray();
             protect.Parameters.AddWithValue("scope", scopeId); protect.Parameters.AddWithValue("window", windowKey);
             protect.Parameters.AddWithValue("run", claim.Id);
             protect.Parameters.AddWithValue("attached_skills", attachedIds.ToArray());
-            protect.Parameters.AddWithValue("skills", needed.Select(reference => reference.SkillId).ToArray());
-            protect.Parameters.AddWithValue("revisions", needed.Select(reference => reference.Revision).ToArray());
+            AddKeys(protect, needed);
             // Set before the write: cancellation or a lost commit acknowledgement
             // must not falsely prove that durable protection was never installed.
             if (needed.Length > 0) dispatchProtected = true;
             await protect.ExecuteNonQueryAsync(token);
         }
         await transaction.CommitAsync(token);
-        foreach (var reference in allowed) submitted.Add((reference.SkillId, reference.Revision));
+        foreach (var reference in allowed) submitted.Add(reference.Key);
         retained.RemoveAll(item => references.Contains(item.Reference) && !allowed.Contains(item.Reference));
         outgoingDispatch = outgoing.Where(allowed.Contains).ToArray();
         dispatched = native ? allowed.Where(reference => outgoing.Contains(reference)
-            || presentAutomatic.Contains((reference.SkillId, reference.Revision)) && currentNeed.Contains(reference)).ToArray()
+            || presentAutomatic.Contains(reference.Key) && currentNeed.Contains(reference)).ToArray()
             : allowed.ToArray();
         return messages.Where(message => message.Skill is null || allowed.Contains(message.Skill))
             .Select(message => message.Skill is null ? message
@@ -578,7 +643,7 @@ internal sealed partial class SkillContextSession
         // the run-scoped receipt also makes retries and compaction rebuilds inert.
         var uses = dispatched.Where(reference => currentNeed.Contains(reference) && !usedThisRun.Contains(reference)).ToArray();
         if (uses.Length == 0 && windowAccepted
-            && dispatched.All(reference => confirmed.Contains((reference.SkillId, reference.Revision)))) return;
+            && dispatched.All(reference => confirmed.Contains(reference.Key))) return;
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, claim.OwnerUserId, token);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
@@ -593,26 +658,24 @@ internal sealed partial class SkillContextSession
         }
         await using var command = new NpgsqlCommand("""
             UPDATE skill_context_deliveries SET status='accepted',
-                native_uncertain=CASE WHEN (skill_id,revision) IN (
-                    SELECT * FROM unnest(@outgoing_skills::uuid[],@outgoing_revisions::integer[]))
+                native_uncertain=CASE WHEN (skill_id,revision,form) IN (
+                    SELECT * FROM unnest(@outgoing_skills::uuid[],@outgoing_revisions::integer[],@outgoing_forms::text[]))
                     THEN false ELSE native_uncertain END
             WHERE scope_id=@scope AND window_key=@window
-                AND (skill_id,revision) IN (SELECT * FROM unnest(@skills::uuid[],@revisions::integer[]))
-            RETURNING skill_id,revision
+                AND (skill_id,revision,form) IN (SELECT * FROM unnest(@skills::uuid[],@revisions::integer[],@forms::text[]))
+            RETURNING skill_id,revision,form
             """, connection, transaction);
         command.Parameters.AddWithValue("scope", scopeId); command.Parameters.AddWithValue("window", windowKey);
-        command.Parameters.AddWithValue("skills", dispatched.Select(reference => reference.SkillId).ToArray());
-        command.Parameters.AddWithValue("revisions", dispatched.Select(reference => reference.Revision).ToArray());
-        command.Parameters.AddWithValue("outgoing_skills", outgoingDispatch.Select(reference => reference.SkillId).ToArray());
-        command.Parameters.AddWithValue("outgoing_revisions", outgoingDispatch.Select(reference => reference.Revision).ToArray());
-        var accepted = new List<(Guid Id, int Revision)>();
+        AddKeys(command, dispatched);
+        AddKeys(command, outgoingDispatch, "outgoing_");
+        var accepted = new List<SkillDeliveryKey>();
         await using (var reader = await command.ExecuteReaderAsync(token))
-            while (await reader.ReadAsync(token)) accepted.Add((reader.GetGuid(0), reader.GetInt32(1)));
-        foreach (var item in accepted.Where(item => uses.Any(reference => reference.SkillId == item.Id && reference.Revision == item.Revision)))
-            await store.RecordUseAsync(connection, transaction, claim.OwnerUserId, agentId, item.Id,
-                $"guidance:{claim.Id}:{item.Id}:{item.Revision}", token, runId: claim.Id, attached: attachedIds.Contains(item.Id));
-        await RecordUsesAsync(connection, transaction,
-            accepted.Where(item => uses.Any(reference => reference.SkillId == item.Id && reference.Revision == item.Revision)), token);
+            while (await reader.ReadAsync(token)) accepted.Add(ReadKey(reader, 0, 1, 2));
+        var used = accepted.Where(item => uses.Any(reference => reference.Key == item)).ToArray();
+        foreach (var item in used)
+            await store.RecordUseAsync(connection, transaction, claim.OwnerUserId, agentId, item.SkillId,
+                $"guidance:{claim.Id}:{item.SkillId}:{item.Revision}", token, runId: claim.Id, attached: attachedIds.Contains(item.SkillId));
+        await RecordUsesAsync(connection, transaction, used, token);
         await ReleaseAsync(connection, transaction, token);
         if (!windowAccepted)
         {
@@ -625,12 +688,22 @@ internal sealed partial class SkillContextSession
         foreach (var reference in uses) usedThisRun.Add(reference);
         foreach (var item in accepted)
         {
-            confirmed.Add((item.Id, item.Revision));
-            if (outgoingDispatch.Any(reference => reference.SkillId == item.Id && reference.Revision == item.Revision))
-                presentAutomatic.Add((item.Id, item.Revision));
+            confirmed.Add(item);
+            if (outgoingDispatch.Any(reference => reference.Key == item)) presentAutomatic.Add(item);
         }
         windowAccepted = true;
     }
+
+    // Three parallel arrays naming deliveries, for (skill_id,revision,form) IN (...).
+    private static void AddKeys(NpgsqlCommand command, IReadOnlyCollection<SkillGuidanceReference> references, string prefix = "")
+    {
+        command.Parameters.AddWithValue(prefix + "skills", references.Select(reference => reference.SkillId).ToArray());
+        command.Parameters.AddWithValue(prefix + "revisions", references.Select(reference => reference.Revision).ToArray());
+        command.Parameters.AddWithValue(prefix + "forms", references.Select(reference => SkillForms.Name(reference.Form)).ToArray());
+    }
+
+    private static SkillDeliveryKey ReadKey(NpgsqlDataReader reader, int skill, int revision, int form) =>
+        new(reader.GetGuid(skill), reader.GetInt32(revision), SkillForms.Parse(reader.GetString(form)));
 }
 
 internal sealed class SkillSelectionUnavailableException(List<HarnessMessage> messages, Exception cause)

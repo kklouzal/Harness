@@ -1,6 +1,6 @@
 import { useId, useRef, useState, type KeyboardEvent } from 'react'
 import { useFocusHandoffOnUnmount } from './cardFocus.ts'
-import { remainingText, useAnswerNow } from './answerDeadline.ts'
+import { countdownText, remainingText, useAnswerNow } from './answerDeadline.ts'
 import { failureText } from './appApi.ts'
 import { useCardAnswer } from './CardAnswer.tsx'
 import {
@@ -22,7 +22,7 @@ const SHOWN_TARGETS = 4
 
 /**
  * A device call that waits for the owner (docs/design/device-protections.md): what the agent wants to do and
- * why, on which device, and the command or path. Nothing runs without an explicit answer; the card disappears
+ * why, on which device, and the command or path. Nothing runs without an explicit answer, and unanswered it declines by itself; the card disappears
  * when the conversation's snapshot no longer lists it. Add folder opens a depth picker with the deepest folder
  * (the narrowest approval) preselected.
  */
@@ -39,10 +39,9 @@ export function DeviceConfirmationCard({ confirmation }: { confirmation: DeviceC
   useFocusHandoffOnUnmount(card)
   const toggle = useRef<HTMLButtonElement>(null)
   const now = useAnswerNow()
-  const remaining = remainingText(confirmation.expiresAt, now)
   // A local timer says nothing about an answer already dispatched. Wait for
   // the server receipt, including when the deadline passes during submission.
-  const expired = !answerStatus && remaining === 'Expired'
+  const expired = !answerStatus && remainingText(confirmation.expiresAt, now) === 'Expired'
   const retired = locked || expired
   const disabled = sending !== null || retired
   const headline = deviceConfirmationHeadline(confirmation)
@@ -80,7 +79,7 @@ export function DeviceConfirmationCard({ confirmation }: { confirmation: DeviceC
     <div className="device-confirmation-header">
       <strong>Device approval</strong>
       <span><span role="status">{status}</span> · <code>{confirmation.toolName}</code>
-        {!retired && sending === null && <> · <time dateTime={confirmation.expiresAt}>{remaining}</time></>}</span>
+        {!retired && sending === null && <> · Declines by itself in <time dateTime={confirmation.expiresAt}>{countdownText(confirmation.expiresAt, now)}</time></>}</span>
     </div>
     <h3 className="device-confirmation-title" id={titleId}>{deviceActionKindLabels[headline]} on <strong>{confirmation.node}</strong></h3>
     {reasons.length === 1
@@ -91,7 +90,7 @@ export function DeviceConfirmationCard({ confirmation }: { confirmation: DeviceC
     {severe && !retired && <p className="device-confirmation-warning">This can make the device unusable. Approve only if you meant it.</p>}
     {requestError && <p className="error" role="alert">{requestError}</p>}
     {feedback}
-    {expired && <p className="muted">The time to answer has passed. Check the conversation for the outcome.</p>}
+    {expired && <p className="muted">The time to answer has passed. An unanswered request is declined, and nothing is run.</p>}
     {!retired && <div className="device-confirmation-actions">
       <button className="primary-button" disabled={disabled} onClick={() => void answer('once')} type="button">
         {sending === 'once' ? 'Approving…' : 'Approve once'}</button>

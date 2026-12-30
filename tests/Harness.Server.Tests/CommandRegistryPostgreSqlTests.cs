@@ -152,7 +152,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     ("new", "builtin", "control"), ("stop", "builtin", "control"), ("model", "builtin", "control"),
                     ("think", "builtin", "control"), ("status", "builtin", "control"), ("help", "builtin", "control"),
                     ("compact", "builtin", "control"), ("init", "builtin", "turn"), ("btw", "builtin", "control"),
-                    ("mcp", "builtin", "control"),
+                    ("goal", "builtin", "turn"), ("mcp", "builtin", "control"),
                     ("claude-only", "claude", "turn"), ("deploy", "workspace", "turn"), ("review", "global", "turn"),
                 ], commands);
                 var stop = listing.GetProperty("commands")[1];

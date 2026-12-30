@@ -87,6 +87,7 @@ internal sealed class ExecJobStore(
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         CancelResult? result = null;
+        MovedCommandNotice? moved = null;
         await using (var command = new NpgsqlCommand("""
             UPDATE exec_jobs SET status='cancelled',
                 completed_at=GREATEST(clock_timestamp(), COALESCE(started_at, created_at)),
@@ -95,14 +96,19 @@ internal sealed class ExecJobStore(
             WHERE id=@id AND conversation_id=@conversation AND owner_user_id=@owner
               AND status IN ('queued', 'running')
             RETURNING id, command, status, created_at, started_at, completed_at, exit_code, error,
-                      stdout_bytes, stderr_bytes, stdout_path, stderr_path, timeout_seconds, process_settled_at;
+                      stdout_bytes, stderr_bytes, stdout_path, stderr_path, timeout_seconds, process_settled_at, moved;
             """, connection, transaction))
         {
             command.Parameters.AddWithValue("id", jobId);
             command.Parameters.AddWithValue("conversation", conversationId);
             command.Parameters.AddWithValue("owner", ownerId);
             await using var reader = await command.ExecuteReaderAsync(token);
-            if (await reader.ReadAsync(token)) result = ReadCancelResult(reader);
+            if (await reader.ReadAsync(token))
+            {
+                result = ReadCancelResult(reader);
+                // Without its output, which the worker adds once the command has ended.
+                if (reader.GetBoolean(14)) moved = new();
+            }
         }
         if (result is not null)
         {
@@ -124,7 +130,8 @@ internal sealed class ExecJobStore(
                     result.Error,
                     result.StdoutBytes,
                     result.StderrBytes,
-                    token);
+                    token,
+                    moved);
             }
             // Signal while the UPDATE still holds its row lock. This prevents a naturally
             // exiting worker from unregistering between durable cancellation and the signal.
@@ -503,7 +510,9 @@ internal sealed class ExecJobStore(
     }
 
     internal static string JobOutputPath(Guid conversationId, Guid jobId, string fileName) =>
-        $".harness/exec-jobs/{conversationId:D}/{jobId:D}/{fileName}";
+        $"{JobOutputDirectory(conversationId, jobId)}/{fileName}";
+
+    internal static string JobOutputDirectory(Guid conversationId, Guid jobId) => $".harness/exec-jobs/{conversationId:D}/{jobId:D}";
 
     internal sealed record ProviderPayloadRead(object Payload, string? Status)
     {

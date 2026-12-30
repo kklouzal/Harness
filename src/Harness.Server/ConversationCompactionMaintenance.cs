@@ -78,9 +78,9 @@ internal sealed class ConversationCompactionMaintenance(
     internal Task<ConversationCompactionOutcome> MaintainAtBoundaryAsync(
         Guid ownerUserId, Guid conversationId, Guid triggerRunId,
         ProviderConfig contextProvider, ContextRequestMeasurement measurement,
-        CancellationToken cancellationToken, bool compacted = false) =>
+        CancellationToken cancellationToken, bool compacted = false, long? roomNeeded = null) =>
         MaintainAsync(ownerUserId, conversationId, triggerRunId, contextProvider,
-            null, false, cancellationToken, measurement, compacted: compacted);
+            null, false, cancellationToken, measurement, compacted: compacted, roomNeeded: roomNeeded);
 
     internal Task<ConversationCompactionOutcome> CompactAsync(
         Guid ownerUserId,
@@ -114,7 +114,9 @@ internal sealed class ConversationCompactionMaintenance(
         CancellationToken cancellationToken,
         ContextRequestMeasurement? boundaryMeasurement = null,
         bool requireFailureSettlement = false,
-        bool compacted = false)
+        bool compacted = false,
+        // What must fit beside the compacted history, the reply's reserve included (a subagent's report, LongWakes).
+        long? roomNeeded = null)
     {
         ArgumentNullException.ThrowIfNull(contextProvider);
         ProviderCompactionService.ValidateCompactionHint(hint);
@@ -336,6 +338,14 @@ internal sealed class ConversationCompactionMaintenance(
                     projected.Messages, projected.Tools, triggerRunId, boundarySplitRunId);
                 suffix = await SelectProtectedSuffixAsync();
             }
+            // Recent history that would leave no room for it is summarized too: only the active run is kept.
+            if (roomNeeded is { } room && (suffix is null
+                || Math.Max(0L, currentUsage - await MeasureGroupsAsync(0, groups.Count)) + suffix.Value.Usage
+                    + LongEventAdmission.SummaryTokens(await runtimeSettings.GetAsync(cancellationToken)) + room > contextMaximum))
+            {
+                protectedSuffixTarget = 1;
+                suffix = await SelectProtectedSuffixAsync();
+            }
             if (suffix is not { } protectedSuffix)
                 return await FinishAsync(new("no_eligible_history", "The current task and protected recent iterations leave no eligible prefix.", UsageBefore: currentUsage, UsageUnit: usageUnit));
             var (retainedCount, protectedSuffixUsage) = protectedSuffix;
@@ -435,7 +445,7 @@ internal sealed class ConversationCompactionMaintenance(
                 recentResult.Content,
                 retainedGroups.SelectMany(group => group.Messages).DistinctBy(message => message.Id).ToArray(),
                 retainedGroups.SelectMany(group => group.Tools).ToArray(), replayPolicy: loaded.ReplayPolicy);
-            compactedTranscript = SkillContextSession.ReserveRebuild(compactedTranscript, loaded.Skills);
+            compactedTranscript = SkillContextSession.ReserveRebuild(compactedTranscript, loaded.Skills, newWindow: true);
             var contextUsageAfter = hasExactMetrics
                 ? ProviderResultContract.ValidatePromptTokenCount(
                     await CountPromptAsync(compactedTranscript))
@@ -463,7 +473,7 @@ internal sealed class ConversationCompactionMaintenance(
                 candidateCompaction,
                 retainedGroups.SelectMany(group => group.Messages).DistinctBy(message => message.Id).ToArray(),
                 retainedGroups.SelectMany(group => group.Tools).ToArray(), replayPolicy: loaded.ReplayPolicy);
-            withReceipt = SkillContextSession.ReserveRebuild(withReceipt, loaded.Skills);
+            withReceipt = SkillContextSession.ReserveRebuild(withReceipt, loaded.Skills, newWindow: true);
             var actualUsageAfter = hasExactMetrics
                 ? ProviderResultContract.ValidatePromptTokenCount(
                     await CountPromptAsync(withReceipt))

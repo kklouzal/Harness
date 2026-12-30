@@ -12,6 +12,8 @@ using System.Text.Json.Serialization;
 internal static class NativeBridgeLimits
 {
     internal const string EnvelopeHeader = "X-Harness-Native-Envelope";
+    // On a turn: the server reads NativeFrame.Step. A server without it refuses a tool frame that has one, so a worker sends none unasked.
+    internal const string StepsHeader = "X-Harness-Native-Steps";
     internal const int MaxEnvelopeHeaderBytes = 4 * 1024;
     // Terminal frames carry both output bounds twice (aggregate and ordered), JSON-escaped.
     internal const int MaxFrameBytes = HarnessProviderLimits.MaxConversationRequestBytes;
@@ -217,7 +219,7 @@ internal static class NativeFrameTypes
 internal sealed record NativeFrame(
     long Seq, string Type, string? Text = null, bool? Flag = null, Guid? Id = null, long? Target = null,
     HarnessSubagentActivity? Subagent = null, HarnessTurnUsage? Usage = null, IReadOnlyList<HarnessOutputItem>? Output = null,
-    NativeWireToolCall? Call = null, NativeWireResult? Result = null, NativeFailure? Failure = null);
+    NativeWireToolCall? Call = null, NativeWireResult? Result = null, NativeFailure? Failure = null, string? Step = null);
 
 internal sealed record NativeWireResult(
     string? ContinuationId, string? NativeTurnId, string? AssistantContent, string? ReasoningContent, HarnessTurnUsage Usage,
@@ -247,12 +249,14 @@ internal sealed record NativeTurnReply(
 internal sealed record NativeSteerRequest(Guid Id, string Content);
 
 /// <summary>Why a turn ended without a result. Kinds preserve the exception categories RunWorker's persistence depends on.</summary>
-internal sealed record NativeFailure(string Kind, string Message, HarnessPartialTurn? Partial = null, string? Capability = null)
+internal sealed record NativeFailure(string Kind, string Message, HarnessPartialTurn? Partial = null, string? Capability = null,
+    long? RetryAfterSeconds = null)
 {
     internal const string Cancelled = "cancelled";
     internal const string Callback = "callback";
     internal const string Timeout = "timeout";
     internal const string Unavailable = "unavailable";
+    internal const string RateLimited = "rate_limited";
     internal const string AuthRequired = "auth_required";
     internal const string ContinuationMissing = "continuation_missing";
     internal const string Unsupported = "unsupported";
@@ -267,6 +271,8 @@ internal sealed record NativeFailure(string Kind, string Message, HarnessPartial
         var message = Bound(exception.Message);
         for (var cause = exception; cause is not null; cause = cause.InnerException)
             if (cause is NativeCallbackFailedException) return new(Callback, "A tool callback failed.", partial);
+        if (NativeRateLimitException.Find(exception) is { } limit)
+            return new(RateLimited, Bound(limit.Message), partial, RetryAfterSeconds: (long?)limit.RetryAfter?.TotalSeconds);
         return exception switch
         {
             OperationCanceledException => new(Cancelled, "The native provider operation was cancelled.", partial),
@@ -304,6 +310,9 @@ internal sealed record NativeFailure(string Kind, string Message, HarnessPartial
                 return partial is null ? new TimeoutException(Message) : new CodexAppServerPartialTimeoutException(partial);
             case Unavailable:
                 return partial is null ? new ProviderUnavailableException(Message) : new ClaudeCodeStreamException(Message, partial);
+            case RateLimited:
+                return new NativeRateLimitException(Message, RetryAfterSeconds is > 0 and <= int.MaxValue and { } seconds
+                    ? TimeSpan.FromSeconds(seconds) : null, partial);
             case AuthRequired:
                 return new ProviderUnavailableException(Message);
             case ContinuationMissing:

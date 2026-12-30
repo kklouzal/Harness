@@ -360,10 +360,14 @@ async fn a48_uninstall_works_offline_and_preserves_user_files() {
     assert!(env.root.join("data/applications/harness-companion.desktop").exists());
     let project = env.root.join("home/project.txt");
     std::fs::write(&project, b"mine").unwrap();
+    let permissions = env.root.join("home/.local/state/harness-companion");
+    std::fs::create_dir_all(&permissions).unwrap();
+    std::fs::write(permissions.join("wayland-portal-token"), b"token").unwrap();
     let launcher = env.install_root().join("harness-companion");
     let output = env.command(&launcher).args(["uninstall", "--keep-trust"]).output().unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(!env.install_root().exists());
+    assert!(!permissions.exists(), "a later installation asks for the screen again");
     assert!(!env.root.join("config/autostart/harness-companion.desktop").exists());
     assert!(!env.root.join("data/applications/harness-companion.desktop").exists());
     assert_eq!(std::fs::read(&project).unwrap(), b"mine");

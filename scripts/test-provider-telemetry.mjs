@@ -4,6 +4,7 @@ import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { companionFixtureBody } from './companion-test-fixture.mjs'
 import { attentionPage } from './attention-test-fixture.mjs'
+import { conversationList } from './conversation-list-fixture.mjs'
 import { fixtureStorageKey, installSessionRoutes } from './session-test-fixture.mjs'
 import { COMPOSER_SESSION_KEY } from '../web/src/composerSession.ts'
 import { webAppBuild } from './web-build-fixture.mjs'
@@ -68,7 +69,7 @@ try {
     reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120,
     backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4,
     archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000,
-    compactionEnableThinking: false, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3,
+    compactionEnableThinking: false, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, goalMaximumFollowUps: 50,
     compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true,
     revision: 7,
   }
@@ -77,12 +78,13 @@ try {
     if (url.origin !== origin) { errors.push('Unexpected external request'); return route.abort() }
     if (!pathname.startsWith('/api/')) return route.continue()
     if (pathname === '/api/agents') return route.fulfill({ json: [{ id: agentId, ownerUserId: 'fixture-user', name: 'Fixture agent', systemPrompt: '' }] })
-    if (pathname === `/api/agents/${agentId}/conversations`) return route.fulfill({ json: [{
+    if (pathname === '/api/projects') return route.fulfill({ json: [] })
+    if (pathname === '/api/conversations') return route.fulfill({ json: conversationList(url, [{
       id: conversationId, ownerUserId: 'fixture-user', agentId, title: 'Fixture conversation',
       providerId: 'provider-a', providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null,
       projectId: null,
       parentConversationId: null,
-    }] })
+    }]) })
     if (pathname === `/api/conversations/${conversationId}/events`) return route.fulfill({ contentType: 'text/event-stream', body:
       'event: conversation-state\ndata: ' + JSON.stringify({ conversationId, agentId, messages,
         runs: currentRuns(), reasoningMessages: [], toolExecutions: [], execJobs,

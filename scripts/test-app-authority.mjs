@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { companionFixtureBody } from './companion-test-fixture.mjs'
 import { attentionPage } from './attention-test-fixture.mjs'
+import { conversationList } from './conversation-list-fixture.mjs'
 import { installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
 import { isConversationState } from '../web/src/appState.ts'
 import { webAppBuild } from './web-build-fixture.mjs'
@@ -94,7 +95,7 @@ try {
   }
   const settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4,
     archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000,
-    compactionEnableThinking: false, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
+    compactionEnableThinking: false, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, goalMaximumFollowUps: 50, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
   const plugin = { type: 'tensorfold', displayName: 'TensorFold', capabilities: 1, capabilityNames: ['health', 'modelCatalog'], supportedPurposes: ['chat'], configurationFields: [
     { key: 'baseUrl', label: 'Base URL', kind: 'httpUrl', required: true, helpText: null, minimum: null, maximum: null, maximumLength: 2000, projectionName: 'baseUrl' },
   ] }
@@ -139,7 +140,8 @@ try {
       agent = { ...agent, ...request.postDataJSON() }; storedCount = 500
       return route.fulfill({ json: agent })
     }
-    if (pathname === `/api/agents/${agentId}/conversations`) return route.fulfill({ json: [conversation] })
+    if (pathname === '/api/projects') return route.fulfill({ json: [] })
+    if (pathname === '/api/conversations') return route.fulfill({ json: conversationList(url, [conversation]) })
     // Whole histories: every window reaches the first run.
     if (pathname === `/api/conversations/${conversationId}/history-window`) return route.fulfill({ json: { fromRunId: null } })
     if (pathname === `/api/conversations/${conversationId}/messages`) return route.fulfill({ json: messages })

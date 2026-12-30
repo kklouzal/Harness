@@ -17,10 +17,12 @@ import { isProviderMetrics } from './providerTelemetry.ts'
 import { isExecJobBase, isExecJobScheduling } from './execJobScheduling.ts'
 import { isMaintenanceFailures } from './maintenanceFailures.ts'
 import { isTaskLedger } from './taskLedger.ts'
+import { isConversationGoal } from './goal.ts'
 import { isCodingSnapshot } from './codingApi.ts'
 import { isSubagentList } from './subagents.ts'
 import { isDeviceConfirmationList } from './deviceProtections.ts'
 import { isMcpElicitationList } from './mcp.ts'
+import { isMovedCommand, latestMovedCommand, type MovedCommand } from './backgroundCommand.ts'
 import { MAX_TOOL_OUTPUT_BYTES, withKnownToolOutput } from './toolOutput.ts'
 
 // steered: delivered into the active run. pending: Harness owns delivery (the
@@ -99,21 +101,32 @@ export const toolBubblePresentation = (tool: {
   command: string | null
   startedAt?: string | null
   completedAt?: string | null
+  background?: MovedCommand
 }) => {
   const name = tool.providerToolName ?? 'exec'
-  const duration = tool.startedAt && tool.completedAt ? toolDurationText(Date.parse(tool.completedAt) - Date.parse(tool.startedAt)) : null
+  // A command that moved to the background shows how it stands there; the call itself ended with the move.
+  const moved = tool.background
+  const completedAt = moved ? moved.completedAt : tool.completedAt
+  const exitCode = moved ? moved.exitCode : tool.exitCode
+  const duration = tool.startedAt && completedAt ? toolDurationText(Date.parse(completedAt) - Date.parse(tool.startedAt)) : null
   const displayName = name === 'exec_interactive'
     ? 'interactive terminal'
     : name === 'playwright_page' || name === 'playwright_act' || name === 'playwright_inspect' ? 'browser' : name
-  const phase = tool.status === 'pending'
+  const phase = moved
+    ? moved.completedAt === null ? 'running in the background' : `${statusWords(moved.status)} in the background`
+    : tool.status === 'pending'
     ? 'queued'
     : tool.status === 'running'
       ? 'executing'
       : statusWords(tool.status)
   return {
-    ariaLabel: `${displayName} tool ${statusWords(tool.status)}`,
+    ariaLabel: `${displayName} tool ${moved ? phase : statusWords(tool.status)}`,
     open: tool.status !== 'succeeded',
-    phaseNote: tool.status === 'pending'
+    phaseNote: moved
+      ? moved.completedAt === null
+        ? 'Moved to the background: the command keeps running, and the agent gets its result when it ends.'
+        : 'Ended after it moved to the background. Its output is under Background jobs.'
+      : tool.status === 'pending'
       ? 'Arguments received; waiting for Harness to start this tool.'
       : tool.status === 'running'
         ? name === 'exec_interactive'
@@ -122,7 +135,7 @@ export const toolBubblePresentation = (tool: {
         : tool.status === 'succeeded' && name === 'exec'
           ? 'Exec request completed. Check command or background-job results and test assertions before treating the work as verified.'
           : null,
-    summary: `${displayName} · ${phase}${tool.exitCode !== null ? ` · exit ${tool.exitCode}` : ''}${duration ? ` · ${duration}` : ''}${
+    summary: `${displayName} · ${phase}${exitCode !== null ? ` · exit ${exitCode}` : ''}${duration ? ` · ${duration}` : ''}${
       tool.command && tool.command !== name ? ` · ${tool.command}` : ''
     }`,
   }
@@ -144,6 +157,7 @@ export const isTerminalToolStatus = (status: string): boolean =>
 
 export function reconcileToolExecutions<T extends Pick<SnapshotToolExecution, 'id' | 'requestedAt' | 'status'> & {
   stdout?: string | undefined; stderr?: string | undefined; stdoutBytes?: number | undefined; stderrBytes?: number | undefined
+  background?: MovedCommand
 }>(
   current: T[], updates: T[],
 ): T[] {
@@ -154,22 +168,26 @@ export function reconcileToolExecutions<T extends Pick<SnapshotToolExecution, 'i
     // Buffered snapshots can predate REST completion. A tool execution never
     // moves backwards; equal phases still accept refreshed output/metadata.
     // An update listed without output keeps the output already known for it.
-    if (!existing || phase(update) >= phase(existing)) merged.set(update.id, withKnownToolOutput(existing, update))
+    if (existing && phase(update) < phase(existing)) continue
+    const known = withKnownToolOutput(existing, update)
+    const background = latestMovedCommand(existing?.background, known.background)
+    merged.set(update.id, background === undefined || background === known.background ? known : { ...known, background })
   }
   return sortByTimestampThenId(merged.values(), (tool) => tool.requestedAt, (tool) => tool.id)
 }
 
-export const toolGroupPresentation = (tools: readonly { status: string }[]) => {
+export const toolGroupPresentation = (tools: readonly { status: string; background?: MovedCommand }[]) => {
   const count = tools.length
   const requests = `${count} tool request${count === 1 ? '' : 's'}`
   const processing = tools.some((tool) => !isTerminalToolStatus(tool.status))
   const hasErrors = tools.some((tool) =>
     isTerminalToolStatus(tool.status) && tool.status !== 'succeeded')
-  const summary = processing
+  const inBackground = tools.filter((tool) => tool.background?.completedAt === null).length
+  const summary = (processing
     ? `Processing ${requests}…`
     : hasErrors
       ? `${requests} completed with errors`
-      : `${requests} completed`
+      : `${requests} completed`) + (inBackground > 0 ? ` · ${inBackground} running in the background` : '')
   return {
     ariaLabel: summary.replace(/…$/, ''),
     hasErrors,
@@ -306,28 +324,6 @@ export function transitionConversationLoad<T>(
   }
 }
 
-type ConversationResource = {
-  id: string
-  ownerUserId: string
-  agentId: string
-  title: string
-}
-
-export function reconcileConversationResource<T extends ConversationResource>(
-  current: T[],
-  updated: T,
-  listedAgentId: string | null,
-): T[] {
-  if (updated.agentId !== listedAgentId) return current
-  const reconciled = current.some((item) => item.id === updated.id)
-    // A single-conversation response carries no list-only fields (lastActivityAt): the listed row's are kept.
-    ? current.map((item) => item.id === updated.id ? { ...item, ...updated } : item)
-    : [...current, updated]
-  return reconciled.sort(
-    (left, right) => left.title.localeCompare(right.title) || left.id.localeCompare(right.id),
-  )
-}
-
 type ConversationSelection = {
   agentId: string | null
   conversationId: string | null
@@ -340,20 +336,6 @@ export function conversationSelectionMatches(
 ): boolean {
   return request.version === current.version && request.agentId === current.agentId &&
     request.conversationId === current.conversationId
-}
-
-/** The conversation shown after deleting the shown one: its neighbour in the Chat rail
- * (ordinary conversations only); none for a coding conversation, so Coding mode shows its empty
- * state rather than a conversation of the other mode. */
-export function adjacentConversationIdAfterDelete(
-  conversations: readonly { id: string; projectId: string | null; parentConversationId?: string | null }[],
-  deletedConversationId: string,
-): string | null {
-  const deleted = conversations.find(({ id }) => id === deletedConversationId)
-  if (!deleted || deleted.projectId !== null) return null
-  const listed = conversations.filter(({ projectId, parentConversationId }) => projectId === null && !parentConversationId)
-  const deletedIndex = listed.indexOf(deleted)
-  return listed[deletedIndex + 1]?.id ?? listed[deletedIndex - 1]?.id ?? null
 }
 
 export type LiveToolCallStart = {
@@ -374,6 +356,8 @@ type ValidConversationState = {
   interactiveSessions: SnapshotInteractiveSession[]
   compactions: SnapshotConversationCompaction[]
   taskLedger: import('./taskLedger.ts').TaskLedger | null
+  /** Absent when the conversation has no goal. */
+  goal?: import('./goal.ts').ConversationGoal
   maintenanceFailures?: import('./appTypes.ts').MaintenanceFailure[]
   coverage?: import('./appTypes.ts').ConversationLiveCoverage
   targetedHistoryInvalidation?: true
@@ -617,7 +601,7 @@ const isToolExecution = (tool: unknown, conversationId: string): tool is Snapsho
   isNullableTimestamp(tool.completedAt) &&
   (tool.question === null || isUserQuestion(tool.question)) &&
   (tool.question === null || tool.status === 'succeeded' && tool.providerToolName === 'ask_user') &&
-  isRewoundFlag(tool.rewound)
+  isRewoundFlag(tool.rewound) && (tool.background === undefined || isMovedCommand(tool.background))
 
 const decodeRows = <T,>(value: unknown, isRow: (row: unknown) => row is T, label: string): T[] => {
   if (!Array.isArray(value) || !value.every(isRow))
@@ -753,6 +737,7 @@ export function isConversationState(
       !Array.isArray(value.reasoningMessages) || !Array.isArray(value.toolExecutions) ||
       !Array.isArray(value.execJobs) || !Array.isArray(value.interactiveSessions) ||
       !Array.isArray(value.compactions) || !isTaskLedger(value.taskLedger) ||
+      ('goal' in value && !isConversationGoal(value.goal)) ||
       ('maintenanceFailures' in value && !isMaintenanceFailures(value.maintenanceFailures)) ||
       ('coverage' in value && !isConversationLiveCoverage(value.coverage)) ||
       ('targetedHistoryInvalidation' in value && (value.targetedHistoryInvalidation !== true || !('coverage' in value))) ||

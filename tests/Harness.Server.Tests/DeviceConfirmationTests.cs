@@ -1,3 +1,5 @@
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
 namespace Harness.Server.Tests;
@@ -58,6 +60,26 @@ public sealed class DeviceConfirmationTests
 
     private static readonly DeviceConfirmationFinding Outside = new("delete_outside_folders", "rm deletes /srv/data/old.log.", ["/srv/data/old.log"],
         ["/srv", "/srv/data"]);
+
+    [Theory]
+    [InlineData(null, 300)]
+    [InlineData("30", 30)]
+    [InlineData("900", 900)]
+    public void AnUnansweredConfirmationDeclinesAfterFiveMinutesUnlessConfigured(string? configured, int seconds) =>
+        Assert.Equal(TimeSpan.FromSeconds(seconds), Service(configured).Timeout);
+
+    [Theory]
+    [InlineData("29")]
+    [InlineData("901")]
+    public void AConfirmationTimeoutOutsideItsBoundsIsRefused(string configured) =>
+        Assert.Contains("from 30 to 900 seconds", Assert.Throws<InvalidOperationException>(() => Service(configured)).Message);
+
+    private static DeviceConfirmationService Service(string? configured) => new(
+        new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:Postgres"] = "Host=unused",
+            [DeviceConfirmationService.TimeoutSetting] = configured
+        }).Build(), new AssistantDeltaBroadcaster(), [], NullLogger<DeviceConfirmationService>.Instance);
 
     [Fact]
     public void ACardOffersEachScopeOnlyWhereItCanBeGranted()
@@ -344,8 +366,10 @@ public sealed class DeviceConfirmationTests
     public void ARefusalReceiptNamesTheKindAndWhatTheUserCanApprove()
     {
         var delete = new DeviceActionDecision([new(DeviceActionKind.DeleteOutsideFolders, "rm deletes /srv/data/old.log.", ["/srv/data/old.log"], ["/srv", "/srv/data"])]);
-        var expired = System.Text.Json.Nodes.JsonNode.Parse(DeviceProtectionReceipts.Refused("dev-01", "expired", delete, ["dev-01"]).Content())!;
+        var expired = System.Text.Json.Nodes.JsonNode.Parse(DeviceProtectionReceipts.Refused("dev-01", "expired", delete, ["dev-01"], TimeSpan.FromSeconds(300)).Content())!;
         Assert.Equal((NodeErrors.ConfirmationExpired, false, false), ((string)expired["code"]!, (bool)expired["executed"]!, (bool)expired["retryable"]!));
+        Assert.Contains("The user did not answer within 300 seconds, so it was treated as declined and nothing was run. Do not repeat it unchanged.",
+            (string)expired["error"]!);
         Assert.Contains("approve it once, for this conversation, or add a folder (/srv, /srv/data)", (string)expired["error"]!);
         Assert.Equal("expired", (string)expired["confirmation"]!["status"]!);
 

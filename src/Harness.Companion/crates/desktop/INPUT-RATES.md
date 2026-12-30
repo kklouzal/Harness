@@ -50,8 +50,12 @@ type` is correctly refused by prevalidation and needs `paste`.
 - **Wayland scrolling:** KDE's portal passes "discrete" steps through as axis values, where a wheel click is 10,
   and negates a smooth vertical value. The backend corrects both for KDE: one tick reached GTK as exactly one
   unit, and positive went down in both units.
-- **Wayland:** the portal takes keysyms. KWin 6.6 produced every character tried: `é € 日本語 😀 Ω`. The portal
-  cannot say in advance which characters a compositor can produce; other compositors are not advertised.
+- **Wayland:** the portal takes keysyms. KWin 6.6 and 6.8 produced every character tried: `é € 日本語 😀 Ω`. The portal
+  cannot say in advance which characters a compositor can produce. GNOME drops the ones its current layout lacks,
+  so the backend reads that layout and refuses them before typing.
+- **Hyprland and Sway:** the backend gives the compositor its own keymap holding the characters of the text, so
+  the person's layout does not matter. At the Wayland rate every printable ASCII character and `é ü € 漢字 жук`
+  arrived in order in a GTK3 window. Higher rates were not tried.
 - **Windows:** `KEYEVENTF_UNICODE`, with surrogate pairs sent in one call. Letters, accents, CJK and emoji arrived exactly in an edit control and in real Notepad.
 - **Paste chord:** Ctrl+V on every backend, so terminals, whose paste is Ctrl+Shift+V, do not paste. That is
   the case `method: type` exists for, and the model verifies with a screenshot.

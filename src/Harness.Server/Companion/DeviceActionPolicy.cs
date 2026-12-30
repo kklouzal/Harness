@@ -94,7 +94,9 @@ internal static class DeviceActionPolicy
             // change it) is not placed above. With the variable's usual value it may be a protected file, and the variable may
             // well still hold that value, so it asks too (fail closed). Only writes are read this way: a delete through such a
             // variable already asks as a path that can't be known.
-            if (!rules.Paths.TrustsVariables && DeviceShellAnalysis.MentionsFolderVariable(command))
+            // XDG_CONFIG_HOME and XDG_DATA_HOME are read this way only: what they hold on the device is not known here.
+            if ((!rules.Paths.TrustsVariables && DeviceShellAnalysis.MentionsFolderVariable(command))
+                || (!rules.Paths.Model.IsWindows && DeviceShellAnalysis.MentionsXdgFolder(command)))
             {
                 var usual = new DeviceShellAnalysis(rules.Paths.WithUsualVariables(), parser, request.Aliases);
                 usual.Analyze(request.Shell, command);
@@ -209,7 +211,7 @@ internal static class DeviceActionPolicy
 /// PROGRAMFILES, PROGRAMW6432, PROGRAMFILES(X86)) still name their usual folders: the temp variables' rule.
 /// </param>
 internal sealed class DevicePathContext(DevicePathModel model, string? home, string? workingDirectory, bool tempVariables = false,
-    bool homeVariables = true, bool appDataVariables = false)
+    bool homeVariables = true, bool appDataVariables = false, bool xdgVariables = false)
 {
     internal DevicePathModel Model { get; } = model;
 
@@ -217,7 +219,16 @@ internal sealed class DevicePathContext(DevicePathModel model, string? home, str
     internal bool TrustsVariables => tempVariables && homeVariables && appDataVariables;
 
     /// <summary>This context with every folder variable taken at its usual value, whatever this command may do to it.</summary>
-    internal DevicePathContext WithUsualVariables() => new(Model, home, WorkingDirectory, tempVariables: true, homeVariables: true, appDataVariables: true);
+    internal DevicePathContext WithUsualVariables() => new(Model, home, WorkingDirectory, tempVariables: true, homeVariables: true, appDataVariables: true,
+        xdgVariables: true);
+
+    /// <summary>The folder XDG_CONFIG_HOME or XDG_DATA_HOME usually names, or null outside <see cref="WithUsualVariables"/>.</summary>
+    internal string? XdgFolder(string name) => (xdgVariables, home, name) switch
+    {
+        (true, not null, "XDG_CONFIG_HOME") => Model.Combine(home, ".config"),
+        (true, not null, "XDG_DATA_HOME") => Model.Combine(home, ".local", "share"),
+        _ => null,
+    };
 
     /// <summary>The home that <c>~</c> and the home variables expand to; null when unknown or not trusted, so such a target asks.</summary>
     internal string? Home { get; } = homeVariables ? home : null;
@@ -460,6 +471,7 @@ internal sealed class DeviceRules
 
     private static readonly string[] StartupFileNames = [".bashrc", ".bash_profile", ".profile", ".zshrc", ".zprofile", "config.fish"];
     private static readonly string[] ToolConfigFileNames = [".gitconfig", ".npmrc", ".pypirc"];
+    private static readonly string[] HyprlandFileNames = ["hyprland.lua", "hyprland.conf"];
 
     /// <summary>Why a write to this path can run code later, or null.</summary>
     internal string? CodeRunningDescription(string path)
@@ -473,6 +485,11 @@ internal sealed class DeviceRules
             return "a PowerShell profile that runs commands later";
         if (ToolConfigFileNames.Any(file => name.Equals(file, _model.ProtectedComparison)))
             return "a tool configuration file that can run commands later";
+        // Anywhere, like the shell files: the settings folder can lie elsewhere (XDG_CONFIG_HOME), or be a link into a
+        // folder of dotfiles.
+        if (!_model.IsWindows && (HyprlandFileNames.Contains(name, StringComparer.Ordinal)
+            || (name == "config" && components.Length > 1 && components[^2] is "sway" or ".sway" or "i3" or ".i3")))
+            return "a desktop configuration file whose programs run at sign-in";
         if (_model.IsWindows && components.Length >= 4 && components[1].Equals("System32", StringComparison.OrdinalIgnoreCase)
             && components[2].Equals("Tasks", StringComparison.OrdinalIgnoreCase) && _model.NamesComponent(components[0], "Windows"))
             return "a scheduled task that runs commands later";
@@ -500,6 +517,8 @@ internal sealed class DeviceRules
             yield return (_model.Combine(_home, ".ssh"), "the SSH folder, whose keys and configuration control sign-ins");
             yield return (_model.Combine(_home, ".config", "autostart"), "the autostart folder, whose programs run at sign-in");
             yield return (_model.Combine(_home, ".config", "systemd", "user"), "the user's systemd folder, whose services run later");
+            yield return (_model.Combine(_home, ".config", "hypr"), "the Hyprland settings folder, whose programs run at sign-in");
+            yield return (_model.Combine(_home, ".config", "sway"), "the Sway settings folder, whose programs run at sign-in");
             yield return (_model.Combine(_home, ".local", "share", "harness-companion"), "the Harness companion's own folder");
             if (_model.IsMacOs)
                 yield return (_model.Combine(_home, "Library", "LaunchAgents"), "the LaunchAgents folder, whose programs run at sign-in");

@@ -29,7 +29,7 @@ internal static class EmbeddingIndexProfile
             provider.BaseUrl?.OriginalString ?? "", provider.Model,
             provider.EmbeddingDimensions?.ToString(CultureInfo.InvariantCulture) ?? "",
             // Use for cannot change a vector (ProviderUsage), so choosing it rebuilds nothing.
-            ProviderUsage.WithoutUseFor(provider.ConfigurationJson),
+            ProviderUsage.WithoutRouting(provider.ConfigurationJson),
             .. includeTimeout ? [((int)provider.RequestTimeout.TotalSeconds).ToString(CultureInfo.InvariantCulture)] : Array.Empty<string>(),
             PolicyVersion,
             .. provider.EmbeddingSpaceGeneration > 0

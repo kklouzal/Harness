@@ -66,7 +66,9 @@ internal sealed record UserNotification(
     string ConversationTitle,
     string AgentName,
     DateTime CreatedAt,
-    Guid? DeviceConfirmationId = null)
+    Guid? DeviceConfirmationId = null,
+    // About the agent's heartbeat: its report, or (turn_failed) that it was switched off after a series of failures.
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Heartbeat = false)
 {
     // DeviceConfirmationId: a needs_input that waits for a device confirmation (docs/design/device-protections.md), so the page
     // says it needs approval. The push payload below does not carry it: the OS only ever shows fixed text.
@@ -397,7 +399,7 @@ internal static class UserNotificationEndpoints
     {
         context.Response.Headers.CacheControl = "no-store";
         AttentionCursor? cursor = null;
-        Guid? agentId = null, conversationId = null;
+        Guid? conversationId = null;
         foreach (var (name, values) in context.Request.Query)
         {
             if (values.Count != 1 || values[0] is not { Length: > 0 } value)
@@ -407,20 +409,17 @@ internal static class UserNotificationEndpoints
                 case "cursor" when AttentionCursor.TryParse(value, out var position):
                     cursor = position;
                     break;
-                case "agentId" when Guid.TryParseExact(value, "D", out var agent):
-                    agentId = agent;
-                    break;
                 case "conversationId" when Guid.TryParseExact(value, "D", out var conversation):
                     conversationId = conversation;
                     break;
-                case "cursor" or "agentId" or "conversationId":
+                case "cursor" or "conversationId":
                     return Results.BadRequest(new { error = $"The attention {name} is malformed." });
                 default:
                     return Results.BadRequest(new { error = "The attention query has an unsupported field." });
             }
         }
         return Results.Ok(await AttentionPages.ReadAsync(configuration.GetConnectionString("Postgres"),
-            currentIdentity.User.Id, cursor, agentId, conversationId, cancellationToken));
+            currentIdentity.User.Id, cursor, conversationId, cancellationToken));
     }
 
     // The bounded protocol never reads questions here: each attention change, the initial
@@ -1103,11 +1102,11 @@ internal sealed class UserNotificationWorker(
     private async Task<IReadOnlyList<UserNotification>> ReadNotificationsAsync(
         Guid ownerUserId, long[] ids, CancellationToken cancellationToken)
     {
-        const string sql = """
+        var sql = $"""
             SELECT event.id, event.owner_user_id, event.kind, event.conversation_id,
                    conversation.agent_id, event.run_id,
                    event.question_execution_id, conversation.title, agent.name,
-                   event.created_at, event.device_confirmation_id
+                   event.created_at, event.device_confirmation_id, {AgentHeartbeat.ConversationSql("event.conversation_id")}
             FROM user_notification_events event
             JOIN conversations conversation ON conversation.id=event.conversation_id
               AND conversation.owner_user_id=event.owner_user_id
@@ -1127,7 +1126,7 @@ internal sealed class UserNotificationWorker(
             notifications.Add(new(reader.GetInt64(0), reader.GetGuid(1), reader.GetString(2), reader.GetGuid(3),
                 reader.GetGuid(4), reader.IsDBNull(5) ? null : reader.GetGuid(5),
                 reader.IsDBNull(6) ? null : reader.GetGuid(6), reader.GetString(7),
-                reader.GetString(8), reader.GetDateTime(9), reader.IsDBNull(10) ? null : reader.GetGuid(10)));
+                reader.GetString(8), reader.GetDateTime(9), reader.IsDBNull(10) ? null : reader.GetGuid(10), reader.GetBoolean(11)));
         return notifications;
     }
 

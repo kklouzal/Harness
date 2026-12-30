@@ -54,7 +54,7 @@ public sealed partial class SubagentStoreTests
                 Assert.Equal(1L, await f.AutonomousWakes(child.Conversation));
                 Assert.NotNull(await f.Activate(child.Conversation));
             }
-            finally { await f.Execute("UPDATE subagent_settings SET active_children_per_agent=4"); }
+            finally { await f.Execute("UPDATE subagent_settings SET active_children_per_agent=0"); }
         });
     }
 

@@ -7,6 +7,7 @@ use harness_companion::app::Connection;
 use harness_companion::credentials;
 use harness_companion::failure::codes;
 use harness_companion::keystore::{FileKeyStore, KeyStore};
+use harness_companion::registration::Registration;
 use harness_companion::state::{ConfigStore, RegistrationState};
 use harness_companion_desktop::Button;
 use harness_companion_protocol::{self as wire, ArtifactChunkHeader, Frame};
@@ -952,6 +953,72 @@ async fn a77_a_retried_stop_cannot_undo_a_resume() {
     app.begin_exit();
     wait_for("exit", || app.exit_finished()).await;
     drop(session);
+}
+
+/// Only the person's switch turns direct control on, it is kept over a restart, and turning it off never waits for the disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_control_starts_off_and_follows_the_persons_switch() {
+    let harness = FakeHarness::start().await;
+    let (bed, fake, app, mut session) = connected(&harness).await;
+    assert_eq!(app.settings_snapshot().direct_control, None, "a desktop with its own permission has no switch");
+    fake.0.lock().unwrap().direct_control = Some(false);
+    let off = session.call_ok("desktop.describe", serde_json::Value::Null, None).await;
+    assert_eq!((off["ready"].as_bool(), &off["buttons"], &off["scroll_units"], &off["text_methods"]), (Some(true), &serde_json::json!([]), &serde_json::json!([]), &serde_json::json!([])));
+
+    app.set_direct_control(true);
+    assert_eq!((app.settings_snapshot().direct_control, app.tray_detail().direct_control), (Some(true), true));
+    let on = session.call_ok("desktop.describe", serde_json::Value::Null, None).await;
+    assert_eq!(on["buttons"].as_array().map(Vec::len), Some(3));
+
+    // The next start is on, on a desktop that itself starts off.
+    fake.0.lock().unwrap().direct_control = Some(false);
+    let next = bed.app(harness.trust(), &fake);
+    assert_eq!(next.settings_snapshot().direct_control, Some(true));
+    drop(next);
+
+    // With a disk that refuses the change it is off all the same, and saved as soon as it can be.
+    std::fs::remove_file(bed.paths.config()).unwrap();
+    std::fs::create_dir(bed.paths.config()).unwrap();
+    app.set_direct_control(false);
+    assert_eq!(app.settings_snapshot().direct_control, Some(false));
+    assert!(app.activity_snapshot().recent.iter().any(|event| event.summary.contains("could not be saved")));
+    std::fs::remove_dir(bed.paths.config()).unwrap();
+    wait_for("the switch to be saved", || std::fs::read_to_string(bed.paths.config()).is_ok_and(|saved| saved.contains("\"direct_control\": false"))).await;
+    app.begin_exit();
+    wait_for("exit", || app.exit_finished()).await;
+}
+
+/// Neither another account on the same Harness nor another Harness inherits the person's choice; a repair keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_registration_starts_with_direct_control_off() {
+    let harness = FakeHarness::start().await;
+    let bed = Bed::new();
+    let store = ConfigStore::load(&bed.paths).unwrap();
+    let first = harness.registration(now() + 3600);
+    credentials::begin_enrollment(&store, &first, "file", now()).unwrap();
+    assert!(!store.get().direct_control);
+    let other_device = Registration { device_id: uuid::Uuid::new_v4().to_string(), ..first.clone() };
+    let other_harness = Registration { instance_id: uuid::Uuid::new_v4().to_string(), ..first.clone() };
+    for (registration, kept) in [(&first, true), (&other_device, false), (&other_harness, false)] {
+        credentials::begin_enrollment(&store, &first, "file", now()).unwrap();
+        store.update(|c| c.direct_control = true).unwrap();
+        credentials::begin_enrollment(&store, registration, "file", now()).unwrap();
+        assert_eq!(store.get().direct_control, kept, "{} {}", registration.instance_id, registration.device_id);
+    }
+    credentials::begin_enrollment(&store, &first, "file", now()).unwrap();
+    store.update(|c| c.direct_control = true).unwrap();
+    credentials::apply_repair(&store, &first).unwrap();
+    assert!(store.get().direct_control, "a repair is the same device");
+
+    // Imported in Settings, it turns off what already runs too.
+    let fake = FakeDesktop::default();
+    fake.0.lock().unwrap().direct_control = Some(false);
+    let app = bed.app(harness.trust(), &fake);
+    assert_eq!(app.settings_snapshot().direct_control, Some(true));
+    let file = bed.paths.data.join("registration.json");
+    std::fs::write(&file, serde_json::to_vec(&other_device).unwrap()).unwrap();
+    app.import_registration(&file).unwrap();
+    assert_eq!(app.settings_snapshot().direct_control, Some(false));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

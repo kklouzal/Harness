@@ -61,7 +61,14 @@ internal sealed class RunProviderPauses : IProviderOutageListener
         // Report first: the outage (and its prober) exists before the run depends on it, and a joined outage keeps its
         // schedule. A crash in between leaves an outage row without runs: the next start restores and probes it, and its
         // recovery resumes nothing.
-        var outage = await Tracker.ReportAsync(provider, claim.OwnerUserId, failure, cancellationToken);
+        return await JoinAsync(connectionString, claim, await Tracker.ReportAsync(provider, claim.OwnerUserId, failure, cancellationToken),
+            state, cancellationToken);
+    }
+
+    /// <summary>Pauses a run for an outage that is already known, without another report of it.</summary>
+    internal async Task<ProviderOutageSnapshot> JoinAsync(string connectionString, RunWorker.RunClaim claim, ProviderOutageSnapshot outage,
+        RunResumeState state, CancellationToken cancellationToken)
+    {
         // Known before the commit, so a pause that ends at once (claimed after a quick recovery) is never settled twice.
         _committing[claim.Id] = 0;
         _paused[claim.Id] = new(claim.Id, claim.OwnerUserId, claim.ConversationId, claim.ProviderId, claim.ProviderName,
@@ -79,7 +86,7 @@ internal sealed class RunProviderPauses : IProviderOutageListener
                 "Run was cancelled or its execution authority expired before it could pause.", cancellationToken);
         // The outage may have ended while this pause committed, after its recovery passed this owner: the run resumes
         // itself rather than wait for an outage that no longer exists.
-        if (!Tracker.IsDown(provider.Id))
+        if (!Tracker.IsDown(claim.ProviderId))
         {
             await RunProviderPauseStore.ResumeNowAsync(connectionString, claim.OwnerUserId, [claim.Id], CancellationToken.None);
             _wake.Signal();

@@ -143,7 +143,8 @@ internal static class CodingEndpoints
 
     // Projects -------------------------------------------------------------------------------------
 
-    private static object ToResponse(CodingProject project) => new
+    // Its conversations' count and newest activity are the project list's: null in an answer about one project.
+    private static object ToResponse(CodingProject project, int? conversationCount = null, DateTime? lastActivityAt = null) => new
     {
         project.Id,
         project.Name,
@@ -159,7 +160,9 @@ internal static class CodingEndpoints
         project.Revision,
         project.CreatedAt,
         project.UpdatedAt,
-        language = new { packs = project.Language?.Packs, formatOnEdit = project.Language?.FormatOnEdit }
+        language = new { packs = project.Language?.Packs, formatOnEdit = project.Language?.FormatOnEdit },
+        conversationCount,
+        lastActivityAt
     };
 
     // Pack ids this server offers or has installed, or that the project's saved selection already
@@ -241,7 +244,8 @@ internal static class CodingEndpoints
     }
 
     private static async Task<IResult> ListProjectsAsync(CodingService service, CurrentIdentity identity, CancellationToken cancellationToken) =>
-        Results.Ok((await service.Store.ListProjectsAsync(identity.User.Id, cancellationToken)).Select(ToResponse));
+        Results.Ok((await service.Store.ListProjectsAsync(identity.User.Id, cancellationToken))
+            .Select(item => ToResponse(item.Project, item.ConversationCount, item.LastActivityAt)));
 
     private static Task<IResult> CreateProjectAsync(CreateProjectRequest request, CodingService service, CurrentIdentity identity,
         LanguagePackManager packs, ProviderPluginDescriptorCatalog providerPlugins, CancellationToken cancellationToken) => GuardAsync(async () =>
@@ -502,6 +506,9 @@ internal static class CodingEndpoints
             if (await RefusedConversationProvider.UnusablePersonalDefaultAsync(
                     ownerDb.Connection, ownerDb.Transaction, identity.User.Id, providerPlugins, cancellationToken) is { } unusable)
                 return Results.Conflict(new { error = unusable, code = "default_provider_unusable" });
+            await using var effective = new NpgsqlCommand("SELECT harness_effective_chat_provider(@owner) IS NULL", ownerDb.Connection, ownerDb.Transaction);
+            effective.Parameters.AddWithValue("owner", identity.User.Id);
+            if (await effective.ExecuteScalarAsync(cancellationToken) is true) return FeatureEndpoints.NoChatProvider(identity.User);
         }
         var created = await service.CreateConversationAsync(identity.User.Id, project, request.AgentId, title,
             request.ForkFromCheckpointId, cancellationToken);

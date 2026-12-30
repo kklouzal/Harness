@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  ARCH_DESKTOPS,
   decodeCreatedSetup,
   decodeDeviceList,
   decodeDeviceSupport,
@@ -12,6 +13,7 @@ import {
   setupIsUsable,
   setupRunInstructions,
   setupStateLabel,
+  targetNames,
   updateLabel,
   type DeviceSupport,
 } from './devices.ts'
@@ -113,6 +115,20 @@ test('a setup is downloadable only while unbound, pending and unexpired', () => 
 test('run instructions give Linux’s exact command, and say not to run Windows elevated', () => {
   assert.deepEqual(setupRunInstructions('linux', 'setup-x'), ['chmod +x setup-x', './setup-x'])
   assert.match(setupRunInstructions('windows', 'setup.exe')[0]!, /not as an administrator/)
+})
+
+test('desktops and browsers are named in words, and an unknown one is shown as the manifest has it', () => {
+  assert.equal(targetNames(['kde-plasma-wayland', 'hyprland', 'beos']), 'KDE Plasma on Wayland, Hyprland (Arch), beos')
+  assert.equal(targetNames([]), 'Not stated')
+})
+
+test('Arch Linux steps name each desktop’s portal, and start the companion where the desktop does not', () => {
+  const steps = Object.fromEntries(ARCH_DESKTOPS.map((desktop) => [desktop.name, desktop]))
+  for (const [name, portal] of [['KDE Plasma', 'kde'], ['GNOME', 'gnome'], ['Hyprland', 'hyprland'], ['Sway', 'wlr']] as const)
+    assert.match(steps[name]!.commands[0]!, new RegExp(`^sudo pacman -Syu --needed .* xdg-desktop-portal-${portal}\\b`))
+  assert.equal(steps['GNOME']!.startup, null)
+  assert.deepEqual(steps['Hyprland']!.startup!.lines, ['hl.on("hyprland.start", function () hl.exec_cmd("$HOME/.local/share/harness-companion/harness-companion launcher") end)'])
+  assert.equal(steps['Sway']!.startup!.lines.at(-1), 'exec ~/.local/share/harness-companion/harness-companion launcher')
 })
 
 test('platform labels are readable, and an unknown platform is shown as reported', () => {

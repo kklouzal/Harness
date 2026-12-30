@@ -1,5 +1,6 @@
 internal sealed class CronJobWorker(
     CronJobStore store,
+    HeartbeatAdmission heartbeats,
     CronJobWakeSignal wakeSignal,
     RunWorkerWakeSignal runWorkerWakeSignal,
     RunCancellationCoordinator cancellationCoordinator,
@@ -73,10 +74,18 @@ internal sealed class CronJobWorker(
     private async Task<bool> SweepOwnerAsync(Guid scheduleOwner, CancellationToken stoppingToken)
     {
         var progressed = false;
+        // The jobs first: asking a heartbeat's provider for room can take a moment.
+        IReadOnlyDictionary<Guid, bool>? checkedHeartbeats = null;
         for (var actionIndex = 0; actionIndex < MaximumActionsPerOwner; actionIndex++)
         {
-            var action = await store.ProcessOneAsync(scheduleOwner, timeProvider.GetUtcNow().UtcDateTime, stoppingToken);
-            if (!action.Progressed) break;
+            var action = await store.ProcessOneAsync(scheduleOwner, timeProvider.GetUtcNow().UtcDateTime, stoppingToken, checkedHeartbeats);
+            if (!action.Progressed)
+            {
+                if (checkedHeartbeats is not null) break;
+                checkedHeartbeats = await heartbeats.CheckDueAsync(scheduleOwner, timeProvider.GetUtcNow().UtcDateTime, stoppingToken);
+                if (checkedHeartbeats.Count == 0) break;
+                continue;
+            }
             progressed = true;
             if (action.QueuedRunId is not null)
             {

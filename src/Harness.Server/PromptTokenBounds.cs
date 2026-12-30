@@ -173,6 +173,9 @@ internal sealed class PromptTokenBounds(TimeProvider? timeProvider = null)
         return bytes;
     }
 
+    /// <summary>The most bytes a chat template can turn a new user message of this text into.</summary>
+    internal static long RenderedMessageBytes(string text) => MessageMargin + RenderedBytes(text);
+
     private static long ArgumentCount(string arguments)
     {
         try
@@ -200,4 +203,12 @@ internal sealed class RunPromptBounds(PromptTokenBounds bounds, PromptTokenBound
         && underPressure?.Invoke(most, contextMaximum, reservedTokens) != true;
 
     internal int? Estimate(IReadOnlyList<HarnessMessage> messages) => (int?)bounds.Estimate(identity, tools(), messages);
+
+    /// <summary>Whether a counted prompt is at the compaction trigger.</summary>
+    internal bool UnderPressure(long promptTokens, int contextMaximum, int reservedTokens) =>
+        underPressure?.Invoke(promptTokens, contextMaximum, reservedTokens) == true;
+
+    internal bool Offers(string tool) => tools().Any(definition => definition.Name == tool);
+
+    internal long? UpperBound(IReadOnlyList<HarnessMessage> messages) => bounds.UpperBound(identity, tools(), messages);
 }

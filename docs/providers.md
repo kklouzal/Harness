@@ -168,9 +168,11 @@ When a shared HTTP model provider (llama.cpp, vLLM, TensorFold) stops answering,
 
 **Which work pauses.** Conversation runs and everything that runs as a run: subagents, wakes, scheduled (cron) runs and Cloak text and voice replies. A run pauses on its pre-turn provider calls (model metadata and thinking discovery, exact counting, completion admission) and on its generation call. For a failure before any output, the quick retries above come first; once they are spent, or the stream disconnected after output, the run pauses. Background model work defers instead of failing while its provider is down: skill learning, memory curation, Dreaming and Wiki consolidation (the background admission gate refuses dispatch to a provider that is down, with no 10-minute bound, and a job whose own call finds the provider down reports it and is deferred without spending an attempt or recording a hold), and memory indexing (a job waits for the outage's next attempt without spending one of its eight retries). A consolidation also embeds, but its embedding calls handle their own failures (that night's comparison falls back to wording), so a failure that ends a consolidation quantum is always the curator provider's. Compaction and skill guidance inside a run leave the previous context in place on failure, as before, and the run's own provider call then pauses the run. Manual compaction (a person waiting for its answer) fails as before. A background call's timeout is not an outage: background calls legitimately wait behind foreground work.
 
-**Not paused.** Native Codex and Claude Code run their own tool loops in the owner's Pod: tools run inline during a native turn, so repeating the turn could repeat a tool, and their failures (process exit, sign-in, plan limits) do not say whether the vendor is down. Their failures stay as they are. Speech-to-text, text-to-speech and image or audio generation are not paused: they are called by a person or tool waiting for an answer now, with their own failure messages, and a late transcription or clip is not wanted; they are unchanged. Their health checks (AUTOMATIC1111, Stable Audio, and the speech types' [`GET /v1/models`](media.md#speech)) only feed the status shown in Settings: an outage is opened by a failed conversation, background or embedding call, never by a status read, so no outage exists for these providers and nothing probes them on a schedule.
+**Rate limits.** HTTP 429 first makes Harness send less ([Rate limits](#rate-limits)); the run whose request was refused retries as above. While the server answers others, a refused run only waits for its turn again, and no outage opens. After 10 refusals in a row that request is taken to be refused for itself (one larger than the account's limit, for example), and its refusals count as failures like any other. A server that refuses everything, or asks for more than 60 s, is down for as long as it asked.
 
-**One tracker per provider.** The first unit whose provider is down opens that provider's outage; every later one joins it (`ProviderOutageTracker`). A single prober per down provider retries on the schedule: after 30 s, 60 s, 90 s, then every 90 s, indefinitely, until the provider answers or is disabled, removed or edited (an edit or removal is probed at once). It keeps probing while nothing waits: a probe is one health request. A provider's `Retry-After` (up to one hour) can only move the next attempt later. The probe sends no generation: it reads the provider's registry row and calls its health route (`/health`, TensorFold's at its root), with a 10 s deadline. Paused runs and deferred jobs never call the provider themselves. A real request that fails again within two minutes of a recovery continues that outage's schedule instead of starting over at 30 s. Two providers down at once have two independent outages. The outage is recorded in `provider_outages` (provider, since, next attempt, failed attempts, failure; no private content), so its schedule and notice survive a restart; `GET /api/provider-outages` lists current outages and the caller's paused conversations.
+**Not paused.** Native Codex and Claude Code run their own tool loops in the owner's Pod: tools run inline during a native turn, so repeating the turn could repeat a tool, and most of their failures (process exit, sign-in) do not say whether the vendor is down. Their failures end the turn, a usage or rate limit in the vendor's own words; such a limit also holds back the account's queued subagents ([Rate limits](#rate-limits)). Speech-to-text, text-to-speech and image or audio generation are not paused: they are called by a person or tool waiting for an answer now, with their own failure messages, and a late transcription or clip is not wanted; they are unchanged. Their health checks (AUTOMATIC1111, Stable Audio, and the speech types' [`GET /v1/models`](media.md#speech)) only feed the status shown in Settings: an outage is opened by a failed conversation, background or embedding call, never by a status read, so no outage exists for these providers and nothing probes them on a schedule.
+
+**One tracker per provider.** The first unit whose provider is down opens that provider's outage; every later one joins it (`ProviderOutageTracker`). A single prober per down provider retries on the schedule: after 30 s, 60 s, 90 s, then every 90 s, indefinitely, until the provider answers or is disabled, removed or edited (an edit or removal is probed at once). It keeps probing while nothing waits: a probe is one health request. A provider's `Retry-After` (up to one hour) can only move the next attempt later. The probe sends no generation: it reads the provider's registry row and calls its health route (`/health`, TensorFold's at its root), with a 10 s deadline. Paused runs and deferred jobs never call the provider themselves. A run that starts while its provider is down joins the outage without a request of its own, and no subagent's run starts then. A real request that fails again within two minutes of a recovery continues that outage's schedule instead of starting over at 30 s. Two providers down at once have two independent outages. The outage is recorded in `provider_outages` (provider, since, next attempt, failed attempts, failure; no private content), so its schedule and notice survive a restart; `GET /api/provider-outages` lists current outages and the caller's paused conversations.
 
 **A paused run.** It stays `running` (its conversation stays busy, so a new message steers or queues exactly as for a running turn), but no worker holds it: the worker records `runs.provider_wait_since` and the pause state (`provider_wait_state`: the loop's counters, accumulated usage and the interrupted call's partial output) and lets the run go. Its interactive terminal sessions close and its owner-Pod lease is released, exactly as at the end of a run, because a pause can last hours and neither survives a restart; its coding turn is not committed and a subagent is not settled, because it has not ended. A restart leaves paused runs waiting (startup recovery fails only runs that were executing), restores their outages with the recorded schedule, and resumes a paused run whose outage record is already gone.
 
@@ -430,13 +432,25 @@ provider and rereads provider status each time the menu opens, with the time of 
 
 Each model server has its own places for conversation runs ([`RunProviderPlaces.cs`](../src/Harness.Server/RunProviderPlaces.cs)),
 so runs queued for one provider never hold up another's. Provider entries with the same type and
-base URL are one server and share its places; each Codex and Claude Code provider has its own.
+base URL are one server and share its places; so are an account's Codex providers, and its Claude
+Code providers.
+
+**Requests at once** (configuration field `requestsAtOnce`, optional) on a provider states its
+number, 1–64, and comes before everything below; entries that share a server use the smallest one
+set. Set it for a server that reports nothing, or to use only part of one. A change applies to the
+next run that starts. Like Use for, it is left out of every identity hash. Without it:
 
 | Provider | Runs at once |
 |---|---|
 | TensorFold | the lanes its statistics report (`limits.lanes`) |
 | llama.cpp | the slots `/props` reports (`total_slots`) |
-| vLLM, Codex, Claude Code | `RunWorker:ConcurrencyPerProvider` (default 4): they do not report a number |
+| vLLM | it reports no number, but what it runs and what waits (`/metrics`: `vllm:num_requests_running`, `vllm:num_requests_waiting`): `RunWorker:ConcurrencyPerProvider` more runs than it has while nothing waits, and no more while something does |
+| Codex, Claude Code, a vLLM without those gauges | `RunWorker:ConcurrencyPerProvider` (default 4) |
+
+Claude Code takes at most 8, because its sessions share the 1 GiB of the account's native
+container (measured with Claude Code 2.1.358: six streaming sessions with 570 kB of context each
+peaked at 239 MiB, before their tools' results); people's conversations beside them bring it to 12
+at most.
 
 `RunWorker:ConcurrencyPerProvider` is also the least a reporting server gets. A run is not always
 generating, and a server with fewer lanes or slots queues the rest itself; with one run on a
@@ -444,18 +458,45 @@ one-slot server, one long coding task would keep every other conversation waitin
 
 - Subagents may fill a server, but do not keep other runs (people's conversations, the main
   agent's own turns, scheduled runs) waiting behind a whole team: up to
-  `RunWorker:ConcurrencyPerProvider` of those start whatever subagents hold.
+  `RunWorker:ConcurrencyPerProvider` of those (or Requests at once, when that is smaller) start
+  whatever subagents hold. So a server can get that many runs more than its number.
 - While TensorFold holds a request for memory, its lanes do not count: runs start as on a provider
   that does not report a number.
 - `RunWorker:MaxConcurrency` (default 64) bounds the whole installation. Its last places (an eighth,
   at most `RunWorker:ConcurrencyPerProvider`) go only to servers below that number, so one large
   server cannot take them all; as many before them go to runs that are not a subagent's.
 
+The [subagent limits](execution.md#subagents) are automatic by default, so these places decide how
+many subagents work at once.
+
 Harness reads the number in the background, only for a server that already runs
 `RunWorker:ConcurrencyPerProvider` runs, at most every 5 seconds (30 after a failure; llama.cpp's
-slots every 5 minutes); a server that stops answering keeps its last number while runs execute on
+slots every 5 minutes), and not for a stated number, except TensorFold's memory hold; a server that stops answering keeps its last number while runs execute on
 it. The log records each change. Within one provider, an account's runs start in the order they
 were queued, except where the first rule above lets a later one start.
+
+### Rate limits
+
+A server that refuses a request for its rate (HTTP 429; for Codex and Claude Code a usage limit, a
+rate limit or an overloaded service) gets an allowance, for every run and provider entry on it:
+
+- Refused once, it gets half the requests it had in progress, and never more than it let through.
+  The refusals of one burst count as one.
+- Nothing is sent before its `Retry-After` has passed (without one: 2 s, doubled for each further
+  refusal in a row, at most 30 s). Codex and Claude Code: until the limit resets where they say
+  when, else 1 minute, doubled up to 15.
+- Each request that succeeds after that adds one, up to what the server let through; past that
+  number only a minute after the refusal, so its limit is not tried again and again. Once the
+  allowance reaches the server's number, or after 10 minutes without a request, it is gone.
+- Runs that already execute take turns: each waits for its turn before it sends a request, and
+  people's conversations and the main agent go before subagents. Queued subagents start only within
+  the allowance. So runs that resume together after an outage do not return together.
+
+A native turn is one request to Harness, whatever it does inside, so it is never held back: a
+person sees what the vendor answers. The vendors' programs also retry on their own.
+The log says when a limit starts. An allowance is not stored: after a restart the server is asked
+again. Token counts and model lists sent before a turn are not held back, but a refusal of one
+counts.
 
 ### Background admission
 

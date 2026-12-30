@@ -31,7 +31,7 @@ const pending = {
 const cursor = `a1767225600123456.${'0'.repeat(31)}1`
 const page = {
   protocol: 'attention-pages-v1', totalCount: 51, pendingQuestions: [pending],
-  previousCursor: null, nextCursor: cursor, agent: null, selected: null,
+  previousCursor: null, nextCursor: cursor, pendingConversationIds: ['conversation-a'], selected: null,
   deviceConfirmations: { totalCount: 0, conversations: [] },
   memoryRequests: { totalCount: 0, requests: [] },
 }
@@ -39,7 +39,7 @@ const approval = {
   conversationId: 'conversation-b', agentId: 'agent-a', conversationTitle: 'Clean up', agentName: 'Builder', count: 2,
   createdAt: '2026-09-04T12:00:00Z', expiresAt: '2026-09-04T12:10:00Z',
 }
-const unscoped = { cursor: null, agentId: null, conversationId: null }
+const unscoped = { cursor: null, conversationId: null }
 const memoryRequest = {
   id: 'memory-a', agentId: 'agent-a', agentName: 'Builder', action: 'remember' as const, snippet: 'The user prefers tea',
   truncated: false, failedAt: '2026-11-12T09:04:00Z',
@@ -112,23 +112,24 @@ test('attention pages carry the failed memory requests, exactly, and say what fa
     'Requeue or review it in Memory status; the correction has not been made.')
 })
 
-test('attention pages answer exactly the requested agent and selected conversation', () => {
-  const request = { cursor: null, agentId: 'agent-a', conversationId: 'conversation-a' }
-  const scoped = { ...page, agent: { agentId: 'agent-a', pendingConversationIds: ['conversation-a'] },
+test('attention pages name every waiting conversation and answer exactly the selected one', () => {
+  const request = { cursor: null, conversationId: 'conversation-a' }
+  const scoped = { ...page, pendingConversationIds: ['conversation-z', 'conversation-a'],
     selected: { conversationId: 'conversation-a', pendingQuestion: pending } }
   const decoded = decodeAttentionPage(scoped, request)
-  assert.deepEqual(decoded?.agent, { agentId: 'agent-a', pendingConversationIds: ['conversation-a'] })
+  assert.deepEqual(decoded?.pendingConversationIds, ['conversation-z', 'conversation-a'])
+  for (const invalid of [undefined, null, 'conversation-a', [''], [3], Array.from({ length: 1001 }, (_, index) => `conversation-${index}`)])
+    assert.equal(decodeAttentionPage({ ...scoped, pendingConversationIds: invalid }, request), null)
   assert.equal(decoded?.selected?.pendingQuestion?.executionId, 'execution-a')
   assert.equal(decodeAttentionPage({ ...scoped, selected: { conversationId: 'conversation-a', pendingQuestion: null } },
     request)?.selected?.pendingQuestion, null)
   assert.equal(decodeAttentionPage(scoped, unscoped), null)
-  assert.equal(decodeAttentionPage({ ...scoped, agent: { ...scoped.agent, agentId: 'agent-b' } }, request), null)
   assert.equal(decodeAttentionPage({ ...scoped, selected: { conversationId: 'conversation-b', pendingQuestion: null } }, request), null)
   assert.equal(decodeAttentionPage({ ...scoped, selected: { conversationId: 'conversation-a',
     pendingQuestion: { ...pending, conversationId: 'conversation-b' } } }, request), null)
   assert.equal(attentionPagePath(unscoped), '/api/notifications/state/v2')
   assert.equal(attentionPagePath({ ...request, cursor }),
-    `/api/notifications/state/v2?cursor=${cursor}&agentId=agent-a&conversationId=conversation-a`)
+    `/api/notifications/state/v2?cursor=${cursor}&conversationId=conversation-a`)
 })
 
 test('attention invalidations are the one constant protocol event', () => {
@@ -266,6 +267,13 @@ test('notification events are bounded and produce concise user-facing copy', () 
   assert.deepEqual(notificationText(approval), { title: 'Builder needs approval', body: 'Deploy' })
   assert.deepEqual(notificationText({ ...event, deviceConfirmationId: null }), { title: 'Builder needs input', body: 'Deploy' })
   assert.equal(isHarnessNotification({ ...event, deviceConfirmationId: 7 }), false)
+  // A heartbeat's own events say so; its question is like any other.
+  const heartbeat = { ...event, kind: 'turn_completed' as const, questionExecutionId: null, heartbeat: true }
+  assert.equal(isHarnessNotification(heartbeat), true)
+  assert.equal(notificationText(heartbeat).title, 'Heartbeat report from Builder')
+  assert.equal(notificationText({ ...heartbeat, kind: 'turn_failed' }).title, 'Builder’s heartbeat was switched off')
+  assert.equal(notificationText({ ...event, heartbeat: true }).title, 'Builder needs input')
+  assert.equal(isHarnessNotification({ ...heartbeat, heartbeat: 1 }), false)
   assert.equal(isHarnessNotification({ ...event, kind: 'unknown' }), false)
   assert.equal(isHarnessNotification({ ...event, id: -1 }), false)
 })

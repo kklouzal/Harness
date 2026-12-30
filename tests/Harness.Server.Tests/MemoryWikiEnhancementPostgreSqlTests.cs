@@ -371,7 +371,7 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
             UPDATE memory_write_candidates SET status='curated' WHERE id=@curated;
             """, ("remember", remember.Id), ("revise", revise.Id), ("dream", dream.Id), ("curated", curated.Id));
 
-        var page = await AttentionPages.ReadAsync(f.ConnectionString, f.Owner, null, null, null, f.Token);
+        var page = await AttentionPages.ReadAsync(f.ConnectionString, f.Owner, null, null, f.Token);
         Assert.Equal(2, page.MemoryRequests.TotalCount);
         Assert.Equal(new[] { remember.Id, revise.Id }.Order(), page.MemoryRequests.Requests.Select(item => item.Id).Order());
         var first = page.MemoryRequests.Requests.Single(item => item.Id == remember.Id);
@@ -391,7 +391,7 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         }
 
         Assert.Equal(MemoryEditQueue.CurationRequeueOutcome.Requeued, (await f.Queue.RequeueFailedAsync(f.Owner, f.Agent, f.Token)).Outcome);
-        page = await AttentionPages.ReadAsync(f.ConnectionString, f.Owner, null, null, null, f.Token);
+        page = await AttentionPages.ReadAsync(f.ConnectionString, f.Owner, null, null, f.Token);
         Assert.Equal(revise.Id, Assert.Single(page.MemoryRequests.Requests).Id);
         Assert.Equal(1, page.MemoryRequests.TotalCount);
 
@@ -403,10 +403,10 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         var again = await new MemoryEditQueue(f.Configuration, f.Wake, attention)
             .EnqueueAsync(f.Owner, f.OtherAgent, MemoryEditAction.Revise, "The deploy window moved to Friday.", f.Token);
         Assert.True(subscription.Reader.TryRead(out var changed) && changed.AttentionChanged);
-        page = await AttentionPages.ReadAsync(f.ConnectionString, f.Owner, null, null, null, f.Token);
+        page = await AttentionPages.ReadAsync(f.ConnectionString, f.Owner, null, null, f.Token);
         Assert.Equal(0, page.MemoryRequests.TotalCount);
         await f.Sql("UPDATE memory_write_candidates SET status='curated' WHERE id=@again", ("again", again.Id));
-        page = await AttentionPages.ReadAsync(f.ConnectionString, f.Owner, null, null, null, f.Token);
+        page = await AttentionPages.ReadAsync(f.ConnectionString, f.Owner, null, null, f.Token);
         Assert.Equal(0, page.MemoryRequests.TotalCount);
         Assert.Empty(page.MemoryRequests.Requests);
     }

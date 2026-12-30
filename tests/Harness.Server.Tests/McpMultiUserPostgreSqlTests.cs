@@ -554,7 +554,7 @@ public sealed class McpMultiUserPostgreSqlTests
             // The output directory's place is taken by a file.
             await File.WriteAllTextAsync(Path.Combine(workspace.FullName, ".harness"), "", Token);
             var result = await executor.ExecuteAsync(new(alice.Id, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), workspace.FullName, binding,
-                Echo.GetRawText(), false, false), await executor.TargetAsync(alice.Id, binding, Token), Token);
+                Echo.GetRawText(), false, false), await executor.SwitchedOnTargetAsync(alice.Id, binding, Token), Token);
             Assert.False(result.Success);
             using var receipt = JsonDocument.Parse(result.Content);
             Assert.Equal(("failed", "result_not_saved"), (receipt.RootElement.GetProperty("status").GetString(), receipt.RootElement.GetProperty("code").GetString()));
@@ -1024,7 +1024,7 @@ public sealed class McpMultiUserPostgreSqlTests
         async Task<string> ExecuteToolAsync(CurrentUser owner)
         {
             var binding = Request(owner);
-            return (await executor.ExecuteAsync(binding, await executor.TargetAsync(owner.Id, binding.Binding, Token), Token)).Content;
+            return (await executor.ExecuteAsync(binding, await executor.SwitchedOnTargetAsync(owner.Id, binding.Binding, Token), Token)).Content;
         }
         async Task<string> RunToolsAsync() => await ScalarAsync<string>("SELECT harness_mcp_run_tools(@owner, @c)::text", ("owner", alice.Id), ("c", conversation.Id));
         Assert.Contains("shared__echo", await RunToolsAsync(), StringComparison.Ordinal);

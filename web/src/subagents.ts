@@ -233,7 +233,7 @@ export const isSubagentTool = (name: string | null): name is typeof subagentTool
  * (SubagentStore.ReconcileAsync; older reports name a UUID); several can share a wake turn. */
 export function subagentReportIds(content: string): string[] {
   const ids = [...content.matchAll(
-    /\[Harness subagent result\]\r?\nSubagent: ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[a-z][a-z0-9-]{0,22}[0-9])$/gim)]
+    /\[Harness (?:subagent result|event part \d+ of \d+)\]\r?\nSubagent: ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[a-z][a-z0-9-]{0,22}[0-9])$/gim)]
     .map(match => match[1]!.toLowerCase())
   return [...new Set(ids)]
 }

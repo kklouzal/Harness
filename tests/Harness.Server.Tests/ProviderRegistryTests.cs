@@ -1294,19 +1294,22 @@ public sealed class ProviderRegistryTests
     }
 
     [Fact]
-    public void UseFor_IsLeftOutOfIdentityHashesByteForByte()
+    public void UseForAndRequestsAtOnce_AreLeftOutOfIdentityHashesByteForByte()
     {
         // PostgreSQL's jsonb text: the shortest key first, ", " and ": " separators.
         Assert.Equal("""{"baseUrl": "https://e.invalid/"}""",
-            ProviderUsage.WithoutUseFor("""{"useFor": "embeddings", "baseUrl": "https://e.invalid/"}"""));
+            ProviderUsage.WithoutRouting("""{"useFor": "embeddings", "baseUrl": "https://e.invalid/"}"""));
         Assert.Equal("""{"baseUrl": "https://e.invalid/", "embeddingDimensions": 8}""",
-            ProviderUsage.WithoutUseFor("""{"useFor": "both", "baseUrl": "https://e.invalid/", "embeddingDimensions": 8}"""));
-        Assert.Equal("""{"a": 1, "b": 2}""", ProviderUsage.WithoutUseFor("""{"a": 1, "useFor": "both", "b": 2}"""));
-        Assert.Equal("""{"a": {"useFor": 1}}""", ProviderUsage.WithoutUseFor("""{"a": {"useFor": 1}, "useFor": "both"}"""));
-        Assert.Equal("{}", ProviderUsage.WithoutUseFor("""{"useFor": "both"}"""));
-        Assert.Equal("""{"useFor":"x"}""".Replace("useFor", "useFor2"), ProviderUsage.WithoutUseFor("""{"useFor2":"x"}"""));
+            ProviderUsage.WithoutRouting("""{"useFor": "both", "baseUrl": "https://e.invalid/", "embeddingDimensions": 8}"""));
+        Assert.Equal("""{"a": 1, "b": 2}""", ProviderUsage.WithoutRouting("""{"a": 1, "useFor": "both", "b": 2}"""));
+        Assert.Equal("""{"a": {"useFor": 1}}""", ProviderUsage.WithoutRouting("""{"a": {"useFor": 1}, "useFor": "both"}"""));
+        Assert.Equal("{}", ProviderUsage.WithoutRouting("""{"useFor": "both"}"""));
+        Assert.Equal("""{"baseUrl": "https://e.invalid/"}""",
+            ProviderUsage.WithoutRouting("""{"useFor": "both", "baseUrl": "https://e.invalid/", "requestsAtOnce": 12}"""));
+        Assert.Equal("{}", ProviderUsage.WithoutRouting("""{"requestsAtOnce": 12}"""));
+        Assert.Equal("""{"useFor":"x"}""".Replace("useFor", "useFor2"), ProviderUsage.WithoutRouting("""{"useFor2":"x"}"""));
         foreach (var unchanged in new[] { "{}", """{"baseUrl": "https://e.invalid/"}""", """{"thinkingOnValue": "\"useFor\": \"both\""}""" })
-            Assert.Same(unchanged, ProviderUsage.WithoutUseFor(unchanged));
+            Assert.Same(unchanged, ProviderUsage.WithoutRouting(unchanged));
 
         var provider = new ProviderConfig(Guid.NewGuid(), null, "Embeddings", "llama.cpp", new Uri("https://e.invalid/"), "embed",
             TimeSpan.FromSeconds(30), true, 0, 8, """{"baseUrl": "https://e.invalid/", "embeddingDimensions": 8}""");
@@ -1515,7 +1518,7 @@ public sealed class ProviderRegistryTests
                     Assert.Equal($"Your default provider Preferred {cause}. Choose another under Account → Providers.", refusal.GetProperty("error").GetString());
                     Assert.Equal("default_provider_unusable", refusal.GetProperty("code").GetString());
                 }
-                Assert.Single((await client.GetFromJsonAsync<JsonElement[]>($"/api/agents/{agent}/conversations"))!);
+                Assert.Single((await client.GetFromJsonAsync<ConversationPage<JsonElement>>("/api/conversations"))!.Conversations);
                 // The conversation that already has it says the same at its next turn.
                 Assert.Equal($"Your default provider Preferred {cause}. Choose another under Account → Providers, "
                     + "then choose a provider for this conversation or start a new one.", await TurnRefusalAsync(started));
@@ -2202,7 +2205,7 @@ public sealed class ProviderRegistryTests
             await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync($"/api/conversations/{conversation.Id}/provider/{disabled.Id}", null));
             await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/conversations/{conversation.Id}/provider/{selected.Id}", null));
 
-            var listed = Assert.Single((await client.GetFromJsonAsync<ProviderConversationResponse[]>($"/api/agents/{agent.Id}/conversations"))!);
+            var listed = Assert.Single((await client.GetFromJsonAsync<ConversationPage<ProviderConversationResponse>>("/api/conversations"))!.Conversations);
             Assert.Equal(selected.Id, listed.ProviderId);
             Assert.Equal("Selected", listed.ProviderName);
 
@@ -2423,8 +2426,8 @@ public sealed class ProviderRegistryTests
             Assert.Null(await ScalarStringAsync(connection,
                 "SELECT provider_continuation_id FROM execution_scopes WHERE conversation_id=@id", conversation.Id));
 
-            var listed = Assert.Single((await client.GetFromJsonAsync<ProviderConversationResponse[]>(
-                $"/api/agents/{agent.Id}/conversations"))!);
+            var listed = Assert.Single((await client.GetFromJsonAsync<ConversationPage<ProviderConversationResponse>>(
+                "/api/conversations"))!.Conversations);
             Assert.Equal("codex-b", listed.SelectedModel);
             Assert.Equal("low", listed.ReasoningEffort);
 

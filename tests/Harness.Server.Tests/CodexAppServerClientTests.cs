@@ -2426,8 +2426,15 @@ public sealed partial class CodexAppServerClientTests
         Assert.Equal("connection still usable", (await connection.RequestAsync<ValueResult>("after-limits")).Value);
     }
 
-    [Fact]
-    public async Task RuntimeResumesExistingThreadAndRejectsFailedTerminal()
+    [Theory]
+    [InlineData("null", false)]
+    [InlineData("\"contextWindowExceeded\"", false)]
+    [InlineData("\"usageLimitExceeded\"", true)]
+    [InlineData("\"serverOverloaded\"", true)]
+    [InlineData("{\"responseTooManyFailedAttempts\":{\"httpStatusCode\":429}}", true)]
+    [InlineData("{\"responseTooManyFailedAttempts\":{\"httpStatusCode\":500}}", false)]
+    [InlineData("{\"httpConnectionFailed\":{\"httpStatusCode\":null}}", false)]
+    public async Task RuntimeResumesExistingThreadAndRejectsFailedTerminal(string info, bool limited)
     {
         var factory = RuntimeFactory(async process =>
         {
@@ -2442,7 +2449,7 @@ public sealed partial class CodexAppServerClientTests
             Assert.Empty(turnStart.RootElement.GetProperty("params")
                 .GetProperty("environments").EnumerateArray());
             await ReplyAsync(process, turnStart, new { turn = new { id = "turn-failed", status = "inProgress", items = Array.Empty<object>() } });
-            await process.WriteServerMessageAsync(new { method = "turn/completed", @params = new { threadId = "thread-existing", turn = new { id = "turn-failed", status = "failed", items = Array.Empty<object>(), error = new { message = "model failed" } } } });
+            await process.WriteServerMessageAsync(new { method = "turn/completed", @params = new { threadId = "thread-existing", turn = new { id = "turn-failed", status = "failed", items = Array.Empty<object>(), error = new { message = "model failed", codexErrorInfo = JsonSerializer.Deserialize<JsonElement>(info) } } } });
             await process.ServerLifetime;
         });
         var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
@@ -2452,6 +2459,7 @@ public sealed partial class CodexAppServerClientTests
             new CodexAppServerExecution("hello", "thread-existing"), timeout: TimeSpan.FromSeconds(5)));
 
         Assert.Equal("model failed", error.Message);
+        Assert.Equal(limited, NativeRateLimitException.Find(error) is not null);
     }
 
     [Fact]
@@ -2486,6 +2494,41 @@ public sealed partial class CodexAppServerClientTests
 
         await toolObserved.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal("completed", result.Status);
+    }
+
+    // Native 0.180.0 reports usage once per model response, after that response's calls were answered.
+    [Fact]
+    public async Task CallsOfOneResponseShareAStepAndTheNextResponseStartsAnother()
+    {
+        var factory = RuntimeFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new { thread = new { id = "thread-steps" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new { turn = new { id = "turn-steps", status = "inProgress", items = Array.Empty<object>() } });
+            var usage = new { totalTokens = 10, inputTokens = 8, cachedInputTokens = 0, outputTokens = 2, reasoningOutputTokens = 0 };
+            foreach (var response in new[] { new[] { 1, 2 }, [3] })
+            {
+                foreach (var ordinal in response)
+                    await process.WriteServerMessageAsync(new { id = $"request-{ordinal}", method = "item/tool/call", @params = new { threadId = "thread-steps", turnId = "turn-steps", callId = $"call-{ordinal}", @namespace = (string?)null, tool = "lookup", arguments = new { } } });
+                foreach (var _ in response) using (await process.ReadClientMessageAsync()) { }
+                await process.WriteServerMessageAsync(new { method = "thread/tokenUsage/updated", @params = new { threadId = "thread-steps", turnId = "turn-steps", tokenUsage = new { total = usage, last = usage, modelContextWindow = 258400 } } });
+            }
+            await process.WriteServerMessageAsync(new { method = "turn/completed", @params = new { threadId = "thread-steps", turn = new { id = "turn-steps", status = "completed", items = Array.Empty<object>() } } });
+            await process.ServerLifetime;
+        });
+        await using var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+        var steps = new List<(string Call, int Step)>();
+
+        await runtime.ExecuteAsync(CodexAppServerLaunchOptions.Default, ClientInfo,
+            new CodexAppServerExecution("hello", DynamicTools: [new("function", "lookup", "lookup", JsonDocument.Parse("{\"type\":\"object\"}").RootElement.Clone())]),
+            (call, _) =>
+            {
+                steps.Add((call.CallId, call.Step));
+                return Task.FromResult(new CodexAppServerProtocol.DynamicToolCallResponse([CodexAppServerProtocol.DynamicToolCallOutputContentItem.FromText("ok")], true));
+            }, TimeSpan.FromSeconds(5));
+
+        Assert.Equal([("call-1", 0), ("call-2", 0), ("call-3", 1)], steps);
     }
 
     [Fact]

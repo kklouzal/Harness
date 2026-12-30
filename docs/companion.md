@@ -31,7 +31,7 @@ The web proxy answers `~* ^/api/companion(/|$)` with 404 in any case or percent-
 
 ### Certificate pickup
 
-[`deploy/nginx-tls-watcher.sh`](../deploy/nginx-tls-watcher.sh) starts from the image's entrypoint. It renders `/run/harness-tls/tls-active.conf` before NGINX starts, checks the kubelet-refreshed Secret and trust bundle every 60 seconds, runs `nginx -t`, and reloads on a change. Before a certificate exists the TLS port uses `ssl_reject_handshake`, and the Pod stays healthy. A bad bundle fails `nginx -t`: the previous files return, the old configuration keeps serving, and the failure is logged. Readiness does not depend on the watcher. A reload leaves established WebSockets on old workers, so no worker shutdown timeout is set: one would drop sockets and cancel device jobs. The served chain is the leaf followed by any cross-certificates, and the same script serves the browser listener on `harness-web`.
+[`deploy/nginx-tls-watcher.sh`](../deploy/nginx-tls-watcher.sh) starts from the image's entrypoint. It renders `/run/harness-tls/tls-active.conf` before NGINX starts, checks the kubelet-refreshed Secret and trust bundle every 60 seconds, runs `nginx -t`, and reloads on a change. Before a certificate exists the TLS port uses `ssl_reject_handshake`, and the Pod stays healthy. A bad bundle fails `nginx -t`: the previous files return, the old configuration keeps serving, and the failure is logged. Inputs that failed are tried again at every check: `nginx -t` also fails while cluster DNS does not know the server, as it may when a machine starts, and then a good certificate would never be served. Readiness does not depend on the watcher. A reload leaves established WebSockets on old workers, so no worker shutdown timeout is set: one would drop sockets and cancel device jobs. The served chain is the leaf followed by any cross-certificates, and the same script serves the browser listener on `harness-web`.
 
 `scripts/test-companion-proxy.mjs` runs the real configuration and scripts in the pinned NGINX image.
 
@@ -67,6 +67,77 @@ A registration file used over an existing identity is a repair, whether imported
 cert-manager copies a CSR's subject, SANs and extensions into its template, so the CSR is the identity request. [`ValidateDeviceCsr`](../src/Harness.Server/Companion/CompanionCertificates.cs) requires exactly: subject `CN=harness-device-<uuid>`, one extension holding exactly one URI SAN `urn:uuid:<uuid>`, no other attribute, P-256, ECDSA with SHA-256, and a valid signature, with no trailing bytes.
 
 [`CompanionEnrollmentService`](../src/Harness.Server/Companion/CompanionEnrollmentService.cs) binds the enrollment and operation in one transaction, then creates or reads the CertificateRequest named `harness-device-<operation>`. `AlreadyExists` means an earlier attempt got that far, so a crash anywhere resumes. It polls for up to 8 seconds, otherwise answering a retryable `issuance_pending`, and validates what came back before committing. The commit rechecks revocation under the device lock, so a device removed while cert-manager was signing cannot return. A bound operation may finish after the secret's deadline; another key, CSR or operation under that enrollment is `enrollment_conflict`. Issuance is limited to 12 new operations per device per day.
+
+## Linux desktops
+
+One Linux binary runs on Ubuntu 26.04 and on an up-to-date Arch Linux. Only what was tested is listed here and on **Devices → Add device**:
+
+| Desktop | Tested on | How |
+|---|---|---|
+| KDE Plasma on X11 | Ubuntu 26.04, Plasma 6.6 | The X11 test suite, on Xvfb and `xorgxrdp` |
+| KDE Plasma on Wayland | Ubuntu 26.04, Plasma 6.6 | The portal test suite against that KWin |
+| KDE Plasma on Wayland | Arch, Plasma 6.8 | The portal test suite against that KWin, and a full session in a virtual machine |
+| GNOME | Arch, GNOME 51 | A full session in a virtual machine |
+| Hyprland | Arch, Hyprland 0.57 | A full session in a virtual machine |
+| Sway | Arch, Sway 1.12 | A full session in a virtual machine |
+
+A full session means: setup with the password window, the root in the system store and the browser policies, starting at sign-in, the desktop's own permission window, screenshots, clicks, scrolling, typing, paste, a recording, locking and unlocking while an agent types, and an update. Each ran with one screen on a virtual graphics card, in December 2026. Arch on real hardware, and several screens there, have not been tried. Chromium was tried on Arch: the policy alone and the system store alone each made it trust Harness.
+
+### Before setup on Arch
+
+**Add device** shows these steps with a Linux installer. Install PipeWire, WirePlumber, polkit and the portal of the desktop, then sign in again:
+
+| Desktop | Packages besides `pipewire wireplumber polkit xdg-desktop-portal` | Also needed |
+|---|---|---|
+| KDE Plasma | `xdg-desktop-portal-kde` | |
+| GNOME | `xdg-desktop-portal-gnome` | |
+| Hyprland | `xdg-desktop-portal-hyprland hyprpolkitagent` | `systemctl --user enable --now hyprpolkitagent`, and the startup line below |
+| Sway | `xdg-desktop-portal-wlr slurp polkit-kde-agent` | Both startup lines below. A Sway configuration of your own must also set the session's environment, as Arch's `/etc/sway/config` does |
+
+Setup needs a program that shows the password window. Without one it does not wait: it installs everything but the root, and says how to finish. Hyprland and Sway do not start programs at sign-in by themselves, so the companion needs a line there.
+
+In `~/.config/hypr/hyprland.lua`:
+
+```lua
+hl.on("hyprland.start", function () hl.exec_cmd("$HOME/.local/share/harness-companion/harness-companion launcher") end)
+```
+
+In `~/.config/sway/config`:
+
+```text
+exec /usr/lib/polkit-kde-authentication-agent-1
+exec ~/.local/share/harness-companion/harness-companion launcher
+```
+
+### Screen, mouse and keyboard
+
+The companion looks at what the desktop offers and takes the first that fits:
+
+1. **The desktop asks for all of it** (KDE Plasma, GNOME): one permission window covers the screen, mouse, keyboard and clipboard.
+2. **The desktop asks only for the screen** (Hyprland, Sway): agents see the screen that was shared. Mouse and keyboard then need **Direct control**.
+3. **Neither**: screenshots and recordings only. An action answers `capability_missing` and says why.
+
+**Direct control** exists because Hyprland and Sway let every program of the signed-in person use the mouse and keyboard without asking. So the companion asks instead:
+
+- It is off until somebody at that computer turns it on in the companion's **Settings**. Harness and its agents cannot turn it on, and there is no request they could send for it. An agent is told that a person has to do it.
+- It works only while the screen is shared. When the sharing ends, control ends with it.
+- **Turn Off Direct Control** stands beside **Stop Agent**, and works at once, also in the middle of typing.
+- It covers the companion's own mouse, keyboard and clipboard. A command that an agent runs on that computer is a program of the signed-in person too, and Hyprland and Sway would let it do the same.
+- A locked screen, approved folders and confirmations apply as everywhere. A write to the configuration of Hyprland or Sway asks first, since a line there starts programs.
+
+The choice is kept across sign-ins, updates and repairs, and is stored on that computer only. Registering the computer as a new device turns it off again, and so does uninstalling.
+
+A permission that was remembered lasts until it is revoked in the desktop's settings or the companion is uninstalled. Ending the sharing from the desktop's own panel stops an agent at once, but its next use starts the sharing again without asking. **Stop Agent** is what keeps agents out until somebody at the computer chooses **Resume Agent**.
+
+### What differs between desktops
+
+- **GNOME types only what the current keyboard layout has.** Other characters are refused before anything is typed, and the agent is told to paste. An input method such as IBus is refused in the same way.
+- **KDE Plasma asks twice in the beginning**: at the first use, and once more after the next sign-in, when it knows the companion by name.
+- **GNOME ends the sharing when the screen locks**, and gives it back without asking after unlocking. If the lock comes while an agent is typing, GNOME 51's own sharing program can crash. No program can share the screen then, and the companion says that the desktop portal is unavailable until you sign out and in again.
+- **GNOME and Sway show no tray menu.** There the companion's own small window stays open with the same actions. **Exit** there quits the companion.
+- **A paste puts the copied text back** afterwards, as plain text. On Hyprland and Sway the companion then holds that text, so without a clipboard manager it is gone when direct control ends.
+- **A lock is noticed** through the desktop's own signal, logind, Hyprland's lock signal, or a running `swaylock`, `hyprlock`, `gtklock` or `waylock`. When none of these can answer, the companion says that it does not know, never that the screen is unlocked. Another lock program on Sway goes unnoticed.
+- **Changing a screen's scale while sharing** can put the pointer in the wrong place until the screen is shared again, on every Wayland desktop. Sign in again after such a change.
 
 ## Renewal proof
 
@@ -156,7 +227,7 @@ A device has no sandbox, so Harness asks the owner before a device call it judge
 - **What asks.** A delete outside the device's approved folders (`delete_outside_folders`, including targets it cannot resolve); a catastrophic command (`catastrophic`: critical-path deletes, disks and boot, elevation, recovery and keys, power, unreadable commands); and a write to a protected or system path (`protected_path`: system folders, shell profiles, `~/.ssh`, autostart and similar files that run code later; also a file tool's path the policy cannot place, such as `\\?\GLOBALROOT\…`). Shell writes are redirections, `tee`, `Set-Content`/`Add-Content`/`Clear-Content`/`Out-File`/`Tee-Object`, and the destinations of `cp`, `mv`, `install`, `ln`, `Copy-Item`, `Move-Item`, `New-Item`, `copy`, `xcopy`, `move` and `robocopy`. Everything else is dispatched as before. Other ways of deleting (programs, scripts, `mv`, `rsync --delete`, `robocopy /mir`, `git clean`), desktop control and reads are not checked.
 - **Approved folders.** A device's own list, edited in **Devices → (device) → Approved folders** ([API](api.md#devices)). Harness writes the defaults (`<home>/Harness` and the OS temp folders) once, when the device first reports its home and OS; the owner can remove them and they do not come back. At most 64. A root, the home folder or one above it, a system folder or anything in it, and a protected location can never be approved (`DeviceActionPolicy.IsApprovableFolder`), from the editor or a card. Each change advances the list's revision, and an edit names the revision it read, so a folder a card added meanwhile is never lost. Nothing is created on the device when the list is written. The first `node_copy`, `file_create` or `file_edit` into an approved folder that is missing creates it and the folders below it on the way to the file (`create_under` in `file.write` and `artifact.write_begin`): never its parent, never a folder outside it, also not through a link. A companion older than this answers `path_not_found`, and the receipt says to create the folder with `exec`.
 - **The card.** A call that asks becomes a pending `device_action_confirmations` row and a card in the transcript (the conversation snapshot's `deviceConfirmations`), one per call listing every finding (at most eight: past that, the eighth says how many more there are, so the card offers no scope that would cover them). The owner can approve it once; for this conversation (later deletes on the same device inside the deepest folder offered for each target run without asking until the conversation ends; the card names those folders, and always keeps the deepest); add one of the offered folders (each ancestor of the target below its root, never a root or the home itself) to the device's approved folders; or deny it. A card with a `catastrophic` or `protected_path` finding offers only once and deny. In a text channel the card is also presented where the run's message came from, and answered like an [MCP request for input](channels.md#device-confirmations); on a multi-user channel it is a notice that only the web UI can answer.
-- **Not run.** The call waits up to `Companion:ConfirmationTimeoutSeconds` (default 600, 30–900). A declined or expired card, a run nobody attends (a scheduled run or a subagent child, refused at once with no card), a ninth pending card in one conversation and a stopping server all end the call with a failed receipt, `status: "refused"`, `executed: false`, a `confirmation_declined`, `confirmation_expired`, `confirmation_unavailable` or `confirmation_limit` code, an error that says what the user can approve, and `confirmation: {status, finding_count, findings}` (`finding_count` counts every finding, also those the card did not list). Nothing was journaled or sent. Cancelling the run cancels the wait; cards a previous server left pending are closed at startup.
+- **Not run.** The call waits up to `Companion:ConfirmationTimeoutSeconds` (default 300, 30–900); the card counts down, and unanswered it declines by itself. A declined or expired card, a run nobody attends (a scheduled run or a subagent child, refused at once with no card), a ninth pending card in one conversation and a stopping server all end the call with a failed receipt, `status: "refused"`, `executed: false`, a `confirmation_declined`, `confirmation_expired`, `confirmation_unavailable` or `confirmation_limit` code, an error that says what the user can approve, and `confirmation: {status, finding_count, findings}` (`finding_count` counts every finding, also those the card did not list). Nothing was journaled or sent. Cancelling the run cancels the wait; cards a previous server left pending are closed at startup.
 - **Attention.** A waiting card sends the owner a `needs_input` notification (its in-page toast says the agent needs approval) and is counted in the attention state, as an `ask_user` question is ([Notifications](notifications.md)): the web UI counts it in the navigation badge and the tab title and lists its conversation under **Needs approval** in the conversation rail.
 - **The model** learns each device's approved folders and these rules from the [node notice](execution.md#nodes).
 

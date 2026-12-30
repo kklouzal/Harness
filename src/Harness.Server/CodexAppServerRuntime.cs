@@ -552,6 +552,7 @@ internal sealed class CodexAppServerRuntime(
         var terminal = false;
         long terminalSequence = 0;
         HarnessTurnUsage? usage = null;
+        var step = 0;
         var contextCheckpoint = false;
         var guidanceBoundary = false;
         var guidanceStopped = false;
@@ -821,6 +822,8 @@ internal sealed class CodexAppServerRuntime(
                                         usage, BilledSince(previousTotal, total, latest), latest.TotalTokens,
                                         updated.TokenUsage.ModelContextWindow);
                                     previousTotal = total;
+                                    // Codex reports a response's tokens once all of its calls are answered, before its next request.
+                                    step++;
                                     onUsageUpdated?.Invoke(usage);
                                     break;
                                 }
@@ -836,10 +839,14 @@ internal sealed class CodexAppServerRuntime(
                                     if (status is not ("completed" or "failed" or "interrupted"))
                                         throw new CodexAppServerProtocolException("Codex app-server turn/completed returned a non-terminal status.");
                                     if (status == "failed")
+                                    {
                                         // Native error text is unbounded; keep it to the native error-message bound.
-                                        throw new CodexAppServerProtocolException(completedTurn.Turn.Error?.Message is { } nativeError
+                                        var failure = completedTurn.Turn.Error?.Message is { } nativeError
                                             ? TextBounds.Truncate(nativeError, CodexAppServerClient.MaxErrorLength)
-                                            : "Codex app-server turn failed.");
+                                            : "Codex app-server turn failed.";
+                                        throw new CodexAppServerProtocolException(failure, completedTurn.Turn.Error?.Limited == true
+                                            ? new NativeRateLimitException(failure, retryAfter: null) : null);
+                                    }
                                     if (status == "interrupted" && !contextCheckpoint)
                                         throw new OperationCanceledException("Codex app-server turn was interrupted.");
                                     break;
@@ -981,7 +988,7 @@ internal sealed class CodexAppServerRuntime(
                     composingTools.Remove(toolCall.CallId);
                     var precedingOutput = OutputItems(pendingOutput);
                     pendingOutput.Clear();
-                    var handlerTask = orderedDynamicToolHandler(toolCall, precedingOutput, cancellationToken)
+                    var handlerTask = orderedDynamicToolHandler(toolCall with { Step = step }, precedingOutput, cancellationToken)
                         ?? throw new CodexAppServerProtocolException("Dynamic-tool callback returned no response.");
                     var response = await handlerTask.WaitAsync(cancellationToken)
                         ?? throw new CodexAppServerProtocolException("Dynamic-tool callback returned no response.");

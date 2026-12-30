@@ -14,6 +14,14 @@ export function remainingText(expiresAt: string, now: number): string {
   return `${Math.floor(minutes / 60)} h ${String(minutes % 60).padStart(2, '0')} min left`
 }
 
+/** "4:12", or "1:04:12" from an hour on, until the request's server-side expiry. */
+export function countdownText(expiresAt: string, now: number): string {
+  const seconds = Math.max(0, Math.ceil((Date.parse(expiresAt) - now) / 1_000))
+  const two = (value: number) => String(value).padStart(2, '0')
+  const minutes = Math.floor(seconds / 60)
+  return minutes < 60 ? `${minutes}:${two(seconds % 60)}` : `${Math.floor(minutes / 60)}:${two(minutes % 60)}:${two(seconds % 60)}`
+}
+
 /** The offset already sampled by this conversation's live stream. */
 export const AnswerClock = createContext<number | null>(null)
 

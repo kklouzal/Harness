@@ -21,7 +21,7 @@ const agentId = '11111111-1111-4111-8111-111111111111'
 const providerId = '22222222-2222-4222-8222-222222222222'
 const accountId = '33333333-3333-4333-8333-333333333333'
 const bindingId = '66666666-6666-4666-8666-666666666666'
-const agents = [{ id: agentId, ownerUserId: 'fixture-user', name: 'Alpha agent', systemPrompt: 'Alpha instructions.', stepLimit: null, gender: null }]
+const agents = [{ id: agentId, ownerUserId: 'fixture-user', name: 'Alpha agent', systemPrompt: 'Alpha instructions.', stepLimit: null, backgroundAfterSeconds: null, gender: null }]
 
 const html = `<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/src/styles.css"></head><body>
 <main id="root"></main><script type="module">
@@ -38,9 +38,9 @@ function Agents() {
   const [agentMutations, setAgentMutations] = useState(new Set())
   const agentMutationsRef = useRef(new Set())
   const controls = useMemo(() => ({
-    selectedAgentIdRef: { current: fixture.agents[0].id }, conversationsRef: { current: [] },
+    selectedAgentIdRef: { current: fixture.agents[0].id }, directory: { held: () => [], remove() {} },
     composerSessionRef: { current: { drafts: {}, queues: {}, conversations: {} } }, agentMutationsRef, setAgents,
-    setConversations() {}, setSelectedConversationId() {}, setComposerDrafts() {}, setQueuedTurnsByConversation() {},
+    setSelectedConversationId() {}, setComposerDrafts() {}, setQueuedTurnsByConversation() {},
     setEditingQueuedTurn() {}, setEditingTurn() {},
     setComposerConversations() {}, setComposerSkills() {}, resetConversationState() {}, setPendingAttachmentWork() {}, acknowledgeContextControlChange() {},
     tryAcquireAgentMutation(id) {
@@ -52,7 +52,8 @@ function Agents() {
     },
   }), [])
   return h('div', { className: 'app-shell' }, h(AgentsWorkspace, { active: true, controls, agents, loadingAgents: false, agentMutations,
-    conversations: [], composerSession: { drafts: {}, queues: {}, conversations: {} }, pendingAttachmentWork: null }))
+    conversations: [], composerSession: { drafts: {}, queues: {}, conversations: {} }, pendingAttachmentWork: null,
+    providers: [], providerPlugins: [] }))
 }
 function Channels() {
   return h(ChannelSettings, { active: true, bindingsActive: true, agents: fixture.agents, providers: fixture.providers, providerPlugins: fixture.providerPlugins,

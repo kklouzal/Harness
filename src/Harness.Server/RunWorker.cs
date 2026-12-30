@@ -53,7 +53,8 @@ internal sealed class RunWorker(
     RunProviderPauses? pauses = null,
     ActiveMemoryService? activeMemory = null,
     EbayService? ebay = null,
-    PromptTokenBounds? promptBounds = null) : BackgroundService
+    PromptTokenBounds? promptBounds = null,
+    ForegroundCommands? foregroundCommands = null) : BackgroundService
 {
     internal const int MaxAssistantContentBytes = HarnessProviderLimits.MaxAssistantContentBytes;
     internal const int MaxReasoningContentBytes = HarnessProviderLimits.MaxReasoningContentBytes;
@@ -207,7 +208,8 @@ internal sealed class RunWorker(
                     voiceOutboxWakeSignal: voiceWakeSignal, webFetch: webFetch, executionRoots: executionRoots,
                     notificationBroadcaster: notificationBroadcaster, toolPolicy: toolPolicy, coding: coding,
                     languageTools: languageTools, mcpTools: mcpTools, nodeTools: nodeTools, ssh: ssh, pauses: pauses,
-                    activeMemory: activeMemory, ownerRuntimes: ownerRuntimes, ebay: ebay, promptBounds: promptBounds);
+                    activeMemory: activeMemory, ownerRuntimes: ownerRuntimes, ebay: ebay, promptBounds: promptBounds, place: place,
+                    foregroundCommands: foregroundCommands);
                 deltaBroadcaster.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -280,7 +282,7 @@ internal sealed class RunWorker(
 
     // One idle worker looks for the next run and the others wait here for their turn, so idle workers cost no queries. The
     // worker that finds a run lets the next one look at once: a single admission signal may represent several queued runs.
-    private async Task<(RunExecutionSettlement.Execution Execution, IDisposable Place)> NextRunAsync(CancellationToken stoppingToken)
+    private async Task<(RunExecutionSettlement.Execution Execution, RunProviderPlaces.Place Place)> NextRunAsync(CancellationToken stoppingToken)
     {
         await _search.WaitAsync(stoppingToken);
         try
@@ -701,7 +703,7 @@ internal sealed class RunWorker(
             FROM runs
             WHERE owner_user_id=@owner
               AND (status='queued' OR status='running' AND provider_wait_since IS NOT NULL AND provider_wait_resume_at <= clock_timestamp());
-            """;
+            """ + ProviderRequestsAtOnce.StatedSql;
         // Whether the run's provider has a place for it: any run, or only one that is not a subagent's.
         const string roomSql = """
             (@all_providers OR EXISTS (
@@ -794,6 +796,9 @@ internal sealed class RunWorker(
                 -- The run's MCP catalogue (docs/mcp.md#run-snapshot); a recovered or resumed run keeps its own.
                 mcp_tools = COALESCE(r.mcp_tools, harness_mcp_run_tools(r.owner_user_id, r.conversation_id)),
                 mcp_instructions = COALESCE(r.mcp_instructions, harness_mcp_run_instructions(r.owner_user_id, r.conversation_id)),
+                -- The selection's revision that snapshot has, of the same statement: a later save has a higher one.
+                mcp_selection_revision = CASE WHEN r.mcp_tools IS NULL THEN harness_mcp_selection_revision(r.conversation_id)
+                    ELSE COALESCE(r.mcp_selection_revision, 0) END,
                 -- Its multi-user channel prompt block (MultiUserChannel), kept the same way.
                 multi_user_channel = COALESCE(r.multi_user_channel, harness_multi_user_conversation(r.owner_user_id, r.conversation_id)),
                 -- Its default node and scope (companion specification 17.2). A null scope means not yet
@@ -826,7 +831,9 @@ internal sealed class RunWorker(
                           JOIN cron_jobs job ON job.id=cr.cron_job_id AND job.owner_user_id=cr.owner_user_id
                           WHERE cr.run_id=r.id AND cr.owner_user_id=r.owner_user_id),
                       r.started_at,
-                      (SELECT team_conversation_id FROM team_members WHERE conversation_id=r.conversation_id);
+                      (SELECT team_conversation_id FROM team_members WHERE conversation_id=r.conversation_id),
+                      {AgentHeartbeat.ConversationSql("r.conversation_id")},
+                      (SELECT background_after_seconds FROM agents WHERE id=candidate.agent_id);
             """;
 
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, ownerUserId, cancellationToken);
@@ -836,16 +843,24 @@ internal sealed class RunWorker(
             await using var waiting = new NpgsqlCommand(waitingSql, ownerDb.Connection, ownerDb.Transaction);
             waiting.Parameters.AddWithValue("owner", ownerUserId);
             await waiting.PrepareAsync(cancellationToken);
+            var wanted = new List<ProviderConfig>();
+            Dictionary<string, int> stated;
             await using (var providers = await waiting.ExecuteReaderAsync(cancellationToken))
+            {
                 while (await providers.ReadAsync(cancellationToken))
                 {
                     var url = providers.IsDBNull(4) ? null : providers.GetString(4);
-                    var provider = new ProviderConfig(providers.GetGuid(0), providers.GetGuid(1), providers.GetString(2), providers.GetString(3),
+                    wanted.Add(new ProviderConfig(providers.GetGuid(0), providers.GetGuid(1), providers.GetString(2), providers.GetString(3),
                         url is null ? null : new Uri(url), providers.GetString(5), TimeSpan.FromSeconds(providers.GetInt32(6)),
-                        Enabled: true, DisplayOrder: 0);
-                    if (places.RoomFor(provider, cancellationToken) is var found and not RunRoom.None)
-                        room.Add((provider.Id, url, found == RunRoom.Any));
+                        Enabled: true, DisplayOrder: 0));
                 }
+                await providers.NextResultAsync(cancellationToken);
+                stated = await ProviderRequestsAtOnce.ReadStatedAsync(providers, cancellationToken);
+            }
+            foreach (var provider in wanted)
+                if (places.RoomFor(provider, cancellationToken, stated.TryGetValue(RunProviderPlaces.ServerKey(provider), out var requests) ? requests : null)
+                    is var found and not RunRoom.None)
+                    room.Add((provider.Id, provider.BaseUrl?.OriginalString, found == RunRoom.Any));
             if (room.Count == 0) return null;
         }
         await using var command = new NpgsqlCommand(sql, ownerDb.Connection, ownerDb.Transaction);
@@ -876,7 +891,8 @@ internal sealed class RunWorker(
                     reader.IsDBNull(18) ? null : ChannelToolSwitches.Set(reader.GetFieldValue<string[]>(18)),
                     reader.GetBoolean(19), reader.IsDBNull(20) ? null : reader.GetString(20), reader.GetBoolean(21),
                     reader.IsDBNull(22) ? null : reader.GetDateTime(23).AddSeconds(reader.GetInt32(22)),
-                    reader.IsDBNull(22) ? null : reader.GetInt32(22), reader.IsDBNull(24) ? null : reader.GetGuid(24))
+                    reader.IsDBNull(22) ? null : reader.GetInt32(22), reader.IsDBNull(24) ? null : reader.GetGuid(24),
+                    reader.GetBoolean(25), reader.IsDBNull(26) ? null : reader.GetInt32(26))
                 : null;
         if (claim is not null)
             await ClaimCommit.CommitAsync(connectionString, ownerDb,
@@ -974,7 +990,9 @@ internal sealed class RunWorker(
         ActiveMemoryService? activeMemory = null,
         IOwnerRuntimes? ownerRuntimes = null,
         EbayService? ebay = null,
-        PromptTokenBounds? promptBounds = null)
+        PromptTokenBounds? promptBounds = null,
+        RunProviderPlaces.Place? place = null,
+        ForegroundCommands? foregroundCommands = null)
     {
         // A paused run the tracker could not let continue (its provider was disabled, removed or changed model) ends
         // here, its interrupted output saved exactly as a failure saves partial output, before anything is sent.
@@ -986,9 +1004,16 @@ internal sealed class RunWorker(
                     new HarnessPartialTurn(interrupted.Content, interrupted.Reasoning), cancellationToken);
             throw new InvalidOperationException(resumeFailure);
         }
+        // A provider that is already down gets no request: the run waits for it with the others, and its conversation says so.
+        if (pauses?.Tracker.Get(claim.ProviderId) is { } down)
+            throw await PauseHeldRunAsync(pauses, connectionString, claim, claim.Provider, new(down), resume ?? new(), logger, cancellationToken);
         // Desktop ownership, interactive device sessions and the origin shown on the device: this run's alone.
         await using var nodeSession = nodeTools?.OpenRun(claim);
-        // The run's MCP tools are fixed at claim (runs.mcp_tools); selection changes apply from the next run.
+        // The run's MCP tools are its snapshot (runs.mcp_tools). The deferred loop below can take in a change of the selection
+        // at a step (docs/mcp.md#changes-during-a-run). A native agent's tools are fixed for the run, and a subagent waits for its
+        // next run, so that one change does not make every prompt of a team be read again.
+        var mcpSelection = mcpTools is null || claim.IsSubagent || (providerCapabilities & ProviderCapabilities.InlineToolExecution) != 0
+            ? null : new McpRunSelection(connectionString, claim);
         McpRunCatalog mcpCatalog;
         await using (var mcpScope = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken))
             mcpCatalog = await McpRunCatalog.LoadAsync(mcpScope.Connection, mcpScope.Transaction, claim.OwnerUserId, claim.ConversationId, claim.Id,
@@ -1002,11 +1027,11 @@ internal sealed class RunWorker(
                 SshStore.HasEnabledHostsAsync(connection, transaction, claim.OwnerUserId, token),
             claim.DisabledTools, connectionString,
             assistantAttachments?.GeneratesAudio == true ? AudioGenerationAvailability.ConfiguredAsync : null,
-            claim.MemberDelegates, ebay is null ? null : EbaySettingsStore.ConfiguredAsync);
+            claim.MemberDelegates, ebay is null ? null : EbaySettingsStore.ConfiguredAsync, mcpSelection);
         await toolCatalog.RefreshAsync(cancellationToken);
         var dynamicCatalog = claim.IsSubagent || cloakTools is not null || coding is not null || languageTools is not null
             || nodeTools is not null || ssh is not null || assistantAttachments?.GeneratesAudio == true || ebay is not null
-            || claim.DisabledTools.Count > 0 || mcpCatalog.Tools.Count > 0;
+            || claim.DisabledTools.Count > 0 || mcpCatalog.Tools.Count > 0 || mcpSelection is not null;
         if (providerPromptMetrics is not null && dynamicCatalog)
             providerPromptMetrics = new ConversationPromptMetrics(providerPromptMetrics, () => toolCatalog.Tools);
         if (providerRuntimeSystemMessage is not null && dynamicCatalog)
@@ -1036,7 +1061,8 @@ internal sealed class RunWorker(
         }
         catch (Exception exception) when (PreTurnOutage(pauses, provider, exception, cancellationToken) is { } outage)
         {
-            throw await PauseRunAsync(pauses!, connectionString, claim, provider, outage, resume ?? new(), logger, cancellationToken);
+            if (outage.Kind == ProviderTransientRetry.FailureKind.RateLimited) place?.Refused(outage.RetryAfter);
+            throw await PauseRunAsync(pauses!, connectionString, claim, provider, outage, resume ?? new() { InputOpen = true }, logger, cancellationToken);
         }
         if (provider.Type == ProviderTypes.Codex
             && claim.ProviderReasoningEffort is { } effort
@@ -1048,14 +1074,19 @@ internal sealed class RunWorker(
             ? ProviderReasoningReplayPolicy.Unknown : modelSupport.ReplayPolicy;
         // Passive restart notices must reach native as well as deferred providers
         // on the next natural turn, before context loading.
-        // A resumed run repeats its interrupted call, which is not a new turn.
-        if (conversationWakeStore is not null && resume is null)
+        // A resumed run repeats its interrupted call, which is not a new turn, unless it paused before its first call.
+        // The long events it was queued for (LongWakes) join its input too: at once by an estimate when its provider keeps its
+        // own context, otherwise below, once its prompt can be counted.
+        IReadOnlyList<WithheldWake> longEvents = [];
+        if (conversationWakeStore is not null && resume is null or { InputOpen: true })
         {
-            var notice = await conversationWakeStore.TryDeliverAtProviderBoundaryAsync(claim,
-                (timeProvider ?? TimeProvider.System).GetUtcNow().UtcDateTime,
-                cancellationToken, passiveOnly: true);
-            if (notice is not null)
+            var now = (timeProvider ?? TimeProvider.System).GetUtcNow().UtcDateTime;
+            var notice = usesInlineTools
+                ? await conversationWakeStore.DeliverByEstimateAsync(claim, now, cancellationToken)
+                : await conversationWakeStore.TryDeliverAtProviderBoundaryAsync(claim, now, cancellationToken, passiveOnly: true, room: WakeRoom.None);
+            if (notice is { Count: > 0 })
                 deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
+            if (!usesInlineTools) longEvents = notice?.Withheld ?? [];
         }
         // Load the main-model context after maintenance. A resumed run already did
         // its start-of-run maintenance; boundary maintenance still applies.
@@ -1116,6 +1147,52 @@ internal sealed class RunWorker(
             connectionString, claim, loaded, workspace, codingSession, nodeSession, modelSupport,
             ssh is not null && toolCatalog.Tools.Any(tool => tool.Name == SshTool.Name) ? ssh : null, token);
         context = await DeliverFramesAsync(context, cancellationToken);
+        LongEventAdmission? longEventAdmission = null;
+        LongEventAdmission EventAdmission() => longEventAdmission ??= new(provider,
+            providerPromptMetrics ?? throw new UnsupportedProviderCapabilityException(provider.Type, nameof(IProviderPromptMetricsCapability)),
+            runtimeSettingsAccessor ?? throw new InvalidOperationException("Runtime settings are unavailable."),
+            claim.ProviderReasoningEffort, PrepareReasoningAsync);
+        if (longEvents.Count > 0)
+        {
+            try { context = await DeliverLongEventsAsync(); }
+            catch (Exception exception) when (PreTurnOutage(pauses, provider, exception, cancellationToken) is { } outage)
+            {
+                throw await PauseRunAsync(pauses!, connectionString, claim, provider, outage, resume ?? new() { InputOpen = true }, logger, cancellationToken);
+            }
+        }
+        // As many as the counted prompt has room for, whole and in order. When not even the oldest fits, the history is
+        // compacted once; when it still does not fit, its next part goes instead (docs/execution.md, Reports).
+        async Task<RunContext> DeliverLongEventsAsync()
+        {
+            var admission = EventAdmission();
+            var current = context;
+            for (var compacted = false; ; compacted = true)
+            {
+                var count = await admission.CountAsync(current.Messages, longEvents, cancellationToken);
+                if (count.Fitting.Count > 0 && await TakeAsync(WakeRoom.None with { Counted = count.Fitting })) return await ReloadAsync();
+                if (!compacted && count.Compact && conversationCompactionMaintenance is not null
+                    && (await conversationCompactionMaintenance.MaintainAtBoundaryAsync(claim.OwnerUserId, claim.ConversationId, claim.Id,
+                        provider, count.WithOldest, cancellationToken, current.OmitCompactedPayloads, count.RoomNeeded)).Status == "compacted")
+                {
+                    compactedAtStart = true;
+                    current = await ReloadAsync();
+                    continue;
+                }
+                return await admission.PartCharactersAsync(current.Messages, longEvents[0], count, cancellationToken) is > 0 and var characters
+                    && await TakeAsync(WakeRoom.None with { PartOf = longEvents[0].Id, PartCharacters = characters }) ? await ReloadAsync() : current;
+            }
+
+            async Task<bool> TakeAsync(WakeRoom room)
+            {
+                if (await conversationWakeStore!.TryDeliverAtProviderBoundaryAsync(claim, (timeProvider ?? TimeProvider.System).GetUtcNow().UtcDateTime,
+                        cancellationToken, passiveOnly: true, room: room) is not { Count: > 0 }) return false;
+                deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
+                return true;
+            }
+
+            async Task<RunContext> ReloadAsync() => await DeliverFramesAsync(await LoadContextAsync(connectionString, claim, cancellationToken,
+                omitCompactedPayloads: claim.OmitCompactedPayloads || compactedAtStart, replayPolicy: replayPolicy), cancellationToken);
+        }
         contextTools.Context = context;
         SkillContextSession? skillSession = null;
         if (skillStore is not null && (providerCapabilities & ProviderCapabilities.InlineToolExecution) == 0)
@@ -1151,7 +1228,7 @@ internal sealed class RunWorker(
                 contextTools,
                 conversationCompactionMaintenance, skillStore, skillSession, skillActivity, subagents, webSearch, cloakTools, toolCatalog,
                 voiceOutboxWakeSignal, webFetch, toolPolicy, languageTools, mcpTools, nodeSession, nodeTools?.Media, ssh, DeliverFramesAsync,
-                ownerRuntimes, ebay);
+                ownerRuntimes, ebay, place, foregroundCommands);
             return;
         }
         if ((providerCapabilities & ProviderCapabilities.DeferredToolExecution) == 0)
@@ -1209,6 +1286,7 @@ internal sealed class RunWorker(
             try { return await admission; }
             catch (Exception exception) when (PreTurnOutage(pauses, provider, exception, cancellationToken) is { } outage)
             {
+                if (outage.Kind == ProviderTransientRetry.FailureKind.RateLimited) place?.Refused(outage.RetryAfter);
                 throw await PauseRunAsync(pauses!, connectionString, claim, provider, outage, ResumeState(pendingPartial), logger, cancellationToken);
             }
         }
@@ -1282,6 +1360,57 @@ internal sealed class RunWorker(
         var leadReminder = context.Lead ? new CodingLeadReminder(connectionString, claim, toolSequence) : null;
         // The latest tool result of a completed group whose next request has not been sent: the one that can still get a note.
         Guid? noteReceipt = null;
+        // What the user switched among the MCP tools and the agent was not told yet.
+        var mcpNotice = new McpToolNotice();
+        // The selection whose new tools had no room, and the compaction then in place: they are tried again with another one.
+        (long Revision, Guid? Compaction)? mcpWithoutRoom = null;
+
+        // The user changed the MCP selection during this run (docs/mcp.md#changes-during-a-run). Only a tool that was switched on
+        // changes the prompt, once, with the server instructions; the step's own admission then counts and compacts as ever.
+        async Task ApplyMcpChangeAsync(McpRunSelection selection, long revision)
+        {
+            if (mcpWithoutRoom == (revision, context.Compaction?.Id)
+                || await selection.ReadAsync(cancellationToken) is not { } change) return;
+            if (change.Added.Length > 0)
+            {
+                var earlier = toolCatalog.Mcp;
+                var wanted = await selection.CatalogAsync(change, cancellationToken);
+                toolCatalog.UseMcp(wanted);
+                var rebuilt = messages.ToList();
+                rebuilt[0] = HarnessMessage.Instruction(HarnessTranscript.WithCompactionAwareness(context.SystemPrompt(wanted.Instructions)));
+                if (await OrPauseAsync(CountWithRoomAsync(rebuilt)) is { } counted && await selection.AdoptAsync(change, cancellationToken))
+                {
+                    messages = rebuilt;
+                    preparedMaxCompletionTokens = null;
+                    bounds.Record(messages, counted);
+                    mcpWithoutRoom = null;
+                    mcpNotice.Switched([.. change.Added, .. change.BackOn], change.SwitchedOff);
+                    deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
+                    return;
+                }
+                toolCatalog.UseMcp(earlier);
+                mcpWithoutRoom = (change.Revision, context.Compaction?.Id);
+            }
+            if (!await selection.KeepAsync(change, cancellationToken)) return;
+            mcpNotice.Switched(change.BackOn, change.SwitchedOff);
+            mcpNotice.NoRoomFor(change.Added);
+        }
+
+        // The size of a prompt that leaves the reply its reserve, else null.
+        async Task<int?> CountWithRoomAsync(List<HarnessMessage> candidate)
+        {
+            if (HarnessTranscript.MeasureUtf8(candidate, replayPolicy) > HarnessProviderLimits.MaxConversationContextContentBytes) return null;
+            await PrepareReasoningAsync(candidate, cancellationToken);
+            var tokens = ProviderResultContract.ValidatePromptTokenCount(await promptMetrics.CountPromptTokensAsync(provider, candidate,
+                HarnessToolChoice.Auto, toolCatalog.Tools, new HarnessPromptMeasurementOptions(claim.ProviderReasoningEffort), cancellationToken));
+            var reserved = (await runtimeSettingsAccessor!.GetAsync(cancellationToken)).ReservedCompletionTokens;
+            return ConversationCompactionMaintenance.HasResponseHeadroom(tokens,
+                await ReadContextMaximumAsync(promptMetrics, provider, cancellationToken), reserved) ? tokens : null;
+        }
+
+        // Long events due at a boundary: the bound on the prompt's tokens decides, and what it refuses is counted.
+        long KnownFreeTokens() => contextTools.Measurement is { UsageUnit: "tokens" } last && bounds.UpperBound(messages) is { } most
+            ? LongEventAdmission.Limit(last.MaximumUsage, last.ReservedResponseTokens ?? 0) - most : 0;
 
         // At most one note, decided once per group for the request that first carries it. It then stays in messages, recorded
         // (ToolResultNotes), so a retry and every later request repeat the same bytes. counted: the reply's allowance of a prompt
@@ -1289,6 +1418,11 @@ internal sealed class RunWorker(
         // room for a note and is counted afterwards. Returns the note that was added, if any.
         async Task<NotedToolResult?> AddToolResultNoteAsync(Guid receipt, int? counted)
         {
+            if (mcpNotice.Note is { } change && await TryAddAsync(ToolResultNoteKind.McpTools, change) is { } besideChange)
+            {
+                mcpNotice.Delivered();
+                return besideChange;
+            }
             var sent = ToolResultNotes.SentBy(claim.Id, context.Frames);
             if (await pressureNotices.ReadAsync(sent, cancellationToken) is { } pressure
                 && await TryAddAsync(pressure.Kind, pressure.Text, () => pressureNotices.IsCurrent(pressure)) is { } besidePressure)
@@ -1342,6 +1476,10 @@ internal sealed class RunWorker(
                 stepLimitNoticeSent = true;
                 deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
             }
+            // Not for a call that is repeated, which sends the same request, and not for the last one, which may call no tool.
+            if (mcpSelection is not null && toolCatalog.NewMcpRevision is { } newMcpRevision && final is null
+                && transientRetries == 0 && retrySeed is null && pendingPartial is null)
+                await ApplyMcpChangeAsync(mcpSelection, newMcpRevision);
             const HarnessToolChoice toolChoice = HarnessToolChoice.Auto;
             int maxCompletionTokens;
             if (preparedMaxCompletionTokens is int prepared)
@@ -1423,6 +1561,13 @@ internal sealed class RunWorker(
             ProviderTransientRetry.Failure? pauseFailure = null;
             RunResumePartial? pausePartial = null;
             var continuationRefusal = false;
+            // While the provider limits its rate, the runs on it take turns (RunProviderPlaces).
+            RunProviderPlaces.Place.Call? providerCall;
+            try { providerCall = place is null ? null : await place.EnterAsync(cancellationToken); }
+            catch (ProviderHeldException held) when (pauses is not null)
+            {
+                throw await PauseHeldRunAsync(pauses, connectionString, claim, provider, held, ResumeState(pendingPartial), logger, cancellationToken);
+            }
             activityTracker?.BeginProviderTurn(claim.Id);
             try
             {
@@ -1440,7 +1585,7 @@ internal sealed class RunWorker(
                 providerDeadline.CancelAfter(provider.RequestTimeout);
                 using var foregroundActivity = skillActivity?.BeginForeground(provider);
                 providerCallStarted = true;
-                attemptTurn = await providerTurnExecutor.ExecuteTurnAsync(
+                attemptTurn = await RunProviderPlaces.Place.Call.ObserveAsync(providerCall, providerTurnExecutor.ExecuteTurnAsync(
                     provider,
                     new HarnessTurnRequest(
                         continuationMessage is null ? messages : [.. messages, continuationMessage],
@@ -1500,13 +1645,13 @@ internal sealed class RunWorker(
                         },
                         ResponseProgress: ResetProviderInactivityDeadline,
                         PromptCaching: HarnessPromptCaching.PreferReuse,
-                        RequestLane: claim.IsSubagent
+                        RequestLane: claim.IsSubagent || claim.Heartbeat
                             ? HarnessProviderRequestLane.BackgroundMaintenance
                             : HarnessProviderRequestLane.ForegroundConversation,
                         Steering: steering,
                         SamplingSeed: retrySeed,
                         ContinueFinalMessage: continuationMessage is not null),
-                    providerTimeout.Token);
+                    providerTimeout.Token));
                 if (skillSession is not null) await AcceptSkillsAsync(skillSession, logger, claim.Id, cancellationToken);
             }
             // Retry only an attempt that produced nothing: no content, reasoning or
@@ -1516,7 +1661,8 @@ internal sealed class RunWorker(
                 && streamedAssistantBytes == 0 && streamedReasoningBytes == 0 && !toolCallStarted
                 && (exception is not IHarnessProviderStreamFailure partial || IsEmptyPartial(partial.PartialTurn))
                 && ProviderTransientRetry.Classify(exception, providerTimeout.IsCancellationRequested) is { } transient
-                && (transientRetry = ProviderTransientRetry.Decide(transient, transientRetries,
+                // Refused by a provider that serves others meanwhile, the run only waits for its turn: that is no outage.
+                && (transientRetry = ProviderTransientRetry.Decide(transient, providerCall?.Contended == true ? 0 : transientRetries,
                     transientTimeoutRetries, claim.Id, runSequence)) is not null)
             {
                 LogTransientProviderRetry(logger, claim, runSequence, transientRetry, exception);
@@ -1620,6 +1766,7 @@ internal sealed class RunWorker(
             }
             finally
             {
+                providerCall?.Dispose();
                 if (skillSession is not null) await ReleaseSkillsAsync(skillSession, logger, claim.Id);
                 activityTracker?.EndProviderTurn(claim.Id);
             }
@@ -1634,7 +1781,7 @@ internal sealed class RunWorker(
             }
             if (transientRetry is not null)
             {
-                transientRetries++;
+                transientRetries = transientRetry.Attempt;
                 if (transientRetry.Failure.Kind == ProviderTransientRetry.FailureKind.Timeout) transientTimeoutRetries++;
                 // Progress telemetry may have been streamed; the retried call starts afresh.
                 deltaBroadcaster?.ResetProviderTurn(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -1904,7 +2051,7 @@ internal sealed class RunWorker(
                 SupportsAudioToolResults: modelSupport.Audio && nodeTools?.Media.RefusesSound(provider) != true,
                 PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools, ToolPolicy: toolPolicy,
                 Coding: contextTools.Coding, LanguageTools: languageTools, Mcp: mcpTools, Nodes: nodeSession, Media: nodeTools?.Media, ModelMediaLimits: modelSupport.MediaLimits, MediaLeases: mediaLeases,
-                Ssh: ssh, ReasoningEfforts: modelSupport.ReasoningEfforts, OwnerRuntimes: ownerRuntimes, Ebay: ebay);
+                Ssh: ssh, ReasoningEfforts: modelSupport.ReasoningEfforts, OwnerRuntimes: ownerRuntimes, Ebay: ebay, ForegroundCommands: foregroundCommands);
 
             for (var callIndex = 0; callIndex < acceptedCalls.Length; callIndex++)
             {
@@ -1937,6 +2084,7 @@ internal sealed class RunWorker(
                         messages.Add(HarnessMessage.ToolResult(waveCall.Call.ProviderCallId,
                             replay.ResultContent(ModelFacingResult(waveCall, waveResult.Content)),
                             waveResult.Image, waveResult.Video, waveResult.Audio).WithSource(waveCall.ExecutionId));
+                        if (waveResult.Moved) toolContext = toolContext with { AfterMovedCommand = true };
                     }
 
                     callIndex = waveEnd - 1;
@@ -1960,6 +2108,7 @@ internal sealed class RunWorker(
                     parsedCall.Call.ProviderCallId,
                     replays[callIndex].ResultContent(ModelFacingResult(parsedCall, result.Content)),
                     result.Image, result.Video, result.Audio).WithSource(parsedCall.ExecutionId));
+                if (result.Moved) toolContext = toolContext with { AfterMovedCommand = true };
             }
 
             noteReceipt = messages.LastOrDefault(message => message.Kind == HarnessMessageKind.ToolResult)?.SourceMessageId;
@@ -1974,13 +2123,19 @@ internal sealed class RunWorker(
             if (conversationWakeStore is not null
                 && (providerCapabilities & ProviderCapabilities.RunSteering) == 0)
             {
+                var now = (timeProvider ?? TimeProvider.System).GetUtcNow().UtcDateTime;
                 var boundary = await conversationWakeStore.TryDeliverAtProviderBoundaryAsync(
-                    claim,
-                    (timeProvider ?? TimeProvider.System).GetUtcNow().UtcDateTime,
-                    cancellationToken);
-                if (boundary is not null)
+                    claim, now, cancellationToken, room: new(KnownFreeTokens, PromptTokenBounds.RenderedMessageBytes));
+                AddDelivered(boundary);
+                if (boundary is { Withheld: { Count: > 0 } withheld }
+                    && await OrPauseAsync(EventAdmission().FittingAsync(messages, withheld, bounds.Estimate(messages), cancellationToken)) is { Count: > 0 } fitting)
+                    AddDelivered(await conversationWakeStore.TryDeliverAtProviderBoundaryAsync(
+                        claim, now, cancellationToken, room: WakeRoom.None with { Counted = fitting }));
+
+                void AddDelivered(ConversationWakeBoundaryDelivery? delivered)
                 {
-                    messages.Add(HarnessMessage.User(boundary.Content));
+                    if (delivered is not { Count: > 0 }) return;
+                    messages.Add(HarnessMessage.User(delivered.Content));
                     preparedMaxCompletionTokens = null;
                     deltaBroadcaster?.NotifyDurableStateChanged(
                         claim.OwnerUserId, claim.ConversationId);
@@ -2073,7 +2228,7 @@ internal sealed class RunWorker(
         ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal, WebFetchService? webFetch, ToolCallPolicyChain? toolPolicy,
         LanguageToolService? languageTools, McpToolExecutor? mcpTools, NodeRunSession? nodeSession, MediaAdmission? mediaAdmission,
         SshService? ssh, Func<RunContext, CancellationToken, Task<RunContext>> deliverFrames, IOwnerRuntimes? ownerRuntimes = null,
-        EbayService? ebay = null)
+        EbayService? ebay = null, RunProviderPlaces.Place? place = null, ForegroundCommands? foregroundCommands = null)
     {
         Task PrepareReasoningAsync(List<HarnessMessage> input, CancellationToken token) => HarnessReasoningReplay.MaterializeAsync(
             input, context.ReplayPolicy, connectionString, claim.OwnerUserId, claim.ConversationId, context.ScopeId, token);
@@ -2185,7 +2340,7 @@ internal sealed class RunWorker(
             contextTools, modelSupport.Images, SupportsVideoToolResults: modelSupport.Videos, Skills: skillStore, Subagents: subagents, WebSearch: webSearch, WebFetch: webFetch, CloakTools: cloakTools, SupportsAudioToolResults: modelSupport.Audio,
             PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools, NativeContinuation: supportsNativeContinuation,
             ToolPolicy: toolPolicy, Coding: contextTools.Coding, LanguageTools: languageTools, Mcp: mcpTools, Nodes: nodeSession, Media: mediaAdmission, ModelMediaLimits: modelSupport.MediaLimits, MediaLeases: mediaLeases,
-            Ssh: ssh, ReasoningEfforts: modelSupport.ReasoningEfforts, OwnerRuntimes: ownerRuntimes, Ebay: ebay);
+            Ssh: ssh, ReasoningEfforts: modelSupport.ReasoningEfforts, OwnerRuntimes: ownerRuntimes, Ebay: ebay, ForegroundCommands: foregroundCommands);
         async Task<GuidanceOffer?> PrepareNativeGuidanceAsync(CancellationToken token)
         {
             if (skillSession is null || pendingTerminalContent is not null || contextTools.Pending is not null) return null;
@@ -2197,9 +2352,9 @@ internal sealed class RunWorker(
             var retained = skillSession.RetainedBytes;
             string Text() => string.Join("\n\n", skills.Select(message => message.Content!));
             while (skills.Count > 0 && !GuidanceMessages.FitsNativeInput(contextTools.Measurement, retained, Text(), reserve))
-                skills.RemoveAt(skills.Count - 1);
+                SkillForms.GiveWay(skills);
             if (skills.Count == 0) return null;
-            var admitted = input.Where(message => !message.OptionalSkill || skills.Contains(message)).ToList();
+            var admitted = input.Where(message => !message.OptionalSkill).Concat(skills).ToList();
             // One native write, separate identities/receipts. A changed skill
             // selection cannot mutate the already measured offer's body.
             var offered = Text();
@@ -2306,6 +2461,7 @@ internal sealed class RunWorker(
             Exception? callbackFailure = null;
             var outputPersistenceFailed = false;
             string? completedAssistantContent = null;
+            string? movedStep = null; // The step (HarnessToolInvocation.Step) whose command moved to the background.
             Task<HarnessToolResult> AdmitToolAsync(
                 HarnessToolInvocation invocation, CancellationToken token) =>
                 AdmitCallback(() => HandleToolAsync(invocation, token));
@@ -2449,8 +2605,10 @@ internal sealed class RunWorker(
                         toolContext with
                         {
                             CurrentPrompt = skillSession?.KnownInput(messages) ?? messages,
-                            KnownSkillRevisions = skillSession?.KnownRevisions
+                            KnownSkillRevisions = skillSession?.KnownRevisions,
+                            AfterMovedCommand = movedStep is not null && invocation.Step == movedStep
                         }, parsedCall, callbackCancellationToken);
+                    if (toolResult.Moved) movedStep = invocation.Step;
                     if (parsedCall.SkillLookup is not null && toolResult.Success)
                         skillSession?.ObserveLookup(toolResult.Content, parsedCall.ExecutionId);
                     // D1.7: each native callback is its own tool group.
@@ -2509,6 +2667,7 @@ internal sealed class RunWorker(
             // when the call then fails, so a failed turn's consumed tokens are not lost.
             HarnessTurnUsage? reportedUsage = null;
             HarnessTurnResult result;
+            using var providerCall = place is null ? null : await place.EnterAsync(cancellationToken);
             activityTracker?.BeginProviderTurn(claim.Id);
             try
             {
@@ -2521,7 +2680,7 @@ internal sealed class RunWorker(
                     contextInjections.CaptureRequest(messages, toolCatalog.Tools, mediaEvidenceLabels: false,
                         wireTexts: NativeWireTexts(provider.Type, resumeContextCheckpoint, continuationId, messages));
                     using var foregroundActivity = skillActivity?.BeginForeground(provider);
-                    result = await providerTurnExecutor.ExecuteTurnAsync(
+                    result = await RunProviderPlaces.Place.Call.ObserveAsync(providerCall, providerTurnExecutor.ExecuteTurnAsync(
                         provider,
                         new HarnessTurnRequest(
                         messages,
@@ -2576,7 +2735,7 @@ internal sealed class RunWorker(
                                 return ValueTask.CompletedTask;
                             },
                             PromptCaching: HarnessPromptCaching.PreferReuse,
-                            RequestLane: claim.IsSubagent
+                            RequestLane: claim.IsSubagent || claim.Heartbeat
                                 ? HarnessProviderRequestLane.BackgroundMaintenance
                                 : HarnessProviderRequestLane.ForegroundConversation,
                             Steering: steering,
@@ -2595,7 +2754,7 @@ internal sealed class RunWorker(
                             },
                             OutputCompletedCallback: AdmitOutputAsync,
                             Guidance: guidanceTransport),
-                        cancellationToken);
+                        cancellationToken));
                     if (skillSession is not null) await AcceptSkillsAsync(skillSession, logger, claim.Id, cancellationToken);
                 }
                 catch (Exception failure)
@@ -3273,12 +3432,23 @@ internal sealed class RunWorker(
     // authority meanwhile (cancelled, stopped) cannot pause: that surfaces as the ordinary cancellation.
     private static async Task<RunPausedException> PauseRunAsync(RunProviderPauses pauses, string connectionString,
         RunClaim claim, ProviderConfig provider, ProviderTransientRetry.Failure failure, RunResumeState state,
-        ILogger<RunWorker>? logger, CancellationToken cancellationToken)
+        ILogger<RunWorker>? logger, CancellationToken cancellationToken) =>
+        Paused(await pauses.PauseAsync(connectionString, claim, provider, failure, state, cancellationToken),
+            ProviderTransientRetry.Describe(failure), claim, state, logger);
+
+    // The same for a run whose request was held back: it joins the outage there is, or opens one for the wait it was asked for.
+    private static async Task<RunPausedException> PauseHeldRunAsync(RunProviderPauses pauses, string connectionString,
+        RunClaim claim, ProviderConfig provider, ProviderHeldException held, RunResumeState state,
+        ILogger<RunWorker>? logger, CancellationToken cancellationToken) => held.Outage is { } outage
+        ? Paused(await pauses.JoinAsync(connectionString, claim, outage, state, cancellationToken), "no request sent", claim, state, logger)
+        : await PauseRunAsync(pauses, connectionString, claim, provider, held.Failure!, state, logger, cancellationToken);
+
+    private static RunPausedException Paused(ProviderOutageSnapshot outage, string failure, RunClaim claim, RunResumeState state,
+        ILogger<RunWorker>? logger)
     {
-        var outage = await pauses.PauseAsync(connectionString, claim, provider, failure, state, cancellationToken);
         if (logger?.IsEnabled(LogLevel.Information) == true)
             logger.LogInformation("Run {RunId} paused at output position {RunSequence} while provider {ProviderId} is down ({Failure}); partial output kept: {PartialBytes} bytes",
-                claim.Id, state.RunSequence, provider.Id, ProviderTransientRetry.Describe(failure),
+                claim.Id, state.RunSequence, outage.ProviderId, failure,
                 Encoding.UTF8.GetByteCount(state.Partial?.Content ?? "") + Encoding.UTF8.GetByteCount(state.Partial?.Reasoning ?? ""));
         return new RunPausedException(outage);
     }
@@ -3604,11 +3774,27 @@ internal sealed class RunWorker(
             Guid? observedExecJobId = null;
             (string Path, bool Directory)? instructionTarget = null;
 
+            // It was asked for together with a command that has not ended yet, and may count on its result.
+            if (context.AfterMovedCommand)
+            {
+                const string NotStarted = "Not started: an earlier command of this step was moved to the background and is still running.";
+                content = ModelInputJson.Serialize(new
+                {
+                    status = "not_started",
+                    error = NotStarted,
+                    next = "Call it again now if it does not depend on that command. If it does, wait for the command's result."
+                });
+                await PersistStructuredToolCompletedAsync(context.ConnectionString, context.Claim,
+                    call.ExecutionId, content, "execution_failed", NotStarted, cancellationToken);
+                NotifyChanged();
+                return new(content, Success: false);
+            }
+
             // An MCP call's live target supplies the read-only flag Plan mode checks.
             McpStore.CallTarget? mcpTarget = null;
             if (call.Mcp is { } mcpBinding)
                 mcpTarget = await (context.Mcp ?? throw new InvalidOperationException(
-                    "MCP tools are unavailable for this run; nothing was sent.")).TargetAsync(context.Claim.OwnerUserId, mcpBinding, cancellationToken);
+                    "MCP tools are unavailable for this run; nothing was sent.")).TargetAsync(context.Claim.OwnerUserId, context.Claim.ConversationId, mcpBinding, cancellationToken);
 
             // Where a node-capable call runs, resolved once before policies, which depend on it. A node
             // failure is a normal failed result the model can act on, and the run continues (17.4).
@@ -3904,7 +4090,18 @@ internal sealed class RunWorker(
                         : (await context.RuntimeSettingsAccessor.GetAsync(cancellationToken))
                             .ForegroundExecTimeoutSeconds);
                 var timeout = TimeSpan.FromSeconds(timeoutSeconds);
-                var result = await RequireRuntime(context).ExecuteAsync(
+                ExecTool.ExecResult result;
+                if (context.ForegroundCommands is { } commands && !context.Claim.IsSubagent)
+                {
+                    var outcome = await commands.ExecuteAsync(new(context.Claim, context.AgentId, context.Root, call.ExecutionId, call.Command,
+                        timeout, call.MaxOutputBytes ?? ExecTool.MaxOutputBytes,
+                        context.Claim is { CronConversation: false, BackgroundAfterSeconds: { } seconds } ? TimeSpan.FromSeconds(seconds) : null),
+                        RequireRuntime(context), cancellationToken);
+                    // Saved with its job (ForegroundCommands). As with any background job, no worktree guard follows it.
+                    if (outcome.Receipt is { } receipt) return new(receipt, Success: true, Moved: true);
+                    result = outcome.Result!;
+                }
+                else result = await RequireRuntime(context).ExecuteAsync(
                     context.Root.Descriptor,
                     context.Claim.Id,
                     command,
@@ -4163,7 +4360,13 @@ internal sealed class RunWorker(
                 {
                     var selected = Array.Empty<StoredSkill>();
                     var searchPerformed = false;
-                    if (context.Skills is not null && await context.Skills.GetModeAsync(context.Claim.OwnerUserId, lookupDeadline.Token) == SkillMode.Active)
+                    if (context.Skills is not null && call.SkillLookup.Id is { } skillId)
+                    {
+                        if (await context.Skills.ReadForLookupAsync(context.Claim.OwnerUserId, context.Claim.ConversationId, skillId, lookupDeadline.Token) is { } named)
+                            selected = [named];
+                        searchPerformed = true;
+                    }
+                    else if (context.Skills is not null && await context.Skills.GetModeAsync(context.Claim.OwnerUserId, lookupDeadline.Token) == SkillMode.Active)
                     {
                         var query = call.SkillLookup.Query ?? SkillLookupTool.TaskQuery(
                             context.ContextTools?.Context.CurrentRunMessages.LastOrDefault(message => message.Kind == HarnessMessageKind.User)?.Content ?? "");
@@ -4175,7 +4378,8 @@ internal sealed class RunWorker(
                     }
                     content = await SkillLookupDelivery.CompleteAsync(context.ConnectionString, context.Claim,
                         context.AgentId, call.ExecutionId, context.Skills, selected, lookupDeadline.Token, searchPerformed, currentPrompt: context.CurrentPrompt, knownProcedures: context.KnownSkillRevisions,
-                        inputNote: call.SkillLookup.Note);
+                        inputNote: call.SkillLookup.Note, byId: call.SkillLookup.Id is not null, part: call.SkillLookup.Part,
+                        wholeBytes: SkillLookupTool.WholeBytes(context.ContextTools?.Measurement));
                 }
                 catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested && lookupDeadline.IsCancellationRequested)
                 {
@@ -4770,12 +4974,14 @@ internal sealed class RunWorker(
             schedule = job.LocalTime is { } at && job.Weekdays is { } days
                 ? $"{CronSchedule.DescribeCalendar(at, days)} {InstanceTimeZone.Current.Id ?? "instance time"}" : null,
             paused = job.PausedAt is null ? (bool?)null : true,
+            // Absent for every other job.
+            heartbeat = job.Heartbeat is null ? null : "your heartbeat; only the user changes it, in the agent's settings",
             // Where each run's final reply is posted, or why it is not.
             delivers_to = job.DeliveryBinding is { } chosen
                 ? chosen.Unavailable is null ? "a channel chosen in the Cron view" : "unavailable (the channel chosen in the Cron view cannot be reached)"
                 : !job.DeliverToOrigin ? null
                 : job.Origin is not { Available: true } ? "unavailable (the creating conversation or channel is gone)"
-                : job.Origin.Kind == "channel" ? "the channel that created it" : "the conversation that created it",
+                : job.Origin.Kind == "channel" ? "the channel that created it" : job.Heartbeat is not null ? "a conversation the user chose" : "the conversation that created it",
             max_run_duration_seconds = job.MaxRunDurationSeconds,
             isolated = job.Isolated,
             one_shot = job.OneShot,
@@ -4814,6 +5020,8 @@ internal sealed class RunWorker(
         "so delivery cannot be turned on. Its results are in the Cron view.";
     internal const string CronChosenChannelError = "This job's results go to a channel chosen in the Cron view; only the Cron view " +
         "changes where they go. Leave deliver out.";
+    internal const string HeartbeatEditError = "This is your heartbeat. Only the user can change, pause, run or remove it, in the agent's " +
+        "settings on the Agents page. Tell them what you would change.";
     private static readonly string CronJobNotFoundError = "Scheduled job was not found for this agent. It may have been removed, as " +
         $"a finished one-shot is after {CronJobStore.FinishedOneShotDays} days; call cron_list for current job_id values and do not guess IDs.";
     private const string CronOneShotRanError = "This one-shot job has already started its only run and will not run again. " +
@@ -4876,6 +5084,7 @@ internal sealed class RunWorker(
             cancellationToken);
         var current = page?.Jobs.SingleOrDefault();
         if (current is null) return Failure(CronJobNotFoundError);
+        if (current.Heartbeat is not null) return Failure(HeartbeatEditError);
         if (current.OneShotAdmitted && arguments.Action != "remove" && arguments.OneShot != false)
             return Failure(CronOneShotRanError);
 
@@ -5258,7 +5467,7 @@ internal sealed class RunWorker(
             if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
                 throw new InvalidOperationException("Provider run was no longer active while completing it.");
         }
-        if (finalReply) await TaskLedgerStore.ContinueAsync(connection, transaction, claim, cancellationToken);
+        if (finalReply) await ConversationGoals.FinishTurnAsync(connection, transaction, claim, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         voiceOutboxWakeSignal?.Signal();
     }
@@ -5398,9 +5607,7 @@ internal sealed class RunWorker(
         // Provider projection may join either guidance type with two bytes.
         long ProjectedBytes() => (long)HarnessTranscript.MeasureUtf8(messages, replayPolicy)
             + 2L * messages.Count(message => message.Kind is HarnessMessageKind.SkillGuidance or HarnessMessageKind.Guidance);
-        while (ProjectedBytes() > maximumBytes
-            && messages.Any(message => message.OptionalSkill))
-            messages.RemoveAt(messages.FindLastIndex(message => message.OptionalSkill));
+        while (ProjectedBytes() > maximumBytes && SkillForms.GiveWay(messages)) { }
     }
 
     internal static async Task<PreparedPrompt> PreparePromptAsync(
@@ -5445,11 +5652,14 @@ internal sealed class RunWorker(
             && !(statusSink ?? throw new InvalidOperationException(
                 "Runtime status requires its run's frame recorder.")).Recorded;
         var skillAllowance = Math.Min(4096, contextMaximum * 8L / 100);
+        // Skills the person attached go whole within a quarter of the context, else as cards that skill_lookup reads. Where
+        // that tool is switched off, they take whatever room there is.
+        var readable = bounds?.Offers(SkillLookupTool.Name) != false;
+        var attachedAllowance = readable ? contextMaximum / 4 : contextMaximum;
         // With plenty of room nothing below can drop guidance, compact or refuse the prompt, so it needs no count of its own:
         // the status joins with an estimate, and the only count is of the prompt that is sent.
         var roomy = bounds is not null && bounds.HasRoom(messages, contextMaximum, reservedHeadroom)
-            && (!messages.Any(message => message.OptionalSkill)
-                || messages.Where(message => message.Kind == HarnessMessageKind.SkillGuidance).Sum(PromptTokenBounds.RenderedBytes) <= skillAllowance)
+            && SkillForms.FitsUncounted(messages, skillAllowance, attachedAllowance)
             && (!statusDue || await AddStatusAsync(null));
         int? maintenanceTokens = null;
         long? baseTokens = null;
@@ -5464,12 +5674,10 @@ internal sealed class RunWorker(
                     ? await CountPromptAsync(messages.Where(message => !message.OptionalSkill).ToList()) : (int)baseTokens;
         }
         var promptTokenCount = await CountPromptAsync(messages);
-        while (baseTokens is { } withoutGuidance && messages.Any(message => message.OptionalSkill)
-            && ((long)promptTokenCount + reservedHeadroom >= contextMaximum || promptTokenCount - withoutGuidance > skillAllowance))
-        {
-            messages.RemoveAt(messages.FindLastIndex(message => message.OptionalSkill));
+        while (baseTokens is { } withoutGuidance && SkillForms.GiveWay(messages, promptTokenCount - withoutGuidance,
+            skillAllowance, attachedAllowance, noRoom: (long)promptTokenCount + reservedHeadroom >= contextMaximum,
+            underPressure: readable && bounds?.UnderPressure(promptTokenCount, contextMaximum, reservedHeadroom) == true))
             promptTokenCount = await CountPromptAsync(messages);
-        }
         contextMaximum = await ReadContextMaximumAsync(promptMetrics, provider, cancellationToken);
         var maintenanceMessages = messages;
         if (maintenanceTokens is not null && messages.Any(message => message.OptionalSkill))
@@ -5509,6 +5717,7 @@ internal sealed class RunWorker(
             var team = await statusSink.ReadTeamAsync(cancellationToken);
             if (team is not null) status = RuntimeContextStatusService.WithTeam(status, team.Lines);
             if (statusSink.ScheduleLine is { } schedule) status = RuntimeContextStatusService.WithTeam(status, schedule);
+            if (statusSink.McpLine is { } mcpChange) status = RuntimeContextStatusService.WithTeam(status, mcpChange);
             if (!RuntimeStatusFrames.TryProject(
                     messages, status, useSystemRole, statusSink.AnchorMessageId, out var projected, replayPolicy)) return false;
             var projectedTokens = counted is null ? (int?)null : await CountPromptAsync(projected);
@@ -5526,7 +5735,7 @@ internal sealed class RunWorker(
         }
     }
 
-    private static async Task<int> ReadContextMaximumAsync(IProviderPromptMetricsCapability metrics, ProviderConfig provider,
+    internal static async Task<int> ReadContextMaximumAsync(IProviderPromptMetricsCapability metrics, ProviderConfig provider,
         CancellationToken cancellationToken) =>
         ProviderResultContract.Validate(await metrics.GetOrchestrationMetadataAsync(provider, cancellationToken)).Capability.ContextMaximum
             ?? throw new ProviderContextUnavailableException("Provider context metadata was unavailable.");
@@ -5997,6 +6206,7 @@ internal sealed class RunWorker(
             claim.Id, cancellationToken);
         var voiceChannel = await VoiceChannel.LoadAsync(connection, ownerDb.Transaction, claim.OwnerUserId, claim.ConversationId,
             claim.IsSubagent, cancellationToken, claim.Id);
+        var mcpChange = await McpRunSelection.SinceLastRunAsync(connection, ownerDb.Transaction, claim, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection, ownerDb.Transaction);
         command.Parameters.AddWithValue("run_id", claim.Id);
         command.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
@@ -6011,8 +6221,8 @@ internal sealed class RunWorker(
 
         var agentId = reader.GetGuid(0);
         var agentSystemPrompt = reader.GetString(1);
-        var systemPrompt = CodingOverlay.EffectiveSystemPrompt(agentSystemPrompt, claim.IsSubagent, codingOverlay, mcpInstructions,
-            multiUserChannel, claim.MemberDelegates, voiceChannel);
+        string SystemPrompt(string? instructions) => CodingOverlay.EffectiveSystemPrompt(agentSystemPrompt, claim.IsSubagent, codingOverlay,
+            instructions, multiUserChannel, claim.MemberDelegates, voiceChannel);
         var providerContinuationId = reader.IsDBNull(2)
             ? null
             : reader.GetString(2);
@@ -6064,7 +6274,7 @@ internal sealed class RunWorker(
         return new RunContext(
             agentId,
             RuntimeStatusFrames.Project(HarnessTranscript.CreateConversation(
-                systemPrompt, compaction,
+                SystemPrompt(mcpInstructions), compaction,
                 projected.Messages, projected.Tools, maximumContentBytes: maximumContentBytes, replayPolicy: replayPolicy),
                 statusFrames),
             durableMessages
@@ -6076,7 +6286,8 @@ internal sealed class RunWorker(
             compaction, projected.Messages, projected.Tools, replayPolicy, scopeId,
             statusWindow, statusAnchor, statusFrames.Any(frame =>
                 frame.AnchorMessageId == statusAnchor && frame.Kind == RuntimeFrameKind.Status), statusFrames,
-            agentSystemPrompt, omitNext, multiUserChannel, codingOverlay is { Lead: true }, codingOverlay is { Ledger: true });
+            agentSystemPrompt, SystemPrompt, omitNext, multiUserChannel, codingOverlay is { Lead: true }, codingOverlay is { Ledger: true },
+            mcpChange);
     }
 
     // Root project instructions are decided once per run and context window, before
@@ -6887,7 +7098,7 @@ internal sealed class RunWorker(
                 throw new InvalidOperationException("Run was no longer active while completing it.");
             }
         }
-        if (finalReply) await TaskLedgerStore.ContinueAsync(connection, transaction, claim, cancellationToken);
+        if (finalReply) await ConversationGoals.FinishTurnAsync(connection, transaction, claim, cancellationToken);
 
         await transaction.CommitAsync(cancellationToken);
         voiceOutboxWakeSignal?.Signal();
@@ -7376,7 +7587,11 @@ internal sealed class RunWorker(
         // (ScheduledRunTimeLimit).
         DateTime? CronDeadline = null, int? CronMaxRunSeconds = null,
         // A subagent child's team: the conversation at its root (team_members.team_conversation_id).
-        Guid? TeamConversationId = null)
+        Guid? TeamConversationId = null,
+        // An agent's heartbeat (AgentHeartbeat.cs): its requests go behind the conversations people wait for, as a subagent's do.
+        bool Heartbeat = false,
+        // The agent's setting when the run started: a foreground command still running after this long moves to the background.
+        int? BackgroundAfterSeconds = null)
     {
         // The provider as snapshotted at admission.
         internal ProviderConfig Provider => new(ProviderId, OwnerUserId, ProviderName, ProviderType, ProviderBaseUrl, ProviderModel,
@@ -7494,6 +7709,8 @@ internal sealed class RunWorker(
         IReadOnlyList<RuntimeStatusFrame> Frames,
         // The agent's own prompt (agents.system_prompt) the system instruction was built from.
         string AgentSystemPrompt,
+        // That system instruction for given MCP server instructions, the one part of it that can change during the run.
+        Func<string?, string> SystemPrompt,
         // CompactedHistoryPayload.OmitSql for this scope as of this load: the next load's form.
         bool OmitCompactedPayloads = false,
         // The run's multi-user channel decision (MultiUserChannel.LoadAsync), made once at claim.
@@ -7501,7 +7718,9 @@ internal sealed class RunWorker(
         // The run is a coding conversation's main agent (CodingLead).
         bool Lead = false,
         // That lead keeps a task ledger (TaskLedger).
-        bool Ledger = false)
+        bool Ledger = false,
+        // What the user switched among the MCP tools since the last run (McpRunSelection.SinceLastRunAsync).
+        string? McpChange = null)
     {
         // The team lines (SubagentStore.TeamStatusAsync) join the status when it is first created for the run.
         internal RuntimeStatusSink StatusSink(string connectionString, RunClaim claim) =>
@@ -7510,7 +7729,7 @@ internal sealed class RunWorker(
                 token => SubagentStore.TeamStatusAsync(connectionString, claim, Lead, Ledger, token),
                 (team, token) => SubagentStore.RecordDigestAsync(connectionString, claim, team, token), MultiUserChannel,
                 claim.CronDeadline is { } deadline && claim.CronMaxRunSeconds is { } seconds
-                    ? ScheduledRunTimeLimit.StatusLine(deadline, seconds, InstanceTimeZone.Current) : null);
+                    ? ScheduledRunTimeLimit.StatusLine(deadline, seconds, InstanceTimeZone.Current) : null, McpChange);
     }
     internal sealed record PreparedPrompt(
         List<HarnessMessage> Messages,
@@ -7576,7 +7795,9 @@ internal sealed class RunWorker(
         string? TerminalContent = null,
         HarnessImageInput? Image = null,
         HarnessVideoInput? Video = null,
-        HarnessAudioInput? Audio = null);
+        HarnessAudioInput? Audio = null,
+        // Its command goes on as a background job; the rest of its step does not start (AfterMovedCommand).
+        bool Moved = false);
     private sealed record CronToolExecutionResult(string Content, bool Success, string? Error);
     private sealed record ToolExecutionContext(
         string ConnectionString,
@@ -7628,7 +7849,9 @@ internal sealed class RunWorker(
         IOwnerRuntimes? OwnerRuntimes = null,
         EbayService? Ebay = null,
         // In a read wave: decides, in call order, which call delivers a nested instruction file.
-        InstructionDeliveryOrder? InstructionOrder = null)
+        InstructionDeliveryOrder? InstructionOrder = null,
+        ForegroundCommands? ForegroundCommands = null,
+        bool AfterMovedCommand = false)
     {
         internal string Workspace => Root.ServerPath;
         // What this run's provider and model may be sent (companion specification 16.3).

@@ -9,7 +9,7 @@ import { SkillModeControl, type SkillMode } from './SkillModeSettings.tsx'
 import {
   canActivateSkill, decodeMiningStatus, decodeSkillDetail, decodeSkillMode, decodeSkillPage, describeMiningFailure, describeMiningRetry, describeSkillRetention,
   documentFromForm, emptySkillForm, emptySkillPageMessage, formFromDocument, libraryListPath, librarySkillPath, MINING_STALE_MEANING, miningIsMoving, noSkillFilter,
-  SKILL_BODY_MAX_BYTES, SKILL_GONE_NOTICE, skillIsGone, SKILL_LIBRARY_PATH, skillNeighbour, skillParts, SKILL_QUERY_MAX_LENGTH, skillStatusLabels, skillStatusMeaning, decodeSkillOutcomes, describeSkillOutcome, describeSkillReport, type SkillOutcomes,
+  SKILL_BODY_MAX_BYTES, SKILL_CARD_ABOVE_BYTES, SKILL_GONE_NOTICE, skillIsGone, SKILL_LIBRARY_PATH, skillNeighbour, skillParts, SKILL_QUERY_MAX_LENGTH, skillStatusLabels, skillStatusMeaning, decodeSkillOutcomes, describeSkillOutcome, describeSkillReport, type SkillOutcomes,
   skillSaveReceipt, skillTextSegments, validateSkillForm, type MiningStatus, type SkillCounts, type SkillDetail, type SkillFilter, type SkillForm, type SkillLibraryRequest,
   type SkillOrigin, type SkillStatus, type SkillSummary,
 } from './skillLibrary.ts'
@@ -138,6 +138,7 @@ function SkillEditor({ editor, busy, onChange, onSave, onCancel }: {
     <p aria-live="polite" className={`skill-editor-size${tooLarge ? ' error' : ''}`} id="skill-editor-size" tabIndex={-1}>
       {bytes.toLocaleString()} of {SKILL_BODY_MAX_BYTES.toLocaleString()} bytes{tooLarge ? ': shorten it to save.' : ''}
     </p>
+    {bytes > SKILL_CARD_ABOVE_BYTES && !tooLarge && <p className="skill-editor-help">A skill over 8 KiB is not sent to agents by itself. They get a short card and read the text when they need it. When you attach it to a message, it is sent whole if it fits.</p>}
     <div className={workspaceClasses.toolbar}>
       <button disabled={busy} type="submit">{busy ? 'Saving…' : 'Save skill'}</button>
       <button disabled={busy} onClick={onCancel} type="button">Cancel</button>

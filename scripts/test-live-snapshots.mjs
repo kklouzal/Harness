@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { isConversationState } from '../web/src/appState.ts'
+import { conversationList } from './conversation-list-fixture.mjs'
 import { installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
 import { webAppBuild } from './web-build-fixture.mjs'
 
@@ -51,7 +52,7 @@ try {
   const owner = 'fixture-user', agentId = '11111111-1111-4111-8111-111111111111'
   const conversationId = '22222222-2222-4222-8222-222222222222', otherId = '33333333-3333-4333-8333-333333333333'
   const stamp = '2026-10-06T00:00:00Z'
-  let fixtureRuns = [], fixtureSessions = [], fixtureCompactions = [], fixtureExecJobs = []
+  let fixtureRuns = [], fixtureSessions = [], fixtureCompactions = [], fixtureExecJobs = [], fixtureTools = []
   let compactionAttemptsOverride = null
   const compactionResponses = []
   const execJobResponses = []
@@ -63,11 +64,12 @@ try {
   const modelCatalogQueries = [], providerCatalogQueries = [], providerSelectionMutations = []
   const conversation = id => ({ id, ownerUserId: owner, agentId, title: id === conversationId ? 'Live fixture' : 'Other fixture',
     providerId: selectedProviderId, providerName: selectedProviderId === 'provider-a' ? 'Fixture provider' : 'Second provider',
-    selectedModel, reasoningEffort: selectedReasoningEffort, projectId: null, parentConversationId: null })
+    selectedModel, reasoningEffort: selectedReasoningEffort, projectId: null, parentConversationId: null,
+    lastActivityAt: id === conversationId ? stamp : '2026-10-01T00:00:00Z' })
   const settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600,
     interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000,
     compactionEnableThinking: false,
-    taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
+    taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, goalMaximumFollowUps: 50, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
   const provider = { id: 'provider-a', name: 'Fixture provider', type: 'tensorfold', baseUrl: 'http://fixture/v1', model: 'fixture-model',
     requestTimeoutSeconds: 60, enabled: true, displayOrder: 0, embeddingDimensions: null, configuration: { baseUrl: 'http://fixture/v1' },
     isDefaultChat: true, isDefaultCompaction: false, isDefaultMemoryCurator: false, isDefaultEmbedding: false,
@@ -75,7 +77,7 @@ try {
   const coverage = complete => ({ messagesComplete: complete, reasoningComplete: true, runsComplete: true,
     toolsComplete: true, compactionsComplete: true, historyComplete: complete })
   const snapshot = complete => ({ conversationId, agentId, messages: complete ? messages : messages.slice(-2), runs: fixtureRuns,
-    reasoningMessages: [], toolExecutions: [], execJobs: fixtureExecJobs, interactiveSessions: fixtureSessions, compactions: complete ? fixtureCompactions : fixtureCompactions.slice(-1), taskLedger: null,
+    reasoningMessages: [], toolExecutions: fixtureTools, execJobs: fixtureExecJobs, interactiveSessions: fixtureSessions, compactions: complete ? fixtureCompactions : fixtureCompactions.slice(-1), taskLedger: null,
     coverage: { ...coverage(complete), compactionsComplete: complete || fixtureCompactions.length <= 1 } })
   const emit = async (type, value) => {
     if (type === 'conversation-state') assert.equal(isConversationState(value, conversationId), true)
@@ -104,7 +106,8 @@ try {
     if (url.origin !== origin) { errors.push('Unexpected external request'); return route.abort() }
     if (!pathname.startsWith('/api/')) return route.continue()
     if (pathname === '/api/agents') return route.fulfill({ json: [agent] })
-    if (pathname === `/api/agents/${agentId}/conversations`) return route.fulfill({ json: [conversation(conversationId), conversation(otherId)] })
+    if (pathname === '/api/projects') return route.fulfill({ json: [] })
+    if (pathname === '/api/conversations') return route.fulfill({ json: conversationList(url, [conversation(conversationId), conversation(otherId)]) })
     if (pathname === `/api/conversations/${conversationId}/provider-selection` && route.request().method() === 'PUT') {
       const body = route.request().postDataJSON()
       assert.ok(['provider-a', 'provider-b'].includes(body.providerId))
@@ -136,6 +139,7 @@ try {
       compactionResponses.push({ query: url.search, ids: rows.map(row => row.id), archives: rows.map(row => row.archiveContent) })
       return route.fulfill({ json: rows })
     }
+    if (pathname === `/api/conversations/${conversationId}/tool-executions`) return route.fulfill({ json: fixtureTools })
     if (pathname === `/api/conversations/${conversationId}/exec-jobs`) {
       execJobResponses.push(fixtureExecJobs.map(job => ({ id: job.id, status: job.status, settlement: job.scheduling?.settlement })))
       return route.fulfill({ json: fixtureExecJobs })
@@ -449,18 +453,19 @@ try {
   await options.nth(3).click()
   await skillSearch.waitFor({ state: 'detached' })
   assert.equal(await pills.count(), 3)
-  // Three large skills exceed what a run receives at once: the box says which one would be held back.
-  const sizeWarning = 'Together these skills are 25 KiB, more than the 24 KiB an agent receives at once: “Review a migration” would be held back. Remove one to send them all.'
-  await page.locator('.message-form > .skill-size-warning').getByText(sizeWarning, { exact: true }).waitFor()
+  // Three large skills may not fit beside the conversation: the box says what the agent gets then.
+  const sizeNote = 'Together these skills are 25 KiB. If that does not fit the model’s context, the agent gets a short card for the largest and reads the text itself.'
+  const composerNote = page.locator('.message-form > .skill-size-note')
+  await composerNote.getByText(sizeNote, { exact: true }).waitFor()
   await skillButton.click()
   await page.getByText('A message can carry at most 3 skills. Remove one above the message box to attach another.', { exact: true }).waitFor()
   assert.equal(await options.nth(0).getAttribute('aria-disabled'), 'true')
   assert.match(await options.nth(0).locator('.skill-picker-unavailable').innerText(), /at most 3 skills/)
-  await page.locator('.skill-picker .skill-size-warning').getByText(sizeWarning, { exact: true }).waitFor()
+  await page.locator('.skill-picker').getByText(sizeNote, { exact: true }).waitFor()
   await skillSearch.press('Escape')
   await page.getByRole('button', { name: 'Remove skill Review a migration', exact: true }).click()
   assert.equal(await pills.count(), 2)
-  assert.equal(await page.locator('.skill-size-warning').count(), 0)
+  assert.equal(await composerNote.count(), 0)
   assert.equal(await skillButton.locator('.composer-skill-label').innerText(), 'Skills')
   assert.equal(await skillButton.locator('.count-badge').innerText(), '2')
   await page.locator('#message').fill('Accepted local acknowledgement')
@@ -559,7 +564,7 @@ try {
   hold = true
   await emit('conversation-history-invalidated', { conversationId })
   await eventually(() => held !== null)
-  await page.getByRole('button', { name: 'Other fixture', exact: true }).click()
+  await page.getByRole('button', { name: /^Other fixture/ }).click()
   await held.fulfill({ json: [{ ...messages[0], content: 'Stale navigation result' }] }).catch(() => {})
   held = null
   assert.equal(await page.getByText('Stale navigation result', { exact: true }).count(), 0)
@@ -573,7 +578,7 @@ try {
     createdAt: '2026-10-06T00:03:00.500Z', completedAt: '2026-10-06T00:03:00.600Z', active: true }
   const fallbackRun = { ...fixtureRuns[0], id: 'fallback-run', status: 'succeeded', completedAt: '2026-10-06T00:04:00Z' }
   fixtureCompactions = [fallbackSummary]; fixtureRuns = [fallbackRun]; fixtureSessions = []; fail = true
-  await page.getByRole('button', { name: 'Live fixture', exact: true }).click()
+  await page.getByRole('button', { name: /^Live fixture/ }).click()
   await page.getByRole('alert').filter({ hasText: 'Fixture history read failed' }).waitFor()
   await idle()
   await emit('conversation-state', snapshot(false))
@@ -766,9 +771,9 @@ try {
   await selectJob(actionJob)
   await cancelButton.click()
   await eventually(() => jobWrites.length === 1)
-  await page.getByRole('button', { name: 'Other fixture', exact: true }).click()
+  await page.getByRole('button', { name: /^Other fixture/ }).click()
   await page.locator('#messages-title').filter({ hasText: 'Other fixture' }).waitFor()
-  await page.getByRole('button', { name: 'Live fixture', exact: true }).click()
+  await page.getByRole('button', { name: /^Live fixture/ }).click()
   await selectJob(actionJob)
   await cancelButton.click()
   await eventually(() => jobWrites.length === 2)
@@ -794,6 +799,60 @@ try {
   assert.deepEqual(jobWrites.map(route => new URL(route.request().url()).pathname.slice(actionRoot.length)),
     ['cancel-fixture/cancel', 'cancel-fixture/cancel', 'lease-fixture/settle'])
   checks.push('Returning to a conversation fences late cancellations, keeps failures with their jobs and retires settlement progress')
+  // A command the agent waits for moves to the background on the user's click; its own row then follows its job.
+  const buildRun = { id: 'build-run', ownerUserId: owner, conversationId, status: 'running', createdAt: '2026-10-06T00:05:00Z',
+    startedAt: '2026-10-06T00:05:00Z', completedAt: null, error: null, promptTokens: null, completionTokens: null,
+    totalTokens: null, cachedPromptTokens: null, cacheWritePromptTokens: null, providerMetrics: null,
+    providerId: 'provider-a', providerName: 'Fixture provider', providerModel: 'fixture-model', providerReasoningEffort: null }
+  const buildCall = (id, sequence, command) => ({ id, ownerUserId: owner, agentId, conversationId, runId: buildRun.id, sequence, runSequence: sequence,
+    providerCallId: 'call-' + sequence, providerTurnId: 'build-turn', providerToolName: 'exec', command, status: 'running', stdout: '', stderr: '',
+    error: null, exitCode: null, requestedAt: buildRun.startedAt, startedAt: buildRun.startedAt, completedAt: null, question: null })
+  const building = buildCall('build-call', 1, 'make all'), onDevice = buildCall('device-call', 2, 'device command')
+  const moves = [], offers = []
+  await page.route(url => url.pathname.startsWith(`/api/conversations/${conversationId}/tool-executions/`), async route => {
+    const id = new URL(route.request().url()).pathname.split('/').at(-2)
+    if (route.request().method() === 'POST') { moves.push(route); return }
+    offers.push(id)
+    return route.fulfill({ json: { available: id === building.id } })
+  })
+  messages = [...messages, { id: 'build-message', conversationId, runId: buildRun.id, runSequence: 0, role: 'user', content: 'Build it', createdAt: buildRun.createdAt }]
+  fixtureRuns = [...fixtureRuns, buildRun]
+  fixtureTools = [building, onDevice]
+  await emit('conversation-state', snapshot(true))
+  const line = page.getByRole('group', { name: 'Command make all' })
+  const moveButton = line.getByRole('button', { name: 'Run in background', exact: true })
+  assert.equal(await moveButton.count(), 0, 'The button is offered before the command has run for a while')
+  await moveButton.waitFor()
+  await eventually(() => offers.includes(onDevice.id))
+  assert.equal(await page.getByRole('button', { name: 'Run in background', exact: true }).count(), 1, 'A command that cannot move was offered the button')
+  await moveButton.click()
+  await eventually(() => moves.length === 1)
+  assert.equal(await line.getByRole('button', { name: 'Moving…' }).isDisabled(), true)
+  await moves[0].fulfill({ status: 409, json: { error: 'This command stays in the foreground: fixture reason.' } })
+  await line.getByRole('alert').filter({ hasText: 'fixture reason' }).waitFor()
+  await moveButton.click()
+  await eventually(() => moves.length === 2)
+  await moves[1].fulfill({ json: { jobId: building.id } })
+  const movedCall = { ...building, status: 'succeeded', stdout: '{"status":"running","background":true}', exitCode: 0, completedAt: '2026-10-06T00:05:09Z',
+    background: { status: 'running', exitCode: null, completedAt: null } }
+  const movedJob = { ...runningJob, id: building.id, command: building.command, createdAt: building.startedAt, startedAt: building.startedAt }
+  fixtureTools = [movedCall, onDevice]; fixtureExecJobs = [...fixtureExecJobs, movedJob]
+  await emit('conversation-state', snapshot(true))
+  await line.getByText('Running in the background', { exact: true }).waitFor()
+  assert.equal(await moveButton.count(), 0)
+  if (process.env.HARNESS_TEST_SCREENSHOT_DIR) await page.screenshot({ path: process.env.HARNESS_TEST_SCREENSHOT_DIR + '/moved-command.png' })
+  await line.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await eventually(() => jobWrites.length === 4)
+  assert.equal(new URL(jobWrites[3].request().url()).pathname, actionRoot + building.id + '/cancel')
+  await jobWrites[3].fulfill({ json: { jobId: building.id, status: 'cancelled' } })
+  // Its end reaches the row through the job, although the call itself ended long ago.
+  fixtureTools = [{ ...movedCall, background: { status: 'failed', exitCode: 2, completedAt: '2026-10-06T00:07:00Z' } }, onDevice]
+  fixtureExecJobs = fixtureExecJobs.map(job => job.id === building.id ? { ...terminalJob, id: building.id, command: building.command,
+    status: 'failed', exitCode: 2, startedAt: building.startedAt, completedAt: '2026-10-06T00:07:00Z' } : job)
+  await emit('conversation-state', snapshot(true))
+  await line.waitFor({ state: 'detached' })
+  assert.match(await page.locator('#messages, .messages, main').first().textContent(), /failed in the background/)
+  checks.push('A running command offers the background once it has run a while, says why it could not move, and its row follows its job')
   assert.deepEqual(errors, [])
   console.log(JSON.stringify({ checks, reads, browser: browser.version(), productionBuild: true }, null, 2))
 } catch (error) { failures.push(error) } finally {

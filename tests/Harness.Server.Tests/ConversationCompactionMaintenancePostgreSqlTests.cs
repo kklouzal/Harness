@@ -644,6 +644,8 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         internal Func<Task>? DuringModelSupport { get; set; }
         internal int LimitedContextMaximum { get; set; } = limitedContextMaximum;
         internal int? MeasurementLimit { get; set; } = measurementLimit;
+        /// <summary>The MCP tools of the run's snapshot, which every count must have; null when it has none.</summary>
+        internal string[]? McpTools { get; set; }
 
         public ProviderPluginDescriptor Descriptor { get; } = new(
             providerType,
@@ -700,7 +702,8 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             HarnessPromptMeasurementOptions options,
             CancellationToken cancellationToken)
         {
-            Assert.Same(HarnessToolCatalog.All, tools);
+            if (McpTools is null) Assert.Same(HarnessToolCatalog.All, tools);
+            else Assert.Equal(McpTools, tools.Where(tool => tool.Mcp is not null).Select(tool => tool.Name));
             MeasurementOptions.Add((provider.Id, options));
             return CountPromptTokensAsync(provider, messages, toolChoice, cancellationToken);
         }

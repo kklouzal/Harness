@@ -691,6 +691,48 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         await delta.WaitAsync(TimeSpan.FromSeconds(5), Token);
     }
 
+    // A call names the response it came with to a server that asks. An earlier server refuses a tool frame with a field it does
+    // not know, and asks for nothing; an earlier worker names no step, which this server reads as none.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AToolFrameNamesItsStepOnlyToAServerThatAsked(bool asked)
+    {
+        var written = new MemoryStream();
+        var provider = Provider(ProviderTypes.ClaudeCode, Guid.NewGuid());
+        await using (var session = new NativeTurnSession(written, Token, TimeSpan.FromHours(1), steps: asked))
+        {
+            var request = session.BuildRequest(MinimalStart(provider) with { Callbacks = new(true, false, false, false, false, false, false, false, false) }, "/managed");
+            _ = request.OrderedToolCallback!(new(new HarnessToolCall("call-1", "exec", "{}"), [], "msg_1"), Token);
+            await TestWait.UntilAsync(() => written.Length > 0);
+        }
+        var frame = Encoding.UTF8.GetString(written.ToArray()).Split('\n')[0];
+        Assert.Contains("call-1", frame, StringComparison.Ordinal);
+        Assert.Equal(asked, frame.Contains("msg_1", StringComparison.Ordinal));
+        Assert.Equal(asked, frame.Contains("step", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("msg_1")]
+    public async Task AToolFramesStepReachesTheCallback(string? step)
+    {
+        var provider = Provider(ProviderTypes.ClaudeCode, Guid.NewGuid());
+        await using var worker = await ScriptedWorker.StartAsync(async turn =>
+        {
+            await turn.WriteAsync(new NativeFrame(turn.NextSeq(), NativeFrameTypes.Tool, Call: new("call-1", "exec", "{}"), Step: step));
+            await turn.ReadReplyAsync();
+            await turn.TerminalAsync(Done);
+        });
+        string? seen = "none";
+        await worker.Client.ExecuteTurnAsync(TurnCall(provider), provider, ToolRequest(provider, (invocation, _) =>
+        {
+            seen = invocation.Step;
+            return Task.FromResult(new HarnessToolResult("receipt", true));
+        }, "exec"), Token).WaitAsync(TimeSpan.FromSeconds(60), Token);
+        Assert.Equal(step, seen);
+    }
+
     private sealed class BlockingStream : MemoryStream
     {
         internal TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -786,6 +828,14 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         {
             (new(NativeFailure.Unavailable, "gone"), exception => Assert.IsType<ProviderUnavailableException>(exception)),
             (new(NativeFailure.Unavailable, "gone", partial), exception => Assert.Equal("Partial.", Assert.IsType<ClaudeCodeStreamException>(exception).PartialTurn.Content)),
+            // A provider's limit stays one, with the wait it asked for.
+            (new(NativeFailure.RateLimited, "limit reached", partial, RetryAfterSeconds: 90), exception =>
+            {
+                var limited = Assert.IsType<NativeRateLimitException>(exception);
+                Assert.Equal(("limit reached", "Partial.", TimeSpan.FromSeconds(90)), (limited.Message, limited.PartialTurn.Content, limited.RetryAfter));
+                Assert.Same(limited, NativeRateLimitException.Find(limited));
+            }),
+            (new(NativeFailure.RateLimited, "limit reached"), exception => Assert.Null(Assert.IsType<NativeRateLimitException>(exception).RetryAfter)),
             (new(NativeFailure.Protocol, "bad", partial), exception => Assert.IsType<CodexAppServerPartialProtocolException>(exception)),
             (new(NativeFailure.Timeout, "slow", partial), exception => Assert.IsType<CodexAppServerPartialTimeoutException>(exception)),
             (new(NativeFailure.Unsupported, "no", Capability: "RunSteering"), exception => Assert.Equal("RunSteering", Assert.IsType<UnsupportedProviderCapabilityException>(exception).Capability)),

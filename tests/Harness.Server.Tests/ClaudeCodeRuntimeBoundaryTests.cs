@@ -291,6 +291,18 @@ public sealed class ClaudeCodeRuntimeBoundaryTests
         Assert.NotEmpty((await fixture.Runtime.ReadCatalogAsync(fixture.Provider, CancellationToken.None)).Models);
     }
 
+    // The fault: Claude Code writes its API error as a message under no model, which failed as an unexpected model switch.
+    [Fact]
+    public async Task AUsageLimitIsSaidInClaudeCodesWordsWithTheTimeItResets()
+    {
+        await using var fixture = new Fixture("usage_limit");
+        var failure = await Assert.ThrowsAsync<ClaudeCodeStreamException>(() => fixture.ExecuteAsync());
+        Assert.Equal("Claude Code: Limit reached.", failure.Message);
+        Assert.Null(failure.PartialTurn.Content);
+        var limit = Assert.IsType<NativeRateLimitException>(NativeRateLimitException.Find(failure));
+        Assert.InRange(limit.RetryAfter!.Value, TimeSpan.FromMinutes(9), TimeSpan.FromMinutes(10));
+    }
+
     [Theory]
     [InlineData("partial_blocks")]
     [InlineData("partial_success")]
@@ -492,6 +504,10 @@ for line in sys.stdin:
     out({'type':'assistant','uuid':str(uuid.uuid4()),'parent_tool_use_id':None,'message':{'model':'probe-model','content':[{'type':kind,kind:text}]}})
    result()
   elif mode=='false_success':result(True)
+  elif mode=='usage_limit':
+   out({'type':'rate_limit_event','uuid':str(uuid.uuid4()),'session_id':sid,'rate_limit_info':{'status':'rejected','resetsAt':int(time.time())+600}})
+   out({'type':'assistant','uuid':str(uuid.uuid4()),'parent_tool_use_id':None,'error':'rate_limit','message':{'model':'<synthetic>','content':[{'type':'text','text':'Limit reached.'}]}})
+   out({'type':'result','subtype':'success','is_error':True,'api_error_status':429,'result':'Limit reached.','uuid':str(uuid.uuid4()),'session_id':sid,'usage':{'input_tokens':0,'output_tokens':0,'cache_read_input_tokens':0,'cache_creation_input_tokens':0}})
   elif mode in ['trailing_malformed','trailing_information','open_pipe','cancel_open_pipe','normal']:
    if mode in ['open_pipe','cancel_open_pipe']:
     child=os.fork()

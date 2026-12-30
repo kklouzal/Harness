@@ -18,6 +18,7 @@ import type { ContentLoader, ContentState } from './contentLoader.ts'
 import type { ToolOutput } from './toolOutput.ts'
 import { sessionResourceUrl } from './sessionTransport.ts'
 import { FileDiffView, ToolCallDetails } from './ToolCallDetails.tsx'
+import { BackgroundCommand } from './BackgroundCommand.tsx'
 import { McpReceiptResourceLinks, type McpResourceLinkActions } from './McpResourceLinks.tsx'
 import { fileToolDiff } from './fileToolDiff.ts'
 import { toolResultSummary } from './toolResultSummary.ts'
@@ -799,7 +800,7 @@ function ToolBubble({ tool, groupOpen, outputLoader, mcpResourceLinks }: {
           {summary.note && <p className="tool-phase-note">{summary.note}</p>}
           <a href={viewRouteHash('memory-wiki')}>Open Memory Wiki</a> <small>(Memory status there shows the request queue and what curation did)</small>
         </div>}
-        {output?.stdout && (diff || summary
+        {output?.stdout && (diff || summary || tool.background
           ? <details className="tool-raw-result"><summary>Raw result</summary>{stdoutPre(output.stdout)}</details>
           : stdoutPre(output.stdout))}
         {output?.stderr && <KeyboardScrollable as="pre" contentKey={output.stderr.length} label="stderr"><strong>stderr</strong>{'\n'}{output.stderr}</KeyboardScrollable>}
@@ -832,7 +833,7 @@ type QuestionInteractionState = 'active' | 'queued' | 'closed'
 export const QuestionWaitingForSelection = createContext<string | null>(null)
 
 /**
- * A one-step answer a surface offers for one question, beside its choices: Coding mode's
+ * A one-step answer a surface offers for one question, beside its choices: a coding conversation's
  * "Switch to Build" for a Plan-mode request (`ask_user` intent `request_build_mode`).
  */
 export type QuestionAction = { questionId: string; label: string; detail: string; busy: boolean; run: () => void }
@@ -1035,6 +1036,7 @@ export const ToolGroupBubble = memo(function ToolGroupBubble({
               {regularTools.map((tool) => <ToolBubble key={tool.id} tool={tool} groupOpen={open} mcpResourceLinks={mcpResourceLinks} outputLoader={outputLoader} />)}
             </div>
           </details>
+          {regularTools.map((tool) => <BackgroundCommand key={tool.id} tool={tool} />)}
           {/* Outside the collapsible rows, so a collapsed group still offers its children. */}
           {subagentLinks && regularTools.some(isLinkedSubagentTool) && <div className="subagent-links">
             {regularTools.filter(isLinkedSubagentTool).map(tool => <SubagentLink key={tool.id} label={subagentLinkLabel(tool)}

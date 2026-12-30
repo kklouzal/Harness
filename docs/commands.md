@@ -7,15 +7,16 @@ Harness has one server-side command registry for the web composer and channel ad
 | Command | Kind | Effect |
 |---|---|---|
 | `/new` | control | Web: opens a new conversation for the same agent with the current provider, model and thinking selection; the old one is kept. Channel: rotates the binding's conversation (see [Channels](channels.md#inbound-text-threads-and-controls)). |
-| `/stop`, `/cancel` | control | Cancels the conversation's queued or running response. When nothing is active it stops pending autonomous follow-ups (timers, job wakes) without stopping processes. |
+| `/stop`, `/cancel` | control | Cancels the conversation's queued or running response, as **Stop** and Escape do. When nothing is active it stops pending autonomous follow-ups (timers, job wakes) without stopping processes. |
 | `/model [exact-model-id]` | control | Lists the provider's models, or selects one exactly and resets thinking to the provider default. Refused while work is queued or running. |
 | `/think [level\|default]` | control | Lists or selects the current model's thinking level; `default` clears the saved level. |
 | `/status` | control | Conversation, provider, model, thinking and run state (with a provider pause), how many background commands are still running (the ones a channel `/new` waits for), a pending compaction, and a coding conversation's branch and mode. |
 | `/help` | control | The commands available in this conversation, including its templates. |
 | `/compact` | control | Starts the same manual compaction as the Compact button (idle conversations only). On the web, a compaction that ends without a summary (nothing eligible, not needed, could not run, failed) is reported in a notice with the reason. |
 | `/btw <question>` | control | Answers a side question from the conversation's current context without adding anything to it ([below](#side-questions)). |
-| `/mcp [on\|off\|tools\|tool\|status\|reconnect …]` | control | Lists this conversation's [MCP servers](mcp.md#the-mcp-command) and switches servers or single tools on and off from the next turn (refused while work is queued or running), or reconnects a server. |
+| `/mcp [on\|off\|tools\|tool\|status\|reconnect …]` | control | Lists this conversation's [MCP servers](mcp.md#the-mcp-command) and switches servers or single tools on and off, also [while the agent works](mcp.md#changes-during-a-run), or reconnects a server. |
 | `/init [focus]` | turn | Asks the agent to inspect the workspace and create or improve the root `AGENTS.md` (build/test commands, layout, conventions, gotchas), using only facts it verified. The prompt matches how [project instructions](context.md#project-instructions) are delivered. |
+| `/goal [text\|pause\|resume\|stop]` | turn | Gives the conversation a goal that the agent works on until it is met ([below](#goals)). Without an argument it shows the goal. |
 
 In a coding conversation (not its subagent transcripts), including one created by a [coding binding](channels.md#coding-bindings) on Cloak, the coding module adds these control commands ([Coding projects](coding.md)):
 
@@ -42,6 +43,21 @@ Built-in names and aliases are reserved: no template can replace them. In a dele
 - **Accounting.** Each call is one `side_question_calls` row: provider, model, surface, status `started` → `completed`/`failed`/`unknown`, failure code, prompt, completion and cached tokens. No question or answer text is stored. A row left `started` (a lost accounting write) becomes `unknown` after five minutes or at the next start. While a side question is in flight, its provider cannot be deleted.
 
 On the web the answer is shown as a dismissible **side answer** above the composer, under its question, and never enters the transcript. On a channel it is the command's reply, prefixed "Side answer (not added to the conversation)". Channels run it beside their inbox loop, so other events are not held behind it.
+
+### Goals
+
+`/goal <text>` ([`ConversationGoals.cs`](../src/Harness.Server/ConversationGoals.cs), [`GoalCommands.cs`](../src/Harness.Server/GoalCommands.cs)) starts a turn with the goal (at most 4,000 characters) and the rule for ending it. While the goal is active, Harness sends the agent on whenever a turn ends before the goal is met.
+
+- **How it ends.** The agent ends it in the last line of its reply: `Goal met: <what shows it>` or `Goal blocked: <what it needs from the user>`. Case and Markdown around the line do not matter; the reply is stored and shown as it was written. No other model judges the goal, so a goal met in its first turn costs no extra call.
+- **How it goes on.** A turn that ends without that line gets one follow-up event (`[Harness goal]`), which repeats the goal and the rule. It is appended to the conversation and is itself the next working turn, so there is no separate check. It also names the open parts of a coding conversation's [task ledger](coding.md#the-task-ledger), which then sends no event of its own.
+- **When it waits.** Nothing is sent while something else continues the conversation: a waiting message of the user, a subagent, a background command (also one that a restart then interrupts), a timer, a wait or another event. The turn that this starts ends in the same way. The notice of a scheduled job is no turn, so it holds nothing up. A message of the user during a goal is an ordinary turn, after which the goal goes on.
+- **When it pauses.** After Stop (also `/stop`), a failed turn, a turn cancelled because its channel message was deleted or its voice device ended it, a turn that used up its steps, two follow-ups in a row in which the agent did nothing, *Settings → Runtime → Goals* follow-ups for one goal (`goalMaximumFollowUps`, default 50), and in Plan mode. A turn that a restart interrupted and Harness resumes keeps the goal. The goal says why it paused. `/goal resume` goes on and counts from 0 again; `/goal pause` pauses it by hand: the running turn ends as usual.
+- **Changing it.** `/goal <new text>` replaces the goal. While a turn runs, `/goal` and `/goal resume` take effect when it ends: the running turn was not given the goal, so its reply cannot end it. `/goal stop` ends the goal, and so do **Clear context** and a rewind past the turn that set it. A fork starts without one.
+- **Where.** The web app and channel bindings used by one person. A channel for several people, a scheduled job's conversation and a subagent's transcript cannot have a goal. On a channel, `/goal` is message text, handled in order with the messages before it; a voice turn cannot set one, and follow-ups are not spoken.
+- **Prompts.** A goal changes no system prompt and no tool definition; every text it adds is a message at the end, which later requests repeat unchanged. A conversation without a goal sends exactly what it sent before the feature existed.
+- **Notifications.** A turn that is followed by another sends none; the turn that ends or pauses the goal sends its usual one ([notifications](notifications.md)).
+
+The web shows the goal above the transcript with its state, how often the agent was sent on, and **Edit**, **Pause** or **Resume**, and **Stop goal** ([snapshot field `goal`](api.md#the-goal)).
 
 ## Templates
 

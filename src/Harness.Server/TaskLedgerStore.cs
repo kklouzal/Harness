@@ -155,6 +155,23 @@ internal static class TaskLedgerStore
     }
 
     /// <summary>
+    /// Whether something continues the conversation without a follow-up: a waiting message of the user, a subagent that works or
+    /// has yet to report, a background job, a wait or an undelivered event. Requires @conversation and @owner.
+    /// </summary>
+    internal static readonly string ResumedElsewhereSql = $"""
+        (EXISTS (SELECT 1 FROM team_waits WHERE conversation_id=@conversation)
+         OR EXISTS (SELECT 1 FROM exec_jobs WHERE conversation_id=@conversation AND status IN ('queued','running'))
+         -- Becomes the next turn when this transaction commits (promote_pending_run_steering).
+         OR EXISTS (SELECT 1 FROM run_steering_requests WHERE conversation_id=@conversation AND delivery_status='pending'
+             AND disposition IN ('boundary','queued'))
+         -- In one statement with the events: a report is an event from the moment its subagent no longer owes it.
+         OR EXISTS (SELECT 1 FROM team_members child WHERE child.parent_conversation_id=@conversation AND child.retired_at IS NULL
+             AND {SubagentStore.OutstandingSql("child")})
+         OR EXISTS (SELECT 1 FROM conversation_wakes wake WHERE wake.conversation_id=@conversation AND wake.owner_user_id=@owner
+             AND wake.delivered_at IS NULL AND {ConversationWakeStore.AutonomousWakeSql}))
+        """;
+
+    /// <summary>
     /// Sends a lead on that ended its turn with parts it could go on with and nobody at work: records a follow-up in the
     /// transaction that completes the run, delivered like a subagent's report. Not in Plan mode; not when something else
     /// resumes the conversation (a waiting message of the user, a subagent that works or has yet to report, a background job,
@@ -174,16 +191,7 @@ internal static class TaskLedgerStore
             WHERE settings.task_ledger_enabled AND settings.task_ledger_maximum_continuations>0
               AND EXISTS (SELECT 1 FROM coding_conversations WHERE conversation_id=@conversation AND owner_user_id=@owner AND mode<>'plan')
               AND EXISTS (SELECT 1 FROM task_ledger_revisions WHERE conversation_id=@conversation)
-              AND NOT EXISTS (SELECT 1 FROM team_waits WHERE conversation_id=@conversation)
-              AND NOT EXISTS (SELECT 1 FROM exec_jobs WHERE conversation_id=@conversation AND status IN ('queued','running'))
-              -- Becomes the next turn when this transaction commits (promote_pending_run_steering).
-              AND NOT EXISTS (SELECT 1 FROM run_steering_requests WHERE conversation_id=@conversation AND delivery_status='pending'
-                  AND disposition IN ('boundary','queued'))
-              -- In one statement with the events: a report is an event from the moment its subagent no longer owes it.
-              AND NOT EXISTS (SELECT 1 FROM team_members child WHERE child.parent_conversation_id=@conversation AND child.retired_at IS NULL
-                  AND {SubagentStore.OutstandingSql("child")})
-              AND NOT EXISTS (SELECT 1 FROM conversation_wakes wake WHERE wake.conversation_id=@conversation AND wake.owner_user_id=@owner
-                  AND wake.delivered_at IS NULL AND {ConversationWakeStore.AutonomousWakeSql});
+              AND NOT {ResumedElsewhereSql};
             """, connection, transaction))
         {
             command.Parameters.AddWithValue("conversation", claim.ConversationId);
@@ -198,30 +206,59 @@ internal static class TaskLedgerStore
         var (requestedAt, sinceRequest, sinceProgress) = await CountContinuationsAsync(connection, transaction, claim.OwnerUserId,
             claim.ConversationId, stored.ClosedParts, token);
         if (stored.CreatedAt < requestedAt || sinceProgress >= maximum || sinceRequest >= MaximumContinuationsPerRequest) return false;
+        return await SendOnAsync(connection, transaction, claim, WakeKind, Notice(parts, sinceProgress + 1, maximum), token);
+    }
+
+    /// <summary>
+    /// Records the event that follows a completed turn, delivered like a subagent's report. The task goes on, so the user is not
+    /// told that it is complete. A goal's follow-up to a spoken turn has no channel: only text turns are answered with work.
+    /// </summary>
+    internal static async Task<bool> SendOnAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, RunWorker.RunClaim claim,
+        string kind, string content, CancellationToken token)
+    {
         await using var insert = new NpgsqlCommand("""
-            INSERT INTO conversation_wakes(id,owner_user_id,conversation_id,execution_scope_id,kind,source_id,content,wake_at,channel_origin_event_id)
-            SELECT gen_random_uuid(),run.owner_user_id,run.conversation_id,run.execution_scope_id,'ledger',run.id,@content,clock_timestamp(),
-                run.channel_origin_event_id
-            FROM runs run WHERE run.id=@run AND run.owner_user_id=@owner AND run.conversation_id=@conversation
-            ON CONFLICT (kind,source_id) DO NOTHING;
+            WITH sent AS (
+                INSERT INTO conversation_wakes(id,owner_user_id,conversation_id,execution_scope_id,kind,source_id,content,wake_at,channel_origin_event_id)
+                SELECT gen_random_uuid(),run.owner_user_id,run.conversation_id,run.execution_scope_id,@kind,run.id,@content,clock_timestamp(),
+                    CASE WHEN @kind='goal' AND EXISTS (SELECT 1 FROM channel_inbound_events spoken
+                        WHERE spoken.id=run.channel_origin_event_id AND spoken.channel_mode='voice') THEN NULL ELSE run.channel_origin_event_id END
+                FROM runs run WHERE run.id=@run AND run.owner_user_id=@owner AND run.conversation_id=@conversation
+                ON CONFLICT (kind,source_id) DO NOTHING RETURNING owner_user_id,source_id
+            ), withdrawn AS (
+                DELETE FROM user_notification_events event USING sent
+                WHERE event.run_id=sent.source_id AND event.owner_user_id=sent.owner_user_id AND event.kind='turn_completed')
+            SELECT EXISTS (SELECT 1 FROM sent);
             """, connection, transaction);
         insert.Parameters.AddWithValue("run", claim.Id);
         insert.Parameters.AddWithValue("owner", claim.OwnerUserId);
         insert.Parameters.AddWithValue("conversation", claim.ConversationId);
-        insert.Parameters.AddWithValue("content", Notice(parts, sinceProgress + 1, maximum));
-        if (await insert.ExecuteNonQueryAsync(token) != 1) return false;
-        // The task goes on, so the user is not told that it is complete.
-        await using var notification = new NpgsqlCommand(
-            "DELETE FROM user_notification_events WHERE run_id=@run AND owner_user_id=@owner AND kind='turn_completed';", connection, transaction);
-        notification.Parameters.AddWithValue("run", claim.Id);
-        notification.Parameters.AddWithValue("owner", claim.OwnerUserId);
-        await notification.ExecuteNonQueryAsync(token);
-        return true;
+        insert.Parameters.AddWithValue("kind", kind);
+        insert.Parameters.AddWithValue("content", content);
+        return (bool)(await insert.ExecuteScalarAsync(token))!;
     }
 
+    /// <summary>The parts a coding lead can go on with, for a goal's follow-up; empty without a ledger in use.</summary>
+    internal static async Task<IReadOnlyList<string>> OpenPartsAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        RunWorker.RunClaim claim, CancellationToken token)
+    {
+        await using (var command = new NpgsqlCommand("""
+            SELECT task_ledger_enabled AND EXISTS (SELECT 1 FROM coding_conversations WHERE conversation_id=@conversation)
+                AND EXISTS (SELECT 1 FROM task_ledger_revisions WHERE conversation_id=@conversation) FROM runtime_settings;
+            """, connection, transaction))
+        {
+            command.Parameters.AddWithValue("conversation", claim.ConversationId);
+            if (await command.ExecuteScalarAsync(token) is not true) return [];
+        }
+        return await ReadAsync(connection, transaction, claim.ConversationId, token) is { } stored
+            && (await CodingLead.ReadAsync(connection, transaction, claim.OwnerUserId, claim.ConversationId, claim.Id, token)).Ledger
+            ? stored.Ledger.Actionable(await SubagentStore.RosterAsync(connection, transaction, claim.ConversationId, token)) : [];
+    }
+
+    internal static string PartList(IReadOnlyList<string> parts) =>
+        string.Join(", ", parts.Take(12)) + (parts.Count > 12 ? $" and {parts.Count - 12} more" : "");
+
     internal static string Notice(IReadOnlyList<string> parts, long number, int maximum) =>
-        $"{NoticeHeader}\nYour turn ended, but these parts can go on and nobody is working on them: " +
-        string.Join(", ", parts.Take(12)) + (parts.Count > 12 ? $" and {parts.Count - 12} more" : "") + ".\n" +
+        $"{NoticeHeader}\nYour turn ended, but these parts can go on and nobody is working on them: {PartList(parts)}.\n" +
         "Go on with the task. If a part is finished and checked, mark it done in the ledger; if it needs the user (a decision, access, " +
         $"their go-ahead), mark it blocked and say what in its note; if it is not wanted any more, drop it.\nSent {number} of at most {maximum} times in a row without progress.";
 

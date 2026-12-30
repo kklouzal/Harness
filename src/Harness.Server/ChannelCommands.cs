@@ -8,10 +8,10 @@ internal sealed record ChannelCommandOutcome(
     string Status = "admitted");
 
 // A text message that names a turn command: Turn is the expanded user turn to admit
-// instead of the text, or Failure is the reply that replaces it. Contention defers it.
+// instead of the text, or Reply is the answer that replaces it. Contention defers it.
 internal sealed record ChannelMessageCommand(
     CommandTurn? Turn,
-    ChannelCommandOutcome? Failure,
+    ChannelCommandOutcome? Reply,
     ConversationTurnAdmissionStatus? Contention = null);
 
 // The channel surface of the command registry. Adapters translate native command
@@ -112,7 +112,7 @@ internal sealed class ChannelCommandService(CommandRegistry registry)
             case CommandExecutionStatus.Executed when execution.Result!.Contention is { } contention:
                 return new(null, null, contention);
             case CommandExecutionStatus.Executed:
-                return new(null, Map(execution.Result!) with { Status = "failed" });
+                return new(null, Map(execution.Result!));
             default:
                 throw new InvalidOperationException($"Unexpected command execution '{execution.Status}'.");
         }

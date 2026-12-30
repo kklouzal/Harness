@@ -209,13 +209,18 @@ const harnessNotices: readonly (readonly [string, string])[] = [
   ['[Harness background job completed]', 'Background job finished'],
   ['[Harness background job interrupted]', 'Background job interrupted'],
   ['[Harness subagent result]', 'Subagent result'],
+  // Reports too long to join the turn before its context was measured, and one that comes in parts (LongWakes).
+  ['[Harness reports]', 'Subagent result'],
+  ['[Harness event part ', 'Subagent result'],
   ['[Harness agent message]', 'Agent message'],
   ['[Harness team wait]', 'Team wait ended'],
   ['[Harness execution runtime started]', 'Execution runtime restarted'],
   // RunWorker's recovery wake: a server stop or restart interrupted the previous turn, and this one continues it by itself.
   ['[Harness run interrupted]', 'Resumed after interruption'],
   [CRON_RESULT_HEADER, 'Scheduled job result'],
+  ['[Harness heartbeat report]', 'Heartbeat report'],
   ['[Harness task ledger]', 'Task ledger'],
+  ['[Harness goal]', 'Goal'],
 ]
 // Events delivered together open with their count and one explanation (ConversationWakes.BatchContent), then each in full.
 const EVENTS_PREAMBLE = /^\[Harness events: [^\n]*\n[^\n]*\n\n/

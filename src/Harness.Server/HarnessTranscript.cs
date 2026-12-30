@@ -300,7 +300,7 @@ internal static class HarnessToolCatalog
             provider.Type,
             provider.Model,
             // Use for routes work; it never changes a generation.
-            ConfigurationJson = ProviderUsage.WithoutUseFor(provider.ConfigurationJson),
+            ConfigurationJson = ProviderUsage.WithoutRouting(provider.ConfigurationJson),
             providerScope,
             systemPrompt,
             tools = (effectiveTools ?? All).Select(tool => selectStrictness
@@ -319,9 +319,13 @@ internal sealed record HarnessToolResult(string Content, bool Success, bool Cont
 
 internal sealed record HarnessOutputItem(bool Reasoning, string Content);
 
+/// <param name="Step">
+/// Equal for the calls one model response asked for, or null when the native provider's messages do not tell.
+/// </param>
 internal sealed record HarnessToolInvocation(
     HarnessToolCall Call,
-    IReadOnlyList<HarnessOutputItem> PrecedingOutput);
+    IReadOnlyList<HarnessOutputItem> PrecedingOutput,
+    string? Step = null);
 
 internal enum HarnessSubagentActivityKind
 {
@@ -465,6 +469,8 @@ internal sealed record HarnessMessage
     internal DeliveredInputSource? Delivery { get; private init; }
     internal SkillGuidanceReference? Skill { get; private init; }
     internal bool OptionalSkill { get; private init; }
+    // What a new attached skill's guidance says instead when the whole text does not fit (SkillForms.GiveWay).
+    internal string? SkillCard { get; private init; }
     internal DateTimeOffset? GuidanceCreatedAt { get; private init; }
     // The wire role of a Guidance message; a SkillGuidance message keeps its own in Skill.
     internal bool SystemRole { get; private init; }
@@ -490,8 +496,12 @@ internal sealed record HarnessMessage
     internal static HarnessMessage PersistedRuntimeStatus(string content) =>
         new(HarnessMessageKind.RuntimeInstruction, RequireContent(content), null, []) { RuntimeStatusFrame = true };
 
-    internal static HarnessMessage SkillGuidance(string content, SkillGuidanceReference? skill = null, bool optional = false) =>
-        new(HarnessMessageKind.SkillGuidance, RequireContent(content), null, []) { Skill = skill, OptionalSkill = optional, GuidanceCreatedAt = skill?.CreatedAt };
+    internal static HarnessMessage SkillGuidance(string content, SkillGuidanceReference? skill = null, bool optional = false, string? card = null) =>
+        new(HarnessMessageKind.SkillGuidance, RequireContent(content), null, []) { Skill = skill, OptionalSkill = optional, SkillCard = card, GuidanceCreatedAt = skill?.CreatedAt };
+
+    internal HarnessMessage AsSkillCard() =>
+        SkillGuidance(SkillCard ?? throw new InvalidOperationException("This guidance has no card."),
+            Skill! with { Form = SkillForm.AttachedCard }, optional: true);
 
     internal HarnessMessage WithSource(Guid id) =>
         new(Kind, Content, ToolCallId, ToolCalls) { SourceMessageId = id, ReasoningContent = ReasoningContent, ReasoningSource = ReasoningSource, Image = Image, Video = Video, Audio = Audio, Skill = Skill, OptionalSkill = OptionalSkill, SystemRole = SystemRole, GuidanceCreatedAt = GuidanceCreatedAt, RuntimeStatusFrame = RuntimeStatusFrame, Delivery = Delivery };

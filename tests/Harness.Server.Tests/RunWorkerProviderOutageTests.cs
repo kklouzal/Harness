@@ -15,11 +15,14 @@ public sealed partial class RunWorkerPostgreSqlTests
 {
     internal sealed class PauseHarness : IAsyncDisposable
     {
+        private readonly string _connectionString;
+
         internal PauseHarness(string connectionString)
         {
+            _connectionString = connectionString;
             var configuration = new ConfigurationBuilder().AddInMemoryCollection(
                 new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = connectionString }).Build();
-            // The probe never runs on its own: the clock is not advanced. Tests drive recovery directly.
+            // The probe never runs on its own: the clock is not advanced. Tests end an outage with RecoverAsync.
             Tracker = new ProviderOutageTracker(Probe, new ProviderOutageStore(configuration), NullLogger<ProviderOutageTracker>.Instance,
                 new ManualTimeProvider(DateTimeOffset.UtcNow));
             Pauses = new RunProviderPauses(configuration, Tracker, Wake, Broadcaster, Cancellations, NullLogger<RunProviderPauses>.Instance);
@@ -31,6 +34,16 @@ public sealed partial class RunWorkerPostgreSqlTests
         internal RunWorkerWakeSignal Wake { get; } = new();
         internal AssistantDeltaBroadcaster Broadcaster { get; } = new();
         internal RunCancellationCoordinator Cancellations { get; } = new();
+
+        // The provider answers again: as in the server, the tracker forgets the outage before its runs resume. Without
+        // that, a run would pause again before it sends anything (RunWorker).
+        internal async Task RecoverAsync(ProviderConfig live)
+        {
+            Probe.Next(live.Id, ProviderProbeResult.Up(live));
+            Tracker.ProviderChanged(live.Id);
+            await TestWait.UntilAsync(async () => !Tracker.IsDown(live.Id)
+                && await ScalarAsync<long>(_connectionString, "SELECT count(*) FROM provider_outages WHERE provider_id=@id", live.Id) == 0);
+        }
 
         public async ValueTask DisposeAsync()
         {
@@ -78,7 +91,7 @@ public sealed partial class RunWorkerPostgreSqlTests
     private static async Task<RunWorker.RunClaim> ResumeAsync(Fixture fixture, PauseHarness harness, RunWorker.RunClaim stored,
         string providerType)
     {
-        await harness.Pauses.ProviderRecoveredAsync(stored.ProviderId, Live(stored), TestContext.Current.CancellationToken);
+        await harness.RecoverAsync(Live(stored));
         var (_, resumed) = await ClaimStoredAsync(fixture.ConnectionString, providerType);
         Assert.Equal(stored.Id, resumed.Id);
         Assert.NotNull(resumed.Resume);
@@ -269,6 +282,48 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Equal(("succeeded", 2), (state.Status, state.AssistantCount));
                 Assert.Equal((4L, 2L), (state.PromptTokens!.Value, state.CompletionTokens!.Value));
                 Assert.False((await ReadPauseAsync(fixture.ConnectionString, fixture.RunId)).Paused);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        [PostgreSqlFact]
+        public async Task ARunThatStartsWhileItsProviderIsDownWaitsWithTheOthersWithoutARequest()
+        {
+            var fixture = await CreateFixture();
+            await using var harness = new PauseHarness(fixture.ConnectionString);
+            try
+            {
+                var (requests, down) = (0, true);
+                using var client = new HttpClient(new StubHandler(_ =>
+                {
+                    requests++;
+                    return Task.FromResult(down ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+                        : Sse(HttpStatusCode.OK, TextStream("Recovered.")));
+                }));
+                var (executor, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
+                Task ExecuteAsync(RunWorker.RunClaim claim) => ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), client,
+                    claim, providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label,
+                    timeProvider: new RetryDelayTimeProvider(), pauses: harness.Pauses);
+                var (stored, claim) = await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.LlamaCpp);
+                await Assert.ThrowsAsync<RunPausedException>(() => ExecuteAsync(claim));
+                var sent = requests;
+
+                await CreateFixtureConversationRunAsync(fixture);
+                var (_, late) = await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.LlamaCpp);
+                Assert.NotEqual(claim.Id, late.Id);
+                await Assert.ThrowsAsync<RunPausedException>(() => ExecuteAsync(late));
+                Assert.Equal(sent, requests);
+                Assert.True((await ReadPauseAsync(fixture.ConnectionString, late.Id)).Paused);
+                Assert.Equal((1, 2), (harness.Tracker.Current().Count, harness.Pauses.PausedCount));
+
+                down = false;
+                await harness.RecoverAsync(Live(stored));
+                var resumed = new HashSet<Guid>();
+                await TestWait.UntilAsync(async () =>
+                {
+                    if (await RunWorker.ClaimAsync(fixture.ConnectionString) is { } next) resumed.Add(next.Id);
+                    return resumed.Count == 2;
+                });
             }
             finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
         }
@@ -569,7 +624,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     TimeSpan.FromSeconds(1), Guid.NewGuid(), TestContext.Current.CancellationToken));
 
                 down = false;
-                await harness.Pauses.ProviderRecoveredAsync(first.Claim.ProviderId, Live(first.Claim), TestContext.Current.CancellationToken);
+                await harness.RecoverAsync(Live(first.Claim));
                 var projected = ConversationReadModelsTests.ReadRecoveredProviderWait(fixture.RunId, fixture.UserId,
                     fixture.ConversationId, settlement);
                 var resumedOwners = owners;
@@ -825,6 +880,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Equal(("cancelled", false, (RunResumeState?)null), (row.Status, row.Paused, row.State));
                 Assert.Equal([fixture.RunId], settled);
                 Assert.Equal(0, harness.Pauses.PausedCount);
+                await harness.RecoverAsync(Live(stored));
 
                 // Authority can end without leaving 'running' (a scheduled run's cancellation, an ended subagent parent, a
                 // disabled account): reconcile makes such a paused run claimable so its worker ends it as usual.
@@ -839,6 +895,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.True((await ReadPauseAsync(fixture.ConnectionString, lost)).Resumable);
                 await ExecuteAsync(fixture.ConnectionString, "UPDATE users SET state='active' WHERE id=@id", fixture.UserId);
                 await ExecuteAsync(fixture.ConnectionString, "UPDATE runs SET status='cancelled', completed_at=clock_timestamp() WHERE id=@id", lost);
+                await harness.RecoverAsync(Live(stored));
 
                 // A provider disabled while a run waits for it: the run ends with a clear failure and its partial output saved.
                 var queued = await QueueToolReplayContinuationAsync(fixture);

@@ -69,7 +69,7 @@ try {
       status: { status: 'reachable', metadata: { capability: { status: 'available', contextMaximum: 131072 }, compatibility: { status: 'incompatible', detail: 'The chat template has no tool role.' } } },
       settings: { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 900, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 3,
         archiveSummaryTargetCharacters: 4096, recentSummaryTargetCharacters: 8192,
-        compactionEnableThinking: false, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true,
+        compactionEnableThinking: false, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, goalMaximumFollowUps: 50, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true,
         deviceCaptureRetentionDays: 7, revision: 7 },
       outages: [], windows: { [id(1)]: 131072, [id(2)]: 32768 },
       models: [{ id: 'gpt-codex', displayName: 'GPT Codex' }, { id: 'gpt-mini', displayName: null }],
@@ -165,7 +165,8 @@ try {
       if (path === '/api/health/live') return json({ status: 'live' })
       if (path === '/api/health/ready') return json({ status: 'ready', database: 'ready' })
       if (path === '/api/me') return json({ id: 'fixture-user', displayName: 'Fixture user' })
-      if (['/api/agents', '/api/channel-plugins', '/api/channel-accounts', '/api/channel-bindings', '/api/conversations'].includes(path)) return json([])
+      if (['/api/agents', '/api/channel-plugins', '/api/channel-accounts', '/api/channel-bindings'].includes(path)) return json([])
+      if (path === '/api/conversations') return json({ conversations: [], nextCursor: null })
       if (path === '/api/push/configuration') return json({ available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true })
       if (path === '/api/notifications/state/v2') return json(attentionPage(url))
       if (path === '/api/notifications/events/v2') return route.fulfill({ contentType: 'text/event-stream', body: ': isolated fixture\n\n' })

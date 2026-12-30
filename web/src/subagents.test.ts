@@ -111,11 +111,11 @@ test('team message pages decode their bounded, oldest-first contract', () => {
     teamMessage(2, { kind: 'post', number: 1, sender: 'parser-audit-1', recipients: [] }),
     teamMessage(3, { kind: 'post', number: 2, sender: 'tests-2', senderRetired: true, recipients: ['parser-audit-1'], replyTo: 1 }),
     teamMessage(4, { kind: 'post', number: 3, sender: 'main', recipients: [], replyTo: 2 }),
-    teamMessage(5, { sender: 'tests-2', recipients: ['main', 'parser-audit-1'], body: 'x'.repeat(16_000) })]
+    teamMessage(5, { sender: 'tests-2', recipients: ['main', 'parser-audit-1'], body: 'x'.repeat(60_000) })]
   assert.deepEqual(decodeTeamMessagePage({ items, hasMore: true }), { items, hasMore: true })
   assert.deepEqual(decodeTeamMessagePage({ items: [], hasMore: false }), { items: [], hasMore: false })
-  // 16,000 characters is the bound in code points: astral ones count once.
-  decodeTeamMessagePage({ items: [teamMessage(1, { body: '\u{1F50E}'.repeat(16_000) })], hasMore: false })
+  // 60,000 characters, what an agent may send whole, is the bound in code points: astral ones count once.
+  decodeTeamMessagePage({ items: [teamMessage(1, { body: '\u{1F50E}'.repeat(60_000) })], hasMore: false })
   const rejects = (value: unknown, reason: string) => assert.throws(() => decodeTeamMessagePage(value), /invalid/, reason)
   const page = (...overrides: Partial<TeamMessage>[]) => ({ items: overrides.map((item, index) => teamMessage(index + 1, item)), hasMore: false })
   rejects(null, 'not an object')
@@ -140,7 +140,7 @@ test('team message pages decode their bounded, oldest-first contract', () => {
   rejects(page({ recipients: ['parser-audit'] }), 'recipient not a handle')
   rejects(page({ senderRetired: true }), 'main never retires')
   rejects(page({ body: '' }), 'empty body')
-  rejects(page({ body: 'x'.repeat(16_001) }), 'body above its bound')
+  rejects(page({ body: 'x'.repeat(60_001) }), 'body above its bound')
   rejects(page({ kind: 'note' as TeamMessage['kind'] }), 'unknown kind')
   rejects(page({ id: 'message-1' }), 'id not a UUID')
   rejects(page({ createdAt: 'yesterday' }), 'invalid timestamp')
@@ -280,9 +280,11 @@ test('subagent settings decode their bounded limits and validate a draft', () =>
   const settings = { activeChildrenPerAgent: 4, creationsPerRun: 32, activationMinutes: 60, retirementMinutes: 60, waitTimeoutMinutes: 60,
     maxDepth: 1, activeMembersPerTeam: 8, messagesPerTurn: 200, messagesPerActivation: 20, teamTokenBudget: 0, revision: 3 }
   assert.deepEqual(decodeSubagentSettings(settings), settings)
+  const automatic = { ...settings, activeChildrenPerAgent: 0, activeMembersPerTeam: 0 }
+  assert.deepEqual(decodeSubagentSettings(automatic), automatic)
   for (const teamTokenBudget of [50_000, 1_234_567, 50_000_000])
     assert.equal(decodeSubagentSettings({ ...settings, teamTokenBudget }).teamTokenBudget, teamTokenBudget)
-  for (const invalid of [null, { ...settings, revision: -1 }, { ...settings, activeChildrenPerAgent: 17 }, { ...settings, retirementMinutes: 4 },
+  for (const invalid of [null, { ...settings, revision: -1 }, { ...settings, activeChildrenPerAgent: 65 }, { ...settings, activeChildrenPerAgent: -1 }, { ...settings, retirementMinutes: 4 },
     { ...settings, creationsPerRun: 1.5 }, { ...settings, waitTimeoutMinutes: '60' }, { ...settings, maxDepth: 0 }, { ...settings, maxDepth: 5 },
     { ...settings, activeMembersPerTeam: 65 }, { ...settings, messagesPerTurn: 9 }, { ...settings, messagesPerTurn: 2001 },
     { ...settings, messagesPerActivation: 0 }, { ...settings, messagesPerActivation: 201 }, { ...settings, teamTokenBudget: 1 },
@@ -296,6 +298,8 @@ test('subagent settings decode their bounded limits and validate a draft', () =>
   assert.equal(subagentSettingsError({ ...draft, teamTokenBudget: '50000000' }), null)
   assert.match(subagentSettingsError({ ...draft, activationMinutes: '241' })!, /Activation time limit .* 5 to 240/)
   assert.match(subagentSettingsError({ ...draft, activeChildrenPerAgent: '' })!, /Active subagents/)
+  assert.equal(subagentSettingsError({ ...draft, activeChildrenPerAgent: '0', activeMembersPerTeam: '64' }), null)
+  assert.match(subagentSettingsError({ ...draft, activeChildrenPerAgent: '65' })!, /Active subagents .* 0 \(automatic\) or from 1 to 64/)
   assert.equal(subagentSettingsError({ ...draft, maxDepth: '5' }), 'Maximum nesting depth must be a whole number from 1 to 4.')
   assert.match(subagentSettingsError({ ...draft, messagesPerTurn: '9' })!, /Team messages per user turn .* 10 to 2000/)
   for (const teamTokenBudget of ['1', '49999', '50000001', '-1', '1e5', ''])

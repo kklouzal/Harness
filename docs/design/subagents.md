@@ -40,7 +40,9 @@ its conversation, so a trigger can always tell a member conversation (`team_memb
    prompt is its first message exactly.
 3. **Run.** Unchanged run machinery. `ExecutionAuthoritySql` and the claim check the run's **own** activation (parent
    run failed or cancelled, scope epoch moved), and `ExecutionAuthoritySql` its time limit, which counts from the run's start.
-4. **End.** Settlement and reports as in schema 10 (`ReconcileOwnerAsync`), per activation. Silent (reported, no wake):
+4. **End.** Settlement and reports as in schema 10 (`ReconcileOwnerAsync`), per activation; the report is stored whole and
+   delivered by measured room ([`LongWakes.cs`](../../src/Harness.Server/LongWakes.cs), schema 63: `conversation_wakes.part_ends`,
+   `part_run_id`, `offered_run_id`; [behaviour](../execution.md#long-reports)). Silent (reported, no wake):
    an activation that ended with `team wait` (`ended_waiting`), or one its parent cancelled or whose creation was rewound.
 5. **Retirement** (`RetireDueAsync`, same worker): a member with no unsettled or unreported activation, no wait, no
    waking message and no report or job notice about to wake it retires when its last activity is older than the setting,

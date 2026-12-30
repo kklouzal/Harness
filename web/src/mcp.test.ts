@@ -53,6 +53,7 @@ import {
   mcpResourceCountLabel,
   mcpSelectionChanges,
   mcpSelectionDraft,
+  mcpSelectionEffect,
   mcpSelectionTotals,
   mcpServerDraft,
   mcpServerDraftChanged,
@@ -84,7 +85,7 @@ import {
   readMcpElicitationAnswer,
   validateMcpElicitation,
 } from './mcpElicitationAnswers.ts'
-import { remainingText } from './answerDeadline.ts'
+import { countdownText, remainingText } from './answerDeadline.ts'
 
 const id = (n: number) => `10000000-0000-4000-8000-${String(n).padStart(12, '0')}`
 const stamp = '2026-10-26T09:00:00Z'
@@ -220,6 +221,9 @@ test('a conversation selection decodes strictly', () => {
   const decoded = readMcpConversationSelection(selection())
   assert.equal(decoded.servers[1]!.status, 'failed')
   assert.throws(() => readMcpConversationSelection(selection({ readOnly: 'no' })), /readOnly/)
+  assert.equal(readMcpConversationSelection(selection({ newToolsAt: 'next_step' })).newToolsAt, 'next_step')
+  assert.equal(decoded.newToolsAt, 'next_turn', 'an older server sends none')
+  assert.throws(() => readMcpConversationSelection(selection({ newToolsAt: 'now' })), /newToolsAt/)
   assert.throws(() => readMcpConversationSelection(selection({ totals: { enabledTools: 2 } })), /totals\.tokenEstimate/)
   assert.throws(() => readMcpConversationSelection({ ...selection(), servers: [{ ...selection().servers[0], status: 'up' }] }), /servers\[0\]\.status/)
   assert.throws(() => readMcpConversationSelection({ ...selection(), servers: [selection().servers[0], selection().servers[0]] }), /duplicate serverId/)
@@ -406,6 +410,13 @@ test('a definition diff marks removed and added lines and keeps the rest as cont
   assert.ok(diff.lines.some(line => line.kind === 'context' && line.text.includes('"title": "Create issue"')))
   const same = mcpDefinitionDiff(pinned, pinned)
   assert.equal(same.added + same.removed, 0)
+})
+
+test('the panel says when a change takes effect and what a new tool costs a running agent', () => {
+  assert.equal(mcpSelectionEffect('next_turn', 41_200), 'Switched-off tools stop at once. New tools are available from the next turn.')
+  assert.equal(mcpSelectionEffect('next_step', 41_200),
+    'Switched-off tools stop at once. New tools reach the running agent at its next step; its prompt is then read again once (~41.2k tokens).')
+  assert.match(mcpSelectionEffect('next_step', null), /read again once\.$/)
 })
 
 test('the selection draft toggles servers, tools and per-server all/none', () => {
@@ -1058,6 +1069,8 @@ test('the remaining time counts down to the expiry', () => {
   assert.equal(remainingText(expires, at(3_900)), '1 h 05 min left')
   assert.equal(remainingText(expires, at(0)), 'Expired')
   assert.equal(remainingText(expires, at(-5)), 'Expired')
+  assert.deepEqual([300, 252, 9, 0, -5, 3_852].map(seconds => countdownText(expires, at(seconds))),
+    ['5:00', '4:12', '0:09', '0:00', '0:00', '1:04:12'])
 })
 
 // ---- M2: tool progress ----

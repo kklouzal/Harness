@@ -257,6 +257,8 @@ internal sealed class PostgreSqlTheoryAttribute : TheoryAttribute
 
 internal sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt);
 internal sealed record ConversationResponse(Guid Id, Guid OwnerUserId, Guid AgentId, string Title);
+/// <summary>What <c>GET /api/conversations</c> answers: a page of the chat list, or the conversations read by ID.</summary>
+internal sealed record ConversationPage<T>(T[] Conversations, string? NextCursor);
 internal sealed record AttachmentResponse(
     Guid Id, string FileName, string Kind, string? MediaType, bool Previewable,
     long ByteLength, string Sha256, string WorkspacePath, DateTime CreatedAt);

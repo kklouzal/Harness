@@ -374,6 +374,7 @@ internal static partial class McpWireContract
     internal static void Selection(JsonElement body)
     {
         Flag(body, "readOnly", "body");
+        Assert.Contains(Field(body, "newToolsAt", "body").GetString(), new[] { "next_step", "next_turn" });
         var servers = Field(body, "servers", "body").EnumerateArray().ToArray();
         long enabledTools = 0, tokens = 0;
         for (var index = 0; index < servers.Length; index++)

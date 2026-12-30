@@ -3,7 +3,7 @@
 // child conversation's own SSE stream and REST history, so the parent conversation's live state, queued turns and
 // composer stay untouched while a child is shown.
 import { formatTime } from './dateTime.ts'
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
 import { applyAssistantDelta, isAssistantDelta, visiblePartialText, type PartialAssistant } from './assistantDelta.ts'
 import { latestFailedCompaction as findLatestFailedCompaction } from './compactionHistory.ts'
 import { projectedQuestionExecutionIds, questionCards, questionTerminalMessageIds } from './askUser.ts'
@@ -42,6 +42,7 @@ import { useContextInjections } from './contextInjections.ts'
 import { isMcpToolProgress, type McpElicitation } from './mcp.ts'
 import { McpLiveContext, createMcpLiveStore, hostedToolExecutionIds } from './mcpLiveActivity.ts'
 import { AnswerClock } from './answerDeadline.ts'
+import { useStableCallback } from './workspaceControls.ts'
 
 type ListEntry = {
   key: string; title: string; handle: string | null; status: MainStatus; rate: number | null
@@ -197,8 +198,8 @@ const SUBAGENT_SUBJECT: TranscriptSubject = { noun: 'subagent', viewing: 'Viewin
 
 /** The banner above a shown child's transcript. */
 function SubagentBanner({ subject, title, status, waiting, pausedFor, error, coding, branch, back, stop }: {
-  /** Cancels the shown conversation's active run; null when it has none or the view offers no stop. */
-  stop: { run: () => void; busy: boolean; error: string | null } | null
+  /** Cancels the shown conversation's active run, also with Escape where the view offers that; null when it has none or the view offers no stop. */
+  stop: { run: () => void; busy: boolean; error: string | null; onEscape: boolean } | null
   subject: TranscriptSubject; title: string; status: SubagentStatus | null
   /** What it waits for, from the list or a lookup; unknown when neither supplied it. */
   waiting: Pick<Subagent, 'parentHandle' | 'waitingFor'> | 'unknown'
@@ -225,8 +226,8 @@ function SubagentBanner({ subject, title, status, waiting, pausedFor, error, cod
         {error && <small className="subagent-banner-error">{error}</small>}
         {stop?.error && <small className="subagent-banner-error" role="alert">{stop.error}</small>}
       </div>
-      {stop && subject.stop && <button className="danger-button" disabled={stop.busy} onClick={stop.run} title={subject.stop.title} type="button">
-        {stop.busy ? 'Stopping…' : subject.stop.label}</button>}
+      {stop && subject.stop && <button aria-keyshortcuts={stop.onEscape ? 'Escape' : undefined} className="danger-button" disabled={stop.busy} onClick={stop.run} title={subject.stop.title} type="button">
+        {stop.busy ? 'Stopping…' : <>{subject.stop.label}{stop.onEscape && <kbd aria-hidden="true" className="stop-key">Esc</kbd>}</>}</button>}
       <button className="secondary-button" onClick={back} type="button">{subject.backLabel}</button>
     </div>
   )
@@ -259,11 +260,13 @@ const historyProblem = (noun: string) => `The ${noun}’s full history could not
  * historyWindow.ts) is read only when that live window is partial, after a reconnect, or when the server invalidates it.
  */
 export function SubagentTranscript({ showInjections, conversationId, details, coding, back, assistantName, expandReasoningBlocks, expandTools, active,
-  subject = SUBAGENT_SUBJECT, summary = null }: {
+  subject = SUBAGENT_SUBJECT, summary = null, stopRef }: {
   /** Whose transcript this is, for its texts; a subagent's when omitted. */
   subject?: TranscriptSubject
   /** Shown under the banner, above the transcript (Cron's list of runs). */
   summary?: ReactNode
+  /** Where Chat finds the stop for its Escape key: null while there is nothing to stop. */
+  stopRef?: RefObject<(() => void) | null>
   conversationId: string
   /** From the parent's list or a lookup; a status of null is read from the child's own run. */
   details: { title: string; status: SubagentStatus | null; error: string | null; waiting: Pick<Subagent, 'parentHandle' | 'waitingFor'> | 'unknown'
@@ -627,7 +630,14 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
   }, [conversationId])
   const sentQuestionIds = useMemo(() => question.sentId === null ? NO_IDS : new Set([question.sentId]), [question.sentId])
   const stop = subject.stop && activeRun ? { run: stopRun, busy: stopRequest?.runId === activeRun.id && stopRequest.error === null,
-    error: stopRequest?.runId === activeRun.id ? stopRequest.error : null } : null
+    error: stopRequest?.runId === activeRun.id ? stopRequest.error : null, onEscape: stopRef !== undefined } : null
+  const escapeStop = useStableCallback(() => { if (stop && !stop.busy) stop.run() })
+  const stoppable = stop !== null
+  useLayoutEffect(() => {
+    if (!stopRef || !stoppable) return
+    stopRef.current = escapeStop
+    return () => { stopRef.current = null }
+  }, [escapeStop, stopRef, stoppable])
   const providerActivity = providerActivityText({ activeRun, providerProgress,
     otherActivityVisible: reasoningText !== null || assistantText !== null || visibleToolCallStarts.length > 0 || Boolean(pendingCompaction)
       || pausedRun !== null

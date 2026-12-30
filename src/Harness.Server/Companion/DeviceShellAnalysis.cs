@@ -450,6 +450,10 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
         RegexOptions.CultureInvariant)]
     private static partial Regex BashTempReference();
 
+    // $XDG_CONFIG_HOME or ${XDG_CONFIG_HOME…} (and XDG_DATA_HOME) at the start of a word, whatever its fallback.
+    [GeneratedRegex(@"^""?\$(?:\{(?<name>XDG_CONFIG_HOME|XDG_DATA_HOME)(?:\}|:?-)|(?<name>XDG_CONFIG_HOME|XDG_DATA_HOME)(?![A-Za-z0-9_]))", RegexOptions.CultureInvariant)]
+    private static partial Regex BashXdgReference();
+
     // A temp variable's name as a word of its own: exact on POSIX, in any case on Windows, whose names ignore case.
     [GeneratedRegex(@"(?<![A-Za-z0-9_])(?:TMPDIR|TEMP|TMP)(?![A-Za-z0-9_])", RegexOptions.CultureInvariant)]
     private static partial Regex PosixTempName();
@@ -494,6 +498,9 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
     private static partial Regex FolderVariableName();
 
     internal static bool MentionsFolderVariable(string command) => FolderVariableName().IsMatch(command);
+
+    internal static bool MentionsXdgFolder(string command) =>
+        command.Contains("XDG_CONFIG_HOME", StringComparison.Ordinal) || command.Contains("XDG_DATA_HOME", StringComparison.Ordinal);
 
     /// <summary>
     /// Whether an interactive Bash or zsh line uses history expansion, which runs text from the shell's history in its place:
@@ -655,6 +662,9 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
             if (paths.Home is null) return new(null, -1, source);
             parts[0] = new(paths.Home, true, false);
         }
+        if (parts.Count > 0 && parts[0].Dynamic && !Model.IsWindows && BashXdgReference().Match(valueSource) is { Success: true } xdg
+            && paths.XdgFolder(xdg.Groups["name"].Value) is { } xdgFolder)
+            parts[0] = new(xdgFolder, true, false);
         // A temp variable that starts the word is the OS temp folder, or, as it may be unset, nothing (or its written
         // fallback): each value is checked, so "$TMPDIR"/* also reads as /* when it is unset. Not on Windows, where Bash
         // names its own temp folder.

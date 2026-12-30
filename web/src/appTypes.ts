@@ -66,6 +66,8 @@ export type RuntimeSettings = {
   taskLedgerEnabled: boolean
   /** How often in a row, without progress, Harness sends that agent back to work; 0 never does. */
   taskLedgerMaximumContinuations: number
+  /** Times the agent of a conversation with a goal is sent on until the goal pauses (goal.ts). */
+  goalMaximumFollowUps: number
   revision: number
 }
 
@@ -161,6 +163,8 @@ export type Agent = {
   systemPrompt: string
   /** Maximum provider calls per run (deferred-tool providers); null is unlimited. */
   stepLimit: number | null
+  /** Seconds after which a running command moves to the background by itself; null is never. */
+  backgroundAfterSeconds: number | null
   /** Pronouns used to identify third-person references in voice; null when unset. */
   gender: 'female' | 'male' | null
 }
@@ -287,17 +291,19 @@ export type Conversation = {
   providerName: string
   selectedModel: string
   reasoningEffort: string | null
-  /** The coding project of a coding conversation (Coding mode); null for an ordinary conversation (Chat mode). */
+  /** The coding project of a coding conversation; null for a chat. */
   projectId: string | null
   /** The delegating conversation of a subagent child, which is shown only inside it (SubagentViews.tsx); null otherwise. */
   parentConversationId: string | null
-  /** When it was last active (its newest turn's start, else its creation), from the agent's conversation list and
+  /** When it was last active (its newest turn's start, else its creation), from the conversation list and
    * the create response; absent on other reads, and for a conversation without a turn that predates creation times. */
   lastActivityAt?: string | null
   /** When it was created, from the same reads; absent for a conversation that predates creation times. */
   createdAt?: string | null
   /** A multi-user conversation bound to a Cloak channel, which has channel chatter (channelChatter.ts). */
   channelChatter?: boolean
+  /** The scheduled job whose conversation it is, from a read by ID: Cron shows it, never Chat. */
+  cronJobId?: string
 }
 
 /** Canonical context choices for one owned conversation, read independently
@@ -473,6 +479,8 @@ export type ToolExecution = {
   completedAt: string | null
   question: UserQuestion | null
   rewound?: boolean
+  /** Only on a command that moved to the background while it ran; its job has this call's ID. */
+  background?: import('./backgroundCommand.ts').MovedCommand
 } & (
   /** Output inline: live snapshots, every non-succeeded row, and recent completions. */
   | { stdout: string; stderr: string; stdoutBytes?: undefined; stderrBytes?: undefined }
@@ -633,6 +641,8 @@ export type ConversationState = {
   compactions: ConversationCompaction[]
   /** The lead's list of the task's parts (taskLedger.ts); null without one. */
   taskLedger: import('./taskLedger.ts').TaskLedger | null
+  /** What the user set with /goal (goal.ts); absent without one. */
+  goal?: import('./goal.ts').ConversationGoal
   coverage?: ConversationLiveCoverage
   /** The server explicitly invalidates history when a change is not covered by the live window. */
   targetedHistoryInvalidation?: true

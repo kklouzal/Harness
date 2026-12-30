@@ -63,7 +63,7 @@ internal interface IOwnerRuntimes
     /// as is a running turn that does not finish in time, and in that case nothing changed and no Pod was created.
     /// </summary>
     Task<Guid> StartClaudeSignInAsync(Guid owner, Func<INativeWorkerClient, CancellationToken, Task> start, CancellationToken cancellationToken) =>
-        throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.NoRuntime, "This deployment has no execution environments.");
+        throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.NoRuntime, OwnerRuntimeUnavailableException.NoRuntimeMessage);
     /// <summary>Its worker while it is the owner's sign-in. Never starts anything, like TryRunningNative.</summary>
     INativeWorkerClient? TryRunningClaudeSignIn(Guid owner) => null;
     /// <summary>A login may still be writing this owner's Claude credentials. While true no Claude work is admitted for them, in any Pod.</summary>

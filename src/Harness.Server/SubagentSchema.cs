@@ -11,10 +11,12 @@
 /// </summary>
 internal static class SubagentSchema
 {
-    // A team.send message; a member's task prompt (its first message) may be longer (SubagentTools.MaxPromptCharacters).
-    internal const int MaximumMessageCharacters = 4_000;
-    internal const int MaximumBodyCharacters = 16_000;
-    internal const int MaximumWakeCharacters = 17_000;
+    // A message to named agents: as much as one tool call can carry (HarnessProviderLimits.MaxToolArgumentsBytes), with the
+    // call's other arguments and some escaping. A board post is read by everyone, many at a time, and stays short.
+    internal const int MaximumMessageCharacters = 60_000;
+    internal const int MaximumPostCharacters = 4_000;
+    internal const int MaximumBodyCharacters = MaximumMessageCharacters;
+    internal const int MaximumWakeCharacters = MaximumBodyCharacters + 1_000;
     internal const int MaximumHandleCharacters = 24;
 
     internal static readonly string Sql = $$"""
@@ -115,14 +117,30 @@ internal static class SubagentSchema
             FOREIGN KEY (run_id, owner_user_id, conversation_id) REFERENCES runs (id, owner_user_id, conversation_id) ON DELETE CASCADE
         );
 
+        ALTER TABLE team_messages DROP CONSTRAINT IF EXISTS team_messages_body_check;
+        ALTER TABLE team_messages ADD CONSTRAINT team_messages_body_check
+            CHECK (body = btrim(body) AND char_length(body) BETWEEN 1 AND {{MaximumBodyCharacters}});
+
+        -- A long event that its turn had no room for, and one that is delivered in parts (LongWakes): the turn it was last
+        -- queued for, where the parts delivered so far end (UTF-16 units of content), and the run that took the last one.
+        ALTER TABLE conversation_wakes ADD COLUMN IF NOT EXISTS offered_run_id uuid;
+        ALTER TABLE conversation_wakes ADD COLUMN IF NOT EXISTS part_ends integer[];
+        ALTER TABLE conversation_wakes ADD COLUMN IF NOT EXISTS part_run_id uuid;
+        CREATE INDEX IF NOT EXISTS conversation_wakes_part_run_idx ON conversation_wakes (part_run_id) WHERE part_run_id IS NOT NULL;
+
         -- Every wake kind, also those of later steps: each upgrade runs this step again over the wakes there are. A member's task prompt (up to 16,000 characters) is its first message.
         ALTER TABLE conversation_wakes DROP CONSTRAINT IF EXISTS conversation_wakes_kind_check;
         ALTER TABLE conversation_wakes ADD CONSTRAINT conversation_wakes_kind_check
             CHECK (kind IN ({{ConversationWakeStore.KindsSql}}));
         ALTER TABLE conversation_wakes DROP CONSTRAINT IF EXISTS conversation_wakes_content_check;
         ALTER TABLE conversation_wakes ADD CONSTRAINT conversation_wakes_content_check CHECK (
-            content=btrim(content) AND char_length(content) BETWEEN 1
-                AND CASE kind WHEN 'subagent' THEN 10000 WHEN 'agent_message' THEN {{MaximumWakeCharacters}} ELSE 2000 END);
+            -- A report keeps its last bytes as the subagent wrote them.
+            (kind='subagent' OR content=btrim(content)) AND char_length(content) BETWEEN 1
+                AND CASE kind WHEN 'subagent' THEN {{ConversationWakeStore.MaximumSubagentContentCharacters}}
+                    WHEN 'agent_message' THEN {{MaximumWakeCharacters}}
+                    WHEN 'exec_job' THEN {{MovedCommandNotice.MaximumContentCharacters}}
+                    WHEN 'goal' THEN {{ConversationGoals.MaximumNoticeCharacters}} ELSE 2000 END);
+        ALTER TABLE subagent_tasks DROP CONSTRAINT IF EXISTS subagent_tasks_summary_check;
 
         -- Existing children become depth-1 members of their parent's team (one activation each). Finished ones are retired
         -- by the first sweep; in-flight ones continue and retire once they have reported.

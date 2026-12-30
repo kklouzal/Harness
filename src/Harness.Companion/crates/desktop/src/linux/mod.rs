@@ -1,10 +1,16 @@
 //! Linux backends, selected from the running session at startup.
+mod hyprland_lock;
 pub(crate) mod lock;
 pub mod wayland;
 pub mod x11;
 
 use crate::{DesktopBackend, DesktopError};
 use harness_companion_protocol::errors;
+
+/// Whether this session's desktop is `name`, one of the words a desktop puts in `XDG_CURRENT_DESKTOP`.
+pub(crate) fn desktop_is(name: &str) -> bool {
+    std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktops| desktops.split(':').any(|desktop| desktop.eq_ignore_ascii_case(name)))
+}
 
 pub(crate) fn open_backend() -> Result<Box<dyn DesktopBackend>, DesktopError> {
     let session = std::env::var("XDG_SESSION_TYPE").unwrap_or_default();

@@ -55,6 +55,41 @@ public sealed class CronScheduleTests
         Assert.Equal(Utc(2026, 11, 2, 6, 30), CronSchedule.NextCalendarOccurrence(first, new TimeOnly(1, 30), CronSchedule.EveryDay, NewYork));
     }
 
+    [Fact]
+    public void ActiveHoursKeepTheirWallClockTimesAcrossDaylightSavingChanges()
+    {
+        var office = new ActiveHours(new(9, 0), new(17, 0), CronSchedule.Weekdays);
+        // Inside the hours nothing moves; the end is outside. Friday 6 March 2026, EST; Monday is EDT.
+        Assert.Equal(Utc(2026, 3, 6, 21, 59), CronSchedule.FirstActive(Utc(2026, 3, 6, 21, 59), office, NewYork));
+        Assert.Equal(Utc(2026, 3, 9, 13), CronSchedule.FirstActive(Utc(2026, 3, 6, 22), office, NewYork));
+        Assert.Equal(Utc(2026, 3, 9, 13), CronSchedule.FirstActive(Utc(2026, 3, 9, 12, 59), office, NewYork));
+        // Back to EST on Sunday 1 November 2026.
+        Assert.Equal(Utc(2026, 11, 2, 14), CronSchedule.FirstActive(Utc(2026, 10, 30, 21), office, NewYork));
+
+        // Over midnight, the window belongs to the evening it starts on: Friday's lasts into Saturday, and Sunday has none.
+        var nights = new ActiveHours(new(22, 0), new(6, 0), CronSchedule.Weekdays);
+        Assert.Equal(Utc(2026, 3, 7, 10, 59), CronSchedule.FirstActive(Utc(2026, 3, 7, 10, 59), nights, NewYork));
+        Assert.Equal(Utc(2026, 3, 10, 2), CronSchedule.FirstActive(Utc(2026, 3, 7, 11), nights, NewYork));
+        // The night the clocks go forward it is an hour shorter, and still ends at 06:00 on the clock.
+        var every = nights with { Days = null };
+        Assert.Equal(Utc(2026, 3, 8, 9, 59), CronSchedule.FirstActive(Utc(2026, 3, 8, 9, 59), every, NewYork));
+        Assert.Equal(Utc(2026, 3, 9, 2), CronSchedule.FirstActive(Utc(2026, 3, 8, 10), every, NewYork));
+        // The hour that comes twice is inside both times; an end in it is the first of the two.
+        Assert.Equal(Utc(2026, 11, 1, 6, 30), CronSchedule.FirstActive(Utc(2026, 11, 1, 6, 30), every, NewYork));
+        Assert.Equal(Utc(2026, 11, 2, 5), CronSchedule.FirstActive(Utc(2026, 11, 1, 5, 30), new(new(0, 0), new(1, 30), null), NewYork));
+
+        // Days alone; a window the change swallows whole is passed over; no limit is no change.
+        Assert.Equal(Utc(2026, 3, 8, 4), CronSchedule.FirstActive(Utc(2026, 3, 8, 3), new(null, null, 64), NewYork) - TimeSpan.FromHours(1));
+        Assert.Equal(Utc(2026, 3, 15, 6), CronSchedule.FirstActive(Utc(2026, 3, 8, 6), new(new(2, 0), new(3, 0), 64), NewYork));
+        Assert.Equal(Utc(2026, 3, 8, 6), CronSchedule.FirstActive(Utc(2026, 3, 8, 6), null, NewYork));
+        Assert.Throws<ArgumentOutOfRangeException>(() => CronSchedule.FirstActive(DateTime.UtcNow, new(new(9, 0), null, null), NewYork));
+        Assert.Throws<ArgumentOutOfRangeException>(() => CronSchedule.FirstActive(DateTime.UtcNow, new(new(9, 0), new(9, 0), null), NewYork));
+
+        // The next beat: an interval on, missed ones dropped, or the next window's start.
+        Assert.Equal(Utc(2026, 3, 9, 15, 30), CronSchedule.NextBeat(Utc(2026, 3, 9, 13), Utc(2026, 3, 9, 15, 10), 1_800, office, NewYork));
+        Assert.Equal(Utc(2026, 3, 10, 13), CronSchedule.NextBeat(Utc(2026, 3, 9, 20, 45), Utc(2026, 3, 9, 20, 46), 1_800, office, NewYork));
+    }
+
     [Theory]
     [InlineData("weekdays", 31, "weekdays")]
     [InlineData("Daily", 127, "daily")]

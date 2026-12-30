@@ -41,7 +41,7 @@ Implement:
 - A Harness Devices page listing registered companions.
 - A generated, preconfigured installer for each supported platform.
 - Generic installation and already-installed registration using the same enrollment backend.
-- A native desktop companion whose tray menu has **Activity**, **Settings**, **Stop Agent** and **Exit**, with an icon showing what the agent is doing.
+- A native desktop companion whose tray menu has **Activity**, **Settings**, **Stop Agent** and **Exit**, with an icon showing what the agent is doing. A desktop that shows no tray menu gets the same actions in a small window.
 - Automatic launch at the enrolling user's graphical sign-in.
 - Outbound WSS through Harness's own NGINX reverse proxy with device certificate authentication.
 - System-wide installation of the existing Harness root, supported-browser trust integration, and automatic root replacement with staged propagation.
@@ -57,7 +57,7 @@ Implement:
 
 | Topic | Required behavior |
 | --- | --- |
-| Platforms | Windows x64 and Ubuntu 26.04 LTS x86-64 first. macOS is out of the first release and MUST remain cheap to add (Appendix A). |
+| Platforms | Windows x64 and Ubuntu 26.04 LTS x86-64 first; an up-to-date Arch Linux x86-64 runs the same Linux binary. macOS is out of the first release and MUST remain cheap to add (Appendix A). |
 | Device name | Use the OS-reported computer name/hostname. Do not require a user-entered name. |
 | Device identity | Use an opaque stable UUID independent of hostname, IP, certificate serial, and connection. |
 | Access to devices | Whoever can use the Harness web UI can use every device. No per-agent or per-device grant exists. A Cloak binding or cron job is bound to the one node selected for it, changeable only in the web UI (section 17). |
@@ -137,7 +137,7 @@ First-release test machines, which set what may be advertised:
 | Dev-01 | Ubuntu 26.04.1 LTS x86-64 | KDE Plasma 6.6, **both** the X11 session (`plasmax11`, reached through xrdp/xorgxrdp) and the Wayland session (`plasma`) |
 | Owner's Windows workstation | Latest Windows 11 x64, with Smart App Control disabled; exact build recorded when tested | Interactive desktop session |
 
-Linux supports both X11 and Wayland in the first release. No Linux desktop other than Plasma is advertised until it has been tested. Advertised browsers are Chrome on Dev-01, and Edge and Chrome on Windows; Firefox is not advertised until tested.
+Linux supports both X11 and Wayland in the first release. A Linux desktop is advertised only once it has been tested: Plasma on Ubuntu and Arch, and GNOME, Hyprland and Sway on Arch. [Linux desktops](../companion.md#linux-desktops) says what was tested on each and how. Advertised browsers are Chrome on Dev-01, Chromium on Arch, and Edge and Chrome on Windows; Firefox is not advertised until tested.
 
 Keep capture, input, key storage, startup, trust installation and self-update behind one small interface each, so that adding a platform adds implementations rather than changing callers. The language and wire protocol do not change between platforms. Unsupported OS/backend features are reported through capabilities and actionable errors.
 
@@ -183,7 +183,7 @@ If installation is temporarily offline, finish local installation when possible 
 
 ### 3.3 Companion UI
 
-**Tray menu:** **Activity**, **Settings**, **Stop Agent** (or **Resume Agent**), and **Exit**.
+**Tray menu:** **Activity**, **Settings**, **Stop Agent** (or **Resume Agent**), and **Exit**. While direct control is on, **Turn Off Direct Control** stands beside **Stop Agent**.
 
 **Tray icon** shows at a glance what the agent is doing, with the same text in its tooltip:
 
@@ -191,7 +191,7 @@ If installation is temporarily offline, finish local installation when possible 
 | --- | --- |
 | Idle | Connected, no agent work |
 | Working | Running a command or file operation |
-| Controlling | An agent owns the desktop, or a recording is running. Distinct from Working, because it means the screen and input are in use. |
+| Controlling | An agent owns the desktop, or a recording is running. Distinct from Working, because it means the screen is in use, and input where the desktop takes it. |
 | Stopped | The user chose Stop Agent |
 | Disconnected | Not connected, with the reason in the tooltip |
 
@@ -216,9 +216,10 @@ It has no controls beyond closing and scrolling, because Stop Agent is the only 
 - Registration-file import.
 - Start-at-sign-in preference.
 - Desktop permission/readiness state, with relevant OS-settings actions.
+- **Direct control**, only on a Wayland desktop that asks nobody before a program uses the mouse and keyboard (section 11.3): one switch with a plain explanation, off until a person at the device turns it on.
 - Companion version, update state, and a diagnostics copy/export action that excludes secrets.
 
-Launching the application again opens the running instance's Settings. On a desktop without a tray host, normal launch must expose all four actions and the status in a window; the process must not become invisible and uncontrollable.
+Launching the application again opens the running instance's Settings. On a desktop without a tray host, or whose bar shows icons but no menus (Sway's), normal launch must expose all four actions and the status in a window; the process must not become invisible and uncontrollable.
 
 ## 4. Identity and persistent records
 
@@ -823,7 +824,7 @@ The live root is valid until 2046-09-01, but **the machinery ships in the first 
 **Trust helper.** A second, small executable, embedded in the setup binary and installed by `trust-apply` to an administrator-only location (`%ProgramFiles%\Harness Companion\trust-helper.exe`, `/usr/local/lib/harness-companion/trust-helper`):
 
 - Runs as a one-shot with machine rights at boot and hourly: a SYSTEM scheduled task on Windows, a hardened systemd timer on Linux. There is no resident process.
-- Has no network code, accepts no paths or certificates from its command line, and starts no shell of its own. On Linux it runs `/usr/sbin/update-ca-certificates` by absolute path with a clean environment. That tool is itself a script with hooks, so its sandbox allows the paths that tool needs on Ubuntu 26.04, as listed by milestone 0, rather than only the CA directory.
+- Has no network code, accepts no paths or certificates from its command line, and starts no shell of its own. On Linux it runs the tool that exists, by absolute path with a clean environment: `/usr/sbin/update-ca-certificates` on Ubuntu, `/usr/bin/update-ca-trust` on Arch. Each is itself a script, so the sandbox allows the paths that these tools need on Ubuntu 26.04 and Arch, rather than only the CA directory.
 - **Reads from a spool it never modifies.** The user-level companion fetches the trust document over its authenticated connection and creates its own file in a machine-wide spool directory, where each user can create files and remove only their own (sticky on Linux, `CREATOR OWNER` on Windows). The helper enumerates at most 256 files, newest first; opens each without following links; requires a regular file of at most 64 KiB; reads it into memory; and closes it. It never deletes or writes there, because doing so with machine rights in a user-writable directory is a known route to arbitrary deletion. The companion removes its own file once the ledger shows it applied. A spent file is harmless, since its generation is no longer higher.
 - **Validates everything before acting.** Instance and generation come only from signed data: a URI SAN `urn:harness:root:<instance>:<generation>` in the cross-certificate. For each step in the document, in order:
   - The generation is exactly one above the ledger's, or the previous step's.
@@ -945,10 +946,17 @@ Document the actual credential-store guarantees of each platform. Do not claim O
 
 ### 11.3 Linux
 
-- Use the distribution's system CA mechanism (`/usr/local/share/ca-certificates` and `update-ca-certificates` on Ubuntu), elevated through `pkexec`. The trust helper is a systemd timer and one-shot service with strict sandboxing, as section 10.3 limits it.
-- Use XDG autostart for user-session startup, and an entry in the user's XDG applications directory that runs the launcher, so the companion can be started again after Exit. If the entry cannot be made, setup finishes and says so.
+- Use the distribution's system CA mechanism, elevated through `pkexec`: `/usr/local/share/ca-certificates` and `update-ca-certificates` on Ubuntu, `/etc/ca-certificates/trust-source/anchors` and `update-ca-trust` on Arch. The tool and its folder that exist decide, never the distribution's name. The trust helper is a systemd timer and one-shot service with strict sandboxing, as section 10.3 limits it.
+- Use XDG autostart for user-session startup, and an entry in the user's XDG applications directory that runs the launcher, so the companion can be started again after Exit. If the entry cannot be made, setup finishes and says so. Hyprland and Sway start nothing from XDG autostart, so the Devices page gives the line for their own configuration.
 - **X11 is supported** on Plasma. Capture through XShm and inject through XTEST, and verify both on `xorgxrdp` specifically, since that is one test session.
-- **Wayland is supported** on Plasma through `xdg-desktop-portal`: the ScreenCast portal with PipeWire for capture, and the RemoteDesktop portal for input and clipboard. Wayland has no way around the portal, so the first desktop use on each machine shows the desktop's permission dialog; a person must approve it. The state is `permission_required` until then, and the restore token persists the grant. Handle portal permission restoration only when granted; do not treat a restore token as universally valid forever. Select the backend from the session at runtime.
+- **Wayland is supported** through `xdg-desktop-portal` and PipeWire. Select the path from what the session offers at runtime, never from the desktop's name:
+  1. The RemoteDesktop portal, with ScreenCast: capture, input and clipboard in one grant (Plasma, GNOME).
+  2. The ScreenCast portal alone, with the compositor's virtual keyboard, virtual pointer and data-control protocols (Hyprland, Sway): **direct control**.
+  3. The ScreenCast portal alone: capture and recording. Input answers `capability_missing`.
+- **The first desktop use on each machine shows the desktop's permission dialog**; a person must approve it. The state is `permission_required` until then, and the restore token persists the grant. Handle portal permission restoration only when granted; do not treat a restore token as universally valid forever.
+- **Direct control is a person's decision at the device.** No dialog of the desktop's covers it, so it is off until somebody turns it on in the companion's own Settings. No message from Harness can turn it on or ask for it, no protocol field reports a request for it, and the setting stays on the device. It works only while the ScreenCast grant lasts, and turning it off takes effect before the next key or click. A repair keeps it; registering as a new device, or uninstalling, turns it off.
+- **A lock is refused from every source that can report one**: the screen saver interface, logind's `LockedHint`, Hyprland's lock signal, and a known lock program running. When none answers, the state is unknown and said to be unknown. It is never reported as unlocked. Only the desktop's own lock screen (Plasma, GNOME) settles it with "unlocked": elsewhere another program such as hypridle can answer the screen saver interface without knowing every lock. The state is asked before every key, click and scroll, not once per text.
+- **Text that a desktop cannot type is refused, not lost.** GNOME types only what its current layout has, so the error names the character and points to paste.
 - Chrome on Dev-01 reads its roots from enterprise policy or the user's NSS database. Milestone 0 selects the mechanism that needs no manual step on Chrome 156, preferring the machine-wide `CACertificates` policy, which the trust step and helper can maintain.
 - Preserve existing administrator/browser policies and account for package confinement. Detect the actual supported browser trust layout; do not assume one hard-coded NSS location. [R8]
 - Resolve per-user browser stores/profiles in the enrolling user's context, not the elevated step's. Preserve file ownership and permissions.
@@ -1558,7 +1566,7 @@ Remote removal does not uninstall the application or automatically remove browse
 ### 18.3 Uninstall
 
 - Stop the companion and owned work.
-- Remove startup, the menu entry, all version slots, the launcher, and app-owned data. The trust helper belongs to the machine and goes only with `trust-remove`.
+- Remove startup, the menu entry, all version slots, the launcher, the desktop's remembered screen permission, and app-owned data. The trust helper belongs to the machine and goes only with `trust-remove`.
 - Remove the uninstalling user's device identity and app-owned temporary data.
 - Preserve user projects and files created or modified during agent tasks.
 - Attempt remote revocation when possible, but local uninstall must not depend on server availability.

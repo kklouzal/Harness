@@ -222,6 +222,7 @@ internal sealed class NativeWorkerClient : INativeWorkerClient, IDisposable
     internal async Task<HttpResponseMessage> OpenTurnAsync(NativeCall call, byte[] start, CancellationToken cancellationToken)
     {
         using var message = Message(HttpMethod.Post, "v1/turns", call, JsonBytes(start));
+        message.Headers.Add(NativeBridgeLimits.StepsHeader, "1");
         var response = await _client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         try
         {
@@ -617,7 +618,8 @@ internal sealed class NativeTurnPump
     {
         var wire = frame.Call ?? throw Violation("A tool frame named no call.");
         // A tool frame's call is outside the stream bound and held until answered, so only the call and its preceding output may ride one.
-        if (frame with { Call = null, Output = null } != new NativeFrame(frame.Seq, NativeFrameTypes.Tool))
+        if (frame with { Call = null, Output = null, Step = null } != new NativeFrame(frame.Seq, NativeFrameTypes.Tool)
+            || frame.Step?.Length > HarnessProviderLimits.MaxToolCallIdLength)
             throw Violation("A native worker's tool frame carried fields a tool frame has no use for.");
         var seq = frame.Seq;
         var call = wire.ToCall();
@@ -640,7 +642,7 @@ internal sealed class NativeTurnPump
         }
         Dispatch(seq, async token =>
         {
-            var result = await _request.OrderedToolCallback!(new(call, preceding), token);
+            var result = await _request.OrderedToolCallback!(new(call, preceding, frame.Step), token);
             if (result is null) throw new InvalidOperationException("Provider tool callback returned no result.");
             // Neither native adapter accepts these. Failing here is what they would do on their side.
             if (result.Audio is not null) throw new ProviderProtocolException($"{_provider.Type} tool output does not support raw audio input.");

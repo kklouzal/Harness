@@ -191,11 +191,12 @@ internal sealed record ToolExecutionResponse(
     UserQuestion? Question,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? StdoutBytes = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? StderrBytes = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Rewound = false)
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Rewound = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] MovedCommandResponse? Background = null)
 {
-    /// <summary>Columns 0-19 as selected by the tool readers and column 20 the rewound flag; with
-    /// omitted output, columns 13-14 are NULL (stdout/stderr are NOT NULL in storage) and 21-22
-    /// hold their octet lengths.</summary>
+    /// <summary>Columns 0-19 as selected by the tool readers, column 20 the rewound flag and column 21
+    /// <see cref="MovedCommandResponse"/>; with omitted output, columns 13-14 are NULL (stdout/stderr are
+    /// NOT NULL in storage) and 22-23 hold their octet lengths.</summary>
     internal static ToolExecutionResponse Read(DbDataReader reader)
     {
         var executionId = reader.GetGuid(0);
@@ -229,10 +230,30 @@ internal sealed record ToolExecutionResponse(
                 providerToolName,
                 status,
                 reader.IsDBNull(10) ? null : reader.GetString(10)),
-            outputOmitted ? reader.GetInt32(21) : null,
             outputOmitted ? reader.GetInt32(22) : null,
-            reader.GetBoolean(20));
+            outputOmitted ? reader.GetInt32(23) : null,
+            reader.GetBoolean(20),
+            reader.IsDBNull(21) ? null : MovedCommandResponse.Read(reader.GetString(21)));
     }
+}
+
+/// <summary>How a command stands that moved to the background while its call ran (ForegroundCommands). The call's own row
+/// keeps the receipt its model was given.</summary>
+internal sealed record MovedCommandResponse(string Status, int? ExitCode, DateTime? CompletedAt)
+{
+    /// <summary>Column 21 of the tool readers: the job of that command, whose ID is the call's.</summary>
+    internal static string Sql(string alias) => $"""
+        , (SELECT jsonb_build_object('Status', moved_job.status, 'ExitCode', moved_job.exit_code, 'CompletedAt', moved_job.completed_at)::text
+            FROM exec_jobs moved_job WHERE moved_job.id = {alias}.id AND moved_job.moved)
+        """;
+
+    internal static MovedCommandResponse Read(string json)
+    {
+        var job = JsonSerializer.Deserialize<Row>(json)!;
+        return new(job.Status, job.ExitCode, job.CompletedAt?.UtcDateTime);
+    }
+
+    private sealed record Row(string Status, int? ExitCode, DateTimeOffset? CompletedAt);
 }
 
 /// <summary>
@@ -263,7 +284,7 @@ internal static class ToolOutputColumns
         ? $"octet_length({alias}.stdout)+octet_length({alias}.stderr)"
         : $"CASE WHEN {Omitted(alias, transactionTime)} THEN 0 ELSE octet_length({alias}.stdout)+octet_length({alias}.stderr) END";
 
-    /// <summary>Columns 21-22 (UTF-8 sizes of stdout, stderr; octet_length reads the stored length).</summary>
+    /// <summary>Columns 22-23 (UTF-8 sizes of stdout, stderr; octet_length reads the stored length).</summary>
     internal static string Sizes(string alias, bool include) =>
         include ? "" : $", octet_length({alias}.stdout), octet_length({alias}.stderr)";
 }

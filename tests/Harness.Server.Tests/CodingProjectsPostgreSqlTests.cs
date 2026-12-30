@@ -319,7 +319,7 @@ public sealed class CodingProjectsPostgreSqlTests
                 ExecRootDescriptor.Project(harness.Owner.Id, agent, project), "ls-tree", "-r", "--name-only", "refs/heads/main")).Split('\n'));
 
             // The conversation keeps its ID and turns, and is the project's; the agent's other chat is untouched.
-            var listed = (await GetJsonAsync(harness, $"/api/agents/{agent}/conversations")).EnumerateArray()
+            var listed = (await GetJsonAsync(harness, $"/api/conversations?ids={chat},{other}")).GetProperty("conversations").EnumerateArray()
                 .ToDictionary(item => item.GetProperty("id").GetGuid(), item => item.GetProperty("projectId"));
             Assert.Equal(project, listed[chat].GetGuid());
             Assert.Equal(JsonValueKind.Null, listed[other].ValueKind);
@@ -2033,7 +2033,7 @@ public sealed class CodingProjectsPostgreSqlTests
         }
 
         [PostgreSqlFact]
-        public async Task AgentConversationListsAndConversationWritesNameTheCodingProject()
+        public async Task ConversationListsAndConversationWritesNameTheCodingProject()
         {
             SkipWithoutGit();
             await using var harness = await StartAsync("coding-kind");
@@ -2045,10 +2045,19 @@ public sealed class CodingProjectsPostgreSqlTests
             var ordinaryId = ordinary.GetProperty("id").GetGuid();
             Assert.Equal(JsonValueKind.Null, ordinary.GetProperty("projectId").ValueKind);
 
-            // The agent's list keeps both kinds; the web splits them between Conversation and Coding mode by projectId.
-            var rows = (await GetJsonAsync(harness, $"/api/agents/{agent}/conversations")).EnumerateArray().ToArray();
+            // The chat list leaves a coding conversation to its project; a read by ID returns both kinds, and the web opens
+            // each in the mode its projectId says.
+            var chats = await GetJsonAsync(harness, "/api/conversations");
+            Assert.Equal(ordinaryId, Assert.Single(chats.GetProperty("conversations").EnumerateArray()).GetProperty("id").GetGuid());
+            var rows = (await GetJsonAsync(harness, $"/api/conversations?ids={coding},{ordinaryId}")).GetProperty("conversations").EnumerateArray().ToArray();
             Assert.Equal(2, rows.Length);
-            Assert.Equal(project, Assert.Single(rows, row => row.GetProperty("id").GetGuid() == coding).GetProperty("projectId").GetGuid());
+            var codingRow = Assert.Single(rows, row => row.GetProperty("id").GetGuid() == coding);
+            Assert.Equal(project, codingRow.GetProperty("projectId").GetGuid());
+            // The project list counts it and carries its last activity, which orders the web's project section.
+            var summary = Assert.Single((await GetJsonAsync(harness, "/api/projects")).EnumerateArray());
+            Assert.Equal(1, summary.GetProperty("conversationCount").GetInt32());
+            Assert.Equal(codingRow.GetProperty("lastActivityAt").GetDateTimeOffset(), summary.GetProperty("lastActivityAt").GetDateTimeOffset());
+            Assert.Equal(JsonValueKind.Null, (await GetJsonAsync(harness, $"/api/projects/{project}")).GetProperty("conversationCount").ValueKind);
             Assert.Equal(JsonValueKind.Null, Assert.Single(rows, row => row.GetProperty("id").GetGuid() == ordinaryId)
                 .GetProperty("projectId").ValueKind);
 

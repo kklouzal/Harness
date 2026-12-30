@@ -4,7 +4,7 @@ use crate::artifacts::{ArtifactKind, ArtifactStore, Reservation};
 use crate::cancel::CancelToken;
 use crate::failure::{CallError, codes, invalid};
 use crate::registration::{format_time, now_rfc3339};
-use harness_companion_desktop::{Button, CaptureRegion, DesktopBackend, DesktopError, Input, Readiness, RecordingOutcome, RecordingRequest, RecordingSession, ScrollUnit};
+use harness_companion_desktop::{Button, CaptureRegion, DesktopBackend, DesktopError, Input, InputAccess, Readiness, RecordingOutcome, RecordingRequest, RecordingSession, ScrollUnit};
 use harness_companion_protocol::{
     Action, CANCEL_GRACE_SECONDS, CLICK_COUNT_MAX, CaptureParams, CaptureResult, DESKTOP_BATCH_ACTIONS, DESKTOP_LEASE_SECONDS, DESKTOP_TEXT_BYTES, SCROLL_PIXELS_MAX, SCROLL_TICKS_MAX, DRAG_DURATION_MS_MAX, DRAG_POINTS_MAX, DescribeResult,
     DesktopLostFrame, DesktopReadiness, Display, ErrorBody, HOLD_MS_MAX, Origin, PerformParams, PerformResult, RECORDING_BYTES_MAX, RECORDING_FPS_MAX, RECORDING_HEIGHT_MAX, RECORDING_SECONDS_MAX,
@@ -388,7 +388,7 @@ struct Inner {
     recording: Option<ActiveRecording>,
     concluding: Vec<Concluding>,
     finished: VecDeque<RecordingResult>,
-    last_ready: Option<bool>,
+    last_reported: Option<(bool, Option<String>)>,
 }
 
 type LostSink = Arc<dyn Fn(DesktopLostFrame) + Send + Sync>;
@@ -461,8 +461,24 @@ impl DesktopManager {
         }
     }
 
+    /// The direct control switch, or `None` on a desktop that has no use for it. Read on every tick of the tray.
+    pub fn direct_control(&self) -> Option<bool> {
+        match self.backend.as_ref()?.input_access() {
+            InputAccess::Direct { on } => Some(on),
+            InputAccess::Full | InputAccess::None => None,
+        }
+    }
+
+    pub fn set_direct_control(&self, on: bool) {
+        if let Some(backend) = &self.backend {
+            backend.set_direct_control(on);
+        }
+    }
+
     pub fn describe(&self) -> Result<DescribeResult, CallError> {
         let backend = self.backend()?;
+        let takes_input = matches!(backend.input_access(), InputAccess::Full | InputAccess::Direct { on: true });
+        let methods = |names: &[&str]| -> Vec<String> { names.iter().filter(|_| takes_input).map(|name| (*name).to_string()).collect() };
         let readiness = backend.readiness();
         let layout = if readiness.ready { backend.layout().ok() } else { None };
         let (displays, generation) = match layout {
@@ -482,9 +498,9 @@ impl DesktopManager {
             ready: readiness.ready,
             backend: Some(readiness.backend.to_string()),
             reason: readiness.reason,
-            buttons: vec!["left".into(), "right".into(), "middle".into()],
-            scroll_units: backend.scroll_units().iter().map(|u| scroll_unit_name(*u).to_string()).collect(),
-            text_methods: vec!["auto".into(), "type".into(), "paste".into()],
+            buttons: methods(&["left", "right", "middle"]),
+            scroll_units: methods(&backend.scroll_units().iter().map(|unit| scroll_unit_name(*unit)).collect::<Vec<_>>()),
+            text_methods: methods(&["auto", "type", "paste"]),
         })
     }
 
@@ -494,11 +510,9 @@ impl DesktopManager {
             return None;
         }
         let code = readiness.code.unwrap_or(codes::NO_INTERACTIVE_DESKTOP);
-        if code == codes::PERMISSION_REQUIRED {
-            // The first desktop use is what shows the dialog (spec 11.3), and this is that use. Reading the
-            // layout asks, within the backend's cooldown after a refusal; the call still reports the wait.
-            let _ = backend.layout();
-        }
+        // The first desktop use is what shows the dialog (spec 11.3), and this is that use. Reading the layout asks,
+        // within the backend's cooldown after a refusal or a portal that failed; the call still reports the wait.
+        let _ = backend.layout();
         Some(CallError::new(code, readiness.reason.unwrap_or_else(|| "The desktop is not available.".into())))
     }
 
@@ -963,8 +977,10 @@ impl DesktopManager {
         let readiness = backend.readiness();
         *self.known.lock().expect("readiness lock") = Some(readiness.clone());
         let mut inner = self.inner.lock().expect("desktop lock");
-        let changed = inner.last_ready != Some(readiness.ready);
-        inner.last_ready = Some(readiness.ready);
+        // A desktop that stays ready can still change what it takes, such as input.
+        let report = (readiness.ready, readiness.reason.clone().filter(|_| readiness.ready));
+        let changed = inner.last_reported.as_ref() != Some(&report);
+        inner.last_reported = Some(report);
         drop(inner);
         if !readiness.ready {
             self.end_ownership(readiness.reason.as_deref().unwrap_or("The desktop became unavailable."), true);
@@ -1183,16 +1199,16 @@ mod tests {
         FrameMap { frame_id: "f".into(), display_id: "d".into(), generation: 1, origin_x: origin.0, origin_y: origin.1, source_width, source_height, width, height }
     }
 
-    /// A backend waiting for a person's permission, as Wayland is before its first grant.
-    struct AwaitingPermission(std::sync::atomic::AtomicUsize);
+    /// A backend waiting for a person's permission, as Wayland is before its first grant, or for its portal to work.
+    struct AwaitingPermission(std::sync::atomic::AtomicUsize, &'static str);
 
     impl DesktopBackend for AwaitingPermission {
         fn readiness(&self) -> harness_companion_desktop::Readiness {
-            harness_companion_desktop::Readiness { ready: false, backend: "test", reason: Some("waiting".into()), code: Some(codes::PERMISSION_REQUIRED) }
+            harness_companion_desktop::Readiness { ready: false, backend: "test", reason: Some("waiting".into()), code: Some(self.1) }
         }
         fn layout(&self) -> Result<harness_companion_desktop::Layout, harness_companion_desktop::DesktopError> {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Err(harness_companion_desktop::DesktopError::Failed { code: codes::PERMISSION_REQUIRED, message: "waiting".into() })
+            Err(harness_companion_desktop::DesktopError::Failed { code: self.1, message: "waiting".into() })
         }
         fn capture(&self, _region: &harness_companion_desktop::CaptureRegion) -> Result<harness_companion_desktop::RawFrame, harness_companion_desktop::DesktopError> {
             unreachable!("nothing is captured before permission")
@@ -1216,19 +1232,22 @@ mod tests {
 
     #[test]
     fn a79_the_first_desktop_use_asks_for_permission() {
-        let dir = std::env::temp_dir().join(format!("harness-desktop-{}", uuid::Uuid::new_v4()));
-        let backend = Arc::new(AwaitingPermission(std::sync::atomic::AtomicUsize::new(0)));
-        let manager = DesktopManager::new(Ok(backend.clone()), ArtifactStore::open(&dir).unwrap(), Arc::new(|_| {}));
-        let refused = manager.acquire(Binding { session_id: "s", run_id: Some("r") }, None, &CancelToken::default()).expect_err("no desktop until permission");
-        assert_eq!(refused.code, codes::PERMISSION_REQUIRED);
-        assert_eq!(backend.0.load(std::sync::atomic::Ordering::SeqCst), 1, "reading the layout is what raises the dialog");
-        let _ = std::fs::remove_dir_all(&dir);
+        // Also after the portal itself failed, or one failure would last until the next sign-in.
+        for code in [codes::PERMISSION_REQUIRED, codes::NO_INTERACTIVE_DESKTOP] {
+            let dir = std::env::temp_dir().join(format!("harness-desktop-{}", uuid::Uuid::new_v4()));
+            let backend = Arc::new(AwaitingPermission(std::sync::atomic::AtomicUsize::new(0), code));
+            let manager = DesktopManager::new(Ok(backend.clone()), ArtifactStore::open(&dir).unwrap(), Arc::new(|_| {}));
+            let refused = manager.acquire(Binding { session_id: "s", run_id: Some("r") }, None, &CancelToken::default()).expect_err("no desktop until permission");
+            assert_eq!(refused.code, code);
+            assert_eq!(backend.0.load(std::sync::atomic::Ordering::SeqCst), 1, "reading the layout is what raises the dialog");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
     fn a_recording_stopped_as_it_ends_answers_with_how_it_ended() {
         let dir = std::env::temp_dir().join(format!("harness-desktop-{}", uuid::Uuid::new_v4()));
-        let backend = Arc::new(AwaitingPermission(std::sync::atomic::AtomicUsize::new(0)));
+        let backend = Arc::new(AwaitingPermission(std::sync::atomic::AtomicUsize::new(0), codes::PERMISSION_REQUIRED));
         let manager = DesktopManager::new(Ok(backend), ArtifactStore::open(&dir).unwrap(), Arc::new(|_| {}));
         // As `poll_recording` leaves it while the finished file is stored off the lock.
         manager.inner.lock().unwrap().concluding.push(Concluding { id: "r".into(), stopping: false });

@@ -439,6 +439,8 @@ internal sealed record RunResumeState
     // The empty-reasoning reseed in progress, so the resumed call is the identical request.
     [JsonPropertyName("retrySeed")] public int? RetrySeed { get; init; }
     [JsonPropertyName("usage")] public RunResumeUsage Usage { get; init; } = new();
+    // No request of the run was sent yet, so its input still takes the events it was queued with.
+    [JsonPropertyName("inputOpen")] public bool? InputOpen { get; init; }
     // Output the interrupted call streamed before its disconnect: shown while paused, continued or replaced on resume.
     [JsonPropertyName("partial")] public RunResumePartial? Partial { get; init; }
     // Set by the tracker when the run cannot resume (provider disabled, removed or changed): the worker ends it with this.

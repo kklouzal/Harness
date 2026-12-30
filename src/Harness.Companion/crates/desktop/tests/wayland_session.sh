@@ -18,6 +18,8 @@ export WAYLAND_DISPLAY=wl-test HARNESS_TEST_WAYLAND=1 HARNESS_TEST_LOGS="$base/l
 mkdir -p "$HARNESS_TEST_LOGS"
 dbus-run-session -- bash -c '
   logs=$HARNESS_TEST_LOGS
+  # Where Ubuntu and Arch install the same program.
+  installed() { for path; do [ -x "$path" ] && echo "$path" && return; done; echo "none of $* is installed" >&2; }
   # Without this the compositor refuses the screencast and fake-input interfaces to the portal, because
   # a fresh HOME has no service cache that names them.
   KWIN_WAYLAND_NO_PERMISSION_CHECKS=1 kwin_wayland --virtual --no-lockscreen --no-global-shortcuts --socket wl-test --width ${HARNESS_TEST_KWIN_WIDTH:-1280} --height ${HARNESS_TEST_KWIN_HEIGHT:-720} ${HARNESS_TEST_KWIN_ARGS:-} >"$logs/kwin.log" 2>&1 &
@@ -26,10 +28,10 @@ dbus-run-session -- bash -c '
   pipewire >"$logs/pipewire.log" 2>&1 &
   pw=$!
   sleep 0.5
-  /usr/lib/x86_64-linux-gnu/libexec/xdg-desktop-portal-kde >"$logs/xdp-kde.log" 2>&1 &
+  "$(installed /usr/lib/x86_64-linux-gnu/libexec/xdg-desktop-portal-kde /usr/lib/xdg-desktop-portal-kde)" >"$logs/xdp-kde.log" 2>&1 &
   kde=$!
   sleep 0.5
-  /usr/libexec/xdg-desktop-portal -r >"$logs/xdp.log" 2>&1 &
+  "$(installed /usr/libexec/xdg-desktop-portal /usr/lib/xdg-desktop-portal)" -r >"$logs/xdp.log" 2>&1 &
   xdp=$!
   sleep 1
   "$@"

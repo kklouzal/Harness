@@ -25,6 +25,10 @@ internal sealed class ExecJobWorker(
     private DateTime nextEvidencePoll;
     private readonly OwnerRotation _claimRotation = new();
     private readonly OwnerRotation _evidenceRotation = new();
+    // Commands moved here while they ran (TryAdopt). The list is also the lock of both.
+    private readonly List<Task> _adopted = [];
+    private CancellationToken? _jobsLifetime;
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var active = new HashSet<Task>();
@@ -38,9 +42,11 @@ internal sealed class ExecJobWorker(
             serverRecoveryReadiness?.MarkJobsRecovered();
             if (serverRecoveryReadiness is not null)
                 await serverRecoveryReadiness.WaitAsync(stoppingToken);
+            lock (_adopted) _jobsLifetime = jobsLifetime.Token;
             while (!stoppingToken.IsCancellationRequested)
             {
                 await ObserveRuntimeAsync(stoppingToken);
+                TakeAdopted(active, task => task.IsCompleted);
                 foreach (var completed in active.Where(task => task.IsCompleted).ToArray())
                 {
                     // Persistence failures cannot silently discard a durable lease.
@@ -88,7 +94,20 @@ internal sealed class ExecJobWorker(
             // A polling or claim failure must stop owned jobs before this service
             // can finish faulting; the host token is not cancelled until it sees that fault.
             // Join every owned job even when a cancellation callback faults.
+            lock (_adopted) _jobsLifetime = null;
+            TakeAdopted(active, _ => true);
             await OwnedTaskSettlement.CancelAndJoinAsync(jobsLifetime, active, operationFailure);
+        }
+    }
+
+    // Until they end, adopted jobs stay out of the active ones: they occupy a slot in the database's count, but do not keep
+    // this worker from claiming the next job of a free lane.
+    private void TakeAdopted(HashSet<Task> active, Func<Task, bool> selected)
+    {
+        lock (_adopted)
+        {
+            foreach (var task in _adopted.ToArray())
+                if (selected(task) && _adopted.Remove(task)) active.Add(task);
         }
     }
 
@@ -272,59 +291,90 @@ internal sealed class ExecJobWorker(
     {
         using var jobCancellation = cancellationCoordinator.Register(claim.Id, hostToken);
         var jobToken = jobCancellation.Token;
-        var stdoutRelative = ExecJobStore.JobOutputPath(claim.ConversationId, claim.Id, "stdout.log");
-        var stderrRelative = ExecJobStore.JobOutputPath(claim.ConversationId, claim.Id, "stderr.log");
-        string? workspace = null;
-        long stdoutBytes = 0;
-        long stderrBytes = 0;
-        var outputMeasured = false;
-        var dispatched = false;
-        var processSettled = false;
-        ExecFileFence? fence = null;
-        OwnerRuntimeLease? lease = null;
-        string status;
-        int? exitCode = null;
-        string? error = null;
-        TimeSpan appliedTimeout = default;
-        var timeoutWasApplied = false;
-        try
+        await SettleAsync(claim, new(), async dispatch =>
         {
             if (claim.VoiceOriginRunId is { } voiceOrigin &&
                 !await VoiceAuthorityCurrentAsync(claim.OwnerId, voiceOrigin, jobToken))
                 throw new ExecJobDispatchRevokedException();
             int? timeoutSeconds = timeoutOverride is null ? claim.TimeoutSeconds : null;
             var unlimited = timeoutOverride is null && timeoutSeconds == -1;
-            appliedTimeout = timeoutOverride ?? (unlimited ? default : TimeSpan.FromSeconds(timeoutSeconds!.Value));
-            timeoutWasApplied = !unlimited;
+            var appliedTimeout = timeoutOverride ?? (unlimited ? default : TimeSpan.FromSeconds(timeoutSeconds!.Value));
             // The job's root is resolved when it starts, so a coding job runs in
             // its conversation's worktree under the current mode's policy.
             var root = executionRoots.Prepare(
                 await executionRoots.ResolveAsync(claim.OwnerId, claim.AgentId, claim.ConversationId, jobToken));
-            workspace = root.ServerPath;
-            _ = ExecJobStore.EnsureJobDirectory(workspace, claim.ConversationId, claim.Id);
+            dispatch.Workspace = root.ServerPath;
+            _ = ExecJobStore.EnsureJobDirectory(root.ServerPath, claim.ConversationId, claim.Id);
             // This job's own admission: it pins the Pod until the job settles, and may start it.
-            lease = await owners.AcquireAsync(claim.OwnerId, OwnerRuntimePurpose.Job, jobToken);
-            fence = lease.Runtime.FileExecutionFence
+            dispatch.Lease = await owners.AcquireAsync(claim.OwnerId, OwnerRuntimePurpose.Job, jobToken);
+            var fence = dispatch.Lease.Runtime.FileExecutionFence
                 ?? throw new InvalidOperationException("Background execution has no confirmed runtime generation; command was not dispatched.");
-            if (!await PersistOutputPathsAsync(claim, stdoutRelative, stderrRelative, fence, lease.Generation, jobToken))
+            if (!await PersistOutputPathsAsync(claim, claim.StdoutPath, claim.StderrPath, fence, dispatch.Lease.Generation, jobToken))
                 throw new ExecJobDispatchRevokedException();
-            dispatched = true;
-            var result = await lease.Runtime.ExecuteBackgroundAsync(
+            dispatch.Fence = fence;
+            return await dispatch.Lease.Runtime.ExecuteBackgroundAsync(
                 root.Descriptor,
                 claim.Id, fence,
                 ExecTool.WithConversationBrowserSession(
                     claim.Command, claim.ConversationId),
-                stdoutRelative,
-                stderrRelative,
-                timeoutWasApplied ? appliedTimeout : null,
+                claim.StdoutPath,
+                claim.StderrPath,
+                unlimited ? null : appliedTimeout,
                 jobToken);
+        }, jobToken, hostToken);
+    }
+
+    /// <summary>
+    /// Runs work that turns a run's foreground command into a job, and then the job, as one of this worker's own: its token ends
+    /// with the worker, which waits for it. False once the worker is stopping or before it has started.
+    /// </summary>
+    internal bool TryAdopt(Func<CancellationToken, Task> job)
+    {
+        lock (_adopted)
+        {
+            if (_jobsLifetime is not { } lifetime) return false;
+            _adopted.Add(Task.Run(() => job(lifetime), CancellationToken.None));
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// A command already running in the foreground, whose job row and receipt are committed: records its end like any job's.
+    /// Takes over the lease and the cancellation registration of <paramref name="claim"/>.
+    /// </summary>
+    internal Task FollowMovedAsync(JobClaim claim, Dispatch dispatch, Task<ExecTool.ExecResult> execution, CancellationToken jobToken,
+        CancellationToken hostToken) =>
+        SettleAsync(claim, dispatch, async _ =>
+        {
+            var result = await execution;
+            return new(result.Status, result.ExitCode, result.Error ?? result.StdoutSpillError ?? result.StderrSpillError,
+                result.StdoutByteCount, result.StderrByteCount, result.ProcessSettlementConfirmed, result.Fence, result.ExecutionId,
+                // An exit code comes only after both streams ended.
+                result is { ExitCode: not null, StdoutSpillError: null, StderrSpillError: null });
+        }, jobToken, hostToken);
+
+    // From the dispatch to the recorded end. Whatever happens on the way, the row gets one final state, and its slot is
+    // released only with proof that the processes are gone.
+    private async Task SettleAsync(JobClaim claim, Dispatch dispatch, Func<Dispatch, Task<ExecFileResult>> execute,
+        CancellationToken jobToken, CancellationToken hostToken)
+    {
+        long stdoutBytes = 0;
+        long stderrBytes = 0;
+        var outputMeasured = false;
+        var processSettled = false;
+        string status;
+        int? exitCode = null;
+        string? error = null;
+        try
+        {
+            var result = await execute(dispatch);
             status = result.Status;
             exitCode = result.ExitCode;
             error = result.Error;
             stdoutBytes = result.StdoutBytes;
             stderrBytes = result.StderrBytes;
             outputMeasured = result.OutputDrainConfirmed;
-            if (result.Fence != fence || result.ExecutionId != claim.Id)
+            if (result.Fence != dispatch.Fence || result.ExecutionId != claim.Id)
                 throw new InvalidOperationException("Background result does not match its execution fence; settlement remains unconfirmed.");
             processSettled = result.ProcessSettlementConfirmed;
         }
@@ -341,8 +391,8 @@ internal sealed class ExecJobWorker(
         {
             status = "cancelled"; error = "Background command was cancelled.";
         }
-        catch (Exception exception) when (dispatched && exception is HttpRequestException or IOException
-            or OperationCanceledException or ObjectDisposedException)
+        catch (Exception exception) when (dispatch.Fence is not null && exception is HttpRequestException or IOException
+            or OperationCanceledException or ObjectDisposedException or ForegroundSettlementException)
         {
             // The connection broke, or this server dropped it because the environment is ending.
             status = "interrupted";
@@ -356,14 +406,14 @@ internal sealed class ExecJobWorker(
             status = "execution_failed"; error = Bound(exception.Message, 1000);
         }
 
-        if (!dispatched) processSettled = true; // No native request could create a child.
+        if (dispatch.Fence is not { } dispatched) processSettled = true; // No native request could create a child.
         else if (!processSettled)
         {
             using var cleanupDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(25));
             try
             {
-                var proof = await lease!.Runtime.CancelFileExecutionAsync(fence!, claim.Id, cleanupDeadline.Token);
-                processSettled = proof.SettlementConfirmed && proof.Fence == fence && proof.ExecutionId == claim.Id;
+                var proof = await dispatch.Lease!.Runtime.CancelFileExecutionAsync(dispatched, claim.Id, cleanupDeadline.Token);
+                processSettled = proof.SettlementConfirmed && proof.Fence == dispatched && proof.ExecutionId == claim.Id;
                 if (!processSettled) error = Bound((error ?? "Background command ended.") + " Process settlement is unconfirmed; lease remains held. " + proof.Error, 1000);
                 else if (proof.Error is not null) error = Bound((error ?? "Background command ended.") + " Cleanup warning: " + proof.Error, 1000);
             }
@@ -373,27 +423,29 @@ internal sealed class ExecJobWorker(
             }
         }
 
-        if (!outputMeasured && workspace is not null)
+        var moved = claim.Moved ? new MovedCommandNotice() : null;
+        if ((!outputMeasured || claim.Moved) && dispatch.Workspace is { } workspace)
         {
-            stdoutBytes = ExecJobStore.ReadTail(
-                workspace, claim.ConversationId, claim.Id, stdoutRelative, "stdout.log").Bytes;
-            stderrBytes = ExecJobStore.ReadTail(
-                workspace, claim.ConversationId, claim.Id, stderrRelative, "stderr.log").Bytes;
+            var stdout = ExecJobStore.ReadTail(workspace, claim.ConversationId, claim.Id, claim.StdoutPath, "stdout.log");
+            var stderr = ExecJobStore.ReadTail(workspace, claim.ConversationId, claim.Id, claim.StderrPath, "stderr.log");
+            if (!outputMeasured) (stdoutBytes, stderrBytes) = (stdout.Bytes, stderr.Bytes);
+            if (claim.Moved) moved = new(stdout, stderr);
         }
 
         try
         {
-            await CompleteAsync(claim, status, exitCode, error, stdoutRelative, stderrRelative,
+            await CompleteAsync(claim, status, exitCode, error, claim.StdoutPath, claim.StderrPath,
                 stdoutBytes,
                 stderrBytes,
                 outputMeasured,
                 processSettled,
+                moved,
                 CancellationToken.None);
         }
         finally
         {
             cancellationCoordinator.Complete(claim.Id);
-            if (lease is not null) await lease.DisposeAsync();
+            if (dispatch.Lease is { } lease) await lease.DisposeAsync();
         }
     }
 
@@ -462,7 +514,7 @@ internal sealed class ExecJobWorker(
 
     private async Task CompleteAsync(JobClaim claim, string status, int? exitCode, string? error,
         string stdoutPath, string stderrPath, long stdoutBytes, long stderrBytes, bool outputDrained,
-        bool processSettled, CancellationToken token)
+        bool processSettled, MovedCommandNotice? moved, CancellationToken token)
     {
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, claim.OwnerId, token);
         var connection = ownerDb.Connection;
@@ -506,7 +558,7 @@ internal sealed class ExecJobWorker(
                 connection, transaction, completed.Id, completed.OwnerUserId,
                 completed.ConversationId, completed.Command, completed.Status,
                 completed.CompletedAt, completed.ExitCode, completed.Error,
-                completed.StdoutBytes, completed.StderrBytes, token);
+                completed.StdoutBytes, completed.StderrBytes, token, moved);
         }
         await transaction.CommitAsync(token);
         wakeSignal.SignalCompleted(claim.Id);
@@ -529,7 +581,20 @@ internal sealed class ExecJobWorker(
     private static string Bound(string value, int length) => TextBounds.BoundDiagnostic(value, length);
     internal sealed record JobClaim(
         Guid Id, Guid OwnerId, Guid AgentId, Guid ConversationId, string Command,
-        string TimeoutPolicy, int TimeoutSeconds, Guid? VoiceOriginRunId = null);
+        string TimeoutPolicy, int TimeoutSeconds, Guid? VoiceOriginRunId = null, bool Moved = false)
+    {
+        internal string StdoutPath => ExecJobStore.JobOutputPath(ConversationId, Id, "stdout.log");
+        internal string StderrPath => ExecJobStore.JobOutputPath(ConversationId, Id, "stderr.log");
+    }
+
+    /// <summary>Where a job runs, filled in as it gets there. With a fence, its command may have reached the runtime.</summary>
+    internal sealed class Dispatch
+    {
+        internal string? Workspace { get; set; }
+        internal OwnerRuntimeLease? Lease { get; set; }
+        internal ExecFileFence? Fence { get; set; }
+    }
+
     private sealed class ExecJobDispatchRevokedException : Exception;
     private sealed record CompletedJob(
         Guid Id,

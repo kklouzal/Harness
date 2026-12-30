@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
@@ -105,14 +106,10 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 // Only a multi-user Cloak conversation has chatter, and the conversation list says which.
                 using var none = await client.GetAsync($"/api/conversations/{other.Id}/channel-chatter");
                 Assert.Equal(HttpStatusCode.NotFound, none.StatusCode);
-                async Task<bool> ListedChatter(Guid agentId, Guid conversationId)
-                {
-                    using var list = await client.GetAsync($"/api/agents/{agentId}/conversations");
-                    return JsonDocument.Parse(await list.Content.ReadAsStringAsync()).RootElement.EnumerateArray()
-                        .Single(item => item.GetProperty("id").GetGuid() == conversationId).GetProperty("channelChatter").GetBoolean();
-                }
-                Assert.True(await ListedChatter(conversation.AgentId, conversation.Id));
-                Assert.False(await ListedChatter(other.AgentId, other.Id));
+                var listed = (await client.GetFromJsonAsync<ConversationPage<JsonElement>>("/api/conversations"))!.Conversations
+                    .ToDictionary(item => item.GetProperty("id").GetGuid(), item => item.GetProperty("channelChatter").GetBoolean());
+                Assert.True(listed[conversation.Id]);
+                Assert.False(listed[other.Id]);
 
                 // Pruning the payload removes the visible sender and text while keeping the receipt.
                 await using (var connection = new NpgsqlConnection(connectionString))

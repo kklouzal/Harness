@@ -75,14 +75,14 @@ export function SettingsPanel({ active, bindingsActive, settings }: {
   bindingsActive: boolean
   settings: SettingsController
 }) {
-  const { agents, openChannelConversation, openSettingsSection, providerPlugins, providers, settingsRegistry } = settings
+  const { agents, openConversation, openSettingsSection, providerPlugins, providers, settingsRegistry } = settings
   return (
     <ChannelSettings
       active={bindingsActive || active && settingsRegistry === 'channels' && settings.settingsSection === 'channels'}
       bindingsActive={bindingsActive}
       agents={agents}
       agentListState={settings.agentListState}
-      onOpenConversation={openChannelConversation}
+      onOpenConversation={(_agentId, conversationId) => openConversation(conversationId)}
       onSelectAccount={proceed => { if (!bindingsActive) openSettingsSection('channels', proceed); else proceed() }}
       providerPlugins={providerPlugins}
       providers={providers}
@@ -787,7 +787,7 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
     updateSettingsPercentage, markRuntimeSettingsDraftChanged, settingsDirty, discardRuntimeSettingsDraft,
     settingsDeviceCaptureRetentionDays, setSettingsDeviceCaptureRetentionDays, settingsDeviceCaptureError,
     settingsTaskLedgerEnabled, setSettingsTaskLedgerEnabled, settingsTaskLedgerContinuations, setSettingsTaskLedgerContinuations,
-    settingsTaskLedgerError } = settings
+    settingsTaskLedgerError, settingsGoalFollowUps, setSettingsGoalFollowUps, settingsGoalError } = settings
   return (
     <form aria-busy={settingsLoading} aria-labelledby="runtime-settings-title" className={`${workspaceClasses.surface} ${workspaceClasses.form} settings-form`} noValidate onSubmit={saveRuntimeSettings}>
       <WorkspaceSurfaceHeader description="For every account. Saved values apply to new model calls, summaries, commands and terminals." meta="Instance-wide" title="Runtime settings" titleId="runtime-settings-title" />
@@ -798,7 +798,7 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
       <SettingsShortcuts targets={{
         'runtime-summary': 'Summaries', 'runtime-command': 'Commands and terminals',
         ...(runtimeSettings.deviceCaptureRetentionDays !== undefined && { 'runtime-devices': 'Device captures' }),
-        'runtime-task-ledger': 'Task ledger', 'runtime-cache': 'Prompt cache', 'runtime-actions': 'Save or discard',
+        'runtime-task-ledger': 'Task ledger', 'runtime-goals': 'Goals', 'runtime-cache': 'Prompt cache', 'runtime-actions': 'Save or discard',
         'runtime-skills': 'Dynamic skills', 'subagent-settings-title': 'Subagent limits',
       }} />
       <div onChangeCapture={markRuntimeSettingsDraftChanged} style={{ display: 'contents' }}>
@@ -856,6 +856,13 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
         <input aria-describedby={settingsTaskLedgerError ? 'settings-task-ledger-continuations-help settings-task-ledger-continuations-error' : 'settings-task-ledger-continuations-help'} aria-invalid={Boolean(settingsTaskLedgerError)} id="settings-task-ledger-continuations" min="0" max="20" step="1" type="number" value={settingsTaskLedgerContinuations} onChange={(event) => { setSettingsTaskLedgerContinuations(event.target.value); setSettingsError(null); setSettingsStatus(null) }} />
         {settingsTaskLedgerError && <small className="field-error" id="settings-task-ledger-continuations-error">{settingsTaskLedgerError}</small>}
         <small id="settings-task-ledger-continuations-help">The lead is that main agent. When it stops with parts it could go on with and nobody is working, Harness sends it back to work, at most this many times in a row without progress. This uses tokens without a new message from you. 0 never does it. 0–20. Default: 3.</small>
+      </fieldset>
+      <fieldset className="settings-timeouts">
+        <legend id="runtime-goals">Goals</legend>
+        <label htmlFor="settings-goal-follow-ups">Send the agent on, times for one goal</label>
+        <input aria-describedby={settingsGoalError ? 'settings-goal-follow-ups-help settings-goal-follow-ups-error' : 'settings-goal-follow-ups-help'} aria-invalid={Boolean(settingsGoalError)} id="settings-goal-follow-ups" min="1" max="500" step="1" type="number" value={settingsGoalFollowUps} onChange={(event) => { setSettingsGoalFollowUps(event.target.value); setSettingsError(null); setSettingsStatus(null) }} />
+        {settingsGoalError && <small className="field-error" id="settings-goal-follow-ups-error">{settingsGoalError}</small>}
+        <small id="settings-goal-follow-ups-help">With /goal, Harness sends the agent on when it stops before the goal is met. After this many times the goal pauses, and you can resume it. Each time uses tokens without a new message from you. 1–500. Default: 50.</small>
       </fieldset>
       <fieldset className="settings-timeouts">
         <legend id="runtime-cache">Background prompt-prefix reuse</legend>

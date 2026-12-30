@@ -5,6 +5,7 @@ import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { isConversationState } from '../src/appState.ts'
+import { conversationList } from '../../scripts/conversation-list-fixture.mjs'
 import { installFetchEventStreams, installSessionRoutes } from '../../scripts/session-test-fixture.mjs'
 import { webAppBuild } from '../../scripts/web-build-fixture.mjs'
 
@@ -52,7 +53,7 @@ try {
   const settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600,
     interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000,
     compactionEnableThinking: false,
-    taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
+    taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, goalMaximumFollowUps: 50, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
   const messages = [{ id: 'message-0', conversationId, runId: 'paused-run', runSequence: 0, role: 'user',
     content: 'Question before the outage', createdAt: '2026-11-08T10:00:00Z' }]
   const outageStart = new Date(Date.now() - 135_000).toISOString()
@@ -79,7 +80,8 @@ try {
     if (url.origin !== origin) { errors.push('Unexpected external request'); return route.abort() }
     if (!pathname.startsWith('/api/')) return route.continue()
     if (pathname === '/api/agents') return route.fulfill({ json: [agent] })
-    if (pathname === `/api/agents/${agentId}/conversations`) return route.fulfill({ json: [conversation] })
+    if (pathname === '/api/projects') return route.fulfill({ json: [] })
+    if (pathname === '/api/conversations') return route.fulfill({ json: conversationList(url, [conversation]) })
     if (pathname.endsWith('/history-window')) return route.fulfill({ json: { fromRunId: null } })
     if (pathname === `/api/conversations/${conversationId}/messages`) return route.fulfill({ json: messages })
     if (pathname === `/api/conversations/${conversationId}/runs`) return route.fulfill({ json: fixtureRuns })

@@ -54,7 +54,7 @@ type ChatTranscriptProps = {
   toolOutput: ContentLoader<ToolOutput> | null
   answerQuestion: (executionId: string, content: string) => boolean
   dismissQuestion: ((executionId: string) => Promise<void>) | undefined
-  /** A one-step answer for one question (Coding mode's Switch to Build); memoized by the owner. */
+  /** A one-step answer for one question (a coding conversation's Switch to Build); memoized by the owner. */
   questionAction: QuestionAction | null
   /** The conversation's agent, which labels assistant messages; null shows the role. */
   assistantName: string | null
@@ -208,6 +208,19 @@ function CronHistoryLink({ jobId }: { jobId: string }) {
   )
 }
 
+/** An input Harness wrote with more than this in it (whole subagent reports) shows its start until it is opened. */
+const COLLAPSED_INPUT_CHARACTERS = 4_000
+const INPUT_PREVIEW_CHARACTERS = 1_500
+
+function LongInputBody({ content }: { content: string }) {
+  const [expanded, setExpanded] = useState(false)
+  return <>
+    <MessageBody content={expanded ? content : `${content.slice(0, INPUT_PREVIEW_CHARACTERS)}…`} kind="plain" />
+    <button aria-expanded={expanded} className="secondary-button message-expand" onClick={() => setExpanded((value) => !value)} type="button">
+      {expanded ? 'Show less' : `Show all ${content.length.toLocaleString()} characters`}</button>
+  </>
+}
+
 /**
  * One durable message. SSE snapshots replace message objects with equal
  * decoded copies, so equality is by rendered value rather than identity; an
@@ -248,7 +261,9 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assi
         </span>
         <time dateTime={message.createdAt}>{time}</time>
       </div>
-      <MessageBody content={message.content} kind={message.role === 'assistant' ? 'message' : 'plain'} />
+      {message.role === 'user' && (notice || reports.length > 0) && message.content.length > COLLAPSED_INPUT_CHARACTERS
+        ? <LongInputBody content={message.content} />
+        : <MessageBody content={message.content} kind={message.role === 'assistant' ? 'message' : 'plain'} />}
       {cronJobId && <CronHistoryLink jobId={cronJobId} />}
       {subagentLinks && reports.length > 0 && <SubagentLink label={reports.length === 1 ? 'Open subagent' : 'Open reporting subagents'}
         links={subagentLinks} selector={{ subagentIds: reports }} />}

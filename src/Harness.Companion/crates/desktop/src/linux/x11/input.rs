@@ -394,6 +394,8 @@ impl Input for X11Input {
             let caps_lock = state & u16::from(ModMask::LOCK) != 0;
             let mut next = Instant::now();
             for (character, keysym) in keysyms {
+                // Before each one: a lock in the middle of a text would take the rest into its password field.
+                input.shared.check_unlocked()?;
                 input.tap_character(keysym, caps_lock, character)?;
                 input.sync()?;
                 next += interval;

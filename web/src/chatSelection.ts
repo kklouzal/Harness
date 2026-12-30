@@ -1,114 +1,48 @@
-import { orderConversationsByActivity } from './conversationCreation.ts'
-import type { ChatMode, ChatSelection } from './workspaceNavigation.ts'
+import { conversationActivityTime, orderConversationsByActivity } from './conversationCreation.ts'
 
-// The Chat page's two modes keep separate selections. A conversation belongs to exactly one
-// mode (a coding conversation, which has a project, to Coding; every other to Conversation),
-// the shown conversation always belongs to the shown mode, and switching modes restores the
-// other mode's last selection or that mode's empty state.
+// Chat has one conversation list. What a conversation is decides where it is listed and how it opens: a chat in Chats,
+// a coding conversation (it has a project) under its project, a subagent's inside its parent and a scheduled job's in
+// Cron. The open conversation alone decides whether the page shows the coding controls.
 
-export type ModeConversation = { id: string; projectId: string | null; parentConversationId?: string | null; lastActivityAt?: string | null; createdAt?: string | null }
-
-/** Each mode's last settled selection; null until the mode has shown one. */
-export type ChatModeSelections = Readonly<Record<ChatMode, ChatSelection | null>>
-
-export function conversationMode(conversation: { projectId: string | null }): ChatMode {
-  return conversation.projectId === null ? 'conversation' : 'coding'
+export type ListedConversation = {
+  id: string
+  projectId: string | null
+  parentConversationId?: string | null
+  /** The scheduled job this conversation belongs to; known only from a read by ID. */
+  cronJobId?: string | null
+  lastActivityAt?: string | null
+  createdAt?: string | null
 }
 
-export function otherChatMode(mode: ChatMode): ChatMode {
-  return mode === 'coding' ? 'conversation' : 'coding'
+export function conversationKind(conversation: Pick<ListedConversation, 'projectId' | 'parentConversationId' | 'cronJobId'>): 'chat' | 'coding' | 'subagent' | 'scheduled' {
+  return conversation.parentConversationId ? 'subagent' : conversation.cronJobId ? 'scheduled' : conversation.projectId ? 'coding' : 'chat'
 }
 
-/** The conversation a mode opens without an explicit choice (an agent change, or a restore whose
- * conversation is gone): Chat mode's ordinary conversation that was active last (its newest turn, else its creation:
- * the one the user most likely came back for, and the rail's first), or the first listed when none has a time; none
- * in Coding mode, whose conversations are chosen in their project. */
-export function defaultModeConversationId(conversations: readonly ModeConversation[], mode: ChatMode): string | null {
-  if (mode === 'coding') return null
-  const ordinary = conversations.filter((conversation) => conversationMode(conversation) === 'conversation'
-    && !conversation.parentConversationId)
-  return (orderConversationsByActivity(ordinary)[0])?.id ?? null
+/** Whether a chat lies within the loaded pages, which reach back to `reachesBackTo` (null: every chat is loaded). */
+export const withinLoadedPages = (conversation: ListedConversation, reachesBackTo: number | null): boolean =>
+  reachesBackTo === null || (conversationActivityTime(conversation) ?? Number.NEGATIVE_INFINITY) >= reachesBackTo
+
+/**
+ * The Chats section: every held chat within the loaded pages, newest activity first, and the open chat wherever it is.
+ * An older chat that is held only because it was opened or has a draft is not shown between chats that are not loaded.
+ */
+export function listedChats<T extends ListedConversation>(conversations: readonly T[], reachesBackTo: number | null, openConversationId: string | null): T[] {
+  return orderConversationsByActivity(conversations.filter((conversation) => conversationKind(conversation) === 'chat'
+    && (conversation.id === openConversationId || withinLoadedPages(conversation, reachesBackTo))))
 }
 
-/** A subagent child is shown only inside its parent: navigating to it (a link, notification or restored selection)
- * opens the parent, in the parent's mode, with the child shown. Null when the parent is not listed. */
-export function subagentNavigation<T extends ModeConversation>(conversations: readonly T[], target: T):
+/** A subagent child is shown only inside its parent: navigating to it (a link or a notification) opens the parent with
+ * the child shown. Null when the parent is not held. */
+export function subagentNavigation<T extends ListedConversation>(conversations: readonly T[], target: T):
   { conversation: T; subagentConversationId: string | null } | null {
   if (!target.parentConversationId) return { conversation: target, subagentConversationId: null }
   const parent = conversations.find((conversation) => conversation.id === target.parentConversationId)
   return parent && !parent.parentConversationId ? { conversation: parent, subagentConversationId: target.id } : null
 }
 
-/** Both modes' selections from a restored navigation snapshot (validated when they are shown). */
-export function restoredModeSelections(navigation: {
-  chatMode: ChatMode
-  agentId: string | null
-  conversationId: string | null
-  otherModeSelection: ChatSelection | null
-} | null): ChatModeSelections {
-  const selections: Record<ChatMode, ChatSelection | null> = { conversation: null, coding: null }
-  if (!navigation) return selections
-  selections[navigation.chatMode] = navigation.agentId
-    ? { agentId: navigation.agentId, conversationId: navigation.conversationId } : null
-  selections[otherChatMode(navigation.chatMode)] = navigation.otherModeSelection
-  return selections
-}
-
-/**
- * Records the shown selection as its mode's last selection once it has settled: the agent's
- * conversation list is the reconciled one, and the conversation, if any, is in it and belongs to
- * the mode. Transient states (an agent's list loading, a navigation in flight) are not recorded,
- * so a navigation that carries the UI into the other mode keeps the mode it left as it was.
- * Returns `current` itself when nothing changes.
- */
-export function recordShownSelection(current: ChatModeSelections, shown: {
-  mode: ChatMode
-  agentId: string | null
-  conversationId: string | null
-  reconciledAgentId: string | null
-  conversations: readonly ModeConversation[]
-}): ChatModeSelections {
-  if (!shown.agentId || shown.reconciledAgentId !== shown.agentId) return current
-  if (shown.conversationId !== null) {
-    const conversation = shown.conversations.find((item) => item.id === shown.conversationId)
-    if (!conversation || conversationMode(conversation) !== shown.mode) return current
-  }
-  const previous = current[shown.mode]
-  if (previous?.agentId === shown.agentId && previous.conversationId === shown.conversationId) return current
-  return { ...current, [shown.mode]: { agentId: shown.agentId, conversationId: shown.conversationId } }
-}
-
-type ModeSwitchStep =
-  /** Stay on the current agent and show this conversation of the mode, or its empty state. */
-  | { navigate: false; conversationId: string | null }
-  /** Load the agent's list, then show the conversation if it still exists in the mode (else the empty state). */
-  | { navigate: true; agentId: string; conversationId: string | null }
-
-/** What switching to `mode` shows: its last selection while that agent exists, else the mode's
- * empty state on the current agent. A known conversation must still be listed and of the mode.
- * Coding mode's empty state belongs to no agent (its rail lists every agent's projects), so it
- * never changes the agent; Chat mode's agent is its rail's agent choice. */
-export function modeSwitchStep(saved: ChatSelection | null, mode: ChatMode, current: {
-  agentIds: readonly string[]
-  agentId: string | null
-  reconciledAgentId: string | null
-  conversations: readonly ModeConversation[]
-}): ModeSwitchStep {
-  if (!saved || !current.agentIds.includes(saved.agentId) || (mode === 'coding' && saved.conversationId === null))
-    return { navigate: false, conversationId: null }
-  if (saved.agentId === current.agentId) {
-    if (saved.conversationId === null) return { navigate: false, conversationId: null }
-    if (current.reconciledAgentId === current.agentId) {
-      const conversation = current.conversations.find((item) => item.id === saved.conversationId)
-      return { navigate: false, conversationId: conversation && conversationMode(conversation) === mode ? conversation.id : null }
-    }
-  }
-  return { navigate: true, agentId: saved.agentId, conversationId: saved.conversationId }
-}
-
-/** Whether a resolved navigation target may be shown. A navigation that restores a mode's
- * selection names that mode and accepts only its conversations; any other (a notification,
- * unsent work, a created conversation) carries the UI into the target's own mode. */
-export function acceptsNavigationTarget(conversation: { projectId: string | null }, expectedMode: ChatMode | undefined): boolean {
-  return expectedMode === undefined || conversationMode(conversation) === expectedMode
+/** The chat shown after the open one was deleted: the next in the list, else the one before it. Null when no other is
+ * listed, and for a conversation that is no chat: a coding conversation has no neighbour of its kind. */
+export function chatAfterDelete<T extends { id: string }>(chats: readonly T[], deletedConversationId: string): T | null {
+  const index = chats.findIndex((chat) => chat.id === deletedConversationId)
+  return index < 0 ? null : chats[index + 1] ?? chats[index - 1] ?? null
 }

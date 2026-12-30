@@ -1,6 +1,6 @@
 import type { Agent, Conversation, ExecutionScopes } from './appTypes.ts'
 import { hasServerText, isRecord, isUuid } from './jsonValues.ts'
-import { isAgentGender, isAgentStepLimit } from './agentView.ts'
+import { isAgentBackgroundAfter, isAgentGender, isAgentStepLimit } from './agentView.ts'
 
 // Workspace entity DTOs (FeatureEndpoints AgentResponse/ConversationResponse). Identifiers are server GUIDs; like the other
 // row decoders they are accepted as non-empty strings and always URL-encoded.
@@ -20,11 +20,12 @@ export function decodeAgent(value: unknown): Agent {
   if (!isRecord(value) || !id(value.id) || !id(value.ownerUserId) || !text(value.name)
       || typeof value.systemPrompt !== 'string'
       || !(value.stepLimit === undefined || value.stepLimit === null || isAgentStepLimit(value.stepLimit))
+      || !(value.backgroundAfterSeconds === undefined || value.backgroundAfterSeconds === null || isAgentBackgroundAfter(value.backgroundAfterSeconds))
       || !(value.gender === undefined || value.gender === null || isAgentGender(value.gender)))
     throw new Error('Agent data is invalid.')
   return {
     id: value.id, ownerUserId: value.ownerUserId, name: value.name, systemPrompt: value.systemPrompt,
-    stepLimit: value.stepLimit ?? null, gender: value.gender ?? null,
+    stepLimit: value.stepLimit ?? null, backgroundAfterSeconds: value.backgroundAfterSeconds ?? null, gender: value.gender ?? null,
   }
 }
 
@@ -32,20 +33,21 @@ export function decodeAgents(value: unknown): Agent[] {
   return decodeList(value, decodeAgent, (agent) => agent.id, 'Agent list')
 }
 
-/** A conversation; `agentId`, when given, is the owner the response must name. */
+/** A conversation; `agentId`, when given, is the agent the response must name. */
 export function decodeConversation(value: unknown, agentId?: string): Conversation {
   if (!isRecord(value) || !id(value.id) || !id(value.ownerUserId) || !id(value.agentId)
       || (agentId !== undefined && value.agentId !== agentId) || !text(value.title) || !id(value.providerId)
       || !text(value.providerName) || !text(value.selectedModel)
       || !(value.reasoningEffort === null || text(value.reasoningEffort))
-      // Required: a missing project would file a coding conversation under Chat mode.
+      // Required: a missing project would list a coding conversation among the chats.
       || !(value.projectId === null || id(value.projectId))
       // Required: a missing parent would list a subagent child in the rail. A child never has a project.
       || !(value.parentConversationId === null || id(value.parentConversationId) && value.parentConversationId !== value.id
         && value.projectId === null)
       || ![value.lastActivityAt, value.createdAt].every((time) => time === undefined || time === null
         || typeof time === 'string' && !Number.isNaN(Date.parse(time)))
-      || !(value.channelChatter === undefined || typeof value.channelChatter === 'boolean'))
+      || !(value.channelChatter === undefined || typeof value.channelChatter === 'boolean')
+      || !(value.cronJobId === undefined || value.cronJobId === null || id(value.cronJobId)))
     throw new Error('Conversation data is invalid.')
   return {
     id: value.id, ownerUserId: value.ownerUserId, agentId: value.agentId, title: value.title,
@@ -55,12 +57,17 @@ export function decodeConversation(value: unknown, agentId?: string): Conversati
     ...(typeof value.createdAt === 'string' ? { createdAt: value.createdAt } : {}),
     // Always set, so a merged list row (conversationDirectory.ts) loses a flag the server no longer sends.
     channelChatter: value.channelChatter === true,
+    ...(id(value.cronJobId) ? { cronJobId: value.cronJobId } : {}),
   }
 }
 
-/** One agent's conversation list: every row must belong to that agent. */
-export function decodeConversations(value: unknown, agentId: string): Conversation[] {
-  return decodeList(value, (item) => decodeConversation(item, agentId), (conversation) => conversation.id, 'Conversation list')
+/** An answer of `GET /api/conversations`; `agentId`, when given, is the agent every row must belong to. */
+export function decodeConversationPage(value: unknown, agentId?: string): { conversations: Conversation[]; nextCursor: string | null } {
+  if (!isRecord(value) || !(value.nextCursor === null || id(value.nextCursor))) throw new Error('Conversation list returned an invalid response.')
+  return {
+    conversations: decodeList(value.conversations, (item) => decodeConversation(item, agentId), (conversation) => conversation.id, 'Conversation list'),
+    nextCursor: value.nextCursor,
+  }
 }
 
 /** ExecutionScopeEndpoints selects at most 101 canonical scope selectors. Keep

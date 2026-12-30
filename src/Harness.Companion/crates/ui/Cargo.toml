@@ -12,6 +12,7 @@ rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "0.4", default-features = false, features = ["blocking", "zruntime"] }
+zbus = "6"
 
 [target.'cfg(windows)'.dependencies]
 # A second renderer for where OpenGL 2 is missing: a machine with no GL driver, and perhaps Remote Desktop.
@@ -22,7 +23,6 @@ tray-icon = { version = "0.29", default-features = false }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-zbus = "6"
 x11rb = "0.13"
 harness-companion-desktop = { path = "../desktop" }
 

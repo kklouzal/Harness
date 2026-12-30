@@ -19,6 +19,8 @@ internal sealed class OwnerRuntimeUnavailableException(string code, string messa
 {
     internal string Code { get; } = code;
     internal const string NoRuntime = "execution_unsupported";
+    // A deployment without Execution settings: in practice Docker Compose (deploy/kubernetes/base sets them for every site).
+    internal const string NoRuntimeMessage = "This server has no execution environments, as with Docker Compose. The one-machine installer (k3s) and Kubernetes clusters provide them.";
     internal const string Capacity = "execution_capacity";
     internal const string StartFailed = "execution_start_failed";
     internal const string StorageUnavailable = "execution_storage_unavailable";

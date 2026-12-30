@@ -43,7 +43,8 @@ internal sealed partial class NodeRunSession
                         request.ToolName), action.Summary, decision, cancellationToken)
                     : new DeviceConfirmationService.Outcome("unavailable");
                 if (!outcome.Approved)
-                    return (NodeToolOutcome.Failed(DeviceProtectionReceipts.Refused(target.Label, outcome.Status, decision, Available(book))), route, request);
+                    return (NodeToolOutcome.Failed(DeviceProtectionReceipts.Refused(target.Label, outcome.Status, decision, Available(book),
+                        Service.Confirmations?.Timeout)), route, request);
             }
         }
         // Committed before the input is written: if writing fails without saying whether it arrived, the device may have it.
@@ -223,7 +224,9 @@ internal sealed partial class NodeRunSession
 /// <summary>The "not run" receipt of a call the device protections held back: what needed the user, and what they can approve.</summary>
 internal static class DeviceProtectionReceipts
 {
-    internal static NodeReceipt Refused(string node, string status, DeviceActionDecision decision, IReadOnlyList<string> available)
+    /// <param name="waited">How long the confirmation waited for an answer, for <c>expired</c>.</param>
+    internal static NodeReceipt Refused(string node, string status, DeviceActionDecision decision, IReadOnlyList<string> available,
+        TimeSpan? waited = null)
     {
         var findings = DeviceConfirmationFinding.From(decision);
         var (conversation, folders) = DeviceConfirmationFinding.Scopes(findings, decision.OnceOnly);
@@ -234,7 +237,8 @@ internal static class DeviceProtectionReceipts
         var (code, outcome) = status switch
         {
             "declined" => (NodeErrors.ConfirmationDeclined, "The user declined it, so nothing was run. Do not repeat it unchanged: ask the user, or choose another approach."),
-            "expired" => (NodeErrors.ConfirmationExpired, $"Nobody answered its confirmation in time, so nothing was run. {approve} Ask them when they are present, or choose another approach."),
+            "expired" => (NodeErrors.ConfirmationExpired, $"The user did not answer {(waited is { } time ? $"within {time.TotalSeconds:0} seconds" : "in time")}, so it was treated as declined and nothing was run. "
+                + $"Do not repeat it unchanged. {approve} Ask them when they are present, or choose another approach."),
             "unattended" => (NodeErrors.ConfirmationUnavailable, "Nobody can answer in this run (a scheduled run or a subagent), so nothing was run. Tell the user what needs approval: "
                 + (decision.OnceOnly || shown is null
                     ? "it can run only from a conversation where they approve it."

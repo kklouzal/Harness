@@ -19,7 +19,7 @@ pub(crate) fn state_label(state: TrayState) -> &'static str {
     match state {
         TrayState::Idle => "Idle: connected, no agent work",
         TrayState::Working => "Working: running a command or file operation",
-        TrayState::Controlling => "Controlling: an agent is using the screen and input",
+        TrayState::Controlling => "Controlling: an agent is using the desktop",
         TrayState::Stopped => "Stopped: you stopped the agent",
         TrayState::Disconnected => "Disconnected",
     }
@@ -38,7 +38,7 @@ pub(crate) fn tooltip_text(state: TrayState, detail: &TrayDetail) -> String {
 fn tray_view(host: &dyn UiHost) -> TrayView {
     let detail = host.tray_detail();
     let state = host.tray_state();
-    TrayView { state, tooltip: tooltip_text(state, &detail), agent_stopped: detail.agent_stopped }
+    TrayView { state, tooltip: tooltip_text(state, &detail), agent_stopped: detail.agent_stopped, direct_control: detail.direct_control }
 }
 
 /// Which windows a person has open. `fallback` is the always-visible one for a desktop with no tray.
@@ -111,6 +111,7 @@ impl Shell {
             }
             TrayCommand::StopAgent => self.host.stop_agent(),
             TrayCommand::ResumeAgent => self.host.resume_agent(),
+            TrayCommand::DirectControlOff => self.host.set_direct_control(false),
             TrayCommand::Exit => self.host.exit(),
         }
     }

@@ -86,6 +86,9 @@ pub struct Config {
     pub successor_root_acknowledged: Option<i64>,
     pub agent_stopped: bool,
     pub start_at_sign_in: bool,
+    /// Direct control (spec 11.3), which only a person at this device switches on.
+    #[serde(default)]
+    pub direct_control: bool,
 }
 
 impl Config {

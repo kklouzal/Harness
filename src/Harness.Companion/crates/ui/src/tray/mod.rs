@@ -15,6 +15,8 @@ pub(crate) enum TrayCommand {
     /// opposite of what it said.
     StopAgent,
     ResumeAgent,
+    /// Offered while direct control is on. Turning it on takes the explanation in Settings.
+    DirectControlOff,
     Exit,
 }
 
@@ -24,6 +26,8 @@ pub(crate) struct TrayView {
     pub state: TrayState,
     pub tooltip: String,
     pub agent_stopped: bool,
+    /// Never on Windows, whose desktop takes input as it is.
+    pub direct_control: bool,
 }
 
 pub(crate) trait Tray {
@@ -61,3 +65,6 @@ pub(crate) fn agent_action_label(agent_stopped: bool) -> &'static str {
 pub(crate) fn agent_action(agent_stopped: bool) -> TrayCommand {
     if agent_stopped { TrayCommand::ResumeAgent } else { TrayCommand::StopAgent }
 }
+
+/// The menu text of `TrayCommand::DirectControlOff`.
+pub(crate) const DIRECT_CONTROL_OFF: &str = "Turn Off Direct Control";

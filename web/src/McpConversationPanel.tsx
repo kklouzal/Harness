@@ -11,15 +11,15 @@ const McpSelectionDialog = lazy(() => import('./McpSelectionDialog.tsx').then(mo
 
 
 /**
- * The conversation header's MCP control (Chat and Coding): a summary of the conversation's selected
+ * The conversation header's MCP control: a summary of the conversation's selected
  * MCP tools that opens the selection panel. The selection is read when the conversation is shown, when
  * the panel opens and whenever `refreshKey` changes (after an `/mcp` command); the conversation stream
  * does not carry it. A subagent child shows its parent's selection, read-only.
  */
-export function McpConversationControl({ conversationId, locked, subagent, refreshKey, onSelection, request = api }: {
+export function McpConversationControl({ conversationId, contextTokens, subagent, refreshKey, onSelection, request = api }: {
   conversationId: string
-  /** A run is active or turns are queued: the selection can be read but not changed. */
-  locked: boolean
+  /** The conversation's prompt in tokens, when known: what a tool added during a run makes the agent read again. */
+  contextTokens: number | null
   /** The shown conversation is a subagent child (its parent's selection applies). */
   subagent: boolean
   refreshKey: number
@@ -80,7 +80,7 @@ export function McpConversationControl({ conversationId, locked, subagent, refre
       {attention && !signIn && <span className="visually-hidden">, an enabled server needs attention</span>}
     </button>
     {open && <LazyView label="MCP tools" wrap={content => <Dialog className="mcp-dialog" onClose={() => setOpen(false)} size="large" title="MCP tools">{content}</Dialog>}>
-      <McpSelectionDialog conversationId={conversationId} loaded={current} locked={locked} onAdopt={next => {
+      <McpSelectionDialog conversationId={conversationId} loaded={current} contextTokens={contextTokens} onAdopt={next => {
         // A saved selection supersedes any read still in flight.
         generation.current += 1
         setLoaded({ conversationId, selection: next, loading: false, error: null })

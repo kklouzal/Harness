@@ -15,7 +15,8 @@ internal sealed record RuntimeSettings(
     bool SkillLearningPromptCaching = true,
     int DeviceCaptureRetentionDays = RuntimeSettingsDefaults.DefaultDeviceCaptureRetentionDays,
     bool TaskLedgerEnabled = true,
-    int TaskLedgerMaximumContinuations = TaskLedgerStore.DefaultMaximumContinuations);
+    int TaskLedgerMaximumContinuations = TaskLedgerStore.DefaultMaximumContinuations,
+    int GoalMaximumFollowUps = ConversationGoals.DefaultMaximumFollowUps);
 
 internal enum HarnessBackgroundPromptWorkload
 {
@@ -114,6 +115,9 @@ internal sealed record RuntimeSettingsDefaults(
     internal static bool IsValidTaskLedgerMaximumContinuations(int value) =>
         value is >= 0 and <= TaskLedgerStore.HighestMaximumContinuations;
 
+    internal static bool IsValidGoalMaximumFollowUps(int value) =>
+        value is >= 1 and <= ConversationGoals.HighestMaximumFollowUps;
+
     internal static bool IsValidInteractiveSessionLimit(int value) =>
         value is >= MinimumInteractiveSessionLimit and <= MaximumInteractiveSessionLimit;
 
@@ -159,7 +163,8 @@ internal interface IRuntimeSettingsStore : IRuntimeSettingsAccessor
         bool? skillLearningPromptCaching = null,
         int? deviceCaptureRetentionDays = null,
         bool? taskLedgerEnabled = null,
-        int? taskLedgerMaximumContinuations = null);
+        int? taskLedgerMaximumContinuations = null,
+        int? goalMaximumFollowUps = null);
 }
 
 internal sealed class RuntimeSettingsStore(IConfiguration configuration) : IRuntimeSettingsStore
@@ -177,7 +182,7 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration) : IRunt
                    recent_summary_target_characters, revision,
                    compaction_enable_thinking, compaction_prompt_caching,
                    memory_prompt_caching, skill_learning_prompt_caching, device_capture_retention_days,
-                   task_ledger_enabled, task_ledger_maximum_continuations
+                   task_ledger_enabled, task_ledger_maximum_continuations, goal_maximum_follow_ups
             FROM runtime_settings
             WHERE singleton = TRUE;
             """;
@@ -207,12 +212,15 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration) : IRunt
         bool? skillLearningPromptCaching = null,
         int? deviceCaptureRetentionDays = null,
         bool? taskLedgerEnabled = null,
-        int? taskLedgerMaximumContinuations = null)
+        int? taskLedgerMaximumContinuations = null,
+        int? goalMaximumFollowUps = null)
     {
         if (deviceCaptureRetentionDays is { } retention && !RuntimeSettingsDefaults.IsValidDeviceCaptureRetentionDays(retention))
             throw new ArgumentOutOfRangeException(nameof(deviceCaptureRetentionDays));
         if (taskLedgerMaximumContinuations is { } continuations && !RuntimeSettingsDefaults.IsValidTaskLedgerMaximumContinuations(continuations))
             throw new ArgumentOutOfRangeException(nameof(taskLedgerMaximumContinuations));
+        if (goalMaximumFollowUps is { } followUps && !RuntimeSettingsDefaults.IsValidGoalMaximumFollowUps(followUps))
+            throw new ArgumentOutOfRangeException(nameof(goalMaximumFollowUps));
         ValidateReservedCompletionTokens(reservedCompletionTokens);
         ValidateForegroundExecTimeoutSeconds(foregroundExecTimeoutSeconds);
         ValidateBackgroundExecTimeoutSeconds(backgroundExecTimeoutSeconds);
@@ -236,6 +244,7 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration) : IRunt
                 device_capture_retention_days = COALESCE(@device_capture_retention_days, device_capture_retention_days),
                 task_ledger_enabled = COALESCE(@task_ledger_enabled, task_ledger_enabled),
                 task_ledger_maximum_continuations = COALESCE(@task_ledger_maximum_continuations, task_ledger_maximum_continuations),
+                goal_maximum_follow_ups = COALESCE(@goal_maximum_follow_ups, goal_maximum_follow_ups),
                 revision = revision + 1,
                 updated_at = clock_timestamp()
             WHERE singleton = TRUE AND revision = @expected_revision
@@ -245,7 +254,7 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration) : IRunt
                       recent_summary_target_characters, revision,
                    compaction_enable_thinking, compaction_prompt_caching,
                    memory_prompt_caching, skill_learning_prompt_caching, device_capture_retention_days,
-                   task_ledger_enabled, task_ledger_maximum_continuations;
+                   task_ledger_enabled, task_ledger_maximum_continuations, goal_maximum_follow_ups;
             """;
 
         await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
@@ -264,6 +273,7 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration) : IRunt
         command.Parameters.Add("device_capture_retention_days", NpgsqlTypes.NpgsqlDbType.Integer).Value = (object?)deviceCaptureRetentionDays ?? DBNull.Value;
         command.Parameters.Add("task_ledger_enabled", NpgsqlTypes.NpgsqlDbType.Boolean).Value = (object?)taskLedgerEnabled ?? DBNull.Value;
         command.Parameters.Add("task_ledger_maximum_continuations", NpgsqlTypes.NpgsqlDbType.Integer).Value = (object?)taskLedgerMaximumContinuations ?? DBNull.Value;
+        command.Parameters.Add("goal_maximum_follow_ups", NpgsqlTypes.NpgsqlDbType.Integer).Value = (object?)goalMaximumFollowUps ?? DBNull.Value;
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken)
             ? Read(reader)
@@ -306,5 +316,5 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration) : IRunt
         reader.GetInt32(0), reader.GetInt32(1), reader.GetInt32(2),
         reader.GetInt32(3), reader.GetInt32(4), reader.GetInt32(5), reader.GetInt64(6),
         reader.GetBoolean(7), reader.GetBoolean(8), reader.GetBoolean(9), reader.GetBoolean(10), reader.GetInt32(11),
-        reader.GetBoolean(12), reader.GetInt32(13));
+        reader.GetBoolean(12), reader.GetInt32(13), reader.GetInt32(14));
 }

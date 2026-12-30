@@ -10,6 +10,7 @@ import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { attentionPage } from './attention-test-fixture.mjs'
 import { companionFixtureBody } from './companion-test-fixture.mjs'
+import { conversationList } from './conversation-list-fixture.mjs'
 import { WORKSPACE_NAVIGATION_KEY as WORKSPACE_NAVIGATION_NAME } from '../web/src/workspaceNavigation.ts'
 import { fixtureRoutes, authState, fixtureStorageKey, fixtureUserId, installFetchEventStreams, installSessionRoutes } from './session-test-fixture.mjs'
 import { sectionPool } from './smoke-pool-fixture.mjs'
@@ -116,11 +117,13 @@ async function route(state, request) {
   if (p === '/api/health/live') return json({ status: 'live' })
   if (p === '/api/health/ready') return json({ status: 'ready', database: 'ready' })
   if (p === '/api/me') return json({ id: fixtureUserId, displayName: 'Fixture user' })
+  // A running call asks once whether it can go on in the background; one on a device cannot.
+  if (method === 'GET' && /\/tool-executions\/[^/]+\/background$/.test(p)) return json({ available: false })
   if (p === '/api/provider/status') return json({ provider: 'Fixture', model: 'fixture-model', status: 'reachable', contextMaximum: 262144,
     contextCapabilityStatus: 'available', compatibilityStatus: 'compatible', reservedCompletionTokens: 4096, exactPromptCountingStatus: 'not_probed' })
   if (p === '/api/settings') return json({ reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600,
     interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000,
-    compactionEnableThinking: false, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3,
+    compactionEnableThinking: false, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, goalMaximumFollowUps: 50,
     compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 })
   if (p === '/api/agents') return json([{ id: agentA, ownerUserId: fixtureUserId, name: 'Coder', systemPrompt: '' }])
   if (p === '/api/provider-plugins') return json([{ type: 'fixture', displayName: 'Fixture', capabilities: 0, capabilityNames: ['chat'],
@@ -139,7 +142,7 @@ async function route(state, request) {
   if (p.startsWith(`/api/agents/${agentA}/memory-`)) return json({ error: 'Outside the fixture' }, 503)
   if (p === '/api/push/configuration') return json({ available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true })
   if (p === '/api/storage') return json({ error: 'Outside this fixture.' }, 503)
-  if (p === `/api/agents/${agentA}/conversations`) return json([conversation])
+  if (p === '/api/conversations') return json(conversationList(url, [conversation]))
   if (p === '/api/commands') return json({ commands: [], diagnostics: [] })
   if (p === '/api/projects') return json([])
 
@@ -198,7 +201,7 @@ async function check(name, action) {
   try { await action(); checks.push(name) } catch (error) { failures.push({ name, error: (error.stack ?? String(error)).split('\n').slice(0, 6).join(' | ') }) }
 }
 
-const chatNavigation = { view: 'chat', agentId: agentA, conversationId: chat, settingsSection: 'connections', settingsRegistry: 'providers', chatMode: 'conversation' }
+const chatNavigation = { view: 'chat', agentId: agentA, conversationId: chat, settingsSection: 'connections', settingsRegistry: 'providers' }
 const devicesNavigation = { ...chatNavigation, view: 'devices' }
 
 async function open({ viewport = { width: 1440, height: 900 }, navigation = chatNavigation, forcedColors = 'none' } = {}) {
@@ -270,7 +273,7 @@ try {
       await deletion.getByText('It deletes a file outside the approved folders.').waitFor()
       assert.equal(await deletion.locator('.device-confirmation-summary').textContent(), 'rm /home/me/projects/site/build/old.log')
       assert.deepEqual(await deletion.locator('.device-confirmation-targets li').allTextContents(), ['/home/me/projects/site/build/old.log'])
-      assert.match(await deletion.locator('time').textContent(), /^(8|9) min \d\d s left$/)
+      assert.match(await deletion.locator('.device-confirmation-header').innerText(), /Declines by itself in (8|9):\d\d$/)
       assert.equal(await deletion.locator('.device-confirmation-header [role="status"]').textContent(), 'Waiting for you')
       assert.deepEqual(await deletion.locator('.device-confirmation-actions button').allTextContents(),
         ['Approve once', 'Approve for this conversation', 'Add folder ▾', 'Deny'])
@@ -303,6 +306,10 @@ try {
       await page.keyboard.press('Escape')
       await picker.waitFor({ state: 'detached' })
       await page.waitForFunction(() => document.activeElement?.getAttribute('aria-expanded') === 'false').catch(() => assert.fail('focus returns to Add folder'))
+      // Neither press stops the running response behind the card, although Escape is also the key of Stop.
+      await page.keyboard.press('Escape')
+      await page.waitForTimeout(200)
+      assert.equal(state.requests.some((request) => request.path.endsWith('/cancel')), false)
       assert.deepEqual(answers(), [], 'nothing is sent before a decision')
     })
     await check('the keyboard picks a shallower folder, and Add folder and approve sends that folder', async () => {
@@ -452,7 +459,7 @@ try {
       state.confirmations = [confirmation(expiredCard, { expiresAt: new Date(Date.now() - 60_000).toISOString() })]
       await publish()
       const expired = card('Delete outside approved folders on dev-01')
-      await expired.getByText('The time to answer has passed. Check the conversation for the outcome.').waitFor()
+      await expired.getByText('The time to answer has passed. An unanswered request is declined, and nothing is run.').waitFor()
       assert.doesNotMatch(await expired.innerText(), /nothing was run/i)
       assert.equal(await expired.locator('.device-confirmation-header [role="status"]').textContent(), 'Expired')
       assert.equal(await expired.getByRole('button').count(), 0)

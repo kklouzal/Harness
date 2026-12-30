@@ -10,7 +10,11 @@ internal sealed record ConversationWakeRecord(
     string Content,
     DateTime WakeAt,
     Guid? ChannelOriginEventId = null,
-    Guid? OriginatingRunId = null);
+    Guid? OriginatingRunId = null,
+    // Where the parts of Content delivered so far end (LongWakes), in UTF-16 units; null: none was.
+    int[]? PartEnds = null,
+    // The stored content's UTF-8 size, for a reader that leaves a long content out (PeekDueAsync).
+    long? StoredBytes = null);
 
 internal sealed record ConversationWakeCandidate(
     Guid OwnerUserId,
@@ -31,9 +35,13 @@ internal sealed record ConversationWakeQueuedRun(
     Guid OwnerUserId,
     Guid ConversationId);
 
+/// <param name="Count">How many events (or parts) Content holds; 0 when every due event was withheld.</param>
+/// <param name="TookLong">Whether a long event is among them (LongWakes).</param>
 internal sealed record ConversationWakeBoundaryDelivery(
     string Content,
-    int Count);
+    int Count,
+    IReadOnlyList<WithheldWake> Withheld,
+    bool TookLong = false);
 
 internal sealed class ConversationWakeStore(
     IConfiguration configuration,
@@ -45,9 +53,12 @@ internal sealed class ConversationWakeStore(
     internal const int MaximumContentCharacters = 2_000;
     // Every kind there is: conversation_wakes_kind_check (SubagentSchema).
     internal const string KindsSql =
-        "'exec_job','timer','runtime','subagent','agent_message','team_wait','team_notice','ledger'";
-    internal const int MaximumSubagentContentCharacters = 10_000;
+        "'exec_job','timer','runtime','subagent','agent_message','team_wait','team_notice','ledger','goal'";
+    // A subagent's report is stored whole: its last reply (at most MaxAssistantContentBytes) with its heading and error.
+    internal const int MaximumSubagentContentCharacters = 4_194_304;
     internal const int MaximumMessageBytes = 1_048_576;
+    // A longer content is not read by the scheduler's scan (PeekDueAsync), only by its delivery.
+    private const int ShownWakeBytes = 16_000;
     internal static readonly TimeSpan ExecCompletionGracePeriod = TimeSpan.FromSeconds(1);
     // Requires the query's wake alias. Runtime recovery uses the interrupted
     // run ID as its source; lifecycle notices use independent event identities.
@@ -79,13 +90,20 @@ internal sealed class ConversationWakeStore(
                         WHEN 'team_wait' THEN (SELECT run_id FROM tool_executions WHERE id=wake.source_id)
                         WHEN 'team_notice' THEN (SELECT authority_run_id FROM team_notices WHERE id=wake.source_id)
                         WHEN 'ledger' THEN wake.source_id
+                        WHEN 'goal' THEN wake.source_id
                     END
-                    -- Sent when that run ended with work left (TaskLedgerStore.ContinueAsync); whatever runs next replaces it,
-                    -- and Clear context ends the ledger it is about.
-                    AND (wake.kind <> 'ledger' OR ((wake_scope.context_reset_at >= wake.created_at) IS NOT TRUE
+                    -- Sent when that run ended with work left (ConversationGoals.FinishTurnAsync); whatever runs next replaces it,
+                    -- and Clear context ends the ledger it is about. A scheduled job's notice (CronDelivery) is no turn.
+                    AND (wake.kind NOT IN ('ledger','goal') OR ((wake_scope.context_reset_at >= wake.created_at) IS NOT TRUE
                         AND NOT EXISTS (SELECT 1 FROM runs later
                             WHERE later.conversation_id=wake.conversation_id AND later.owner_user_id=wake.owner_user_id
-                              AND later.created_at > wake_origin.created_at)))
+                              AND later.created_at > wake_origin.created_at
+                              AND (later.request_id LIKE '
+        """ + CronDelivery.NoticeRequestPrefix + """
+        %') IS NOT TRUE)))
+                    AND (wake.kind <> 'goal' OR
+        """ + "\n" + ConversationGoals.EventStandsSql + """
+                    )
                     -- A member's job notice stands while the activation that started the job does (a Stop of the root
                     -- revokes the whole team); true for any other conversation's run.
                     AND (wake.kind <> 'exec_job' OR harness_activation_live(wake_origin.id)))
@@ -119,7 +137,10 @@ internal sealed class ConversationWakeStore(
     // Retired members never hold a slot (SubagentStore.OccupiesSlotSql), so the counts skip them. A pending team.wait(for:
     // all) holds its agent's subagent reports while any child is outstanding, so N children cost the parent one activation; a
     // wait naming members holds them while any named member is outstanding (for: any: holds only the others' reports). A superseded wait's timeout never wakes (team_waits row gone). A Harness notice (team_notices) wakes
-    // only when it is a reminder, and is held while its agent waits in team wait: what ends the wait delivers it too.
+    // only when it is a reminder, and is held while its agent waits in team wait: what ends the wait delivers it too. A job that
+    // a restart interrupted wakes nobody, unless its command had moved to the background while a call waited for it
+    // (ForegroundCommands), as that agent was told that the result arrives by itself, or a goal is active, whose follow-up
+    // waited for the job (ConversationGoals.FinishTurnAsync).
     internal const string AutonomousWakeSql = "(" + UnsuppressedWakeSql + " AND " + """
         (NOT EXISTS (SELECT 1 FROM team_members wake_member
             WHERE wake_member.conversation_id=wake.conversation_id
@@ -136,14 +157,23 @@ internal sealed class ConversationWakeStore(
                     AND slot_member.retired_at IS NULL
                     AND EXISTS (SELECT 1 FROM subagent_tasks slot_task JOIN runs slot_run ON slot_run.id=slot_task.id
                         WHERE slot_task.member_id=slot_member.id AND (slot_run.status IN ('queued','running') OR slot_task.settled_at IS NULL)))
-                < (SELECT active_children_per_agent FROM subagent_settings WHERE singleton)
+                < (SELECT COALESCE(NULLIF(active_children_per_agent,0),2147483647) FROM subagent_settings WHERE singleton)
               AND (SELECT count(*) FROM team_members slot_member
                   WHERE slot_member.team_conversation_id=slot_self.team_conversation_id AND slot_member.owner_user_id=slot_self.owner_user_id
                     AND slot_member.retired_at IS NULL
                     AND EXISTS (SELECT 1 FROM subagent_tasks slot_task JOIN runs slot_run ON slot_run.id=slot_task.id
                         WHERE slot_task.member_id=slot_member.id AND (slot_run.status IN ('queued','running') OR slot_task.settled_at IS NULL)))
-                < (SELECT active_members_per_team FROM subagent_settings WHERE singleton))))
-        AND (wake.kind IN ('timer', 'ledger')
+                < (SELECT COALESCE(NULLIF(active_members_per_team,0),2147483647) FROM subagent_settings WHERE singleton))))
+        -- A long event that the turn it was queued for did not take starts another only when that turn succeeded and took
+        -- something: a turn that fails, or never has room, is not repeated. The next part of one waits for the end of the
+        -- turn that took the last. Either way the event stays due for any later turn (LongWakes).
+        AND (wake.offered_run_id IS NULL OR EXISTS (SELECT 1 FROM runs offered WHERE offered.id=wake.offered_run_id
+            AND (offered.status IN ('queued','running') OR (offered.status='succeeded' AND (
+                EXISTS (SELECT 1 FROM conversation_wakes offered_with WHERE offered_with.delivered_run_id=offered.id)
+                OR EXISTS (SELECT 1 FROM conversation_wakes offered_part WHERE offered_part.part_run_id=offered.id))))))
+        AND (wake.part_run_id IS NULL OR NOT EXISTS (SELECT 1 FROM runs part_run
+            WHERE part_run.id=wake.part_run_id AND part_run.status='running'))
+        AND (wake.kind IN ('timer', 'ledger', 'goal')
          OR (wake.kind = 'subagent' AND NOT EXISTS (
              SELECT 1 FROM team_waits held_wait WHERE held_wait.conversation_id=wake.conversation_id
                AND (held_wait.mode='all' OR (held_wait.members IS NOT NULL AND NOT EXISTS (SELECT 1 FROM subagent_tasks held_source
@@ -169,7 +199,9 @@ internal sealed class ConversationWakeStore(
              AND NOT EXISTS (SELECT 1 FROM team_waits notice_wait WHERE notice_wait.conversation_id=wake.conversation_id))
          OR (wake.kind = 'exec_job' AND NOT EXISTS (
              SELECT 1 FROM exec_jobs wake_job WHERE wake_job.id=wake.source_id
-               AND wake_job.status = 'interrupted'))
+               AND wake_job.status = 'interrupted' AND NOT wake_job.moved
+               AND NOT EXISTS (SELECT 1 FROM conversation_goals waiting_goal
+                   WHERE waiting_goal.conversation_id=wake.conversation_id AND waiting_goal.status='active')))
          OR (wake.kind = 'runtime' AND EXISTS (
              SELECT 1 FROM runs wake_run WHERE wake_run.id=wake.source_id
                AND wake_run.status='failed'))))
@@ -347,12 +379,13 @@ internal sealed class ConversationWakeStore(
         string? error,
         long stdoutBytes,
         long stderrBytes,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        MovedCommandNotice? moved = null)
     {
         var content = ExecCompletionContent(
-            jobId, command, status, completedAt, exitCode, error,
-            stdoutBytes, stderrBytes);
-        EnsureContent(content);
+            jobId, conversationId, command, status, completedAt, exitCode, error,
+            stdoutBytes, stderrBytes, moved);
+        EnsureContent(content, moved is null ? MaximumContentCharacters : MovedCommandNotice.MaximumContentCharacters);
         await using var insert = new NpgsqlCommand("""
             INSERT INTO conversation_wakes (
                 id, owner_user_id, conversation_id, execution_scope_id, kind, source_id,
@@ -511,11 +544,11 @@ internal sealed class ConversationWakeStore(
             SELECT wake.id, wake.owner_user_id, wake.conversation_id,
                    COALESCE(active.provider_type, provider.type),
                    active.id, active.status,
-                   wake.kind, wake.content, wake.wake_at,
+                   wake.kind, CASE WHEN octet_length(wake.content)<=@shown THEN wake.content ELSE '' END, wake.wake_at,
                    timer_source.run_id, active.user_message_bytes,
                    wake.channel_origin_event_id, wake.execution_scope_id,
                    CASE WHEN active.id IS NULL THEN provider.configuration->>'useFor' ELSE active.provider_use_for END,
-                   candidate.voice_origin_run_id
+                   candidate.voice_origin_run_id, octet_length(wake.content)::bigint, wake.part_ends
             FROM candidate
             INNER JOIN conversation_wakes wake
                 ON wake.conversation_id=candidate.conversation_id
@@ -551,6 +584,8 @@ internal sealed class ConversationWakeStore(
         command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("now", NpgsqlDbType.TimestampTz, utcNow);
         command.Parameters.AddWithValue("limit", MaximumBatchSize);
+        // Polled while its conversation is busy, so a long content is read only when it is delivered.
+        command.Parameters.AddWithValue("shown", ShownWakeBytes);
         command.Parameters.AddWithValue(
             "excluded_conversation_ids",
             excludedConversationIds?.ToArray() ?? []);
@@ -581,7 +616,8 @@ internal sealed class ConversationWakeStore(
                 reader.GetGuid(0), reader.GetString(6), reader.GetString(7),
                 reader.GetDateTime(8),
                 reader.IsDBNull(11) ? null : reader.GetGuid(11),
-                reader.IsDBNull(9) ? null : reader.GetGuid(9)));
+                reader.IsDBNull(9) ? null : reader.GetGuid(9),
+                reader.IsDBNull(16) ? null : reader.GetFieldValue<int[]>(16), reader.GetInt64(15)));
         }
         return wakes.Count == 0
             ? null
@@ -618,7 +654,7 @@ internal sealed class ConversationWakeStore(
         }
         string content;
         await using (var wake = new NpgsqlCommand($$"""
-            SELECT content FROM conversation_wakes wake WHERE id=@wake AND delivered_at IS NULL
+            SELECT content FROM conversation_wakes wake WHERE id=@wake AND delivered_at IS NULL AND part_ends IS NULL
               AND {{UnsuppressedWakeSql}}
               AND NOT EXISTS (SELECT 1 FROM team_waits terminal_wait WHERE terminal_wait.run_id=@run)
             FOR UPDATE;
@@ -837,7 +873,7 @@ internal sealed class ConversationWakeStore(
 
         var wakes = new List<ConversationWakeRecord>();
         await using (var due = new NpgsqlCommand($$"""
-            SELECT wake.id, wake.kind, wake.content, wake.wake_at, wake.channel_origin_event_id
+            SELECT wake.id, wake.kind, wake.content, wake.wake_at, wake.channel_origin_event_id, wake.part_ends
             FROM conversation_wakes wake
             WHERE conversation_id=@conversation_id
               AND owner_user_id=@owner_user_id
@@ -866,15 +902,21 @@ internal sealed class ConversationWakeStore(
                 wakes.Add(new(
                     reader.GetGuid(0), reader.GetString(1), reader.GetString(2),
                     reader.GetDateTime(3),
-                    reader.IsDBNull(4) ? null : reader.GetGuid(4)));
+                    reader.IsDBNull(4) ? null : reader.GetGuid(4),
+                    PartEnds: reader.IsDBNull(5) ? null : reader.GetFieldValue<int[]>(5)));
             }
         }
         if (wakes.Count == 0) return null;
+        // The long events that do not fit the message's uncounted share join it when the run has counted its prompt
+        // (TryDeliverAtProviderBoundaryAsync, before its first request).
+        long uncounted = LongWakes.UncountedCharacters;
+        foreach (var wake in wakes) if (!LongWakes.IsLong(wake)) uncounted -= wake.Content.Length;
+        var (taken, withheld, _) = LongWakes.Take(wakes, 0, new(() => uncounted, text => text.Length));
 
         var runId = Guid.NewGuid();
         var member = await IsMemberAsync(connection, transaction, conversationId, cancellationToken);
-        var content = BatchContent(wakes, member,
-            await LeadLinesAsync(connection, transaction, ownerUserId, conversationId, null, wakes, member, cancellationToken));
+        var content = BatchContent(taken, member,
+            await LeadLinesAsync(connection, transaction, ownerUserId, conversationId, null, taken, member, cancellationToken));
         await using (var queue = new NpgsqlCommand("""
             INSERT INTO runs (
                 id, owner_user_id, conversation_id, request_id, status,
@@ -920,6 +962,11 @@ internal sealed class ConversationWakeStore(
             WHERE id=ANY(@wake_ids) AND delivered_at IS NULL
               AND EXISTS (
                 SELECT 1 FROM runs WHERE id=@run_id AND status='queued');
+
+            UPDATE conversation_wakes SET offered_run_id=@run_id
+            WHERE id=ANY(@withheld_ids) AND delivered_at IS NULL
+              AND EXISTS (
+                SELECT 1 FROM runs WHERE id=@run_id AND status='queued');
             """, connection, transaction))
         {
             queue.Parameters.AddWithValue("run_id", runId);
@@ -929,7 +976,8 @@ internal sealed class ConversationWakeStore(
             queue.Parameters.AddWithValue("conversation_id", conversationId);
             queue.Parameters.AddWithValue("request_id", $"wake:{Guid.NewGuid():N}");
             queue.Parameters.AddWithValue("content", content);
-            queue.Parameters.AddWithValue("wake_ids", wakes.Select(wake => wake.Id).ToArray());
+            queue.Parameters.AddWithValue("wake_ids", taken.Select(wake => wake.Id).ToArray());
+            queue.Parameters.AddWithValue("withheld_ids", withheld.Select(wake => wake.Id).ToArray());
             queue.Parameters.AddWithValue(
                 "scheduled_for", NpgsqlDbType.TimestampTz,
                 wakes.Min(wake => wake.WakeAt));
@@ -966,29 +1014,37 @@ internal sealed class ConversationWakeStore(
         return new(runId, ownerUserId, conversationId);
     }
 
+    /// <param name="passiveOnly">
+    /// Before the run's first request: only what starts no run by itself, and the long events this run was queued for.
+    /// </param>
+    /// <param name="room">How much of the long events may go (WakeRoom); null: every one a message can hold.</param>
     internal async Task<ConversationWakeBoundaryDelivery?> TryDeliverAtProviderBoundaryAsync(
         RunWorker.RunClaim claim,
         DateTime utcNow,
         CancellationToken cancellationToken,
-        bool passiveOnly = false)
+        bool passiveOnly = false,
+        WakeRoom? room = null)
     {
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, claim.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         // Status observation and native steering take this same run -> wake
         // lock order. A report is admitted through exactly one durable path.
+        long messageBytes;
         await using (var run = new NpgsqlCommand("""
-            SELECT id FROM runs WHERE id=@run_id AND owner_user_id=@owner_user_id
-                AND conversation_id=@conversation_id AND status='running' FOR UPDATE;
+            SELECT (SELECT octet_length(content)::bigint FROM messages WHERE run_id=run.id AND role='user')
+            FROM runs run WHERE run.id=@run_id AND run.owner_user_id=@owner_user_id
+                AND run.conversation_id=@conversation_id AND run.status='running' FOR UPDATE OF run;
             """, connection, transaction))
         {
             AddRunIdentity(run, claim);
-            if (await run.ExecuteScalarAsync(cancellationToken) is null) return null;
+            if (await run.ExecuteScalarAsync(cancellationToken) is not long bytes) return null;
+            messageBytes = bytes;
         }
         var wakes = new List<ConversationWakeRecord>();
         await using (var due = new NpgsqlCommand($$"""
             SELECT wake.id, wake.kind, wake.content, wake.wake_at,
-                   wake.channel_origin_event_id, timer_source.run_id
+                   wake.channel_origin_event_id, timer_source.run_id, wake.part_ends
             FROM conversation_wakes wake
             LEFT JOIN tool_executions timer_source
               ON wake.kind='timer' AND timer_source.id=wake.source_id
@@ -999,7 +1055,9 @@ internal sealed class ConversationWakeStore(
               AND wake.steering_run_id IS NULL
               AND wake.execution_scope_id=(SELECT execution_scope_id FROM runs WHERE id=@run_id)
               AND {{UnsuppressedWakeSql}}
-              AND (NOT @passive_only OR NOT {{AutonomousWakeSql}})
+              AND (NOT @passive_only OR wake.offered_run_id=@run_id OR NOT {{AutonomousWakeSql}})
+              -- One part a turn: what a run took stays in its input, so a second part could not be compacted away for it.
+              AND wake.part_run_id IS DISTINCT FROM @run_id
               -- Housekeeping without a channel event (a runtime notice with no source run, a cancelled timer's among them)
               -- answers no event and never starts a run, so any turn takes it.
               AND ((wake.channel_origin_event_id IS NOT DISTINCT FROM (
@@ -1025,7 +1083,8 @@ internal sealed class ConversationWakeStore(
                     reader.GetGuid(0), reader.GetString(1), reader.GetString(2),
                     reader.GetDateTime(3),
                     reader.IsDBNull(4) ? null : reader.GetGuid(4),
-                    reader.IsDBNull(5) ? null : reader.GetGuid(5)));
+                    reader.IsDBNull(5) ? null : reader.GetGuid(5),
+                    reader.IsDBNull(6) ? null : reader.GetFieldValue<int[]>(6)));
             }
         }
         if (wakes.Count == 0)
@@ -1034,11 +1093,26 @@ internal sealed class ConversationWakeStore(
             return null;
         }
 
-        var content = BatchContent(wakes, claim.IsSubagent,
-            await LeadLinesAsync(connection, transaction, claim.OwnerUserId, claim.ConversationId, claim.Id, wakes, claim.IsSubagent, cancellationToken));
+        Task<string?> LinesAsync(IReadOnlyList<ConversationWakeRecord> batch) =>
+            LeadLinesAsync(connection, transaction, claim.OwnerUserId, claim.ConversationId, claim.Id, batch, claim.IsSubagent, cancellationToken);
+        room ??= WakeRoom.Unlimited;
+        var (taken, held, partEnd) = LongWakes.Take(wakes, messageBytes, room);
+        var heldLines = await LinesAsync(held);
+        var withheld = held.Select(wake => new WithheldWake(wake.Id,
+            BoundaryAddition(BatchContent([wake with { Content = LongWakes.Render(wake, wake.Content.Length) }], claim.IsSubagent, heldLines)).TrimStart('\n'),
+            LongWakes.Remaining(wake))).ToList();
+        if (taken.Count == 0)
+        {
+            await transaction.CommitAsync(cancellationToken);
+            return new("", 0, withheld);
+        }
+
+        var content = BatchContent(taken, claim.IsSubagent, await LinesAsync(taken))
+            // Said once, by the delivery that decided about all of them.
+            + (withheld.Count > 0 && (room.Counted ?? (object?)room.PartOf) is not null ? LongWakes.StillWaiting(withheld.Count) : "");
         var addition = BoundaryAddition(content);
         await ConversationInputMutation.MarkAppendAsync(
-            connection, transaction, "internal_wake", string.Join(',', wakes.Select(wake => wake.Id)), cancellationToken);
+            connection, transaction, "internal_wake", string.Join(',', taken.Select(wake => wake.Id)), cancellationToken);
         await using (var append = new NpgsqlCommand("""
             UPDATE messages message
             SET content=message.content || @addition
@@ -1069,10 +1143,24 @@ internal sealed class ConversationWakeStore(
             await initial.ExecuteNonQueryAsync(cancellationToken);
         }
 
+        // What this turn leaves due starts another when it succeeds, also when a turn before it failed.
+        if (withheld.Count > 0 || partEnd is not null)
+        {
+            await using var offered = new NpgsqlCommand(
+                "UPDATE conversation_wakes SET offered_run_id=@run_id WHERE id=ANY(@left) AND owner_user_id=@owner_user_id AND conversation_id=@conversation_id AND offered_run_id IS NOT NULL",
+                connection, transaction);
+            AddRunIdentity(offered, claim);
+            offered.Parameters.AddWithValue("left", (Guid[])[.. withheld.Select(wake => wake.Id), .. partEnd is null ? [] : new[] { room.PartOf!.Value }]);
+            await offered.ExecuteNonQueryAsync(cancellationToken);
+        }
+        // A part that is not the last leaves its event due.
         await using var deliver = new NpgsqlCommand("""
             UPDATE conversation_wakes
-            SET delivered_at=clock_timestamp(), delivery_kind='boundary',
-                delivered_run_id=@run_id
+            SET delivered_at=CASE WHEN id=@part THEN NULL ELSE clock_timestamp() END,
+                delivery_kind=CASE WHEN id=@part THEN NULL ELSE 'boundary' END,
+                delivered_run_id=CASE WHEN id=@part THEN NULL ELSE @run_id END,
+                part_ends=CASE WHEN id=@part THEN array_append(part_ends,@part_end) ELSE part_ends END,
+                part_run_id=CASE WHEN id=@part THEN @run_id ELSE part_run_id END
             WHERE id=ANY(@wake_ids) AND delivered_at IS NULL
               AND EXISTS (
                   SELECT 1 FROM runs
@@ -1080,14 +1168,72 @@ internal sealed class ConversationWakeStore(
                     AND conversation_id=@conversation_id AND status='running');
             """, connection, transaction);
         AddRunIdentity(deliver, claim);
-        deliver.Parameters.AddWithValue("wake_ids", wakes.Select(wake => wake.Id).ToArray());
-        if (await deliver.ExecuteNonQueryAsync(cancellationToken) != wakes.Count)
+        deliver.Parameters.AddWithValue("wake_ids", taken.Select(wake => wake.Id).ToArray());
+        deliver.Parameters.Add("part", NpgsqlDbType.Uuid).Value = partEnd is null ? DBNull.Value : room.PartOf!.Value;
+        deliver.Parameters.Add("part_end", NpgsqlDbType.Integer).Value = (object?)partEnd ?? DBNull.Value;
+        if (await deliver.ExecuteNonQueryAsync(cancellationToken) != taken.Count)
             throw new InvalidOperationException(
                 "Conversation wakes could not be delivered at the active provider boundary.");
 
         await transaction.CommitAsync(cancellationToken);
         // The stored text, as a rebuilt prompt sends it (DeliveredInput).
-        return new(addition.TrimStart('\n'), wakes.Count);
+        return new(addition.TrimStart('\n'), taken.Count, withheld, taken.Any(LongWakes.IsLong));
+    }
+
+    // A provider that keeps its own context has no exact count, so its long events are judged by about three bytes to a token
+    // (code and prose take more) against what its last report left free. It also takes no more than half of what a native
+    // context may hold as text (HarnessProviderLimits.MaxNativeContextContentBytes), as a new thread repeats it.
+    private const int EstimatedBytesPerToken = 3;
+    private const int MaximumNativeMessageBytes = HarnessProviderLimits.MaxNativeContextContentBytes / 2;
+    // The smallest part that is worth a turn: a context without this much left is compacted by its provider before the turn.
+    private const int MinimumNativeBytes = 12_000;
+    private const long UnreportedFreeTokens = 100_000;
+
+    // What the last report in this run's scope, since its context was last cleared, left free beyond an eighth kept for the
+    // turn's own work.
+    private async Task<long> ReadNativeFreeBytesAsync(Guid ownerUserId, Guid runId, CancellationToken token)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, token);
+        await using var command = new NpgsqlCommand("""
+            SELECT previous.provider_context_maximum_tokens*7/8-previous.provider_context_tokens
+            FROM runs run JOIN execution_scopes scope ON scope.id=run.execution_scope_id
+            JOIN runs previous ON previous.conversation_id=run.conversation_id AND previous.execution_scope_id=run.execution_scope_id
+            WHERE run.id=@run AND run.owner_user_id=@owner AND previous.provider_context_maximum_tokens IS NOT NULL
+              AND (scope.context_reset_at >= previous.created_at) IS NOT TRUE
+            ORDER BY previous.created_at DESC,previous.id DESC LIMIT 1;
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("run", runId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        return (await command.ExecuteScalarAsync(token) is long reported ? reported : UnreportedFreeTokens) * EstimatedBytesPerToken;
+    }
+
+    /// <summary>
+    /// Whether this event may join a running native turn. A long one only when it takes at most half of what the last report left
+    /// free, as the turn has used some of that since; otherwise, and for the later parts of one, it waits for the turn's end.
+    /// </summary>
+    internal async Task<bool> MaySteerAsync(ConversationWakeCandidate candidate, ConversationWakeRecord wake, CancellationToken token)
+    {
+        if (candidate is not { ActiveRunId: { } run, ActiveUserMessageBytes: { } occupied } || wake.PartEnds is not null) return false;
+        var bytes = wake.StoredBytes ?? Encoding.UTF8.GetByteCount(wake.Content);
+        return bytes <= ShownWakeBytes ? FitsActiveUserMessage(occupied, wake.Content)
+            : bytes <= MaximumNativeMessageBytes - occupied
+                && bytes <= await ReadNativeFreeBytesAsync(candidate.OwnerUserId, run, token) / 2;
+    }
+
+    /// <summary>
+    /// The start of a run whose provider keeps its own context: every passive event, and of the long ones this run was queued for
+    /// as many as the estimate allows, or the next part of the oldest.
+    /// </summary>
+    internal async Task<ConversationWakeBoundaryDelivery?> DeliverByEstimateAsync(RunWorker.RunClaim claim, DateTime utcNow, CancellationToken token)
+    {
+        var free = Math.Clamp(await ReadNativeFreeBytesAsync(claim.OwnerUserId, claim.Id, token), MinimumNativeBytes, MaximumNativeMessageBytes);
+        var delivery = await TryDeliverAtProviderBoundaryAsync(claim, utcNow, token, passiveOnly: true, room: new(() => free));
+        if (delivery is not { Withheld: [var oldest, ..] } || delivery.TookLong) return delivery;
+        var bytes = Encoding.UTF8.GetByteCount(oldest.Remaining);
+        var characters = (int)Math.Max(1, oldest.Remaining.Length * Math.Max(free / 2, MinimumNativeBytes) / bytes);
+        var part = await TryDeliverAtProviderBoundaryAsync(claim, utcNow, token, passiveOnly: true,
+            room: new(() => 0, PartOf: oldest.Id, PartCharacters: characters));
+        return part is null ? delivery : part with { Count = part.Count + delivery.Count };
     }
 
     // Each active owner's earliest autonomous wake, read only for owners with an undelivered wake: an idle pass is
@@ -1152,6 +1298,7 @@ internal sealed class ConversationWakeStore(
     // they are, without the events header that an agent's other events carry.
     internal static string BatchContent(IReadOnlyList<ConversationWakeRecord> wakes, bool member, string? leadLines = null)
     {
+        if (wakes.Count == 0) return LongWakes.Announcement;
         if (member && wakes.All(wake => wake.Kind is "agent_message" or "team_wait"))
             return string.Join("\n\n---\n\n", wakes.Select(wake => wake.Content));
         // The header's two times show any delay. Scheduler internals (poll interval, batch size, worker counts) were
@@ -1176,13 +1323,15 @@ internal sealed class ConversationWakeStore(
 
     private static string ExecCompletionContent(
         Guid jobId,
+        Guid conversationId,
         string command,
         string status,
         DateTime completedAt,
         int? exitCode,
         string? error,
         long stdoutBytes,
-        long stderrBytes)
+        long stderrBytes,
+        MovedCommandNotice? moved)
     {
         var compactCommand = string.Join(' ', command.Split(
             (char[]?)null, StringSplitOptions.RemoveEmptyEntries));
@@ -1192,13 +1341,15 @@ internal sealed class ConversationWakeStore(
             : string.Join(' ', error.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
         if (compactError?.Length > 300) compactError = TextBounds.Truncate(compactError, 299) + "…";
         var interrupted = status == "interrupted";
-        return (interrupted ? "[Harness background job interrupted]\n" : "[Harness background job completed]\n") +
+        var heading = (interrupted ? "[Harness background job interrupted]\n" : "[Harness background job completed]\n") +
                $"Job ID: {jobId:D}\n" +
                $"Status: {status}\n" +
                $"Command: {compactCommand}\n" +
                $"{(interrupted ? "Interrupted" : "Completed")} at: {YieldUntilTool.FormatUtc(completedAt)}\n" +
                (exitCode is null ? "" : $"Exit code: {exitCode}\n") +
-               (compactError is null ? "" : $"Error: {compactError}\n") +
+               (compactError is null ? "" : $"Error: {compactError}\n");
+        if (moved is not null) return heading + moved.Describe(conversationId, jobId, status);
+        return heading +
                $"Captured output: stdout {stdoutBytes} bytes; stderr {stderrBytes} bytes\n\n" +
                $"Use exec_status with job_id {jobId:D} only if the output is relevant. " +
                (interrupted
@@ -1206,9 +1357,9 @@ internal sealed class ConversationWakeStore(
                    : "Continue the existing task; do not merely acknowledge this event.");
     }
 
-    private static void EnsureContent(string content)
+    private static void EnsureContent(string content, int maximum = MaximumContentCharacters)
     {
-        if (string.IsNullOrWhiteSpace(content) || content.Length > MaximumContentCharacters)
+        if (string.IsNullOrWhiteSpace(content) || content.Length > maximum)
             throw new InvalidOperationException("Conversation wake content exceeded its durable bound.");
     }
 
@@ -1314,10 +1465,14 @@ internal sealed class ConversationWakeWorker(
                 }
                 // A timer must end its own originating turn before it can wake
                 // that conversation. Other due events may still steer that run.
-                var wake = candidate.Wakes.FirstOrDefault(item =>
-                    (item.Kind != "timer" || item.OriginatingRunId != activeRunId)
-                    && candidate.ActiveUserMessageBytes is long bytes
-                    && ConversationWakeStore.FitsActiveUserMessage(bytes, item.Content));
+                ConversationWakeRecord? wake = null;
+                foreach (var item in candidate.Wakes)
+                    if ((item.Kind != "timer" || item.OriginatingRunId != activeRunId)
+                        && await store.MaySteerAsync(candidate, item, stoppingToken))
+                    {
+                        wake = item;
+                        break;
+                    }
                 if (wake is null)
                 {
                     blockedConversations.Add(candidate.ConversationId);

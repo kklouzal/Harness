@@ -10,7 +10,7 @@ internal sealed class UnsupportedOwnerRuntimes : IOwnerRuntimes, IOwnerNativeSta
 
     public Task<OwnerRuntimeLease> AcquireAsync(Guid owner, OwnerRuntimePurpose purpose, CancellationToken cancellationToken) =>
         throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.NoRuntime,
-            "This deployment has no execution environments. Multi-user execution requires the Kubernetes deployment.");
+            OwnerRuntimeUnavailableException.NoRuntimeMessage);
     public IExecRuntime? TryRunning(Guid owner) => null;
     public INativeWorkerClient? TryRunningNative(Guid owner) => null;
     public IReadOnlyCollection<Guid> RunningOwners => [];

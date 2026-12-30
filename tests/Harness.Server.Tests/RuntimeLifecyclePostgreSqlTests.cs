@@ -168,6 +168,58 @@ public sealed class RuntimeLifecyclePostgreSqlTests
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
     }
 
+    // The agent was told that the result of a command it no longer waits for arrives by itself. A restart that ends the command
+    // is that result.
+    [PostgreSqlFact]
+    public async Task ARestartWakesTheAgentOnceForACommandThatHadMovedToTheBackground()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var token = TestContext.Current.CancellationToken;
+        var config = PostgresTestSupport.Configuration(cs, $"moved-interrupted-{Guid.NewGuid():N}", "Moved Interrupted");
+        var owner = await TestDatabase.InitializeAsync(config);
+        var agent = Guid.NewGuid(); var conversation = Guid.NewGuid(); var run = Guid.NewGuid(); var job = Guid.NewGuid();
+        using var signal = new ConversationWakeSignal();
+        using var jobs = new ExecJobWakeSignal();
+        using var cancel = new ExecJobCancellationCoordinator();
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        try
+        {
+            await InsertScope(cs, owner.Id, agent, conversation, run);
+            await using (var connection = new NpgsqlConnection(cs))
+            {
+                await connection.OpenAsync(token);
+                await using var command = new NpgsqlCommand("""
+                    INSERT INTO exec_jobs (id,owner_user_id,agent_id,conversation_id,originating_run_id,
+                        tool_execution_id,command,steer_on_complete,moved,status,started_at)
+                    SELECT @job,owner_user_id,agent_id,conversation_id,run_id,id,'make all',true,true,'running',clock_timestamp()
+                    FROM tool_executions WHERE run_id=@run;
+                    UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id=@run;
+                    """, connection);
+                command.Parameters.AddWithValue("job", job); command.Parameters.AddWithValue("run", run);
+                await command.ExecuteNonQueryAsync(token);
+            }
+            var store = new ConversationWakeStore(config, signal);
+            using var worker = new ExecJobWorker(config, TestWorkspaces.Create(Path.GetTempPath()).AgentRoots(), jobs, cancel,
+                new DatabaseInitializationReadiness(), broadcaster, new TestOwnerRuntimes(new SnapshotRuntime(new(RuntimeIdentity.Current, 0, []))),
+                NullLogger<ExecJobWorker>.Instance, store, signal);
+            await worker.ReconcileAtServerStartAsync(token);
+
+            var later = DateTime.UtcNow.AddSeconds(5);
+            var due = Assert.IsType<ConversationWakeCandidate>(await store.PeekDueAsync(owner.Id, later, token));
+            var content = Assert.Single(due.Wakes).Content;
+            Assert.StartsWith("[Harness background job interrupted]\n", content, StringComparison.Ordinal);
+            Assert.Contains(ExecJobStore.JobOutputPath(conversation, job, "stdout.log"), content, StringComparison.Ordinal);
+            Assert.Contains("it was not run again", content, StringComparison.Ordinal);
+            Assert.NotNull(await store.TryQueueDueRunAsync(owner.Id, conversation, due.ProviderType, null, later, token));
+
+            // Another restart finds nothing new to say.
+            await worker.ReconcileAtServerStartAsync(token);
+            Assert.Null(await store.TryQueueDueRunAsync(owner.Id, conversation, due.ProviderType, null, later, token));
+            Assert.Equal(1L, await Scalar<long>(cs, "SELECT count(*) FROM conversation_wakes WHERE source_id=@id", job));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
     private static async Task InsertScope(string cs, Guid owner, Guid agent, Guid conversation, Guid run)
     {
         await using var connection = new NpgsqlConnection(cs);

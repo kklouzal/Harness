@@ -10,6 +10,7 @@ import { createRequire } from 'node:module'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { attentionPage } from '../../scripts/attention-test-fixture.mjs'
 import { bindingToolCatalog } from '../../scripts/companion-test-fixture.mjs'
+import { conversationList } from '../../scripts/conversation-list-fixture.mjs'
 import { authState, clientBootstrap, fixtureSessionContext, installSessionRoutes, installFetchEventStreams } from '../../scripts/session-test-fixture.mjs'
 import { webAppBuild } from '../../scripts/web-build-fixture.mjs'
 import { sectionPool } from '../../scripts/smoke-pool-fixture.mjs'
@@ -56,8 +57,8 @@ const devRow = (overrides = {}) => ({
   update: { state: 'idle', version: null, error: null }, ...overrides,
 })
 const pendingRow = (overrides = {}) => ({ enrollmentId, deviceId: pendingDeviceId, platform: 'windows', architecture: 'x86_64', delivery: 'installer', state: 'pending', createdAt: stamp, expiresAt: '2099-01-01T00:00:00Z', setupSha256: null, setupFileName: null, setupDownloadedAt: null, bound: false, ...overrides })
-const windowsTarget = { platform: 'windows', architecture: 'x86_64', format: 'executable', fileName: 'HarnessCompanionSetup-0.1.0-x64.exe', genericInstallerPath: '/api/devices/installers/windows/x86_64', genericInstallerFileName: 'HarnessCompanionSetup-0.1.0-x64-generic.exe', size: 31_000_000, sha256: 'c'.repeat(64), osMinimum: 'Windows 11', desktopBackends: ['windows'], browsers: ['Edge', 'Chrome'] }
-const linuxTarget = { platform: 'linux', architecture: 'x86_64', format: 'executable', fileName: 'harness-companion-setup-0.1.0-x86_64', genericInstallerPath: '/api/devices/installers/linux/x86_64', genericInstallerFileName: 'harness-companion-setup-0.1.0-x86_64-generic', size: 29_000_000, sha256: 'e'.repeat(64), osMinimum: 'Ubuntu 26.04', desktopBackends: ['KDE Plasma X11', 'KDE Plasma Wayland'], browsers: ['Chrome'] }
+const windowsTarget = { platform: 'windows', architecture: 'x86_64', format: 'executable', fileName: 'HarnessCompanionSetup-0.1.0-x64.exe', genericInstallerPath: '/api/devices/installers/windows/x86_64', genericInstallerFileName: 'HarnessCompanionSetup-0.1.0-x64-generic.exe', size: 31_000_000, sha256: 'c'.repeat(64), osMinimum: 'Windows 11', desktopBackends: ['windows-interactive'], browsers: ['edge', 'chrome'] }
+const linuxTarget = { platform: 'linux', architecture: 'x86_64', format: 'executable', fileName: 'harness-companion-setup-0.1.0-x86_64', genericInstallerPath: '/api/devices/installers/linux/x86_64', genericInstallerFileName: 'harness-companion-setup-0.1.0-x86_64-generic', size: 29_000_000, sha256: 'e'.repeat(64), osMinimum: 'Ubuntu 26.04 or an up-to-date Arch Linux', desktopBackends: ['kde-plasma-x11', 'kde-plasma-wayland', 'gnome-wayland', 'hyprland', 'sway'], browsers: ['chrome', 'chromium'] }
 const supportOk = { available: true, code: null, reason: null, https: true, httpsUrl: 'https://harness.example.internal/', companionUrl: 'https://harness-companion.example.internal', payloadProblem: null, version: '0.1.0+abc', unsigned: true, targets: [windowsTarget, linuxTarget], roots: [{ generation: 1, sha256: rootPrint }] }
 const companionStatus = { hostname: 'harness-companion.example.internal', previousHostname: null, url: 'https://harness-companion.example.internal', state: 'ready', message: null, externalAddress: '172.16.8.19', notAfter: '2029-01-01T00:00:00Z', deviceCaReady: true, deviceCaNotAfter: '2036-01-01T00:00:00Z', proxyCertificateStale: false }
 const trustStable = { generation: 1, phase: 'stable', transitionGeneration: null, transitionStartedAt: null, transitionCutoverAt: null, failure: null, rotatorFailure: null, rotatorLastRunAt: stamp, rootNotAfter: '2046-09-01T00:00:00Z', rootExpiryWarning: false, downloadableGenerations: [1] }
@@ -71,7 +72,7 @@ const catalog = { providerId, providerType: 'tensorfold', availability: 'availab
 
 const plugin = { type: 'tensorfold', displayName: 'TensorFold', capabilities: 1, capabilityNames: ['health'], supportedPurposes: ['chat'], configurationFields: [{ key: 'baseUrl', label: 'Base URL', kind: 'httpUrl', required: true, helpText: null, minimum: null, maximum: null, maximumLength: 2000, projectionName: 'baseUrl' }] }
 const provider = { id: providerId, ownerUserId: owner, name: 'Fixture provider', type: 'tensorfold', baseUrl: 'http://fixture/v1', model: 'small', requestTimeoutSeconds: 60, enabled: true, displayOrder: 0, embeddingDimensions: null, configuration: { baseUrl: 'http://fixture/v1' }, isDefaultChat: true, isDefaultCompaction: false, isDefaultMemoryCurator: false, isDefaultEmbedding: false, isDefaultSpeechToText: false, isDefaultTextToSpeech: false, isDefaultImageGeneration: false, isDefaultSkillLearning: false, credential: { configured: false, kind: 'none', username: null } }
-const settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, compactionEnableThinking: false, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
+const settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, compactionEnableThinking: false, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, goalMaximumFollowUps: 50, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
 const cronJob = (overrides = {}) => ({ id: '77777777-7777-4777-8777-777777777777', ownerUserId: owner, agentId, prompt: 'Check the system', intervalSeconds: 3600, maxRunDurationSeconds: 600, isolated: false, oneShot: false, nextRunAt: '2099-01-01T00:00:00Z', pending: false, revision: 1, createdAt: stamp, updatedAt: stamp, providerId, providerName: 'Fixture provider', selectedModel: 'small', reasoningEffort: null, lastRun: null, nodeId: null, node: harnessNode, ...overrides })
 const channelField = (label) => ({ label, helpText: `${label} help.`, placeholder: null, required: true })
 const channelPlugin = { type: 'cloak', displayName: 'Cloak', capabilityNames: ['inboundText', 'inboundGroupMessages'], configurationFields: [], bindingPresentation: { helpText: 'Bind a channel.', displayName: channelField('Display name'), allowedUsers: channelField('Allowed users'), direct: null, group: { label: 'Channel', helpText: 'A channel.', conversationId: channelField('Channel ID'), scopeId: null, threadId: null, subconversations: null }, discoverTopology: false } }
@@ -245,7 +246,7 @@ async function open(browser, origin, width, height, s) {
       return json(s.https)
     }
     if (pathname === '/api/agents') return json([{ id: agentId, ownerUserId: owner, name: 'Fixture agent', systemPrompt: 'Prompt', stepLimit: null, gender: null }])
-    if (pathname === `/api/agents/${agentId}/conversations`) return json([{ id: conversationId, ownerUserId: owner, agentId, title: 'Fixture conversation', providerId, providerName: 'Fixture provider', selectedModel: s.selectedModel, reasoningEffort: null, projectId: null, parentConversationId: null }])
+    if (pathname === '/api/conversations') return json(conversationList(url, [{ id: conversationId, ownerUserId: owner, agentId, title: 'Fixture conversation', providerId, providerName: 'Fixture provider', selectedModel: s.selectedModel, reasoningEffort: null, projectId: null, parentConversationId: null }]))
     if (pathname === `/api/conversations/${conversationId}/provider-selection`) {
       s.selectedModel = request.postDataJSON().model
       return json({ id: conversationId, ownerUserId: owner, agentId, title: 'Fixture conversation', providerId, providerName: 'Fixture provider', selectedModel: s.selectedModel, reasoningEffort: null, projectId: null, parentConversationId: null })
@@ -424,7 +425,7 @@ try {
       await openRail(page)
       await page.getByRole('button', { name: /Add device/ }).click()
       await page.getByRole('heading', { name: 'What adding a computer means' }).waitFor()
-      for (const text of ['Your Harness account can run commands on it', 'A command running on it can reach Harness', 'Its screen contents leave it', 'It will trust the Harness root', 'Keep it on your LAN', 'unsigned package', 'Windows 11', 'KDE Plasma X11', 'Edge, Chrome', rootPrint])
+      for (const text of ['Your Harness account can run commands on it', 'A command running on it can reach Harness', 'Its screen contents leave it', 'It will trust the Harness root', 'Keep it on your LAN', 'unsigned package', 'Windows 11', 'KDE Plasma on X11 (Ubuntu)', 'Sway (Arch)', 'Edge, Chrome', rootPrint])
         assert.ok(await page.getByText(text, { exact: false }).count() > 0, text)
       assert.equal(await page.locator('.devices-generic-installer').evaluate(element => element.scrollWidth <= element.clientWidth), true,
         'the installer name and checksum fit the setup panel')
@@ -492,6 +493,12 @@ try {
       await page.getByText(/no longer waiting/).waitFor({ timeout: AFTER_NEXT_POLL_MS })
       await page.getByRole('button', { name: 'Generate installer' }).click()
       await page.locator('.devices-commands').filter({ hasText: 'chmod +x' }).waitFor()
+      await page.getByText('On Arch Linux, do this first').click()
+      await page.getByText('hl.on("hyprland.start"', { exact: false }).waitFor()
+      const created = page.locator('.devices-created')
+      assert.match(await created.innerText(), /only after someone at that computer turns on Direct control/)
+      assert.equal(await created.evaluate(element => element.scrollWidth <= element.clientWidth), true, 'the commands scroll inside their own boxes')
+      await shot(page, `${label}-devices-arch-steps`)
       await context.close()
     })
 
@@ -952,12 +959,12 @@ try {
 
     if (!phone) await check(`${label}: without SSH support the reason is shown, keys and tests are disabled, and hosts stay editable`, async () => {
       const s = state()
-      s.ssh = { available: false, unavailableReason: 'This deployment has no per-account execution environment, so Harness cannot open SSH connections (Kubernetes only).', keys: [sshKeyRow()], hosts: [sshHostRow()] }
+      s.ssh = { available: false, unavailableReason: 'Harness opens SSH connections from an account\'s execution environment. This server has no execution environments, as with Docker Compose.', keys: [sshKeyRow()], hosts: [sshHostRow()] }
       const { page, context } = await open(browser, origin, width, height, s)
       await go(page, origin, 'devices')
       await page.getByRole('group', { name: 'SSH', exact: true }).getByRole('button', { name: /^SSH keys/ }).click()
       await page.getByRole('heading', { name: 'SSH connections are unavailable' }).waitFor()
-      await page.getByText(/Kubernetes only/).waitFor()
+      await page.getByText(/as with Docker Compose/).waitFor()
       assert.equal(await page.getByRole('button', { name: 'Generate key' }).isDisabled(), true)
       assert.equal(await page.getByRole('button', { name: 'Import key' }).isDisabled(), true)
       assert.equal(await page.getByRole('textbox', { name: 'Public key for homelab' }).inputValue(), `${sshPublicKey} harness:homelab`, 'keys are still listed')
