@@ -179,10 +179,12 @@ impl Shared {
         }
     }
 
-    /// Where the token of a screen-only session is kept. The two kinds of token are not interchangeable, and one
-    /// person can use desktops of both kinds on one computer.
+    /// Where the token of a screen-only session is kept. The two kinds of token are not interchangeable, nor are those
+    /// of two desktops: Sway's portal drops a request that comes with one from Hyprland's.
     pub fn screen_token_path(&self) -> PathBuf {
-        self.token_path.with_file_name("wayland-screencast-token")
+        let desktops = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_ascii_lowercase();
+        let desktop: String = desktops.chars().take_while(char::is_ascii_alphanumeric).collect();
+        self.token_path.with_file_name(format!("wayland-screencast-token-{desktop}"))
     }
 
     fn input_access(&self) -> InputAccess {
@@ -286,7 +288,7 @@ impl Shared {
     /// The streams of the granted session. Without one, a request starts and the caller gets the
     /// `permission_required` it reports.
     pub fn granted_streams(&self) -> Result<Vec<PortalStream>, DesktopError> {
-        if self.lock.is_locked() {
+        if self.lock.refuses_use() {
             return Err(DesktopError::Failed { code: errors::NO_INTERACTIVE_DESKTOP, message: "the session is locked".into() });
         }
         if let Status::Granted(streams) = &self.state.lock().unwrap().status {

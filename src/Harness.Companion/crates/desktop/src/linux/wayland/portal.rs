@@ -47,6 +47,8 @@ pub(crate) enum Command {
     RestoreClipboard(Option<Vec<u8>>, Sender<Result<(), String>>),
     /// The PipeWire side lost a stream, so the session is no use any more.
     StreamLost(String),
+    /// The desktop took away a stream it shared.
+    SharingEnded,
     /// A clipboard writer thread finished.
     TransferDone(u32, bool),
     HintDone(u32, bool),
@@ -124,6 +126,12 @@ async fn actor(shared: &Arc<Shared>, commands: &async_channel::Receiver<Command>
                 if let Some(session) = live.take() {
                     close(session).await;
                     end_session(shared, Status::Denied { at: Instant::now(), reason });
+                }
+            }
+            Command::SharingEnded => {
+                if let Some(session) = live.take() {
+                    close(session).await;
+                    end_session(shared, Status::NotRequested);
                 }
             }
             Command::Shutdown => {

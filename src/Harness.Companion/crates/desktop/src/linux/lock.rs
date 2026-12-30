@@ -14,8 +14,11 @@ const INITIAL_WAIT: Duration = Duration::from_millis(500);
 const CALL_TIMEOUT: Duration = Duration::from_secs(2);
 /// Lock screens of Wayland desktops that report nothing: while one runs, the screen is locked.
 const LOCK_PROGRAMS: [&str; 4] = ["swaylock", "hyprlock", "gtklock", "waylock"];
-/// How long one look at the running programs holds.
+/// How long one look at the running programs holds for what is shown.
 const PROGRAMS_VALID: Duration = Duration::from_millis(500);
+/// The same before a use of the desktop: a lock program has the keyboard moments after it starts, and typed text must
+/// not land in its password field. A look costs a few milliseconds at most.
+const PROGRAMS_VALID_FOR_USE: Duration = Duration::from_millis(20);
 
 /// Shown with a desktop that works but whose lock state nothing reports.
 const UNKNOWN_NOTE: &str = "This desktop does not say whether the screen is locked, so Harness can miss a lock screen it does not know.";
@@ -89,21 +92,27 @@ impl LockWatch {
         Self(Some(sources))
     }
 
-    pub fn state(&self) -> LockState {
+    fn state(&self, programs_valid: Duration) -> LockState {
         let Some(sources) = &self.0 else { return LockState::Unlocked };
         match combine([sources.screensaver.get(), sources.logind.get(), sources.compositor.get()]) {
-            LockState::Unknown if sources.lock_program_runs() => LockState::Locked,
+            LockState::Unknown if sources.lock_program_runs(programs_valid) => LockState::Locked,
             state => state,
         }
     }
 
+    /// For showing.
     pub fn is_locked(&self) -> bool {
-        self.state() == LockState::Locked
+        self.state(PROGRAMS_VALID) == LockState::Locked
+    }
+
+    /// Asked before every use of the desktop.
+    pub fn refuses_use(&self) -> bool {
+        self.state(PROGRAMS_VALID_FOR_USE) == LockState::Locked
     }
 
     /// What to say with a desktop that works.
     pub fn note(&self) -> Option<String> {
-        (self.state() == LockState::Unknown).then(|| UNKNOWN_NOTE.into())
+        (self.state(PROGRAMS_VALID) == LockState::Unknown).then(|| UNKNOWN_NOTE.into())
     }
 }
 
@@ -113,10 +122,10 @@ fn combine(states: [LockState; 3]) -> LockState {
 }
 
 impl Sources {
-    fn lock_program_runs(&self) -> bool {
+    fn lock_program_runs(&self, valid: Duration) -> bool {
         let mut last = self.programs.lock().unwrap();
         if let Some((at, runs)) = *last
-            && at.elapsed() < PROGRAMS_VALID
+            && at.elapsed() < valid
         {
             return runs;
         }
@@ -206,7 +215,7 @@ mod tests {
         ] {
             assert_eq!(combine(states), expected, "{states:?}");
         }
-        assert_eq!(LockWatch::default().state(), Unlocked, "a display that is not watched");
+        assert_eq!(LockWatch::default().state(PROGRAMS_VALID), Unlocked, "a display that is not watched");
         assert_eq!(Source::default().get(), Unknown);
     }
 

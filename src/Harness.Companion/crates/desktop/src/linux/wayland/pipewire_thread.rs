@@ -217,6 +217,19 @@ fn run_loop(
         })
         .register();
 
+    // A desktop can stop sharing without closing the session: when Sway's portal goes, nothing else says so and the
+    // stream only pauses. What it shared is gone then.
+    let registry = core.get_registry_rc().map_err(|error| error.to_string())?;
+    let (ended, ended_exit_flag, shared_nodes) = (commands.clone(), exiting.clone(), nodes.to_vec());
+    let _registry_listener = registry
+        .add_listener_local()
+        .global_remove(move |id| {
+            if shared_nodes.contains(&id) && !ended_exit_flag.get() {
+                let _ = ended.try_send(Command::SharingEnded);
+            }
+        })
+        .register();
+
     let mut streams = Vec::new();
     for &node_id in nodes {
         let properties = pw::properties::properties! {

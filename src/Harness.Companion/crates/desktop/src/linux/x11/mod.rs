@@ -63,7 +63,7 @@ impl X11Backend {
 
 impl Shared {
     fn check_unlocked(&self) -> Result<(), DesktopError> {
-        if self.lock.is_locked() {
+        if self.lock.refuses_use() {
             return Err(DesktopError::Failed { code: errors::NO_INTERACTIVE_DESKTOP, message: "the session is locked".into() });
         }
         Ok(())

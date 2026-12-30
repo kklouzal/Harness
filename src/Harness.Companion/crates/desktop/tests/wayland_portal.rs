@@ -770,8 +770,9 @@ fn direct_control_works_only_while_it_is_on_and_the_screen_is_shared() {
     // The switch starts off each time, and a grant is asked for again only where the desktop keeps none.
     let again = WaylandBackend::open_with(&token, SessionKind::Full).unwrap();
     std::thread::sleep(Duration::from_secs(3));
-    println!("after a restart: {:?}, token kept: {}", again.readiness(), dir.join("wayland-screencast-token").exists());
-    assert_eq!(again.readiness().ready, dir.join("wayland-screencast-token").exists());
+    let kept = std::fs::read_dir(&dir).unwrap().any(|file| file.unwrap().file_name().to_string_lossy().starts_with("wayland-screencast-token"));
+    println!("after a restart: {:?}, token kept: {kept}", again.readiness());
+    assert_eq!(again.readiness().ready, kept);
     assert_eq!(again.input_access(), InputAccess::Direct { on: false });
     drop(again);
     let _ = std::fs::remove_dir_all(dir);
