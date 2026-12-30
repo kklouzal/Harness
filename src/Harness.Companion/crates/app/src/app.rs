@@ -1309,7 +1309,10 @@ impl App {
             trust: self.trust_summary(&config.instance_id),
             start_at_sign_in: platform::startup_for(&self.options.paths).is_enabled(),
             desktop_readiness: match readiness {
-                DesktopReadiness { ready: true, backend, .. } => format!("Ready ({})", backend.unwrap_or_default()),
+                DesktopReadiness { ready: true, backend, reason } => {
+                    let ready = format!("Ready ({}).", backend.unwrap_or_default());
+                    reason.into_iter().fold(ready, |ready, note| format!("{ready} {note}"))
+                }
                 DesktopReadiness { reason, .. } => reason.unwrap_or_else(|| "Not ready".into()),
             },
             desktop_permission_required: self.desktop.permission_required(),

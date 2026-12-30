@@ -233,7 +233,8 @@ impl DesktopBackend for WaylandBackend {
         if self.shared.lock.is_locked() {
             return Readiness { ready: false, backend: BACKEND, reason: Some("the session is locked".into()), code: Some(errors::NO_INTERACTIVE_DESKTOP) };
         }
-        readiness_of(&self.shared.state.lock().unwrap())
+        let readiness = readiness_of(&self.shared.state.lock().unwrap());
+        Readiness { reason: readiness.reason.or_else(|| self.shared.lock.note()), ..readiness }
     }
 
     fn layout(&self) -> Result<Layout, DesktopError> {

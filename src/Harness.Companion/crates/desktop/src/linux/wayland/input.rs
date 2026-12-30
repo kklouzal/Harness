@@ -108,7 +108,7 @@ impl Input for WaylandInput {
 
     fn scroll(&mut self, dx: i32, dy: i32, unit: ScrollUnit) -> Result<(), DesktopError> {
         self.streams()?;
-        let kde = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| desktop.split(':').any(|name| name.eq_ignore_ascii_case("KDE")));
+        let kde = crate::linux::desktop_is("KDE");
         match unit {
             ScrollUnit::WheelTicks => {
                 let units = if kde { KDE_UNITS_PER_WHEEL_TICK } else { 1 };

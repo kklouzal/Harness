@@ -40,7 +40,8 @@ pub struct Layout {
 pub struct Readiness {
     pub ready: bool,
     pub backend: &'static str,
-    /// Why not ready, phrased for a person, for example a missing portal grant or a locked session.
+    /// Why not ready, phrased for a person, for example a missing portal grant or a locked session. With a ready
+    /// desktop, what it cannot do or tell.
     pub reason: Option<String>,
     /// `permission_required` or `no_interactive_desktop` when not ready.
     pub code: Option<&'static str>,
