@@ -673,27 +673,6 @@ that asks for thinking off fails unless the overrides below say what to send. Th
 override's `on` and `off` are offered beside the listed efforts. An older server without the list, and
 vLLM, advertise no thinking controls, so their choices come only from the overrides.
 
-### Reasoning of earlier turns
-
-A chat template decides whether the model sees the reasoning of earlier turns. Many drop it at each new user message. The
-prompt then differs from the cached one from the previous user message on, and the server reads everything after it again:
-after a Stop, a normal end, a wake or a steering message. Harness therefore sends the reasoning of all turns
-back wherever the server or its template keeps it, and sends the template's own switch when it has one:
-
-| Provider | How Harness knows | What it sends |
-|---|---|---|
-| llama.cpp | `/props` says `chat_template_caps.supports_preserve_reasoning: true` | `reasoning_content`, and `chat_template_kwargs.preserve_reasoning: true`, which the server passes on under its template's own name |
-| vLLM | `/tokenize` renders a short conversation whose earlier turn has reasoning, first as it is, then with the switches | `reasoning`, and when only the switches keep it `chat_template_kwargs` with `preserve_thinking: true` (Qwen 3.6, Gemma 4) and `clear_thinking: false` (GLM) |
-| TensorFold | `preserve_reasoning: true`, or the same render through `/v1/tokenize` (a server says nothing when its template keeps reasoning only in requests with tools, as DeepSeek V4's does) | `reasoning_content` or the declared field, and the same switches when needed |
-
-The check generates nothing and is part of the discovery above. A template that keeps reasoning only with a switch gets the
-switch with every request, so the prompt stays the same from one request to the next. Gemma 4's switch keeps the reasoning of
-steps with tool calls and still drops that of the reply after them, as its model card asks; the server then reads
-only that reply again. The reasoning counts in the prompt
-size, the context limit and compaction like everything else that is sent. It makes the prompt longer, but the server has it
-cached. A template that drops earlier reasoning and has no switch still reads the turns after the previous user message
-again. That is the template's rule, and Harness does not work around it.
-
 A supported binary toggle advertises `off` and `on`. Graded models advertise only their
 verified canonical efforts, with `off` only when disabling reasoning is supported.
 The nullable catalog field `reasoningEffortAliases` records supported earlier spellings;
@@ -724,6 +703,54 @@ The keyword and distinct on/off values must be supplied together. Top-level plac
 limited to recognized reasoning fields so overrides cannot replace model, messages, tools,
 or token limits. Overrides apply to every model selected through that provider; use separate
 provider entries when models need different overrides. Leave these fields blank for discovery.
+
+### Reasoning of earlier turns
+
+A chat template decides whether the model sees the reasoning of earlier turns. Many drop it at each new user message. The
+prompt then differs from the cached one from the previous user message on, and the server reads everything after it again:
+after a Stop, a normal end, a wake or a steering message. Harness therefore sends the reasoning of all turns
+back wherever the server or its template keeps it, and sends the template's own switch when it has one:
+
+| Provider | How Harness knows | What it sends |
+|---|---|---|
+| llama.cpp | `/props` says `chat_template_caps.supports_preserve_reasoning: true` | `reasoning_content`, and `chat_template_kwargs.preserve_reasoning: true`, which the server passes on under its template's own name |
+| vLLM | `/tokenize` renders a short conversation whose earlier turn has reasoning, first as it is, then with the switches | `reasoning`, and when only the switches keep it `chat_template_kwargs` with `preserve_thinking: true` (Qwen 3.6, Gemma 4) and `clear_thinking: false` (GLM) |
+| TensorFold | `preserve_reasoning: true`, or the same render through `/v1/tokenize` (a server says nothing when its template keeps reasoning only in requests with tools, as DeepSeek V4's does) | `reasoning_content` or the declared field, and the same switches when needed |
+
+The check generates nothing and is part of the discovery above. A template that keeps reasoning only with a switch gets the
+switch with every request, so the prompt stays the same from one request to the next. Gemma 4's switch keeps the reasoning of
+steps with tool calls and still drops that of the reply after them, as its model card asks; the server then reads
+only that reply again. The reasoning counts in the prompt
+size, the context limit and compaction like everything else that is sent. It makes the prompt longer, but the server has it
+cached. A template that drops earlier reasoning and has no switch still reads the turns after the previous user message
+again. That is the template's rule, and Harness does not work around it.
+
+### The date at the start of the prompt
+
+Some chat templates write today's date at the start of every prompt. At midnight on the server's clock (often UTC) the
+prompt then differs from its first line on, and the server reads each open conversation again in full. Harness gives such a template
+the day the context window began, that is the day of its last compaction or else of its first message, in the
+[instance time zone](../deploy/kubernetes/sites/home/README.md#time-zone). The date stays the same for as long as the window
+lasts, and the model reads today's date in the [status](context.md#context_status) of each run. When the two differ, the status says so.
+
+Harness looks for three arguments: `current_date` (Muse), `date_string` (Llama) and `conversation_start_date` (LLM-jp).
+
+| Provider | How Harness knows |
+|---|---|
+| llama.cpp | The template in `/props` names one of the arguments, and `/apply-template` shows a date given with it. A sleeping server is not woken: its template alone answers |
+| vLLM, TensorFold | The conversation rendered for the check above, or the prompt that comes with TensorFold's metadata, has the server's date in it; then one more render shows a date given with the arguments |
+
+This generates nothing. It adds one request per discovery, only for a template that writes a date (or, on llama.cpp, names one of the arguments).
+The argument goes out as `chat_template_kwargs` with every request of the conversation, counts included. A request without a
+status in it keeps the server's date, because nothing else would tell the model what day it is.
+
+Where Harness changes nothing:
+
+- **The template writes the date and takes none.** gpt-oss, Solar Open, Hunyuan A13B and, with tools, LFM2.5-VL. The first request of a day
+  reads the conversation again. A template file without the date, or with a fixed one, avoids that (`--chat-template-file` on
+  llama.cpp, `--chat-template` on vLLM); for gpt-oss, vLLM also reads the date from `VLLM_SYSTEM_START_DATE`.
+- **The date never changes.** Llama 3.1 and 3.3 write a fixed date on vLLM. llama.cpp sets it to today, so there Harness gives it the day.
+- **No date, or only without a system message.** Qwen, Gemma, GLM, DeepSeek, Mistral Small, Granite. Harness always sends a system message.
 
 ## Prompt caching and accounting
 

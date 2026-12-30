@@ -32,7 +32,9 @@ internal sealed record ProviderThinkingProfile(
     VllmPromptPreparation PromptPreparation = VllmPromptPreparation.Unqualified,
     // Template arguments that make the template keep the reasoning of earlier turns, sent with every request. A template
     // that drops it at each new user message changes the prompt from that point on, and the provider reads it all again.
-    IReadOnlyDictionary<string, JsonElement>? ReplayArguments = null)
+    IReadOnlyDictionary<string, JsonElement>? ReplayArguments = null,
+    // The template writes the server's day at the start of the prompt unless this argument gives it another.
+    PromptDate? Date = null)
 {
     internal static readonly ProviderThinkingProfile Unknown = new(
         ThinkingControl.Unknown, FrozenDictionary<string, ThinkingControl>.Empty, "unknown");
@@ -74,6 +76,16 @@ internal sealed record ProviderThinkingProfile(
         Selections.TryGetValue(CanonicalSelection(selection), out var control) ? control
             : throw new ProviderUnavailableException("The selected thinking mode is not supported by the effective provider model.");
 
+    /// <summary>The template arguments of a request with these messages.</summary>
+    internal void ApplyTemplate(Dictionary<string, object?> payload, IReadOnlyList<HarnessMessage> messages)
+    {
+        ApplyReplay(payload);
+        // The day the context began, for as long as it lasts: a day that changes at the start of the prompt makes the provider read
+        // all of it again. Only where a status in the prompt tells the model today's date.
+        if (Date is { } date && messages is [{ ContextDay: { } day }, ..] && messages.Any(message => message.RuntimeStatusFrame))
+            ThinkingControl.TemplateArguments(payload)[date.Argument] = date.Text(day);
+    }
+
     internal void ApplyReplay(Dictionary<string, object?> payload)
     {
         if (ReplayArguments is null) return;
@@ -105,6 +117,32 @@ internal sealed record ProviderThinkingProfile(
             ReasoningEffortAliases = ReasoningEffortAliases?.Where(pair => selections.ContainsKey(pair.Value))
                 .ToFrozenDictionary(StringComparer.Ordinal)
         };
+}
+
+/// <summary>A chat template's argument for the date it writes, and the form it writes the server's day in without it.</summary>
+/// <param name="ProbeYear">A year no clock shows, another one for each argument.</param>
+internal sealed record PromptDate(string Argument, string Format, int ProbeYear)
+{
+    // Those of the official templates in use: Muse; Llama; LLM-jp. gpt-oss and others that write the date take none.
+    internal static readonly IReadOnlyList<PromptDate> Known =
+    [
+        new("current_date", "yyyy-MM-dd", 2971),
+        new("date_string", "dd MMM yyyy", 2972),
+        new("conversation_start_date", "yyyy-MM-dd", 2973)
+    ];
+
+    internal string Text(DateOnly day) => day.ToString(Format, System.Globalization.CultureInfo.InvariantCulture);
+
+    internal DateOnly ProbeDay => new(ProbeYear, 1, 2);
+
+    internal bool IsWrittenIn(string rendered, DateOnly day) => Joined(rendered).Contains(Joined(Text(day)), StringComparison.Ordinal);
+
+    /// <summary>Whether a template's source names the argument, as a variable of its own.</summary>
+    internal bool IsNamedIn(string template) => System.Text.RegularExpressions.Regex.IsMatch(template,
+        $@"(?<![\w.]){Argument}\b", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    // vLLM gives a prompt as its tokenizer's pieces, some of which mark a space with a character of their own (U+0120, U+2581).
+    private static string Joined(string text) => string.Concat(text.Where(character => character is not (' ' or (char)0x120 or (char)0x2581)));
 }
 
 internal static class ProviderThinkingProfiles

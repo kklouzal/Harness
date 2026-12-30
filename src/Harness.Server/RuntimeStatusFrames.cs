@@ -141,7 +141,7 @@ internal static class RuntimeStatusFrames
             {
                 if (!frame.SystemRole)
                 {
-                    result.Add(message.WithContent(frame.Content + "\n\n" + message.Content));
+                    result.Add(message.WithRuntimeStatus(frame.Content));
                     continue;
                 }
                 result.Add(HarnessMessage.PersistedRuntimeStatus(frame.Content));
@@ -232,7 +232,7 @@ internal static class RuntimeStatusFrames
         if (userIndex < 0)
             throw new InvalidOperationException("A Harness runtime status requires its run's durable input message.");
         if (systemRole) projected.Insert(userIndex, HarnessMessage.PersistedRuntimeStatus(status));
-        else projected[userIndex] = projected[userIndex].WithContent(status + "\n\n" + projected[userIndex].Content);
+        else projected[userIndex] = projected[userIndex].WithRuntimeStatus(status);
 
         var aggregateBytes = 0;
         var boundary = HarnessReasoningReplay.LastUserBoundary(projected);
@@ -313,8 +313,11 @@ internal sealed class RuntimeStatusSink(Guid ownerUserId, Guid anchorMessageId, 
     Func<bool, string, CancellationToken, Task<bool>> record,
     Func<CancellationToken, Task<SubagentStore.TeamStatus?>>? team = null,
     Func<SubagentStore.TeamStatus, CancellationToken, Task>? teamRecorded = null, bool multiUserChannel = false,
-    string? scheduleLine = null, string? mcpLine = null)
+    string? scheduleLine = null, string? mcpLine = null, bool datesPrompt = false)
 {
+    /// <summary>The provider's template writes the day the context began at the start of the prompt (ProviderThinkingProfile.Date).</summary>
+    internal bool DatesPrompt { get; } = datesPrompt;
+
     /// <summary>A cron run's deadline line (ScheduledRunTimeLimit.StatusLine) for its new status.</summary>
     internal string? ScheduleLine { get; } = scheduleLine;
 

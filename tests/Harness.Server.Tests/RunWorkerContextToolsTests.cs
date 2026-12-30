@@ -507,6 +507,8 @@ public sealed partial class RunWorkerContextToolsTests
             }
             static void Verify(IReadOnlyList<HarnessMessage> messages)
             {
+                // Every request of this context window has the day of its compaction for the template, also when it is only counted.
+                Assert.Equal(InstanceTimeZone.Day(new DateTime(2026, 1, 4, 0, 0, 0, DateTimeKind.Utc), InstanceTimeZone.Current), messages[0].ContextDay);
                 var oldResult = Assert.Single(messages, message => message.ToolCallId == "old-skill");
                 Assert.DoesNotContain("OLD_MANUAL_BODY", oldResult.Content!);
                 Assert.Contains("32f39057-c67c-4441-a74d-dd2b3c5d02ae", oldResult.Content!);

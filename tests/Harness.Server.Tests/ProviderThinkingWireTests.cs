@@ -291,7 +291,7 @@ public sealed class ProviderThinkingWireTests
             Assert.EndsWith("/v1/tokenize", request.RequestUri!.AbsolutePath);
             using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
             // Discovery's own two: the server's statement, and whether its template keeps earlier reasoning.
-            Assert.Equal(probes == 0 ? "Reply briefly." : "Look at the file.", body.RootElement.GetProperty("messages")[0].GetProperty("content").GetString());
+            Assert.Equal(probes == 0 ? "Reply briefly." : "Go on.", body.RootElement.GetProperty("messages").EnumerateArray().Last().GetProperty("content").GetString());
             probes++;
             return Json("""
                 {"harness_tokenizer_version":1,"model":"model","context_length":8192,"count":3,

@@ -33,6 +33,12 @@ public sealed partial class RunWorkerPostgreSqlTests
     {
         internal List<string> Bodies { get; } = [];
 
+        /// <summary>The server's day, which its template writes first in every prompt; null: it writes none.</summary>
+        internal DateOnly? Day { get; set; }
+
+        /// <summary>The template's argument for another day.</summary>
+        internal PromptDate? Date { get; init; }
+
         internal string Render(string body)
         {
             using var request = JsonDocument.Parse(body);
@@ -56,7 +62,9 @@ public sealed partial class RunWorkerPostgreSqlTests
             };
             var messages = request.GetProperty("messages").EnumerateArray().ToArray();
             var lastUser = Array.FindLastIndex(messages, message => message.GetProperty("role").GetString() == "user");
-            var prompt = new StringBuilder(tools ? declared.GetRawText() : "");
+            var prompt = new StringBuilder(Day is not { } today ? "" : "Current date: " + (kwargs.ValueKind == JsonValueKind.Object
+                && kwargs.TryGetProperty(Date!.Argument, out var day) ? day.GetString() : Date!.Text(today)) + "\n");
+            if (tools) prompt.Append(declared.GetRawText());
             for (var index = 0; index < messages.Length; index++)
             {
                 var message = messages[index];
@@ -97,6 +105,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             {
                 "props" => new
                 {
+                    chat_template = Date is null ? "" : "{{ " + Date.Argument + " }}",
                     chat_template_caps = new
                     {
                         supports_tools = true,
@@ -104,6 +113,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                         supports_preserve_reasoning = template != EarlierReasoning.Dropped
                     }
                 },
+                "apply-template" => new { prompt = Render(body) },
                 "tokenizer_info" => new { chat_template = "template" },
                 "models" => new { data = new[] { new { id = "test-model", max_model_len = 1_000_000 } } },
                 "health" => new { ok = true, backend = "tensorfold", context_length = 1_000_000 },
@@ -203,6 +213,88 @@ public sealed partial class RunWorkerPostgreSqlTests
             return data;
         }
 
+        private static OpenAiCompatibleProviderAdapter Adapter(string providerType, StubHttpClientFactory factory, ThinkingControlDiscovery discovery)
+        {
+            var context = new OpenAiCompatibleContextService(factory, discovery);
+            return providerType switch
+            {
+                ProviderTypes.Vllm => new VllmProviderAdapter(context, new ProviderStatusProbe(factory),
+                    new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory)),
+                ProviderTypes.TensorFold => new TensorFoldProviderAdapter(new TensorFoldContextService(context, discovery),
+                    new ProviderStatusProbe(factory), new OpenAiChatTransport(factory, discovery)),
+                _ => new LlamaCppProviderAdapter(context, new ProviderStatusProbe(factory),
+                    new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory))
+            };
+        }
+
+        // A template that writes the server's day at the start of the prompt (Muse, Llama 3.2): the provider would read all of the
+        // conversation again with the first request after midnight. Harness gives it the day the context began, and tells today's in
+        // the run's status, as a system message or before the user's text. Without a status the template keeps today's date.
+        [PostgreSqlTheory]
+        [InlineData(ProviderTypes.LlamaCpp, "current_date", true)]
+        [InlineData(ProviderTypes.LlamaCpp, "date_string", false)]
+        [InlineData(ProviderTypes.Vllm, "date_string", true)]
+        [InlineData(ProviderTypes.Vllm, "current_date", false)]
+        [InlineData(ProviderTypes.TensorFold, "conversation_start_date", true)]
+        [InlineData(ProviderTypes.TensorFold, "current_date", false)]
+        [InlineData(ProviderTypes.LlamaCpp, "current_date", null)]
+        public async Task TheFirstRequestAfterMidnightKeepsWhatTheProviderHasRead(string providerType, string argument, bool? systemRole)
+        {
+            var token = TestContext.Current.CancellationToken;
+            var fixture = await CreateFixture();
+            try
+            {
+                var workspace = Workspace(fixture);
+                var began = await ScalarAsync<DateTime>(fixture.ConnectionString,
+                    "SELECT min(created_at) FROM messages WHERE conversation_id=@id", fixture.ConversationId);
+                var firstDay = InstanceTimeZone.Day(began, InstanceTimeZone.Current);
+                var date = PromptDate.Known.Single(candidate => candidate.Argument == argument);
+                using var server = new TemplateServer(providerType, EarlierReasoning.Kept, (_, _) => Task.FromResult(Sse(HttpStatusCode.OK,
+                    Delta(providerType == ProviderTypes.Vllm ? "reasoning" : "reasoning_content", Reasoning(1)) + TextStream("Done."))))
+                { Date = date, Day = firstDay };
+                using var client = new HttpClient(server);
+                async Task RunAsync(DateTime now)
+                {
+                    // Harness has started again in between, so the template is asked again too.
+                    var factory = new StubHttpClientFactory(server);
+                    var adapter = Adapter(providerType, factory, new ThinkingControlDiscovery(factory, timeProvider: new FixedClock(now)));
+                    await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, client,
+                        (await ClaimStoredAsync(fixture.ConnectionString, providerType)).Executed, providerTurnExecutor: adapter.TurnExecutor,
+                        providerPromptMetrics: new StaticRunProviderAdapter(providerType,
+                            new OpenAiChatStreamParser.ProviderTurn("unused", null, [], HarnessFinishReason.Completed, null)),
+                        providerDisplayName: adapter.Descriptor.DisplayName, runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(50),
+                        runtimeContextStatusService: systemRole is null ? null : new RuntimeContextStatusService(new FixedClock(now)),
+                        providerRuntimeSystemMessage: systemRole is { } late ? new RuntimeStatusCapability(late) : null, cancellationToken: token);
+                }
+
+                await RunAsync(began);
+                await SetProviderTypeAsync(fixture, providerType);
+                var known = server.Render(server.Bodies[^1]) + Reasoning(1) + "</think>Done.";
+                Assert.StartsWith($"Current date: {date.Text(firstDay)}\n", known, StringComparison.Ordinal);
+                Assert.DoesNotContain("Today is", known, StringComparison.Ordinal);
+
+                server.Day = firstDay.AddDays(1);
+                await QueueToolReplayContinuationAsync(fixture);
+                await RunAsync(began.AddDays(1));
+
+                var prompt = server.Render(server.Bodies[^1]);
+                if (systemRole is null)
+                {
+                    Assert.StartsWith($"Current date: {date.Text(firstDay.AddDays(1))}\n", prompt, StringComparison.Ordinal);
+                    return;
+                }
+                Assert.StartsWith(known, prompt, StringComparison.Ordinal);
+                Assert.Contains($"\nToday is {firstDay.AddDays(1):yyyy-MM-dd}; the date at the start of the prompt is the day this context began.\n",
+                    prompt[known.Length..], StringComparison.Ordinal);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        private sealed class FixedClock(DateTime now) : TimeProvider
+        {
+            public override DateTimeOffset GetUtcNow() => new(now, TimeSpan.Zero);
+        }
+
         [PostgreSqlTheory]
         [MemberData(nameof(Cases))]
         public async Task TheNextRequestKeepsWhatTheProviderHasRead(string providerType, EarlierReasoning template, RunEnding ending)
@@ -280,16 +372,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 using var client = new HttpClient(server);
                 var factory = new StubHttpClientFactory(server);
                 var discovery = new ThinkingControlDiscovery(factory);
-                var context = new OpenAiCompatibleContextService(factory, discovery);
-                OpenAiCompatibleProviderAdapter adapter = providerType switch
-                {
-                    ProviderTypes.Vllm => new VllmProviderAdapter(context, new ProviderStatusProbe(factory),
-                        new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory)),
-                    ProviderTypes.TensorFold => new TensorFoldProviderAdapter(new TensorFoldContextService(context, discovery),
-                        new ProviderStatusProbe(factory), new OpenAiChatTransport(factory, discovery)),
-                    _ => new LlamaCppProviderAdapter(context, new ProviderStatusProbe(factory),
-                        new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory))
-                };
+                var adapter = Adapter(providerType, factory, discovery);
                 steering = new RunSteeringService(PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"),
                     new ProviderPluginDescriptorCatalog([adapter]), new RunSteeringCoordinator(), cancellation, broadcaster, notifications);
                 var metrics = new StaticRunProviderAdapter(providerType,

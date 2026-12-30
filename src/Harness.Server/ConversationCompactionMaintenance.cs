@@ -694,7 +694,6 @@ internal sealed class ConversationCompactionMaintenance(
         var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(0), isSubagent, codingOverlay, mcpInstructions,
             multiUserChannel, delegates, voiceBinding && !isSubagent, subagents?.InPrompt ?? SubagentNumber.Automatic);
         var active = ActiveConversationCompaction.Read(reader, 1);
-        var compactedAt = reader.IsDBNull(11) ? (DateTime?)null : reader.GetDateTime(11);
 
         var messages = new List<HarnessDurableMessage>();
         await reader.NextResultAsync(cancellationToken);
@@ -705,7 +704,7 @@ internal sealed class ConversationCompactionMaintenance(
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            tools.Add(HarnessDurableToolExecution.Read(reader, compactedAt, omitCompactedPayloads ? 17 : null));
+            tools.Add(HarnessDurableToolExecution.Read(reader, active?.CompletedAt, omitCompactedPayloads ? 17 : null));
         }
         var replayHistory = HarnessReasoningReplay.Project(messages, tools, replayPolicy);
         messages = replayHistory.Messages.ToList();

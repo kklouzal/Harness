@@ -1316,7 +1316,7 @@ internal sealed class RunWorker(
             cancellationToken,
             claim.ProviderReasoningEffort,
             contextTools.RecordMeasurement, replayPolicy: replayPolicy, prepareReasoning: PrepareReasoningAsync,
-            statusSink: context.StatusSink(connectionString, claim), bounds: bounds));
+            statusSink: context.StatusSink(connectionString, claim, modelSupport.DatesPrompt), bounds: bounds));
         messages = preparedPrompt.Messages;
         preparedMaxCompletionTokens = preparedPrompt.MaxCompletionTokens;
         // The last boundary offered new skill guidance, which the next request's admission may still drop.
@@ -1364,7 +1364,7 @@ internal sealed class RunWorker(
                 promptMetrics, runtimeSettingsAccessor, runtimeContextStatusService,
                 providerRuntimeSystemMessage, cancellationToken, claim.ProviderReasoningEffort,
                 contextTools.RecordMeasurement, replayPolicy: replayPolicy, prepareReasoning: PrepareReasoningAsync,
-                statusSink: context.StatusSink(connectionString, claim), bounds: bounds);
+                statusSink: context.StatusSink(connectionString, claim, modelSupport.DatesPrompt), bounds: bounds);
             messages = refreshed.Messages;
             return refreshed;
         }
@@ -1388,7 +1388,7 @@ internal sealed class RunWorker(
                 var wanted = await selection.CatalogAsync(change, cancellationToken);
                 toolCatalog.UseMcp(wanted);
                 var rebuilt = messages.ToList();
-                rebuilt[0] = HarnessMessage.Instruction(HarnessTranscript.WithCompactionAwareness(context.SystemPrompt(wanted.Instructions)));
+                rebuilt[0] = rebuilt[0].WithContent(HarnessTranscript.WithCompactionAwareness(context.SystemPrompt(wanted.Instructions)));
                 if (await OrPauseAsync(CountWithRoomAsync(rebuilt)) is { } counted && await selection.AdoptAsync(change, cancellationToken))
                 {
                     messages = rebuilt;
@@ -2212,7 +2212,7 @@ internal sealed class RunWorker(
                     HarnessToolChoice.Auto, promptMetrics, runtimeSettingsAccessor,
                     runtimeContextStatusService, providerRuntimeSystemMessage, cancellationToken,
                     claim.ProviderReasoningEffort, contextTools.RecordMeasurement, MaintainRequestAsync, replayPolicy, PrepareReasoningAsync,
-                    context.StatusSink(connectionString, claim), bounds));
+                    context.StatusSink(connectionString, claim, modelSupport.DatesPrompt), bounds));
                 messages = refreshed.Messages;
                 preparedMaxCompletionTokens = refreshed.MaxCompletionTokens;
             }
@@ -5834,7 +5834,8 @@ internal sealed class RunWorker(
             if ((counted ?? bounds!.Estimate(messages)) is not { } promptTokens) return false;
             var status = await runtimeContextStatusService.CreateAsync(
                 statusSink!.OwnerUserId, promptTokens, contextMaximum, cancellationToken,
-                providerRuntimeSystemMessage!.RuntimeSystemMessageTools, statusSink.MultiUserChannel, estimated: counted is null);
+                providerRuntimeSystemMessage!.RuntimeSystemMessageTools, statusSink.MultiUserChannel, estimated: counted is null,
+                promptDay: statusSink.DatesPrompt ? messages[0].ContextDay : null);
             var team = await statusSink.ReadTeamAsync(cancellationToken);
             if (team is not null) status = RuntimeContextStatusService.WithTeam(status, team.Lines);
             if (statusSink.ScheduleLine is { } schedule) status = RuntimeContextStatusService.WithTeam(status, schedule);
@@ -6355,7 +6356,6 @@ internal sealed class RunWorker(
             ? null
             : reader.GetString(3);
         var compaction = ActiveConversationCompaction.Read(reader, 4);
-        var compactedAt = reader.IsDBNull(14) ? (DateTime?)null : reader.GetDateTime(14);
         var scopeId = reader.GetGuid(15);
         var omitNext = reader.GetBoolean(16);
         var durableMessages = new List<HarnessDurableMessage>();
@@ -6369,7 +6369,7 @@ internal sealed class RunWorker(
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            durableTools.Add(HarnessDurableToolExecution.Read(reader, compactedAt, payloadOmit ? 17 : null));
+            durableTools.Add(HarnessDurableToolExecution.Read(reader, compaction?.CompletedAt, payloadOmit ? 17 : null));
         }
 
         // Other windows are retired when this run records; the scope holds few rows.
@@ -7910,13 +7910,13 @@ internal sealed class RunWorker(
         internal bool Lead => MainAgent && SubagentLimit != 0;
 
         // The team lines (SubagentStore.TeamStatusAsync) join the status when it is first created for the run.
-        internal RuntimeStatusSink StatusSink(string connectionString, RunClaim claim) =>
+        internal RuntimeStatusSink StatusSink(string connectionString, RunClaim claim, bool datesPrompt = false) =>
             new(claim.OwnerUserId, StatusAnchor, StatusRecorded, (systemRole, content, token) => RuntimeStatusFrames.RecordAsync(
                 connectionString, claim, ScopeId, StatusWindow, StatusAnchor, systemRole, content, token),
                 token => SubagentStore.TeamStatusAsync(connectionString, claim, MainAgent, Ledger, token, SubagentLimit),
                 (team, token) => SubagentStore.RecordDigestAsync(connectionString, claim, team, token), MultiUserChannel,
                 claim.CronDeadline is { } deadline && claim.CronMaxRunSeconds is { } seconds
-                    ? ScheduledRunTimeLimit.StatusLine(deadline, seconds, InstanceTimeZone.Current) : null, McpChange);
+                    ? ScheduledRunTimeLimit.StatusLine(deadline, seconds, InstanceTimeZone.Current) : null, McpChange, datesPrompt);
     }
     internal sealed record PreparedPrompt(
         List<HarnessMessage> Messages,
