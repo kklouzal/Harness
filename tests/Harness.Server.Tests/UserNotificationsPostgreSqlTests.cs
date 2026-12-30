@@ -326,9 +326,11 @@ public sealed class UserNotificationsPostgreSqlTests
             async Task<long> EventAsync(string kind, string age, bool published, Guid? question = null)
             {
                 await using var insert = new NpgsqlCommand($"""
-                    WITH run AS (INSERT INTO runs (id, owner_user_id, conversation_id, status) VALUES (gen_random_uuid(), @owner, @conversation, 'succeeded') RETURNING id)
+                    WITH run AS (INSERT INTO runs (id, owner_user_id, conversation_id, status)
+                        SELECT gen_random_uuid(), @owner, @conversation, 'succeeded' WHERE @question IS NULL RETURNING id)
                     INSERT INTO user_notification_events (owner_user_id, conversation_id, run_id, question_execution_id, kind, created_at, published_at)
-                    SELECT @owner, @conversation, run.id, @question, @kind, clock_timestamp() - @age::interval, CASE WHEN @published THEN clock_timestamp() END FROM run RETURNING id;
+                    SELECT @owner, @conversation, turn.id, @question, @kind, clock_timestamp() - @age::interval, CASE WHEN @published THEN clock_timestamp() END
+                    FROM (SELECT id FROM run UNION ALL SELECT run_id FROM tool_executions WHERE id = @question) turn RETURNING id;
                     """, connection);
                 insert.Parameters.AddWithValue("owner", owner.Id);
                 insert.Parameters.AddWithValue("conversation", conversation.Id);
@@ -372,7 +374,13 @@ public sealed class UserNotificationsPostgreSqlTests
             Assert.Empty(none.Events);
             await EventAsync("turn_completed", "25 hours", published: true);
             var failed = await EventAsync("turn_failed", "2 hours", published: true);
-            await EventAsync("needs_input", "1 hour", published: true, question: Guid.NewGuid());
+            var answered = await InsertPendingQuestionAsync(connectionString, owner.Id, conversation);
+            await EventAsync("needs_input", "1 hour", published: true, question: answered);
+            await using (var answer = new NpgsqlCommand("DELETE FROM pending_user_questions WHERE tool_execution_id = @question;", connection))
+            {
+                answer.Parameters.AddWithValue("question", answered);
+                Assert.Equal(1, await answer.ExecuteNonQueryAsync(token));
+            }
             var waiting = await InsertPendingQuestionAsync(connectionString, owner.Id, conversation);
             var asked = await EventAsync("needs_input", "1 hour", published: true, question: waiting);
             await EventAsync("turn_completed", "0 seconds", published: false);
