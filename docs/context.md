@@ -32,7 +32,7 @@ Everything before it only asks whether there is plenty of room, and uses a bound
 |---|---|---|
 | Tool-pair and conversation maintenance when a run starts | No count | One count, from which the other has a bound |
 | Runtime status, once per run | Joins the prompt before its count; its context line says `about`, from the last count and a third of the bytes added | Counts without and with the block |
-| Skill guidance that may be dropped | Kept; counted with the prompt. Its own bytes must also be within its allowance | Counts without it, then with it, and again after each procedure dropped |
+| Skill guidance that may be dropped | Kept; counted with the prompt. Its own bytes must also be within its allowance (attached skills: a quarter of the context) | Counts without it, then with it, and again after each procedure that is dropped or replaced by its [card](skills.md#large-skills) |
 | A note on a tool result | Joins the prompt before its count | Counts without and with the note |
 
 "With room" means that the bound is below the compaction trigger and leaves the reply its reserve. For ordinary text it is about four times the tokens really added, so close to the trigger a step counts as before and nothing starts earlier or later than it would. A conversation's first request, and the first after a restart, a compaction, a released image or a changed setting, has no earlier count and counts exactly.

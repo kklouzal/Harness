@@ -181,7 +181,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <p>Up to 20 messages per conversation wait on the server, in order, across tabs and devices. They still run if you close the page. Additional messages wait in this tab for room. If the agent has stopped to ask a question and all 20 slots are full, answer or delete a queued message before adding another.</p>
             <p>Editing a queued message keeps its place in line. If it changes in another tab, select <strong>Review the current message</strong> to compare it with your text. <strong>Use text as draft</strong> keeps your text without sending it or moving the queued files and skills. <strong>Cancel edit</strong> leaves the queue alone.</p>
             <h4>Handle questions and pauses</h4>
-            <p>When an agent asks a question or a device requests approval, look for a card in the conversation and a count on Chat. Answer or dismiss an outstanding question to let earlier queued messages proceed.</p>
+            <p>When an agent asks a question or a device requests approval, look for a card in the conversation and a count on Chat. Answer or dismiss an outstanding question to let earlier queued messages proceed. A device request nobody answers within 5 minutes declines by itself, and nothing is run.</p>
             <p>When the queue is on hold and no work is running, <strong>Clear context</strong> and <strong>Compact</strong> leave the queue intact. This can also happen if a deletion stops work and then fails. Editing an earlier message puts the edit first. Deleting the conversation discards the queue after showing how many messages will be lost.</p>
             <p>The title shows when work is running, waiting to start, paused for a provider or compacting. <strong>Paused until</strong> shows an agent’s timer and reason. Choose <strong>Cancel</strong> to prevent that timer from resuming the conversation.</p>
             <h4>Manage context and display options</h4>
@@ -273,6 +273,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <h4>Write or attach a skill</h4>
             <p>Choose <strong>Mine → New skill</strong> to write a skill one part at a time. On the <strong>Learned</strong> tab, choose <strong>Keep</strong> to copy a procedure into Mine. Only you can remove your copies.</p>
             <p>Use <strong>Skills</strong> beside the gear in Chat to attach up to three skills to a message. Attached skills travel with that message in any mode.</p>
+            <p>A skill you write can hold up to 64 KiB of text. A skill over 8 KiB is not sent to agents by itself: they get a short card and read the text when they need it. If you attach it, it is sent whole when it fits in the model’s context. Otherwise the agent gets the card and reads the skill part by part.</p>
             <h4>Choose how agents learn</h4>
             <ul>
               <li><strong>Disabled</strong> turns off automatic learning and selection.</li>

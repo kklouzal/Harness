@@ -37,15 +37,16 @@ internal sealed partial class SkillContextSession
     }
 
     private IReadOnlyList<StoredSkill> selected = [];
-    private readonly HashSet<(Guid, int)> confirmed = [];
+    private readonly HashSet<SkillDeliveryKey> confirmed = [];
     // Acceptance history and current presence are different facts. Opaque
     // compaction clears presence; later acknowledged new bodies establish it
     // individually without reconfirming older history.
-    private readonly HashSet<(Guid, int)> presentAutomatic = [];
+    private readonly HashSet<SkillDeliveryKey> presentAutomatic = [];
     private SkillGuidanceReference[] outgoingDispatch = [];
     private readonly HashSet<SkillRevisionIdentity> knownLookups = [];
     private readonly HashSet<SkillRevisionIdentity> confirmedLookups = [];
-    private readonly Dictionary<SkillRevisionIdentity, int> lookupSizes = [];
+    // By the part of a large skill read; 0 is the whole text.
+    private readonly Dictionary<(SkillRevisionIdentity Skill, int Part), int> lookupSizes = [];
     private readonly HashSet<Guid> observedLookupSources = [];
     private readonly HashSet<string> observedUnanchoredLookups = new(StringComparer.Ordinal);
     private SkillGuidanceReference[] proposedDispatch = [];
@@ -54,12 +55,13 @@ internal sealed partial class SkillContextSession
     private bool knowledgeFull;
     private Boundary? selectionBoundary;
 
-    internal int RetainedBytes => retained.Where(item => submitted.Contains((item.Reference.SkillId, item.Reference.Revision)))
-        .Sum(item => Encoding.UTF8.GetByteCount(Render(item.Skill))) + lookupSizes.Values.Sum();
+    internal int RetainedBytes => retained.Where(item => submitted.Contains(item.Reference.Key))
+        .Sum(item => Encoding.UTF8.GetByteCount(Render(item.Skill, item.Reference.Form))) + lookupSizes.Values.Sum();
     internal bool DeliveryUnknown => nativeDeliveryUnknown;
     internal IReadOnlySet<SkillRevisionIdentity> KnownRevisions => confirmedLookups.Concat(
-        retained.Where(item => presentAutomatic.Contains((item.Reference.SkillId, item.Reference.Revision)))
-            .Select(item => Identity(item.Skill))).ToHashSet();
+        PresentWhole.Select(item => Identity(item.Skill))).ToHashSet();
+    private IEnumerable<(SkillGuidanceReference Reference, StoredSkill Skill)> PresentWhole => retained.Where(item =>
+        item.Reference.Form == SkillForm.Full && presentAutomatic.Contains(item.Reference.Key));
     private static SkillRevisionIdentity Identity(StoredSkill skill) => new(skill.Id, skill.Revision, skill.ContentHash);
 
     private static string NativeWindowKey(Guid? compaction, ProviderConfig provider, string? accountScope, string thread) =>
@@ -141,11 +143,11 @@ internal sealed partial class SkillContextSession
         if (native && nativeInputOnly)
         {
             var result = messages.Where(message => message.Kind != HarnessMessageKind.SkillGuidance).ToList();
-            result.AddRange(retained.Where(item => !nativeDeliveryUnknown && !submitted.Contains((item.Reference.SkillId, item.Reference.Revision)))
-                .Select(item => HarnessMessage.SkillGuidance(Render(item.Skill), item.Reference, optional: true)));
+            result.AddRange(retained.Where(item => !nativeDeliveryUnknown && !submitted.Contains(item.Reference.Key))
+                .Select(item => Guidance(item, optional: true, IsAttached(item.Reference))));
             return result;
         }
-        return Project(messages, retained, reference => !submitted.Contains((reference.SkillId, reference.Revision)));
+        return Project(messages, retained, reference => !submitted.Contains(reference.Key), IsAttached);
     }
 
     // This is presence evidence for lookup deduplication, never model input.
@@ -154,8 +156,7 @@ internal sealed partial class SkillContextSession
     // lookup receipts instead of handing those stale bodies to KnownPresent.
     internal IReadOnlyList<HarnessMessage> KnownInput(IReadOnlyList<HarnessMessage> messages) =>
         (native ? Enumerable.Empty<HarnessMessage>() : messages)
-            .Concat(retained.Where(item => presentAutomatic.Contains((item.Reference.SkillId, item.Reference.Revision)))
-                .Select(item => HarnessMessage.SkillGuidance(Render(item.Skill), item.Reference))).ToArray();
+            .Concat(PresentWhole.Select(item => HarnessMessage.SkillGuidance(Render(item.Skill), item.Reference))).ToArray();
 
     internal void ObserveKnownContext(IReadOnlyList<HarnessMessage> messages)
     {
@@ -183,7 +184,7 @@ internal sealed partial class SkillContextSession
     }
     internal void ObserveLookup(string content, Guid? sourceId = null)
     {
-        if (Encoding.UTF8.GetByteCount(content) > SkillLookupTool.MaximumResponseBytes) return;
+        if (Encoding.UTF8.GetByteCount(content) > SkillLookupTool.MaximumReadableBytes) return;
         if (sourceId is { } source)
         {
             if (observedLookupSources.Contains(source) || observedLookupSources.Count + observedUnanchoredLookups.Count < 4096)
@@ -203,20 +204,28 @@ internal sealed partial class SkillContextSession
             if (!parsed.RootElement.TryGetProperty("skills", out var skills) || skills.ValueKind != JsonValueKind.Array) return;
             foreach (var item in skills.EnumerateArray().Take(3))
             {
-                if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("delivery", out var delivery) || delivery.GetString() != "full"
+                if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("delivery", out var delivery)
+                    || delivery.GetString() is not ("full" or "part")
                     || !item.TryGetProperty("id", out var id) || !id.TryGetGuid(out var skillId)
                     || !item.TryGetProperty("revision", out var rev) || !rev.TryGetInt32(out var revision) || revision < 1
                     || !item.TryGetProperty("contentHash", out var hash) || !item.TryGetProperty("body", out var body)
                     || body.ValueKind != JsonValueKind.String || hash.ValueKind != JsonValueKind.String) continue;
                 var text = body.GetString()!;
-                if (SkillContract.HashContent(text) != hash.GetString()) continue;
                 var identity = new SkillRevisionIdentity(skillId, revision, hash.GetString()!);
+                // A part takes room, but it is no proof that the procedure is present.
+                if (delivery.GetString() == "part")
+                {
+                    if (item.TryGetProperty("part", out var part) && part.TryGetInt32(out var number) && lookupSizes.Count < 4096)
+                        lookupSizes[(identity, number)] = Encoding.UTF8.GetByteCount(text);
+                    continue;
+                }
+                if (SkillContract.HashContent(text) != hash.GetString()) continue;
                 if (knownLookups.Contains(identity)) { confirmedLookups.Add(identity); continue; }
                 // Retain bounded proof metadata only, not a second body archive.
                 if (knownLookups.Count >= 4096) { knowledgeFull = true; return; }
                 knownLookups.Add(identity);
                 confirmedLookups.Add(identity);
-                lookupSizes[identity] = Encoding.UTF8.GetByteCount(text);
+                lookupSizes[(identity, 0)] = Encoding.UTF8.GetByteCount(text);
             }
         }
         catch (Exception error) when (error is JsonException or InvalidOperationException or FormatException) { }
@@ -253,7 +262,7 @@ internal sealed partial class SkillContextSession
     }
     internal async Task UnknownAsync(CancellationToken token)
     {
-        if (!native || dispatched.All(reference => confirmed.Contains((reference.SkillId, reference.Revision)))) return;
+        if (!native || dispatched.All(reference => confirmed.Contains(reference.Key))) return;
         nativeDeliveryUnknown = true;
         nativeRetentionUnknown = true;
         presentAutomatic.Clear();
@@ -276,7 +285,7 @@ internal sealed partial class SkillContextSession
     // already acknowledged or potentially transmitted procedure.
     internal async Task AbandonPreparedAsync(CancellationToken token)
     {
-        var unused = proposedDispatch.Where(reference => !confirmed.Contains((reference.SkillId, reference.Revision))).ToArray();
+        var unused = proposedDispatch.Where(reference => !confirmed.Contains(reference.Key)).ToArray();
         dispatched = [];
         outgoingDispatch = [];
         proposedDispatch = [];
@@ -286,16 +295,15 @@ internal sealed partial class SkillContextSession
         await using var command = new NpgsqlCommand("""
             DELETE FROM skill_context_deliveries WHERE scope_id=@scope AND window_key=@window
               AND run_id=@run AND status='submitted'
-              AND (skill_id,revision) IN (SELECT * FROM unnest(@skills::uuid[],@revisions::integer[]));
+              AND (skill_id,revision,form) IN (SELECT * FROM unnest(@skills::uuid[],@revisions::integer[],@forms::text[]));
             """, connection, transaction);
         command.Parameters.AddWithValue("scope", scopeId); command.Parameters.AddWithValue("window", windowKey);
         command.Parameters.AddWithValue("run", claim.Id);
-        command.Parameters.AddWithValue("skills", unused.Select(reference => reference.SkillId).ToArray());
-        command.Parameters.AddWithValue("revisions", unused.Select(reference => reference.Revision).ToArray());
+        AddKeys(command, unused);
         await command.ExecuteNonQueryAsync(token);
         await ReleaseAsync(connection, transaction, token);
         await transaction.CommitAsync(token);
         dispatchProtected = false;
-        foreach (var item in unused) submitted.Remove((item.SkillId, item.Revision));
+        foreach (var item in unused) submitted.Remove(item.Key);
     }
 }

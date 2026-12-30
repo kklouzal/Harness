@@ -12,7 +12,7 @@ export type SkillSummary = {
   id: string; title: string; status: SkillStatus; revision: number
   retirementReason: string | null; originAgentId: string | null; originAgentName: string | null
   summary?: string; lastUsedAt?: string | null; revisedAt?: string; expiresAt?: string | null; origin?: SkillOrigin
-  /** Bytes one delivery occupies of the run's 24 KiB delivery window; absent from an older server. */
+  /** Bytes the skill takes when it is sent whole; absent from an older server. */
   deliveredBytes?: number
 }
 export type SkillCounts = Record<SkillStatus, number>
@@ -42,7 +42,7 @@ const revision = (v: unknown): v is number => Number.isSafeInteger(v) && (v as n
 const nullableText = (v: unknown) => v === null || typeof v === 'string'
 const count = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 0
 const time = (v: unknown) => typeof v === 'string' && v.length <= 64 && Number.isFinite(Date.parse(v))
-const textList = (v: unknown): v is string[] => Array.isArray(v) && v.length <= 24 && v.every(item => typeof item === 'string')
+const textList = (v: unknown): v is string[] => Array.isArray(v) && v.length <= SKILL_LIST_MAX_ITEMS && v.every(item => typeof item === 'string')
 const origin = (v: unknown): v is SkillOrigin => v === 'user' || v === 'learned'
 
 /** A successful write with an unreadable receipt must be reconciled from Mine, never submitted again. */
@@ -109,7 +109,7 @@ function decodeSkillDocument(value: unknown): SkillDocument | undefined {
 }
 export function decodeSkillDetail(value: unknown, id: string): SkillDetail {
   if (!isRecord(value) || value.id !== id || !revision(value.revision) || !status(value.status) ||
-      typeof value.body !== 'string' || new TextEncoder().encode(value.body).length > 8192 ||
+      typeof value.body !== 'string' || utf8Bytes(value.body) > SKILL_BODY_MAX_BYTES ||
       typeof value.validation !== 'string' || !(value.originAgentId === null || isUuid(value.originAgentId)) || !nullableText(value.originAgentName))
     throw new Error('Invalid skill detail response.')
   decodeSkillDocument(value.document)
@@ -241,11 +241,13 @@ export function skillTextSegments(text: string): { text: string; code: boolean }
 
 /** The parts of a skill, as learned skills have them (SkillDocument and SkillContract on the server): the form shows
  * one box per part. A list part takes one item per line. Limits are Unicode characters; the whole text agents
- * receive is limited to SKILL_BODY_MAX_BYTES. */
+ * receive is limited to SKILL_BODY_MAX_BYTES. A learned skill keeps to 8 KiB and 24 lines. */
 export type SkillPartKey = keyof SkillDocument
 export type SkillPart = { key: SkillPartKey; label: string; help: string; required: boolean; list: boolean; max: number; multiline: boolean }
-export const SKILL_BODY_MAX_BYTES = 8192
-export const SKILL_LIST_MAX_ITEMS = 24
+export const SKILL_BODY_MAX_BYTES = 65_536
+export const SKILL_LIST_MAX_ITEMS = 400
+/** A larger skill is not sent to an agent by itself: the agent gets a short card and reads the text (SkillForms on the server). */
+export const SKILL_CARD_ABOVE_BYTES = 8192
 export const skillParts: readonly SkillPart[] = [
   { key: 'title', label: 'Title', help: 'A short name for the method, as the library and the chat box list it.', required: true, list: false, max: 160, multiline: false },
   { key: 'summary', label: 'One-line summary', help: 'What the method achieves, in one sentence.', required: true, list: false, max: 600, multiline: false },

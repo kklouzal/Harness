@@ -67,9 +67,9 @@ test('paging rejects repeated cursors, duplicate rows and inconsistent continuat
 
 test('read details reject changed identity, invalid state and oversized UTF-8 bodies', () => {
   for (const input of [null, {}, { ...detail, id: other }, { ...detail, revision: 0 },
-    { ...detail, status: 'unknown' }, { ...detail, body: '😀'.repeat(2049) },
+    { ...detail, status: 'unknown' }, { ...detail, body: '😀'.repeat(16_385) },
     { ...detail, originAgentId: false }]) assert.throws(() => decodeSkillDetail(input, id))
-  assert.equal(decodeSkillDetail({ ...detail, body: '😀'.repeat(2048) }, id).body.length, 4096)
+  assert.equal(decodeSkillDetail({ ...detail, body: '😀'.repeat(16_384) }, id).body.length, 32_768)
 })
 
 test('global mode does not silently activate a shadow procedure', () => {
@@ -135,7 +135,7 @@ test('a skill document is shown by its parts only when every part is well formed
   const document = { title: 'T', summary: 'S', useWhen: 'U', requires: [], procedure: ['Run `tar -tf a.tar`.'], avoid: [], verify: ['Compare.'], capabilityRequirements: [] }
   assert.deepEqual(decodeSkillDetail({ ...detail, document }, id).document, document)
   assert.equal(decodeSkillDetail({ ...detail, document: null }, id).body, detail.body)
-  for (const patch of [{ summary: 1 }, { procedure: 'one' }, { verify: [1] }, { avoid: Array.from({ length: 25 }, () => 'x') }, { requires: undefined }])
+  for (const patch of [{ summary: 1 }, { procedure: 'one' }, { verify: [1] }, { avoid: Array.from({ length: 401 }, () => 'x') }, { requires: undefined }])
     assert.throws(() => decodeSkillDetail({ ...detail, document: { ...document, ...patch } }, id))
   assert.throws(() => decodeSkillDetail({ ...detail, document: 'text' }, id))
 })

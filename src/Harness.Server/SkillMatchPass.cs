@@ -350,7 +350,7 @@ internal sealed class SkillMatchPass(string connectionString, SkillOutcomeStore 
         return runs;
     }
 
-    // Skills a skill_lookup result supplied in full.
+    // Skills a skill_lookup result supplied, in full or a large one's part.
     private static IEnumerable<Guid> LookedUp(string result)
     {
         var found = new List<Guid>();
@@ -361,7 +361,7 @@ internal sealed class SkillMatchPass(string connectionString, SkillOutcomeStore 
                 foreach (var item in skills.EnumerateArray())
                     if (item.ValueKind == JsonValueKind.Object && item.TryGetProperty("id", out var id) && id.TryGetGuid(out var skill)
                         && item.TryGetProperty("delivery", out var delivery) && delivery.ValueKind == JsonValueKind.String
-                        && delivery.GetString() is "full" or "already_available")
+                        && delivery.GetString() is "full" or "part" or "already_available")
                         found.Add(skill);
         }
         catch (JsonException) { }

@@ -363,6 +363,34 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal("expired", (await expiring.RequestAsync(Call(rig), OutsideDelete, new(findings), token)).Status);
             Assert.Equal(1L, await rig.ScalarAsync<long>("SELECT count(*) FROM device_action_confirmations WHERE conversation_id=@conversation AND status='expired'"));
 
+            // An answer after the deadline changes nothing, also when the row still reads pending because closing it failed.
+            var late = await rig.ScalarAsync<Guid>("SELECT id FROM device_action_confirmations WHERE conversation_id=@conversation AND status='expired'");
+            foreach (var row in new[] { "expired", "pending" })
+            {
+                await rig.SqlAsync("UPDATE device_action_confirmations SET status=@status, resolution=NULL, resolved_at=CASE WHEN @status='pending' THEN NULL ELSE clock_timestamp() END WHERE id=@id",
+                    ("status", row), ("id", late));
+                foreach (var (choice, folder) in new[] { ("once", (string?)null), ("conversation", null), ("folder", "/srv") })
+                    Assert.Equal("confirmation_closed", (await Assert.ThrowsAsync<DeviceConfirmationException>(() =>
+                        expiring.AnswerAsync(rig.Fixture.UserId, rig.Fixture.ConversationId, late, choice, folder, "web", null, token))).Code);
+                Assert.Equal(row, await rig.ScalarAsync<string>("SELECT status FROM device_action_confirmations WHERE id=@id", ("id", late)));
+            }
+            Assert.DoesNotContain(await DeviceApprovedFolders.ForCallAsync(rig.Fixture.ConnectionString, rig.Fixture.UserId, rig.Fixture.ConversationId,
+                rig.Device, token), folder => folder.StartsWith("/srv", StringComparison.Ordinal));
+
+            // An answer that meets the deadline: the call runs exactly when the answer was accepted.
+            var racing = Confirmations(rig.Fixture.ConnectionString, TimeSpan.FromMilliseconds(400));
+            foreach (var delay in new[] { 250, 330, 370, 390, 400, 410, 430 })
+            {
+                var asked = racing.RequestAsync(Call(rig), OutsideDelete, new(findings), token);
+                var card = await PendingConfirmationAsync(rig);
+                var left = card.CreatedAt.AddMilliseconds(delay) - DateTime.UtcNow;
+                if (left > TimeSpan.Zero) await Task.Delay(left, token);
+                var accepted = true;
+                try { await racing.AnswerAsync(rig.Fixture.UserId, rig.Fixture.ConversationId, card.Id, "once", null, "web", null, token); }
+                catch (DeviceConfirmationException refusal) when (refusal.Code == "confirmation_closed") { accepted = false; }
+                Assert.Equal(accepted ? "approved_once" : "expired", (await asked).Status);
+            }
+
             var confirmations = Confirmations(rig.Fixture.ConnectionString);
             using (var ending = CancellationTokenSource.CreateLinkedTokenSource(token))
             {

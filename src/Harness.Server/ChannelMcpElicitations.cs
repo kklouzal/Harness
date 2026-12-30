@@ -578,7 +578,7 @@ internal sealed class ChannelMcpElicitationCardWorker(
             // A confirmation's control reads Deny, and its reply "Denied": the retired card says the same.
             "declined" => deviceConfirmation ? "Denied" : "Request declined",
             "cancelled" => "Request cancelled",
-            "expired" or "pending" => "Request expired",
+            "expired" or "pending" => deviceConfirmation ? "Declined" : "Request expired",
             _ => "Request closed"
         };
         return detail is null ? label : $"{label}: {detail}";

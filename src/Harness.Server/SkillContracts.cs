@@ -16,31 +16,39 @@ internal sealed record StoredSkill(Guid Id, int Revision, string ContentHash,
 {
     public string Status { get; init; } = "active";
     public string? RetirementReason { get; init; }
+    internal int BodyBytes => Encoding.UTF8.GetByteCount(Body);
+    // More than a learned skill can hold, so only one the owner wrote: it never goes to a model unasked (SkillForms).
+    internal bool IsLarge => BodyBytes > SkillContract.MaximumBodyBytes;
 }
 
 internal static class SkillContract
 {
+    // What learning may write. A skill the owner writes has more room (the User limits).
     internal const int MaximumBodyBytes = 8192;
+    internal const int MaximumUserBodyBytes = 65536;
     internal const int MaximumTitleCharacters = 160;
     internal const int MaximumSummaryCharacters = 600;
     internal const int MaximumUseWhenCharacters = 1000;
     internal const int MaximumSectionItems = 24;
+    internal const int MaximumUserSectionItems = 400;
     internal const int MaximumItemCharacters = 2000;
     internal const int MaximumQueryScalars = 1024;
     internal static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow };
 
-    internal static string Render(SkillDocument document)
+    // userWritten: the owner's own skill, with the User limits.
+    internal static string Render(SkillDocument document, bool userWritten = false)
     {
         ArgumentNullException.ThrowIfNull(document);
+        var maximumItems = userWritten ? MaximumUserSectionItems : MaximumSectionItems;
         Text(document.Title, MaximumTitleCharacters, "$.title");
         Text(document.Summary, MaximumSummaryCharacters, "$.summary");
         Text(document.UseWhen, MaximumUseWhenCharacters, "$.useWhen");
-        Items(document.Requires, false, "$.requires");
-        Items(document.Procedure, true, "$.procedure");
-        Items(document.Avoid, false, "$.avoid");
-        Items(document.Verify, true, "$.verify");
-        Items(document.CapabilityRequirements, false, "$.capabilityRequirements");
+        Items(document.Requires, false, maximumItems, "$.requires");
+        Items(document.Procedure, true, maximumItems, "$.procedure");
+        Items(document.Avoid, false, maximumItems, "$.avoid");
+        Items(document.Verify, true, maximumItems, "$.verify");
+        Items(document.CapabilityRequirements, false, maximumItems, "$.capabilityRequirements");
         var body = new StringBuilder().Append("# ").AppendLine(document.Title)
             .AppendLine().AppendLine(document.Summary).AppendLine()
             .AppendLine("## Use when").AppendLine(document.UseWhen);
@@ -50,8 +58,9 @@ internal static class SkillContract
         Section("Verification", document.Verify);
         Section("Capability requirements", document.CapabilityRequirements);
         var rendered = body.ToString().TrimEnd();
-        if (Encoding.UTF8.GetByteCount(rendered) > MaximumBodyBytes)
-            throw new ArgumentException("Rendered skill exceeds 8 KiB; do not truncate required steps.");
+        if (Encoding.UTF8.GetByteCount(rendered) > (userWritten ? MaximumUserBodyBytes : MaximumBodyBytes))
+            throw new ArgumentException(userWritten ? "The skill is larger than 64 KiB. Shorten it, or split it into two skills."
+                : "Rendered skill exceeds 8 KiB; do not truncate required steps.");
         return rendered;
 
         void Section(string heading, string[] items)
@@ -73,10 +82,10 @@ internal static class SkillContract
         return normalized;
     }
 
-    private static void Items(string[]? items, bool required, string path)
+    private static void Items(string[]? items, bool required, int maximum, string path)
     {
-        if (items is null || items.Length > MaximumSectionItems || required && items.Length == 0)
-            throw new ArgumentException("Skill sections require at most 24 items and procedure/verify must be nonempty.", path);
+        if (items is null || items.Length > maximum || required && items.Length == 0)
+            throw new ArgumentException($"Skill sections require at most {maximum} items and procedure/verify must be nonempty.", path);
         for (var index = 0; index < items.Length; index++)
         {
             try { Text(items[index], MaximumItemCharacters); }

@@ -11,32 +11,15 @@ export const isSkillChip = (value: unknown): value is SkillChip => isRecord(valu
   (value.bytes === undefined || Number.isSafeInteger(value.bytes) && (value.bytes as number) > 0) &&
   (value.attachable === undefined || typeof value.attachable === 'boolean')
 
-/** The room a run has for skills it receives at once (SkillContextSession.MaximumAutomaticBytes). */
-export const SKILL_DELIVERY_WINDOW_BYTES = 24 * 1024
+/** From here attached skills may not fit a small context whole: they get a quarter of it (RunWorker.PreparePromptAsync), about 32 KiB of 32K tokens. */
+export const LARGE_ATTACHED_SKILLS_BYTES = 24 * 1024
 
-/**
- * The staged skills a run would hold back because they do not fit the delivery window, taken in order as the server
- * takes them (a skill that does not fit is held back whole and the next is tried). Skills of unknown size are assumed
- * to fit. The window can also hold skills delivered earlier in the conversation, so this is the least that is held back.
- */
-export function heldBackSkills(staged: readonly SkillChip[]): SkillChip[] {
-  let room = SKILL_DELIVERY_WINDOW_BYTES
-  const held: SkillChip[] = []
-  for (const skill of staged) {
-    if (skill.bytes === undefined) continue
-    if (skill.bytes > room) held.push(skill)
-    else room -= skill.bytes
-  }
-  return held
-}
-
-/** The warning for `held`, or null when every staged skill fits. */
-export function heldBackWarning(staged: readonly SkillChip[]): string | null {
-  const held = heldBackSkills(staged)
-  if (held.length === 0) return null
+/** What happens to staged skills that a small context cannot take whole, or null when they are small. A skill of unknown size counts as small. */
+export function attachedSizeNote(staged: readonly SkillChip[]): string | null {
   const total = staged.reduce((sum, skill) => sum + (skill.bytes ?? 0), 0)
-  const names = held.map((skill) => `“${skill.title}”`).join(' and ')
-  return `Together these skills are ${Math.ceil(total / 1024)} KiB, more than the ${SKILL_DELIVERY_WINDOW_BYTES / 1024} KiB an agent receives at once: ${names} would be held back. Remove one to send them all.`
+  if (total <= LARGE_ATTACHED_SKILLS_BYTES) return null
+  const [size, largest] = staged.length === 1 ? ['This skill is', 'it'] : ['Together these skills are', 'the largest']
+  return `${size} ${Math.ceil(total / 1024)} KiB. If that does not fit the model’s context, the agent gets a short card for ${largest} and reads the text itself.`
 }
 export const isSkillChips = (value: unknown, maximum: number): value is SkillChip[] =>
   Array.isArray(value) && value.length <= maximum && value.every(isSkillChip)

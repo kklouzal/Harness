@@ -320,6 +320,13 @@ internal sealed class SkillStore
                 ALTER TABLE skill_revisions ADD CONSTRAINT skill_revisions_validation_check
                     CHECK(validation IN ('evidence_reviewed','execution_tested','transfer_tested','user_authored'));
             END IF;
+            -- Schema 63: a skill the owner writes may hold 64 KiB (SkillContract.MaximumUserBodyBytes), a learned one 8 KiB.
+            IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='skill_revisions'::regclass
+                AND conname='skill_revisions_body_check' AND pg_get_constraintdef(oid) LIKE '%65536%') THEN
+                ALTER TABLE skill_revisions DROP CONSTRAINT IF EXISTS skill_revisions_body_check;
+                ALTER TABLE skill_revisions ADD CONSTRAINT skill_revisions_body_check
+                    CHECK(octet_length(body) BETWEEN 1 AND CASE WHEN validation='user_authored' THEN 65536 ELSE 8192 END);
+            END IF;
         END $user_skills$;
         CREATE TABLE IF NOT EXISTS message_skill_attachments (
             message_id uuid NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
@@ -459,7 +466,7 @@ internal sealed class SkillStore
     // A skill the owner wrote: active at once, revision 1. SkillContract.Render validates the document (ArgumentException).
     internal async Task<StoredSkill> CreateUserSkillAsync(Guid owner, SkillDocument document, CancellationToken cancellationToken = default)
     {
-        var body = SkillContract.Render(document);
+        var body = SkillContract.Render(document, userWritten: true);
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, owner, cancellationToken);
         var stored = await CreateUserSkillAsync(ownerDb.Connection, ownerDb.Transaction, owner, document, body, cancellationToken);
         await ownerDb.Transaction.CommitAsync(cancellationToken);
@@ -491,7 +498,7 @@ internal sealed class SkillStore
     internal async Task<(UserSkillChange Outcome, int Revision)> ReviseUserSkillAsync(Guid owner, Guid id, int expectedRevision,
         SkillDocument document, CancellationToken cancellationToken = default)
     {
-        var body = SkillContract.Render(document);
+        var body = SkillContract.Render(document, userWritten: true);
         var hash = SkillContract.HashContent(body);
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, owner, cancellationToken);
         var (connection, transaction) = (ownerDb.Connection, ownerDb.Transaction);
@@ -742,6 +749,30 @@ internal sealed class SkillStore
             """, ownerDb.Connection);
         command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("run", run);
         return await ReadManyAsync(command, cancellationToken);
+    }
+
+    // The person attached the skill (s) to a message of the conversation; it is theirs to use in any mode.
+    internal const string AttachedInConversationSql = """
+        (s.status IN ('active','shadow') AND EXISTS(SELECT 1 FROM message_skill_attachments a JOIN messages m ON m.id=a.message_id
+            WHERE a.skill_id=s.id AND m.conversation_id=@conversation AND m.owner_user_id=@owner))
+        """;
+
+    // The skill a model names by its id, at its current revision: one that automatic selection may use, or one that the
+    // person attached in this conversation. SkillLookupDelivery checks the same again as it delivers.
+    internal async Task<StoredSkill?> ReadForLookupAsync(Guid owner, Guid conversation, Guid id, CancellationToken cancellationToken = default)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
+        await using var command = new NpgsqlCommand($"""
+            SELECT r.skill_id,r.revision,r.content_hash,r.document::text,r.body,r.validation,s.status,s.retirement_reason
+            FROM skills s JOIN skill_revisions r ON r.skill_id=s.id AND r.revision=s.active_revision AND r.body IS NOT NULL
+            WHERE s.id=@id AND s.owner_user_id=@owner AND (s.status='active'
+                AND (s.origin='user' OR GREATEST(s.last_used_at,s.activated_at)>=clock_timestamp()-interval '120 days')
+                AND EXISTS(SELECT 1 FROM user_skill_settings WHERE owner_user_id=@owner AND mode='active')
+              OR {AttachedInConversationSql});
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("conversation", conversation);
+        command.Parameters.AddWithValue("id", id);
+        return (await ReadManyAsync(command, cancellationToken)).SingleOrDefault();
     }
 
     internal async Task<StoredSkill?> GetRevisionAsync(Guid owner, Guid agent, Guid id, int revision,

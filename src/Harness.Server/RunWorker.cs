@@ -2197,9 +2197,9 @@ internal sealed class RunWorker(
             var retained = skillSession.RetainedBytes;
             string Text() => string.Join("\n\n", skills.Select(message => message.Content!));
             while (skills.Count > 0 && !GuidanceMessages.FitsNativeInput(contextTools.Measurement, retained, Text(), reserve))
-                skills.RemoveAt(skills.Count - 1);
+                SkillForms.GiveWay(skills);
             if (skills.Count == 0) return null;
-            var admitted = input.Where(message => !message.OptionalSkill || skills.Contains(message)).ToList();
+            var admitted = input.Where(message => !message.OptionalSkill).Concat(skills).ToList();
             // One native write, separate identities/receipts. A changed skill
             // selection cannot mutate the already measured offer's body.
             var offered = Text();
@@ -4163,7 +4163,13 @@ internal sealed class RunWorker(
                 {
                     var selected = Array.Empty<StoredSkill>();
                     var searchPerformed = false;
-                    if (context.Skills is not null && await context.Skills.GetModeAsync(context.Claim.OwnerUserId, lookupDeadline.Token) == SkillMode.Active)
+                    if (context.Skills is not null && call.SkillLookup.Id is { } skillId)
+                    {
+                        if (await context.Skills.ReadForLookupAsync(context.Claim.OwnerUserId, context.Claim.ConversationId, skillId, lookupDeadline.Token) is { } named)
+                            selected = [named];
+                        searchPerformed = true;
+                    }
+                    else if (context.Skills is not null && await context.Skills.GetModeAsync(context.Claim.OwnerUserId, lookupDeadline.Token) == SkillMode.Active)
                     {
                         var query = call.SkillLookup.Query ?? SkillLookupTool.TaskQuery(
                             context.ContextTools?.Context.CurrentRunMessages.LastOrDefault(message => message.Kind == HarnessMessageKind.User)?.Content ?? "");
@@ -4175,7 +4181,8 @@ internal sealed class RunWorker(
                     }
                     content = await SkillLookupDelivery.CompleteAsync(context.ConnectionString, context.Claim,
                         context.AgentId, call.ExecutionId, context.Skills, selected, lookupDeadline.Token, searchPerformed, currentPrompt: context.CurrentPrompt, knownProcedures: context.KnownSkillRevisions,
-                        inputNote: call.SkillLookup.Note);
+                        inputNote: call.SkillLookup.Note, byId: call.SkillLookup.Id is not null, part: call.SkillLookup.Part,
+                        wholeBytes: SkillLookupTool.WholeBytes(context.ContextTools?.Measurement));
                 }
                 catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested && lookupDeadline.IsCancellationRequested)
                 {
@@ -5398,9 +5405,7 @@ internal sealed class RunWorker(
         // Provider projection may join either guidance type with two bytes.
         long ProjectedBytes() => (long)HarnessTranscript.MeasureUtf8(messages, replayPolicy)
             + 2L * messages.Count(message => message.Kind is HarnessMessageKind.SkillGuidance or HarnessMessageKind.Guidance);
-        while (ProjectedBytes() > maximumBytes
-            && messages.Any(message => message.OptionalSkill))
-            messages.RemoveAt(messages.FindLastIndex(message => message.OptionalSkill));
+        while (ProjectedBytes() > maximumBytes && SkillForms.GiveWay(messages)) { }
     }
 
     internal static async Task<PreparedPrompt> PreparePromptAsync(
@@ -5445,11 +5450,14 @@ internal sealed class RunWorker(
             && !(statusSink ?? throw new InvalidOperationException(
                 "Runtime status requires its run's frame recorder.")).Recorded;
         var skillAllowance = Math.Min(4096, contextMaximum * 8L / 100);
+        // Skills the person attached go whole within a quarter of the context, else as cards that skill_lookup reads. Where
+        // that tool is switched off, they take whatever room there is.
+        var readable = bounds?.Offers(SkillLookupTool.Name) != false;
+        var attachedAllowance = readable ? contextMaximum / 4 : contextMaximum;
         // With plenty of room nothing below can drop guidance, compact or refuse the prompt, so it needs no count of its own:
         // the status joins with an estimate, and the only count is of the prompt that is sent.
         var roomy = bounds is not null && bounds.HasRoom(messages, contextMaximum, reservedHeadroom)
-            && (!messages.Any(message => message.OptionalSkill)
-                || messages.Where(message => message.Kind == HarnessMessageKind.SkillGuidance).Sum(PromptTokenBounds.RenderedBytes) <= skillAllowance)
+            && SkillForms.FitsUncounted(messages, skillAllowance, attachedAllowance)
             && (!statusDue || await AddStatusAsync(null));
         int? maintenanceTokens = null;
         long? baseTokens = null;
@@ -5464,12 +5472,10 @@ internal sealed class RunWorker(
                     ? await CountPromptAsync(messages.Where(message => !message.OptionalSkill).ToList()) : (int)baseTokens;
         }
         var promptTokenCount = await CountPromptAsync(messages);
-        while (baseTokens is { } withoutGuidance && messages.Any(message => message.OptionalSkill)
-            && ((long)promptTokenCount + reservedHeadroom >= contextMaximum || promptTokenCount - withoutGuidance > skillAllowance))
-        {
-            messages.RemoveAt(messages.FindLastIndex(message => message.OptionalSkill));
+        while (baseTokens is { } withoutGuidance && SkillForms.GiveWay(messages, promptTokenCount - withoutGuidance,
+            skillAllowance, attachedAllowance, noRoom: (long)promptTokenCount + reservedHeadroom >= contextMaximum,
+            underPressure: readable && bounds?.UnderPressure(promptTokenCount, contextMaximum, reservedHeadroom) == true))
             promptTokenCount = await CountPromptAsync(messages);
-        }
         contextMaximum = await ReadContextMaximumAsync(promptMetrics, provider, cancellationToken);
         var maintenanceMessages = messages;
         if (maintenanceTokens is not null && messages.Any(message => message.OptionalSkill))

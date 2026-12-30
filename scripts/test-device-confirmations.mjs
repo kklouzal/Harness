@@ -270,7 +270,7 @@ try {
       await deletion.getByText('It deletes a file outside the approved folders.').waitFor()
       assert.equal(await deletion.locator('.device-confirmation-summary').textContent(), 'rm /home/me/projects/site/build/old.log')
       assert.deepEqual(await deletion.locator('.device-confirmation-targets li').allTextContents(), ['/home/me/projects/site/build/old.log'])
-      assert.match(await deletion.locator('time').textContent(), /^(8|9) min \d\d s left$/)
+      assert.match(await deletion.locator('.device-confirmation-header').innerText(), /Declines by itself in (8|9):\d\d$/)
       assert.equal(await deletion.locator('.device-confirmation-header [role="status"]').textContent(), 'Waiting for you')
       assert.deepEqual(await deletion.locator('.device-confirmation-actions button').allTextContents(),
         ['Approve once', 'Approve for this conversation', 'Add folder ▾', 'Deny'])
@@ -452,7 +452,7 @@ try {
       state.confirmations = [confirmation(expiredCard, { expiresAt: new Date(Date.now() - 60_000).toISOString() })]
       await publish()
       const expired = card('Delete outside approved folders on dev-01')
-      await expired.getByText('The time to answer has passed. Check the conversation for the outcome.').waitFor()
+      await expired.getByText('The time to answer has passed. An unanswered request is declined, and nothing is run.').waitFor()
       assert.doesNotMatch(await expired.innerText(), /nothing was run/i)
       assert.equal(await expired.locator('.device-confirmation-header [role="status"]').textContent(), 'Expired')
       assert.equal(await expired.getByRole('button').count(), 0)
