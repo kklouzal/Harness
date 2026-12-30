@@ -156,6 +156,48 @@ public sealed partial class RunWorkerPostgreSqlTests
             }
         }
 
+        // Editing a message takes its turn back with what Harness added there, so the edited turn gets it again.
+        [PostgreSqlFact]
+        public async Task ATurnThatWasTakenBackIsNoDeliveryOfItsProjectInstructions()
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                var observed = new List<HarnessTurnRequest>();
+                var executor = StatusRunExecutor(observed);
+                var workspaceSettings = Workspace(fixture);
+                await File.WriteAllTextAsync(Path.Combine(workspaceSettings.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId), "AGENTS.md"), "Rule.\n");
+                async Task RunAsync()
+                {
+                    var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))! with { ProviderReasoningEffort = "high" };
+                    await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspaceSettings, null, claim,
+                        providerTurnExecutor: executor, providerPromptMetrics: new RuntimeStatusPromptMetrics(),
+                        providerCapabilities: ProviderCapabilities.DeferredToolExecution,
+                        runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(50));
+                }
+                await RunAsync();
+                Assert.Single(observed[^1].Messages, message => Contains(message, InstructionsBaseline));
+
+                await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+                {
+                    await connection.OpenAsync();
+                    await using var transaction = await connection.BeginTransactionAsync();
+                    await TranscriptVisibility.ApplyAsync(connection, transaction, fixture.UserId, fixture.ConversationId,
+                        new(Guid.NewGuid(), fixture.RunId, null, HidesTarget: true), CancellationToken.None);
+                    await transaction.CommitAsync();
+                }
+                await InsertQueuedRunAsync(fixture, "Second user, edited");
+                await RunAsync();
+                var carrier = Assert.Single(observed[^1].Messages, message => Contains(message, "[Harness project instructions"));
+                Assert.StartsWith(InstructionsBaseline, carrier.Content, StringComparison.Ordinal);
+                Assert.EndsWith("Second user, edited", carrier.Content, StringComparison.Ordinal);
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+            }
+        }
+
         [PostgreSqlFact]
         public async Task ChildRunsAndUnreadableFilesReceiveTheRootInstructionsOrADiagnostic()
         {
