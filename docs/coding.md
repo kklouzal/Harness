@@ -89,6 +89,8 @@ In a coding conversation the main agent is the **lead**: it keeps the whole pict
 
 The role belongs to the conversation's own agent. A subagent, shared or isolated, works on its own task, ordinary chats have no lead, and a channel binding whose tool switches turn `subagent` off has none either, because the role would ask for a tool the agent does not have. Native providers (Codex, Claude Code) receive no status block, and a report that steers their running turn comes without the closing lines; they read the role, the reminder and, in a turn that reports start, those lines. The subagent limits in Settings → Runtime apply unchanged.
 
+These texts follow the user's [number of subagents](execution.md#the-number-of-subagents). With 1 to 32 the role, the rule and the reminder say how many may be at work at the same time instead of *all at once*. With None there is no lead: the block says that the agent does all the work itself, and there is no rule and no reminder; reports of subagents that were still at work end with the same words.
+
 ### The task ledger
 
 The lead keeps the parts of its task in a **task ledger** ([`TaskLedger.cs`](../src/Harness.Server/TaskLedger.cs), [`TaskLedgerStore.cs`](../src/Harness.Server/TaskLedgerStore.cs)), so a long task does not depend on what a summary of its history kept. No other model writes it: the lead writes what needs judgement, and Harness adds the facts it has anyway.

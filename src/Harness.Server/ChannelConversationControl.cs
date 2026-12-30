@@ -457,9 +457,9 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
         await using var command = new NpgsqlCommand("""
             INSERT INTO conversations (
                 id, owner_user_id, agent_id, title,
-                provider_id, selected_model, reasoning_effort)
+                provider_id, selected_model, reasoning_effort, subagent_number)
             SELECT @id, @owner_user_id, @agent_id, @title,
-                   source.provider_id, source.selected_model, source.reasoning_effort
+                   source.provider_id, source.selected_model, source.reasoning_effort, source.subagent_number
             FROM conversations source
             INNER JOIN providers p
                 ON p.id = source.provider_id
@@ -479,7 +479,7 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
 
     /// <summary>
     /// The conversation a binding creates (forum child, rotation, reassignment): a clone of the
-    /// source conversation's provider, model and thinking selection and, for a coding binding, a
+    /// source conversation's provider, model, thinking and subagent number and, for a coding binding, a
     /// coding conversation of <paramref name="projectId"/> whose branch is named after the binding.
     /// Database rows only; the branch ref and worktree are created lazily before the first run.
     /// False when the source's provider is unavailable.

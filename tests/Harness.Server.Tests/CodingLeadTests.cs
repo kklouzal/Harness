@@ -25,7 +25,7 @@ public sealed partial class SubagentStoreTests
         {
             await using var connection = await f.Open();
             var overlay = await CodingOverlay.LoadAsync(connection, null, conversation, run, f.Token);
-            Assert.Equal(overlay!.Lead, CodingOverlay.Block(overlay).Contains(CodingLead.RoleWithLedger, StringComparison.Ordinal));
+            Assert.Equal(overlay!.Lead, CodingOverlay.Block(overlay).Contains(CodingLead.Role(ledger: true), StringComparison.Ordinal));
             Assert.Equal(overlay.Lead, (await CodingLead.ReadAsync(connection, null, f.Parent.OwnerUserId, conversation, run, f.Token)).Lead);
             return overlay.Lead;
         }
@@ -44,12 +44,12 @@ public sealed partial class SubagentStoreTests
     public Task ALeadsTurnStartsWithItsRuleAndItsTeamAndReportsEndWithBoth() => WithWorktrees(async (f, rig) =>
     {
         async Task<string?> Lines(bool lead = true) => (await SubagentStore.TeamStatusAsync(f.ConnectionString, f.Parent, lead, false, f.Token))?.Lines;
-        Assert.Equal(CodingLead.TurnRule, await Lines());
+        Assert.Equal(CodingLead.TurnRule(), await Lines());
         Assert.Null(await Lines(lead: false));
 
         var shared = await f.Create("Survey");
         var (isolated, _) = await rig.CreateIsolated("Parser fix");
-        Assert.Equal($"{CodingLead.TurnRule}\nTeam now: Working: {shared.Handle}, {isolated.Handle}.", await Lines());
+        Assert.Equal($"{CodingLead.TurnRule()}\nTeam now: Working: {shared.Handle}, {isolated.Handle}.", await Lines());
 
         // One reports while the other works: the report starts the lead's next run, whose input ends with the team and the rule.
         await rig.Work(isolated, "The parser is fixed.", ("parser.txt", "fixed\n"));
@@ -62,7 +62,7 @@ public sealed partial class SubagentStoreTests
         // That run's status has the team too: a compaction during the run writes it anew, when the input's line is out of date.
         f.Parent = f.Parent with { Id = next.Id };
         await f.Execute("UPDATE runs SET status='running',started_at=clock_timestamp() WHERE id=@run");
-        Assert.Equal($"{CodingLead.TurnRule}\nTeam now: Working: {shared.Handle}. Ended, not merged: {isolated.Handle}.", await Lines());
+        Assert.Equal($"{CodingLead.TurnRule()}\nTeam now: Working: {shared.Handle}. Ended, not merged: {isolated.Handle}.", await Lines());
 
         // A report that arrives while the lead works says the same.
         await f.Complete(shared, "Surveyed.");
@@ -78,7 +78,7 @@ public sealed partial class SubagentStoreTests
 
         // The user's next turn starts with the rule again.
         await f.NextParentRun();
-        Assert.StartsWith($"{CodingLead.TurnRule}\nTeam now: nobody is working.", await Lines(), StringComparison.Ordinal);
+        Assert.StartsWith($"{CodingLead.TurnRule()}\nTeam now: nobody is working.", await Lines(), StringComparison.Ordinal);
     });
 
     // A subagent's status names its siblings, and reading the board or missing a handle lists them as they are then: siblings

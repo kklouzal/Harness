@@ -3972,7 +3972,9 @@ internal sealed class RunWorker(
                     return new(content, true, TerminalContent: "Waiting for the team.");
                 }
                 // An isolated member forks from a snapshot of this conversation's worktree (git, before the store's transaction).
-                var fork = team.Action == SubagentTools.Create && team.Isolation == SubagentWorktrees.Worktree
+                var isolated = team.Action == SubagentTools.Create && team.Isolation == SubagentWorktrees.Worktree;
+                if (isolated) await store.CheckRoomAsync(context.Claim, cancellationToken);
+                var fork = isolated
                     ? await (context.Coding ?? throw new InvalidOperationException(
                         "isolation worktree is available only in coding conversations; omit it. Nothing was created."))
                         .ForkForSubagentAsync(call.ExecutionId, cancellationToken)
@@ -6207,6 +6209,8 @@ internal sealed class RunWorker(
         var voiceChannel = await VoiceChannel.LoadAsync(connection, ownerDb.Transaction, claim.OwnerUserId, claim.ConversationId,
             claim.IsSubagent, cancellationToken, claim.Id);
         var mcpChange = await McpRunSelection.SinceLastRunAsync(connection, ownerDb.Transaction, claim, cancellationToken);
+        var subagents = await SubagentNumber.LoadAsync(connection, ownerDb.Transaction, claim.OwnerUserId, claim.ConversationId, claim.Id,
+            cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection, ownerDb.Transaction);
         command.Parameters.AddWithValue("run_id", claim.Id);
         command.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
@@ -6222,7 +6226,7 @@ internal sealed class RunWorker(
         var agentId = reader.GetGuid(0);
         var agentSystemPrompt = reader.GetString(1);
         string SystemPrompt(string? instructions) => CodingOverlay.EffectiveSystemPrompt(agentSystemPrompt, claim.IsSubagent, codingOverlay,
-            instructions, multiUserChannel, claim.MemberDelegates, voiceChannel);
+            instructions, multiUserChannel, claim.MemberDelegates, voiceChannel, subagents?.InPrompt ?? SubagentNumber.Automatic);
         var providerContinuationId = reader.IsDBNull(2)
             ? null
             : reader.GetString(2);
@@ -6287,7 +6291,7 @@ internal sealed class RunWorker(
             statusWindow, statusAnchor, statusFrames.Any(frame =>
                 frame.AnchorMessageId == statusAnchor && frame.Kind == RuntimeFrameKind.Status), statusFrames,
             agentSystemPrompt, SystemPrompt, omitNext, multiUserChannel, codingOverlay is { Lead: true }, codingOverlay is { Ledger: true },
-            mcpChange);
+            mcpChange, subagents);
     }
 
     // Root project instructions are decided once per run and context window, before
@@ -6351,14 +6355,47 @@ internal sealed class RunWorker(
     }
 
     // The frames a context window carries at the run's input, in their recording order: instructions (with the
-    // coding notice and diagnostics), the node list, then the SSH hosts when the run has the ssh tool.
+    // coding notice and diagnostics), the node list, the SSH hosts when the run has the ssh tool, then a changed number of subagents.
     private static async Task<RunContext> DeliverRunFramesAsync(string connectionString, RunClaim claim, RunContext context,
         string workspace, CodingRunSession? coding, NodeRunSession? nodes, HarnessProviderModelSupport modelSupport, SshService? ssh,
         CancellationToken cancellationToken)
     {
         context = await DeliverProjectInstructionsAsync(connectionString, claim, context, workspace, cancellationToken, coding);
         context = await DeliverNodeFrameAsync(connectionString, claim, context, nodes, modelSupport, cancellationToken);
-        return ssh is null ? context : await DeliverSshFrameAsync(connectionString, claim, context, ssh, cancellationToken);
+        if (ssh is not null) context = await DeliverSshFrameAsync(connectionString, claim, context, ssh, cancellationToken);
+        return await DeliverSubagentNumberAsync(connectionString, claim, context, cancellationToken);
+    }
+
+    // The user's number of subagents (SubagentNumber): the run that begins a window records the number in its prompt; a later one
+    // says a number that differs from the last one said, at its input. An input that was already sent stays as it is, and the
+    // next turn says it.
+    private static async Task<RunContext> DeliverSubagentNumberAsync(string connectionString, RunClaim claim, RunContext context,
+        CancellationToken cancellationToken)
+    {
+        if (context.Subagents is not { } number) return context;
+        if (!number.Recorded)
+        {
+            await SubagentNumber.RecordPromptAsync(connectionString, claim, context.ScopeId, number.InPrompt, cancellationToken);
+            return context;
+        }
+        // A notice whose turn the user took back is no longer part of the conversation.
+        var visible = context.DurableMessages.Select(message => message.Id).ToHashSet();
+        var said = context.Frames.LastOrDefault(frame => frame.Kind == RuntimeFrameKind.SubagentNumber && visible.Contains(frame.AnchorMessageId))
+            is { } last ? int.Parse(last.SourceSha256!, CultureInfo.InvariantCulture) : number.InPrompt;
+        if (said == number.Current || context.StatusRecorded || context.DurableTools.Any(tool => tool.RunId == claim.Id)
+            || context.DurableMessages.Any(message => message.RunId == claim.Id && message.RunSequence > 0)
+            || context.Frames.Any(frame => frame.Kind == RuntimeFrameKind.SubagentNumber && frame.AnchorMessageId == context.StatusAnchor))
+            return context;
+        var content = SubagentNumber.Notice(number, said, context.MainAgent ? CodingLead.Role(context.Ledger, number.Current) : null);
+        var key = number.Current.ToString(CultureInfo.InvariantCulture);
+        if (!await NodeFrames.RecordFrameAsync("subagent_number_frames", connectionString, claim, context.ScopeId, context.StatusWindow,
+                context.StatusAnchor, key, content, cancellationToken)) return context;
+        RuntimeStatusFrame frame = new(context.StatusAnchor, false, content, RuntimeFrameKind.SubagentNumber, key);
+        return context with
+        {
+            Messages = RuntimeStatusFrames.ProjectInstructionsOnly(context.Messages, [frame]),
+            Frames = [.. context.Frames, frame]
+        };
     }
 
     // The node list (NodeFrames): same anchor and window as the instruction frame, and only when the
@@ -7715,18 +7752,23 @@ internal sealed class RunWorker(
         bool OmitCompactedPayloads = false,
         // The run's multi-user channel decision (MultiUserChannel.LoadAsync), made once at claim.
         bool MultiUserChannel = false,
-        // The run is a coding conversation's main agent (CodingLead).
-        bool Lead = false,
+        // The run is a coding conversation's main agent with the subagent tool (CodingLead); it leads (Lead) unless the user wants none.
+        bool MainAgent = false,
         // That lead keeps a task ledger (TaskLedger).
         bool Ledger = false,
         // What the user switched among the MCP tools since the last run (McpRunSelection.SinceLastRunAsync).
-        string? McpChange = null)
+        string? McpChange = null,
+        // The user's number of subagents (SubagentNumber); null for a subagent and without the subagent tool.
+        SubagentNumber.State? Subagents = null)
     {
+        internal int SubagentLimit => Subagents?.Current ?? SubagentNumber.Automatic;
+        internal bool Lead => MainAgent && SubagentLimit != 0;
+
         // The team lines (SubagentStore.TeamStatusAsync) join the status when it is first created for the run.
         internal RuntimeStatusSink StatusSink(string connectionString, RunClaim claim) =>
             new(claim.OwnerUserId, StatusAnchor, StatusRecorded, (systemRole, content, token) => RuntimeStatusFrames.RecordAsync(
                 connectionString, claim, ScopeId, StatusWindow, StatusAnchor, systemRole, content, token),
-                token => SubagentStore.TeamStatusAsync(connectionString, claim, Lead, Ledger, token),
+                token => SubagentStore.TeamStatusAsync(connectionString, claim, MainAgent, Ledger, token, SubagentLimit),
                 (team, token) => SubagentStore.RecordDigestAsync(connectionString, claim, team, token), MultiUserChannel,
                 claim.CronDeadline is { } deadline && claim.CronMaxRunSeconds is { } seconds
                     ? ScheduledRunTimeLimit.StatusLine(deadline, seconds, InstanceTimeZone.Current) : null, McpChange);

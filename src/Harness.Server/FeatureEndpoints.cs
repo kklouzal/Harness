@@ -101,6 +101,7 @@ internal static class FeatureEndpoints
         app.MapGet("/api/providers/{providerId:guid}/capabilities", GetProviderCapabilitiesAsync);
         app.MapPut("/api/conversations/{conversationId:guid}/provider/{providerId:guid}", SwitchConversationProviderAsync);
         app.MapPut("/api/conversations/{conversationId:guid}/provider-selection", SelectConversationProviderAsync);
+        app.MapPut("/api/conversations/{conversationId:guid}/subagent-number", SubagentNumber.SaveAsync);
     }
 
     // The visible union, as every signed-in section consumes it (spec 8.2, 9.1): enabled shared services and the caller's
@@ -1290,7 +1291,7 @@ internal static class FeatureEndpoints
         CancellationToken cancellationToken)
     {
         const string sql = """
-            SELECT id, owner_user_id, name, system_prompt, step_limit, gender, background_after_seconds
+            SELECT id, owner_user_id, name, system_prompt, step_limit, gender, background_after_seconds, subagent_number
             FROM agents
             WHERE owner_user_id = @owner_user_id
             ORDER BY name, id;
@@ -1330,13 +1331,15 @@ internal static class FeatureEndpoints
             return Invalid(StepLimitError);
         if (!ForegroundCommands.IsValidAfterSeconds(request.BackgroundAfterSeconds))
             return Invalid(BackgroundAfterError);
+        if (request.SubagentNumber is { } number && !SubagentNumber.IsValid(number))
+            return Invalid(SubagentNumber.Error);
         if (!AgentGender.TryRead(request.Gender, out _, out var gender))
             return Invalid(AgentGender.Error);
 
         const string sql = """
-            INSERT INTO agents (id, owner_user_id, name, system_prompt, step_limit, gender, background_after_seconds)
-            VALUES (@id, @owner_user_id, @name, @system_prompt, @step_limit, @gender, @background_after)
-            RETURNING id, owner_user_id, name, system_prompt, step_limit, gender, background_after_seconds;
+            INSERT INTO agents (id, owner_user_id, name, system_prompt, step_limit, gender, background_after_seconds, subagent_number)
+            VALUES (@id, @owner_user_id, @name, @system_prompt, @step_limit, @gender, @background_after, @subagent_number)
+            RETURNING id, owner_user_id, name, system_prompt, step_limit, gender, background_after_seconds, subagent_number;
             """;
 
         await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
@@ -1351,6 +1354,7 @@ internal static class FeatureEndpoints
         command.Parameters.Add("gender", NpgsqlTypes.NpgsqlDbType.Text).Value = (object?)gender ?? DBNull.Value;
         command.Parameters.Add("background_after", NpgsqlTypes.NpgsqlDbType.Integer).Value =
             (object?)request.BackgroundAfterSeconds ?? DBNull.Value;
+        command.Parameters.AddWithValue("subagent_number", (short)(request.SubagentNumber ?? SubagentNumber.Automatic));
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         await reader.ReadAsync(cancellationToken);
 
@@ -1379,30 +1383,38 @@ internal static class FeatureEndpoints
             return Invalid(StepLimitError);
         if (!ForegroundCommands.IsValidAfterSeconds(request.BackgroundAfterSeconds))
             return Invalid(BackgroundAfterError);
+        if (request.SubagentNumber is { } number && !SubagentNumber.IsValid(number))
+            return Invalid(SubagentNumber.Error);
         // An omitted gender stays as it is; null clears it.
         if (!AgentGender.TryRead(request.Gender, out var genderPresent, out var gender))
             return Invalid(AgentGender.Error);
 
         // The step limit is snapshotted onto each run at admission; changing it
         // affects later runs only and does not alter any provider continuation.
+        // A native provider's session is given up only for another prompt: any other setting would have it read the whole context
+        // again for nothing.
         const string sql = """
-            WITH updated AS (
+            WITH previous AS MATERIALIZED (
+                SELECT id AS agent, system_prompt AS prompt FROM agents WHERE id = @id AND owner_user_id = @owner_user_id FOR UPDATE
+            ), updated AS (
                 UPDATE agents
                 SET name = @name, system_prompt = @system_prompt, step_limit = @step_limit,
                     gender = CASE WHEN @gender_present THEN @gender ELSE gender END,
-                    background_after_seconds = @background_after
-                WHERE id = @id AND owner_user_id = @owner_user_id
-                RETURNING id, owner_user_id, name, system_prompt, step_limit, gender, background_after_seconds
+                    background_after_seconds = @background_after,
+                    subagent_number = COALESCE(@subagent_number, subagent_number)
+                FROM previous WHERE id = previous.agent
+                RETURNING id, owner_user_id, name, system_prompt, step_limit, gender, background_after_seconds, subagent_number,
+                    system_prompt IS DISTINCT FROM previous.prompt AS new_prompt
             ), reset_continuations AS (
                 UPDATE execution_scopes c
                 SET provider_continuation_id = NULL,
                     provider_continuation_fingerprint = NULL
                 WHERE c.conversation_id IN (SELECT id FROM conversations WHERE agent_id=@id)
                   AND c.owner_user_id = @owner_user_id
-                  AND EXISTS (SELECT 1 FROM updated)
+                  AND EXISTS (SELECT 1 FROM updated WHERE new_prompt)
                   AND c.provider_continuation_id IS NOT NULL
             )
-            SELECT id, owner_user_id, name, system_prompt, step_limit, gender, background_after_seconds FROM updated;
+            SELECT id, owner_user_id, name, system_prompt, step_limit, gender, background_after_seconds, subagent_number FROM updated;
             """;
 
         await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
@@ -1418,6 +1430,8 @@ internal static class FeatureEndpoints
         command.Parameters.Add("gender", NpgsqlTypes.NpgsqlDbType.Text).Value = (object?)gender ?? DBNull.Value;
         command.Parameters.Add("background_after", NpgsqlTypes.NpgsqlDbType.Integer).Value =
             (object?)request.BackgroundAfterSeconds ?? DBNull.Value;
+        // An omitted number stays as it is.
+        command.Parameters.Add("subagent_number", NpgsqlTypes.NpgsqlDbType.Smallint).Value = (object?)(short?)request.SubagentNumber ?? DBNull.Value;
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
         {
@@ -3508,7 +3522,8 @@ internal static class FeatureEndpoints
 
     // Gender (AgentGender): "female", "male" or null; omitted on create is not set, omitted on update keeps it (an
     // element, so an omitted field and a JSON null differ).
-    internal sealed record CreateAgentRequest(string? Name, string? SystemPrompt, int? StepLimit = null, JsonElement Gender = default, int? BackgroundAfterSeconds = null);
+    internal sealed record CreateAgentRequest(string? Name, string? SystemPrompt, int? StepLimit = null, JsonElement Gender = default, int? BackgroundAfterSeconds = null,
+        int? SubagentNumber = null);
     internal sealed record CreateConversationRequest(string? Title);
     internal sealed record CreateMessageRequest(string? Content);
     internal sealed record CreateTurnRequest(
@@ -3660,7 +3675,7 @@ internal static class FeatureEndpoints
         internal static readonly ComposerMediaLimits Current = new(AttachmentLimits.MediaCeilingBytes, AttachmentLimits.MaxFileBytes, global::MediaLimits.DefaultBytes,
             AttachmentLimits.MaxFilesPerTurn, AttachmentLimits.MaxTurnBytes, global::MediaLimits.PreviewBytes, global::MediaLimits.ModelMediaTypes);
     }
-    private sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt, int? StepLimit, string? Gender, int? BackgroundAfterSeconds);
+    private sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt, int? StepLimit, string? Gender, int? BackgroundAfterSeconds, int SubagentNumber);
 
     private static readonly string BackgroundAfterError =
         $"The time after which commands move to the background must be omitted or null for never, or an integer from {ForegroundCommands.MinimumAfterSeconds} to {ForegroundCommands.MaximumAfterSeconds} seconds.";
@@ -3671,7 +3686,7 @@ internal static class FeatureEndpoints
     private static AgentResponse ReadAgentResponse(NpgsqlDataReader reader) => new(
         reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3),
         reader.IsDBNull(4) ? null : reader.GetInt32(4), reader.IsDBNull(5) ? null : reader.GetString(5),
-        reader.IsDBNull(6) ? null : reader.GetInt32(6));
+        reader.IsDBNull(6) ? null : reader.GetInt32(6), reader.GetInt16(7));
     /// <summary>
     /// A conversation as every conversation endpoint returns it. <paramref name="ProjectId"/> names the
     /// coding project of a coding conversation (its <c>coding_conversations</c> row, from its creation or since the

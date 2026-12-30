@@ -1415,6 +1415,37 @@ public sealed class CodingProjectsPostgreSqlTests
             }
         }
 
+        [PostgreSqlFact]
+        public async Task ANewConversationTakesItsNumberOfSubagentsAndAForkTheOneOfItsSource()
+        {
+            SkipWithoutGit();
+            await using var harness = await StartAsync("coding-subagent-number");
+            var agent = await CreateAgentAsync(harness.Client);
+            var (project, plain) = await ProjectWithConversationAsync(harness, agent);
+            async Task<Guid> Create(object body)
+            {
+                using var response = await harness.Client.PostAsJsonAsync($"/api/projects/{project}/conversations", body, Token);
+                Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+                return (await Json(response)).GetProperty("conversation").GetProperty("conversationId").GetGuid();
+            }
+            async Task<int?> Number(Guid conversation)
+            {
+                await using var connection = new NpgsqlConnection(harness.ConnectionString);
+                await connection.OpenAsync(Token);
+                return await SubagentNumber.ReadOwnAsync(connection, null, conversation, Token);
+            }
+            Assert.Null(await Number(plain));
+            var source = await Create(new { title = "Two", subagentNumber = 2 });
+            Assert.Equal(2, await Number(source));
+            var worktree = harness.Service.Worktree((await harness.Store.GetBranchAsync(harness.Owner.Id, source, Token))!);
+            await File.WriteAllTextAsync(Path.Combine(worktree.ServerPath, "a.txt"), "a\n", Token);
+            var point = (await harness.Service.SaveUserMilestoneAsync(harness.Owner.Id, source, "A file", Token))!.Id;
+            Assert.Equal(2, await Number(await Create(new { title = "Same", forkFromCheckpointId = point })));
+            Assert.Equal(0, await Number(await Create(new { title = "Alone", forkFromCheckpointId = point, subagentNumber = 0 })));
+            using var refused = await harness.Client.PostAsJsonAsync($"/api/projects/{project}/conversations", new { title = "Many", subagentNumber = 33 }, Token);
+            Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+        }
+
         // git worktree add makes the branch before it checks the files out. Stopped by a cancelled request it leaves the
         // branch; killed with the server it leaves some of the files. The next attempt starts over in both cases.
         [PostgreSqlFact]

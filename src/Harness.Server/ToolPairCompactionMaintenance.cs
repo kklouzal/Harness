@@ -451,6 +451,7 @@ internal sealed class ToolPairCompactionMaintenance(
         var multiUserChannel = await MultiUserChannel.LoadAsync(connection, transaction, ownerUserId, conversationId,
             triggerRunId, cancellationToken);
         var voiceBinding = await VoiceChannel.LoadAsync(connection, transaction, ownerUserId, conversationId, false, cancellationToken);
+        var subagents = await SubagentNumber.LoadAsync(connection, transaction, ownerUserId, conversationId, triggerRunId, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("scope_run", NpgsqlTypes.NpgsqlDbType.Uuid, (object?)triggerRunId ?? DBNull.Value);
         command.Parameters.AddWithValue("conversation_id", conversationId);
@@ -461,7 +462,7 @@ internal sealed class ToolPairCompactionMaintenance(
         var isSubagent = !reader.IsDBNull(15);
         var delegates = isSubagent && reader.GetBoolean(15);
         var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(0), isSubagent, codingOverlay, mcpInstructions,
-            multiUserChannel, delegates, voiceBinding && !isSubagent);
+            multiUserChannel, delegates, voiceBinding && !isSubagent, subagents?.InPrompt ?? SubagentNumber.Automatic);
         var scopeId = reader.GetGuid(12);
         var effort = reader.IsDBNull(13) ? null : reader.GetString(13);
         var agentId = reader.GetGuid(14);
