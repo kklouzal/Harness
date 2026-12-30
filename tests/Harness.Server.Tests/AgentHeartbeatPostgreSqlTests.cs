@@ -174,7 +174,8 @@ public sealed class AgentHeartbeatPostgreSqlTests
             var http = new TensorFoldServerStatsTests.Handler(_ => new(System.Net.HttpStatusCode.ServiceUnavailable));
             var stats = new TensorFoldServerStatsReader(http, NullLogger<TensorFoldServerStatsReader>.Instance);
             using var wake = new RunWorkerWakeSignal();
-            var places = new RunProviderPlaces(f.Configuration, stats, new(new OpenAiCompatibleContextService(http)), wake, NullLogger<RunProviderPlaces>.Instance);
+            var places = new RunProviderPlaces(f.Configuration, stats, new(new OpenAiCompatibleContextService(http)), new(http), wake,
+                NullLogger<RunProviderPlaces>.Instance);
             var admission = new HeartbeatAdmission(f.Configuration, new ProviderRegistryStore(f.Configuration), places,
                 new(stats, NullLogger<BackgroundProviderLoadGate>.Instance), NullLogger<HeartbeatAdmission>.Instance);
             var start = DateTime.UtcNow.AddDays(-1);
@@ -190,6 +191,12 @@ public sealed class AgentHeartbeatPostgreSqlTests
             var taken = Enumerable.Range(0, places.PerProvider).Select(_ => places.Take(f.Provider, subagent: false)).ToArray();
             Assert.Equal(KeyValuePair.Create(first.Id, false), Assert.Single(await admission.CheckDueAsync(f.Owner, DateTime.UtcNow, Token)));
             foreach (var place in taken) place.Dispose();
+            Assert.True((await admission.CheckDueAsync(f.Owner, DateTime.UtcNow, Token)).Single().Value);
+
+            // The provider's Requests at once counts for a beat too: one run fills a provider that is to serve one.
+            await ExecuteAsync(f.Cs, "UPDATE providers SET configuration=configuration || '{\"requestsAtOnce\":1}' WHERE id=@provider", ("provider", f.Provider.Id));
+            using (places.Take(f.Provider, subagent: false))
+                Assert.False((await admission.CheckDueAsync(f.Owner, DateTime.UtcNow, Token)).Single().Value);
             Assert.True((await admission.CheckDueAsync(f.Owner, DateTime.UtcNow, Token)).Single().Value);
         }
         finally { await PostgresTestSupport.DeleteUsers(f.Cs, f.Owner); }

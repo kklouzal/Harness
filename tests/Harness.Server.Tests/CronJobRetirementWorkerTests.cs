@@ -628,7 +628,7 @@ public sealed class CronJobRetirementWorkerTests
             var http = new TensorFoldServerStatsTests.Handler(_ => new(System.Net.HttpStatusCode.ServiceUnavailable));
             var stats = new TensorFoldServerStatsReader(http, NullLogger<TensorFoldServerStatsReader>.Instance);
             return new(configuration, new ProviderRegistryStore(configuration),
-                new(configuration, stats, new(new OpenAiCompatibleContextService(http)), RunWake, NullLogger<RunProviderPlaces>.Instance),
+                new(configuration, stats, new(new OpenAiCompatibleContextService(http)), new(http), RunWake, NullLogger<RunProviderPlaces>.Instance),
                 new(stats, NullLogger<BackgroundProviderLoadGate>.Instance), NullLogger<HeartbeatAdmission>.Instance);
         }
 
