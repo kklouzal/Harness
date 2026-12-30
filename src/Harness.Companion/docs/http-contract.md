@@ -203,8 +203,8 @@ frames, and unknown fields are ignored on both sides.
   Questions count while they still wait. A single missed event is sent as its own `notification` instead, before a
   `missed_notifications` that counts nothing.
 
-An event published while the device is offline, or that a full connection does not take, is among the missed ones
-of the next connection. A disabled account's devices get neither frame.
+An event published while the device is offline is among the missed ones of the next connection. So is one that a full
+connection does not take, unless a later one gets through. A disabled account's devices get neither frame.
 
 `welcome.harness_url` is the address of the web interface, `https://<managed hostname>`, for the companion's Harness
 window. It is absent while no hostname is managed, and the device then keeps the address it has.
