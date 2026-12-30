@@ -69,7 +69,7 @@ A backup holds what was waiting when it was taken, and Harness cannot know what 
 
 Run `sudo harness doctor`. Every problem it finds comes with what to run next; `sudo harness doctor --fix` restarts what has stopped and puts back a configuration that has drifted from the release. After a restart of the machine, Harness needs a few minutes: doctor waits up to 5 minutes for parts that are still starting before it judges them. If an upgrade goes wrong, `harness upgrade` printed the backup it took: `sudo harness restore <that backup>` returns to the release and data from before it ([what that means](#going-back-to-a-backup)).
 
-If downloads fail with `lookup ghcr.io: Try again` while the machine otherwise reaches the internet, its DNS server mishandles IPv6 (AAAA) lookups for names that have none, which the downloader treats as a temporary failure. Point the machine at another DNS server (for example `DNS=1.1.1.1` in `/etc/systemd/resolved.conf`, then `sudo systemctl restart systemd-resolved`) and run the command again.
+If downloads fail with `lookup ghcr.io: Try again` while the machine otherwise reaches the internet, its DNS server mishandles IPv6 (AAAA) lookups for names that have none. `harness` sets k3s up to cope with that. An older installation gets that setting from the current script, once: `curl -fsSLO https://raw.githubusercontent.com/kklouzal/Harness/master/deploy/k3s/harness && sudo bash harness upgrade`. Pointing the machine at another DNS server (for example `DNS=1.1.1.1` in `/etc/systemd/resolved.conf`, then `sudo systemctl restart systemd-resolved`) helps as well.
 
 ## Coding
 

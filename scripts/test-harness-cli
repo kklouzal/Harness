@@ -75,7 +75,7 @@ fakes() {
 test_case() { # name function
   case_name=$1
   local status=0
-  export HARNESS_ETC=$work/$2/etc HARNESS_LIB=$work/$2/lib
+  export HARNESS_ETC=$work/$2/etc HARNESS_LIB=$work/$2/lib HARNESS_SYSTEMD=$work/$2/systemd
   mkdir -p "$HARNESS_ETC" "$HARNESS_LIB"; : >"$HARNESS_LIB/calls"
   set +e
   ( set -e; # shellcheck source=deploy/k3s/harness
@@ -238,6 +238,24 @@ a_repair_that_cannot_apply() {
   refuse='apply'
   if apply_release "$NEW" 2>/dev/null; then expect "a failed apply is reported" false; fi
   expect "the release stays" test "$(current_release)" = "$OLD"
+}
+
+a_dns_server_that_fails_ipv6_lookups() {
+  systemctl() { printf 'systemctl %s\n' "$*" >>"$HARNESS_LIB/calls"; }
+  # It finds the name once Go looks it up, after a restart.
+  k3s() {
+    printf 'k3s %s\n' "$*" >>"$HARNESS_LIB/calls"
+    called 'systemctl restart k3s' || { echo 'dial tcp: lookup ghcr.io: Try again' >&2; return 1; }
+  }
+  attempt pull ghcr.io/x/harness-server:stable
+  expect "the download succeeds: $(cat "$HARNESS_LIB/output")" test "$result" = 0
+  expect "k3s has the setting" grep -qx 'Environment=GODEBUG=netdns=go' "$K3S_SETTINGS"
+  expect "systemd reads it before the restart" in_order 'systemctl daemon-reload' 'systemctl restart k3s'
+  k3s() { echo 'dial tcp: lookup ghcr.io: Try again' >&2; return 1; }
+  : >"$HARNESS_LIB/calls"
+  attempt pull ghcr.io/x/harness-server:stable
+  expect "a name that is never found fails" test "$result" != 0
+  expect "without another restart" refute called 'systemctl restart k3s'
 }
 
 the_registry_named_at_install() {
@@ -408,6 +426,7 @@ test_case 'an upgrade to an older release is refused' an_older_release
 test_case 'a server that cannot be asked is not taken as stopped' a_server_that_cannot_be_asked
 test_case 'a backup without the keys fails and is not kept' a_backup_without_the_keys
 test_case 'a repair that cannot apply is not reported as done' a_repair_that_cannot_apply
+test_case 'a DNS server that fails IPv6 lookups does not stop a download' a_dns_server_that_fails_ipv6_lookups
 test_case 'the registry named at install is kept' the_registry_named_at_install
 test_case 'install does not move an installed release' installing_another_release_over_one
 test_case 'names announced on the network follow the host name' names_on_the_network
