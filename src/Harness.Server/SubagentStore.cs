@@ -341,6 +341,7 @@ internal sealed class SubagentStore(
 
     /// <summary>
     /// The team's room under the user's number of subagents (<see cref="SubagentNumber"/>): its subagents at work, at any depth.
+    /// One that a Stop above it left waiting, or with a message that the Stop revoked, is not: nothing starts it again but new work.
     /// </summary>
     private static async Task<SubagentNumber.Room> RoomAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid team,
         CancellationToken token)
@@ -350,7 +351,11 @@ internal sealed class SubagentStore(
         if (number == SubagentNumber.Automatic) return new(number, working);
         await using var command = new NpgsqlCommand($"""
             SELECT m.handle FROM team_members m {LatestActivationSql("m")}
-            WHERE m.team_conversation_id=@team AND m.retired_at IS NULL AND {StateSql("m")} IN ('queued','running','waiting')
+            WHERE m.team_conversation_id=@team AND m.retired_at IS NULL AND (latest.status='queued' OR {StateSql("m")}='running'
+                OR EXISTS (SELECT 1 FROM team_waits wait WHERE wait.conversation_id=m.conversation_id AND harness_activation_live(wait.run_id))
+                OR EXISTS (SELECT 1 FROM conversation_wakes wake JOIN team_message_deliveries delivery ON delivery.id=wake.source_id
+                    WHERE wake.conversation_id=m.conversation_id AND wake.kind='agent_message' AND wake.delivered_at IS NULL
+                      AND delivery.wake AND {ConversationWakeStore.UnsuppressedWakeSql}))
             ORDER BY m.created_at,m.id;
             """, connection, transaction);
         command.Parameters.AddWithValue("team", team);
@@ -1151,7 +1156,7 @@ internal sealed class SubagentStore(
                         if (reader.GetBoolean(3)) { skipped[handle] = "retired"; continue; }
                         var relation = reader.IsDBNull(6) ? null : reader.GetString(6);
                         if (overBudget && relation is "child" or "sibling") { skipped[handle] = BudgetNotSent; continue; }
-                        if (relation is "child" or "sibling" && !reader.GetBoolean(4) && (arguments.Wake ?? true) && !room.TryTake())
+                        if (relation is "child" or "sibling" && !room.Works(handle) && (arguments.Wake ?? true) && !room.TryTake())
                         {
                             skipped[handle] = room.NotSent;
                             continue;

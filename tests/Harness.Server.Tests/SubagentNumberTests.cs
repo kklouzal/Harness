@@ -110,6 +110,40 @@ public sealed partial class SubagentStoreTests
         Assert.Contains($"2 are at work: {alpha.Handle}, {leaf.Handle}.", await RefusedCreate(f, alphaClaim), StringComparison.Ordinal);
     });
 
+    // After a Stop nothing wakes a subagent that waited for a reply or was about to get a message: it takes no place until it is
+    // given work again.
+    [PostgreSqlFact]
+    public Task SubagentsThatAStopLeftWaitingTakeNoPlace() => WithStore(async f =>
+    {
+        var asking = await f.Create("Asking part");
+        var member = await f.Running(asking);
+        await f.Send(member, "parent", "Which one?");
+        await f.Wait(member);
+        await f.Complete(asking, "Waiting.");
+        Assert.Equal("waiting", await f.State(asking.Handle));
+        var finished = await f.Create("Finished part");
+        await f.Complete(finished, "Done.");
+        await SetNumber(f, 2);
+        await f.Send(f.Parent, finished.Handle, "One more thing.");
+        Assert.Contains($"2 are at work: {asking.Handle}, {finished.Handle}.", await RefusedCreate(f), StringComparison.Ordinal);
+
+        await using (var connection = await f.Open())
+        await using (var transaction = await connection.BeginTransactionAsync(f.Token))
+        {
+            Assert.NotNull(await RunCancellationPersistence.CancelInTransactionAsync(connection, transaction, f.Parent.OwnerUserId, f.Parent.Id,
+                f.Token, suppressAutonomousWakes: true));
+            await transaction.CommitAsync(f.Token);
+        }
+        await f.Store.ReconcileAsync(f.Token);
+        await f.NextParentRun();
+        await f.Store.CheckRoomAsync(f.Parent, f.Token);
+
+        await SetNumber(f, 1);
+        Assert.False(Receipt(await f.Send(f.Parent, asking.Handle, "The first one.")).TryGetProperty("not_sent", out _));
+        Assert.Contains($"and {asking.Handle} is at work.", await RefusedCreate(f), StringComparison.Ordinal);
+        Assert.True(Receipt(await f.Send(f.Parent, finished.Handle, "Go on.")).GetProperty("not_sent").TryGetProperty(finished.Handle, out _));
+    });
+
     [PostgreSqlFact]
     public Task TheConversationsNumberWinsOverItsAgents() => WithStore(async f =>
     {
