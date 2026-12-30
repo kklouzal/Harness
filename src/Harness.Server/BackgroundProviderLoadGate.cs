@@ -10,7 +10,8 @@ internal enum BackgroundProviderWorkload
 
 // Decides whether discretionary background work may dispatch to its provider now.
 // TensorFold reports load (TensorFoldServerStats.BusyReason), and RunProviderPlaces knows of any
-// provider whether its runs take turns within a rate limit or use all of its Requests at once;
+// provider whether its runs take turns within a rate limit or use all of its Requests at once,
+// and of llama.cpp whether a slot is free, by the rule its subagents' requests wait by;
 // a server without statistics or unknown load admits. Foreground runs and work a
 // run or user is waiting for (in-run compaction, manual compaction,
 // subagent turns) never ask, so this can only delay autonomous background jobs.
@@ -57,7 +58,7 @@ internal sealed class BackgroundProviderLoadGate(
         if (outages?.IsDown(provider.Id) == true || places?.HoldsBackground(provider) == true) return false;
         var load = provider.Type == ProviderTypes.TensorFold
             ? (await statsReader.ReadAsync(provider, cancellationToken)).Stats?.BusyReason() : null;
-        load ??= places?.BackgroundBusyReason(provider);
+        if (load is null && places is not null) load = await places.BackgroundBusyReasonAsync(provider, cancellationToken);
         var name = provider.Type == ProviderTypes.TensorFold ? "TensorFold" : provider.Name;
         var server = provider.BaseUrl?.GetLeftPart(UriPartial.Authority);
         var key = (RunProviderPlaces.ServerKey(provider), workload);
@@ -105,6 +106,9 @@ internal sealed class BackgroundProviderLoadGate(
         }
         return decision is Decision.Admitted or Decision.Resumed or Decision.Bounded;
     }
+
+    /// <summary>To hold while an admitted job's model request runs (<see cref="RunProviderPlaces.BeginBackground"/>).</summary>
+    internal IDisposable? BeginRequest(ProviderConfig provider) => places?.BeginBackground(provider);
 
     /// <summary>
     /// A background job's own provider call failed. When the failure means the provider is down (connection, HTTP 5xx;

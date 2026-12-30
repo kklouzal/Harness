@@ -507,11 +507,13 @@ internal sealed class MemoryCuratorWorker(
             var caching = runtimeSettings is null
                 ? HarnessPromptCaching.NoReuse
                 : RuntimePromptCaching.For(await runtimeSettings.GetAsync(token), HarnessBackgroundPromptWorkload.Memory);
-            var content = await CompleteAsync(providerAdapters, provider, source, token, history,
-                allowAdmissionShrink: !expanded && !repaired, completionTokens: CompletionReserve(requests, context),
-                mode: mode, requestIds: admittedRequestIds, needsChangeIds: needsChangeIds, promptCaching: caching,
-                blockIds: view?.Ids(context),
-                attribution: ProviderCallAttribution.For(first.OwnerUserId, ProviderCallPurpose.MemoryCurator));
+            string content;
+            using (loadGate?.BeginRequest(provider))
+                content = await CompleteAsync(providerAdapters, provider, source, token, history,
+                    allowAdmissionShrink: !expanded && !repaired, completionTokens: CompletionReserve(requests, context),
+                    mode: mode, requestIds: admittedRequestIds, needsChangeIds: needsChangeIds, promptCaching: caching,
+                    blockIds: view?.Ids(context),
+                    attribution: ProviderCallAttribution.For(first.OwnerUserId, ProviderCallPurpose.MemoryCurator));
             if (input is not null) attempt.Input = input;
             try
             {

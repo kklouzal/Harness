@@ -477,7 +477,8 @@ one-slot server, one long coding task would keep every other conversation waitin
 - llama.cpp serves the requests that wait for a slot in the order they came. So a subagent's
   request waits in Harness while the runs' requests fill the slots (with exactly two slots, while
   another subagent uses [theirs](#prompt-caching-and-accounting)), and a person's request is the
-  next one served. Waiting there does not use up the request timeout.
+  next one served. Waiting there does not use up the request timeout. Background jobs start by the
+  same rule, and their requests fill slots too ([Background admission](#background-admission)).
 - While TensorFold holds a request for memory, its lanes do not count: runs start as on a provider
   that does not report a number.
 - `RunWorker:MaxConcurrency` (default 64) bounds the whole installation. Its last places (an eighth,
@@ -503,7 +504,8 @@ and provider entry on it:
   The refusals of one burst count as one.
 - Nothing is sent before its `Retry-After` has passed (without one: 2 s, doubled for each further
   refusal in a row, at most 30 s). Codex and Claude Code: until the limit resets where they say
-  when, else 1 minute, doubled up to 15.
+  when (Codex in its last notice of the account's used-up window), but at most an hour before one
+  request asks again; else 1 minute, doubled up to 15.
 - Each request that succeeds after that adds one, up to what the server let through; past that
   number only a minute after the refusal, so its limit is not tried again and again. Once the
   allowance reaches the server's number, or after 10 minutes without a request, it is gone.
@@ -538,8 +540,11 @@ or a request held for memory (so a server with every lane running is busy too). 
 not separate foreground from background requests, so every request counts, including Harness's
 own background work and other clients'. A provider of any type counts as busy while its runs take
 turns within a [rate limit](#rate-limits), or have as many requests in progress as its Requests at
-once states. A server without statistics, an unusable reading, or a reading without load fields
-admits the work.
+once states. A llama.cpp server counts as busy while a subagent's request would wait for a slot
+([Runs at once](#runs-at-once)), or one does; a background job's own request holds its slot against
+subagents and other jobs until it is answered. Only what is listed above is checked: the further
+requests of one stage, batch or quantum go when it makes them. A server without statistics, an
+unusable reading, or a reading without load fields or slots admits the work.
 
 A busy reading defers the job without consuming an attempt or recording an error: skill
 learning and memory curation return the job or batch to pending for 30 seconds, and a maintenance

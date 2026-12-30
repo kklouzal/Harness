@@ -791,6 +791,7 @@ internal sealed class SkillLearningWorker(
                 throw new SkillLearningDeferredException();
             }
             usage = null;
+            using var request = loadGate?.BeginRequest(provider);
             var result = await completion.CompleteNonStreamingAsync(provider, messages,
                 SkillLearningContract.CompletionTokens, 0, SkillLearningContract.MaxResponseBytes,
                 promptCaching,

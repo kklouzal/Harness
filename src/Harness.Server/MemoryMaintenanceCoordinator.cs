@@ -1356,6 +1356,7 @@ internal sealed class MemoryMaintenanceCoordinator(
                 $"Memory maintenance lease {run.Id:D} could not register its provider call.");
         try
         {
+            using var request = loadGate?.BeginRequest(provider);
             var completion = ProviderResultContract.ValidateTextCompletion(
                 await completionAdapter.CompleteNonStreamingAsync(
                     provider, messages, completionTokens, 0,
