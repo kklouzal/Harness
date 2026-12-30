@@ -36,7 +36,10 @@ pub(super) fn serve(notices: &Receiver<Notice>, icon: &Path, open: Arc<Open>) {
         });
         if let Err(error) = result {
             eprintln!("harness-companion: a notification could not be shown: {error}");
-            server = None;
+            // The thread that follows the clicks holds the connection too, and ends only when it is closed.
+            if let Some(server) = server.take() {
+                let _ = block_on(server.proxy.connection().clone().close());
+            }
         }
     }
 }
