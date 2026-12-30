@@ -24,7 +24,6 @@ internal sealed class SubagentStore(
     IOwnerRuntimes? owners = null,
     ILogger<SubagentStore>? logger = null)
 {
-    internal const int MaximumSummaryCharacters = 8_000;
     // The parent conversation's live list (ReadListAsync) and a status listing.
     internal const int MaximumListed = 32;
     internal const int MaximumStatusItems = 16;
@@ -68,7 +67,7 @@ internal sealed class SubagentStore(
             settled_at timestamptz,
             cancellation_reason text,
             cleanup_error text,
-            summary text CHECK(char_length(summary) BETWEEN 1 AND 8000),
+            summary text,
             reported_at timestamptz,
             FOREIGN KEY(parent_conversation_id,owner_user_id) REFERENCES conversations(id,owner_user_id) ON DELETE CASCADE,
             FOREIGN KEY(child_conversation_id,owner_user_id) REFERENCES conversations(id,owner_user_id) ON DELETE CASCADE,
@@ -556,8 +555,11 @@ internal sealed class SubagentStore(
     // ---- subagent status ----
 
     internal sealed record MemberStatus(Guid Id, string Handle, string Title, string State, long PromptTokens,
-        long CompletionTokens, DateTime LastActivity, string? Summary, string? Error, Guid[] PendingReports,
+        long CompletionTokens, DateTime LastActivity, MemberReport? Report, string? Error,
         string? Branch = null, string? Unmerged = null, string? BranchStatus = null, string? Parent = null);
+
+    /// <summary>A member's latest report as its parent gets it. Pending: this result can be its delivery.</summary>
+    internal sealed record MemberReport(string Content, Guid? Pending, bool Delivered, int[]? PartEnds);
 
     internal async Task<string> StatusAsync(RunWorker.RunClaim parent, Guid toolId, IReadOnlyList<string>? handles,
         CancellationToken token)
@@ -568,6 +570,9 @@ internal sealed class SubagentStore(
         await LockParentAsync(connection, transaction, parent, token);
         var settings = await SubagentSettings.ReadAsync(connection, transaction, token);
         var items = new List<MemberStatus>();
+        // handle#n names part n of that member's report.
+        var parts = handles?.Where(handle => handle.Contains('#')).ToArray() ?? [];
+        var members = handles?.Select(handle => handle.Split('#')[0]).Distinct(StringComparer.Ordinal).ToArray();
         // A listing shows the caller's own members; a named handle may also be one of theirs, at any depth below the caller
         // (handles are unique in the team). Only the caller's own members' reports are delivered by status.
         await using (var command = new NpgsqlCommand($"""
@@ -577,40 +582,77 @@ internal sealed class SubagentStore(
                 SELECT m.id,below.level+1 FROM team_members m JOIN below ON m.parent_member_id=below.id
                 WHERE @handles::text[] IS NOT NULL AND below.level < 8)
             SELECT m.id,m.handle,m.title,{StateSql("m")},{UsageSql("m")},{LastActivitySql("m")},
-                -- The latest report as delivered (with its job hand-off), else its retained summary.
-                (SELECT COALESCE(w.content,t.summary) FROM subagent_tasks t
-                    LEFT JOIN conversation_wakes w ON w.kind='subagent' AND w.source_id=t.id
-                    WHERE t.member_id=m.id AND t.reported_at IS NOT NULL AND (w.id IS NOT NULL OR t.summary IS NOT NULL)
-                    ORDER BY t.created_at DESC,t.id DESC LIMIT 1),
+                report.content,
                 CASE WHEN latest.settled_at IS NOT NULL THEN COALESCE(latest.cancellation_reason,latest.error)
                     ELSE COALESCE(latest.cleanup_error,latest.cancellation_reason,latest.error) END,
-                ARRAY(SELECT w.id FROM conversation_wakes w JOIN subagent_tasks report ON report.id=w.source_id
-                    WHERE w.kind='subagent' AND report.member_id=m.id AND w.conversation_id=@conversation
-                      AND w.delivered_at IS NULL AND w.steering_run_id IS NULL),
+                report.pending,
                 member_branch.branch_name,member_branch.unmerged::text,member_branch.status,
                 CASE WHEN m.parent_conversation_id<>@conversation
-                    THEN (SELECT nested_parent.handle FROM team_members nested_parent WHERE nested_parent.id=m.parent_member_id) END
+                    THEN (SELECT nested_parent.handle FROM team_members nested_parent WHERE nested_parent.id=m.parent_member_id) END,
+                report.delivered,report.part_ends
             FROM team_members m {LatestActivationSql("m")} {SubagentWorktrees.BranchJoinSql("m")}
+            -- The latest report as delivered (with its job hand-off), else its retained summary.
+            LEFT JOIN LATERAL (SELECT COALESCE(w.content,t.summary) AS content,w.part_ends,(w.delivered_at IS NOT NULL OR w.id IS NULL) AS delivered,
+                    CASE WHEN w.conversation_id=@conversation AND w.delivered_at IS NULL AND w.steering_run_id IS NULL THEN w.id END AS pending
+                FROM subagent_tasks t LEFT JOIN conversation_wakes w ON w.kind='subagent' AND w.source_id=t.id
+                WHERE t.member_id=m.id AND t.reported_at IS NOT NULL AND (w.id IS NOT NULL OR t.summary IS NOT NULL)
+                ORDER BY t.created_at DESC,t.id DESC LIMIT 1) report ON TRUE
             WHERE m.owner_user_id=@owner AND m.id IN (SELECT id FROM below)
               AND (CASE WHEN @handles::text[] IS NULL THEN m.retired_at IS NULL ELSE m.handle=ANY(@handles) END)
             ORDER BY (m.retired_at IS NULL) DESC,{OccupiesSlotSql("m")} DESC,m.created_at DESC,m.id DESC LIMIT {MaximumStatusItems};
             """, connection, transaction))
         {
             AddParent(command, parent);
-            command.Parameters.AddWithValue("handles", NpgsqlDbType.Array | NpgsqlDbType.Text, (object?)handles?.ToArray() ?? DBNull.Value);
+            command.Parameters.AddWithValue("handles", NpgsqlDbType.Array | NpgsqlDbType.Text, (object?)members ?? DBNull.Value);
             await using var reader = await command.ExecuteReaderAsync(token);
             while (await reader.ReadAsync(token))
                 items.Add(new(reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetString(3), reader.GetInt64(4),
-                    reader.GetInt64(5), reader.GetDateTime(6), reader.IsDBNull(7) ? null : reader.GetString(7),
-                    reader.IsDBNull(8) ? null : reader.GetString(8), reader.GetFieldValue<Guid[]>(9),
+                    reader.GetInt64(5), reader.GetDateTime(6),
+                    reader.IsDBNull(7) ? null : new(reader.GetString(7), reader.IsDBNull(9) ? null : reader.GetGuid(9), reader.GetBoolean(14),
+                        reader.IsDBNull(15) ? null : reader.GetFieldValue<int[]>(15)),
+                    reader.IsDBNull(8) ? null : reader.GetString(8),
                     reader.IsDBNull(10) ? null : reader.GetString(10), reader.IsDBNull(11) ? null : reader.GetString(11),
                     reader.IsDBNull(12) ? null : reader.GetString(12), reader.IsDBNull(13) ? null : reader.GetString(13)));
         }
         // A listing delivers a report not yet delivered (and that wake then wakes nobody); a named member's latest report is
-        // always included. Wake operations lock the run before its wakes; the parent run is locked above, so observation and
-        // tool persistence are indivisible.
-        var observed = items.SelectMany(item => item.PendingReports).ToArray();
-        if (observed.Length > 0)
+        // always included. A result holds whole reports up to one page of text: a longer one is described, arrives by itself
+        // (LongWakes) and can be read again in parts. Wake operations lock the run before its wakes; the parent run is locked
+        // above, so observation and tool persistence are indivisible.
+        var room = LongWakes.PageCharacters;
+        var observed = new List<Guid>();
+        string? ReportOf(MemberStatus item)
+        {
+            if (item.Report is not { } report || report.Pending is null && handles is null) return null;
+            if (report.PartEnds is null && report.Content.Length <= room)
+            {
+                room -= report.Content.Length;
+                if (report.Pending is { } pending) observed.Add(pending);
+                return report.Content;
+            }
+            return $"{report.Content.Length} characters, not shown here. " + (report.Delivered
+                ? $"You received it. To read it again, name its parts in handles: {item.Handle}#1 to {item.Handle}#{LongWakes.Pages(report.Content, report.PartEnds, true).Count}."
+                : "It arrives by itself when there is room for it, at the latest after your turn.");
+        }
+        Dictionary<string, object?> PartOf(string address)
+        {
+            var (handle, number) = (address.Split('#')[0], int.Parse(address.Split('#')[1], System.Globalization.CultureInfo.InvariantCulture));
+            var report = items.FirstOrDefault(item => item.Handle == handle)?.Report;
+            var pages = report is null ? [] : LongWakes.Pages(report.Content, report.PartEnds, report.Delivered);
+            var text = number <= pages.Count ? report!.Content[pages[number - 1]] : null;
+            if (text is not null && text.Length > room && room < LongWakes.PageCharacters)
+                text = "Not shown: name fewer parts in one call.";
+            else if (text is not null) room = Math.Max(0, room - text.Length);
+            return new()
+            {
+                ["handle"] = address,
+                ["report"] = text ?? (report is { Delivered: false, PartEnds: not null } ? "This part has not arrived yet; it arrives by itself."
+                    : pages.Count == 0 ? "This subagent has no report." : $"The report has {pages.Count} parts.")
+            };
+        }
+        var named = items.Where(item => handles?.Contains(item.Handle, StringComparer.Ordinal) != false).ToArray();
+        var reports = named.ToDictionary(item => item.Id, ReportOf);
+        var shownParts = parts.Select(PartOf).ToArray();
+        if (observed.Count > 0)
         {
             await using var command = new NpgsqlCommand("""
                 WITH locked AS MATERIALIZED (
@@ -618,13 +660,13 @@ internal sealed class SubagentStore(
                 UPDATE conversation_wakes SET delivered_at=clock_timestamp(),delivery_kind='observed',delivered_run_id=@run
                 WHERE id=ANY(ARRAY(SELECT id FROM locked)) AND delivered_at IS NULL AND steering_run_id IS NULL;
                 """, connection, transaction);
-            command.Parameters.AddWithValue("ids", observed);
+            command.Parameters.AddWithValue("ids", observed.ToArray());
             command.Parameters.AddWithValue("run", parent.Id);
-            if (await command.ExecuteNonQueryAsync(token) != observed.Length)
+            if (await command.ExecuteNonQueryAsync(token) != observed.Count)
                 throw new InvalidOperationException("Subagent report delivery changed while recording status.");
         }
         var now = DateTime.UtcNow;
-        var listed = items.Select(item => new Dictionary<string, object?>
+        var listed = named.Select(item => new Dictionary<string, object?>
         {
             ["handle"] = item.Handle,
             // A member of one of the caller's members: its parent manages it (cancel and retire take the caller's own).
@@ -634,15 +676,15 @@ internal sealed class SubagentStore(
             ["tokens"] = TokenPair(item.PromptTokens, item.CompletionTokens),
             ["retires_in_min"] = item.State is "finished" or "failed" or "cancelled"
                 ? Math.Max(0, (int)Math.Ceiling((item.LastActivity.AddMinutes(settings.RetirementMinutes) - now).TotalMinutes)) : null,
-            ["error"] = item.Error is null ? null : TextBounds.Truncate(item.Error, 500),
-            ["report"] = item.PendingReports.Length > 0 || handles is not null ? item.Summary : null,
+            ["error"] = item.Error,
+            ["report"] = reports[item.Id],
             // An isolated member: its branch, and its work not yet in yours (or parked/deleted once it retired).
             ["branch"] = item.Branch,
             ["unmerged"] = item.Branch is null ? null : item.BranchStatus is "abandoned" ? "branch deleted"
                 : SubagentWorktrees.Unmerged.Parse(item.Unmerged)?.Describe() is { } work
                     ? item.BranchStatus == "parked" ? work + " (branch parked)" : work : "none",
         }.Where(entry => entry.Value is not null).ToDictionary());
-        var missing = handles?.Where(handle => items.All(item => item.Handle != handle))
+        var missing = handles?.Where(handle => !handle.Contains('#') && items.All(item => item.Handle != handle))
             .Select(handle => new Dictionary<string, object?> { ["handle"] = handle, ["state"] = "unknown" }) ?? [];
         // The provider tokens of every member below this agent, nested ones and retired ones included: the whole team for
         // its root, the agent's own sub-team for a member (the agent's own runs are its own context).
@@ -661,7 +703,7 @@ internal sealed class SubagentStore(
             await reader.ReadAsync(token);
             teamTokens = TokenPair(reader.GetInt64(0), reader.GetInt64(1));
         }
-        var content = JsonSerializer.Serialize(new { members = listed.Concat(missing), team_tokens = teamTokens });
+        var content = JsonSerializer.Serialize(new { members = listed.Concat(shownParts).Concat(missing), team_tokens = teamTokens });
         await CompleteToolAsync(connection, transaction, parent, toolId, content, token);
         await transaction.CommitAsync(token);
         return content;
@@ -2206,7 +2248,7 @@ internal sealed class SubagentStore(
                     + ". Manage these with exec_status/exec_cancel; exec_history lists delegated jobs.\n";
                 var content = $"[Harness subagent result]\nSubagent: {item.Handle}\nStatus: {item.Status}\n"
                     + (item.Recovered ? "Foreground execution recovery completed. Earlier cleanup warnings in the run diagnostic are historical.\n" : "")
-                    + (item.Error is null ? "" : $"Error: {TextBounds.Truncate(item.Error, 1000)}\n") + item.Worktree + jobNotice + "\n" + summary;
+                    + (item.Error is null ? "" : $"Error: {item.Error}\n") + item.Worktree + jobNotice + "\n" + summary;
                 await ConversationWakeStore.EnqueueSubagentCompletionAsync(reportConnection, tx, item.Id, content, token);
             }
             await using var command = new NpgsqlCommand("UPDATE subagent_tasks SET summary=@summary,reported_at=clock_timestamp() WHERE id=@id AND owner_user_id=@owner", reportConnection, tx);
@@ -2297,16 +2339,8 @@ internal sealed class SubagentStore(
             OR {LastActivitySql(member)} <= clock_timestamp()-{SubagentSettings.RetirementIntervalSql})
         """;
 
-    internal static string ReportSummary(string? value)
-    {
-        // Normalize the forwarded report, not the canonical child transcript.
-        // The wake contract requires trim-stable text; preserve leading code indentation.
-        if (string.IsNullOrWhiteSpace(value)) return "No final summary was produced.";
-        var summary = value.TrimEnd();
-        return summary.Length <= MaximumSummaryCharacters ? summary
-            : TextBounds.Truncate(summary, MaximumSummaryCharacters - 100)
-                + "\n[Report truncated; full output remains in the child conversation.]";
-    }
+    // The child's last reply, whole and unchanged (docs/execution.md, Reports).
+    internal static string ReportSummary(string? value) => string.IsNullOrWhiteSpace(value) ? "No final summary was produced." : value;
 
     // The calling run, running under a current execution scope; NO KEY UPDATE, as a run claim: an activation (or a message)
     // authorized by this run key-shares it while its inserter may hold the team lock. delegating: it must also be allowed to create members: a

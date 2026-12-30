@@ -23,6 +23,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         private int _chats;
         internal int Window { get; set; } = 1_000_000;
         internal bool FailNextChat { get; set; }
+        internal bool FailCounts { get; set; }
         internal Func<int, Task>? OnChat { get; set; }
 
         internal (string Kind, string? Body)[] Take()
@@ -48,9 +49,18 @@ public sealed partial class RunWorkerPostgreSqlTests
             lock (_calls) _calls.Add((kind, body));
             switch (kind)
             {
+                case Count when FailCounts:
+                    return new(HttpStatusCode.ServiceUnavailable);
                 case Chat when FailNextChat:
                     FailNextChat = false;
                     return new(HttpStatusCode.ServiceUnavailable);
+                // A summary is asked for without a stream.
+                case Chat when !body!.Contains("\"stream\":true", StringComparison.Ordinal):
+                    return TensorFoldTestHttpClientFactory.Json(JsonSerializer.Serialize(new
+                    {
+                        choices = new[] { new { index = 0, finish_reason = "stop", message = new { role = "assistant", content = "The user asked for work and reports arrived." } } },
+                        usage = new { prompt_tokens = Tokens(body), completion_tokens = 12, total_tokens = Tokens(body) + 12 }
+                    }));
                 case Chat:
                     if (OnChat is not null) await OnChat(_chats + 1);
                     return Sse(HttpStatusCode.OK, reply(++_chats));
@@ -65,7 +75,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                         model = "test-model",
                         context_length = Window,
                         harness_tokenizer_version = 1,
-                        prompt = body
+                        // As the server does: only a request that asks for it gets the text back.
+                        prompt = kind == Probe ? body : null
                     }));
             }
         }
@@ -87,6 +98,9 @@ public sealed partial class RunWorkerPostgreSqlTests
         private readonly RuntimeContextStatusService _status = new();
         internal PromptTokenBounds Bounds { get; } = new();
         internal RecordingExecRuntime Runtime { get; } = new(Workspace(fixture));
+        internal ConversationWakeStore? Wakes { get; set; }
+        internal RunProviderPauses? Pauses { get; set; }
+        internal RunWorker.RunClaim? Claim { get; private set; }
 
         internal static async Task<CountingRun> CreateAsync(Fixture fixture, CountingServer server)
         {
@@ -109,15 +123,16 @@ public sealed partial class RunWorkerPostgreSqlTests
             var adapters = new ProviderAdapterCatalog([_adapter]);
             var summaries = new ProviderCompactionService(policy, new ProviderRegistryStore(configuration), adapters);
             using var broadcaster = new AssistantDeltaBroadcaster();
-            await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), null, (await RunWorker.ClaimAsync(fixture.ConnectionString))!,
+            Claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), null, Claim,
                 deltaBroadcaster: broadcaster, providerTurnExecutor: _adapter.TurnExecutor, providerPromptMetrics: _adapter,
                 providerCapabilities: _adapter.Descriptor.Capabilities, providerDisplayName: "TensorFold", runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(64),
                 runtimeContextStatusService: _status, providerRuntimeSystemMessage: _adapter, execRuntime: Runtime, ownerRuntimes: new TestOwnerRuntimes(Runtime),
-                timeProvider: new RetryDelayTimeProvider(),
+                timeProvider: new RetryDelayTimeProvider(), conversationWakeStore: Wakes,
                 toolPairCompactionMaintenance: new(configuration, policy, adapters, summaries, NullLogger<ToolPairCompactionMaintenance>.Instance, broadcaster, Bounds),
                 conversationCompactionMaintenance: new(configuration, policy, new StaticRuntimeSettingsAccessor(64), adapters, summaries, broadcaster,
                     NullLogger<ConversationCompactionMaintenance>.Instance, Bounds),
-                promptBounds: Bounds);
+                promptBounds: Bounds, pauses: Pauses);
         }
 
         internal Task<ConversationContextEstimate?> EstimateAsync(string? draft = null)
