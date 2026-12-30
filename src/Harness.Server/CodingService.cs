@@ -1581,7 +1581,7 @@ internal sealed partial class CodingService(
     internal async Task<IReadOnlyDictionary<string, (int Ahead, int Behind)>> BranchAheadBehindAsync(CodingProject project,
         CancellationToken cancellationToken)
     {
-        // Read by the project rail, repeatedly: only from a running environment.
+        // Read by the Projects section, repeatedly: only from a running environment.
         var root = ProjectRoot(project).IfRunning();
         var tips = await engine.BranchTipsAsync(root, project.DefaultBranch, cancellationToken);
         if (!tips.TryGetValue($"refs/heads/{project.DefaultBranch}", out var main))

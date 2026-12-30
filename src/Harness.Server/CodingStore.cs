@@ -1116,7 +1116,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     }
 
     /// <summary>
-    /// What the project rail says of its conversations' work, for the whole list in one query: <c>Running</c> (a queued or
+    /// What the Projects section says of its conversations' work, for the whole list in one query: <c>Running</c> (a queued or
     /// running run) and <c>NeedsInput</c> (a pending <c>ask_user</c> question: the <c>pending_user_questions</c> row the
     /// attention list reads, <see cref="AttentionPages"/>). Only conversations with either are returned.
     /// </summary>

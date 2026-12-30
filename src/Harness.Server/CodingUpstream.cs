@@ -92,7 +92,7 @@ internal sealed class CodingUpstreamDirectory(CodingStore store, GitEngine engin
             while (await reader.ReadAsync(cancellationToken)) affected.Add(reader.GetGuid(0));
         }
         // Every branch's behind count changed: the state streams carry the new main commit, which
-        // the Coding rail follows to re-read its rows.
+        // the Projects section follows to re-read its rows.
         foreach (var conversation in affected) broadcaster?.NotifyDurableStateChanged(ownerUserId, conversation);
     }
 }
