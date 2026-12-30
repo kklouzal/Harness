@@ -14,7 +14,7 @@ const ACTIVITY_TITLE: &str = "Harness Companion Activity";
 const SETTINGS_TITLE: &str = "Harness Companion Settings";
 const FALLBACK_TITLE: &str = "Harness Companion";
 /// Beside the switch, because no dialog of the desktop's says any of it.
-const DIRECT_CONTROL_TEXT: &str = "This desktop never asks before a program uses the mouse and keyboard, so this switch is the only question you get. While it is on and you share your screen with Harness, agents can move the mouse, click, type and use the clipboard in every program on that screen. Turn it off here or in the tray menu whenever you like; that takes effect at once.";
+const DIRECT_CONTROL_TEXT: &str = "This desktop never asks before a program uses the mouse and keyboard, so this switch is the only question you get. While it is on and you share your screen with Harness, agents can move the mouse, click, type and use the clipboard in every program on that screen. Turn it off here or beside Stop Agent whenever you like; that takes effect at once.";
 /// Bytes of a job's output drawn, matching what Activity promises to keep.
 const OUTPUT_LIMIT: usize = 64 * 1024;
 
@@ -372,12 +372,13 @@ pub(crate) fn draw_settings(ui: &mut egui::Ui, settings: &SettingsSnapshot, host
     });
 }
 
-/// The tray's actions and the status, for a desktop with no tray host. Returns the action chosen.
+/// The tray's actions and the status, for a desktop with no tray, or none that shows its menu. Returns the action
+/// chosen.
 pub(crate) fn draw_fallback(ui: &mut egui::Ui, state: TrayState, detail: &TrayDetail, settings: &SettingsSnapshot) -> Option<TrayCommand> {
     ui.style_mut().interaction.selectable_labels = false;
     ui.heading(tooltip_text(state, detail));
     ui.label(format!("{} ({})", settings.connection, settings.computer_name));
-    ui.weak("This desktop has no system tray, so this window stays open. Use Exit to quit.");
+    ui.weak("This desktop has no tray menu, so this window stays open. Use Exit to quit.");
     ui.add_space(8.0);
     let mut chosen = None;
     ui.horizontal_wrapped(|ui| {

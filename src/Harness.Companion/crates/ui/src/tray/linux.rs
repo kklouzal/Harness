@@ -61,6 +61,12 @@ impl ksni::Tray for SniItem {
             .collect()
     }
 
+    /// The same picture. Sway's bar shows only this one while the status asks for attention, and without it the icon is
+    /// gone just when an agent is in control.
+    fn attention_icon_pixmap(&self) -> Vec<ksni::Icon> {
+        self.icon_pixmap()
+    }
+
     fn tool_tip(&self) -> ksni::ToolTip {
         ksni::ToolTip { title: "Harness Companion".into(), description: self.view.tooltip.clone(), ..Default::default() }
     }
@@ -83,7 +89,7 @@ impl ksni::Tray for SniItem {
     }
 
     fn tray_available(&self) {
-        self.hosted.store(true, Ordering::SeqCst);
+        self.hosted.store(host_shows_menus(), Ordering::SeqCst);
     }
 
     fn tray_unavailable(&self, _reason: ksni::Error) -> bool {
@@ -91,6 +97,18 @@ impl ksni::Tray for SniItem {
         // Keep serving: the item registers again when a watcher returns.
         true
     }
+}
+
+/// Whether the menu can be reached there. Sway's own bar shows a tray icon without its menu, and like a desktop with
+/// no tray it needs the window that offers the same actions.
+fn host_shows_menus() -> bool {
+    let host: zbus::Result<u32> = zbus::block_on(async {
+        let bus = zbus::Connection::session().await?;
+        let watcher = zbus::names::BusName::try_from("org.kde.StatusNotifierWatcher")?;
+        Ok(zbus::fdo::DBusProxy::new(&bus).await?.get_connection_unix_process_id(watcher).await?)
+    });
+    let name = host.ok().and_then(|process| std::fs::read_to_string(format!("/proc/{process}/comm")).ok());
+    name.is_none_or(|name| name.trim_end() != "swaybar")
 }
 
 pub(crate) struct SniTray {
@@ -104,7 +122,7 @@ pub(crate) struct SniTray {
 impl SniTray {
     pub fn start(view: &TrayView) -> Option<Self> {
         let (sender, commands) = channel();
-        let hosted = Arc::new(AtomicBool::new(true));
+        let hosted = Arc::new(AtomicBool::new(host_shows_menus()));
         let item = SniItem { view: view.clone(), commands: sender, hosted: hosted.clone() };
         // Refuses to start when no watcher is on the bus, or the session has no bus at all.
         let handle = item.assume_sni_available(false).spawn().ok()?;
