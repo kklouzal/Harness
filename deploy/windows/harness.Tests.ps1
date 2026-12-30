@@ -265,6 +265,7 @@ Describe 'the commands' {
                 "test -e $FirstStartDone" { -not $Pc.FirstStartDone }
                 '*installer install*' { $Pc.Refuse -eq 'install' }
                 'sudo harness backup' { $Pc.Refuse -eq 'backup' }
+                '*until curl *' { $Pc.Refuse -eq 'answer' }
                 default { $false }
             }
             [pscustomobject]@{ ExitCode = [int][bool]$failed; Output = if ($Line -like 'sudo ls*') { ($Pc.BackupNames -join "`n") + "`n" } else { '' }; Errors = '' }
@@ -380,6 +381,12 @@ Describe 'the commands' {
             Invoke-Test 'status' | Should -Be 1; Invoke-Test 'doctor' | Should -Be 1
             $Pc.Calls | Should -BeNullOrEmpty
             Invoke-Test 'doctor' @('--fix') | Should -Be 0; $Pc.Vm.State | Should -Be 'Running'
+        }
+        It 'waits after a start until Harness answers, and says so when it does not' {
+            $Pc.Vm.State = 'Off'
+            Invoke-Test 'start' | Should -Be 0; $Said | Should -Match 'Harness is running'; $Pc.Guest[-1] | Should -Match 'until curl .* /proc/uptime'
+            $Pc.Refuse = 'answer'
+            Invoke-Test 'start' | Should -Be 1; $Said | Should -Match 'harness doctor'
         }
         It 'shuts the machine down rather than turning it off' { Invoke-Test 'stop' | Should -Be 0; $Pc.Calls | Should -Be 'Stop-VM off=False' }
 

@@ -23,12 +23,13 @@ On Windows 11 Pro or Enterprise, one script installs Harness and one command loo
 
 The script first checks your computer and changes nothing if something is missing; it tells you what to do instead. If Hyper-V is turned off, it offers to turn it on. Windows then has to restart, and you run the second line again.
 
-It asks for a username for your Administrator account, shows what it will make, and starts when you agree. Your network drops for a few seconds once. The whole install takes 20 to 45 minutes, most of it downloading, and needs no attention. If it is interrupted (a lost connection, a closed window, a restart), run the second line again: it goes on where it stopped.
+It asks for a username for your Administrator account, shows what it will make, and starts when you agree. Your network drops for a few seconds once. The whole install takes about 20 to 45 minutes, most of it downloading, and needs no attention. If it is interrupted (a lost connection, a closed window, a restart), run the second line again: it goes on where it stopped.
 
-At the end it prints the address to open, `https://harness.local/`, and a one-time sign-in link. Two things are left to do:
+At the end it prints the address to open, `https://harness.local/`, and a one-time sign-in link. Three things are left to do:
 
 1. **Trust the certificate** on each device that opens Harness, this computer included: [how](install.md#trust).
 2. **Reserve the address.** Your router gives the virtual machine its address and may change it one day. In your router's settings, find *DHCP reservation* (also *static lease* or *always use the same address*), and reserve the address the script printed for the device it named (`00-15-5D-...`). A later reinstall on the same computer keeps that device number.
+3. **Connect a model** after you sign in: [how](install.md#models). For a model server on this same computer, use the computer's own network address, not `localhost`, which means the virtual machine itself.
 
 ### Keep the computer awake
 
@@ -62,7 +63,7 @@ After the install, open a new **Terminal (Admin)** and use `harness`:
 | `harness backup` | backs up the database and its keys, and copies the backup to this computer |
 | `harness restore <file>` | puts a backup back. Without a file it lists the ones on this computer |
 | `harness logs [server\|web\|postgres\|companion]` | the last lines of a part's log |
-| `harness start`, `harness stop` | starts the virtual machine or shuts it down. A stopped one starts again with Windows |
+| `harness start`, `harness stop` | starts the virtual machine and waits until Harness answers, or shuts it down. A stopped one starts again with Windows |
 | `harness admin <name>`, `harness recover <account ID>` | sign-in links, [as on Linux](install.md#everyday-commands) |
 | `harness shell` | a command line inside the virtual machine |
 | `harness uninstall` | see [below](#uninstall) |

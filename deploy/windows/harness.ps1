@@ -592,6 +592,13 @@ function Connect-Machine([int]$Minutes = 5, [string]$Until = 'true') {
     throw "The virtual machine at $script:Address did not get ready within $Minutes minutes. Run the same command again. $($answer.Errors)"
 }
 
+# After a start Harness needs a minute or two. Without waiting, doctor would find parts missing that are only still starting,
+# and --fix would restart them. A machine that has been up for five minutes is not still starting. True when Harness answers.
+function Wait-Harness {
+    (Invoke-Guest ('. /etc/harness/site.env && until curl -fsk -m 5 -o /dev/null --resolve $HOSTNAME:443:$ADDRESS https://$HOSTNAME/api/health/ready; ' +
+        'do [ $(cut -d. -f1 /proc/uptime) -lt 300 ] || exit 1; sleep 3; done')).ExitCode -eq 0
+}
+
 # --- the command itself ---------------------------------------------------------------------------------------------
 
 function Edit-PathList([string]$List, [string]$Folder, [switch]$Remove) {
@@ -776,6 +783,8 @@ function Invoke-Doctor([string[]]$With) {
     if (Test-Path $SetupDisc) { Show-Problem 'The first start was not finished. Run: harness install'; $failed = 1 }
     Connect-Machine
     Show-Good "the virtual machine answers at $script:Address"
+    if (Wait-Harness) { Show-Good 'Harness answers over HTTPS' }
+    else { Show-Problem 'Harness does not answer over HTTPS'; $failed = 1 }
     [Math]::Max($failed, (Invoke-Guest "sudo harness doctor $($With -join ' ')" -Show).ExitCode)
 }
 
@@ -838,7 +847,9 @@ function Invoke-Start {
     [void](Get-InstalledMachine)
     Invoke-MachineStart
     Connect-Machine
-    Show-Good "the virtual machine is running at $script:Address; Harness itself needs a minute or two more"
+    Show-Good "the virtual machine is running at $script:Address"
+    if (Wait-Harness) { Show-Good 'Harness is running' }
+    else { Show-Problem 'Harness does not answer yet. Find out why with: harness doctor'; return 1 }
 }
 
 function Invoke-Stop {
