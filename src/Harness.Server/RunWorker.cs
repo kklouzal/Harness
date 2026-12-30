@@ -2186,7 +2186,10 @@ internal sealed class RunWorker(
                 // where its append starts in the run's input message.
                 var steeredNote = activeMemory is null ? null
                     : await ActiveMemoryForSteeringAsync(activeMemory, connectionString, claim, context, steered, messages, cancellationToken);
-                messages.Add(HarnessMessage.User(steeredNote is null ? steered.Content : steeredNote + "\n\n" + steered.Content));
+                var followUp = steeredNote is null ? steered.Content : steeredNote + "\n\n" + steered.Content;
+                if (steered.Joins && messages.FindLastIndex(message => message.Kind == HarnessMessageKind.User) is >= 0 and var earlier)
+                    messages[earlier] = HarnessMessage.User(messages[earlier].Content + "\n\n" + followUp);
+                else messages.Add(HarnessMessage.User(followUp));
                 preparedMaxCompletionTokens = null;
                 deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
                 if (notificationBroadcaster is not null && steered.Chatter is { } chatter)

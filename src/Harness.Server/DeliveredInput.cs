@@ -73,7 +73,7 @@ internal sealed record DeliveredInput(int AfterSequence, int Start, int End)
             var start = Utf16(item[1].GetInt32());
             var end = Utf16(item[2].GetInt32());
             if (after < 0 || end <= start) throw new InvalidOperationException("A delivered input's range is invalid.");
-            // Follow-ups delivered at one boundary were sent as one message (RunSteeringStore.DeliverAtBoundaryAsync).
+            // Follow-ups delivered at one boundary were sent as one message (RunSteeringStore.BoundaryDelivery.Joins).
             if (item[3].GetBoolean() && steering && result[^1].AfterSequence == after && result[^1].End == start)
                 result[^1] = result[^1] with { End = end };
             else result.Add(new(after, start, end));

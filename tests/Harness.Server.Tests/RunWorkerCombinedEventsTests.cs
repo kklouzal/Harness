@@ -287,6 +287,7 @@ public sealed partial class RunWorkerPostgreSqlTests
     public sealed class RunWorkerCombinedEventCases
     {
         [PostgreSqlTheory]
+        [InlineData("steer outage steer tool end end")] // A follow-up while the run waits for its provider, after another one.
         [InlineData("tool end level-on tool end level-default end level-off end")]
         [InlineData("tool end model tool end model tool end model end")] // Each model reads on where it was.
         [InlineData("tool end level-on end model end level-off end model tool end")]
@@ -295,6 +296,15 @@ public sealed partial class RunWorkerPostgreSqlTests
             await HoldAsync(ProviderTypes.TensorFold, EarlierReasoning.PreserveThinking, systemRole: true, 0, script);
             await HoldAsync(ProviderTypes.Vllm, EarlierReasoning.Kept, systemRole: false, 0, script);
         }
+
+        [PostgreSqlTheory]
+        [InlineData(22)]
+        [InlineData(36)]
+        [InlineData(71)]
+        public Task SoItDoesInAnyMixOfEvents(int seed) => HoldAsync(
+            (seed % 3) switch { 0 => ProviderTypes.TensorFold, 1 => ProviderTypes.LlamaCpp, _ => ProviderTypes.Vllm },
+            (seed % 3) switch { 0 => EarlierReasoning.KeptWithTools, 1 => EarlierReasoning.PreserveThinking, _ => EarlierReasoning.Kept },
+            systemRole: seed % 2 == 0, seed, script: null);
 
         private static async Task HoldAsync(string providerType, EarlierReasoning template, bool systemRole, int seed, string? script)
         {
