@@ -413,6 +413,26 @@ an_api_server_that_says_nothing() {
   expect "with a limit" called 'limit 20'
 }
 
+a_sign_in_link_by_name() {
+  local id=11111111-2222-3333-4444-555555555555
+  kc() {
+    printf '%s\n' "$*" >>"$HARNESS_LIB/calls"
+    if [[ "$*" == *"normalized_username='kim'"* ]]; then echo 11111111-2222-3333-4444-555555555555; fi
+  }
+  attempt cmd_recover Kim
+  expect "a username is enough: $(cat "$HARNESS_LIB/output")" called "--recover-account --target $id"
+  : >"$HARNESS_LIB/calls"
+  attempt cmd_recover "$id"
+  expect "an ID is used as it is" test "$(cat "$HARNESS_LIB/calls")" = "-n harness exec deploy/harness-server -c server -- dotnet /app/Harness.Server.dll --recover-account --target $id"
+  : >"$HARNESS_LIB/calls"
+  attempt cmd_recover nobody
+  expect "an unknown name is said" said 'no account is called nobody'
+  expect "and changes nothing" refute called '--recover-account'
+  : >"$HARNESS_LIB/calls"
+  attempt cmd_recover "kim'; --"
+  expect "what cannot be a username does not reach the database" test ! -s "$HARNESS_LIB/calls"
+}
+
 test_case 'restoring the oldest backup keeps it' restoring_the_oldest_backup
 test_case 'a restore keeps waiting work from running again' restoring_keeps_waiting_work_from_running_again
 test_case 'a restore as it is changes nothing in the backup' restoring_as_it_is
@@ -434,4 +454,5 @@ test_case 'doctor asks Harness over HTTPS' asking_harness_over_https
 test_case 'doctor waits for parts that are still starting' repairing_right_after_a_boot
 test_case 'doctor checks that accounts can run commands' checking_that_accounts_can_run_commands
 test_case 'doctor and status end when the cluster does not answer' an_api_server_that_says_nothing
+test_case 'a new sign-in link takes the username' a_sign_in_link_by_name
 exit "$failed"

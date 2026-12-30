@@ -66,7 +66,7 @@ After the install, open a new **Terminal (Admin)** and use `harness`:
 | `harness restore <file>` | puts a backup back. Without a file it lists the ones on this computer |
 | `harness logs [server\|web\|postgres\|companion]` | the last lines of a part's log |
 | `harness start`, `harness stop` | starts the virtual machine and waits until Harness answers, or shuts it down. A stopped one starts again with Windows |
-| `harness admin <name>`, `harness recover <account ID>` | sign-in links, [as on Linux](install.md#everyday-commands) |
+| `harness admin <name>`, `harness recover <username>` | sign-in links, [as on Linux](install.md#everyday-commands) |
 | `harness shell` | a command line inside the virtual machine |
 | `harness uninstall` | see [below](#uninstall) |
 

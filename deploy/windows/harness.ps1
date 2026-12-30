@@ -667,7 +667,7 @@ Use a terminal opened as administrator (right-click Start > Terminal (Admin)).
   harness start         start the virtual machine (it also starts with Windows)
   harness stop          shut the virtual machine down
   harness admin NAME    create the first Administrator and print a sign-in link
-  harness recover ID    print a new sign-in link for an account that lost its password
+  harness recover NAME  print a new sign-in link when the first one expired or a password is lost
   harness shell         a command line inside the virtual machine
   harness uninstall     back up to this computer, then remove Harness and its virtual machine
 '@

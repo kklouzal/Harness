@@ -594,7 +594,7 @@ harness: run Harness on this machine.
   sudo harness backup       back up the database and keys now
   sudo harness restore DIR  put a backup back (stops Harness while it runs); --as-is when nothing ran since it was taken
   sudo harness admin NAME   create the first Administrator and print a sign-in link
-  sudo harness recover ID   print a new sign-in link for an account that lost its password
+  sudo harness recover NAME print a new sign-in link when the first one expired or a password is lost
   sudo harness login        set the token for a private registry
   sudo harness logs [server|web|postgres|companion]
   sudo harness uninstall    remove Harness and k3s; keeps $DATA and $BACKUPS unless --purge
@@ -697,8 +697,9 @@ install_release() { # release
   if [[ -n $link ]]; then
     info "3. Sign in as $admin with this one-time link:"
     info "     $link"
+    info "   It works for an hour. For a new one: sudo harness recover $admin"
   else
-    info "3. An Administrator already exists. For a new sign-in link: sudo harness recover <account ID>"
+    info "3. An Administrator already exists. For a new sign-in link: sudo harness recover <username>"
   fi
   info "Check on it any time with: sudo harness doctor"
 }
@@ -1004,7 +1005,16 @@ cmd_admin() {
 
 cmd_recover() {
   require_root recover
-  server_exec --recover-account --target "${1:?usage: harness recover <account ID>}"
+  local account=${1:?usage: harness recover <username or account ID>} target
+  target=$account
+  if [[ ! $account =~ ^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$ ]]; then
+    # Settings → Accounts shows the ID, but not to someone whose first link has expired: nobody can sign in yet.
+    [[ $account =~ ^[A-Za-z0-9._-]{3,64}$ ]] || die "a username has 3 to 64 letters, digits, dots, underscores or hyphens"
+    target=$(kc -n harness exec statefulset/harness-postgres -c postgres -- psql -qAt -v ON_ERROR_STOP=1 -U postgres -d harness \
+      -c "SELECT id FROM users WHERE normalized_username='${account,,}'") || die "the database did not answer; run: sudo harness doctor"
+    [[ -n $target ]] || die "no account is called $account"
+  fi
+  server_exec --recover-account --target "$target"
 }
 
 cmd_login() {
