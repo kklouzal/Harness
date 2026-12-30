@@ -315,7 +315,7 @@ pub(super) fn always_takes_input(kind: SessionKind) -> bool {
 async fn find_portal(shared: &Shared) -> ashpd::Result<Portal> {
     let always = always_takes_input(shared.kind);
     let proxy = match RemoteDesktop::new().await {
-        Err(ashpd::Error::PortalNotFound(_)) if !always => None,
+        Err(error) if !always && is_missing(&error) => None,
         proxy => Some(proxy?),
     };
     let found = match proxy {
@@ -329,6 +329,17 @@ async fn find_portal(shared: &Shared) -> ashpd::Result<Portal> {
     };
     shared.state.lock().unwrap().input = input;
     Ok(found)
+}
+
+/// Whether the portal has no such interface. `ashpd` means to say so itself, but `zbus` reads the properties while the
+/// proxy is built and so fails first, with the portal's own answer.
+fn is_missing(error: &ashpd::Error) -> bool {
+    use zbus::fdo::Error::{InvalidArgs, UnknownInterface};
+    match error {
+        ashpd::Error::PortalNotFound(_) => true,
+        ashpd::Error::Zbus(zbus::Error::FDO(answer)) => matches!(**answer, InvalidArgs(_) | UnknownInterface(_)),
+        _ => false,
+    }
 }
 
 fn unavailable(error: ashpd::Error) -> Status {
@@ -620,7 +631,16 @@ fn write_token(path: &Path, token: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::token_refused;
+    use super::{is_missing, token_refused};
+
+    /// The first is how Hyprland's portal and `zbus` really answer.
+    #[test]
+    fn a_portal_without_remote_desktop_is_known_from_one_that_fails() {
+        let answer = |error: zbus::fdo::Error| ashpd::Error::from(error);
+        assert!(is_missing(&answer(zbus::fdo::Error::InvalidArgs("No such interface “org.freedesktop.portal.RemoteDesktop”".into()))));
+        assert!(!is_missing(&answer(zbus::fdo::Error::ServiceUnknown("the portal is not running".into()))));
+        assert!(!is_missing(&answer(zbus::fdo::Error::NoReply("it took too long".into()))));
+    }
 
     #[test]
     fn only_a_refusal_of_the_token_costs_the_grant() {
