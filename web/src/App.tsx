@@ -1074,14 +1074,14 @@ export function App({ session }: { session: AccountSession }) {
 
   // "Open run history" under a scheduled job's result in Chat: the job belongs to the agent whose conversation shows it.
   useEffect(() => {
-    setCronHistoryOpener(async (jobId) => {
-      const agentId = selectedAgentIdRef.current
+    setCronHistoryOpener(async (jobId, jobAgentId) => {
+      const agentId = jobAgentId ?? selectedAgentIdRef.current
       if (!agentId) return false
       const navigation = explicitNavigationGenerationRef.current
       try {
         const value = await api<unknown>(`/api/agents/${encodeURIComponent(agentId)}/cron-jobs`)
         if (!Array.isArray(value) || !value.some((item) => isRecord(item) && item.id === jobId)) return false
-        if (selectedAgentIdRef.current !== agentId || explicitNavigationGenerationRef.current !== navigation) return true
+        if (!jobAgentId && selectedAgentIdRef.current !== agentId || explicitNavigationGenerationRef.current !== navigation) return true
         setCronAgentId(agentId)
         setCronHistory({ jobId, token: Date.now() })
         setActiveView('cron')
@@ -1464,6 +1464,8 @@ export function App({ session }: { session: AccountSession }) {
         agentsLoadFailed={agentsLoadFailed}
         loadingAgents={loadingAgents}
         pendingAttachmentWork={pendingAttachmentWork}
+        providerPlugins={providerPlugins}
+        providers={providers}
       />
       <MemoryWikiWorkspace
         active={activeView === 'memory-wiki'}
