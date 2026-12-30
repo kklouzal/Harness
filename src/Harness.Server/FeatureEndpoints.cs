@@ -1384,7 +1384,8 @@ internal static class FeatureEndpoints
             return Invalid(AgentGender.Error);
 
         // The step limit is snapshotted onto each run at admission; changing it
-        // affects later runs only and does not alter any provider continuation.
+        // affects later runs only. Only another system prompt ends the native provider
+        // threads; without one, the next turn would send its whole history again for nothing.
         const string sql = """
             WITH updated AS (
                 UPDATE agents
@@ -1400,6 +1401,8 @@ internal static class FeatureEndpoints
                 WHERE c.conversation_id IN (SELECT id FROM conversations WHERE agent_id=@id)
                   AND c.owner_user_id = @owner_user_id
                   AND EXISTS (SELECT 1 FROM updated)
+                  -- The statement's snapshot still has the old prompt.
+                  AND EXISTS (SELECT 1 FROM agents WHERE id=@id AND system_prompt IS DISTINCT FROM @system_prompt)
                   AND c.provider_continuation_id IS NOT NULL
             )
             SELECT id, owner_user_id, name, system_prompt, step_limit, gender, background_after_seconds FROM updated;

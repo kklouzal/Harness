@@ -1,7 +1,7 @@
 using System.Globalization;
 
 /// <summary>An agent's heartbeat settings (docs/api.md): read, saved whole, and run once now. Apart from the agent's own route,
-/// whose save resets the agent's native provider threads; this one touches the heartbeat only.</summary>
+/// whose save ends the agent's native provider threads when its prompt changes; this one touches the heartbeat only.</summary>
 internal static class AgentHeartbeatEndpoints
 {
     internal static void MapAgentHeartbeat(this WebApplication app)
