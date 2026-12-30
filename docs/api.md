@@ -268,10 +268,10 @@ The `conversation-state` snapshot of a conversation that has a team adds
 `subagents: { items: [{ id, conversationId, handle, title, status, createdAt, startedAt, completedAt, retiresAt, promptTokens, completionTokens, outputTokensPerSecond, error, parentHandle, depth, waitingFor, branch, branchStatus, unmerged }], truncated, teamMessagesVersion, teamTokens }`;
 it is absent when no member is listed (for a member's conversation, its own members). For the team's main conversation
 the list holds the whole team; `parentHandle` names the member that created an item (null when the listed conversation
-did), `depth` is 1 for those and counts down the tree, and `waitingFor` is `reply` or `children` while `status` is
+did), `depth` is 1 for those and counts down the tree, and `waitingFor` is `reply`, `children` or `command` while `status` is
 `waiting` (else null). `branch`, `branchStatus` and `unmerged` describe an isolated member's branch (below). `id` is
 the member, `conversationId` its conversation, `handle` its name in the team. `status` is `queued` (waiting for a slot or a
-worker), `running`, `waiting` (asked its parent and waits for the reply, or waits for its own subagents), `finished`, `failed` (also unconfirmed cleanup,
+worker), `running`, `waiting` (asked its parent and waits for the reply, or waits for its own subagents or for its command that moved to the background), `finished`, `failed` (also unconfirmed cleanup,
 whose diagnostic is the `error`) or `cancelled`; a lookup can also return `retired`. `startedAt` is its first activation's
 start and `completedAt` its latest activation's end; `retiresAt` is when an ended member retires unless something wakes it
 first (null while active). `promptTokens` and `completionTokens` sum all its activations' runs. `outputTokensPerSecond` is
@@ -446,8 +446,8 @@ The `conversation-state` snapshot lists pending requests as `mcpElicitations: [{
 | `GET /api/conversations/{conversationId}/exec-jobs` | Bounded filters/paging in `FeatureEndpoints` | Durable background-job metadata; listing alone does not acknowledge a completion notice. | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
 | `GET /api/conversations/{conversationId}/exec-jobs/{jobId}` | Status/tail options in `FeatureEndpoints` | Owned background-job detail and bounded available output. | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
 | `POST /api/conversations/{conversationId}/exec-jobs/{jobId}/cancel` | — | Request job cancellation under existing owner/scope/run controls. | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
-| `GET /api/conversations/{conversationId}/tool-executions/{executionId}/background` | — | `{ available }`: whether this call is a command the main agent runs on Harness now, which can [move to the background](execution.md#moving-a-running-command-to-the-background). `false` for any other call. | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
-| `POST /api/conversations/{conversationId}/tool-executions/{executionId}/background` | — | Moves that running command to the background without restarting it. `{ jobId }`, the call's own ID; asking again gives the same answer. `404` for an unknown call; `409` with an `error` when it has ended, cannot move or was stopped first. | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
+| `GET /api/conversations/{conversationId}/tool-executions/{executionId}/background` | — | `{ available }`: whether this call runs now and can [move to the background](execution.md#moving-a-running-command-to-the-background): a command on Harness, a device or SSH hosts, or an MCP call. `false` for any other call. | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
+| `POST /api/conversations/{conversationId}/tool-executions/{executionId}/background` | — | Moves that running call to the background without restarting it. `{ jobId }`, the call's own ID; asking again gives the same answer. `404` for an unknown call; `409` with an `error` when it has ended, cannot move or was stopped first. | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
 
 ### Attachments and media
 
