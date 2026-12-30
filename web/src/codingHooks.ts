@@ -123,7 +123,9 @@ export function useCodingProjects(enabled: boolean) {
       })
       .catch(failure => {
         if (controller.signal.aborted) return
-        setConversations(current => ({ ...current, [projectId]: { status: 'failed', error: failureText(failure, 'Conversations could not be loaded.') } }))
+        // As for the projects: rows already shown stay.
+        setConversations(current => current[projectId]?.status === 'loaded' ? current
+          : { ...current, [projectId]: { status: 'failed', error: failureText(failure, 'Conversations could not be loaded.') } })
       })
       .finally(() => { if (conversationReads.current.get(projectId) === controller) conversationReads.current.delete(projectId) })
   }, [])
@@ -235,6 +237,14 @@ export function useCodingProjects(enabled: boolean) {
     return { status: 'loaded', value: current.value.map(item => item === project ? { ...item, lastActivityAt: at } : item) }
   }), [])
 
+  /** A turn of the listed conversation started just now: its row says Working, without a read, and a question it had is answered. */
+  const markWorking = useCallback((projectId: string, conversationId: string) => setConversations(current => {
+    const list = current[projectId]
+    const row = list?.status === 'loaded' ? list.value.find(item => item.conversationId === conversationId) : undefined
+    if (list?.status !== 'loaded' || !row || row.running && !row.needsInput) return current
+    return { ...current, [projectId]: { status: 'loaded', value: list.value.map(item => item === row ? { ...item, running: true, needsInput: false } : item) } }
+  }), [])
+
   const removeProject = useCallback((projectId: string) => {
     setProjects(current => current?.status === 'loaded'
       ? { status: 'loaded', value: current.value.filter(item => item.id !== projectId) } : current)
@@ -255,8 +265,8 @@ export function useCodingProjects(enabled: boolean) {
   const setUpstream = useCallback((projectId: string, view: UpstreamView) =>
     setUpstreams(current => ({ ...current, [projectId]: { status: 'loaded', value: view } })), [])
 
-  return useMemo(() => ({ projects, conversations, upstreams, storage, reloadProjects, reloadConversations, reloadUpstream, upsertProject, stampProject,
-    removeProject, removeConversations, setUpstream, checkStorage, storageObserved, reportStorageFailure }), [checkStorage, conversations, projects,
+  return useMemo(() => ({ projects, conversations, upstreams, storage, reloadProjects, reloadConversations, reloadUpstream, upsertProject, stampProject, markWorking,
+    removeProject, removeConversations, setUpstream, checkStorage, storageObserved, reportStorageFailure }), [checkStorage, conversations, markWorking, projects,
     reloadConversations, reloadProjects, reloadUpstream, removeConversations, removeProject, reportStorageFailure, setUpstream, stampProject, storage,
     storageObserved, upsertProject, upstreams])
 }

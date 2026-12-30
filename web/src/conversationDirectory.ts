@@ -105,8 +105,8 @@ type ConversationDirectoryOptions<T> = {
   deleted(conversationIds: readonly string[]): void
   /** The conversation lists of these projects are stale (null: of all), and so are the projects' counts. */
   projectsChanged(projectIds: readonly string[] | null): void
-  /** A turn started in a conversation of the project. */
-  projectActivity(projectId: string, at: string): void
+  /** A turn started in a conversation of the project; `started` names it when that was just now. */
+  projectActivity(projectId: string, at: string, started: string | null): void
   timers?: { now(): number; set(callback: () => void, milliseconds: number): unknown; clear(handle: unknown): void }
 }
 
@@ -241,7 +241,7 @@ export function createConversationDirectory<T extends DirectoryConversation>(opt
         for (const row of rows) {
           if (conversationKind(row) !== 'coding' || !row.projectId) continue
           const listed = options.inProject(row.id)
-          if (reasons.get(row.id) === 'activity') { if (row.lastActivityAt) options.projectActivity(row.projectId, row.lastActivityAt) }
+          if (reasons.get(row.id) === 'activity') { if (row.lastActivityAt) options.projectActivity(row.projectId, row.lastActivityAt, null) }
           else if (listed?.projectId !== row.projectId || listed.title !== row.title) staleProjects.add(row.projectId)
         }
         publish({ conversations: merged(rows, null) })
@@ -385,7 +385,7 @@ export function createConversationDirectory<T extends DirectoryConversation>(opt
       else if (change.change === 'activity' && (held || projectId !== undefined)) {
         const stamped = stampConversationActivity(view.conversations, id, change.at)
         if (stamped !== view.conversations) publish({ conversations: stamped })
-        if (projectId) options.projectActivity(projectId, change.at)
+        if (projectId) options.projectActivity(projectId, change.at, id)
       } else if (projectId === null && !held) return // a subagent's or a scheduled job's
       // A renamed chat that is not loaded changes nothing here, but it may have moved into a project.
       else if (change.change === 'changed' && !held && !options.inProject(id)) projectCountsStale = true
