@@ -3137,6 +3137,15 @@ try {
       await press()
       assert.equal(stopped().length, 4, 'nothing runs: Escape does nothing')
     })
+    await check('Escape stops the response also after a click on a checkbox, which keeps the focus', async () => {
+      const run = await running(644)
+      for (let click = 0; click < 2; click++) await rail.getByRole('checkbox', { name: 'Show finished' }).click()
+      assert.equal(await page.evaluate(() => document.activeElement?.type), 'checkbox')
+      await press()
+      assert.equal(stopped().at(-1), run)
+      await stop.waitFor({ state: 'detached' })
+      await wait()
+    })
     await check('Escape in a subagent view stops the subagent also while a message edit waits behind it', async () => {
       const child = childConversations.running, banner = page.getByRole('region', { name: 'Subagent view' })
       await page.locator('.messages article[data-role="user"]', { hasText: 'Audit the parser in parallel.' }).getByRole('button', { name: 'Edit' }).click()
