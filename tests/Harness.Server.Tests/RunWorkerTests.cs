@@ -1331,7 +1331,8 @@ public sealed partial class RunWorkerPostgreSqlTests
         bool supportsSamplingSeed = false,
         bool supportsAudioToolResults = false,
         IReadOnlyList<string>? reasoningEfforts = null,
-        Action? modelSupportRead = null)
+        Action? modelSupportRead = null,
+        ProviderMediaLimits? mediaLimits = null)
         : IProviderTurnExecutor
     {
         public string ProviderType => providerType;
@@ -1346,7 +1347,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             modelSupportRead?.Invoke();
             return Task.FromResult(new HarnessProviderModelSupport(
                 SupportsImageToolResults, SupportsVideoToolResults, Audio: SupportsAudioToolResults,
-                ReasoningEfforts: reasoningEfforts));
+                MediaLimits: mediaLimits, ReasoningEfforts: reasoningEfforts));
         }
 
         public Task<HarnessTurnResult> ExecuteTurnAsync(

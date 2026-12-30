@@ -1,11 +1,42 @@
 using System.Globalization;
 using System.Text.Json;
 
-/// <summary>Byte limits an adapter or model reports per modality; unset means the provider publishes none.</summary>
-internal sealed record ProviderMediaLimits(long? ImageBytes = null, long? VideoBytes = null, long? AudioBytes = null);
+/// <summary>Limits an adapter or model reports, in bytes per modality; unset means the provider publishes none.</summary>
+internal sealed record ProviderMediaLimits(long? ImageBytes = null, long? VideoBytes = null, long? AudioBytes = null, ImagePixelLimits? ImagePixels = null);
+
+/// <summary>
+/// The largest picture that reaches the model as it was sent: no edge over <paramref name="Side"/> pixels and at most
+/// <paramref name="Patches"/> squares of <paramref name="Patch"/> pixels. A larger one is shrunk on the way, and a place the
+/// model names in it is another place in the picture Harness has.
+/// </summary>
+internal sealed record ImagePixelLimits(int Side, int Patch, int Patches)
+{
+    internal bool Fits(int width, int height) => Math.Max(width, height) <= Side && Squares(width) * Squares(height) <= Patches;
+
+    /// <summary>The largest size of this shape that fits.</summary>
+    internal (int Width, int Height) Largest(int width, int height)
+    {
+        var ratio = (double)Math.Min(width, height) / Math.Max(width, height);
+        (int Width, int Height) Sized(int side)
+        {
+            var other = Math.Max((int)Math.Round(side * ratio, MidpointRounding.AwayFromZero), 1);
+            return width >= height ? (side, other) : (other, side);
+        }
+        var (fits, over) = (1, Side + 1);
+        while (fits + 1 < over)
+        {
+            var middle = (fits + over) / 2;
+            var size = Sized(middle);
+            if (Fits(size.Width, size.Height)) fits = middle; else over = middle;
+        }
+        return Sized(fits);
+    }
+
+    private long Squares(int length) => ((long)length + Patch - 1) / Patch;
+}
 
 /// <summary>What one provider and model may be sent, per modality (specification 16.3).</summary>
-internal sealed record EffectiveMediaLimits(long ImageBytes, long VideoBytes, long AudioBytes, string Source)
+internal sealed record EffectiveMediaLimits(long ImageBytes, long VideoBytes, long AudioBytes, string Source, ImagePixelLimits? ImagePixels = null)
 {
     internal long For(string mediaType) =>
         mediaType.StartsWith("video/", StringComparison.Ordinal) ? VideoBytes
@@ -28,7 +59,7 @@ internal sealed record EffectiveMediaLimits(long ImageBytes, long VideoBytes, lo
 
 /// <summary>
 /// <c>effective_limit = min(adapter/model limit, operator override, deployment ceiling)</c>, and 25 MiB when
-/// neither is known. No adapter declares a limit yet, so an unconfigured provider keeps today's value.
+/// neither is known. No adapter declares a byte limit yet, so an unconfigured provider keeps today's value.
 /// The ceiling on what reaches a model is lower than the ceiling on what Harness accepts and stores:
 /// <see cref="ModelCeilingBytes"/> and <see cref="CeilingBytes"/>.
 /// </summary>
@@ -70,7 +101,7 @@ internal static class MediaLimits
         var audio = Effective(adapter?.AudioBytes, configured);
         var source = new[] { image.Source, video.Source, audio.Source }.Contains(SourceOverride) ? SourceOverride
             : new[] { image.Source, video.Source, audio.Source }.Contains(SourceAdapter) ? SourceAdapter : SourceDefault;
-        return new(image.Bytes, video.Bytes, audio.Bytes, source);
+        return new(image.Bytes, video.Bytes, audio.Bytes, source, adapter?.ImagePixels);
     }
 
     internal static EffectiveMediaLimits Resolve(ProviderConfig provider, HarnessProviderModelSupport? support) =>
