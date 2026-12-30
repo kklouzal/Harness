@@ -9,6 +9,7 @@ import {
   validateInteractiveSessionLimit,
   validateReservedCompletionTokens,
   validateDeviceCaptureRetentionDays,
+  validateGoalFollowUps,
   validateTaskLedgerContinuations,
   validateSummaryTargetCharacters,
 } from './runtimeSettings.ts'
@@ -239,6 +240,7 @@ function useSettingsController({
   const [settingsDeviceCaptureRetentionDays, setSettingsDeviceCaptureRetentionDays] = useState('')
   const [settingsTaskLedgerEnabled, setSettingsTaskLedgerEnabled] = useState(false)
   const [settingsTaskLedgerContinuations, setSettingsTaskLedgerContinuations] = useState('')
+  const [settingsGoalFollowUps, setSettingsGoalFollowUps] = useState('')
   const [settingsCompactionEnableThinking, setSettingsCompactionEnableThinking] = useState(false)
   const [settingsCompactionPromptCaching, setSettingsCompactionPromptCaching] = useState(false)
   const [settingsMemoryPromptCaching, setSettingsMemoryPromptCaching] = useState(false)
@@ -335,6 +337,7 @@ function useSettingsController({
     : validateDeviceCaptureRetentionDays(settingsDeviceCaptureRetentionDays.trim() === '' ? Number.NaN : Number(settingsDeviceCaptureRetentionDays))
   const settingsTaskLedgerError = validateTaskLedgerContinuations(
     settingsTaskLedgerContinuations.trim() === '' ? Number.NaN : Number(settingsTaskLedgerContinuations))
+  const settingsGoalError = validateGoalFollowUps(settingsGoalFollowUps.trim() === '' ? Number.NaN : Number(settingsGoalFollowUps))
   /** Whether the runtime form differs from the saved settings it was filled from. */
   const settingsDirty = runtimeSettings !== null && (
     settingsTokens !== String(runtimeSettings.reservedCompletionTokens)
@@ -346,6 +349,7 @@ function useSettingsController({
     || runtimeSettings.deviceCaptureRetentionDays !== undefined && settingsDeviceCaptureRetentionDays !== String(runtimeSettings.deviceCaptureRetentionDays)
     || settingsTaskLedgerEnabled !== runtimeSettings.taskLedgerEnabled
     || settingsTaskLedgerContinuations !== String(runtimeSettings.taskLedgerMaximumContinuations)
+    || settingsGoalFollowUps !== String(runtimeSettings.goalMaximumFollowUps)
     || settingsCompactionEnableThinking !== runtimeSettings.compactionEnableThinking
     || settingsCompactionPromptCaching !== runtimeSettings.compactionPromptCaching
     || settingsMemoryPromptCaching !== runtimeSettings.memoryPromptCaching
@@ -358,6 +362,7 @@ function useSettingsController({
     ?? settingsRecentError
     ?? settingsDeviceCaptureError
     ?? settingsTaskLedgerError
+    ?? settingsGoalError
   const settingsValidationTarget = settingsTokenError
     ? 'settings-reserve-tokens'
     : settingsForegroundError
@@ -374,7 +379,9 @@ function useSettingsController({
                 ? 'settings-device-capture-retention-days'
                 : settingsTaskLedgerError
                   ? 'settings-task-ledger-continuations'
-                  : null
+                  : settingsGoalError
+                    ? 'settings-goal-follow-ups'
+                    : null
 
   useLayoutEffect(() => {
     providerFormRef.current = providerForm
@@ -614,7 +621,7 @@ function useSettingsController({
     runtimeSettings, providerStatus, settingsSaving, settingsValidation, settingsValidationTarget, settingsTokens,
     settingsForegroundExecSeconds, settingsBackgroundExecSeconds, settingsInteractiveSessionLimit,
     settingsArchiveSummaryCharacters, settingsRecentSummaryCharacters, settingsDeviceCaptureRetentionDays,
-    settingsTaskLedgerEnabled, settingsTaskLedgerContinuations,
+    settingsTaskLedgerEnabled, settingsTaskLedgerContinuations, settingsGoalFollowUps,
     settingsCompactionEnableThinking, settingsCompactionPromptCaching, settingsMemoryPromptCaching,
     settingsSkillLearningPromptCaching, settingsRequestGenerationRef, settingsWritePendingRef, settingsDraftGenerationRef,
     settingsDraftPopulatedGenerationRef, setRuntimeSettings,
@@ -622,7 +629,7 @@ function useSettingsController({
     setSettingsStatus, setSettingsPercentage, setSettingsTokens, setSettingsForegroundExecSeconds,
     setSettingsBackgroundExecSeconds, setSettingsInteractiveSessionLimit, setSettingsArchiveSummaryCharacters,
     setSettingsRecentSummaryCharacters, setSettingsDeviceCaptureRetentionDays,
-    setSettingsTaskLedgerEnabled, setSettingsTaskLedgerContinuations,
+    setSettingsTaskLedgerEnabled, setSettingsTaskLedgerContinuations, setSettingsGoalFollowUps,
     setSettingsCompactionEnableThinking, setSettingsCompactionPromptCaching, setSettingsMemoryPromptCaching, setSettingsSkillLearningPromptCaching,
     acknowledgeContextControlChange, api, window, document,
   })
@@ -879,6 +886,9 @@ function useSettingsController({
     settingsTaskLedgerContinuations,
     setSettingsTaskLedgerContinuations,
     settingsTaskLedgerError,
+    settingsGoalFollowUps,
+    setSettingsGoalFollowUps,
+    settingsGoalError,
     setSettingsInteractiveSessionLimit,
     setSettingsMemoryPromptCaching,
     setSettingsPercentage,

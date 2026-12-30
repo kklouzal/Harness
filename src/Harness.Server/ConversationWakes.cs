@@ -53,7 +53,7 @@ internal sealed class ConversationWakeStore(
     internal const int MaximumContentCharacters = 2_000;
     // Every kind there is: conversation_wakes_kind_check (SubagentSchema).
     internal const string KindsSql =
-        "'exec_job','timer','runtime','subagent','agent_message','team_wait','team_notice','ledger'";
+        "'exec_job','timer','runtime','subagent','agent_message','team_wait','team_notice','ledger','goal'";
     // A subagent's report is stored whole: its last reply (at most MaxAssistantContentBytes) with its heading and error.
     internal const int MaximumSubagentContentCharacters = 4_194_304;
     internal const int MaximumMessageBytes = 1_048_576;
@@ -90,13 +90,17 @@ internal sealed class ConversationWakeStore(
                         WHEN 'team_wait' THEN (SELECT run_id FROM tool_executions WHERE id=wake.source_id)
                         WHEN 'team_notice' THEN (SELECT authority_run_id FROM team_notices WHERE id=wake.source_id)
                         WHEN 'ledger' THEN wake.source_id
+                        WHEN 'goal' THEN wake.source_id
                     END
-                    -- Sent when that run ended with work left (TaskLedgerStore.ContinueAsync); whatever runs next replaces it,
+                    -- Sent when that run ended with work left (ConversationGoals.FinishTurnAsync); whatever runs next replaces it,
                     -- and Clear context ends the ledger it is about.
-                    AND (wake.kind <> 'ledger' OR ((wake_scope.context_reset_at >= wake.created_at) IS NOT TRUE
+                    AND (wake.kind NOT IN ('ledger','goal') OR ((wake_scope.context_reset_at >= wake.created_at) IS NOT TRUE
                         AND NOT EXISTS (SELECT 1 FROM runs later
                             WHERE later.conversation_id=wake.conversation_id AND later.owner_user_id=wake.owner_user_id
                               AND later.created_at > wake_origin.created_at)))
+                    AND (wake.kind <> 'goal' OR
+        """ + "\n" + ConversationGoals.EventStandsSql + """
+                    )
                     -- A member's job notice stands while the activation that started the job does (a Stop of the root
                     -- revokes the whole team); true for any other conversation's run.
                     AND (wake.kind <> 'exec_job' OR harness_activation_live(wake_origin.id)))
@@ -165,7 +169,7 @@ internal sealed class ConversationWakeStore(
                 OR EXISTS (SELECT 1 FROM conversation_wakes offered_part WHERE offered_part.part_run_id=offered.id))))))
         AND (wake.part_run_id IS NULL OR NOT EXISTS (SELECT 1 FROM runs part_run
             WHERE part_run.id=wake.part_run_id AND part_run.status='running'))
-        AND (wake.kind IN ('timer', 'ledger')
+        AND (wake.kind IN ('timer', 'ledger', 'goal')
          OR (wake.kind = 'subagent' AND NOT EXISTS (
              SELECT 1 FROM team_waits held_wait WHERE held_wait.conversation_id=wake.conversation_id
                AND (held_wait.mode='all' OR (held_wait.members IS NOT NULL AND NOT EXISTS (SELECT 1 FROM subagent_tasks held_source

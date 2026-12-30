@@ -3890,6 +3890,9 @@ internal sealed class DatabaseInitializer(
         // Schema 63: running commands moved to the background, by the user or an agent's setting (ForegroundCommands.SchemaSql).
         await using (var movedCommands = new NpgsqlCommand(ForegroundCommands.SchemaSql, connection, transaction))
             await movedCommands.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 63: the goal of a conversation (ConversationGoals.SchemaSql), after the runs and execution scopes it watches.
+        await using (var goals = new NpgsqlCommand(ConversationGoals.SchemaSql, connection, transaction))
+            await goals.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);

@@ -176,7 +176,8 @@ internal sealed class ConversationTurnAdmissionService(
         Guid? expectedQuestionId = null,
         Guid? resumeRunId = null,
         CommandModelSelection? modelSelection = null,
-        IReadOnlyList<Guid>? skillIds = null)
+        IReadOnlyList<Guid>? skillIds = null,
+        ConversationGoalStart? goal = null)
     {
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
@@ -187,7 +188,7 @@ internal sealed class ConversationTurnAdmissionService(
             outcome = await AdmitInTransactionAsync(
                 connection, transaction, ownerUserId, conversationId,
                 content, requestId, attachmentIds, cancellationToken, expectedQuestionId, resumeRunId,
-                modelSelection, skillIds: skillIds);
+                modelSelection, skillIds: skillIds, goal: goal);
         }
         catch (PostgresException exception) when (
             exception.SqlState == PostgresErrorCodes.UniqueViolation
@@ -235,7 +236,9 @@ internal sealed class ConversationTurnAdmissionService(
         // editRewind, it continues that context and is never asked to choose one.
         bool editedTurn = false,
         // Skills the person attached to this message (SkillStore.MaximumAttachedSkills at most), delivered with it.
-        IReadOnlyList<Guid>? skillIds = null)
+        IReadOnlyList<Guid>? skillIds = null,
+        // The goal this message gives the conversation (/goal), stored with its turn.
+        ConversationGoalStart? goal = null)
     {
         var skills = skillIds?.ToArray() ?? [];
         if (expectedQuestionId is not null && resumeRunId is not null)
@@ -532,6 +535,8 @@ internal sealed class ConversationTurnAdmissionService(
             message.Parameters.AddWithValue("content", content);
             await message.ExecuteNonQueryAsync(cancellationToken);
         }
+        if (goal is not null)
+            await ConversationGoals.StartAsync(connection, transaction, ownerUserId, conversationId, runId, goal, told: true, cancellationToken);
         if (attachments.Length > 0)
         {
             var attachSql = $"""

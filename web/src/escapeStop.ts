@@ -44,6 +44,7 @@ export function escapeAction(press: EscapePress): EscapeAction {
 const closable = [
   'dialog[open]', '[role="dialog"]', '[role="menu"]', '[role="listbox"]', '.confirm-action[data-armed]', '.system-status[open]',
   '.primary-navigation.open', '.pr-popover', '.device-confirmation-folders', '.conversation-search [role="group"]',
+  '.goal-bar-form',
 ].join(', ')
 
 const somethingOpen = () => document.fullscreenElement !== null

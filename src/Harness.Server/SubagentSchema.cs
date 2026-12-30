@@ -138,7 +138,8 @@ internal static class SubagentSchema
             (kind='subagent' OR content=btrim(content)) AND char_length(content) BETWEEN 1
                 AND CASE kind WHEN 'subagent' THEN {{ConversationWakeStore.MaximumSubagentContentCharacters}}
                     WHEN 'agent_message' THEN {{MaximumWakeCharacters}}
-                    WHEN 'exec_job' THEN {{MovedCommandNotice.MaximumContentCharacters}} ELSE 2000 END);
+                    WHEN 'exec_job' THEN {{MovedCommandNotice.MaximumContentCharacters}}
+                    WHEN 'goal' THEN {{ConversationGoals.MaximumNoticeCharacters}} ELSE 2000 END);
         ALTER TABLE subagent_tasks DROP CONSTRAINT IF EXISTS subagent_tasks_summary_check;
 
         -- Existing children become depth-1 members of their parent's team (one activation each). Finished ones are retired

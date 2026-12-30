@@ -220,6 +220,7 @@ const harnessNotices: readonly (readonly [string, string])[] = [
   [CRON_RESULT_HEADER, 'Scheduled job result'],
   ['[Harness heartbeat report]', 'Heartbeat report'],
   ['[Harness task ledger]', 'Task ledger'],
+  ['[Harness goal]', 'Goal'],
 ]
 // Events delivered together open with their count and one explanation (ConversationWakes.BatchContent), then each in full.
 const EVENTS_PREAMBLE = /^\[Harness events: [^\n]*\n[^\n]*\n\n/

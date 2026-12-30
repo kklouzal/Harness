@@ -35,8 +35,9 @@ internal static class LongWakes
     // A stored report that status shows in pages of this size.
     internal const int PageCharacters = 32_000;
 
-    internal static bool IsLong(ConversationWakeRecord wake) =>
-        wake.PartEnds is not null || wake.Content.Length > ConversationWakeStore.MaximumContentCharacters;
+    // A goal's event holds the goal the user wrote: longer than other events, but bounded like a message and always delivered.
+    internal static bool IsLong(ConversationWakeRecord wake) => wake.Kind != ConversationGoals.WakeKind
+        && (wake.PartEnds is not null || wake.Content.Length > ConversationWakeStore.MaximumContentCharacters);
 
     /// <summary>What a delivery into a message of messageBytes takes, as it is written there, and what it leaves due.</summary>
     internal static (List<ConversationWakeRecord> Taken, List<ConversationWakeRecord> Withheld, int? PartEnd) Take(

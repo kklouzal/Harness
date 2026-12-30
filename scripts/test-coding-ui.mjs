@@ -115,6 +115,7 @@ function fixture() {
     subagents: {}, allSubagents: {}, subagentLinks: {},
     /** Conversation -> its lead's task ledger (the snapshot's `taskLedger`). */
     taskLedgers: {},
+    goals: {},
     /** Conversation -> its team's messages, oldest first (addTeam; GET .../team/messages in pages of TEAM_PAGE). */
     teamMessages: {},
     /** Conversation -> its isolated subagents' parked branches (GET .../coding `parkedBranches`); merges and deletes by member. */
@@ -371,7 +372,8 @@ const snapshot = (state, conversationId, agentId) => {
   return { conversationId, agentId, messages: transcript?.messages ?? [{ id: uuid(800), conversationId, runId: null, runSequence: null, role: 'user',
     content: 'Build the Coding mode UI.', createdAt: stamp(2) }], runs: transcript?.runs ?? [], reasoningMessages: [],
   toolExecutions: transcript?.toolExecutions ?? [], execJobs: state.execJobs?.[conversationId] ?? [],
-  interactiveSessions: [], compactions: [], taskLedger: state.taskLedgers[conversationId] ?? null, maintenanceFailures: [], ...(coding ? { coding } : {}),
+  interactiveSessions: [], compactions: [], taskLedger: state.taskLedgers[conversationId] ?? null,
+  ...(state.goals[conversationId] ? { goal: state.goals[conversationId] } : {}), maintenanceFailures: [], ...(coding ? { coding } : {}),
   ...(state.subagents[conversationId] ? { subagents: { ...state.subagents[conversationId],
     teamMessagesVersion: teamMessagesVersion(state.teamMessages[conversationId] ?? []) } } : {}) }
 }
@@ -417,7 +419,7 @@ async function route(state, request) {
     contextCapabilityStatus: 'available', compatibilityStatus: 'compatible', reservedCompletionTokens: 4096, exactPromptCountingStatus: 'not_probed' })
   if (p === '/api/settings') return json({ reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600,
     interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000,
-    compactionEnableThinking: false, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3,
+    compactionEnableThinking: false, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, goalMaximumFollowUps: 50,
     compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 })
   if (p === '/api/agents') return json(state.agents)
   if (p === '/api/provider-plugins') return json([{ type: 'fixture', displayName: 'Fixture', capabilities: 0, capabilityNames: ['chat'],
@@ -667,6 +669,8 @@ async function route(state, request) {
       if (request.postDataJSON().name === 'think') return json({ command: 'think', outcome: 'reply', disposition: 'command_thinking_selected', tone: 'success',
         message: 'Thinking set to high.', turn: null,
         conversation: { ...Object.values(state.agentConversations).flat().find(item => item.id === id), reasoningEffort: 'high' } })
+      if (request.postDataJSON().name === 'goal') return json({ command: 'goal', outcome: 'reply', disposition: 'command_goal', tone: 'success',
+        message: 'The goal changed.', turn: null, conversation: null })
       return json({ command: 'btw', outcome: 'reply', disposition: 'side_answer', tone: 'info', conversation: null, turn: null,
         message: 'The rail lists **projects** first.\n\n<img src="x" onerror="window.__sideAnswerInjected = true">' })
     }
@@ -4218,6 +4222,68 @@ try {
       await ledger.waitFor({ state: 'detached' })
     })
     await check('task ledger: no unexpected requests or page errors', () => assert.deepEqual(state.errors.filter(error => !error.includes(uuid(628))), []))
+    await context.close()
+  })
+  // The goal above the transcript: its buttons send what /goal does.
+  const goalOf = (extra = {}) => ({ text: 'All tests pass and the README explains the new option.\nKeep the old flag working.', status: 'active', reason: null,
+    followUps: 3, maximumFollowUps: 50, waiting: false, setAt: stamp(26), ...extra })
+  for (const [size, viewport] of [['desktop', { width: 1440, height: 900 }], ['narrow', { width: 320, height: 640 }]]) sections.add(async () => {
+    const { context, page, state, emitState, shot, overflow } = await open({ viewport, navigation: coding, setup: s => { s.goals[c1] = goalOf() } })
+    await emitState(c1, agentA)
+    const bar = page.getByRole('region', { name: 'Goal', exact: true }), sent = () => state.bodies.filter(item => item.path === `/api/conversations/${c1}/commands`)
+      .map(item => [item.body.name, item.body.arguments])
+    const press = async name => {
+      const before = sent().length
+      await bar.getByRole('button', { name, exact: true }).click()
+      await page.waitForFunction(() => !document.querySelector('.goal-bar-actions button:last-child')?.disabled)
+      assert.equal(sent().length, before + 1)
+      return sent().at(-1)
+    }
+    await check(`goal, ${size}: the bar shows it, and pausing, resuming and stopping are /goal`, async () => {
+      await bar.waitFor()
+      assert.match(await bar.textContent(), /Goal\s*Active.*sent on 3 of 50 times/s)
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      assert.deepEqual(await bar.evaluate(element => [...element.querySelectorAll('small, button')].filter(child =>
+        child.getBoundingClientRect().left < element.getBoundingClientRect().left || child.getBoundingClientRect().right > element.getBoundingClientRect().right)
+        .map(child => child.textContent)), [], 'nothing leaves the bar')
+      await shot(`goal-${size}`)
+      assert.deepEqual(await press('Pause'), ['goal', 'pause'])
+      state.goals[c1] = goalOf({ status: 'blocked', reason: 'Which of the two flags should stay?' })
+      await emitState(c1, agentA)
+      await bar.getByText('Which of the two flags should stay?').waitFor()
+      assert.match(await bar.textContent(), /Needs you/)
+      assert.deepEqual(await press('Resume'), ['goal', 'resume'])
+      state.goals[c1] = goalOf({ status: 'met', reason: 'The 41 tests pass.' })
+      await emitState(c1, agentA)
+      await bar.getByText('The 41 tests pass.').waitFor()
+      assert.equal(await bar.getByRole('button', { name: 'Resume' }).count(), 0)
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      assert.deepEqual(await press('Dismiss'), ['goal', 'stop'])
+    })
+    await check(`goal, ${size}: it is edited in place, and Escape leaves the edit and the message draft alone`, async () => {
+      state.goals[c1] = goalOf()
+      await emitState(c1, agentA)
+      await page.locator('#message').fill('a draft')
+      const edit = bar.getByRole('button', { name: 'Edit', exact: true }), box = bar.getByRole('textbox', { name: 'Goal', exact: true })
+      await edit.click()
+      assert.equal(await box.inputValue(), goalOf().text)
+      await page.keyboard.press('Escape')
+      await box.waitFor({ state: 'detached' })
+      await edit.click()
+      await box.fill('stop')
+      assert.equal(await bar.getByRole('button', { name: 'Set goal', exact: true }).isDisabled(), true, 'a word of /goal is no goal')
+      await box.fill('  All tests pass.  ')
+      await shot(`goal-${size}-edit`)
+      await bar.getByRole('button', { name: 'Set goal', exact: true }).click()
+      await box.waitFor({ state: 'detached' })
+      await page.waitForFunction(() => !document.querySelector('.goal-bar-actions button:last-child')?.disabled)
+      assert.deepEqual(sent().at(-1), ['goal', 'All tests pass.'])
+      assert.equal(await page.locator('#message').inputValue(), 'a draft')
+      delete state.goals[c1]
+      await emitState(c1, agentA)
+      await bar.waitFor({ state: 'detached' })
+      assert.deepEqual(state.errors, [])
+    })
     await context.close()
   })
   for (const theme of ['dark', 'light']) for (const [size, viewport] of [['phone', { width: 390, height: 844 }], ['narrow', { width: 320, height: 640 }],

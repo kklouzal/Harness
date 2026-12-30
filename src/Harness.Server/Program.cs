@@ -254,6 +254,7 @@ builder.Services.AddSingleton<ICommandModule, BuiltInCommands>();
 builder.Services.AddSingleton<ICommandModule, CodingCommands>();
 builder.Services.AddSingleton<SideQuestionService>();
 builder.Services.AddSingleton<ICommandModule, SideQuestionCommands>();
+builder.Services.AddSingleton<ICommandModule, GoalCommands>();
 builder.Services.AddSingleton<ICommandInterpolationPolicy, ToolPolicyCommandInterpolationPolicy>();
 builder.Services.AddSingleton<CommandInterpolationRunner>();
 builder.Services.AddSingleton(sp => new CommandExecutionRoots(
@@ -701,6 +702,10 @@ app.MapPut("/api/settings", async (
     {
         return Results.BadRequest(new { error = $"Task ledger maximum continuations must be from 0 to {TaskLedgerStore.HighestMaximumContinuations}." });
     }
+    if (request.GoalMaximumFollowUps is { } followUps && !RuntimeSettingsDefaults.IsValidGoalMaximumFollowUps(followUps))
+    {
+        return Results.BadRequest(new { error = $"Goal maximum follow-ups must be from 1 to {ConversationGoals.HighestMaximumFollowUps}." });
+    }
     if (!RuntimeSettingsDefaults.IsValidInteractiveSessionLimit(request.InteractiveSessionLimit))
     {
         return Results.BadRequest(new { error = "Interactive session limit must be from 1 to 8." });
@@ -771,7 +776,7 @@ app.MapPut("/api/settings", async (
         cancellationToken,
         request.CompactionEnableThinking, request.CompactionPromptCaching,
         request.MemoryPromptCaching, request.SkillLearningPromptCaching, request.DeviceCaptureRetentionDays,
-        request.TaskLedgerEnabled, request.TaskLedgerMaximumContinuations);
+        request.TaskLedgerEnabled, request.TaskLedgerMaximumContinuations, request.GoalMaximumFollowUps);
     return updated is null
         ? Results.Conflict(new { error = "Settings changed since they were loaded. Refresh and try again." })
         : Results.Ok(updated);
@@ -838,4 +843,5 @@ internal sealed record UpdateRuntimeSettingsRequest(
     bool? SkillLearningPromptCaching = null,
     int? DeviceCaptureRetentionDays = null,
     bool? TaskLedgerEnabled = null,
-    int? TaskLedgerMaximumContinuations = null);
+    int? TaskLedgerMaximumContinuations = null,
+    int? GoalMaximumFollowUps = null);

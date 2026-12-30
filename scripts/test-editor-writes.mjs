@@ -57,7 +57,7 @@ const initialCron = { id: ids.cron, ownerUserId: 'fixture-user', agentId: ids.ag
 const initialSettings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120,
   backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000,
   recentSummaryTargetCharacters: 8000,
-  compactionEnableThinking: false, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3,
+  compactionEnableThinking: false, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, goalMaximumFollowUps: 50,
   compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
 let server, browser
 // Scenarios run concurrently, each in its own browser context with its own fixture state; results keep their order.

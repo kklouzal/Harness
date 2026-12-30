@@ -3,7 +3,7 @@ using static Harness.Server.Tests.SchemaVersionFivePostgreSqlTests;
 
 namespace Harness.Server.Tests;
 
-/// <summary>Schema 63 lets reports and agents' messages be stored whole, and keeps what is waiting.</summary>
+/// <summary>Schema 63 lets reports and agents' messages be stored whole, keeps what is waiting, and adds a conversation's goal.</summary>
 public sealed class SchemaVersionSixtyThreeReportsPostgreSqlTests
 {
     [PostgreSqlFact]

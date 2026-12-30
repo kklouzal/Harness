@@ -202,6 +202,8 @@ import { ConversationNodeField, ConversationNodeNotes, useConversationNode } fro
 import { ChatLiveTail } from './ChatLiveTail.tsx'
 import { TaskLedgerPanel } from './TaskLedger.tsx'
 import type { TaskLedger } from './taskLedger.ts'
+import { ConversationGoalBar } from './ConversationGoal.tsx'
+import type { ConversationGoal } from './goal.ts'
 import { liveOrKeptPartial } from './providerWait.ts'
 import { useEscapeStop } from './escapeStop.ts'
 import { ChatTranscript } from './ChatTranscript.tsx'
@@ -443,6 +445,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   }
   const [maintenanceFailures, setMaintenanceFailures] = useState<MaintenanceFailure[]>([])
   const [taskLedger, setTaskLedger] = useState<TaskLedger | null>(null)
+  const [goal, setGoal] = useState<ConversationGoal | null>(null)
   const [toolCallStarts, setToolCallStarts] = useState<LiveToolCallStart[]>([])
   const [providerProgress, setProviderProgress] = useState<ProviderProgress | null>(null)
   // MCP tool progress (events), pending elicitations and device confirmations (snapshots) of the shown conversation; rows read them per tool.
@@ -1292,6 +1295,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setSettledConversationId(null)
     setMaintenanceFailures([])
     setTaskLedger(null)
+    setGoal(null)
     setListedPendingSteering(null)
     setServerQueue(EMPTY_SERVER_QUEUE)
     setHasEarlierCompactions(false)
@@ -1416,6 +1420,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       setCompactions(nextCompactions)
       setMaintenanceFailures(snapshot.maintenanceFailures ?? [])
       setTaskLedger(snapshot.taskLedger)
+      setGoal(snapshot.goal ?? null)
       setListedPendingSteering(snapshot.pendingSteering ?? null)
       setPendingSteering(null)
       setServerQueue((current) => current.conversationId === conversationId && current.hold === (snapshot.queueHold ?? null)
@@ -3516,6 +3521,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   }
 
   const stableReloadConversation = useStableCallback(reloadConversation)
+  // The goal's buttons send what /goal in the message box would; the draft there stays.
+  const runGoalCommand = useStableCallback((argument: string) => {
+    if (selectedConversationId && !commandSubmissionsRef.current.has(selectedConversationId))
+      void runSlashCommand(selectedConversationId, '', { name: 'goal', arguments: argument })
+  })
   const providerEdited = useStableCallback((providerId: string) => {
     if (selectedConversation?.providerId === providerId) setCatalogRevision(value => value + 1)
   })
@@ -4071,6 +4081,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         /></LazyView>}
         {!conversationSettingsOpen && selectionFeedback}
         {selectedConversation && <ConversationNodeNotes state={conversationNode} />}
+        {selectedConversation && !shownSubagent && goal && <ConversationGoalBar key={`goal:${selectedConversation.id}`} busy={Boolean(commandNotice?.pending)}
+          goal={goal} run={runGoalCommand} runActive={Boolean(activeRun)} />}
         {selectedConversation && !shownSubagent && taskLedger && taskLedgerLinks && <TaskLedgerPanel key={selectedConversation.id}
           ledger={taskLedger} links={taskLedgerLinks} open={showTaskLedger} setOpen={setShowTaskLedger} />}
         {selectedConversation && !shownSubagent && conciseLatestRunStatus && (

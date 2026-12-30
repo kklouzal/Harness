@@ -5467,7 +5467,7 @@ internal sealed class RunWorker(
             if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
                 throw new InvalidOperationException("Provider run was no longer active while completing it.");
         }
-        if (finalReply) await TaskLedgerStore.ContinueAsync(connection, transaction, claim, cancellationToken);
+        if (finalReply) await ConversationGoals.FinishTurnAsync(connection, transaction, claim, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         voiceOutboxWakeSignal?.Signal();
     }
@@ -7098,7 +7098,7 @@ internal sealed class RunWorker(
                 throw new InvalidOperationException("Run was no longer active while completing it.");
             }
         }
-        if (finalReply) await TaskLedgerStore.ContinueAsync(connection, transaction, claim, cancellationToken);
+        if (finalReply) await ConversationGoals.FinishTurnAsync(connection, transaction, claim, cancellationToken);
 
         await transaction.CommitAsync(cancellationToken);
         voiceOutboxWakeSignal?.Signal();

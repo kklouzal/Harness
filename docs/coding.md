@@ -114,6 +114,8 @@ An open part is **ready**, **waiting** (for the parts in `after`), **working**, 
 
 Stop revokes a follow-up that has not started, and any later turn replaces it.
 
+While the conversation has an active [goal](commands.md#goals), the goal's follow-up names these parts too, and the ledger sends none of its own.
+
 **Rewind, fork and Clear context.** Each change is a revision that belongs to the tool call that made it (`task_ledger_revisions`). A rewind hides the call and takes the ledger back with it, and a redo restores both. A fork starts without a ledger. **Clear context** ends the ledger too, so the next task starts without the old one.
 
 **Who has it.** The lead only: not its subagents, not ordinary chats. *Settings → Runtime → Task ledger* turns it off for the instance from each conversation's next turn; the tool, its instructions and the `part` parameter are then absent, and stored ledgers are kept but not shown. A channel binding can switch the `ledger` tool off, and it goes with the `subagent` tool. Native providers (Codex, Claude Code) have the tool, the instructions, the line in a turn that reports start and the follow-up, but no status block; they read the ledger with the tool.

@@ -66,6 +66,8 @@ export type RuntimeSettings = {
   taskLedgerEnabled: boolean
   /** How often in a row, without progress, Harness sends that agent back to work; 0 never does. */
   taskLedgerMaximumContinuations: number
+  /** Times the agent of a conversation with a goal is sent on until the goal pauses (goal.ts). */
+  goalMaximumFollowUps: number
   revision: number
 }
 
@@ -639,6 +641,8 @@ export type ConversationState = {
   compactions: ConversationCompaction[]
   /** The lead's list of the task's parts (taskLedger.ts); null without one. */
   taskLedger: import('./taskLedger.ts').TaskLedger | null
+  /** What the user set with /goal (goal.ts); absent without one. */
+  goal?: import('./goal.ts').ConversationGoal
   coverage?: ConversationLiveCoverage
   /** The server explicitly invalidates history when a change is not covered by the live window. */
   targetedHistoryInvalidation?: true

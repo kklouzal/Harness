@@ -25,13 +25,13 @@ const AUTO_TITLE_LENGTH = 60
 
 /**
  * A title for an untitled conversation from its first message: the first line, cut at a word. A command turn is
- * titled by its command (its text opens with a `[Harness command /name · source]` header). Null when the message has
- * no usable text.
+ * titled by its command (its text opens with a `[Harness command /name · source]` header), and one that sets a goal by
+ * the goal. Null when the message has no usable text.
  */
 export function autoConversationTitle(firstMessage: string): string | null {
   const command = /^\[Harness command (\/[a-z0-9][a-z0-9_-]*)/.exec(firstMessage)
-  if (command) return command[1]!
-  const line = firstMessage.split(/\r?\n/).map((part) => part.replace(/\s+/g, ' ').trim()).find((part) => part.length > 0)
+  if (command && command[1] !== '/goal') return command[1]!
+  const line = firstMessage.split(/\r?\n/).slice(command ? 1 : 0).map((part) => part.replace(/\s+/g, ' ').trim()).find((part) => part.length > 0)
   if (!line) return null
   if (line.length <= AUTO_TITLE_LENGTH) return line
   // Never half of a surrogate pair (an emoji at the cut): the server refuses text it cannot store.

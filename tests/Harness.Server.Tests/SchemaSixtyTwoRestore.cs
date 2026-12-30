@@ -14,6 +14,8 @@ public static class SchemaSixtyTwoRestore
         + HeartbeatSchemaRollback.Steps
         + SubagentLimitsSchemaRollback.Steps
         + MovedCommandSchemaRollback.Steps
+        // Before the reports: their length check knows no goal events.
+        + GoalSchemaRollback.Steps
         + LongReportSchemaRollback.Steps
         + """
 

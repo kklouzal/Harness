@@ -3231,6 +3231,15 @@ internal static class FeatureEndpoints
             existing.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
             await using var reader = await existing.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken)) return ApiErrors.NotFound("run");
+            var conversationId = reader.GetGuid(2);
+            await reader.DisposeAsync();
+            // A Stop that comes just after a turn ended still ends the work: a goal does not start the next one.
+            if (await ConversationGoals.SetStatusAsync(connection, transaction, currentIdentity.User.Id, conversationId, "paused", "Stopped.",
+                    cancellationToken, "active"))
+            {
+                await transaction.CommitAsync(cancellationToken);
+                deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
+            }
             return Results.Conflict(new { error = "This run has already finished, so there is nothing to stop.", code = "run_terminal" });
         }
 

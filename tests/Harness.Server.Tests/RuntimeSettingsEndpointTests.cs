@@ -460,7 +460,8 @@ public sealed class RuntimeSettingsEndpointTests
             bool? skillLearningPromptCaching = null,
             int? deviceCaptureRetentionDays = null,
             bool? taskLedgerEnabled = null,
-            int? taskLedgerMaximumContinuations = null)
+            int? taskLedgerMaximumContinuations = null,
+            int? goalMaximumFollowUps = null)
         {
             if (_value.Revision != expectedRevision) return Task.FromResult<RuntimeSettings?>(null);
             _value = new RuntimeSettings(
@@ -477,7 +478,8 @@ public sealed class RuntimeSettingsEndpointTests
                 skillLearningPromptCaching ?? _value.SkillLearningPromptCaching,
                 deviceCaptureRetentionDays ?? _value.DeviceCaptureRetentionDays,
                 taskLedgerEnabled ?? _value.TaskLedgerEnabled,
-                taskLedgerMaximumContinuations ?? _value.TaskLedgerMaximumContinuations);
+                taskLedgerMaximumContinuations ?? _value.TaskLedgerMaximumContinuations,
+                goalMaximumFollowUps ?? _value.GoalMaximumFollowUps);
             return Task.FromResult<RuntimeSettings?>(_value);
         }
     }

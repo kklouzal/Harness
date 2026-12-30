@@ -28,7 +28,7 @@ try {
   const origin = 'http://127.0.0.1:' + server.httpServer.address().port
   const errors = [], puts = []
   page.on('pageerror', error => errors.push(error.message))
-  let settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, compactionEnableThinking: false, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
+  let settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, compactionEnableThinking: false, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, goalMaximumFollowUps: 50, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
   let saveFailure = 0, failStatus = false
   const https = {
     supported: true, configured: true, state: 'ready', hostname: 'harness.example.test', httpsUrl: 'https://harness.example.test',
@@ -126,7 +126,7 @@ try {
   checks.push('Actual App initializes the runtime controls from the saved settings')
   await compactionThinking.check(); await save.click()
   await page.getByRole('status').filter({ hasText: 'Saved. New provider calls' }).waitFor()
-  assert.deepEqual(puts[0], { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, compactionEnableThinking: true, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, expectedRevision: 7 })
+  assert.deepEqual(puts[0], { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, compactionEnableThinking: true, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, goalMaximumFollowUps: 50, expectedRevision: 7 })
   checks.push('Save sends the changed flag with the existing settings and the revision they were read at')
   const reopen = async () => { await page.reload(); await page.getByRole('button', { name: 'Settings', exact: true }).click(); await page.getByRole('button', { name: 'Runtime Context and command limits', exact: true }).click(); await tokens.waitFor() }
   await reopen()
@@ -170,6 +170,18 @@ try {
   await page.getByRole('status').filter({ hasText: 'Saved. New provider calls' }).waitFor()
   assert.deepEqual([settings.taskLedgerEnabled, settings.taskLedgerMaximumContinuations], [true, 5])
   checks.push('The task ledger switch and its number load, refuse anything but 0 to 20, save and survive a reload')
+  const goals = page.getByRole('group', { name: 'Goals' }).getByLabel('Send the agent on, times for one goal', { exact: true })
+  assert.equal(await goals.inputValue(), '50')
+  const goalPuts = puts.length
+  await goals.fill('0'); await save.click()
+  await page.locator('#settings-goal-follow-ups-error').waitFor()
+  assert.equal(puts.length, goalPuts)
+  await goals.fill('120'); await save.click()
+  await page.getByRole('status').filter({ hasText: 'Saved. New provider calls' }).waitFor()
+  assert.equal(puts.at(-1).goalMaximumFollowUps, 120)
+  await reopen()
+  assert.equal(await goals.inputValue(), '120')
+  checks.push('The number of follow-ups for a goal loads, refuses 0, saves and survives a reload')
   const savesBefore = puts.length
   await tokens.fill('5000')
   await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()

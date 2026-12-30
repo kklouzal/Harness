@@ -269,7 +269,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await Assert.ThrowsAsync<RunPausedException>(() => run.ExecuteAsync());
                 Assert.Empty(Chats(server));
                 server.FailCounts = false;
-                await harness.Pauses.ProviderRecoveredAsync(run.Claim!.ProviderId, Live(run.Claim), Token);
+                await harness.RecoverAsync(Live(run.Claim!));
                 harness.Pauses.Claimed(run.Claim.Id);
                 await run.ExecuteAsync();
                 Assert.Contains(report, Inputs(Assert.Single(Chats(server)))[^1], StringComparison.Ordinal);

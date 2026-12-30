@@ -154,7 +154,7 @@ internal static class CommandEndpoints
                     staged.Add(result.Attachment!.Id);
                 }
                 outcome = await turnAdmission.AdmitAsync(owner, conversationId, turn.Content, requestId, staged,
-                    cancellationToken, resumeRunId: resumeRunId, modelSelection: turn.Model);
+                    cancellationToken, resumeRunId: resumeRunId, modelSelection: turn.Model, goal: turn.Goal);
             }
             catch (AttachmentPublicationUnconfirmedException failure)
             {

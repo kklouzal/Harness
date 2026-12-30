@@ -12,6 +12,8 @@ A failed explicit memory request (a remember, revise or forget the user or the a
 
 An agent's [heartbeat](execution.md#agent-heartbeat) notifies only when it has a report (`turn_completed`), when five failures in a row switched it off (`turn_failed`), and when it asks a question. A quiet or failed beat creates no event. The two events carry `heartbeat: true`, so the in-page toast names the heartbeat; the push shows Harness's fixed text.
 
+A turn that Harness continues by itself sends no completion notification: one that a [goal](commands.md#goals) or the [task ledger](coding.md#the-task-ledger) sends on. The turn that ends or pauses the goal sends its usual one, so a goal of many turns notifies once.
+
 One reminder becomes due **900 seconds** after a question is saved. The worker persists that reminder before publication. It is notification-only: it does not wake an LLM or create a run. Answer/dismissal removes associated notification retries; pending questions do not age-expire on their own.
 
 ## Web Push setup
