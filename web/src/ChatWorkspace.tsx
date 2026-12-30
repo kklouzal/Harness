@@ -4120,7 +4120,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             {conversationSettingsOpen && selectionFeedback}
             </div>
             <McpConversationControl conversationId={shownSubagent?.conversationId ?? selectedConversation.id}
-              locked={selectionBusy} onSelection={reportMcpSelection} refreshKey={mcpRefreshKey} subagent={shownSubagent !== null} />
+              contextTokens={contextEstimateIdentity?.conversationId === selectedConversationId ? contextEstimate?.currentPromptTokens ?? null : null}
+              onSelection={reportMcpSelection} refreshKey={mcpRefreshKey} subagent={shownSubagent !== null} />
             {activeRun && <button className="run-button" disabled={cancellingRunId !== null} onClick={cancelRun} type="button"
               aria-describedby={queuedTurns.length > 0 && !shownSubagent ? 'queue-explanation' : undefined}
               title={`Stop ${shownSubagent ? 'the main run' : 'this response (/stop)'}. The next queued message follows.`}>

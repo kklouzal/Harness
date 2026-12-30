@@ -171,6 +171,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
               <li><strong>Edit</strong> puts a message back in the box. Sending the edit hides the original message and everything after it, then continues from there.</li>
             </ul>
             <p>Use the controls beside the title for the provider, model and thinking level. On a phone, tap the model name. If the list fails to load, choose <strong>Reload models</strong>. <strong>MCP</strong> selects the tool servers available to this conversation. You can filter by tool name inside a server. Clear the filter to select all tools or none.</p>
+            <p>You can change <strong>MCP</strong> at any time, also while the agent or its subagents work. A tool you switch off stops at once: a call already sent completes, and the next one is refused. A tool you switch on reaches the agent at its next step. With Codex and Claude Code it comes with the next turn, and a running subagent gets it with its next task.</p>
             <h4>Send another message while the agent works</h4>
             <ul>
               <li><strong>Queue</strong> adds a separate turn. You can edit or delete a waiting message until it is sent.</li>
@@ -207,7 +208,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
               <div><dt><code>/help</code></dt><dd>The commands available in this conversation, including its templates.</dd></div>
               <div><dt><code>/compact</code></dt><dd>Summarizes older history now, like the Compact button.</dd></div>
               <div><dt><code>/btw question</code></dt><dd>Answers a side question from the conversation as it stands, without adding the question or the answer to it. Not available with Codex or Claude Code.</dd></div>
-              <div><dt><code>/mcp …</code></dt><dd>Lists this conversation’s MCP servers and switches servers or single tools on and off.</dd></div>
+              <div><dt><code>/mcp …</code></dt><dd>Lists this conversation’s MCP servers and switches servers or single tools on and off, also while the agent works.</dd></div>
               <div><dt><code>/init [focus]</code></dt><dd>Asks the agent to inspect the workspace and write or improve its <code>AGENTS.md</code>.</dd></div>
               <div><dt><code>/plan</code>, <code>/build</code></dt><dd>Coding conversations: Plan mode reads and proposes without changing files; Build mode makes the changes.</dd></div>
               <div><dt><code>/undo</code>, <code>/redo</code></dt><dd>Coding conversations: take back the newest turn’s file changes and messages, or restore them.</dd></div>

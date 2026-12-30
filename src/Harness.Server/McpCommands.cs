@@ -3,7 +3,7 @@ using System.Text;
 /// <summary>
 /// <c>/mcp</c> on every surface (web composer and Cloak, one native command): lists this
 /// conversation's MCP servers and switches servers and tools on or off with the same rules as the
-/// API (refused while work is queued or running), and reconnects the owner's own session of a server,
+/// API (also while the agent works), and reconnects the owner's own session of a server,
 /// which reaches neither another owner nor the shared configuration. Not offered in a subagent child
 /// transcript (docs/commands.md: only /stop, /status and /help there): its selection is the parent's,
 /// and a reconnect replaces the owner's session under the parent run's calls.
@@ -69,7 +69,6 @@ internal sealed class McpCommands(IServiceProvider services) : ICommandModule
                 .Append($", {server.Tools.Count(tool => tool.Enabled)}/{server.Tools.Count} tools on")
                 .Append(server.Tools.Any(tool => tool.Pending) ? ", changes awaiting review in Settings" : "")
                 .Append(server.TokenEstimate > 0 ? $", {ApproximateTokens(server.TokenEstimate)}" : "").Append('\n');
-        if (view.Locked) text.Append("Changes wait until the current work finishes.\n");
         return CommandResult.Completed("mcp_servers", text.ToString().TrimEnd());
     }
 
@@ -91,9 +90,9 @@ internal sealed class McpCommands(IServiceProvider services) : ICommandModule
     private async Task<CommandResult> SwitchServerAsync(CommandRoute route, string serverName, bool enabled, CancellationToken token)
     {
         var server = Find(await ViewAsync(route, token), serverName);
-        await UpdateAsync(route, [new(server.ServerId, enabled, null)], token);
+        var view = await UpdateAsync(route, [new(server.ServerId, enabled, null)], token);
         return CommandResult.Completed("mcp_server_switched",
-            $"MCP server '{server.Name}' is {(enabled ? "on" : "off")} in this conversation from the next turn"
+            $"MCP server '{server.Name}' is {Effect(enabled, view)}"
             + (enabled && !server.Tools.Any(tool => tool.Enabled) ? $"; no tools are on yet (/mcp tools {server.Name})." : "."),
             conversationChanged: true);
     }
@@ -104,15 +103,19 @@ internal sealed class McpCommands(IServiceProvider services) : ICommandModule
         var server = Find(await ViewAsync(route, token), serverName);
         var tool = server.Tools.FirstOrDefault(candidate => candidate.Name == toolName || candidate.HarnessName == toolName)
             ?? throw new McpException("tool_not_found", $"MCP server '{server.Name}' has no tool '{TextBounds.BoundDiagnostic(toolName, 80)}'. Use /mcp tools {server.Name}.");
-        await UpdateAsync(route, [new(server.ServerId, enabled && !server.Enabled ? true : null, [new(tool.Name, enabled)])], token);
+        var view = await UpdateAsync(route, [new(server.ServerId, enabled && !server.Enabled ? true : null, [new(tool.Name, enabled)])], token);
         return CommandResult.Completed("mcp_tool_switched",
-            $"{tool.Name} on {server.Name} is {(enabled ? "on" : "off")} in this conversation from the next turn."
+            $"{tool.Name} on {server.Name} is {Effect(enabled, view)}."
             + (tool.UnavailableReason is { } reason ? $" It is not advertised: {TextBounds.BoundDiagnostic(reason, 200)}" : ""),
             conversationChanged: true);
     }
 
-    private async Task UpdateAsync(CommandRoute route, IReadOnlyList<McpSelectionStore.ServerChange> changes, CancellationToken token) =>
-        _ = await Selections.UpdateAsync(route.OwnerUserId, route.ConversationId, changes, (row, own) => Connections.ConsumerStatus(row, route.OwnerUserId, own), token)
+    // As the panel says it (McpSelectionDialog): off counts at once, on with the agent's next step or turn.
+    private static string Effect(bool enabled, McpSelectionStore.View view) => !enabled ? "off in this conversation; calls are refused from now on"
+        : view.ReachesRunningAgent ? "on in this conversation; the running agent gets it at its next step" : "on in this conversation from the next turn";
+
+    private async Task<McpSelectionStore.View> UpdateAsync(CommandRoute route, IReadOnlyList<McpSelectionStore.ServerChange> changes, CancellationToken token) =>
+        await Selections.UpdateAsync(route.OwnerUserId, route.ConversationId, changes, (row, own) => Connections.ConsumerStatus(row, route.OwnerUserId, own), token)
             ?? throw new McpException("conversation_not_found", "This conversation changed; run the command again.");
 
     private async Task<CommandResult> StatusAsync(CommandRoute route, string serverName, CommandSurface surface, CancellationToken token)

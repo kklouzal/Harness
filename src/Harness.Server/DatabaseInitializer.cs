@@ -3872,6 +3872,9 @@ internal sealed class DatabaseInitializer(
         // Schema 62: where in its run each later input was sent (DeliveredInput.SchemaSql), after schema 61's step.
         await using (var deliveredInputs = new NpgsqlCommand(DeliveredInput.SchemaSql, connection, transaction))
             await deliveredInputs.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 63: the revision of a conversation's MCP selection (McpSchema.SelectionRevisionSql), after schema 62's step.
+        await using (var mcpSelectionRevision = new NpgsqlCommand(McpSchema.SelectionRevisionSql, connection, transaction))
+            await mcpSelectionRevision.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);

@@ -1598,21 +1598,31 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     // --- Execution ---------------------------------------------------------------------------
 
     /// <summary>What a call needs at dispatch: the live server configuration and the tool's current flags.</summary>
-    internal sealed record CallTarget(McpServerConfig Server, string ToolName, bool ReadOnly, bool Present, string Kind = "tool");
+    /// <param name="ServerOn">The conversation (a subagent child's parent) has the server on now, whatever the run's snapshot says.</param>
+    /// <param name="ToolOn">The same for the tool.</param>
+    internal sealed record CallTarget(McpServerConfig Server, string ToolName, bool ReadOnly, bool Present, string Kind,
+        bool ServerOn, bool ToolOn);
 
-    // One statement per dispatch: the configuration columns only, joined to the tool's row.
-    internal async Task<CallTarget?> GetCallTargetAsync(Guid owner, Guid serverId, string toolName, CancellationToken token)
+    // One statement per dispatch: the configuration columns only, joined to the tool's row and the conversation's switches.
+    internal async Task<CallTarget?> GetCallTargetAsync(Guid owner, Guid conversationId, Guid serverId, string toolName, CancellationToken token)
     {
         await using var ownerDb = await ScopeAsync(owner, token);
         await using var command = new NpgsqlCommand($"""
-            SELECT {ConfigColumns}, t.read_only, t.removed_at IS NULL, t.kind
+            SELECT {ConfigColumns}, t.read_only, t.removed_at IS NULL, t.kind,
+                EXISTS(SELECT 1 FROM mcp_conversation_servers cs
+                    WHERE cs.conversation_id=harness_mcp_selection_conversation(@conversation) AND cs.server_id=s.id AND cs.enabled),
+                EXISTS(SELECT 1 FROM mcp_conversation_tools ct
+                    WHERE ct.conversation_id=harness_mcp_selection_conversation(@conversation) AND ct.server_id=s.id
+                      AND ct.tool_name=t.tool_name AND ct.enabled)
             FROM mcp_servers s JOIN mcp_server_tools t ON t.server_id=s.id AND t.tool_name=@tool
             WHERE s.id=@server AND s.retired_at IS NULL
             """, ownerDb.Connection, ownerDb.Transaction);
+        command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("server", serverId);
         command.Parameters.AddWithValue("tool", toolName);
         await using var reader = await command.ExecuteReaderAsync(token);
         return await reader.ReadAsync(token)
-            ? new(ReadConfig(reader), toolName, reader.GetBoolean(16), reader.GetBoolean(17), reader.GetString(18)) : null;
+            ? new(ReadConfig(reader), toolName, reader.GetBoolean(16), reader.GetBoolean(17), reader.GetString(18),
+                reader.GetBoolean(19), reader.GetBoolean(20)) : null;
     }
 }

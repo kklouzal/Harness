@@ -343,7 +343,7 @@ internal delegate Task<bool> ToolAvailabilityProbe(NpgsqlConnection connection, 
 
 // A boundary snapshot of the actual conversation's binding. Children use their
 // own conversation ID; a parent's channel is never inherited implicitly. The run's
-// MCP tools (its claim-time snapshot, docs/mcp.md) follow the built-in tools.
+// MCP tools (its snapshot, docs/mcp.md) follow the built-in tools.
 // With a connection string, each refresh reads the Cloak scope and every probe in one owner
 // transaction (independent statements, each with its own snapshot, as separate connections had);
 // without one only the Cloak service's own read applies.
@@ -351,15 +351,28 @@ internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService
     Guid ownerUserId, Guid conversationId, ToolAvailabilityProbe? languagePacksInstalled = null,
     McpRunCatalog? mcp = null, ToolAvailabilityProbe? nodeTools = null,
     ToolAvailabilityProbe? sshTools = null, IReadOnlySet<string>? disabledTools = null, string? connectionString = null,
-    ToolAvailabilityProbe? audioTools = null, bool delegates = false, ToolAvailabilityProbe? ebayTools = null)
+    ToolAvailabilityProbe? audioTools = null, bool delegates = false, ToolAvailabilityProbe? ebayTools = null,
+    McpRunSelection? mcpSelection = null)
 {
-    private readonly McpRunCatalog mcp = mcp ?? McpRunCatalog.Empty;
+    // The tools without MCP's, as last refreshed.
+    private IReadOnlyList<HarnessToolDefinition> own = HarnessToolCatalog.ForConversation(isSubagent, false, delegates: delegates);
     private readonly IReadOnlySet<string> disabled = disabledTools ?? ChannelToolSwitches.Empty;
     private readonly string? connectionString = connectionString
         ?? (languagePacksInstalled is null && nodeTools is null && sshTools is null && audioTools is null && ebayTools is null ? null
             : throw new ArgumentException("Tool availability probes need the database.", nameof(connectionString)));
 
     internal IReadOnlyList<HarnessToolDefinition> Tools { get; private set; } = HarnessToolCatalog.ForConversation(isSubagent, false, delegates: delegates);
+
+    internal McpRunCatalog Mcp { get; private set; } = mcp ?? McpRunCatalog.Empty;
+
+    /// <summary>The revision of a selection the user saved after the run's snapshot, as of the last refresh.</summary>
+    internal long? NewMcpRevision { get; private set; }
+
+    internal void UseMcp(McpRunCatalog catalog)
+    {
+        Mcp = catalog;
+        Tools = WithMcp(own, catalog);
+    }
 
     // Set once the run resolved a coding worktree root (it does not change during a run), and whether that worktree is the
     // conversation's own (an isolated subagent member's; always for a root).
@@ -375,7 +388,7 @@ internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService
             if (cloak is not null) scope = await cloak.ReadScopeAsync(ownerUserId, conversationId, cancellationToken);
         }
         else if (cloak is not null || languagePacksInstalled is not null || nodeTools is not null || sshTools is not null
-            || audioTools is not null || ebayTools is not null)
+            || audioTools is not null || ebayTools is not null || mcpSelection is not null)
         {
             await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
             var (connection, transaction) = (ownerDb.Connection, ownerDb.Transaction);
@@ -387,9 +400,11 @@ internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService
             ssh = sshTools is not null && await sshTools(connection, transaction, cancellationToken);
             audio = audioTools is not null && await audioTools(connection, transaction, cancellationToken);
             ebay = ebayTools is not null && await ebayTools(connection, transaction, cancellationToken);
+            NewMcpRevision = mcpSelection is null ? null : await mcpSelection.NewRevisionAsync(connection, transaction, cancellationToken);
         }
-        var next = WithMcp(ChannelToolSwitches.Without(HarnessToolCatalog.ForConversation(isSubagent, scope != CloakToolScope.None, Coding, language,
-            scope == CloakToolScope.Voice, nodes, ssh, audio, delegates, OwnWorktree, ebay), disabled), mcp);
+        own = ChannelToolSwitches.Without(HarnessToolCatalog.ForConversation(isSubagent, scope != CloakToolScope.None, Coding, language,
+            scope == CloakToolScope.Voice, nodes, ssh, audio, delegates, OwnWorktree, ebay), disabled);
+        var next = WithMcp(own, Mcp);
         var changed = !HarnessToolCatalog.StructurallyEqual(Tools, next);
         if (changed) Tools = next;
         return changed;

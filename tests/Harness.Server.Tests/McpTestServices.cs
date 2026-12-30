@@ -30,6 +30,11 @@ internal static class McpTestServices
     internal static McpToolExecutor Executor(McpStore store, McpConnectionManager connections, McpElicitationService? elicitations = null) =>
         new(store, connections, elicitations ?? Elicitations(store));
 
+    /// <summary>The target of a call in a conversation that has the tool on, for tests of what happens after that check.</summary>
+    internal static async Task<McpStore.CallTarget?> SwitchedOnTargetAsync(this McpToolExecutor executor, Guid owner, McpToolBinding binding,
+        CancellationToken token) =>
+        await executor.TargetAsync(owner, Guid.Empty, binding, token) is { } target ? target with { ServerOn = true, ToolOn = true } : null;
+
     /// <summary>An in-process reference server's configuration for adapter tests (its ids are never read).</summary>
     internal static McpServerConfig ReferenceConfig(Uri url, bool allowPrivate = true, string transport = McpTransports.Auto,
         string auth = McpAuthKinds.None, int callTimeout = 120) =>

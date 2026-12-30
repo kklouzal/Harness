@@ -28,7 +28,7 @@ internal static partial class ContextInjectionExtractor
 
     // Model-facing fields a tool result carries that are not the tool's own output.
     private static readonly string[] ToolResultAdditions =
-        ["project_instructions", "harness_note", ExecutionPressureNotice.NoteKey, CodingLead.ReminderKey, "note", "path_note",
+        ["project_instructions", "harness_note", ExecutionPressureNotice.NoteKey, CodingLead.ReminderKey, McpToolNotice.NoteKey, "note", "path_note",
             "coding_invariant_violations", "diagnostics"];
 
     /// <summary>
@@ -183,7 +183,7 @@ internal static partial class ContextInjectionExtractor
                     foreach (var name in ToolResultAdditions)
                         if (document.RootElement.TryGetProperty(name, out var value) && value.ValueKind != JsonValueKind.Null)
                         {
-                            noted |= name is "harness_note" or ExecutionPressureNotice.NoteKey or CodingLead.ReminderKey;
+                            noted |= name is "harness_note" or ExecutionPressureNotice.NoteKey or CodingLead.ReminderKey or McpToolNotice.NoteKey;
                             result.Add(new("tool_addition", $"Tool result: {name}", ToolResultCarrier,
                                 ContextInjectionAnchor.Tool, tool, "after", value.ToString()));
                         }

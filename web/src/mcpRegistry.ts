@@ -5,10 +5,10 @@ import {
 } from './httpCredential.ts'
 import { isOneOf } from './jsonValues.ts'
 import {
-  badRequestField, browserUrl, capabilities, count, fail, flag, HARNESS_NAME_PATTERN, MAX_MESSAGE, MAX_PROMPT_NAME, MAX_TITLE, MAX_TOOL_NAME, MAX_URL,
+  approximateTokens, badRequestField, browserUrl, capabilities, count, fail, flag, HARNESS_NAME_PATTERN, MAX_MESSAGE, MAX_PROMPT_NAME, MAX_TITLE, MAX_TOOL_NAME, MAX_URL,
   MCP_MAX_TOOL_DESCRIPTION, MCP_SERVER_NAME_PATTERN, optionalText, pattern, readMcpPromptArguments,
   mcpCredentialModes, mcpNeedsOwnCredential, record, status, text, timestamp, toolCount, toolKind, UUID_PATTERN,
-  type McpCapabilities, type McpCredentialMode, type McpConversationSelection, type McpConversationServer, type McpConversationTool, type McpPromptArgument,
+  type McpCapabilities, type McpCredentialMode, type McpConversationSelection, type McpConversationServer, type McpConversationTool, type McpNewToolsAt, type McpPromptArgument,
   type McpServerStatus, type McpToolKind, type McpTotals,
 } from './mcp.ts'
 import { COMMAND_NAME_PATTERN } from './slashCommands.ts'
@@ -844,6 +844,12 @@ export function mcpSelectionTotals(draft: McpSelectionDraft, selection: McpConve
     const totals = mcpServerTotals(draft, server)
     return { enabledTools: sum.enabledTools + totals.enabledTools, tokenEstimate: sum.tokenEstimate + totals.tokenEstimate }
   }, { enabledTools: 0, tokenEstimate: 0 })
+}
+
+/** When a change of the selection takes effect (docs/mcp.md#changes-during-a-run). `contextTokens`: the conversation's prompt, when known. */
+export function mcpSelectionEffect(newToolsAt: McpNewToolsAt, contextTokens: number | null): string {
+  return `Switched-off tools stop at once. ${newToolsAt === 'next_turn' ? 'New tools are available from the next turn.'
+    : `New tools reach the running agent at its next step; its prompt is then read again once${contextTokens === null ? '' : ` (${approximateTokens(contextTokens)})`}.`}`
 }
 
 /**

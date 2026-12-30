@@ -47,11 +47,15 @@ public sealed partial class SubagentStoreTests
                 Assert.True(Assert.Single(entry.Tools).Enabled);
                 Assert.Equal("inherited_selection", (await Assert.ThrowsAsync<McpException>(() => selections.UpdateAsync(owner,
                     child.Conversation, [new(id, false, null)], (_, _) => (McpStatus.Unknown, null), f.Token))).Code);
-                // The parent is locked while it or its child has work.
-                Assert.Equal("conversation_busy", (await Assert.ThrowsAsync<McpException>(() => selections.UpdateAsync(owner,
-                    f.Parent.ConversationId, [new(id, false, null)], (_, _) => (McpStatus.Unknown, null), f.Token))).Code);
                 var snapshot = (string)(await f.Scalar("SELECT harness_mcp_run_tools(@owner, @child)::text", ("child", child.Conversation)))!;
                 Assert.Equal("subagent-ref__echo", JsonDocument.Parse(snapshot).RootElement[0].GetProperty("harness_name").GetString());
+                // The parent's selection can change while it and its child have work: the child's next call of the tool is refused.
+                Assert.True((await store.GetCallTargetAsync(owner, child.Conversation, id, "echo", f.Token))!.ServerOn);
+                Assert.NotNull(await selections.UpdateAsync(owner, f.Parent.ConversationId, [new(id, false, null)],
+                    (_, _) => (McpStatus.Unknown, null), f.Token));
+                var target = (await store.GetCallTargetAsync(owner, child.Conversation, id, "echo", f.Token))!;
+                Assert.Equal((false, true), (target.ServerOn, target.ToolOn));
+                Assert.Equal(1L, await f.Scalar("SELECT harness_mcp_selection_revision(@child)", ("child", child.Conversation)));
             }
             finally
             {

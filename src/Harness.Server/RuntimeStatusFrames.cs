@@ -308,10 +308,13 @@ internal sealed class RuntimeStatusSink(Guid ownerUserId, Guid anchorMessageId, 
     Func<bool, string, CancellationToken, Task<bool>> record,
     Func<CancellationToken, Task<SubagentStore.TeamStatus?>>? team = null,
     Func<SubagentStore.TeamStatus, CancellationToken, Task>? teamRecorded = null, bool multiUserChannel = false,
-    string? scheduleLine = null)
+    string? scheduleLine = null, string? mcpLine = null)
 {
     /// <summary>A cron run's deadline line (ScheduledRunTimeLimit.StatusLine) for its new status.</summary>
     internal string? ScheduleLine { get; } = scheduleLine;
+
+    /// <summary>What the user switched among the MCP tools since the last run (McpRunSelection.SinceLastRunAsync), for its new status.</summary>
+    internal string? McpLine { get; } = mcpLine;
 
     /// <summary>The run's multi-user channel decision: its new status carries MultiUserChannel.FrameRule.</summary>
     internal bool MultiUserChannel { get; } = multiUserChannel;

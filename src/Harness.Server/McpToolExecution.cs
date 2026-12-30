@@ -28,8 +28,8 @@ internal sealed class McpToolExecutor(McpStore store, McpConnectionManager conne
         McpToolBinding Binding, string ArgumentsJson, bool SupportsImages, bool SupportsAudio, Action<McpProgress>? Progress = null,
         EffectiveMediaLimits? Limits = null, MediaAdmission? Media = null);
 
-    internal Task<McpStore.CallTarget?> TargetAsync(Guid owner, McpToolBinding binding, CancellationToken token) =>
-        store.GetCallTargetAsync(owner, binding.ServerId, binding.ToolName, token);
+    internal Task<McpStore.CallTarget?> TargetAsync(Guid owner, Guid conversation, McpToolBinding binding, CancellationToken token) =>
+        store.GetCallTargetAsync(owner, conversation, binding.ServerId, binding.ToolName, token);
 
     internal async Task<HarnessToolResult> ExecuteAsync(Request request, McpStore.CallTarget? target, CancellationToken token)
     {
@@ -40,6 +40,11 @@ internal sealed class McpToolExecutor(McpStore store, McpConnectionManager conne
             return Failed(binding, "server_disabled", $"An Administrator disabled MCP server '{binding.ServerName}'; nothing was sent.");
         if (!target.Present)
             return Failed(binding, "not_found", $"MCP server '{binding.ServerName}' no longer advertises '{binding.ToolName}'; nothing was sent.");
+        // The run may still advertise it: its prompt stays as it is (docs/mcp.md#changes-during-a-run).
+        if (!target.ServerOn)
+            return Failed(binding, "switched_off", $"The user switched MCP server '{binding.ServerName}' off in this conversation; nothing was sent.");
+        if (!target.ToolOn)
+            return Failed(binding, "switched_off", $"The user switched '{binding.ToolName}' of MCP server '{binding.ServerName}' off in this conversation; nothing was sent.");
         if (target.Kind != "tool") return await ResourceToolAsync(request, target, token);
         using var arguments = JsonDocument.Parse(request.ArgumentsJson);
         var elicitor = elicitations.For(new(request.OwnerUserId, request.ConversationId, request.RunId, request.ExecutionId,

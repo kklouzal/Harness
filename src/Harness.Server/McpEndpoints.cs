@@ -716,6 +716,8 @@ internal static class McpEndpoints
     internal static object SelectionJson(McpSelectionStore.View view) => new
     {
         readOnly = view.ReadOnly,
+        // When a tool switched on now is offered; one switched off is refused at once.
+        newToolsAt = view.ReachesRunningAgent ? "next_step" : "next_turn",
         servers = view.Servers.Select(server => new
         {
             serverId = server.ServerId,

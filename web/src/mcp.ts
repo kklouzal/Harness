@@ -94,9 +94,13 @@ export type McpConversationServer = {
 export type McpConversationSelection = {
   /** A subagent child shows its parent's selection, which it cannot change. */
   readOnly: boolean
+  /** When a tool switched on now is available: the running agent's next step, or the next turn. */
+  newToolsAt: McpNewToolsAt
   servers: McpConversationServer[]
   totals: McpTotals
 }
+export const mcpNewToolsAt = ['next_step', 'next_turn'] as const
+export type McpNewToolsAt = typeof mcpNewToolsAt[number]
 export type McpTotals = { enabledTools: number; tokenEstimate: number }
 
 export type McpPromptArgument = { name: string; title: string | null; description: string | null; required: boolean }
@@ -247,6 +251,8 @@ export function readMcpConversationSelection(value: unknown): McpConversationSel
   const totals = record(body.totals, 'totals')
   return {
     readOnly: flag(body.readOnly, 'readOnly'),
+    // A server older than the field sends none.
+    newToolsAt: body.newToolsAt === undefined ? 'next_turn' : isOneOf(mcpNewToolsAt, body.newToolsAt) ? body.newToolsAt : fail('newToolsAt'),
     servers,
     totals: { enabledTools: count(totals.enabledTools, 'totals.enabledTools'), tokenEstimate: count(totals.tokenEstimate, 'totals.tokenEstimate') },
   }

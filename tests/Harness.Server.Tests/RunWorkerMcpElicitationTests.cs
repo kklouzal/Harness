@@ -76,7 +76,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 using var subscription = broadcaster.Subscribe(fixture.UserId, fixture.ConversationId)!;
                 var elicitations = McpTestServices.Elicitations(store, broadcaster, TimeSpan.FromSeconds(30));
                 var executor = McpTestServices.Executor(store, connections, elicitations);
-                var target = await executor.TargetAsync(fixture.UserId, new(server.Id, server.Name, "ask", ""), token);
+                var target = await executor.SwitchedOnTargetAsync(fixture.UserId, new(server.Id, server.Name, "ask", ""), token);
 
                 // Form: listed for the transcript, invalid answers refused, a valid one sent.
                 var call = executor.ExecuteAsync(ElicitingRequest(fixture, server, Guid.NewGuid()), target, token);
@@ -171,7 +171,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 // The call's own timeout (1 s) pauses while the owner is asked.
                 var (store, connections, server) = await McpServerAsync(fixture, reference, callTimeoutSeconds: 1);
                 var executor = McpTestServices.Executor(store, connections, McpTestServices.Elicitations(store, timeout: TimeSpan.FromSeconds(2)));
-                var target = await executor.TargetAsync(fixture.UserId, new(server.Id, server.Name, "ask", ""), token);
+                var target = await executor.SwitchedOnTargetAsync(fixture.UserId, new(server.Id, server.Name, "ask", ""), token);
                 var started = DateTimeOffset.UtcNow;
                 var receipt = Receipt(await executor.ExecuteAsync(ElicitingRequest(fixture, server, Guid.NewGuid()), target, token));
                 Assert.True(DateTimeOffset.UtcNow - started >= TimeSpan.FromSeconds(2));
@@ -242,7 +242,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             {
                 var (store, connections, server) = await McpServerAsync(fixture, reference);
                 var executor = McpTestServices.Executor(store, connections, McpTestServices.Elicitations(store, timeout: TimeSpan.FromMinutes(5)));
-                var target = await executor.TargetAsync(fixture.UserId, new(server.Id, server.Name, "ask", ""), token);
+                var target = await executor.SwitchedOnTargetAsync(fixture.UserId, new(server.Id, server.Name, "ask", ""), token);
                 // Eight requests left pending past their expiry (closing them is best effort) do not use up the conversation's eight.
                 await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
                 {
@@ -304,7 +304,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.True(broadcaster.Start(fixture.UserId, fixture.ConversationId, fixture.RunId));
                 using var subscription = broadcaster.Subscribe(fixture.UserId, fixture.ConversationId)!;
                 var executor = McpTestServices.Executor(store, connections);
-                var target = await executor.TargetAsync(fixture.UserId, new(server.Id, server.Name, "ask", ""), token);
+                var target = await executor.SwitchedOnTargetAsync(fixture.UserId, new(server.Id, server.Name, "ask", ""), token);
                 var execution = Guid.NewGuid();
                 var reports = new List<(DateTimeOffset At, McpProgress Progress)>();
                 var result = await executor.ExecuteAsync(ElicitingRequest(fixture, server, execution, progress =>

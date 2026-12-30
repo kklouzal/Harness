@@ -20,8 +20,8 @@ public sealed class SchemaVersionSixtyThreeLargeSkillsPostgreSqlTests
         var conversation = await PostgresTestSupport.CreateConversation(client);
         var skill = await new SkillStore(cs).CreateUserSkillAsync(owner.Id, SkillFormsTests.Sized(8192), token);
         var freshCatalog = await CatalogAsync(cs);
-        await ExecuteAsync(cs, LargeSkillSchemaRollback.RestoreSchemaSixtyTwoSql);
-        await ExecuteAsync(cs, LargeSkillSchemaRollback.RestoreSchemaSixtyTwoSql);
+        await ExecuteAsync(cs, SchemaSixtyTwoRestore.Sql);
+        await ExecuteAsync(cs, SchemaSixtyTwoRestore.Sql);
         Assert.Equal(62, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         var (run, message) = (Guid.NewGuid(), Guid.NewGuid());
         await ExecuteAsync(cs, """
