@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import type { Agent } from './appTypes.ts'
 import type { CodingConversation, CodingConversationRow, CodingMode, CodingProject, CodingSnapshot, CodingState, PullRequest } from './codingApi.ts'
 import { aheadBehindLabel, branchStatusPresentation, codingReadOnly, isFinishedConversation, readShowFinished, storageKindLabel, writeShowFinished } from './codingModel.ts'
@@ -51,17 +51,18 @@ export function ProjectSection({
   const [showFinished, setShowFinished] = useState(() => readShowFinished(preferences))
   const chooseShowFinished = (shown: boolean) => { setShowFinished(shown); writeShowFinished(preferences, shown) }
   const selectedProjectId = selected?.snapshot.projectId ?? null
-  const revealId = revealProjectId ?? selectedProjectId
   const items = useMemo(() => projects?.status === 'loaded' ? orderConversationsByActivity(projects.value) : [], [projects])
   const [showAll, setShowAll] = useState(false)
   const focusAfterRead = useFocusAfter(projects?.status === 'loading')
   // The open conversation's project, and one just created, are listed however long ago the others were used.
   const listedProjects = showAll ? items : items.filter((project, index) => index < RECENT_PROJECTS || project.id === selectedProjectId || project.id === revealProjectId)
 
-  // The selected conversation's project opens with it (restored sessions, notifications).
-  useLayoutEffect(() => {
-    if (revealId) setExpanded(current => current.has(revealId) ? current : new Set([...current, revealId]))
-  }, [revealId, setExpanded])
+  // The selected conversation's project opens with it (restored sessions, notifications), and one just created once.
+  const reveal = useCallback((projectId: string | null) => {
+    if (projectId) setExpanded(current => current.has(projectId) ? current : new Set([...current, projectId]))
+  }, [setExpanded])
+  useLayoutEffect(() => reveal(selectedProjectId), [reveal, selectedProjectId])
+  useLayoutEffect(() => reveal(revealProjectId), [reveal, revealProjectId])
   useEffect(() => {
     for (const projectId of expanded) {
       if (!conversations[projectId]) reloadConversations(projectId)
@@ -114,7 +115,7 @@ export function ProjectSection({
           reloadProjects()
         }} type="button">Retry</button>
       </div>}
-      <div aria-label="Projects" className="project-list" role="list">
+      <div aria-label="Projects" role="list">
         {listedProjects.map(project => {
           const open = expanded.has(project.id)
           const list = conversations[project.id]

@@ -25,14 +25,22 @@ internal sealed class MovableExecRuntime(Func<ExecRootDescriptor, string> workin
         ForegroundRequest request, int maximumOutputBytes)
     {
         request.StartDeadline(ExecRuntimeClient.ReplyBudget(timeout));
-        using var movable = EarlierRelease ? null : new MovableExecution();
-        var (receipt, result) = await RunAsync(Files, new(root.AgentId, runId), executionId, command, workingDirectory(root), timeout, movable, request.Token);
-        if (request.OwnerStopped is { } stopped) throw new OperationCanceledException(stopped);
+        ExecFileResult receipt;
+        ExecTool.ExecResult? result;
+        // An HTTP request that is cancelled does not wait for the command to end.
+        try { (receipt, result) = await HostAsync().WaitAsync(request.Token); }
+        catch (OperationCanceledException) when (request.OwnerStopped is { } stopped) { throw new OperationCanceledException(stopped); }
         return result! with
         {
             Status = receipt.Status, ExitCode = receipt.ExitCode, Error = receipt.Error,
             ProcessSettlementConfirmed = receipt.ProcessSettlementConfirmed, Fence = receipt.Fence, ExecutionId = receipt.ExecutionId
         };
+
+        async Task<(ExecFileResult, ExecTool.ExecResult?)> HostAsync()
+        {
+            using var movable = EarlierRelease ? null : new MovableExecution();
+            return await RunAsync(Files, new(root.AgentId, runId), executionId, command, workingDirectory(root), timeout, movable, request.Token);
+        }
     }
 
     /// <summary>One foreground command the way the Pod's host runs it.</summary>

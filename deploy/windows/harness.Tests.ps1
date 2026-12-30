@@ -248,6 +248,7 @@ Describe 'the commands' {
         Mock Expand-Qcow { Set-Content $Destination 'disk' }
         Mock Get-FileHash { [pscustomobject]@{ Hash = $DiskSha256 } }
         Mock Start-Sleep { }
+        Mock Block-Sleep { }
         Mock Protect-Folder { New-Item -ItemType Directory $Path -Force | Out-Null }
         Mock Read-Host { $Pc.Typed }
         Mock Write-Host { $script:Said += "$Object`n" }
@@ -289,7 +290,7 @@ Describe 'the commands' {
         It 'takes the setup disc away after the first start, with the private key on it' {
             Invoke-Test 'install' | Should -Be 0
             Get-CallIndex "disc ''" | Should -BeGreaterThan (Get-CallIndex 'Start-VM')
-            Get-ChildItem $Vm | ForEach-Object Name | Sort-Object | Should -Be 'harness.vhdx', 'known_hosts', 'ssh_config', 'ssh_key', 'ssh_key.pub'
+            Get-ChildItem $Vm | ForEach-Object Name | Sort-Object | Should -Be 'disk_folder', 'harness.vhdx', 'known_hosts', 'ssh_config', 'ssh_key', 'ssh_key.pub'
         }
         It 'goes on where it was interrupted during the first start, without making anything twice' {
             $Pc.FirstStartDone = $false
@@ -354,9 +355,17 @@ Describe 'the commands' {
             @{ Case = 'memory Windows needs itself'; Option = @{ MemoryGB = 30 } }, @{ Case = 'too small a disk'; Option = @{ DiskGB = 10 } }
         ) { Invoke-Test 'install' @() $Option | Should -Be 1; $Pc.Calls | Should -BeNullOrEmpty }
         It 'leaves another virtual machine of that name alone' {
-            $Pc.Vm = @{ Name = 'Harness'; State = 'Off'; Disk = 'D:\work\other.vhdx' }
-            foreach ($command in 'install', 'uninstall', 'stop') { Invoke-Test $command | Should -Be 1 }
-            $Said | Should -Match 'did not make'; $Pc.Calls | Should -BeNullOrEmpty
+            $Pc.Typed = 'delete'
+            foreach ($disk in 'D:\work\other.vhdx', 'D:\work\Harness.vhdx') { # the second is the name Hyper-V gives it by itself
+                $Pc.Vm = @{ Name = 'Harness'; State = 'Off'; Disk = $disk; Notes = '' }
+                foreach ($command in 'install', 'uninstall', 'stop') { $script:Said = ''; Invoke-Test $command | Should -Be 1; $Said | Should -Match 'did not make' }
+            }
+            $Pc.Calls | Should -BeNullOrEmpty
+        }
+        It 'does not take over a disk whose key is gone' {
+            $old = Join-Path $TestDrive 'old'; New-Item -ItemType Directory $old | Out-Null; Set-Content (Join-Path $old 'harness.vhdx') 'disk'
+            Invoke-Test 'install' @() @{ DiskFolder = $old } | Should -Be 1
+            $Said | Should -Match 'not the key'; $Pc.Calls | Should -BeNullOrEmpty; Test-Path $Root | Should -BeFalse
         }
     }
 
@@ -463,6 +472,17 @@ Describe 'the commands' {
             Set-Content (Join-Path $big 'mine.txt') 'x'
             Invoke-Test 'uninstall' | Should -Be 0
             Get-ChildItem $big | ForEach-Object Name | Should -Be 'mine.txt'
+        }
+        It 'finds the disk in a folder of its own when the virtual machine is gone, and asks' {
+            $Pc.Typed = 'delete'; Invoke-Test 'uninstall' | Out-Null
+            $far = Join-Path $TestDrive 'far'
+            Invoke-Test 'install' @() @{ DiskFolder = $far } | Should -Be 0
+            $Pc.Vm = $null; $Pc.Typed = 'no'
+            Invoke-Test 'uninstall' | Should -Be 1
+            Test-Path $SshConfig | Should -BeTrue; Test-Path (Join-Path $far 'harness.vhdx') | Should -BeTrue
+            $Pc.Typed = 'delete'
+            Invoke-Test 'uninstall' | Should -Be 0
+            Test-Path $far | Should -BeFalse; Test-Path $Vm | Should -BeFalse
         }
     }
 }

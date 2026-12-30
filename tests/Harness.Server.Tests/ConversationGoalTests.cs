@@ -131,6 +131,37 @@ public sealed partial class SubagentStoreTests
         Assert.Equal(1L, await f.AutonomousWakes(f.Parent.ConversationId));
     });
 
+    // A scheduled job's or a heartbeat's notice waits for the turn's end, so it comes just when the goal's event does. It is no turn.
+    [PostgreSqlFact]
+    public Task AScheduledNoticeBetweenTwoTurnsDoesNotReplaceTheGoalsEvent() => WithStore(async f =>
+    {
+        await SetGoal(f);
+        Assert.Single(await Reply(f, "More to do."));
+        await f.Execute("""
+            INSERT INTO runs(id,owner_user_id,conversation_id,request_id,status,started_at,completed_at)
+            VALUES(gen_random_uuid(),@owner,@conversation,@request,'succeeded',clock_timestamp(),clock_timestamp());
+            """, ("request", CronDelivery.NoticeRequestId(Guid.NewGuid())));
+        Assert.Equal(1L, await f.AutonomousWakes(f.Parent.ConversationId));
+        Assert.Contains(GoalText, await SendOn(f), StringComparison.Ordinal);
+    });
+
+    // The turn left the goal to a background command. A restart ends that command, and nobody else is there to go on.
+    [PostgreSqlFact]
+    public Task ABackgroundCommandThatARestartInterruptedSendsAnActiveGoalOn() => WithStore(async f =>
+    {
+        await SetGoal(f);
+        var turn = new Child(f.Parent.Id, f.Parent.ConversationId);
+        var job = await InsertJobAsync(f, turn, "running");
+        Assert.Empty(await Reply(f, "The build runs."));
+        await f.Execute("""
+            UPDATE exec_jobs SET status='interrupted',completed_at=clock_timestamp(),process_settled_at=clock_timestamp() WHERE id=@job
+            """, ("job", job));
+        await EnqueueJobNoticeAsync(f, turn, job, "interrupted", 0);
+        Assert.Equal(1L, await f.AutonomousWakes(f.Parent.ConversationId));
+        await f.Execute("UPDATE conversation_goals SET status='paused' WHERE conversation_id=@conversation");
+        Assert.Equal(0L, await f.AutonomousWakes(f.Parent.ConversationId));
+    });
+
     // A goal that is set while a turn works starts when that turn ends. That turn was not given it, so it cannot end it.
     [PostgreSqlFact]
     public Task AGoalSetDuringATurnStartsAfterIt() => WithStore(async f =>

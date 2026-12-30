@@ -323,7 +323,8 @@ internal sealed class CronDelivery(
     }
 
     /// <summary>The request identity of the notice run a cron run's result is shown by: a wake-like turn nobody typed.</summary>
-    internal static string NoticeRequestId(Guid cronRunId) => $"wake:cron-result:{cronRunId:N}";
+    internal static string NoticeRequestId(Guid cronRunId) => $"{NoticeRequestPrefix}{cronRunId:N}";
+    internal const string NoticeRequestPrefix = "wake:cron-result:";
 
     internal static string Preview(string prompt)
     {

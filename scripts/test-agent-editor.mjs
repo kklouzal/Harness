@@ -29,7 +29,7 @@ const chatPlugins = [{ type: 'openai-compatible', displayName: 'OpenAI-compatibl
 const planning = '44444444-4444-4444-8444-444444444401'
 // The server's heartbeat of one agent: its row, one beat, and what the card asks for around it.
 function heartbeatServer() {
-  const state = { row: null, reads: 0, saves: [], runs: 0, stops: 0, reply: null, conflictNext: false }
+  const state = { row: null, reads: 0, saves: [], runs: 0, stops: 0, reply: null, conflictNext: false, hold: null }
   const view = () => ({ ...noHeartbeat, conversations: [{ id: planning, title: 'Planning' }], heartbeat: state.row })
   const save = body => {
     state.saves.push(body)
@@ -156,6 +156,7 @@ async function runScenario(index, name, body, recover = null) {
         : route.fulfill({ json: instructions.reply ?? noInstructionFiles(instructionRead[1]) })
     }
     if (!agentWrite(url.pathname)) {
+      if (heartbeat.state.hold && request.method() === 'PUT') await heartbeat.state.hold.promise
       const answer = heartbeat.answer(request.method(), url.pathname, request.method() === 'PUT' ? request.postDataJSON() : null)
       if (answer) return route.fulfill(answer)
     }
@@ -203,7 +204,7 @@ async function runScenario(index, name, body, recover = null) {
     await page.goto(`${origin}/${htmlName}`)
     await page.locator('#edit-agent-name').waitFor()
     await body({ page, writes, select, holdNext, waitForWrite, releaseAndSettle, cache, instructions, heartbeat,
-      invalidateNext: () => { invalid = true }, failNext: () => { failed = true }, goneNext: () => { gone = true } })
+      invalidateNext: () => { invalid = true }, failNext: () => { failed = true }, goneNext: () => { gone = true }, own: () => gate(owned) })
     assert.deepEqual(errors, [])
     results[index] = { check: name, passed: true }
   } catch (error) {
@@ -658,7 +659,7 @@ try {
     await prompt.fill('Heartbeat draft.')
     await page.getByRole('button', { name: 'Save changes', exact: true }).click()
     await page.locator('.content-form .workspace-header').getByText('Saved.', { exact: true }).waitFor()
-    assert.deepEqual(writes.map(write => Object.keys(write.body).sort()), [['gender', 'name', 'stepLimit', 'systemPrompt']])
+    assert.deepEqual(writes.map(write => Object.keys(write.body).sort()), [['backgroundAfterSeconds', 'gender', 'name', 'stepLimit', 'systemPrompt']])
     assert.equal(await prompt.inputValue(), 'Heartbeat draft.')
     assert.equal(heartbeat.state.saves.length, 1)
     // An unsaved heartbeat is asked about before another agent is opened.
@@ -675,6 +676,34 @@ try {
     await save.click()
     await card.getByText('Saved.', { exact: true }).waitFor()
     assert.equal(heartbeat.state.saves.at(-1).expectedRevision, 7)
+  })
+
+  await scenario('a heartbeat saved while its view is left is no unsaved change afterwards, and a refused one shows why', async ({ page, heartbeat, own }) => {
+    const card = heartbeatCard(page), save = card.getByRole('button', { name: 'Save heartbeat', exact: true })
+    const on = card.getByRole('checkbox', { name: /^Run the heartbeat/ }), prompt = card.getByLabel('Heartbeat prompt')
+    const visibility = page.getByRole('button', { name: 'Toggle Agents visibility' })
+    // Switched off again with other edits left: the fields stay, so the reason is seen.
+    await on.check()
+    await card.getByLabel('Run every').fill('5')
+    await on.uncheck()
+    await save.click()
+    await card.getByRole('alert').filter({ hasText: 'Write what the agent should check.' }).waitFor()
+    await on.check()
+    await prompt.fill('Look at the build server.')
+    heartbeat.state.hold = own()
+    await save.click()
+    await card.getByText('Saving…').first().waitFor()
+    await visibility.click()
+    await card.waitFor({ state: 'detached' })
+    const saved = page.waitForResponse(response => response.request().method() === 'PUT')
+    heartbeat.state.hold.release()
+    await saved
+    heartbeat.state.hold = null
+    await visibility.click()
+    await card.getByText(/^Next beat /).waitFor()
+    assert.equal(await prompt.inputValue(), 'Look at the build server.')
+    assert.equal(await card.getByText('Unsaved changes').count(), 0)
+    assert.equal(await card.getByText('The heartbeat changed since you started editing.', { exact: false }).count(), 0)
   })
 
   await scenario('a beat is run and stopped by hand, and the last one is shown with its report', async ({ page, heartbeat, writes }) => {

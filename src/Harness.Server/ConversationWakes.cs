@@ -93,11 +93,14 @@ internal sealed class ConversationWakeStore(
                         WHEN 'goal' THEN wake.source_id
                     END
                     -- Sent when that run ended with work left (ConversationGoals.FinishTurnAsync); whatever runs next replaces it,
-                    -- and Clear context ends the ledger it is about.
+                    -- and Clear context ends the ledger it is about. A scheduled job's notice (CronDelivery) is no turn.
                     AND (wake.kind NOT IN ('ledger','goal') OR ((wake_scope.context_reset_at >= wake.created_at) IS NOT TRUE
                         AND NOT EXISTS (SELECT 1 FROM runs later
                             WHERE later.conversation_id=wake.conversation_id AND later.owner_user_id=wake.owner_user_id
-                              AND later.created_at > wake_origin.created_at)))
+                              AND later.created_at > wake_origin.created_at
+                              AND (later.request_id LIKE '
+        """ + CronDelivery.NoticeRequestPrefix + """
+        %') IS NOT TRUE)))
                     AND (wake.kind <> 'goal' OR
         """ + "\n" + ConversationGoals.EventStandsSql + """
                     )
@@ -136,7 +139,8 @@ internal sealed class ConversationWakeStore(
     // wait naming members holds them while any named member is outstanding (for: any: holds only the others' reports). A superseded wait's timeout never wakes (team_waits row gone). A Harness notice (team_notices) wakes
     // only when it is a reminder, and is held while its agent waits in team wait: what ends the wait delivers it too. A job that
     // a restart interrupted wakes nobody, unless its command had moved to the background while a call waited for it
-    // (ForegroundCommands): that agent was told that the result arrives by itself.
+    // (ForegroundCommands), as that agent was told that the result arrives by itself, or a goal is active, whose follow-up
+    // waited for the job (ConversationGoals.FinishTurnAsync).
     internal const string AutonomousWakeSql = "(" + UnsuppressedWakeSql + " AND " + """
         (NOT EXISTS (SELECT 1 FROM team_members wake_member
             WHERE wake_member.conversation_id=wake.conversation_id
@@ -195,7 +199,9 @@ internal sealed class ConversationWakeStore(
              AND NOT EXISTS (SELECT 1 FROM team_waits notice_wait WHERE notice_wait.conversation_id=wake.conversation_id))
          OR (wake.kind = 'exec_job' AND NOT EXISTS (
              SELECT 1 FROM exec_jobs wake_job WHERE wake_job.id=wake.source_id
-               AND wake_job.status = 'interrupted' AND NOT wake_job.moved))
+               AND wake_job.status = 'interrupted' AND NOT wake_job.moved
+               AND NOT EXISTS (SELECT 1 FROM conversation_goals waiting_goal
+                   WHERE waiting_goal.conversation_id=wake.conversation_id AND waiting_goal.status='active')))
          OR (wake.kind = 'runtime' AND EXISTS (
              SELECT 1 FROM runs wake_run WHERE wake_run.id=wake.source_id
                AND wake_run.status='failed'))))

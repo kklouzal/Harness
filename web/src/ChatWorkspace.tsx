@@ -2828,10 +2828,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       stableSubmitComposer({ conversationId, listing })
   }
 
-  async function runSlashCommand(conversationId: string, content: string, invocation: SlashCommandInvocation) {
+  /** True once the server accepted the command. */
+  async function runSlashCommand(conversationId: string, content: string, invocation: SlashCommandInvocation): Promise<boolean> {
     const explicitNavigationGeneration = explicitNavigationGenerationRef.current
     const label = `/${invocation.name}`
     let notice: CommandNotice | null = null
+    let accepted = false
     // After a switch to another conversation the problem waits with this one's command results.
     const reportProblem = (text: string) => {
       if (selectedConversationIdRef.current === conversationId) setChannelError('mutation', text, { conversationId })
@@ -2850,11 +2852,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         commandExecutionPath(conversationId),
         { ...jsonRequest(commandExecutionRequest(invocation, createRequestId(), resumeRuns[conversationId])), signal: controller.signal },
       )
+      accepted = true
       consumeDraft()
       let result: CommandResult
       try { result = decodeCommandResult(value) } catch {
         reportProblem(`${label} was accepted, but the server returned an invalid result. Reload Harness to see its effect; do not run it again.`)
-        return
+        return accepted
       }
       if (result.conversation?.id === conversationId) directory.put(result.conversation)
       if (result.command === 'mcp') setMcpRefreshKey(key => key + 1)
@@ -2867,7 +2870,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       }
       notice = commandResultNotice(conversationId, result, invocation)
     } catch (reason) {
-      if (reason instanceof AcknowledgedResponseError) consumeDraft()
+      if (reason instanceof AcknowledgedResponseError) {
+        accepted = true
+        consumeDraft()
+      }
       // Cancelled by the user: the draft stays for another try. A command the server had already finished keeps its effect.
       if (controller.signal.aborted) notice = { conversationId, tone: 'info', pending: false,
         text: `${label} was cancelled. If it had already finished on the server, its effect stays.` }
@@ -2878,6 +2884,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       commandSubmissionsRef.current.delete(conversationId)
       setCommandNotice(conversationId, (current) => current?.pending ? notice : current)
     }
+    return accepted
   }
 
   function compactConversation() {
@@ -3522,10 +3529,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
 
   const stableReloadConversation = useStableCallback(reloadConversation)
   // The goal's buttons send what /goal in the message box would; the draft there stays.
-  const runGoalCommand = useStableCallback((argument: string) => {
-    if (selectedConversationId && !commandSubmissionsRef.current.has(selectedConversationId))
-      void runSlashCommand(selectedConversationId, '', { name: 'goal', arguments: argument })
-  })
+  const runGoalCommand = useStableCallback(async (argument: string) => selectedConversationId !== null
+    && !commandSubmissionsRef.current.has(selectedConversationId)
+    && await runSlashCommand(selectedConversationId, '', { name: 'goal', arguments: argument }))
   const providerEdited = useStableCallback((providerId: string) => {
     if (selectedConversation?.providerId === providerId) setCatalogRevision(value => value + 1)
   })
@@ -3868,7 +3874,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
 
   const stopShownSubagent = useRef<(() => void) | null>(null)
   useEscapeStop(active, () => ({
-    editingMessage: Boolean(editedTurn || editedQueuedTurn),
+    // A subagent's view hides the message box, and with it the edit.
+    editingMessage: !shownSubagent && Boolean(editedTurn || editedQueuedTurn),
     subagent: shownSubagent ? stopShownSubagent.current ? 'running' : 'idle' : null,
     running: activeRun !== null,
   }), (action) => {

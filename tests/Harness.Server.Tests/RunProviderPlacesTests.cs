@@ -271,6 +271,32 @@ public sealed class RunProviderPlacesTests
         async Task<RunProviderPlaces.Place.Call> NextAsync(int index) => await waiting[index].WaitAsync(TimeSpan.FromSeconds(10), Token);
     }
 
+    // A request above the account's limit is refused each time. While others are served that looks like waiting for a turn,
+    // which must end all the same.
+    [Fact]
+    public async Task ARequestThatIsRefusedAgainAndAgainStopsWaitingForItsTurn()
+    {
+        var clock = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
+        var (places, _) = new Servers().Places(clock);
+        var provider = Provider(ProviderTypes.Vllm, VllmUrl);
+        var (large, small) = (places.Take(provider, subagent: false), places.Take(provider, subagent: false));
+        async Task<bool> RefusedAsync()
+        {
+            var call = await EnterAsync(large);
+            await RefuseAsync(call, retryAfter: null);
+            clock.Advance(ProviderTransientRetry.MaxBackoff);
+            await AcceptAsync(await EnterAsync(small));
+            return call.Contended;
+        }
+        Assert.False(await RefusedAsync());
+        for (var refusal = 0; refusal < RunProviderPlaces.MaximumContendedRefusals; refusal++) Assert.True(await RefusedAsync());
+        Assert.False(await RefusedAsync());
+        Assert.False(await RefusedAsync());
+        await AcceptAsync(await EnterAsync(large)); // An answer begins the count again.
+        Assert.False(await RefusedAsync());
+        Assert.True(await RefusedAsync());
+    }
+
     [Fact]
     public async Task OnePersonsRequestGoesBeforeATeamsAndAnOldLimitIsForgotten()
     {

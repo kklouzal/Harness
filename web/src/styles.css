@@ -2359,7 +2359,7 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .rail-error { display: grid; gap: var(--space-2); justify-items: start; margin: var(--space-2) var(--space-3); padding: var(--space-2) var(--space-3); border: 1px solid var(--color-danger-border); border-radius: var(--radius-control); color: var(--color-danger); background: var(--color-danger-bg); font-size: var(--text-xs); }
 .rail-error p { margin: 0; }
 
-/* Coding rail: projects as disclosure groups of branch rows. */
+/* Projects section: projects as disclosure groups of branch rows. */
 .project-group { margin: 0 0 var(--space-1); }
 .project-row { display: flex; align-items: center; gap: var(--space-1); margin: 0 0.375rem; padding-right: var(--space-1); border-radius: var(--radius-control); }
 .project-row:hover { background: var(--color-surface-hover); }

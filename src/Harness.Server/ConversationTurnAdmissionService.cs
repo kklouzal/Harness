@@ -102,7 +102,10 @@ internal sealed class ConversationTurnAdmissionService(
     private const string ActiveSql = "SELECT EXISTS (SELECT 1 FROM runs WHERE conversation_id = @conversation_id AND status IN ('queued', 'running'))";
     private const string CompactionSql = "SELECT EXISTS (SELECT 1 FROM conversation_compactions WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id AND status = 'pending')";
     // The rest of a long delivery (reports an earlier turn had no room for, the next part of one) lets the user go first.
-    private static readonly string DueWakeSql = $"SELECT EXISTS (SELECT 1 FROM conversation_wakes wake WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id AND delivered_at IS NULL AND wake_at <= clock_timestamp() AND offered_run_id IS NULL AND part_ends IS NULL AND {ConversationWakeStore.AutonomousWakeSql})";
+    private static string DueWake(string only) => $"SELECT EXISTS (SELECT 1 FROM conversation_wakes wake WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id AND delivered_at IS NULL AND wake_at <= clock_timestamp() AND offered_run_id IS NULL AND part_ends IS NULL AND {ConversationWakeStore.AutonomousWakeSql}{only})";
+    private static readonly string DueWakeSql = DueWake("");
+    // A /goal that comes between two turns of a goal: its turn replaces the follow-up that is due (UnsuppressedWakeSql).
+    private static readonly string DueBesideFollowUpSql = DueWake(" AND wake.kind NOT IN ('goal','ledger')");
 
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
@@ -467,7 +470,7 @@ internal sealed class ConversationTurnAdmissionService(
         // Due internal wakes have priority over user/channel queues, but remain
         // invisible to those queue surfaces. The shared conversation row lock
         // makes this check serialize with wake-run admission.
-        await using (var dueWake = new NpgsqlCommand(DueWakeSql, connection, transaction))
+        await using (var dueWake = new NpgsqlCommand(goal is null ? DueWakeSql : DueBesideFollowUpSql, connection, transaction))
         {
             dueWake.Parameters.AddWithValue("conversation_id", conversationId);
             dueWake.Parameters.AddWithValue("owner_user_id", ownerUserId);

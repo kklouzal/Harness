@@ -116,7 +116,7 @@ reload() {
 mkdir -p "$output_dir"
 digest=$(input_digest)
 if ! render; then
-  # Come up rejecting handshakes rather than not at all, and check once more: while a machine starts, nginx -t
+  # Come up rejecting handshakes rather than not at all, and check again: while a machine starts, nginx -t
   # often fails because cluster DNS does not know the upstream yet, with a good certificate.
   log "the configuration did not pass; rejecting TLS handshakes until the next check"
   digest=
@@ -136,9 +136,8 @@ fi
         log "loaded changed certificate inputs"
       fi
     else
-      # Keep serving; try again only when the inputs change once more.
-      digest=$current
-      log "changed certificate inputs failed nginx -t; the previous configuration keeps serving"
+      # The inputs need not be at fault (cluster DNS may be away), so they are tried again at every check.
+      log "changed certificate inputs failed nginx -t; the previous configuration keeps serving until the next check"
     fi
   done
 ) < /dev/null &

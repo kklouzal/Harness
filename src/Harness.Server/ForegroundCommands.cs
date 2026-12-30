@@ -66,6 +66,8 @@ internal sealed class ForegroundCommands(
         // Under the gate, and only the first of them can be set: a move, or the end the run takes its result from.
         internal Task<Move>? Move;
         internal bool Ended;
+        // A move the Pod did not answer: there the command may no longer belong to its run, whose end then does not wait for it.
+        internal ExecFileFence? Unanswered;
         internal TaskCompletionSource MoveBegan = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
@@ -73,7 +75,7 @@ internal sealed class ForegroundCommands(
     internal async Task<Outcome> ExecuteAsync(Command command, IExecRuntime runtime, CancellationToken runToken)
     {
         // A cold start spends neither the command's limit nor the time before it moves by itself.
-        _ = await runtime.ReadyAsync(runToken);
+        var environment = await runtime.ReadyAsync(runToken);
         var request = new ForegroundRequest(runToken, _time);
         var running = new Running(command, runtime, request, RequestAsync());
         _running[command.ExecutionId] = running;
@@ -94,8 +96,13 @@ internal sealed class ForegroundCommands(
                 }
                 if (moving is null)
                 {
-                    if (running.Execution.IsCompleted) return new(await running.Execution, null);
-                    continue; // A move that changed nothing has already ended again.
+                    if (!running.Execution.IsCompleted) continue; // A move that changed nothing has already ended again.
+                    try { return new(await running.Execution, null); }
+                    catch when (running.Unanswered is not null)
+                    {
+                        await SettleAsync(environment, running.Unanswered, command.ExecutionId);
+                        throw;
+                    }
                 }
                 var move = await moving;
                 if (move.State == MoveState.Moved) return new(null, move.Receipt);
@@ -220,8 +227,17 @@ internal sealed class ForegroundCommands(
             if (running.Runtime.FileExecutionFence is not { } fence || dispatch.Lease.Runtime.FileExecutionFence != fence)
                 return new(MoveState.Refused, "The command stays in the foreground: its execution environment is being replaced.");
             job = cancellations.Register(command.ExecutionId, host);
-            var answer = await MoveInRuntimeAsync(running.Runtime,
-                new(fence, command.ExecutionId, command.AgentId, claim.Id, claim.ConversationId, limitSeconds), host);
+            ExecFileMoveResult? answer;
+            try
+            {
+                answer = await MoveInRuntimeAsync(running.Runtime,
+                    new(fence, command.ExecutionId, command.AgentId, claim.Id, claim.ConversationId, limitSeconds), host);
+            }
+            catch
+            {
+                running.Unanswered = fence;
+                throw;
+            }
             if (answer is null) return new(MoveState.Refused, OldEnvironmentError);
             if (answer.Outcome == ExecFileMoveResult.NotRunning) return new(MoveState.Finished);
             if (answer.Outcome == ExecFileMoveResult.Refused)
@@ -248,24 +264,29 @@ internal sealed class ForegroundCommands(
         async Task<Move> EndAsync(string error)
         {
             cancellations.Cancel(command.ExecutionId);
-            using var deadline = new CancellationTokenSource(SettlementTimeout);
-            try
-            {
-                var proof = await dispatch.Lease!.Runtime.CancelFileExecutionAsync(dispatch.Fence!, command.ExecutionId, deadline.Token);
-                if (proof.SettlementConfirmed && proof.Fence == dispatch.Fence && proof.ExecutionId == command.ExecutionId)
-                {
-                    // Its request was cancelled above; nothing is left to learn from how it ended.
-                    await ((Task)running.Execution).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-                    return new(MoveState.Ended, error);
-                }
-            }
-            catch (Exception exception)
-            {
-                if (logger.IsEnabled(LogLevel.Warning))
-                    logger.LogWarning(exception, "The end of command {ToolExecutionId} could not be confirmed", command.ExecutionId);
-            }
-            return new(MoveState.Ended, error + " Harness could not confirm that its processes are gone.", Settled: false);
+            if (!await SettleAsync(dispatch.Lease!.Runtime, dispatch.Fence!, command.ExecutionId))
+                return new(MoveState.Ended, error + " Harness could not confirm that its processes are gone.", Settled: false);
+            // Its request was cancelled above; nothing is left to learn from how it ended.
+            await ((Task)running.Execution).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            return new(MoveState.Ended, error);
         }
+    }
+
+    /// <summary>Ends a command that no longer ends with its run. True once its processes are proved gone.</summary>
+    private async Task<bool> SettleAsync(IExecRuntime runtime, ExecFileFence fence, Guid executionId)
+    {
+        using var deadline = new CancellationTokenSource(SettlementTimeout);
+        try
+        {
+            var proof = await runtime.CancelFileExecutionAsync(fence, executionId, deadline.Token);
+            if (proof.SettlementConfirmed && proof.Fence == fence && proof.ExecutionId == executionId) return true;
+        }
+        catch (Exception exception)
+        {
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(exception, "The end of command {ToolExecutionId} could not be confirmed", executionId);
+        }
+        return false;
     }
 
     private async Task<string?> RefusalAsync(Guid ownerUserId, CancellationToken token)
@@ -278,7 +299,7 @@ internal sealed class ForegroundCommands(
     }
 
     // The answer can get lost after the move took place. Asking again changes nothing then and returns the same answer. Without
-    // one the command stays the run's, whose open request still ends it.
+    // one the command stays the run's, whose open request still ends it (Running.Unanswered).
     private static async Task<ExecFileMoveResult?> MoveInRuntimeAsync(IExecRuntime runtime, ExecFileMoveRequest move, CancellationToken token)
     {
         try { return await runtime.MoveToBackgroundAsync(move, token); }

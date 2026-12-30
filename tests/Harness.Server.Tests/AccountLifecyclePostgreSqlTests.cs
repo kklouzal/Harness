@@ -1595,6 +1595,11 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
         using var fresh = await rig.LoggedInAsync(bobName);
         using var me = await fresh.SendAsync(HttpMethod.Get, "/api/me");
         Assert.Equal(HttpStatusCode.OK, me.StatusCode);
+
+        // A backup from before heartbeats (schema 62) knows no kind of scheduled job, and is fenced by this script as well.
+        await rig.ExecAsync("ALTER TABLE cron_jobs DROP COLUMN kind CASCADE");
+        await rig.ExecAsync(fence);
+        Assert.Equal(epochBefore + 3, await rig.ScalarAsync<long>("SELECT restore_epoch FROM harness_instance"));
     }
 
     private static string? ChannelRoutingProvenance(ChannelRoute route, DateTime? occurredAt) =>

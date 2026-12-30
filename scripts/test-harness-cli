@@ -300,6 +300,9 @@ asking_harness_over_https() {
   attempt cmd_doctor --fix
   expect "a server that does not answer the proxy is not the proxy's fault" refute called 'rollout restart'
   expect "it names the server's log" said 'see: sudo harness logs server'
+  curl() { echo 'curl: (28) Operation timed out' >&2; return 28; }
+  attempt cmd_doctor --fix
+  expect "nor is one that answers too late" refute called 'rollout restart'
 }
 
 repairing_right_after_a_boot() {
@@ -360,6 +363,12 @@ checking_that_accounts_can_run_commands() {
   probe_says=''
   attempt cmd_doctor
   expect "so is a server that does not answer" said 'coding and commands do not work: the server did not answer'
+  : >"$HARNESS_LIB/calls"
+  cat() { [[ $* != */random/uuid ]] || return 1; command cat "$@"; }
+  rm() { printf 'rm %s\n' "$*" >>"$HARNESS_LIB/calls"; }
+  attempt cmd_doctor
+  expect "without an account ID of its own the check removes nothing" refute called 'rm '
+  expect "and asks for nothing" refute called 'server --check-execution'
 }
 
 test_case 'restoring the oldest backup keeps it' restoring_the_oldest_backup

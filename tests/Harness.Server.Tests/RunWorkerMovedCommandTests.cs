@@ -416,6 +416,28 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal(2, (await File.ReadAllLinesAsync(rig.PathOf("pid"))).Length);
         }
 
+        // Both answers were lost: for the Pod the command is a background job, for the server it is still the run's. A Stop
+        // ends it, and the run's own end, which looks only at the run's commands, comes after that.
+        [PostgreSqlFact]
+        public async Task AStopAfterAMoveWithoutAnAnswerWaitsForTheCommandsEnd()
+        {
+            await using var rig = await MoveRig.StartAsync();
+            using var run = new CancellationTokenSource();
+            var (id, outcome) = await rig.RunAsync("trap '' TERM; " + MovedCommand, run: run.Token);
+            await rig.StartedAsync();
+            rig.Runtime.AfterMove = _ => throw new HttpRequestException("The connection broke.");
+
+            var move = await rig.MoveAsync(id);
+            Assert.Equal((ForegroundCommands.MoveState.Refused, 2), (move.State, rig.Runtime.Moves));
+            Assert.False(outcome.IsCompleted);
+            await run.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => outcome.WaitAsync(MoveDeadline));
+
+            Assert.Equal(0, rig.Runtime.Files.State().Occupied);
+            Assert.False(rig.ProcessLives());
+            Assert.Equal((0L, 0L), (await rig.JobsAsync(), await rig.NoticesAsync()));
+        }
+
         [PostgreSqlFact]
         public async Task AMoveThatCannotBeSavedEndsTheCommandInsteadOfLosingIt()
         {

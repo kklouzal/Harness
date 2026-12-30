@@ -35,6 +35,8 @@ internal sealed class RunProviderPlaces : IProviderOutageListener
     internal static readonly TimeSpan MaximumNativeLimitDelay = TimeSpan.FromMinutes(15);
     // How long an allowance stays at the most requests a rate limit let through before it grows past them again.
     internal static readonly TimeSpan CeilingLifetime = TimeSpan.FromSeconds(60);
+    // How many refusals in a row of one run's request count as waiting for its turn (Call.Contended).
+    internal const int MaximumContendedRefusals = 10;
     // A server without requests forgets its rate limit after this long.
     internal static readonly TimeSpan LimitLifetime = TimeSpan.FromMinutes(10);
 
@@ -334,6 +336,7 @@ internal sealed class RunProviderPlaces : IProviderOutageListener
         private readonly ProviderConfig _provider;
         private readonly bool _subagent;
         private long? _successesAtRefusal;
+        private int _contendedRefusals;
         private int _released;
 
         internal Place(RunProviderPlaces places, string key, object server, ProviderConfig provider, bool subagent)
@@ -420,7 +423,10 @@ internal sealed class RunProviderPlaces : IProviderOutageListener
         {
             private bool _ended;
 
-            /// <summary>The refused request met a server that is busy, not down: it served another since this run's last refusal.</summary>
+            /// <summary>
+            /// The refused request met a server that is busy, not down: it served another since this run's last refusal. Only so
+            /// often in a row: a request too large for the account's limit is refused each time, however many others are served.
+            /// </summary>
             internal bool Contended { get; private set; }
 
             /// <summary>Awaits the request and records what it says about the server's rate; <paramref name="call"/> is null without places.</summary>
@@ -447,6 +453,7 @@ internal sealed class RunProviderPlaces : IProviderOutageListener
                 lock (place._places._gate)
                 {
                     place._successesAtRefusal = null;
+                    place._contendedRefusals = 0;
                     place._places.AcceptLocked(place._server, place._provider, epoch);
                 }
             }
@@ -455,7 +462,8 @@ internal sealed class RunProviderPlaces : IProviderOutageListener
             {
                 lock (place._places._gate)
                 {
-                    Contended = place._successesAtRefusal is { } successes && place._server.Successes != successes;
+                    Contended = place._successesAtRefusal is { } successes && place._server.Successes != successes
+                        && ++place._contendedRefusals <= MaximumContendedRefusals;
                     place._successesAtRefusal = place._server.Successes;
                     place._places.LimitLocked(place._server, place._provider, epoch, retryAfter);
                 }

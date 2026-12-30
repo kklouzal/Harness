@@ -502,7 +502,8 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
                 <textarea id="edit-agent-prompt" aria-invalid={editSystemPromptTooLarge} aria-describedby={editSystemPromptTooLarge ? 'edit-agent-prompt-error' : undefined} placeholder="Describe the agent’s role, priorities, tone, and boundaries…" value={editSystemPrompt} onChange={(e) => { editDraftGenerationRef.current += 1; setEditSystemPrompt(e.target.value); setAgentEditStatus(null) }} />
                 {editSystemPromptTooLarge && <small id="edit-agent-prompt-error" role="alert">System prompt exceeds {systemPromptLimitKiB} KiB of UTF-8 text; shorten it to save.</small>}
               </section>
-              <AgentHeartbeat agentId={editingAgent.id} edits={heartbeatEdits} key={`heartbeat-${editingAgent.id}`} onEdits={changeHeartbeat} providerPlugins={providerPlugins} providers={providers} />
+              <AgentHeartbeat agentId={editingAgent.id} edits={heartbeatEdits} key={`heartbeat-${editingAgent.id}`} onEdits={changeHeartbeat}
+                onSaved={(saved) => { if (heartbeatEditsRef.current === saved) changeHeartbeat(null) }} providerPlugins={providerPlugins} providers={providers} />
               <AgentInstructionFiles agentId={editingAgent.id} key={`instructions-${editingAgent.id}`} />
               <section className={`${workspaceClasses.surface} agent-limits-surface`} aria-labelledby="agent-limits-title">
                 <WorkspaceSurfaceHeader description="Limit how many times Harness can call llama.cpp, vLLM or TensorFold in a new run. The final call asks for a summary and next steps. Harness skips any tools in that reply." title="Run limits" titleId="agent-limits-title" />
