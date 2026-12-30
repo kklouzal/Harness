@@ -654,9 +654,10 @@ internal sealed class SkillStore
                 'file','files','report','output','input','result','results','step','steps','check','ensure','properly')
               ORDER BY term LIMIT 32
             ), query AS (SELECT string_agg(token::text,' | ')::tsquery AS tokens FROM terms), ranked AS (
-              SELECT s.id,r.revision,r.search_vector || COALESCE(al.vector,''::tsvector) AS search_vector,r.document,
+              -- The hash is the body's. Neither the body nor the document is read here: up to 64 KiB each, for every match.
+              SELECT s.id,r.revision,r.search_vector || COALESCE(al.vector,''::tsvector) AS search_vector,
                 ts_rank_cd(r.search_vector || COALESCE(al.vector,''::tsvector),q.tokens) AS rank,
-                row_number() OVER (PARTITION BY CASE WHEN @learning THEN s.id END,r.content_hash,r.body
+                row_number() OVER (PARTITION BY CASE WHEN @learning THEN s.id END,r.content_hash
                     ORDER BY s.id) AS body_order
               FROM skills s JOIN skill_revisions r ON r.skill_id=s.id
                 AND r.body IS NOT NULL AND r.revision=COALESCE(s.active_revision,(SELECT max(revision) FROM skill_revisions WHERE skill_id=s.id AND body IS NOT NULL))
@@ -675,13 +676,14 @@ internal sealed class SkillStore
               -- Legacy per-agent libraries can contain identical current bodies.
               -- Keep their identities/proofs intact, but let each body occupy one
               -- retrieval slot. Learning still sees separate comparison records.
-              SELECT id,revision,search_vector,document,rank FROM ranked WHERE body_order=1
-              ORDER BY rank DESC,id LIMIT 32
+              SELECT id,revision,search_vector,rank,(SELECT document->>'title' FROM skill_revisions
+                  WHERE skill_id=ranked.id AND revision=ranked.revision) AS title
+              FROM ranked WHERE body_order=1 ORDER BY rank DESC,id LIMIT 32
             ), matched AS (
               SELECT c.id,c.revision,c.rank,overlap.matches,overlap.title_matches
               FROM candidates c CROSS JOIN LATERAL (
                 SELECT count(*) AS matches,
-                  count(*) FILTER(WHERE char_length(t.term)>=2 AND to_tsvector('simple',c.document->>'title') @@ t.token) AS title_matches
+                  count(*) FILTER(WHERE char_length(t.term)>=2 AND to_tsvector('simple',c.title) @@ t.token) AS title_matches
                 FROM terms t WHERE c.search_vector @@ t.token
               ) overlap
               WHERE overlap.matches>=2 OR overlap.title_matches>=1
@@ -699,16 +701,16 @@ internal sealed class SkillStore
 
     /// <summary>
     /// The skills automatic selection weighs (docs/skills.md "Selection and placement"): every active, unexpired
-    /// skill of the owner's while the mode is Active, at its current revision, with its learned aliases, stored
-    /// procedure signature (null until the maintenance pass derives it) and whether it was learned. Empty in any other
-    /// mode. One identity per identical body, as retrieval keeps.
+    /// skill of the owner's while the mode is Active, at its current revision, with its stored procedure signature (null
+    /// until the maintenance pass derives it) and whether it was learned. Empty in any other mode. One identity per
+    /// identical body (the content hash is the body's), as retrieval keeps. Without the texts, which can be 64 KiB each:
+    /// the few skills that a run's calls select are read by GetRevisionAsync.
     /// </summary>
     internal async Task<IReadOnlyList<SkillCandidate>> SelectionCatalogAsync(Guid owner, Guid agent, CancellationToken cancellationToken = default)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
         await using var command = new NpgsqlCommand("""
-            SELECT DISTINCT ON (r.content_hash,r.body) r.skill_id,r.revision,r.content_hash,r.document::text,r.body,r.validation,s.status,s.retirement_reason,
-                (SELECT array_agg(a.term ORDER BY a.added_at,a.term) FROM skill_aliases a WHERE a.skill_id=s.id),
+            SELECT DISTINCT ON (r.content_hash) r.skill_id,r.revision,
                 (SELECT g.signature::text FROM skill_signatures g WHERE g.skill_id=r.skill_id AND g.revision=r.revision AND g.version=@version),
                 s.origin='learned'
             FROM skills s JOIN skill_revisions r ON r.skill_id=s.id AND r.revision=s.active_revision AND r.body IS NOT NULL
@@ -716,21 +718,15 @@ internal sealed class SkillStore
               AND EXISTS(SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner)
               AND (s.origin='user' OR GREATEST(s.last_used_at,s.activated_at)>=clock_timestamp()-interval '120 days')
               AND EXISTS(SELECT 1 FROM user_skill_settings WHERE owner_user_id=@owner AND mode='active')
-            ORDER BY r.content_hash,r.body,s.id LIMIT 500;
+            ORDER BY r.content_hash,s.id LIMIT 500;
             """, ownerDb.Connection);
         Scope(command, owner, agent);
         command.Parameters.AddWithValue("version", SkillProcedure.Version);
         var result = new List<SkillCandidate>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
-        {
-            var skill = new StoredSkill(reader.GetGuid(0), reader.GetInt32(1), reader.GetString(2),
-                JsonSerializer.Deserialize<SkillDocument>(reader.GetString(3), SkillContract.Json) ?? throw new InvalidOperationException("Invalid stored skill."),
-                reader.GetString(4), reader.GetString(5))
-            { Status = reader.GetString(6), RetirementReason = reader.IsDBNull(7) ? null : reader.GetString(7) };
-            result.Add(new(skill, reader.IsDBNull(8) ? [] : reader.GetFieldValue<string[]>(8),
-                reader.IsDBNull(9) ? null : SkillOutcomeStore.Deserialize(reader.GetString(9)), reader.GetBoolean(10)));
-        }
+            result.Add(new(reader.GetGuid(0), reader.GetInt32(1),
+                reader.IsDBNull(2) ? null : SkillOutcomeStore.Deserialize(reader.GetString(2)), reader.GetBoolean(3)));
         return result;
     }
 
