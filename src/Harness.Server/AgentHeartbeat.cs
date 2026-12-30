@@ -391,8 +391,8 @@ internal sealed class HeartbeatStore(IConfiguration configuration, CronJobStore 
 
 /// <summary>
 /// Whether a due heartbeat may take its provider now (docs/execution.md#agent-heartbeat). It never takes a place someone is
-/// waiting for: the provider must be up and have a place that is free for any run, and a TensorFold server must not report load
-/// (<see cref="BackgroundProviderLoadGate"/>, which lets one beat through after ten minutes). The scheduler checks the owner's
+/// waiting for: the provider must be up and have a place that is free for any run, and a TensorFold or llama.cpp server must not
+/// be busy (<see cref="BackgroundProviderLoadGate"/>, which lets one beat through after ten minutes). The scheduler checks the owner's
 /// queue itself, holds the beat otherwise, and asks again. Asked before the scheduler takes any lock, since it can call the server.
 /// </summary>
 internal sealed class HeartbeatAdmission(IConfiguration configuration, IProviderRegistryReader providers, RunProviderPlaces places,

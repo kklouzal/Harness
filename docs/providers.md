@@ -477,7 +477,8 @@ one-slot server, one long coding task would keep every other conversation waitin
 - llama.cpp serves the requests that wait for a slot in the order they came. So a subagent's
   request waits in Harness while the runs' requests fill the slots (with exactly two slots, while
   another subagent uses [theirs](#prompt-caching-and-accounting)), and a person's request is the
-  next one served. Waiting there does not use up the request timeout.
+  next one served. Waiting there does not use up the request timeout. Background jobs start by the
+  same rule, and their requests fill slots too ([Background admission](#background-admission)).
 - While TensorFold holds a request for memory, its lanes do not count: runs start as on a provider
   that does not report a number.
 - `RunWorker:MaxConcurrency` (default 64) bounds the whole installation. Its last places (an eighth,
@@ -538,8 +539,11 @@ or a request held for memory (so a server with every lane running is busy too). 
 not separate foreground from background requests, so every request counts, including Harness's
 own background work and other clients'. A provider of any type counts as busy while its runs take
 turns within a [rate limit](#rate-limits), or have as many requests in progress as its Requests at
-once states. A server without statistics, an unusable reading, or a reading without load fields
-admits the work.
+once states. A llama.cpp server counts as busy while a subagent's request would wait for a slot
+([Runs at once](#runs-at-once)), or one does; a background job's own request holds its slot against
+subagents and other jobs until it is answered. Only what is listed above is checked: the further
+requests of one stage, batch or quantum go when it makes them. A server without statistics, an
+unusable reading, or a reading without load fields or slots admits the work.
 
 A busy reading defers the job without consuming an attempt or recording an error: skill
 learning and memory curation return the job or batch to pending for 30 seconds, and a maintenance

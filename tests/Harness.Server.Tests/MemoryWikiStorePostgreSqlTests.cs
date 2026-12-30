@@ -1250,8 +1250,8 @@ public sealed partial class MemoryWikiStorePostgreSqlTests
         var provider = new ProviderConfig(
             Guid.NewGuid(), ownerId, "Curator", providerType,
             new Uri("http://provider.invalid/"), "test-model", TimeSpan.FromSeconds(5), true, 0,
-            ConfigurationJson: providerType == ProviderTypes.TensorFold
-                ? ThinkingTestConfiguration.Boolean : ThinkingTestConfiguration.QualifiedVllm());
+            ConfigurationJson: providerType == ProviderTypes.Vllm
+                ? ThinkingTestConfiguration.QualifiedVllm() : ThinkingTestConfiguration.Boolean);
         // Without the fixture, the supplied handler also owns metadata/tokenize.
         var factory = new HttpClientFactory(fixtureAnswersMeasurement
             ? new CuratorAdmissionHandler { InnerHandler = handler, MaxAdmittedRequests = maxAdmittedRequests }
@@ -1525,6 +1525,67 @@ public sealed partial class MemoryWikiStorePostgreSqlTests
             Assert.Equal(1L, reader.GetInt64(1));
             Assert.Equal(2L, reader.GetInt64(2));
             Assert.Equal(["/v1/stats"], stats.Paths);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    // The same on a llama.cpp server whose only slot a person's request holds. The admitted batch's own request then holds the
+    // slot against other jobs until it is answered.
+    [PostgreSqlFact]
+    public async Task AFullLlamaCppServerDefersACuratorBatchWithoutAnAttempt()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var token = TestContext.Current.CancellationToken;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"memory-worker-slots-{Guid.NewGuid():N}", "Memory Worker Slots"));
+        var agent = Guid.NewGuid();
+        try
+        {
+            await InsertAgent(connectionString, owner.Id, agent, "slots");
+            var store = new MemoryWikiStore(connectionString);
+            var queue = new MemoryEditQueue(connectionString);
+            var candidate = await queue.EnqueueAsync(owner.Id, agent, MemoryEditAction.Remember, "A durable fact.");
+            var clock = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
+            var (places, _) = new RunProviderPlacesTests.Servers { Slots = 1 }.Places(clock);
+            var gate = RunProviderPlacesTests.Gate(clock, null, places);
+            var provider = TensorFoldContextServiceTests.Provider("http://provider.invalid/") with { Type = ProviderTypes.LlamaCpp };
+            var others = new List<bool>();
+            var worker = CreateWorker(queue, store, owner.Id, new DelegateHandler(async (request, cancellationToken) =>
+            {
+                switch (request.RequestUri!.AbsolutePath)
+                {
+                    case "/props": return JsonResponse("""{"default_generation_settings":{"n_ctx":32768},"chat_template_caps":{"supports_tools":true,"supports_tool_calls":true,"supports_system_role":true}}""");
+                    case "/v1/models": return JsonResponse("""{"data":[{"id":"test-model","n_ctx":32768}],"models":[{"name":"test-model","capabilities":["completion"]}]}""");
+                    case "/apply-template": return JsonResponse("""{"prompt":"rendered"}""");
+                    case "/tokenize": return JsonResponse("""{"tokens":[1]}""");
+                }
+                others.Add(await gate.TryAdmitAsync(provider, BackgroundProviderWorkload.SkillLearning, cancellationToken));
+                using var json = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+                using var source = JsonDocument.Parse(json.RootElement.GetProperty("messages")[1].GetProperty("content").GetString()!);
+                return CuratorResponse(new { operations = Array.Empty<object>(), suppressMemoryIds = Array.Empty<string>() }, source.RootElement);
+            }), fixtureAnswersMeasurement: false, providerType: ProviderTypes.LlamaCpp, loadGate: gate);
+
+            using var person = places.Take(provider, subagent: false);
+            using (await person.EnterAsync(token)) Assert.Equal(0, await worker.ProcessAvailableAsync(token));
+            Assert.Empty(others);
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync(token);
+                await using var command = new NpgsqlCommand("""
+                    SELECT status='pending' AND attempts=0 AND unavailable_attempts=0 AND last_error IS NULL AND lease_id IS NULL
+                    FROM memory_write_candidates WHERE id=@id;
+                    """, connection);
+                command.Parameters.AddWithValue("id", candidate.Id);
+                Assert.Equal(true, await command.ExecuteScalarAsync(token));
+            }
+
+            await MakeAvailable(connectionString, [candidate.Id]);
+            Assert.Equal(1, await worker.ProcessAvailableAsync(token));
+            Assert.Equal([false], others);
+            Assert.True(await gate.TryAdmitAsync(provider, BackgroundProviderWorkload.SkillLearning, token));
         }
         finally
         {
