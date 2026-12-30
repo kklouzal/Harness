@@ -141,11 +141,11 @@ internal static class ConversationListEndpoints
           AND NOT EXISTS (SELECT 1 FROM cron_jobs job WHERE job.conversation_id=c.id)
           AND NOT EXISTS (SELECT 1 FROM team_members member WHERE member.conversation_id=c.id)
           {before switch
-          {
-              null => "",
-              { LastActivityAt: null } => "AND activity.last_activity_at IS NULL AND c.id < @id",
-              _ => "AND (activity.last_activity_at IS NULL OR (activity.last_activity_at, c.id) < (@at, @id))"
-          }}
+    {
+        null => "",
+        { LastActivityAt: null } => "AND activity.last_activity_at IS NULL AND c.id < @id",
+        _ => "AND (activity.last_activity_at IS NULL OR (activity.last_activity_at, c.id) < (@at, @id))"
+    }}
         ORDER BY activity.last_activity_at DESC NULLS LAST, c.id DESC
         LIMIT @limit
         """);

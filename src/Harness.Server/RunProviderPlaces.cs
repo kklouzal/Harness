@@ -486,7 +486,7 @@ internal sealed class RunProviderPlaces : IProviderOutageListener
     private static ProviderTransientRetry.Failure? RateLimitOf(Exception exception) => NativeRateLimitException.Find(exception) is { } native
         ? new(ProviderTransientRetry.FailureKind.RateLimited, null, native.RetryAfter)
         : ProviderTransientRetry.Classify(exception, providerDeadlineExpired: false) is
-            { Kind: ProviderTransientRetry.FailureKind.RateLimited } limited ? limited : null;
+        { Kind: ProviderTransientRetry.FailureKind.RateLimited } limited ? limited : null;
 }
 
 /// <summary>

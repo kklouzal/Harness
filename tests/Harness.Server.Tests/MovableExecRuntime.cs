@@ -32,8 +32,12 @@ internal sealed class MovableExecRuntime(Func<ExecRootDescriptor, string> workin
         catch (OperationCanceledException) when (request.OwnerStopped is { } stopped) { throw new OperationCanceledException(stopped); }
         return result! with
         {
-            Status = receipt.Status, ExitCode = receipt.ExitCode, Error = receipt.Error,
-            ProcessSettlementConfirmed = receipt.ProcessSettlementConfirmed, Fence = receipt.Fence, ExecutionId = receipt.ExecutionId
+            Status = receipt.Status,
+            ExitCode = receipt.ExitCode,
+            Error = receipt.Error,
+            ProcessSettlementConfirmed = receipt.ProcessSettlementConfirmed,
+            Fence = receipt.Fence,
+            ExecutionId = receipt.ExecutionId
         };
 
         async Task<(ExecFileResult, ExecTool.ExecResult?)> HostAsync()
