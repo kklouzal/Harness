@@ -5,6 +5,7 @@ mod common;
 
 use common::{DEVICE, FakeHarness, INSTANCE, now, secret};
 use harness_companion::registration::append_trailer;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -268,7 +269,7 @@ async fn a02_the_generic_installer_takes_a_registration_file() {
     let harness = FakeHarness::start().await;
     let env = Env::new();
     let generic = env.root.join("downloads/generic");
-    std::fs::copy(BIN, &generic).unwrap();
+    write_program(&generic, &std::fs::read(BIN).unwrap());
 
     // Without a file and with nobody to ask, it says what it needs.
     let output = env.command(&generic).args(["setup", "--no-launch", "--no-trust-prompt"]).output().unwrap();
@@ -301,7 +302,7 @@ async fn a07_a_repair_from_a_file_proves_its_origin_and_takes_no_unconfirmed_roo
     std::fs::write(env.install_root().join("state/config.json"), serde_json::to_vec(&bound).unwrap()).unwrap();
     let before = env.config();
     let generic = env.root.join("downloads/generic");
-    std::fs::copy(BIN, &generic).unwrap();
+    write_program(&generic, &std::fs::read(BIN).unwrap());
     // The platform store: this Harness's root, and the stranger's standing in for a public CA.
     let platform_roots = env.root.join("platform-roots.pem");
     std::fs::write(&platform_roots, harness.root_ca().cert.pem() + &stranger.root_ca().cert.pem()).unwrap();
