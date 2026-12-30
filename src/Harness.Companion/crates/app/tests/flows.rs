@@ -1082,8 +1082,9 @@ async fn a77_stop_agent_ends_work_refuses_new_work_survives_restart_and_only_res
     assert_eq!(session.call_err("file.stat", serde_json::json!({ "path": "/" }), None).await.error.unwrap().code, codes::DEVICE_STOPPED_BY_USER);
     let finished = job_finished(&mut session, &job).await;
     assert_eq!(finished["state"], "cancelled");
+    // On a thread of its own, so not always before the job.
+    wait_for("held input released", || fake.0.lock().unwrap().events.contains(&InputEvent::Key("SHIFT".into(), false))).await;
     assert!(started.elapsed() < Duration::from_secs(5));
-    assert!(fake.0.lock().unwrap().events.contains(&InputEvent::Key("SHIFT".into(), false)), "held input released");
     assert_eq!(app.tray_state(), harness_companion_ui::TrayState::Stopped);
     assert!(app.connection() == Connection::Connected, "stays connected");
 

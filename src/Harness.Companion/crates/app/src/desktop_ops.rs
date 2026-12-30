@@ -993,15 +993,18 @@ impl DesktopManager {
             if let Some(recording) = &recording {
                 inner.concluding.push(Concluding { id: recording.id.clone(), stopping: true });
             }
-            if let (Some(_), Some(backend)) = (&owner, &self.backend) {
+            if owner.is_some() {
                 inner.glow.uses.clear();
-                inner.glow.show(backend, false);
             }
             (owner, recording)
         };
         let Some(owner) = owner else { return };
         owner.cancel.cancel();
         release_held(&owner.input, owner.held.keys());
+        // After the release, which must wait for nothing. Another owner can have lit a display again by now.
+        if let Some(backend) = &self.backend {
+            self.inner.lock().expect("desktop lock").glow.show(backend, false);
+        }
         if let Some(recording) = recording {
             self.finish_recording(recording, Duration::from_secs(CANCEL_GRACE_SECONDS as u64));
         }
