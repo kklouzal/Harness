@@ -291,9 +291,9 @@ public sealed class McpMultiUserPostgreSqlTests
                 'Private question', 'https://example.invalid/consent', clock_timestamp() - interval '1 minute');
             INSERT INTO companion_devices (id, owner_user_id, state, hostname, platform, public_key_spki, spki_sha256, registered_at)
             VALUES (@device, @owner, 'active', 'dev-01', 'linux', '\x00', decode(repeat('00', 32), 'hex'), clock_timestamp());
-            INSERT INTO device_action_confirmations (id, owner_user_id, conversation_id, run_id, tool_execution_id, device_id,
+            INSERT INTO device_action_confirmations (id, owner_user_id, conversation_id, run_conversation_id, run_id, tool_execution_id, device_id,
                 node, tool_name, summary, findings, once_only, expires_at)
-            VALUES (@confirmation, @owner, @conversation, @run, gen_random_uuid(), @device, 'dev-01', 'exec',
+            VALUES (@confirmation, @owner, @conversation, @conversation, @run, gen_random_uuid(), @device, 'dev-01', 'exec',
                 'Private operation', '[]', false, clock_timestamp() - interval '1 minute');
             """, ("run", run), ("owner", owner.Id), ("conversation", conversation.Id), ("server", Guid.NewGuid()),
             ("device", Guid.NewGuid()), ("elicitation", elicitation), ("confirmation", confirmation));

@@ -9,6 +9,7 @@ public static class SchemaSixtyThreeRestore
             IF (SELECT version FROM harness_schema_version) <> 64 THEN RETURN; END IF;
 
         """
+        + DeviceTeamSchemaRollback.Steps
         + """
 
             UPDATE harness_schema_version SET version=63;

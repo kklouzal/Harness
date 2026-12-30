@@ -358,6 +358,7 @@ internal static class CompanionSchema
             selected uuid;
             selected_scope text;
             restricted boolean;
+            in_project boolean;
         BEGIN
             SELECT parent.default_node_id, parent.node_scope INTO selected, selected_scope
             FROM subagent_tasks task JOIN runs parent ON parent.id = task.parent_run_id
@@ -369,12 +370,9 @@ internal static class CompanionSchema
                 RETURN NEXT;
                 RETURN;
             END IF;
-            IF EXISTS (SELECT 1 FROM coding_conversations coding WHERE coding.conversation_id = p_conversation) THEN
-                node_id := NULL;
-                scope := 'any_device';
-                RETURN NEXT;
-                RETURN;
-            END IF;
+            -- A coding conversation takes its device from the same place as a chat; its scope keeps a command that names no
+            -- node in the worktree on Harness (NodeScopes.Project).
+            in_project := EXISTS (SELECT 1 FROM coding_conversations coding WHERE coding.conversation_id = p_conversation);
             SELECT b.node_id, b.node_restricted INTO selected, restricted FROM channel_bindings b
             WHERE b.conversation_id = p_conversation AND b.owner_user_id = p_owner;
             IF NOT FOUND THEN
@@ -384,7 +382,8 @@ internal static class CompanionSchema
             END IF;
             IF FOUND THEN
                 node_id := selected;
-                scope := CASE WHEN restricted THEN 'fixed' ELSE 'any_device' END;
+                scope := CASE WHEN in_project THEN CASE WHEN restricted THEN 'project_fixed' ELSE 'project' END
+                    WHEN restricted THEN 'fixed' ELSE 'any_device' END;
                 RETURN NEXT;
                 RETURN;
             END IF;
@@ -399,9 +398,43 @@ internal static class CompanionSchema
             SELECT c.default_node_id INTO selected FROM conversations c
             WHERE c.id = p_conversation AND c.owner_user_id = p_owner;
             node_id := selected;
-            scope := 'any_device';
+            scope := CASE WHEN in_project THEN 'project' ELSE 'any_device' END;
             RETURN NEXT;
         END
         $body$;
+        """;
+
+    /// <summary>
+    /// Schema 64. A subagent's device confirmation is asked in the conversation of the main agent it works for:
+    /// conversation_id is where it is asked and its grant counts, run_conversation_id the conversation of the run that asks.
+    /// And a channel binding's node settings count in its coding conversations too. Before, those could use any device
+    /// whatever the binding said, and its form did not show the setting, so the existing bindings of a project keep that:
+    /// they are no longer restricted. Once, at the upgrade: later the owner's choice stands.
+    /// </summary>
+    internal const string TeamAndProjectDevicesSql = """
+        ALTER TABLE device_action_confirmations ADD COLUMN IF NOT EXISTS run_conversation_id uuid;
+        DO $team_confirmations$
+        DECLARE
+            run_key name;
+        BEGIN
+            IF EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'device_action_confirmations'::regclass
+                AND conname = 'device_action_confirmations_run_fkey') THEN RETURN; END IF;
+            UPDATE device_action_confirmations SET run_conversation_id = conversation_id;
+            SELECT conname INTO STRICT run_key FROM pg_constraint
+            WHERE conrelid = 'device_action_confirmations'::regclass AND contype = 'f' AND confrelid = 'runs'::regclass;
+            EXECUTE format('ALTER TABLE device_action_confirmations DROP CONSTRAINT %I', run_key);
+            ALTER TABLE device_action_confirmations
+                ALTER COLUMN run_conversation_id SET NOT NULL,
+                ADD CONSTRAINT device_action_confirmations_run_fkey FOREIGN KEY (run_id, owner_user_id, run_conversation_id)
+                    REFERENCES runs (id, owner_user_id, conversation_id) ON DELETE CASCADE,
+                ADD CONSTRAINT device_action_confirmations_conversation_fkey FOREIGN KEY (conversation_id, owner_user_id)
+                    REFERENCES conversations (id, owner_user_id) ON DELETE CASCADE;
+        END $team_confirmations$;
+        CREATE INDEX IF NOT EXISTS device_action_confirmations_conversation_idx ON device_action_confirmations (conversation_id);
+        DO $project_binding_nodes$ BEGIN
+            IF to_regclass(format('%I.harness_schema_version', current_schema())) IS NULL THEN RETURN; END IF;
+            IF (SELECT version FROM harness_schema_version) >= 64 THEN RETURN; END IF;
+            UPDATE channel_bindings SET node_restricted = FALSE WHERE project_id IS NOT NULL AND node_restricted;
+        END $project_binding_nodes$;
         """;
 }
