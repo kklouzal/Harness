@@ -4,7 +4,8 @@ internal enum BackgroundProviderWorkload
     MemoryCuration,
     MemoryMaintenance,
     ActiveMemoryCalibration,
-    FeedbackCuration
+    FeedbackCuration,
+    Heartbeat
 }
 
 // Decides whether discretionary background work may dispatch to its provider now.

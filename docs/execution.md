@@ -519,6 +519,21 @@ above. No final mining pass runs synchronously just to save possible knowledge.
 Previously published generalized skills keep their own retention clock; unpublished
 work can lose unavailable evidence.
 
+### Agent heartbeat
+
+An agent can check on something by itself at an interval: its **heartbeat**, set up in **Agents**, below the system prompt. It is the agent's one cron job of kind `heartbeat` (schema 63), off until its owner turns it on, scheduled, run, stopped and kept as cron jobs are, with these differences ([`AgentHeartbeat.cs`](../src/Harness.Server/AgentHeartbeat.cs)).
+
+- **Definition.** The heartbeat prompt (at most 20,000 characters), an interval from 5 minutes to 7 days, optional active hours and days, provider, model and thinking, and where reports go: Run history only, one of the agent's own web conversations, or one of its text channels. It is saved through its own [route](api.md#schedules-and-background-jobs), so saving it never changes the agent or ends its conversations' native provider threads, and saving the agent never changes the heartbeat.
+- **A beat** is one isolated occurrence of at most 10 minutes. It starts with a fresh context: the agent's tools and system prompt, then one message with the heartbeat prompt, a constant Harness note and, last, the agent's newest report (at most 4,000 characters) from the beats since the heartbeat was last saved. Nothing else is carried over, so a beat never grows, and everything up to that report is the same bytes in every beat for the provider's prompt cache.
+- **Quiet unless there is news.** A final reply of exactly `NO_REPLY` (or an empty one) sends nothing, and leaves no notification and no unread mark. Any other reply is a report: it is posted to the chosen place as a scheduled job's result is (a *Heartbeat report* notice in a web conversation, `[Heartbeat]` in a channel), and is always in Run history, with one notification. A report whose place is gone stays in Run history with its notification.
+- **At most one beat at a time.** A beat that comes due while the previous one still runs is skipped. Beats missed while Harness was down, or while one waited, are one beat, and the next is a whole number of intervals after the old schedule.
+- **It gives way.** Before a due beat starts, the scheduler asks once whether its provider has a free place ([runs at once](providers.md#runs-at-once)) and, for a TensorFold server, whether the [background load gate](providers.md#background-admission) admits it, and whether a run of the owner already waits for that provider. If not, the beat waits and is asked about again after 30 seconds. In each look one heartbeat per provider is considered, after all ordinary jobs. Its requests take the provider's background lane.
+- **Active hours** are wall-clock times in the instance's time zone, so they stay the same across a daylight-saving change. An end that is not after the start is on the next morning, and the days are those on which such a window starts. A beat still waiting when its hours end is dropped; the next one runs when they begin again.
+- **Failures.** Failed beats are not reported one by one. The fifth in a row switches the heartbeat off with one notification, and the card says why. A beat someone stopped does not count. Switching it on again starts the count anew.
+- **Run now** starts one beat at once, at any hour and also while the heartbeat is off.
+- **Who changes it.** Only the agent's settings do. The Cron view lists it read-only with a link to them, the cron job routes refuse it (`409`, code `heartbeat`), and to the agent `cron_list` marks it while `cron_edit` refuses it.
+- **No other model work.** Its beats are not read by Dreaming, skill learning or the semantic memory index. Beats older than 30 days are deleted; the newest report stays.
+
 When responding to isolated work, the composer uses the originating question or an explicit `resumeRunId`. A `scope_selection_required` or `stale_question` conflict is not an ordinary busy-run condition to retry blindly. Duplicate request handling resolves existing receipts before attempting new work.
 
 ## Subagents

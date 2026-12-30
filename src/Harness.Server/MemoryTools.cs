@@ -1208,8 +1208,9 @@ internal sealed partial class MemoryStore
                 LEFT JOIN agent_memories am ON am.source_message_id = m.id
                 LEFT JOIN memory_index_retirements retirement ON retirement.source_message_id = m.id
                 WHERE m.role IN ('user', 'assistant')
-                  -- Rewound messages are never recalled, so they are never embedded.
+                  -- Rewound messages are never recalled, so they are never embedded; nor are an agent's heartbeats.
                   AND {TranscriptVisibility.MessageSql("m")}
+                  AND NOT {AgentHeartbeat.ConversationSql("m.conversation_id")}
                   AND retirement.source_message_id IS NULL
                   AND (am.source_message_id IS NULL
                        OR am.owner_user_id <> m.owner_user_id

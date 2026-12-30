@@ -5,7 +5,7 @@ export const guideTopics = [
   { id: 'help-commands', keywords: 'slash command templates autocomplete custom shortcuts', title: 'Slash commands', summary: 'Typed in the message box' },
   { id: 'help-coding', keywords: 'code git repository branch files terminal plan build rewind review pull request checkpoint task ledger parts', title: 'Coding', summary: 'Projects, changes and rewinds' },
   { id: 'help-teams', keywords: 'teammates tasks child messages delegation', title: 'Subagents', summary: 'Teams an agent starts' },
-  { id: 'help-agents', keywords: 'system prompts memory wiki dreaming active remember forget calibration restore', title: 'Agents and memory', summary: 'Prompts, memory and Wiki history' },
+  { id: 'help-agents', keywords: 'system prompts heartbeat memory wiki dreaming active remember forget calibration restore', title: 'Agents and memory', summary: 'Prompts, memory and Wiki history' },
   { id: 'help-skills', keywords: 'skill library procedures write learn learned mine keep attach restore active shadow disable retire', title: 'Skill Library', summary: 'Write, attach and manage skills' },
   { id: 'help-cron', keywords: 'cron jobs daily interval schedule calendar time zone', title: 'Cron', summary: 'Scheduled prompts' },
   { id: 'help-devices', keywords: 'ssh companion install pairing register permissions folders satellite keys approvals', title: 'Devices and SSH', summary: 'Your computers and hosts' },

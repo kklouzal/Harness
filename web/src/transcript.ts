@@ -215,6 +215,7 @@ const harnessNotices: readonly (readonly [string, string])[] = [
   // RunWorker's recovery wake: a server stop or restart interrupted the previous turn, and this one continues it by itself.
   ['[Harness run interrupted]', 'Resumed after interruption'],
   [CRON_RESULT_HEADER, 'Scheduled job result'],
+  ['[Harness heartbeat report]', 'Heartbeat report'],
   ['[Harness task ledger]', 'Task ledger'],
 ]
 // Events delivered together open with their count and one explanation (ConversationWakes.BatchContent), then each in full.

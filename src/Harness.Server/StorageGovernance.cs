@@ -581,6 +581,8 @@ internal sealed class StorageGovernanceStore
 
     internal const int MaintenanceRunRetentionDays = 30;
     internal const int MaxMaintenanceRunBatchesPerPass = 20;
+    internal const int HeartbeatBatchSize = 25;
+    internal const int MaxHeartbeatBatchesPerPass = 20;
     internal const int MaxCleanupBatchesPerPass = 20;
 
     // A class whose inflow can exceed one batch per pass (a busy channel adds receipts and topology events for
@@ -662,6 +664,21 @@ internal sealed class StorageGovernanceStore
         }
         return removed;
     }
+
+    // Heartbeat beats older than 30 days (AgentHeartbeat.RunRetentionDays), a few at a time: one beat can hold a long transcript.
+    internal Task<int> RemoveOldHeartbeatsAsync(CancellationToken cancellationToken = default) =>
+        ForEachOwnerAsync(async (owner, token) =>
+        {
+            var cutoff = _timeProvider.GetUtcNow().UtcDateTime.AddDays(-AgentHeartbeat.RunRetentionDays);
+            var removed = 0;
+            for (var batch = 0; batch < MaxHeartbeatBatchesPerPass; batch++)
+            {
+                var count = await HeartbeatStore.RemoveOldBeatsAsync(_connectionString, owner, cutoff, HeartbeatBatchSize, token);
+                removed += count;
+                if (count < HeartbeatBatchSize) break;
+            }
+            return removed;
+        }, cancellationToken);
 
     // Wiki page history past its retention (MemoryWikiHistory: 30 days, 7 after a withdrawal mark), in committed batches.
     internal Task<int> RemoveExpiredWikiHistoryAsync(CancellationToken cancellationToken = default) =>
@@ -771,15 +788,16 @@ internal sealed class StorageGovernanceWorker(
                 var maintenanceRuns = await RunClassAsync(
                     "memory-maintenance-runs", store.RemoveTerminalMaintenanceRunsAsync);
                 var wikiHistory = await RunClassAsync("wiki-history", store.RemoveExpiredWikiHistoryAsync);
+                var heartbeats = await RunClassAsync("heartbeats", store.RemoveOldHeartbeatsAsync);
                 var providerCalls = await RunClassAsync("provider-calls", store.RemoveExpiredProviderCallsAsync);
                 var outputs = await RunClassAsync("saved-outputs", savedOutputs.RunAsync);
                 removed = (long)inactiveSkills + retired + staged + channel + topology + mutations + receipts + maintenanceRuns + wikiHistory
-                    + providerCalls + outputs;
+                    + heartbeats + providerCalls + outputs;
                 if (retired > 0 || staged > 0 || channel > 0 || topology > 0
-                    || mutations > 0 || receipts > 0 || maintenanceRuns > 0 || wikiHistory > 0 || providerCalls > 0 || outputs > 0)
+                    || mutations > 0 || receipts > 0 || maintenanceRuns > 0 || wikiHistory > 0 || heartbeats > 0 || providerCalls > 0 || outputs > 0)
                     if (logger.IsEnabled(LogLevel.Information)) logger.LogInformation(
-                        "Storage governance retired {RetiredVectors} semantic indexes, removed {RemovedStagedFiles} abandoned staged files, pruned {PrunedChannelPayloads} duplicate channel payloads, removed {RemovedTopologyEvents} applied channel topology events, removed {RemovedMessageMutations} terminal channel message mutations, removed {RemovedChannelReceipts} expired channel receipts, removed {RemovedMaintenanceRuns} terminal memory maintenance runs, removed {RemovedWikiHistory} expired Wiki page versions, removed {RemovedProviderCalls} expired usage call records, and removed the saved output of {RemovedOutputs} commands and MCP calls",
-                        retired, staged, channel, topology, mutations, receipts, maintenanceRuns, wikiHistory, providerCalls, outputs);
+                        "Storage governance retired {RetiredVectors} semantic indexes, removed {RemovedStagedFiles} abandoned staged files, pruned {PrunedChannelPayloads} duplicate channel payloads, removed {RemovedTopologyEvents} applied channel topology events, removed {RemovedMessageMutations} terminal channel message mutations, removed {RemovedChannelReceipts} expired channel receipts, removed {RemovedMaintenanceRuns} terminal memory maintenance runs, removed {RemovedWikiHistory} expired Wiki page versions, removed {RemovedHeartbeats} old heartbeats, removed {RemovedProviderCalls} expired usage call records, and removed the saved output of {RemovedOutputs} commands and MCP calls",
+                        retired, staged, channel, topology, mutations, receipts, maintenanceRuns, wikiHistory, heartbeats, providerCalls, outputs);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {

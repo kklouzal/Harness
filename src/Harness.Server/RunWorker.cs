@@ -829,7 +829,8 @@ internal sealed class RunWorker(
                           JOIN cron_jobs job ON job.id=cr.cron_job_id AND job.owner_user_id=cr.owner_user_id
                           WHERE cr.run_id=r.id AND cr.owner_user_id=r.owner_user_id),
                       r.started_at,
-                      (SELECT team_conversation_id FROM team_members WHERE conversation_id=r.conversation_id);
+                      (SELECT team_conversation_id FROM team_members WHERE conversation_id=r.conversation_id),
+                      {AgentHeartbeat.ConversationSql("r.conversation_id")};
             """;
 
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, ownerUserId, cancellationToken);
@@ -879,7 +880,8 @@ internal sealed class RunWorker(
                     reader.IsDBNull(18) ? null : ChannelToolSwitches.Set(reader.GetFieldValue<string[]>(18)),
                     reader.GetBoolean(19), reader.IsDBNull(20) ? null : reader.GetString(20), reader.GetBoolean(21),
                     reader.IsDBNull(22) ? null : reader.GetDateTime(23).AddSeconds(reader.GetInt32(22)),
-                    reader.IsDBNull(22) ? null : reader.GetInt32(22), reader.IsDBNull(24) ? null : reader.GetGuid(24))
+                    reader.IsDBNull(22) ? null : reader.GetInt32(22), reader.IsDBNull(24) ? null : reader.GetGuid(24),
+                    reader.GetBoolean(25))
                 : null;
         if (claim is not null)
             await ClaimCommit.CommitAsync(connectionString, ownerDb,
@@ -1563,7 +1565,7 @@ internal sealed class RunWorker(
                         },
                         ResponseProgress: ResetProviderInactivityDeadline,
                         PromptCaching: HarnessPromptCaching.PreferReuse,
-                        RequestLane: claim.IsSubagent
+                        RequestLane: claim.IsSubagent || claim.Heartbeat
                             ? HarnessProviderRequestLane.BackgroundMaintenance
                             : HarnessProviderRequestLane.ForegroundConversation,
                         Steering: steering,
@@ -2639,7 +2641,7 @@ internal sealed class RunWorker(
                                 return ValueTask.CompletedTask;
                             },
                             PromptCaching: HarnessPromptCaching.PreferReuse,
-                            RequestLane: claim.IsSubagent
+                            RequestLane: claim.IsSubagent || claim.Heartbeat
                                 ? HarnessProviderRequestLane.BackgroundMaintenance
                                 : HarnessProviderRequestLane.ForegroundConversation,
                             Steering: steering,
@@ -4840,12 +4842,14 @@ internal sealed class RunWorker(
             schedule = job.LocalTime is { } at && job.Weekdays is { } days
                 ? $"{CronSchedule.DescribeCalendar(at, days)} {InstanceTimeZone.Current.Id ?? "instance time"}" : null,
             paused = job.PausedAt is null ? (bool?)null : true,
+            // Absent for every other job.
+            heartbeat = job.Heartbeat is null ? null : "your heartbeat; only the user changes it, in the agent's settings",
             // Where each run's final reply is posted, or why it is not.
             delivers_to = job.DeliveryBinding is { } chosen
                 ? chosen.Unavailable is null ? "a channel chosen in the Cron view" : "unavailable (the channel chosen in the Cron view cannot be reached)"
                 : !job.DeliverToOrigin ? null
                 : job.Origin is not { Available: true } ? "unavailable (the creating conversation or channel is gone)"
-                : job.Origin.Kind == "channel" ? "the channel that created it" : "the conversation that created it",
+                : job.Origin.Kind == "channel" ? "the channel that created it" : job.Heartbeat is not null ? "a conversation the user chose" : "the conversation that created it",
             max_run_duration_seconds = job.MaxRunDurationSeconds,
             isolated = job.Isolated,
             one_shot = job.OneShot,
@@ -4884,6 +4888,8 @@ internal sealed class RunWorker(
         "so delivery cannot be turned on. Its results are in the Cron view.";
     internal const string CronChosenChannelError = "This job's results go to a channel chosen in the Cron view; only the Cron view " +
         "changes where they go. Leave deliver out.";
+    internal const string HeartbeatEditError = "This is your heartbeat. Only the user can change, pause, run or remove it, in the agent's " +
+        "settings on the Agents page. Tell them what you would change.";
     private static readonly string CronJobNotFoundError = "Scheduled job was not found for this agent. It may have been removed, as " +
         $"a finished one-shot is after {CronJobStore.FinishedOneShotDays} days; call cron_list for current job_id values and do not guess IDs.";
     private const string CronOneShotRanError = "This one-shot job has already started its only run and will not run again. " +
@@ -4946,6 +4952,7 @@ internal sealed class RunWorker(
             cancellationToken);
         var current = page?.Jobs.SingleOrDefault();
         if (current is null) return Failure(CronJobNotFoundError);
+        if (current.Heartbeat is not null) return Failure(HeartbeatEditError);
         if (current.OneShotAdmitted && arguments.Action != "remove" && arguments.OneShot != false)
             return Failure(CronOneShotRanError);
 
@@ -7448,7 +7455,9 @@ internal sealed class RunWorker(
         // (ScheduledRunTimeLimit).
         DateTime? CronDeadline = null, int? CronMaxRunSeconds = null,
         // A subagent child's team: the conversation at its root (team_members.team_conversation_id).
-        Guid? TeamConversationId = null)
+        Guid? TeamConversationId = null,
+        // An agent's heartbeat (AgentHeartbeat.cs): its requests go behind the conversations people wait for, as a subagent's do.
+        bool Heartbeat = false)
     {
         // The provider as snapshotted at admission.
         internal ProviderConfig Provider => new(ProviderId, OwnerUserId, ProviderName, ProviderType, ProviderBaseUrl, ProviderModel,

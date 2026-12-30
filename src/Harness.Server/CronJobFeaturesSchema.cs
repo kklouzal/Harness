@@ -97,6 +97,39 @@ internal static class CronJobFeaturesSchema
         """;
 
     /// <summary>
+    /// Schema 63: an agent's heartbeat (AgentHeartbeat.cs, docs/execution.md#agent-heartbeat), its one job of kind
+    /// 'heartbeat'. Its active hours are wall-clock times of the instance's time zone; a window whose end is not after its
+    /// start runs past midnight, and <c>active_days</c> (bit 0 Monday .. bit 6 Sunday) names the days a window starts on. Idempotent.
+    /// </summary>
+    internal const string HeartbeatSql = """
+        ALTER TABLE cron_jobs
+            ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'job',
+            -- Both NULL: all day.
+            ADD COLUMN IF NOT EXISTS active_from time,
+            ADD COLUMN IF NOT EXISTS active_until time,
+            -- NULL: every day.
+            ADD COLUMN IF NOT EXISTS active_days smallint,
+            -- A due beat found no free place at its provider: the scheduler asks again at this time.
+            ADD COLUMN IF NOT EXISTS held_until timestamp with time zone,
+            -- Why Harness switched it off itself (paused_at): 'failures'. NULL when the user did.
+            ADD COLUMN IF NOT EXISTS pause_reason text;
+        DO $heartbeat$ BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'cron_jobs_heartbeat_check' AND conrelid = 'cron_jobs'::regclass) THEN
+                ALTER TABLE cron_jobs ADD CONSTRAINT cron_jobs_heartbeat_check CHECK (
+                    kind IN ('job', 'heartbeat')
+                    AND (kind = 'heartbeat' OR (active_from IS NULL AND active_until IS NULL AND active_days IS NULL
+                        AND held_until IS NULL AND pause_reason IS NULL))
+                    AND (kind = 'job' OR (isolated AND NOT one_shot AND local_time IS NULL))
+                    AND (active_from IS NULL) = (active_until IS NULL)
+                    AND (active_from IS NULL OR active_from <> active_until)
+                    AND (active_days IS NULL OR active_days BETWEEN 1 AND 127)
+                    AND (pause_reason IS NULL OR (pause_reason = 'failures' AND paused_at IS NOT NULL)));
+            END IF;
+        END $heartbeat$;
+        CREATE UNIQUE INDEX IF NOT EXISTS cron_jobs_agent_heartbeat_idx ON cron_jobs (agent_id) WHERE kind = 'heartbeat';
+        """;
+
+    /// <summary>
     /// Schema 32: a job can post its results to a text channel binding of its own agent chosen in the Cron view
     /// (<c>delivery_binding_id</c>) instead of to where it was created (<c>deliver_to_origin</c>); one destination at a
     /// time. The binding's owner is part of the key, so a job can only name one of its owner's bindings; removing the

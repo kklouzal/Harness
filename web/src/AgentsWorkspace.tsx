@@ -1,7 +1,9 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { Icon } from './icons.tsx'
 import { AgentActiveMemory, type MemoryOverrideDraft } from './AgentActiveMemory.tsx'
+import { AgentHeartbeat, type HeartbeatEdits } from './AgentHeartbeat.tsx'
 import { AgentInstructionFiles } from './AgentInstructionFiles.tsx'
+import { setAgentEditorOpener } from './agentEditorLink.ts'
 import { AGENT_GENDER_OPTIONS, AGENT_STEP_LIMIT_MAX, AGENT_STEP_LIMIT_MIN, AGENT_SYSTEM_PROMPT_MAX_BYTES, agentDraftIsDirty, agentNameTaken, agentPromptPreview, agentSystemPromptBytes, isAgentGender, parseAgentStepLimit } from './agentView.ts'
 import { ApiError, api, jsonRequest } from './appApi.ts'
 import type { RequestGuard } from './appState.ts'
@@ -29,7 +31,8 @@ import {
   ConfirmButton,
   CountBadge,
 } from './AppPrimitives.tsx'
-import type { WorkspaceControls } from './workspaceControls.ts'
+import type { ProviderPluginDescriptor, ProviderRecord } from './providerRegistry.ts'
+import { useStableCallback, type WorkspaceControls } from './workspaceControls.ts'
 import { useDiscardConfirmation, useSessionDraft } from './DiscardChangesDialog.tsx'
 
 // Names need not be unique (the server allows duplicates), but every agent selector lists names only.
@@ -48,11 +51,15 @@ type AgentsWorkspaceProps = {
   conversations: Conversation[]
   composerSession: ComposerSessionState
   pendingAttachmentWork: PendingAttachmentWork | null
+  /** For the heartbeat's provider and model. */
+  providers: ProviderRecord[]
+  providerPlugins: ProviderPluginDescriptor[]
 }
 
 /** Agent directory, creation and editing. Drafts survive switching views. */
 export const AgentsWorkspace = memo(function AgentsWorkspace({
   active, controls, agents, loadingAgents, agentsLoadFailed = false, agentMutations, conversations, composerSession, pendingAttachmentWork,
+  providers, providerPlugins,
 }: AgentsWorkspaceProps) {
   const {
     selectedAgentIdRef: chatAgentIdRef, directory, composerSessionRef, agentMutationsRef, setAgents,
@@ -68,6 +75,12 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
   function changeOverride(next: MemoryOverrideDraft | null) {
     memoryOverrideRef.current = next
     setMemoryOverride(next)
+  }
+  const [heartbeatEdits, setHeartbeatEdits] = useState<HeartbeatEdits | null>(null)
+  const heartbeatEditsRef = useRef<HeartbeatEdits | null>(null)
+  function changeHeartbeat(next: HeartbeatEdits | null) {
+    heartbeatEditsRef.current = next
+    setHeartbeatEdits(next)
   }
   const editorGenerationRef = useRef(0)
   const editDraftGenerationRef = useRef(0)
@@ -89,6 +102,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
     editorGenerationRef.current += 1
     editingAgentIdRef.current = agentId
     changeOverride(null)
+    changeHeartbeat(null)
     setEditingAgentId(agentId)
     setEditAgentName(agent?.name ?? '')
     setEditSystemPrompt(agent?.systemPrompt ?? '')
@@ -178,7 +192,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
         if (createFormGenerationRef.current === formGeneration
             && editDraftGenerationRef.current === editorGeneration) {
           setAgentSearch('')
-          if (preserveEditor || memoryOverrideRef.current) {
+          if (preserveEditor || memoryOverrideRef.current || heartbeatEditsRef.current) {
             setAgentEditStatus(`Created “${created.name}”. Your current edits are still open.`)
             return
           }
@@ -272,11 +286,30 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
   /** Whether selecting another agent would discard edits that neither a save holds nor the agent has. */
   function editDraftAtRisk() {
     const saving = savingDraftRef.current
-    return memoryOverrideRef.current !== null || editingAgentDirty && !(saving !== null && saving.agentId === editingAgentIdRef.current
+    return memoryOverrideRef.current !== null || heartbeatEditsRef.current !== null || editingAgentDirty && !(saving !== null && saving.agentId === editingAgentIdRef.current
       && saving.draftGeneration === editDraftGenerationRef.current)
   }
 
   useSessionDraft('Agents', () => Boolean(agentName || systemPrompt) || editDraftAtRisk())
+
+  // "Open agent settings" on a heartbeat in the Cron view: shows that agent's Heartbeat card.
+  const openHeartbeat = useStableCallback((agentId: string) => {
+    const agent = agents.find((item) => item.id === agentId)
+    if (!agent) return
+    selectView('agents')
+    confirmDiscard(agentId !== editingAgentIdRef.current && editDraftAtRisk(), () => {
+      selectEditingAgent(agent)
+      window.requestAnimationFrame(() => window.requestAnimationFrame(() => {
+        const card = document.getElementById('agent-heartbeat')
+        card?.scrollIntoView({ block: 'start' })
+        card?.focus({ preventScroll: true })
+      }))
+    })
+  })
+  useEffect(() => {
+    setAgentEditorOpener(openHeartbeat)
+    return () => setAgentEditorOpener(null)
+  }, [openHeartbeat])
 
   async function deleteAgent() {
     if (!editingAgent) return
@@ -462,6 +495,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
                 <textarea id="edit-agent-prompt" aria-invalid={editSystemPromptTooLarge} aria-describedby={editSystemPromptTooLarge ? 'edit-agent-prompt-error' : undefined} placeholder="Describe the agent’s role, priorities, tone, and boundaries…" value={editSystemPrompt} onChange={(e) => { editDraftGenerationRef.current += 1; setEditSystemPrompt(e.target.value); setAgentEditStatus(null) }} />
                 {editSystemPromptTooLarge && <small id="edit-agent-prompt-error" role="alert">System prompt exceeds {systemPromptLimitKiB} KiB of UTF-8 text; shorten it to save.</small>}
               </section>
+              <AgentHeartbeat agentId={editingAgent.id} edits={heartbeatEdits} key={`heartbeat-${editingAgent.id}`} onEdits={changeHeartbeat} providerPlugins={providerPlugins} providers={providers} />
               <AgentInstructionFiles agentId={editingAgent.id} key={`instructions-${editingAgent.id}`} />
               <section className={`${workspaceClasses.surface} agent-limits-surface`} aria-labelledby="agent-limits-title">
                 <WorkspaceSurfaceHeader description="Limit how many times Harness can call llama.cpp, vLLM or TensorFold in a new run. The final call asks for a summary and next steps. Harness skips any tools in that reply." title="Run limits" titleId="agent-limits-title" />

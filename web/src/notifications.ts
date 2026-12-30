@@ -26,6 +26,8 @@ export type HarnessNotification = {
   createdAt: string
   /** Set when the question is a device confirmation waiting for approval (docs/design/device-protections.md). */
   deviceConfirmationId?: string | null
+  /** About the agent's heartbeat: a report, or (turn_failed) that failures switched it off. */
+  heartbeat?: boolean
 }
 
 /** A conversation whose device calls wait for the owner's confirmation (docs/design/device-protections.md). */
@@ -246,7 +248,8 @@ export function isHarnessNotification(value: unknown): value is HarnessNotificat
     (value.runId === null || isId(value.runId)) &&
     (value.questionExecutionId === null || isId(value.questionExecutionId)) &&
     isId(value.conversationTitle) && isId(value.agentName) && isTimestamp(value.createdAt) &&
-    (value.deviceConfirmationId === undefined || value.deviceConfirmationId === null || isId(value.deviceConfirmationId))
+    (value.deviceConfirmationId === undefined || value.deviceConfirmationId === null || isId(value.deviceConfirmationId)) &&
+    (value.heartbeat === undefined || typeof value.heartbeat === 'boolean')
 }
 
 export function readPushPreferences(storage: Pick<ScopedStorage, 'getItem'>): PushPreferences {
@@ -266,6 +269,10 @@ export function writePushPreferences(storage: Pick<ScopedStorage, 'setItem'>, va
 }
 
 export function notificationText(notification: HarnessNotification) {
+  if (notification.heartbeat && notification.kind === 'turn_completed')
+    return { title: `Heartbeat report from ${notification.agentName}`, body: 'Open Run history to read it.' }
+  if (notification.heartbeat && notification.kind === 'turn_failed')
+    return { title: `${notification.agentName}’s heartbeat was switched off`, body: 'It failed five times in a row.' }
   switch (notification.kind) {
     case 'needs_input':
       return {

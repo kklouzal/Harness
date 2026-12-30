@@ -69,6 +69,12 @@ internal static class CronJobEndpoints
         // Cron view can show a schedule time there too when the browser is in another zone.
         public string? InstanceTimeZone => global::InstanceTimeZone.Current.Id;
         public DateTime? PausedAt => job.PausedAt;
+        // "heartbeat": the agent's own check, read-only here; it is changed at /api/agents/{id}/heartbeat.
+        public string Kind => job.Heartbeat is null ? "job" : "heartbeat";
+        public string? ActiveFrom => AgentHeartbeatEndpoints.Time(job.Heartbeat?.Hours?.From);
+        public string? ActiveUntil => AgentHeartbeatEndpoints.Time(job.Heartbeat?.Hours?.Until);
+        public int? ActiveDays => job.Heartbeat?.Hours?.Days;
+        public bool PausedByFailures => job.Heartbeat?.PauseReason is not null;
         // A calendar schedule: "HH:mm" in the instance zone and the weekday bits (1 Monday .. 64 Sunday); both null for an interval.
         public string? LocalTime => job.LocalTime?.ToString("HH\\:mm", System.Globalization.CultureInfo.InvariantCulture);
         public int? Weekdays => job.Weekdays;
@@ -150,6 +156,7 @@ internal static class CronJobEndpoints
             validation.Input! with { NextRunAt = nextRunAt }, now,
             cancellationToken);
         if (result.Status == CronMutationStatus.NotFound) return ApiErrors.NotFound("scheduled job");
+        if (result.Status == CronMutationStatus.Heartbeat) return IsHeartbeat();
         if (result.Status == CronMutationStatus.Invalid) return Results.BadRequest(new { error = result.Error, code = result.Code });
         if (result.Status == CronMutationStatus.Active)
             return Results.Conflict(new
@@ -175,6 +182,7 @@ internal static class CronJobEndpoints
         var result = await store.DeleteAsync(
             currentIdentity.User.Id, jobId, cancellationToken);
         if (result == CronMutationStatus.NotFound) return ApiErrors.NotFound("scheduled job");
+        if (result == CronMutationStatus.Heartbeat) return IsHeartbeat();
         if (result == CronMutationStatus.Active)
             return Results.Conflict(new
             {
@@ -225,6 +233,7 @@ internal static class CronJobEndpoints
         var result = await store.RunNowAsync(
             currentIdentity.User.Id, jobId, timeProvider.GetUtcNow().UtcDateTime, cancellationToken);
         if (result == CronMutationStatus.NotFound) return ApiErrors.NotFound("scheduled job");
+        if (result == CronMutationStatus.Heartbeat) return IsHeartbeat();
         if (result == CronMutationStatus.Active)
             return Results.Conflict(new { error = "This scheduled job already has a queued or running run, or its one-shot run was already admitted." });
         if (result == CronMutationStatus.Paused)
@@ -240,6 +249,7 @@ internal static class CronJobEndpoints
     {
         var result = await store.SetPausedAsync(currentIdentity.User.Id, jobId, paused, timeProvider.GetUtcNow().UtcDateTime, cancellationToken);
         if (result == CronMutationStatus.NotFound) return ApiErrors.NotFound("scheduled job");
+        if (result == CronMutationStatus.Heartbeat) return IsHeartbeat();
         if (result == CronMutationStatus.Conflict)
             return Results.Conflict(new { error = paused ? "This scheduled job is already paused." : "This scheduled job is not paused." });
         wakeSignal.Signal();
@@ -253,13 +263,20 @@ internal static class CronJobEndpoints
         return runs is null ? ApiErrors.NotFound("scheduled job") : Results.Ok(new { items = runs });
     }
 
-    private static async Task<CronValidationResult> ValidateAsync(
+    private static IResult IsHeartbeat() => Results.Conflict(new
+    {
+        error = "This is the agent's heartbeat. Change it in the agent's settings, on the Agents page.",
+        code = "heartbeat"
+    });
+
+    internal static async Task<CronValidationResult> ValidateAsync(
         CronJobMutationRequest request,
         IProviderRegistryReader providerRegistry,
         ProviderAdapterCatalog providerAdapters,
         ProviderPluginDescriptorCatalog providerPlugins,
         Guid ownerUserId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string what = "scheduled job")
     {
         if (string.IsNullOrWhiteSpace(request.Prompt)
             || !TextBounds.IsPersistable(request.Prompt)
@@ -289,7 +306,7 @@ internal static class CronJobEndpoints
             ownerUserId, request.ProviderId, cancellationToken);
         if (provider is null) return new(null, ApiErrors.ProviderNotFound());
         if (!provider.Enabled)
-            return Invalid("A disabled provider cannot be selected for a scheduled job.", conflict: true);
+            return Invalid($"A disabled provider cannot be selected for a {what}.", conflict: true);
         if (!providerPlugins.TryGet(provider.Type, out var descriptor)
             || !descriptor.Supports(ProviderPurpose.Chat, provider.UseFor))
             return Invalid(ProviderUsage.NotForConversations, conflict: true);
@@ -313,7 +330,7 @@ internal static class CronJobEndpoints
                 && !cancellationToken.IsCancellationRequested))
         {
             return new(null, Results.Json(
-                new { error = "Provider model catalog is unavailable; the scheduled job was not saved." },
+                new { error = $"Provider model catalog is unavailable; the {what} was not saved." },
                 statusCode: StatusCodes.Status503ServiceUnavailable));
         }
         var model = models.SingleOrDefault(item =>
@@ -395,5 +412,5 @@ internal static class CronJobEndpoints
         bool? DeliverToOrigin = null,
         Guid? DeliveryBindingId = null);
 
-    private sealed record CronValidationResult(CronJobInput? Input, IResult? Error);
+    internal sealed record CronValidationResult(CronJobInput? Input, IResult? Error);
 }

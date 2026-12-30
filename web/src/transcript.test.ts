@@ -242,6 +242,7 @@ test('a scheduled job result is a Harness notice that names its job', () => {
   assert.equal(harnessNoticeLabel({ role: 'user', runSequence: 0, content }, { wake: true }), 'Scheduled job result')
   assert.equal(harnessNoticeLabel({ role: 'user', runSequence: 0, content }, {}), null, 'the same text typed by a person is theirs')
   assert.equal(cronResultJobId({ role: 'user', runSequence: 0, content }), '44444444-4444-4444-8444-444444444401')
+  assert.equal(harnessNoticeLabel({ role: 'user', runSequence: 0, content: '[Harness heartbeat report]\nRan: 2026-11-11 09:00:04 UTC\n\nGreen.' }, { wake: true }), 'Heartbeat report')
   // Only Harness's own turn-opening message: the same text typed later, or by the assistant, is not a notice.
   assert.equal(cronResultJobId({ role: 'user', runSequence: 2, content }), null)
   assert.equal(cronResultJobId({ role: 'assistant', runSequence: 0, content }), null)

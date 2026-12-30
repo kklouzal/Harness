@@ -118,6 +118,21 @@ test('cron DTO admission validates the full owned row, nullable run, identity an
     assert.throws(() => decodeCronJob(invalid, 'agent-a', 'job-a', 7), /Scheduled job/)
 })
 
+test('a heartbeat is told from a job, with its active hours, and off instead of paused', () => {
+  const wire = wireJob({ kind: 'heartbeat', isolated: true, intervalSeconds: 1_800, activeFrom: '08:00', activeUntil: '22:00', activeDays: 31, pausedByFailures: false })
+  const heartbeat = decodeCronJob(wire, 'agent-a')
+  assert.deepEqual(heartbeat, wire)
+  assert.match(cronCadenceText(heartbeat), /^Every 30m, Weekdays, 8:00.AM to 10:00.PM$/)
+  assert.equal(cronCadenceText({ ...heartbeat, activeFrom: null, activeUntil: null, activeDays: null }), 'Every 30m')
+  assert.doesNotMatch(cronScheduleSummary(heartbeat, () => 'soon'), /isolated/)
+  const off = { ...heartbeat, pausedAt: '2026-10-25T13:00:00Z' }
+  assert.equal(cronJobStatus(off), 'Off')
+  assert.equal(cronJobStatus({ ...off, pausedByFailures: true }), 'Off after five failures')
+  assert.equal(cronNextRunText(off), 'Off: no beats run')
+  for (const invalid of [{ kind: 'other' }, { activeFrom: '08:00' }, { activeFrom: '8', activeUntil: '9' }, { activeDays: 0 }, { pausedByFailures: 1 }])
+    assert.throws(() => decodeCronJob(wireJob(invalid), 'agent-a'), /Scheduled job/)
+})
+
 test('canonical Cron cache snapshots retain newer observed data without changing editor authority', () => {
   const current = decodeCronJob(wireJob({ revision: 5, prompt: 'External revision' }), 'agent-a')
   const delayed = decodeCronJob(wireJob({ revision: 4, prompt: 'Older own revision' }), 'agent-a')
