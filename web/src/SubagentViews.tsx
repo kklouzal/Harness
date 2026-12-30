@@ -273,6 +273,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
     branch?: string | null }
   coding: boolean
   back: () => void
+  /** Who writes here: the subagent's own name, or a cron job's agent. */
   assistantName: string | null
   expandReasoningBlocks: boolean
   expandTools: boolean
@@ -286,7 +287,6 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
   const childRef = useRef(child)
   useLayoutEffect(() => { childRef.current = child }, [child])
   // A coalesced history read starts after the commit of the read before it, once the rows reference has caught up:
-  /** Who writes here: the subagent's own name, or a cron job's agent. */
   // started earlier, it would take that read's rows as changed during it and keep a row it reports deleted.
   const historyFollowUpRef = useRef<(() => void) | null>(null)
   const [historyFollowUp, setHistoryFollowUp] = useState(0)

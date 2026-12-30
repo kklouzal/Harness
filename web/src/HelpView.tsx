@@ -438,8 +438,8 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
               <div><dt><kbd>{shortcut}</kbd></dt><dd>Open Go to from anywhere. In a terminal the key stays with the terminal.</dd></div>
               <div><dt><kbd>Enter</kbd> / <kbd>Shift</kbd>+<kbd>Enter</kbd></dt><dd>In the message box: send, or start a new line.</dd></div>
               <div><dt><kbd>/</kbd></dt><dd>At the start of a message: open the command menu. <kbd>↑</kbd> <kbd>↓</kbd> choose, <kbd>Tab</kbd> completes, <kbd>Enter</kbd> completes or, once the name is typed in full, runs the command; <kbd>Esc</kbd> closes.</dd></div>
-              <div><dt><kbd>Esc</kbd></dt><dd>Close the open dialog, menu or status panel, or take back an armed Confirm. While you edit a message, cancel the edit. With nothing open and the message box or the page in use, stop the running response. In a terminal the key stays with the terminal.</dd></div>
               <div><dt>Any letter</dt><dd>On a conversation, with the keyboard in no field: start writing. The character goes into the message box, and so does what you paste.</dd></div>
+              <div><dt><kbd>Esc</kbd></dt><dd>Close the open dialog, menu or status panel, or take back an armed Confirm. While you edit a message, cancel the edit. With nothing open and the message box or the page in use, stop the running response. In a terminal the key stays with the terminal.</dd></div>
               <div><dt><kbd>Tab</kbd> from the top</dt><dd>The first stops are <strong>Skip to workspace</strong> and, in a conversation, <strong>Skip to message composer</strong>.</dd></div>
             </dl>
             <p>For a destructive action, the first press shows <strong>Confirm</strong> and <strong>Cancel</strong>. Choose Confirm to proceed. Moving away with the keyboard cancels the confirmation.</p>
