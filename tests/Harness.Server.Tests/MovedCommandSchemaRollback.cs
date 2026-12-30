@@ -1,7 +1,7 @@
 namespace Harness.Server.Tests;
 
 // Restores the schema-62 catalog from schema 63 (running commands moved to the background).
-public static class SchemaSixtyThreeRollback
+public static class MovedCommandSchemaRollback
 {
     internal const string RestoreSchemaSixtyTwoSql = """
         DO $restore62$ BEGIN

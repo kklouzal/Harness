@@ -4,7 +4,7 @@ using static Harness.Server.Tests.SchemaVersionFivePostgreSqlTests;
 namespace Harness.Server.Tests;
 
 /// <summary>Schema 63 marks the jobs that began as foreground commands and gives agents a time before their commands move.</summary>
-public sealed class SchemaVersionSixtyThreePostgreSqlTests
+public sealed class SchemaVersionSixtyThreeMovedCommandsPostgreSqlTests
 {
     [PostgreSqlFact]
     public async Task AnUpgradeKeepsEveryJobAndMovesNothingByItself()
@@ -20,8 +20,8 @@ public sealed class SchemaVersionSixtyThreePostgreSqlTests
         var conversation = await PostgresTestSupport.CreateConversation(client);
         var freshCatalog = await CatalogAsync(cs);
 
-        await ExecuteAsync(cs, SchemaSixtyThreeRollback.RestoreSchemaSixtyTwoSql);
-        await ExecuteAsync(cs, SchemaSixtyThreeRollback.RestoreSchemaSixtyTwoSql);
+        await ExecuteAsync(cs, MovedCommandSchemaRollback.RestoreSchemaSixtyTwoSql);
+        await ExecuteAsync(cs, MovedCommandSchemaRollback.RestoreSchemaSixtyTwoSql);
         Assert.Equal(62, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         var (run, job) = (Guid.NewGuid(), Guid.NewGuid());
         await ExecuteAsync(cs, """

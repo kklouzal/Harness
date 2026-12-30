@@ -6,7 +6,7 @@ using System.Text;
 internal sealed record WithheldWake(Guid Id, string Text, string Remaining);
 
 /// <summary>
-/// How much of the long events (a subagent's report, an agent's message) one delivery may take. An ordinary event is short and
+/// How much of the long events (a subagent's report, an agent's message, a moved command's result) one delivery may take. An ordinary event is short and
 /// always goes. A long one goes whole, in order, while its size fits what is free, or when a count of the prompt showed that it
 /// does. One that does not fit stays due; shorter ones after it may still go.
 /// </summary>
@@ -82,8 +82,8 @@ internal static class LongWakes
         var rest = wake.Content.Length - end;
         var parts = number + (rest + (end - start) - 1) / (end - start);
         var firstLine = wake.Content[..Math.Max(0, wake.Content.IndexOf('\n'))];
-        // "Subagent: name" is a report's second line, and "From: name" ends an agent message's first.
-        var source = wake.Kind == "subagent" ? wake.Content[(firstLine.Length + 1)..].Split('\n', 2)[0]
+        // "Subagent: name" is a report's second line, "Job ID: id" a command's, and "From: name" ends an agent message's first.
+        var source = wake.Kind is "subagent" or "exec_job" ? wake.Content[(firstLine.Length + 1)..].Split('\n', 2)[0]
             : firstLine[(firstLine.IndexOf(']') + 1)..].Trim();
         return $"[Harness event part {number} of {parts}]\n{source}\nCharacters {start + 1} to {end} of {wake.Content.Length}. "
             + (rest == 0 ? "This is the last part."

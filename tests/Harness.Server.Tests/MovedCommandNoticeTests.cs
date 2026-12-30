@@ -66,4 +66,14 @@ public sealed class MovedCommandNoticeTests
         Assert.Contains("it was not run again", text, StringComparison.Ordinal);
         Assert.DoesNotContain("the result", text, StringComparison.Ordinal);
     }
+
+    // Only when a compacted context has no room for the whole notice.
+    [Fact]
+    public void APartOfTheNoticeNamesItsJob()
+    {
+        var content = $"[Harness background job completed]\nJob ID: {Job:D}\n" + new string('x', 5_000);
+        var wake = new ConversationWakeRecord(Guid.NewGuid(), "exec_job", content, DateTime.UnixEpoch);
+        Assert.True(LongWakes.IsLong(wake));
+        Assert.StartsWith($"[Harness event part 1 of 3]\nJob ID: {Job:D}\nCharacters 1 to 2000 of ", LongWakes.Render(wake, 2_000), StringComparison.Ordinal);
+    }
 }
