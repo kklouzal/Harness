@@ -123,15 +123,17 @@ internal sealed class DesktopTurns(TimeProvider time)
         if (desk.Holder != holder) desk.InUse = 0;
         desk.Holder = holder;
         desk.InUse++;
-        return new Use(this, desk);
+        return new Use(this, desk, holder);
     }
 
-    private sealed class Use(DesktopTurns turns, Desk desk) : IDisposable
+    private sealed class Use(DesktopTurns turns, Desk desk, IHolder holder) : IDisposable
     {
         public void Dispose()
         {
             lock (desk)
             {
+                // Its run ended or let go before the call did, and another one can have the desktop by now.
+                if (desk.Holder != holder) return;
                 desk.InUse--;
                 desk.LastUsed = turns.Now;
             }

@@ -6396,6 +6396,9 @@ internal sealed class RunWorker(
             // An active memory note has no window: it renders for as long as its message renders verbatim.
             if (reader.IsDBNull(0) || reader.GetString(0) == statusWindow) statusFrames.Add(RuntimeStatusFrames.Read(reader, 1));
         }
+        // A frame whose turn the user took back (TranscriptVisibility) is not in the context, so what it said is said again.
+        var shown = durableMessages.Select(message => message.Id).ToHashSet();
+        statusFrames.RemoveAll(frame => frame.Kind != RuntimeFrameKind.ToolResultNote && !shown.Contains(frame.AnchorMessageId));
         await reader.DisposeAsync();
         await ownerDb.CommitAsync(cancellationToken);
 
@@ -6513,10 +6516,8 @@ internal sealed class RunWorker(
             await SubagentNumber.RecordPromptAsync(connectionString, claim, context.ScopeId, number.InPrompt, cancellationToken);
             return context;
         }
-        // A notice whose turn the user took back is no longer part of the conversation.
-        var visible = context.DurableMessages.Select(message => message.Id).ToHashSet();
-        var said = context.Frames.LastOrDefault(frame => frame.Kind == RuntimeFrameKind.SubagentNumber && visible.Contains(frame.AnchorMessageId))
-            is { } last ? int.Parse(last.SourceSha256!, CultureInfo.InvariantCulture) : number.InPrompt;
+        var said = context.Frames.LastOrDefault(frame => frame.Kind == RuntimeFrameKind.SubagentNumber) is { } last
+            ? int.Parse(last.SourceSha256!, CultureInfo.InvariantCulture) : number.InPrompt;
         if (said == number.Current || context.StatusRecorded || context.DurableTools.Any(tool => tool.RunId == claim.Id)
             || context.DurableMessages.Any(message => message.RunId == claim.Id && message.RunSequence > 0)
             || context.Frames.Any(frame => frame.Kind == RuntimeFrameKind.SubagentNumber && frame.AnchorMessageId == context.StatusAnchor))

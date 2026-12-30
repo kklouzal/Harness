@@ -66,6 +66,21 @@ public sealed class DesktopTurnsTests
     }
 
     [Fact]
+    public async Task ACallThatEndsAfterItsRunDoesNotFreeTheDesktopOfTheNextOne()
+    {
+        var turns = new DesktopTurns(TimeProvider.System);
+        var team = Guid.NewGuid();
+        var (first, second) = (new Agent(team), new Agent(team));
+        var late = (await TakeAsync(turns, first)).Use!;
+        turns.Leave(first);
+        var (_, use) = await TakeAsync(turns, second);
+        late.Dispose();
+        Assert.False((await TakeAsync(turns, new Agent(team), 200)).Free);
+        Assert.Equal(0, second.Yields);
+        use!.Dispose();
+    }
+
+    [Fact]
     public async Task WaitingAgentsGetTheirTurnInTheOrderTheyAsked()
     {
         var turns = new DesktopTurns(TimeProvider.System);

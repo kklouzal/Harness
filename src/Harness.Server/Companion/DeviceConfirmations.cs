@@ -775,7 +775,6 @@ internal sealed class DeviceConfirmationService(IConfiguration configuration, As
         DateTime CreatedAt, DateTime ExpiresAt, string? Subagent = null);
 
     // The conversation's own and those of its subagents, at any depth; in a subagent's conversation, that subagent's.
-
     internal static async Task<IReadOnlyList<View>> ListPendingAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction,
         Guid owner, Guid conversationId, CancellationToken token)
     {
