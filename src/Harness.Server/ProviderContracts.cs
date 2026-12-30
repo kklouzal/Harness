@@ -367,7 +367,10 @@ internal static class ProviderResultContract
                     > HarnessProviderLimits.MaxAssistantContentBytes)
             || partialTurn.ReasoningContent is { } reasoning
                 && (!TextBounds.IsPersistable(reasoning) || Encoding.UTF8.GetByteCount(reasoning)
-                    > HarnessProviderLimits.MaxReasoningContentBytes))
+                    > HarnessProviderLimits.MaxReasoningContentBytes)
+            || partialTurn.Kept is { } kept
+                && (!ValidText(kept.ContinuationId, HarnessProviderLimits.MaxNativeIdLength) || kept.AnsweredCalls < 0
+                    || kept.NativeTurnId is { } turn && !ValidText(turn, HarnessProviderLimits.MaxNativeIdLength)))
             throw new ProviderProtocolException(
                 "Provider returned invalid partial output.");
         return partialTurn;

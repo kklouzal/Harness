@@ -274,9 +274,6 @@ internal sealed class CodexAppServerRuntime(
         ArgumentNullException.ThrowIfNull(execution);
         if (string.IsNullOrWhiteSpace(execution.UserText))
             throw new ArgumentException("Codex app-server user input is required.", nameof(execution));
-        if (execution.ThreadId is not null && execution.HistoryItems is { Count: > 0 })
-            throw new ArgumentException(
-                "Codex history can only be injected while creating a new thread.", nameof(execution));
         var executionTimeout = timeout ?? DefaultExecutionTimeout;
         if (executionTimeout <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(timeout));
         CodexAppServerConnectionLease? lease = null;
@@ -285,6 +282,7 @@ internal sealed class CodexAppServerRuntime(
         string? turnId = null;
         var checkpointRequested = false;
         var checkpointCompleted = false;
+        var threadChanged = execution.ThreadId is null; // Something was sent that adds to the saved thread, or there was none.
         try
         {
             lease = await connectionHost.AcquireAsync(
@@ -350,6 +348,7 @@ internal sealed class CodexAppServerRuntime(
 
             if (execution.HistoryItems is { Count: > 0 } historyItems)
             {
+                threadChanged = true;
                 await connection.RequestAsync<CodexAppServerProtocol.ThreadInjectItemsResponse>(
                     CodexAppServerProtocol.ThreadInjectItemsMethod,
                     new CodexAppServerProtocol.ThreadInjectItemsParams(threadId, historyItems),
@@ -358,6 +357,7 @@ internal sealed class CodexAppServerRuntime(
             }
 
             using var notifications = connection.CollectProtocolNotifications(threadId);
+            threadChanged = true;
             var turnResponse = await connection.RequestAsync<CodexAppServerProtocol.TurnStartResponse>(
                 CodexAppServerProtocol.TurnStartMethod,
                 new CodexAppServerProtocol.TurnStartParams(
@@ -376,11 +376,13 @@ internal sealed class CodexAppServerRuntime(
             using var steeringLifetime = CancellationTokenSource.CreateLinkedTokenSource(
                 cancellationToken);
             Exception? steeringFailure = null;
+            var steeringUncertain = false;
             var steeringTask = execution.Steering is null
                 ? Task.CompletedTask
                 : PumpSteeringAsync(
                     connection, execution.Steering, threadId, turnId,
-                    executionTimeout, steeringLifetime.Token, additiveInputGate).ContinueWith(task =>
+                    executionTimeout, steeringLifetime.Token, additiveInputGate,
+                    () => Volatile.Write(ref steeringUncertain, true)).ContinueWith(task =>
                     {
                         if (task.Exception is { } failure)
                         {
@@ -405,7 +407,13 @@ internal sealed class CodexAppServerRuntime(
                     executionTimeout, steeringLifetime.Token,
                     onContextCheckpoint: () => checkpointRequested = true,
                     guidance: execution.Guidance, steering: execution.Steering,
-                    additiveInputGate: additiveInputGate);
+                    additiveInputGate: additiveInputGate,
+                    stopped: cancellationToken,
+                    steeringSettled: async token =>
+                    {
+                        await steeringTask.WaitAsync(token);
+                        return !Volatile.Read(ref steeringUncertain);
+                    });
             }
             catch (OperationCanceledException) when (steeringFailure is not null)
             {
@@ -436,8 +444,12 @@ internal sealed class CodexAppServerRuntime(
             await TryInterruptAsync(connection, threadId, turnId);
             throw;
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException exception) when (cancellationToken.IsCancellationRequested)
         {
+            if (exception is IHarnessProviderStreamFailure { PartialTurn.Kept: not null }) throw;
+            if (!threadChanged)
+                throw new CodexAppServerPartialCancellationException(exception,
+                    new(null, null, new(execution.ThreadId!, null, 0)));
             await TryInterruptAsync(connection, threadId, turnId);
             throw;
         }
@@ -479,9 +491,11 @@ internal sealed class CodexAppServerRuntime(
         string turnId,
         TimeSpan timeout,
         CancellationToken cancellationToken,
-        SemaphoreSlim additiveInputGate)
+        SemaphoreSlim additiveInputGate,
+        Action uncertain)
     {
         RunSteeringInstruction? current = null;
+        var sending = false;
         try
         {
             await foreach (var instruction in steering.ReadAllAsync(cancellationToken))
@@ -490,6 +504,7 @@ internal sealed class CodexAppServerRuntime(
                 await additiveInputGate.WaitAsync(cancellationToken);
                 try
                 {
+                    sending = true;
                     var response = await connection.RequestAsync<
                         CodexAppServerProtocol.TurnSteerResponse>(
                         CodexAppServerProtocol.TurnSteerMethod,
@@ -502,13 +517,16 @@ internal sealed class CodexAppServerRuntime(
                     RequireMatchingId(response.TurnId, turnId, "steered turn");
                     instruction.Accept();
                     current = null;
+                    sending = false;
                 }
                 finally { additiveInputGate.Release(); }
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            // The provider turn ended; its steering lane ends with it.
+            // The provider turn ended; its steering lane ends with it. Codex may have taken an instruction whose answer
+            // did not arrive, and its sender is told that it was not delivered.
+            if (sending) uncertain();
             current?.Close();
         }
         catch (Exception exception)
@@ -536,14 +554,17 @@ internal sealed class CodexAppServerRuntime(
         Action onContextCheckpoint,
         GuidanceTransport? guidance = null,
         IRunSteeringSource? steering = null,
-        SemaphoreSlim? additiveInputGate = null)
+        SemaphoreSlim? additiveInputGate = null,
+        // The caller's own stop, which cancellationToken also carries, and whether the thread took no steering instruction
+        // that its sender believes undelivered.
+        CancellationToken stopped = default,
+        Func<CancellationToken, Task<bool>>? steeringSettled = null)
     {
         var assistant = new StringBuilder();
         var reasoning = new StringBuilder();
         var pendingOutput = new List<OutputItemBuilder>();
         var assistantBytes = 0;
         var reasoningBytes = 0;
-        var seenToolCallIds = new HashSet<string>(StringComparer.Ordinal);
         var hasAssistantItem = false;
         string? activeAssistantItemId = null;
         var activeAssistantStartLength = 0;
@@ -561,6 +582,12 @@ internal sealed class CodexAppServerRuntime(
         var assistantItemStarted = false;
         var composingTools = new HashSet<string>(StringComparer.Ordinal);
         CodexAppServerRemoteException? checkpointInterruptRejection = null;
+        var answeredCalls = 0;
+        var guidanceInFlight = false;
+        var limited = false;
+        // A notification that was read and not yet handled, and whether notificationWait still holds an unread one.
+        SequencedNotification? arrived = null;
+        var waiting = true;
 
         TimeoutException CheckpointTimeout() => new(
             "Codex app-server did not settle the context checkpoint within its configured timeout.",
@@ -603,10 +630,13 @@ internal sealed class CodexAppServerRuntime(
                 if (notificationWait.IsCompleted)
                 {
                     var sequencedNotification = await notificationWait;
+                    waiting = false;
                     do
                     {
                         var notification = sequencedNotification.Value;
+                        arrived = sequencedNotification;
                         pendingWaits.Token.ThrowIfCancellationRequested();
+                        arrived = null;
                         if (terminal)
                             throw new CodexAppServerProtocolException("Codex app-server sent a duplicate or out-of-order terminal notification.");
                         switch (notification.Method)
@@ -844,7 +874,8 @@ internal sealed class CodexAppServerRuntime(
                                         var failure = completedTurn.Turn.Error?.Message is { } nativeError
                                             ? TextBounds.Truncate(nativeError, CodexAppServerClient.MaxErrorLength)
                                             : "Codex app-server turn failed.";
-                                        throw new CodexAppServerProtocolException(failure, completedTurn.Turn.Error?.Limited == true
+                                        limited = completedTurn.Turn.Error?.Limited == true;
+                                        throw new CodexAppServerProtocolException(failure, limited
                                             ? new NativeRateLimitException(failure, retryAfter: null) : null);
                                     }
                                     if (status == "interrupted" && !contextCheckpoint)
@@ -856,6 +887,7 @@ internal sealed class CodexAppServerRuntime(
                             sequencedNotification.Sequence);
                     } while (notifications.TryRead(out sequencedNotification));
                     notificationWait = notifications.ReadAsync(pendingWaits.Token).AsTask();
+                    waiting = true;
                 }
 
                 if (terminal && requestWait.IsCompleted)
@@ -945,9 +977,6 @@ internal sealed class CodexAppServerRuntime(
                             toolCall.CallId, "tool call", HarnessProviderLimits.MaxToolCallIdLength);
                         RequireBoundedId(
                             toolCall.Tool, "tool", HarnessProviderLimits.MaxToolNameLength);
-                        if (!seenToolCallIds.Add(toolCall.CallId))
-                            throw new CodexAppServerProtocolException(
-                                "Codex app-server repeated a dynamic-tool call ID.");
                         if (toolCall.Arguments.ValueKind == JsonValueKind.Undefined)
                             throw new CodexAppServerProtocolException(
                                 "Codex app-server omitted dynamic-tool arguments.");
@@ -1004,6 +1033,7 @@ internal sealed class CodexAppServerRuntime(
                         request, response, timeout: inactivityTimeout,
                         cancellationToken: pendingWaits.Token);
                     unanswered = null;
+                    answeredCalls++;
                     guidanceBoundary = !response.ContextCheckpointRequested && !finalAnswer;
                     if (response.ContextCheckpointRequested)
                     {
@@ -1032,11 +1062,13 @@ internal sealed class CodexAppServerRuntime(
                     // This is the provider's legal additive-input route, not a
                     // claim that Core can pause unseen native inference. Never
                     // create a turn or fall back to interrupt/reconstruction.
+                    guidanceInFlight = true;
                     guidanceStopped = !await DeliverGuidanceAsync(connection, threadId, turnId, guidance,
                         steering, additiveInputGate, cancellationToken,
                         () => !terminal && !finalAnswer && !nativeCompacting && !contextCheckpoint
                             && !assistantItemStarted && activeAssistantItemId is null && composingTools.Count == 0
                             && !notificationWait.IsCompleted && !requestWait.IsCompleted && !notifications.HasUnprocessedRequests);
+                    guidanceInFlight = false;
                 }
             }
         }
@@ -1047,8 +1079,9 @@ internal sealed class CodexAppServerRuntime(
         }
         catch (OperationCanceledException exception)
         {
-            var partial = PartialTurn(pendingOutput);
-            if (partial.Content is not null || partial.ReasoningContent is not null)
+            var kept = stopped.IsCancellationRequested ? await KeepStoppedThreadAsync() : null;
+            var partial = PartialTurn(pendingOutput) with { Kept = kept };
+            if (partial.Content is not null || partial.ReasoningContent is not null || kept is not null)
                 throw new CodexAppServerPartialCancellationException(exception, partial);
             throw;
         }
@@ -1060,7 +1093,10 @@ internal sealed class CodexAppServerRuntime(
             var failure = exception is ChannelClosedException { InnerException: CodexAppServerProtocolException transport }
                 ? transport : exception;
             var partial = PartialTurn(pendingOutput);
-            if (partial.Content is not null || partial.ReasoningContent is not null)
+            // Codex keeps the thread of a turn that a usage limit or an overload ended, with all that the turn finished.
+            if (limited && partial is { Content: null, ReasoningContent: null } && additiveInputGate?.CurrentCount != 0)
+                partial = partial with { Kept = new(threadId, turnId, answeredCalls) };
+            if (partial.Content is not null || partial.ReasoningContent is not null || partial.Kept is not null)
             {
                 if (failure is CodexAppServerProtocolException protocol)
                     throw new CodexAppServerPartialProtocolException(protocol, partial);
@@ -1084,7 +1120,80 @@ internal sealed class CodexAppServerRuntime(
         }
 
         throw new InvalidOperationException("Codex app-server collection ended without a terminal result.");
+
+        // Codex ends an interrupted turn at once and keeps its thread: the turn's input, each finished item and each answered
+        // call. Only the turn's own terminal event proves that; anything less, and the next turn starts a new thread.
+        async Task<NativeKeptTurn?> KeepStoppedThreadAsync()
+        {
+            if (terminal || contextCheckpoint || guidanceInFlight) return null;
+            using var deadline = new CancellationTokenSource(StopSettlement);
+            try
+            {
+                // Before the open call is refused (below): an answer first would start one more model request.
+                await connection.RequestAsync<CodexAppServerProtocol.TurnInterruptResponse>(
+                    CodexAppServerProtocol.TurnInterruptMethod,
+                    new CodexAppServerProtocol.TurnInterruptParams(threadId, turnId), StopSettlement, deadline.Token);
+                var ended = arrived is { } read && EndsTurn(read);
+                if (waiting)
+                {
+                    waiting = false;
+                    await IgnoreCancellationAsync(notificationWait);
+                    if (!ended && notificationWait.IsCompletedSuccessfully) ended = EndsTurn(notificationWait.Result);
+                }
+                while (!ended) ended = EndsTurn(await notifications.ReadAsync(deadline.Token));
+                if (steeringSettled is not null && !await steeringSettled(deadline.Token)) return null;
+                // Codex drops the message it was still writing. The person has read it, so the thread gets it as well.
+                if (activeAssistantItemId is not null
+                    && pendingOutput.Find(item => !item.Reasoning && item.ItemId == activeAssistantItemId)?.Text.ToString() is { } unfinished
+                    && !string.IsNullOrWhiteSpace(unfinished))
+                    await connection.RequestAsync<CodexAppServerProtocol.ThreadInjectItemsResponse>(
+                        CodexAppServerProtocol.ThreadInjectItemsMethod,
+                        new CodexAppServerProtocol.ThreadInjectItemsParams(threadId, [CodexMessageTranslator.AssistantText(unfinished)]),
+                        StopSettlement, deadline.Token);
+                return new(threadId, turnId, answeredCalls);
+            }
+            // The turn is stopped either way. What is lost is only the proof that its thread can go on.
+            catch (Exception exception) when (exception is OperationCanceledException or TimeoutException or ChannelClosedException
+                or CodexAppServerProtocolException or CodexAppServerRemoteException or ProviderUnavailableException or IOException)
+            {
+                return null;
+            }
+        }
+
+        // The rest of a stopped turn's events: a message that was finished in the meantime is in the thread.
+        bool EndsTurn(SequencedNotification received)
+        {
+            var notification = received.Value;
+            if (notification.Method == CodexAppServerProtocol.TurnCompletedMethod)
+            {
+                var completed = Deserialize<CodexAppServerProtocol.TurnCompletedNotification>(notification.Params, notification.Method);
+                ValidateScope(completed.ThreadId, completed.Turn?.Id!, threadId, turnId);
+                if (completed.Turn!.Status is not ("interrupted" or "completed"))
+                    throw new CodexAppServerProtocolException("Codex app-server did not confirm the interrupt.");
+                return true;
+            }
+            if (notification.Method == CodexAppServerProtocol.ItemCompletedMethod)
+            {
+                var item = Deserialize<CodexAppServerProtocol.ItemCompletedNotification>(notification.Params, notification.Method);
+                ValidateScope(item.ThreadId, item.TurnId, threadId, turnId);
+                RequireObject(item.Item, "completed item");
+                if (item.Item.TryGetProperty("type", out var type) && ReadText(type) == "agentMessage"
+                    && item.Item.TryGetProperty("id", out var id) && item.Item.TryGetProperty("text", out var text))
+                {
+                    var itemId = RequireId(ReadText(id), "item");
+                    if (Encoding.UTF8.GetByteCount(ReadText(text)) > HarnessProviderLimits.MaxAssistantContentBytes)
+                        throw new CodexAppServerProtocolException("Codex app-server assistant output exceeded its size limit.");
+                    ReplaceOutput(pendingOutput, itemId, ReadText(text));
+                    if (itemId == activeAssistantItemId) activeAssistantItemId = null;
+                }
+            }
+            notifications.AcknowledgeNotification(received.Sequence);
+            return false;
+        }
     }
+
+    // How long a stopped turn may take to confirm that it ended. Codex answers in milliseconds.
+    private static readonly TimeSpan StopSettlement = TimeSpan.FromSeconds(5);
 
     internal static async Task<bool> DeliverGuidanceAsync(CodexAppServerConnection connection,
         string threadId, string turnId, GuidanceTransport guidance, IRunSteeringSource? steering,

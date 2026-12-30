@@ -143,9 +143,8 @@ internal static class OpenAiChatStreamParser
 
             if (state.FinishReason == "length")
             {
-                var cutCalls = CutCalls(calls);
                 throw new ProviderCompletionLimitException(providerLabel, Partial(text), state.Usage, state.ProviderMetrics,
-                    cutCalls ?? [], cutToolCallIdentityMissing: cutCalls is null);
+                    calls.Select(Received).ToArray());
             }
 
             var hasCalls = calls.Count != 0;
@@ -169,19 +168,9 @@ internal static class OpenAiChatStreamParser
                 normalized.Content, reasoningContent, [], finishReason, state.Usage,
                 state.ProviderMetrics);
 
-            var result = new List<ProviderToolCall>(calls.Count);
-            var ids = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var call in calls)
-            {
-                if (string.IsNullOrWhiteSpace(call.Id) || call.Type != "function" || string.IsNullOrWhiteSpace(call.Name))
-                    throw Protocol(providerLabel, "returned an incomplete function tool call.");
-                if (!ids.Add(call.Id)) throw Protocol(providerLabel, $"returned duplicate tool-call ID '{Bound(call.Id)}'.");
-                result.Add(call.Oversized
-                    ? new ProviderToolCall(call.Id, call.Name, HarnessToolCall.OversizedArgumentsPlaceholder(call.ArgumentBytes), call.ArgumentBytes)
-                    : new ProviderToolCall(call.Id, call.Name, call.Arguments.ToString()));
-            }
+            if (calls.Any(call => call.Type != "function")) throw Protocol(providerLabel, "returned an incomplete function tool call.");
             return new ProviderTurn(
-                hasContent ? normalized.Content : null, reasoningContent, result, finishReason,
+                hasContent ? normalized.Content : null, reasoningContent, calls.Select(Received).ToArray(), finishReason,
                 state.Usage, state.ProviderMetrics);
         }
         catch (OperationCanceledException exception)
@@ -198,22 +187,11 @@ internal static class OpenAiChatStreamParser
         }
     }
 
-    // The calls in progress at an output-limit stop. Without an ID and name for
-    // each, no trustworthy receipt can answer them (null).
-    private static IReadOnlyList<ProviderToolCall>? CutCalls(List<ToolCallBuilder> calls)
-    {
-        var result = new List<ProviderToolCall>(calls.Count);
-        var ids = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var call in calls)
-        {
-            if (string.IsNullOrWhiteSpace(call.Id) || string.IsNullOrWhiteSpace(call.Name) || !ids.Add(call.Id))
-                return null;
-            result.Add(call.Oversized
-                ? new ProviderToolCall(call.Id, call.Name, HarnessToolCall.OversizedArgumentsPlaceholder(call.ArgumentBytes), call.ArgumentBytes)
-                : new ProviderToolCall(call.Id, call.Name, call.Arguments.ToString()));
-        }
-        return result;
-    }
+    // A call without a usable ID gets one, and a call without a usable name keeps its place under a stand-in, so that Core can
+    // answer every call the model wrote. Core also gives a repeated ID a new one.
+    private static ProviderToolCall Received(ToolCallBuilder call) => new(call.Id ?? HarnessToolCall.NewCallId(), call.Name ?? HarnessToolCall.Unnamed,
+        call.Oversized ? HarnessToolCall.OversizedArgumentsPlaceholder(call.ArgumentBytes) : call.Arguments.ToString(),
+        call.Oversized ? call.ArgumentBytes : null);
 
     private static PartialProviderTurn Partial(ReasoningMarkupNormalizer text)
     {
@@ -876,10 +854,10 @@ internal static class OpenAiChatStreamParser
         var call = calls[index];
 
         // A continuation delta may repeat id, type and name as JSON null (vLLM does): absent, not a change.
-        if (item.TryGetProperty("id", out var id) && id.ValueKind != JsonValueKind.Null)
-            SetStable(ref call.Id, ReadBoundedString(
-                id, "tool-call ID", HarnessProviderLimits.MaxToolCallIdLength, providerLabel),
-                "tool-call ID", providerLabel);
+        // An ID or a name that cannot be kept (a model can write either) counts as absent too: see Received.
+        if (item.TryGetProperty("id", out var id) && id.ValueKind != JsonValueKind.Null
+            && ReadIdentity(id, "tool-call ID", HarnessProviderLimits.MaxToolCallIdLength, providerLabel) is { } identity)
+            SetStable(ref call.Id, identity, "tool-call ID", providerLabel);
         if (item.TryGetProperty("type", out var type) && type.ValueKind != JsonValueKind.Null)
             SetStable(ref call.Type, ReadBoundedString(
                 type, "tool-call type", MaxToolCallFieldLength, providerLabel),
@@ -890,9 +868,8 @@ internal static class OpenAiChatStreamParser
             if (function.ValueKind != JsonValueKind.Object) throw Protocol(providerLabel, "returned an invalid function tool-call delta.");
             if (function.TryGetProperty("name", out var name) && name.ValueKind != JsonValueKind.Null)
             {
-                SetStable(ref call.Name, ReadBoundedString(
-                    name, "tool name", HarnessProviderLimits.MaxToolNameLength, providerLabel),
-                    "tool name", providerLabel);
+                if (ReadIdentity(name, "tool name", HarnessProviderLimits.MaxToolNameLength, providerLabel) is { } named)
+                    SetStable(ref call.Name, named, "tool name", providerLabel);
                 hasOutput = true;
             }
             if (function.TryGetProperty("arguments", out var arguments) && arguments.ValueKind != JsonValueKind.Null)
@@ -917,7 +894,16 @@ internal static class OpenAiChatStreamParser
         if (call.StartPublished || call.Id is null || call.Type != "function" || call.Name is null)
             return null;
         call.StartPublished = true;
-        return new ProviderToolCallStart(call.Id, call.Name);
+        // A repeated ID is announced once; Core tells the calls apart when it takes the reply.
+        return calls.Any(other => !ReferenceEquals(other, call) && other.StartPublished && other.Id == call.Id)
+            ? null : new ProviderToolCallStart(call.Id, call.Name);
+    }
+
+    private static string? ReadIdentity(JsonElement value, string field, int maxLength, string providerLabel)
+    {
+        if (value.ValueKind != JsonValueKind.String) throw Protocol(providerLabel, $"returned a missing or invalid {field}.");
+        var text = ReadText(value, providerLabel, field).Trim();
+        return text.Length is 0 || text.Length > maxLength ? null : text;
     }
 
     private static string ReadBoundedString(
@@ -959,7 +945,6 @@ internal static class OpenAiChatStreamParser
 
     private static ProviderProtocolViolationException Protocol(string providerLabel, string detail, Exception? inner = null) =>
         new($"{providerLabel} {detail}", inner);
-    private static string Bound(string value) => TextBounds.Truncate(value, 200);
 
     private sealed class ParserState
     {
@@ -1052,22 +1037,19 @@ internal static class OpenAiChatStreamParser
             PartialProviderTurn partialTurn,
             ProviderUsage? usage,
             HarnessProviderMetrics? providerMetrics = null,
-            IReadOnlyList<ProviderToolCall>? cutToolCalls = null,
-            bool cutToolCallIdentityMissing = false)
+            IReadOnlyList<ProviderToolCall>? cutToolCalls = null)
             : base($"{providerLabel} exhausted its completion-token budget (finish_reason 'length').")
         {
             PartialTurn = partialTurn;
             Usage = usage;
             ProviderMetrics = providerMetrics;
             CutToolCalls = cutToolCalls ?? [];
-            CutToolCallIdentityMissing = cutToolCallIdentityMissing;
         }
 
         public PartialProviderTurn PartialTurn { get; }
         public ProviderUsage? Usage { get; }
         public HarnessProviderMetrics? ProviderMetrics { get; }
         public IReadOnlyList<ProviderToolCall> CutToolCalls { get; }
-        public bool CutToolCallIdentityMissing { get; }
         IReadOnlyList<HarnessToolCall> IHarnessCompletionLimitFailure.CutToolCalls =>
             CutToolCalls.Select(call => new HarnessToolCall(call.Id, call.Name, call.ArgumentsJson)
             {

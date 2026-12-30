@@ -163,6 +163,91 @@ public sealed class ClaudeCodeRuntimeTests
         Assert.Equal([Png, freshPng], images);
     }
 
+    private static object Text(string text) => new { type = "text", text };
+    private static object ToolUse(string id, string name, string json = "{}") => new { type = "tool_use", id, name, json };
+
+    // What a request says, without the cache marks that move with its end.
+    private static string[] Said(JsonElement request) => [.. request.GetProperty("messages").EnumerateArray().Select(message =>
+        message.GetProperty("role").GetString() + ": " + (message.GetProperty("content") is { ValueKind: JsonValueKind.Array } blocks
+            ? string.Concat(blocks.EnumerateArray().Select(block => string.Join(' ', block.EnumerateObject().Where(property => property.Name != "cache_control")
+                .Select(property => property.Value.GetRawText())))) : JsonSerializer.Serialize("text") + " " + message.GetProperty("content").GetRawText()))];
+
+    // The point of the kept session: after a Stop the next request starts with all that was sent, and the reply that was cut is in it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AStoppedNativeTurnGoesOnInItsSession(bool duringATool)
+    {
+        await using var fixture = await NativeFixture.CreateAsync();
+        fixture.MaximumRequests = 4;
+        var tool = ClaudeCodeProtocol.ToolPrefix + HarnessToolCatalog.All[0].Name;
+        fixture.Script = request => request switch
+        {
+            1 => ([Text("Before the tool."), ToolUse("toolu_one", tool)], false),
+            2 => duringATool ? ([ToolUse("toolu_two", tool)], false) : ([Text("The first half of a reply")], true),
+            _ => ([Text("Done.")], false)
+        };
+        using var stop = new CancellationTokenSource();
+        var calls = 0;
+        var stopped = await Assert.ThrowsAsync<ClaudeCodeStreamCancellation>(() => fixture.Runtime.ExecuteAsync(fixture.Provider, new(
+            [HarnessMessage.Instruction("Policy."), HarnessMessage.User("First request.")], fixture.Provider.Model, Tools: [HarnessToolCatalog.All[0]],
+            OrderedToolCallback: async (_, token) =>
+            {
+                if (++calls == 1) return new("The first receipt.", true);
+                await stop.CancelAsync();
+                await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                throw new InvalidOperationException("Unreachable.");
+            },
+            ContentDeltaCallback: async text => { if (text.Contains("first half", StringComparison.Ordinal)) await stop.CancelAsync(); }), stop.Token));
+
+        var kept = Assert.IsType<NativeKeptTurn>(stopped.PartialTurn.Kept);
+        Assert.Equal(1, kept.AnsweredCalls);
+        Assert.NotNull(kept.NativeTurnId);
+        if (!duringATool) Assert.EndsWith("The first half of a reply", stopped.PartialTurn.Content, StringComparison.Ordinal);
+        var next = await fixture.Runtime.ExecuteAsync(fixture.Provider, new([HarnessMessage.User("Second request.")], fixture.Provider.Model,
+            Tools: [HarnessToolCatalog.All[0]], ContinuationId: kept.ContinuationId,
+            ContinuationScope: await fixture.Runtime.GetContinuationScopeAsync(fixture.Provider, CancellationToken.None),
+            OrderedToolCallback: (_, _) => throw new InvalidOperationException("No call.")), CancellationToken.None);
+
+        Assert.Equal(kept.ContinuationId, next.ContinuationId);
+        var (last, resumed) = (fixture.Requests[1], fixture.Requests[2]);
+        Assert.Equal(last.GetProperty("system").GetRawText(), resumed.GetProperty("system").GetRawText());
+        Assert.Equal(last.GetProperty("tools").GetRawText(), resumed.GetProperty("tools").GetRawText());
+        var (before, after) = (Said(last), Said(resumed));
+        Assert.Equal(before, after[..before.Length]);
+        Assert.Contains("Second request.", after[^1], StringComparison.Ordinal);
+        Assert.Contains(duringATool ? "toolu_two" : "The first half of a reply", string.Concat(after[before.Length..]), StringComparison.Ordinal);
+    }
+
+    // Calls that Claude Code answers itself are recorded with its words, and a repeated ID is a call like any other.
+    [Fact]
+    public async Task BadCallsDoNotEndANativeTurn()
+    {
+        await using var fixture = await NativeFixture.CreateAsync();
+        fixture.MaximumRequests = 4;
+        var tool = ClaudeCodeProtocol.ToolPrefix + HarnessToolCatalog.All[0].Name;
+        fixture.Script = request => request switch
+        {
+            1 => ([ToolUse("toolu_a", "Bash"), ToolUse("toolu_b", tool, "{bad")], false),
+            2 => ([ToolUse("toolu_c", tool, "[1]")], false),
+            3 => ([ToolUse("toolu_c", tool)], false),
+            _ => ([Text("Done.")], false)
+        };
+        var calls = new List<HarnessToolCall>();
+        var result = await fixture.Runtime.ExecuteAsync(fixture.Provider, new([HarnessMessage.User("Work.")], fixture.Provider.Model,
+            Tools: [HarnessToolCatalog.All[0]], OrderedToolCallback: (invocation, _) =>
+            {
+                calls.Add(invocation.Call);
+                return Task.FromResult(new HarnessToolResult("Receipt.", true));
+            }), CancellationToken.None);
+
+        Assert.Equal(HarnessFinishReason.Completed, result.FinishReason);
+        Assert.Equal(["Bash", HarnessToolCatalog.All[0].Name, HarnessToolCatalog.All[0].Name, HarnessToolCatalog.All[0].Name], calls.Select(call => call.Name));
+        Assert.Equal([true, true, false, false], calls.Select(call => call.Refusal is not null));
+        Assert.Contains("Bash", calls[0].Refusal, StringComparison.Ordinal);
+        Assert.DoesNotContain("tool_use_error", calls[0].Refusal, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task ActualNativeCheckpointInterruptStopsBeforeAnotherModelRequest()
     {
@@ -434,6 +519,8 @@ public sealed class ClaudeCodeRuntimeTests
         internal IReadOnlyList<JsonElement> Requests => _requests.ToArray();
         internal int ToolsToCall { get => Volatile.Read(ref _toolsToCall); set => Volatile.Write(ref _toolsToCall, value); }
         internal int MaximumRequests { get; set; } = 3;
+        /// <summary>The blocks of each response by its number: text, or a call with its arguments as raw text. A held one never ends.</summary>
+        internal Func<int, (object[] Blocks, bool Hold)>? Script { get; set; }
 
         private NativeFixture(string native)
         {
@@ -487,6 +574,7 @@ public sealed class ClaudeCodeRuntimeTests
                         .Where(message => message.GetProperty("content").ValueKind == JsonValueKind.Array)
                         .SelectMany(message => message.GetProperty("content").EnumerateArray())
                         .Any(block => block.GetProperty("type").GetString() == "tool_result");
+                    var scripted = Script?.Invoke(Requests.Count);
                     var callTools = !returned && ToolsToCall > 0;
                     var blocks = new List<object> { new { type = "text", text = callTools ? "Before tools." : "After tools." } };
                     if (callTools)
@@ -498,6 +586,11 @@ public sealed class ClaudeCodeRuntimeTests
                                 name = tool.GetProperty("name").GetString(),
                                 input = new { }
                             }));
+                    if (scripted is { } script)
+                    {
+                        blocks = [.. script.Blocks];
+                        callTools = blocks.Any(block => JsonSerializer.SerializeToElement(block).GetProperty("type").GetString() == "tool_use");
+                    }
                     var result = new StringBuilder();
                     void Event(string kind, object value) => result.Append("event: ").Append(kind).Append("\ndata: ")
                         .Append(JsonSerializer.Serialize(value)).Append("\n\n");
@@ -532,9 +625,19 @@ public sealed class ClaudeCodeRuntimeTests
                             type = "content_block_delta",
                             index,
                             delta = kind == "text" ? (object)new { type = "text_delta", text = block.GetProperty("text").GetString() }
-                                : new { type = "input_json_delta", partial_json = "{}" }
+                                : new { type = "input_json_delta", partial_json = block.TryGetProperty("json", out var json) ? json.GetString() : "{}" }
                         });
+                        if (scripted is { Hold: true } && index == blocks.Count - 1) break;
                         Event("content_block_stop", new { type = "content_block_stop", index });
+                    }
+                    if (scripted is { Hold: true })
+                    {
+                        // The client leaves this response when its turn is stopped.
+                        context.Response.ContentType = "text/event-stream";
+                        context.Response.SendChunked = true;
+                        await context.Response.OutputStream.WriteAsync(Encoding.UTF8.GetBytes(result.ToString()), _stop.Token);
+                        await context.Response.OutputStream.FlushAsync(_stop.Token);
+                        continue;
                     }
                     Event("message_delta", new { type = "message_delta", delta = new { stop_reason = callTools ? "tool_use" : "end_turn", stop_sequence = (string?)null }, usage = new { output_tokens = 12 } });
                     Event("message_stop", new { type = "message_stop" });

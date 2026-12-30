@@ -432,7 +432,8 @@ internal sealed record RunResumeState
     [JsonPropertyName("runSequence")] public int RunSequence { get; init; } = 1;
     [JsonPropertyName("toolSequence")] public int ToolSequence { get; init; }
     [JsonPropertyName("providerSteps")] public int ProviderSteps { get; init; }
-    [JsonPropertyName("textualCorrections")] public int TextualCorrections { get; init; }
+    // Replies in a row whose tool calls could not run (BadToolCallStreak). The stored name is from when only calls written as text counted.
+    [JsonPropertyName("textualCorrections")] public int BadToolCalls { get; init; }
     [JsonPropertyName("outputLimitRecoveries")] public int OutputLimitRecoveries { get; init; }
     // The final-reply notice (RunWorker.FinalReply: step limit or a cron run's time limit) is in the run's input.
     [JsonPropertyName("stepLimitNoticeSent")] public bool StepLimitNoticeSent { get; init; }
@@ -461,7 +462,7 @@ internal sealed record RunResumeState
         try { state = JsonSerializer.Deserialize<RunResumeState>(json, Json); }
         catch (JsonException exception) { throw new InvalidOperationException("The run's pause record is unreadable.", exception); }
         if (state is null || state.V != Version || state.RunSequence < 1 || state.ToolSequence < 0 || state.ProviderSteps < 0
-            || state.TextualCorrections < 0 || state.OutputLimitRecoveries < 0 || state.Usage is null
+            || state.BadToolCalls < 0 || state.OutputLimitRecoveries < 0 || state.Usage is null
             || state.Partial is { } partial && !partial.Valid || state.Failure is { Length: 0 or > 1000 })
             throw new InvalidOperationException("The run's pause record is invalid.");
         return state;
