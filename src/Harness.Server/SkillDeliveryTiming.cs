@@ -114,10 +114,10 @@ internal sealed partial class SkillContextSession
     // The use rows of newly accepted deliveries, in the acceptance transaction (SkillOutcomeStore; a multi-user
     // channel conversation records none).
     private async Task RecordUsesAsync(Npgsql.NpgsqlConnection connection, Npgsql.NpgsqlTransaction transaction,
-        IEnumerable<(Guid Id, int Revision)> accepted, CancellationToken token)
+        IEnumerable<SkillDeliveryKey> accepted, CancellationToken token)
     {
         var window = SkillWindow.ForRun(claim.Id, claim.ConversationId, clock.GetUtcNow());
-        foreach (var (id, revision) in accepted)
+        foreach (var (id, revision, _) in accepted)
         {
             var (trigger, toolIndex) = attachedIds.Contains(id) ? (SkillTrigger.Attached, observedCalls)
                 : selectionReasons.GetValueOrDefault(id, (SkillTrigger.Task, observedCalls));

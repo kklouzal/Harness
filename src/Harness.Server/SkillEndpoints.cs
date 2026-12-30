@@ -128,11 +128,11 @@ internal static class SkillEndpoints
 
     internal const int MaximumListQueryCharacters = 160;
 
-    // The same rules a learned skill meets (SkillContract.Render), named by the part they concern.
+    // The same rules a learned skill meets, with more room (SkillContract.Render), named by the part they concern.
     private static IResult? Invalid(SkillDocument? document)
     {
         if (document is null) return Results.BadRequest(new { error = "A skill document is required." });
-        try { SkillContract.Render(document); return null; }
+        try { SkillContract.Render(document, userWritten: true); return null; }
         catch (ArgumentException exception)
         {
             var field = exception.ParamName;
@@ -341,7 +341,7 @@ internal static class SkillEndpoints
     internal sealed record SkillActivationRequest(int ExpectedRevision);
     // ExpiresAt is when the inactivity sweep may remove the skill unless a qualifying use renews it first.
     // ExpiresAt is null for the owner's own skills (origin "user"), which the sweep never removes. DeliveredBytes is what
-    // one delivery occupies of the run's 24 KiB automatic window (SkillContextSession.MaximumAutomaticBytes).
+    // the whole text takes in the model's input, headers included.
     private sealed record SkillSummary(Guid Id, string Title, string Status, int Revision, string? RetirementReason, Guid? OriginAgentId, string? OriginAgentName,
         string Summary, DateTime? LastUsedAt, DateTime RevisedAt, DateTime? ExpiresAt, string Origin, int DeliveredBytes);
     internal sealed record UserSkillRequest(SkillDocument? Document, int? ExpectedRevision = null);

@@ -8,8 +8,10 @@ internal static class SkillLookupDelivery
     internal static async Task<string> CompleteAsync(string connectionString, RunWorker.RunClaim claim,
         Guid agentId, Guid executionId, SkillStore? catalog, IReadOnlyList<StoredSkill> selected,
         CancellationToken cancellationToken, bool searchPerformed = true, IReadOnlyList<HarnessMessage>? currentPrompt = null,
-        IReadOnlySet<SkillRevisionIdentity>? knownProcedures = null, string? inputNote = null)
+        IReadOnlySet<SkillRevisionIdentity>? knownProcedures = null, string? inputNote = null,
+        bool byId = false, int? part = null, long wholeBytes = 0)
     {
+        // byId: the model named the one skill, whose part it may also name. wholeBytes: the room for a large skill's whole text.
         if (selected.Count > 3 || selected.Select(skill => skill.Id).Distinct().Count() != selected.Count)
             throw new ArgumentException("Skill lookup delivery requires at most three distinct skills.");
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, claim.OwnerUserId, cancellationToken);
@@ -36,8 +38,9 @@ internal static class SkillLookupDelivery
             mode = SkillStore.ParseMode(await settings.ExecuteScalarAsync(cancellationToken) as string);
         }
         var delivered = new List<StoredSkill>();
+        var attached = new HashSet<Guid>();
         var withdrawn = false;
-        if (catalog is not null && mode == SkillMode.Active)
+        if (catalog is not null && (mode == SkillMode.Active || byId))
         {
             // Source writers take their source row before the derived skill row.
             // Match that order; missing historical sources remain allowed after
@@ -74,18 +77,27 @@ internal static class SkillLookupDelivery
             }
             foreach (var skill in selected.OrderBy(skill => skill.Id))
             {
-                await using var revision = new NpgsqlCommand("""
-                    SELECT r.body FROM skills s JOIN skill_revisions r ON r.skill_id=s.id AND r.revision=s.active_revision
-                    WHERE s.id=@id AND s.owner_user_id=@owner AND s.status='active'
-                      AND s.active_revision=@revision AND r.content_hash=@hash
-                      AND (s.origin='user' OR GREATEST(s.last_used_at,s.activated_at)>=clock_timestamp()-interval '120 days') FOR UPDATE OF s;
+                await using var revision = new NpgsqlCommand($"""
+                    SELECT r.body,@by_id AND {SkillStore.AttachedInConversationSql}
+                    FROM skills s JOIN skill_revisions r ON r.skill_id=s.id AND r.revision=s.active_revision
+                    WHERE s.id=@id AND s.owner_user_id=@owner AND s.active_revision=@revision AND r.content_hash=@hash
+                      AND (@active AND s.status='active'
+                        AND (s.origin='user' OR GREATEST(s.last_used_at,s.activated_at)>=clock_timestamp()-interval '120 days')
+                        OR @by_id AND {SkillStore.AttachedInConversationSql}) FOR UPDATE OF s;
                     """, connection, transaction);
                 revision.Parameters.AddWithValue("id", skill.Id);
                 revision.Parameters.AddWithValue("owner", claim.OwnerUserId);
                 revision.Parameters.AddWithValue("revision", skill.Revision);
                 revision.Parameters.AddWithValue("hash", skill.ContentHash);
-                if (await revision.ExecuteScalarAsync(cancellationToken) is string body && body == skill.Body)
+                revision.Parameters.AddWithValue("conversation", claim.ConversationId);
+                revision.Parameters.AddWithValue("active", mode == SkillMode.Active);
+                revision.Parameters.AddWithValue("by_id", byId);
+                await using var reader = await revision.ExecuteReaderAsync(cancellationToken);
+                if (await reader.ReadAsync(cancellationToken) && reader.GetString(0) == skill.Body)
+                {
                     delivered.Add(skill);
+                    if (reader.GetBoolean(1)) attached.Add(skill.Id);
+                }
                 else withdrawn = true;
             }
             // Preserve retrieval ranking rather than the order used for row locks.
@@ -95,10 +107,31 @@ internal static class SkillLookupDelivery
         if (knownProcedures is not null)
             alreadyAvailable.UnionWith(delivered.Where(skill => knownProcedures.Contains(new(skill.Id, skill.Revision, skill.ContentHash)))
                 .Select(skill => skill.Id));
-        var disabled = catalog is null || mode != SkillMode.Active;
+        var disabled = catalog is null || mode != SkillMode.Active && !byId;
         var omitted = false;
+        string? partNote = byId && !withdrawn && delivered.Count == 0 && catalog is not null
+            ? "No skill with this id can be read here; look for one with a query." : null;
+        int? sentPart = null;
+        // One large skill is read; among several matches it is only described, for the model to choose.
+        var reads = delivered is [{ IsLarge: true }];
+        if (delivered is [var only] && (part is not null || reads && !alreadyAvailable.Contains(only.Id)))
+        {
+            var parts = reads ? SkillForms.Parts(only.Body).Count : 1;
+            if (part > parts)
+            {
+                delivered.Clear();
+                (reads, partNote) = (false, $"This skill has {parts} part{(parts == 1 ? "" : "s")}; ask for one of them.");
+            }
+            else if (reads && (part is not null || Encoding.UTF8.GetByteCount(Serialize()) > wholeBytes))
+            {
+                sentPart = part ?? 1;
+                alreadyAvailable.Remove(only.Id);
+                partNote = $"Part {sentPart} of {parts}. " + (sentPart < parts
+                    ? $"Next: {SkillForms.ReadCall(only.Id, sentPart + 1)}." : "This is the last one.");
+            }
+        }
         var content = Serialize();
-        while (Encoding.UTF8.GetByteCount(content) > SkillLookupTool.MaximumResponseBytes && delivered.Count > 0)
+        while (!reads && Encoding.UTF8.GetByteCount(content) > SkillLookupTool.MaximumResponseBytes && delivered.Count > 0)
         {
             var removable = delivered.FindLastIndex(skill => !alreadyAvailable.Contains(skill.Id));
             if (removable < 0) throw new InvalidOperationException("Skill metadata exceeded the delivery budget.");
@@ -134,20 +167,21 @@ internal static class SkillLookupDelivery
         }
         // An explicit lookup is a new qualifying request even when its complete
         // procedure is already present. The tool receipt prevents double renewal.
-        foreach (var skill in delivered)
+        // A large skill among several matches was only described.
+        foreach (var skill in delivered.Where(skill => reads || !skill.IsLarge || alreadyAvailable.Contains(skill.Id)))
             if (!await catalog!.RecordUseAsync(connection, transaction, claim.OwnerUserId, agentId, skill.Id,
-                    $"lookup:{executionId}:{skill.Id}", cancellationToken, runId: claim.Id))
+                    $"lookup:{executionId}:{skill.Id}", cancellationToken, runId: claim.Id, attached: attached.Contains(skill.Id)))
                 throw new InvalidOperationException("Skill use eligibility changed before delivery committed.");
         await transaction.CommitAsync(cancellationToken);
         return content;
 
         string Serialize() => SkillLookupTool.Result(disabled ? "disabled" : delivered.Count > 0 ? "matched"
-            : omitted ? "budget_exceeded" : withdrawn || !searchPerformed ? "unavailable" : "no_match", delivered, omitted,
+            : omitted ? "budget_exceeded" : withdrawn || !searchPerformed || part is not null ? "unavailable" : "no_match", delivered, omitted,
             // The empty-query note says a search ran; when none did, it only says how to ask.
             ToolResultNote.Join(disabled || !searchPerformed ? inputNote is null ? null : SkillLookupTool.EmptyQueryNoSearchNote : inputNote,
-                disabled ? "Skill delivery is disabled or in shadow mode; lookups return nothing until the owner turns it on, so do not call again."
+                partNote ?? (disabled ? "Skill delivery is disabled or in shadow mode; lookups return nothing until the owner turns it on, so do not call again."
                 : withdrawn ? "Some selected guidance was withdrawn or changed before delivery."
-                    : !searchPerformed ? "No lookup was performed because task context or delivery configuration was unavailable." : null),
-            alreadyAvailable);
+                    : !searchPerformed ? "No lookup was performed because task context or delivery configuration was unavailable." : null)),
+            alreadyAvailable, sentPart, cards: !reads);
     }
 }

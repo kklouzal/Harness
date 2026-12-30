@@ -51,6 +51,17 @@ public sealed class UserSkillsPostgreSqlTests
             Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
             Assert.Equal("$.title", (await invalid.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("field").GetString());
         }
+        // Up to 64 KiB of text, in letters of three bytes here; one byte more is refused.
+        var full = SkillFormsTests.Sized(65_536);
+        foreach (var (document, status) in new[] { (full, HttpStatusCode.Created),
+            (full with { Procedure = [.. full.Procedure[..^1], full.Procedure[^1] + "z"] }, HttpStatusCode.BadRequest) })
+        {
+            using var response = await client.PostAsJsonAsync("/api/skills", new { document });
+            Assert.Equal(status, response.StatusCode);
+            var answer = await response.Content.ReadFromJsonAsync<JsonElement>();
+            if (status == HttpStatusCode.BadRequest) Assert.Contains("64 KiB", answer.GetProperty("error").GetString(), StringComparison.Ordinal);
+            else Assert.Equal(HttpStatusCode.NoContent, (await client.DeleteAsync($"/api/skills/{answer.GetProperty("id").GetGuid()}")).StatusCode);
+        }
         var id = await CreateAsync(client);
         Assert.Equal("user:user_authored:active:true", await Text(fixture.ConnectionString, """
             SELECT s.origin || ':' || r.validation || ':' || s.status || ':' || (s.agent_id IS NULL)::text

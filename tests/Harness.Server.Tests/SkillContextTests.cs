@@ -82,7 +82,7 @@ public sealed class SkillContextTests
         var small = ExampleSkill();
         var large = small with { Id = Guid.NewGuid(), Body = new string('x', 8192) };
         var exactBudget = Encoding.UTF8.GetByteCount(SkillContextSession.Render(small));
-        Assert.Equal(small, Assert.Single(SkillContextSession.SelectAutomatic([large, small], exactBudget, 1)));
+        Assert.Equal((small, SkillForm.Full), Assert.Single(SkillContextSession.SelectAutomatic([large, small], exactBudget, 1)));
         Assert.Empty(SkillContextSession.SelectAutomatic([small], exactBudget - 1, 1));
         Assert.Empty(SkillContextSession.SelectAutomatic([small], exactBudget, 0));
     }

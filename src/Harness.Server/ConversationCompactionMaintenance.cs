@@ -435,7 +435,7 @@ internal sealed class ConversationCompactionMaintenance(
                 recentResult.Content,
                 retainedGroups.SelectMany(group => group.Messages).DistinctBy(message => message.Id).ToArray(),
                 retainedGroups.SelectMany(group => group.Tools).ToArray(), replayPolicy: loaded.ReplayPolicy);
-            compactedTranscript = SkillContextSession.ReserveRebuild(compactedTranscript, loaded.Skills);
+            compactedTranscript = SkillContextSession.ReserveRebuild(compactedTranscript, loaded.Skills, newWindow: true);
             var contextUsageAfter = hasExactMetrics
                 ? ProviderResultContract.ValidatePromptTokenCount(
                     await CountPromptAsync(compactedTranscript))
@@ -463,7 +463,7 @@ internal sealed class ConversationCompactionMaintenance(
                 candidateCompaction,
                 retainedGroups.SelectMany(group => group.Messages).DistinctBy(message => message.Id).ToArray(),
                 retainedGroups.SelectMany(group => group.Tools).ToArray(), replayPolicy: loaded.ReplayPolicy);
-            withReceipt = SkillContextSession.ReserveRebuild(withReceipt, loaded.Skills);
+            withReceipt = SkillContextSession.ReserveRebuild(withReceipt, loaded.Skills, newWindow: true);
             var actualUsageAfter = hasExactMetrics
                 ? ProviderResultContract.ValidatePromptTokenCount(
                     await CountPromptAsync(withReceipt))

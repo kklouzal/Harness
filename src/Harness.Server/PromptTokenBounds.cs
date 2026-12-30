@@ -200,4 +200,10 @@ internal sealed class RunPromptBounds(PromptTokenBounds bounds, PromptTokenBound
         && underPressure?.Invoke(most, contextMaximum, reservedTokens) != true;
 
     internal int? Estimate(IReadOnlyList<HarnessMessage> messages) => (int?)bounds.Estimate(identity, tools(), messages);
+
+    /// <summary>Whether a counted prompt is at the compaction trigger.</summary>
+    internal bool UnderPressure(long promptTokens, int contextMaximum, int reservedTokens) =>
+        underPressure?.Invoke(promptTokens, contextMaximum, reservedTokens) == true;
+
+    internal bool Offers(string tool) => tools().Any(definition => definition.Name == tool);
 }

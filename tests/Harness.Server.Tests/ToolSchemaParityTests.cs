@@ -107,7 +107,7 @@ public sealed class ToolSchemaParityTests
         ],
         ["image_upscale"] = ["""{"source_image":"in.png","scale":4,"kind":"drawing"}"""],
         ["media_view"] = ["""{"path":"a.png"}"""],
-        ["skill_lookup"] = ["""{"query":"PostgreSQL migration"}"""],
+        ["skill_lookup"] = ["""{"query":"PostgreSQL migration"}""", """{"id":"5b7c1f7e-6b0f-4a51-9d52-0c5f3a1c7e11","part":2}"""],
         ["skill_save"] = ["""{"note":"Restore a bundle's source and diff it."}"""],
         ["memory_search"] = ["""{"query":"test database","limit":5}"""],
         ["memory_get"] = [$$"""{"id":"memory:{{Id}}"}"""],
