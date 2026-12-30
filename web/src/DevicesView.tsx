@@ -696,6 +696,10 @@ function ArchLinuxSteps() {
       {desktop.startup && <>
         <p>{desktop.name} does not start the companion when you sign in. Add this to <code>{desktop.startup.file}</code>:</p>
         <pre className="devices-commands"><code>{desktop.startup.lines.join('\n')}</code></pre>
+        {desktop.startup.older && <>
+          <p>If you have a <code>{desktop.startup.older.file}</code> instead, do not create that file: it would replace your settings. Add this to the one you have:</p>
+          <pre className="devices-commands"><code>{desktop.startup.older.lines.join('\n')}</code></pre>
+        </>}
       </>}
     </Fragment>)}
     <p>On Hyprland and Sway, agents can see the screen you share. They can use the mouse and keyboard only after someone at that computer turns on <strong>Direct control</strong> in the companion’s Settings.</p>
