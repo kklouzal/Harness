@@ -119,6 +119,13 @@ fn follow_orders(deliver: impl Fn(Order) + Send + 'static) -> std::io::Result<()
     Ok(())
 }
 
+/// The engine's user agent with this window named in it, by which the page knows where it is (web/src/companionWindow.ts). It stands
+/// right after the engine's own name because Harness keeps only the start of a user agent with a sign-in.
+fn user_agent(engine: &str, version: &str) -> String {
+    let (after, name) = ("like Gecko) ", format!("HarnessCompanion/{version}"));
+    if engine.contains(after) { engine.replacen(after, &format!("{after}{name} "), 1) } else { format!("{engine} {name}") }
+}
+
 /// Why a page did not open when its certificate is the reason. There is no way past it here: setup is where a person approves a root.
 const UNTRUSTED: &str = "This computer does not trust the certificate Harness answered with. If this computer was set up without the root certificate, run its setup file again and approve it.";
 
@@ -146,6 +153,19 @@ mod tests {
             assert_eq!(serde_json::from_str::<Order>(&line).unwrap(), order);
         }
         assert_eq!(serde_json::to_string(&Report::State { address: "https://h/".into(), focused: true }).unwrap(), r#"{"report":"state","address":"https://h/","focused":true}"#);
+    }
+
+    #[test]
+    fn the_window_is_named_within_what_harness_keeps_of_a_user_agent() {
+        for engine in [
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36 Edg/142.0.0.0",
+            "Mozilla/5.0 (X11; Ubuntu; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/60.5 Safari/605.1.15",
+        ] {
+            let agent = user_agent(engine, "0.1.0+0123456789ab");
+            assert!(agent[..128].contains(" HarnessCompanion/0.1.0+0123456789ab "), "{agent}");
+            assert_eq!(agent.replace("HarnessCompanion/0.1.0+0123456789ab ", ""), engine);
+        }
+        assert_eq!(user_agent("Engine/1", "2"), "Engine/1 HarnessCompanion/2");
     }
 
     #[test]

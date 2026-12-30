@@ -1,7 +1,7 @@
 //! WebKitGTK 6.0, opened at run time: the companion must start on a desktop that does not have it, and one program carries every
 //! role. Everything here runs on the thread that runs GTK, except the orders, which reach it through `g_idle_add`.
 use crate::site::{Site, Verdict, show_script};
-use crate::{Order, Placement, Report, Start, UNTRUSTED, follow_orders, report, state, unreachable_page};
+use crate::{Order, Placement, Report, Start, UNTRUSTED, follow_orders, report, state, unreachable_page, user_agent};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_double, c_int, c_uint, c_ulong, c_void};
@@ -44,6 +44,7 @@ library! {
     }
     "libglib-2.0.so.0" {
         fn g_free(Ptr);
+        fn g_get_user_special_dir(c_int) -> Text;
         fn g_idle_add(unsafe extern "C" fn(Ptr) -> c_int, Ptr) -> c_uint;
         fn g_list_append(Ptr, Ptr) -> Ptr;
         fn g_list_free(Ptr);
@@ -53,6 +54,7 @@ library! {
     }
     "libgio-2.0.so.0" {
         fn g_file_get_path(Ptr) -> *mut c_char;
+        fn g_file_new_for_path(Text) -> Ptr;
         fn g_tls_error_quark() -> u32;
     }
     "libgtk-4.so.1" {
@@ -71,6 +73,7 @@ library! {
         fn gtk_file_dialog_new() -> Ptr;
         fn gtk_file_dialog_save(Ptr, Ptr, Ptr, Option<Finished>, Ptr);
         fn gtk_file_dialog_save_finish(Ptr, Ptr, *mut *mut Error) -> Ptr;
+        fn gtk_file_dialog_set_initial_folder(Ptr, Ptr);
         fn gtk_file_dialog_set_initial_name(Ptr, Text);
         fn gtk_init_check() -> c_int;
         fn gtk_native_get_surface(Ptr) -> Ptr;
@@ -108,8 +111,9 @@ library! {
         fn webkit_policy_error_quark() -> u32;
         fn webkit_response_policy_decision_is_main_frame_main_resource(Ptr) -> c_int;
         fn webkit_response_policy_decision_is_mime_type_supported(Ptr) -> c_int;
+        fn webkit_settings_get_user_agent(Ptr) -> Text;
         fn webkit_settings_set_enable_media_stream(Ptr, c_int);
-        fn webkit_settings_set_user_agent_with_application_details(Ptr, Text, Text);
+        fn webkit_settings_set_user_agent(Ptr, Text);
         fn webkit_uri_request_get_uri(Ptr) -> Text;
         fn webkit_user_media_permission_is_for_audio_device(Ptr) -> c_int;
         fn webkit_user_media_permission_is_for_video_device(Ptr) -> c_int;
@@ -144,6 +148,7 @@ struct Error {
 
 // Constants of WebKitGTK 6.0 and GTK 4 as their headers define them.
 const TLS_ERRORS_FAIL: c_int = 1;
+const USER_DIRECTORY_DOWNLOAD: c_int = 2;
 const COOKIES_SQLITE: c_int = 1;
 const DECISION_RESPONSE: c_int = 2;
 const LOAD_COMMITTED: c_int = 2;
@@ -231,8 +236,8 @@ pub fn run(start: Start, site: Site) -> Result<(), String> {
         let window = (lib.gtk_window_new)();
         let view = new_view(&lib, c"network-session", session);
         let settings = (lib.webkit_web_view_get_settings)(view);
-        // How the page knows it is in this window (web/src/companionWindow.ts).
-        (lib.webkit_settings_set_user_agent_with_application_details)(settings, c"HarnessCompanion".as_ptr(), text(&start.version).as_ptr());
+        let agent = CStr::from_ptr((lib.webkit_settings_get_user_agent)(settings)).to_string_lossy().into_owned();
+        (lib.webkit_settings_set_user_agent)(settings, text(&user_agent(&agent, &start.version)).as_ptr());
         (lib.webkit_settings_set_enable_media_stream)(settings, 1);
 
         let ui: &'static Ui = Box::leak(Box::new(Ui {
@@ -629,6 +634,12 @@ unsafe extern "C" fn choose_destination(download: Ptr, name: Text, data: Ptr) ->
     unsafe {
         let dialog = (lib.gtk_file_dialog_new)();
         (lib.gtk_file_dialog_set_initial_name)(dialog, name);
+        let downloads = (lib.g_get_user_special_dir)(USER_DIRECTORY_DOWNLOAD);
+        if !downloads.is_null() {
+            let folder = (lib.g_file_new_for_path)(downloads);
+            (lib.gtk_file_dialog_set_initial_folder)(dialog, folder);
+            (lib.g_object_unref)(folder);
+        }
         let asked = Box::new(Asked { ui, about: (lib.g_object_ref)(download) });
         (lib.gtk_file_dialog_save)(dialog, ui.window, std::ptr::null_mut(), Some(destination_chosen), Box::into_raw(asked).cast());
         (lib.g_object_unref)(dialog);

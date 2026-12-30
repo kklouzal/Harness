@@ -3,7 +3,7 @@
 //!
 //! Everything here runs on the thread that made the window, except the reading of orders, which sends it a message.
 use crate::site::{Site, Verdict, show_script};
-use crate::{Order, Placement, Report, Start, UNTRUSTED, follow_orders, report, state, unreachable_page};
+use crate::{Order, Placement, Report, Start, UNTRUSTED, follow_orders, report, state, unreachable_page, user_agent};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -65,7 +65,7 @@ struct Ui {
     placement: PathBuf,
     icons: [HANDLE; 2],
     /// How the page knows it is in this window (web/src/companionWindow.ts).
-    agent: String,
+    version: String,
     environment: RefCell<Option<ICoreWebView2Environment>>,
     panes: RefCell<Vec<Pane>>,
     orders: Arc<Mutex<VecDeque<Order>>>,
@@ -111,7 +111,7 @@ pub fn run(start: Start, site: Site) -> Result<(), String> {
             window,
             placement: start.placement,
             icons: [load_icon(&start.icon, SM_CXICON), load_icon(&start.icon, SM_CXSMICON)],
-            agent: format!("HarnessCompanion/{}", start.version),
+            version: start.version,
             environment: RefCell::new(None),
             panes: RefCell::new(Vec::new()),
             orders: orders.clone(),
@@ -288,8 +288,7 @@ impl Ui {
             settings.SetIsWebMessageEnabled(false)?;
             settings.SetIsBuiltInErrorPageEnabled(false)?;
             let settings: ICoreWebView2Settings2 = settings.cast()?;
-            let agent = format!("{} {}", read(|out| settings.UserAgent(out)), self.agent);
-            settings.SetUserAgent(&HSTRING::from(agent))?;
+            settings.SetUserAgent(&HSTRING::from(user_agent(&read(|out| settings.UserAgent(out)), &self.version)))?;
 
             let starting = NavigationStartingEventHandler::create(Box::new(move |_, args| args.map_or(Ok(()), |args| self.navigation_starting(window, &args))));
             view.add_NavigationStarting(&starting, &mut token)?;

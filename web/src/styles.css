@@ -508,7 +508,7 @@ h3 { margin: 0; color: var(--color-heading); font-size: var(--text-sm); font-wei
 .nav-attention-count { display: inline-grid; min-width: 1.15rem; height: 1.15rem; place-items: center; padding: 0 0.3rem; border-radius: var(--radius-pill); color: var(--color-on-attention); background: var(--color-attention); font-size: var(--text-2xs); font-weight: 700; line-height: 1; }
 .notification-toasts { display: grid; max-height: min(50dvh, calc(var(--visual-viewport-height, 100dvh) - 4rem)); overflow-y: auto; overscroll-behavior: contain; position: fixed; top: 3.75rem; right: var(--space-4); z-index: var(--z-toast); width: min(23rem, calc(100vw - 2rem)); gap: var(--space-2); }
 .notification-toast { display: flex; min-width: 0; align-items: center; gap: var(--space-1); padding: var(--space-1); border: 1px solid var(--color-positive-border); border-radius: var(--radius-surface); background: var(--color-toast-bg); box-shadow: var(--shadow-popover); backdrop-filter: blur(12px); animation: toast-in 220ms var(--ease); }
-.notification-open { display: grid; flex: 1; justify-items: start; min-width: 0; gap: 0.2rem; padding: var(--space-2); border-color: transparent; color: var(--color-text); text-align: left; background: transparent; box-shadow: none; }
+.notification-open { display: grid; flex: 1; justify-content: start; justify-items: start; min-width: 0; gap: 0.2rem; padding: var(--space-2); border-color: transparent; color: var(--color-text); text-align: left; background: transparent; box-shadow: none; }
 .notification-open > * { display: -webkit-box; overflow: hidden; overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 .notification-open:hover { border-color: var(--color-positive); background: var(--color-choice-selected); }
 .notification-toast .icon-button { flex: none; min-height: 2.5rem; width: 2.5rem; }
@@ -816,7 +816,8 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 .jobs-inspector.collapsed .jobs-inspector-header { height: 100%; padding: var(--space-2) 0.375rem; align-items: flex-start; border-bottom: 0; }
 .jobs-inspector.collapsed .jobs-inspector-toggle { width: 100%; padding: var(--space-3) 0; border: 0; color: var(--color-muted-strong); background: transparent; box-shadow: none; font-size: var(--text-xs); letter-spacing: 0.04em; writing-mode: vertical-rl; }
 .jobs-inspector.collapsed .jobs-inspector-toggle:hover { color: var(--color-text); background: var(--color-surface-hover); }
-.jobs-inspector.collapsed .jobs-inspector-toggle span { display: flex; align-items: center; gap: var(--space-2); }
+/* The label says it too: WebKit keeps a button itself horizontal. */
+.jobs-inspector.collapsed .jobs-inspector-toggle span { display: flex; align-items: center; gap: var(--space-2); writing-mode: vertical-rl; }
 .jobs-inspector.collapsed .jobs-inspector-toggle b { display: inline-flex; align-items: center; justify-content: center; min-width: 1.35rem; min-height: 1.35rem; border: 1px solid var(--color-border-strong); border-radius: var(--radius-pill); color: var(--color-text-item); background: var(--color-surface-raised); font-size: var(--text-2xs); writing-mode: horizontal-tb; }
 .jobs-inspector-body { min-height: 0; overflow-y: auto; flex: 1; }
 .runtime-section { border-bottom: 1px solid var(--color-divider); }
@@ -3200,7 +3201,7 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   .jobs-inspector { grid-column: 1 / -1; grid-row: 2; order: 3; min-height: auto; max-height: min(24rem, 45dvh); border-top: 1px solid var(--color-border); border-left: 0; flex: none; }
   .jobs-inspector.collapsed .jobs-inspector-header { height: auto; min-height: 2.5rem; align-items: center; padding-block: 0; }
   .jobs-inspector.collapsed .jobs-inspector-toggle { min-height: 2.5rem; padding: var(--space-1) var(--space-3); writing-mode: horizontal-tb; }
-  .jobs-inspector.collapsed .jobs-inspector-toggle span { justify-content: center; }
+  .jobs-inspector.collapsed .jobs-inspector-toggle span { justify-content: center; writing-mode: horizontal-tb; }
   .channel-runtime-card dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .channel-binding { grid-template-columns: minmax(0, 1fr); }
   .channel-binding > .workspace-toolbar { grid-column: 1; grid-row: auto; justify-content: flex-start; }
