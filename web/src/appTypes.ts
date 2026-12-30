@@ -161,6 +161,8 @@ export type Agent = {
   systemPrompt: string
   /** Maximum provider calls per run (deferred-tool providers); null is unlimited. */
   stepLimit: number | null
+  /** Seconds after which a running command moves to the background by itself; null is never. */
+  backgroundAfterSeconds: number | null
   /** Pronouns used to identify third-person references in voice; null when unset. */
   gender: 'female' | 'male' | null
 }
@@ -473,6 +475,8 @@ export type ToolExecution = {
   completedAt: string | null
   question: UserQuestion | null
   rewound?: boolean
+  /** Only on a command that moved to the background while it ran; its job has this call's ID. */
+  background?: import('./backgroundCommand.ts').MovedCommand
 } & (
   /** Output inline: live snapshots, every non-succeeded row, and recent completions. */
   | { stdout: string; stderr: string; stdoutBytes?: undefined; stderrBytes?: undefined }

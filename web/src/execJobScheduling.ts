@@ -7,11 +7,11 @@ const positive = (value: unknown): value is number => count(value) && value > 0
 const nullableText = (value: unknown): value is string | null => value === null || typeof value === 'string'
 const timestamp = (value: unknown): value is string => typeof value === 'string' && Number.isFinite(Date.parse(value))
 const nullableTimestamp = (value: unknown): value is string | null => value === null || timestamp(value)
-const statuses = new Set(['queued', 'running', 'succeeded', 'failed', 'timed_out', 'cancelled', 'execution_failed', 'interrupted'])
+export const execJobStatuses: ReadonlySet<string> = new Set(['queued', 'running', 'succeeded', 'failed', 'timed_out', 'cancelled', 'execution_failed', 'interrupted'])
 
 export function isExecJobBase(value: unknown): value is ExecJob {
   return isRecord(value) && typeof value.id === 'string' && value.id.length > 0 &&
-    typeof value.command === 'string' && typeof value.status === 'string' && statuses.has(value.status) &&
+    typeof value.command === 'string' && typeof value.status === 'string' && execJobStatuses.has(value.status) &&
     timestamp(value.createdAt) && nullableTimestamp(value.startedAt) && nullableTimestamp(value.completedAt) &&
     (value.exitCode === null || typeof value.exitCode === 'number' && Number.isSafeInteger(value.exitCode)) &&
     nullableText(value.error) && count(value.stdoutBytes) && count(value.stderrBytes) &&
