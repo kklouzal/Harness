@@ -399,7 +399,8 @@ mod linux {
                 return;
             }
             let mut xvfb = std::process::Command::new("Xvfb")
-                .args(["-displayfd", "1", "-nolisten", "tcp", "-screen", "0", "1280x800x24"])
+                // Else the server resets whenever its last client leaves, and refuses who connects meanwhile.
+                .args(["-displayfd", "1", "-noreset", "-nolisten", "tcp", "-screen", "0", "1280x800x24"])
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
                 .spawn()
