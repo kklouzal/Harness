@@ -496,7 +496,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
                   <small id="edit-agent-gender-help">Optional. Helps voice channels tell when people are talking about the agent.</small>
                 </div>
               </section>
-              <section className={`${workspaceClasses.surface} agent-prompt-surface`} aria-labelledby="agent-prompt-title">
+              <section className={`${workspaceClasses.surface} agent-prompt-surface editor-prompt`} aria-labelledby="agent-prompt-title">
                 <WorkspaceSurfaceHeader description="These instructions apply to every conversation with this agent and take priority over any conflicting instruction files." meta={`${editSystemPromptBytes.toLocaleString()} / ${AGENT_SYSTEM_PROMPT_MAX_BYTES.toLocaleString()} UTF-8 bytes (${systemPromptLimitKiB} KiB)`} title="System prompt" titleId="agent-prompt-title" />
                 <label className="visually-hidden" htmlFor="edit-agent-prompt">System prompt instructions</label>
                 <textarea id="edit-agent-prompt" aria-invalid={editSystemPromptTooLarge} aria-describedby={editSystemPromptTooLarge ? 'edit-agent-prompt-error' : undefined} placeholder="Describe the agent’s role, priorities, tone, and boundaries…" value={editSystemPrompt} onChange={(e) => { editDraftGenerationRef.current += 1; setEditSystemPrompt(e.target.value); setAgentEditStatus(null) }} />
