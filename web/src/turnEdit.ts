@@ -25,9 +25,9 @@ export type TurnEdit = {
   coding: boolean | null
 }
 
-/** A turn's own (first) user message that no rewind has hidden. */
+/** A turn's own (first) user message that no rewind has hidden. One that the agent got while it worked is part of its turn. */
 export const isEditableTurnMessage = (message: Message): message is Message & { runId: string } =>
-  message.role === 'user' && message.runId !== null && message.runSequence === 0 && message.rewound !== true
+  message.role === 'user' && message.runId !== null && message.runSequence === 0 && !message.delivered && message.rewound !== true
 
 export function beginTurnEdit(message: Message & { runId: string }, messages: readonly Message[], previousDraft: string,
   requestId: string, coding: boolean | null): TurnEdit {

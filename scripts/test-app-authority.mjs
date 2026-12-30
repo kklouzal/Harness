@@ -151,15 +151,17 @@ try {
     if (pathname === `/api/conversations/${conversationId}/compactions`) {
       compactionRequests.push(url.search)
       if (url.searchParams.get('succeededOnly') === 'true') {
-        assert.equal(url.searchParams.get('limit'), '1')
+        // Fixture IDs order as their times do.
         const beforeId = url.searchParams.get('beforeId')
-        const before = beforeId === null ? boundaries.length : boundaries.findIndex(item => item.id === beforeId)
-        assert.ok(before >= 0, 'Owned boundary cursor is known')
-        return route.fulfill({ json: before > 0 ? [boundaries[before - 1]] : [] })
+        return route.fulfill({ json: boundaries.filter(item => beforeId === null || item.id < beforeId) })
       }
       assert.equal(url.searchParams.get('history'), 'true')
       if (holdAttemptPage) { holdAttemptPage = false; heldAttemptPage = route; return }
       return route.fulfill({ json: attempts })
+    }
+    if (pathname.startsWith(`/api/conversations/${conversationId}/compactions/`)) {
+      const id = pathname.split('/').at(-1), index = Number(id.slice(-12))
+      return route.fulfill({ json: { id, archiveContent: 'Bounded fixture archive ' + index, recentContent: 'Bounded fixture recent ' + index, toolResults: [] } })
     }
     if (pathname === `/api/conversations/${conversationId}/provider-selection`) {
       const selected = request.postDataJSON()
@@ -494,13 +496,13 @@ try {
   assert.equal(await https.locator('#settings-https-hostname').count(), 0)
   checks.push('Held HTTPS GET cannot overwrite write acknowledgement; malformed 2xx stays acknowledged/status-unverified with no replay')
 
-  // A long failed-attempt tail must neither scan nor hide the latest success;
-  // an old active SSE outlier must not skip the missing middle boundary.
+  // A long tail of failed attempts must neither hide earlier summaries nor take one read each: every summary has its
+  // divider where it happened.
   const compaction = (index, status = 'succeeded') => ({ id: `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`,
     conversationId, parentCompactionId: null, triggerRunId: null, status, cutoffKind: 'ordinary_turn', cutoffSourceId: 'boundary-message-' + index,
     sourceUnitCount: 2, sourceUsage: 1000, outputUsage: status === 'succeeded' ? 100 : null,
     contextUsageBefore: 1000, contextUsageAfter: status === 'succeeded' ? 100 : null, contextUsageMaximum: 8192, contextUsageUnit: 'tokens',
-    archiveContent: status === 'succeeded' ? 'Bounded fixture archive ' + index : null, recentContent: status === 'succeeded' ? 'Bounded fixture recent ' + index : null,
+    summaryBytes: status === 'succeeded' ? 50 : null,
     error: status === 'failed' ? 'Controlled failed attempt' : null,
     createdAt: new Date(Date.UTC(2026, 9, 6, 0, 0, index)).toISOString(), completedAt: new Date(Date.UTC(2026, 9, 6, 0, 0, index + 1)).toISOString(),
     providerName: 'Fixture provider', providerModel: 'fixture-model', active: index === 0 })
@@ -518,48 +520,39 @@ try {
   // and the conversation loads only once Chat is shown.
   await page.goto(origin)
   await assertEventually(() => Boolean(heldAttemptPage))
-  liveCompactions = [boundaries[0], { ...boundaries[2], status: 'pending', archiveContent: null, recentContent: null,
+  liveCompactions = [boundaries[0], { ...boundaries[2], status: 'pending', summaryBytes: null,
     outputUsage: null, contextUsageAfter: null, completedAt: null, active: false }]
   await emit()
   await heldAttemptPage.fulfill({ json: attempts })
-  const firstRow = () => page.locator('[data-transcript-key]').first().getAttribute('data-transcript-key')
-  await page.waitForFunction(id => document.querySelector('[data-transcript-key]')?.getAttribute('data-transcript-key') === 'compaction:' + id, boundaries[2].id)
-  assert.match(await page.locator('[data-transcript-key]').first().innerText(), /current status unavailable/)
-  assert.equal(await page.getByRole('article', { name: 'Context summarization in progress' }).count(), 0)
-  checks.push('Deferred initial pending SSE cannot replace later REST successful receipt; activation remains explicitly unknown')
+  const divider = index => page.locator(`[data-transcript-key="compaction:${boundaries[index].id}"]`)
+  await divider(2).waitFor()
+  assert.deepEqual(await page.locator('[data-transcript-key]').evaluateAll(rows => rows.map(row => row.dataset.transcriptKey)), ['message:raw-before-boundary',
+    'message:' + boundaries[0].cutoffSourceId, 'tool-group:run-a:turn-a', 'compaction:' + boundaries[0].id,
+    ...[1, 2].flatMap(index => ['message:' + boundaries[index].cutoffSourceId, 'compaction:' + boundaries[index].id]), 'message:boundary-message-31'])
   assert.equal(compactionRequests.length, 2)
-  assert.match(await page.locator('.history-loader small').innerText(), /attempt.*outside the loaded window/)
+  assert.ok(compactionRequests[1].includes('succeededOnly=true') && compactionRequests[1].includes('beforeId=' + attempts[0].id))
+  assert.equal(await page.getByRole('button', { name: 'Load older history', exact: true }).count(), 0)
+  checks.push('Every summary has a divider where it happened, behind a long tail of failed attempts, with two bounded reads')
+  assert.equal(await page.getByRole('article', { name: 'Context summarization in progress' }).count(), 0)
+  await divider(2).locator('summary').click()
+  await divider(2).getByText('Bounded fixture archive 30', { exact: true }).waitFor()
+  assert.doesNotMatch(await divider(2).innerText(), /works with this summary now|has replaced it/)
+  checks.push('Deferred initial pending SSE cannot replace later REST successful receipt; activation is not claimed while unknown')
   liveCompactions = [boundaries[0], boundaries[2]]
   await emit()
-  assert.equal(await firstRow(), 'compaction:' + boundaries[2].id)
-  // Each step is the control's own action. A pointer click would first scroll the button into view, and in this short
-  // transcript (it overflows by a few pixels) that scroll reaches the top, which itself loads older history: the step
-  // would run twice or race the click. The button is pressed where it is, once it is enabled.
-  const loadOlderHistory = async () => {
-    const control = page.getByRole('button', { name: 'Load older history', exact: true })
-    await control.waitFor()
-    await page.waitForFunction(() => [...document.querySelectorAll('.history-loader button')].some(button => !button.disabled))
-    await control.dispatchEvent('click')
-  }
-  await loadOlderHistory()
-  await page.waitForFunction(id => document.querySelector('[data-transcript-key]')?.getAttribute('data-transcript-key') === 'compaction:' + id, boundaries[1].id)
-  assert.equal(compactionRequests.length, 3)
-  assert.ok(compactionRequests[2].includes('succeededOnly=true') && compactionRequests[2].includes('beforeId=' + boundaries[2].id))
-  await loadOlderHistory()
-  await page.waitForFunction(id => document.querySelector('[data-transcript-key]')?.getAttribute('data-transcript-key') === 'compaction:' + id, boundaries[0].id)
-  assert.equal(compactionRequests.length, 4)
-  await loadOlderHistory()
-  await page.waitForFunction(() => document.querySelector('[data-transcript-key]')?.getAttribute('data-transcript-key') === 'message:raw-before-boundary')
-  assert.equal(compactionRequests.length, 5)
-  assert.equal(compactionRequests.filter(query => query.includes('history=true')).length, 1)
-  checks.push('Initial failed tail uses two bounded reads; each explicit earlier boundary uses one lookup, old active outlier cannot skip middle success, empty lookup safely reveals raw transcript')
+  await divider(2).getByText(/A later summary or a cleared context has replaced it/).waitFor()
+  await divider(0).locator('summary').click()
+  await divider(0).getByText(/The agent works with this summary now/).waitFor()
+  assert.equal(await divider(1).count(), 1)
+  assert.equal(compactionRequests.length, 2)
+  checks.push('Opened dividers say whether the agent works with their summary, as the live state knows')
   // A terminal buffered receipt may be newer than a held REST pending row.
   // Promote lifecycle and content without inventing its independent activation.
   const terminalBuffered = { ...compaction(130), active: true }
   messages = [...messages, ...[130, 131].map(index => ({ ...messages.at(-1), id: 'boundary-message-' + index,
     content: 'Buffered receipt boundary ' + index, createdAt: new Date(Date.UTC(2026, 9, 6, 0, 0, index)).toISOString() }))]
   boundaries = []
-  attempts = [{ ...terminalBuffered, status: 'pending', active: false, archiveContent: null, recentContent: null,
+  attempts = [{ ...terminalBuffered, status: 'pending', active: false, summaryBytes: null,
     outputUsage: null, contextUsageAfter: null, completedAt: null }]
   liveCompactions = []
   heldAttemptPage = null
@@ -571,11 +564,10 @@ try {
   await heldAttemptPage.fulfill({ json: attempts }); heldAttemptPage = null
   const promoted = page.locator(`[data-transcript-key="compaction:${terminalBuffered.id}"]`)
   await promoted.waitFor()
-  await promoted.getByText('Context boundary (current status unavailable)', { exact: true }).waitFor()
   await promoted.locator('summary').click()
   await promoted.getByText('Bounded fixture archive 130', { exact: true }).waitFor()
   assert.equal(await page.getByRole('article', { name: 'Context summarization in progress' }).count(), 0)
-  checks.push('Buffered terminal receipt advances a held pending REST row, preserving content and unknown activation')
+  checks.push('Buffered terminal receipt advances a held pending REST row and opens to its text')
   // A background read must not discard upload ACKs or resurrect removal ACKs,
   // including an attachment inserted and removed after that read began.
   const staging = page.getByRole('list', { name: 'Files ready to send' })

@@ -385,7 +385,8 @@ export function isConversationCompaction(compaction: unknown, conversationId: st
     (compaction.parentCompactionId === null || isId(compaction.parentCompactionId)) &&
     (compaction.triggerRunId === null || isId(compaction.triggerRunId)) &&
     typeof compaction.status === 'string' && compactionStatuses.has(compaction.status) &&
-    (compaction.cutoffKind === 'ordinary_turn' || compaction.cutoffKind === 'run' || compaction.cutoffKind === 'provider_turn') &&
+    (compaction.cutoffKind === 'ordinary_turn' || compaction.cutoffKind === 'run' ||
+      compaction.cutoffKind === 'provider_turn' || compaction.cutoffKind === 'tool_results') &&
     isId(compaction.cutoffSourceId) &&
     typeof compaction.sourceUnitCount === 'number' &&
     Number.isSafeInteger(compaction.sourceUnitCount) && compaction.sourceUnitCount > 0 &&
@@ -396,10 +397,11 @@ export function isConversationCompaction(compaction: unknown, conversationId: st
     isNullableInteger(compaction.contextUsageAfter) &&
     isNullableInteger(compaction.contextUsageMaximum) &&
     (compaction.contextUsageUnit === 'tokens' || compaction.contextUsageUnit === 'utf8_bytes') &&
-    isNullableString(compaction.archiveContent) && isNullableString(compaction.recentContent) &&
+    isNullableInteger(compaction.summaryBytes) &&
     isNullableString(compaction.error) &&
     isTimestamp(compaction.createdAt) && isNullableTimestamp(compaction.completedAt) &&
-    isId(compaction.providerName) && isId(compaction.providerModel) &&
+    (compaction.cutoffKind === 'tool_results' ? compaction.status === 'succeeded' && !compaction.active
+      : isId(compaction.providerName) && isId(compaction.providerModel)) &&
     typeof compaction.active === 'boolean' &&
     (compaction.outputUsage === null || compaction.outputUsage >= 0) &&
     (compaction.contextUsageBefore === null || compaction.contextUsageBefore >= 0) &&
@@ -409,14 +411,14 @@ export function isConversationCompaction(compaction: unknown, conversationId: st
        compaction.contextUsageAfter < compaction.contextUsageBefore)) &&
     (compaction.contextUsageMaximum === null || compaction.contextUsageMaximum > 0) &&
     (compaction.status !== 'pending' ||
-      (compaction.archiveContent === null && compaction.recentContent === null &&
+      (compaction.summaryBytes === null &&
        compaction.error === null && compaction.completedAt === null &&
        compaction.contextUsageAfter === null && !compaction.active)) &&
     (compaction.status !== 'succeeded' ||
-      (typeof compaction.archiveContent === 'string' && typeof compaction.recentContent === 'string' &&
+      (typeof compaction.summaryBytes === 'number' && compaction.summaryBytes >= 0 &&
        compaction.error === null && isTimestamp(compaction.completedAt))) &&
     (compaction.status !== 'failed' ||
-      (compaction.archiveContent === null && compaction.recentContent === null &&
+      (compaction.summaryBytes === null &&
        typeof compaction.error === 'string' &&
        compaction.error.length > 0 && isTimestamp(compaction.completedAt) && !compaction.active)) &&
     (!compaction.active || compaction.status === 'succeeded')
@@ -526,7 +528,9 @@ const isMessage = (message: unknown, conversationId: string): message is Snapsho
   isRewoundFlag(message.rewound) &&
   (message.attachments === undefined || Array.isArray(message.attachments) &&
     message.attachments.every(isAttachment)) &&
-  (message.skills === undefined || isSkillChips(message.skills, 12))
+  (message.skills === undefined || isSkillChips(message.skills, 12)) &&
+  (message.delivered === undefined || isRecord(message.delivered) && isId(message.delivered.origin) &&
+    typeof message.delivered.offset === 'number' && Number.isSafeInteger(message.delivered.offset) && message.delivered.offset >= 0)
 
 /** A paused run's `providerWait` (RunProviderWait on the server); the server omits it when the run is not paused. */
 const isRunProviderWait = (value: unknown): value is RunProviderWait => isRecord(value) &&
@@ -689,8 +693,11 @@ const isPendingSteering = (value: unknown): value is import('./appTypes.ts').Pen
   Array.isArray(value.requests) && value.requests.length >= 1 && value.requests.length <= 8 &&
   value.count >= value.requests.length &&
   value.requests.every((request) => isRecord(request) && isId(request.id) && isId(request.requestId) &&
-    // 200 characters as the database counts them: up to 400 UTF-16 units.
-    typeof request.preview === 'string' && request.preview.length <= 400 && isTimestamp(request.acceptedAt))
+    // 2,000 characters as the database counts them: up to 4,000 UTF-16 units.
+    typeof request.preview === 'string' && request.preview.length <= 4_000 && typeof request.shortened === 'boolean' &&
+    isTimestamp(request.acceptedAt) && (request.channel === undefined || request.channel === true) &&
+    (request.sender === undefined || typeof request.sender === 'string') &&
+    (request.skills === undefined || isSkillChips(request.skills, 3)))
 
 /** One message of the server's queue (ConversationTurnQueueService): text as a turn's, at most six staged files. */
 const isServerQueuedTurn = (value: unknown): value is import('./serverQueue.ts').ServerQueuedTurn => isRecord(value) &&

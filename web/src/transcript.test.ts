@@ -68,77 +68,41 @@ test('falls back to durable timestamps for unrelated runs and unsequenced messag
   )
 })
 
-test('inserts ordinary-turn and run compaction boundaries without disturbing durable order', () => {
+test('a summary stands where it happened, between the rows before and after it, not where the text it covers ends', () => {
+  const at = (second: number) => `2026-01-01T00:00:0${second}Z`
   const items = orderedTranscriptItemsWithReasoning(
-    [
-      { id: 'ordinary', runId: null, runSequence: null, createdAt: '2026-01-01T00:00:00Z' },
-      { id: 'run-user', runId: 'run-a', runSequence: 0, createdAt: '2026-01-01T00:00:01Z' },
-      { id: 'later', runId: 'run-b', runSequence: 0, createdAt: '2026-01-01T00:00:03Z' },
-    ],
-    [{ id: 'run-tool', runId: 'run-a', runSequence: 1, requestedAt: '2026-01-01T00:00:02Z' }],
-    [],
+    [{ id: 'user', runId: 'run-a', runSequence: 0, createdAt: at(1) },
+      { id: 'answer', runId: 'run-a', runSequence: 3, createdAt: at(5) },
+      { id: 'next', runId: 'run-b', runSequence: 0, createdAt: at(7) }],
+    [{ id: 'tool', runId: 'run-a', runSequence: 1, providerTurnId: 'turn', requestedAt: at(2) }],
+    [{ id: 'thought', runId: 'run-a', runSequence: 2, createdAt: at(4) }],
   )
-  const withBoundaries = insertCompactionBoundaries(items, [
-    { id: 'ordinary-cut', cutoffKind: 'ordinary_turn' as const, cutoffSourceId: 'ordinary', createdAt: '2026-01-01T00:00:00Z' },
-    { id: 'run-cut', cutoffKind: 'run' as const, cutoffSourceId: 'run-a', createdAt: '2026-01-01T00:00:02Z' },
-  ])
-  assert.deepEqual(withBoundaries.map((item) => item.kind === 'message'
-    ? item.message.id
-    : item.kind === 'tool' ? item.tool.id
-      : item.kind === 'compaction' ? item.compaction.id : item.kind), [
-    'ordinary', 'ordinary-cut', 'run-user', 'run-tool', 'run-cut', 'later',
-  ])
+  const names = (compactions: { id: string; createdAt: string }[], complete?: boolean) =>
+    insertCompactionBoundaries(items, compactions, complete).map((item) => item.kind === 'compaction' ? `[${item.compaction.id}]` : itemName(item))
+  // During a run, between runs, two in a row, after everything; the order they are given in does not matter.
+  assert.deepEqual(names([{ id: 'later', createdAt: at(8) }, { id: 'between-2', createdAt: at(6) }, { id: 'in-run', createdAt: at(3) },
+    { id: 'between-1', createdAt: at(6) }]),
+  ['user', 'tool', '[in-run]', 'thought', 'answer', '[between-1]', '[between-2]', 'next', '[later]'])
+  // One from before every held row belongs to history that is not loaded yet, unless the view holds it all.
+  assert.deepEqual(names([{ id: 'older', createdAt: at(0) }], false), ['user', 'tool', 'thought', 'answer', 'next'])
+  assert.deepEqual(names([{ id: 'older', createdAt: at(0) }]), ['[older]', 'user', 'tool', 'thought', 'answer', 'next'])
+  assert.deepEqual(insertCompactionBoundaries([], [{ id: 'only', createdAt: at(0) }], false), [])
+  // Timestamps with microseconds and trimmed zeros.
+  assert.deepEqual(names([{ id: 'exact', createdAt: '2026-01-01T00:00:01.000001Z' }]).slice(0, 3), ['user', '[exact]', 'tool'])
 })
 
-test('places the active boundary before a bounded history whose cutoff is not loaded', () => {
-  const items = orderedTranscriptItemsWithReasoning(
-    [{ id: 'visible', runId: null, runSequence: null, createdAt: '2026-01-01T00:00:02Z' }],
-    [],
-    [],
-  )
-
-  const withBoundary = insertCompactionBoundaries(items, [
-    {
-      id: 'active-cut',
-      cutoffKind: 'ordinary_turn' as const,
-      cutoffSourceId: 'older-not-loaded',
-      createdAt: '2026-01-01T00:00:01Z',
-      active: true,
-    },
-    {
-      id: 'historical-cut',
-      cutoffKind: 'ordinary_turn' as const,
-      cutoffSourceId: 'also-not-loaded',
-      createdAt: '2025-12-31T00:00:00Z',
-      active: false,
-    },
-  ])
-
-  assert.deepEqual(withBoundary.map((item) => item.kind === 'message'
-    ? item.message.id
-    : item.kind === 'compaction' ? item.compaction.id : item.kind), [
-    'active-cut', 'visible',
-  ])
-})
-
-
-test('anchors intra-run compactions after every sibling tool and before subsequent iterations', () => {
+test('a message that reached the agent during its run stands behind the work it followed', () => {
   const at = '2026-01-01T00:00:00Z'
+  const delivered = (id: string, runSequence: number, offset: number) =>
+    ({ id, runId: 'run', runSequence, createdAt: at, role: 'user', content: id, delivered: { origin: 'user_steering' as const, offset } })
   const items = orderedTranscriptItemsWithReasoning(
-    [{ id: 'user', runId: 'run', runSequence: 0, createdAt: at },
-      { id: 'final', runId: 'run', runSequence: 5, createdAt: at }],
-    [{ id: 'first', runId: 'run', runSequence: 1, providerTurnId: 'turn-one', requestedAt: at },
-      { id: 'sibling', runId: 'run', runSequence: 2, providerTurnId: 'turn-one', requestedAt: at },
-      { id: 'next', runId: 'run', runSequence: 4, providerTurnId: 'turn-two', requestedAt: at }],
-    [{ id: 'reasoning', runId: 'run', runSequence: 3, createdAt: at }],
+    [delivered('second', 2, 40), { id: 'user', runId: 'run', runSequence: 0, createdAt: at }, delivered('later', 4, 60), delivered('first', 2, 20),
+      { id: 'final', runId: 'run', runSequence: 5, createdAt: at }, delivered('early', 0, 10)],
+    [{ id: 'one', runId: 'run', runSequence: 1, requestedAt: at }, { id: 'two', runId: 'run', runSequence: 2, requestedAt: at },
+      { id: 'three', runId: 'run', runSequence: 4, requestedAt: at }],
+    [{ id: 'thought', runId: 'run', runSequence: 3, createdAt: at }],
   )
-  const withBoundaries = insertCompactionBoundaries(items, [
-    { id: 'first-cut', cutoffKind: 'provider_turn', cutoffSourceId: 'turn-one', createdAt: at },
-    { id: 'second-cut', cutoffKind: 'provider_turn', cutoffSourceId: 'turn-two', createdAt: at },
-  ])
-  assert.deepEqual(withBoundaries.map((item) => item.kind === 'message' ? item.message.id
-    : item.kind === 'tool' ? item.tool.id : item.kind === 'compaction' ? item.compaction.id : item.kind),
-  ['user', 'first', 'sibling', 'first-cut', 'reasoning', 'next', 'second-cut', 'final'])
+  assert.deepEqual(items.map(itemName), ['user', 'early', 'one', 'two', 'first', 'second', 'thought', 'three', 'later', 'final'])
 })
 
 const itemName = (item: { kind: string; message?: { id: string }; tool?: { id: string }; reasoning?: { id: string }; run?: { id: string } }) =>
@@ -179,30 +143,6 @@ test('equal timestamps across runs order message, tool, reasoning, failure, then
     [{ id: 'run-f', status: 'failed', createdAt: at, completedAt: null, error: 'failed' }],
   )
   assert.deepEqual(items.map(itemName), ['m-1', 'm-2', 't-1', 'r-1', 'failure:run-f'])
-})
-
-test('boundaries sharing one anchor stay chronological and follow the last item of their source', () => {
-  const at = (second: number) => `2026-01-01T00:00:0${second}Z`
-  const items = orderedTranscriptItemsWithReasoning(
-    [{ id: 'user', runId: 'run-a', runSequence: 0, createdAt: at(1) },
-      { id: 'answer', runId: 'run-a', runSequence: 3, createdAt: at(4) },
-      { id: 'next', runId: null, runSequence: null, createdAt: at(5) }],
-    [{ id: 'tool', runId: 'run-a', runSequence: 1, providerTurnId: 'turn', requestedAt: at(2) }],
-    [{ id: 'thought', runId: 'run-a', runSequence: 2, createdAt: at(3) }],
-  )
-  const boundary = (id: string, cutoffKind: 'run' | 'provider_turn' | 'ordinary_turn', cutoffSourceId: string, second: number, active = false) =>
-    ({ id, cutoffKind, cutoffSourceId, createdAt: at(second), active })
-  const result = insertCompactionBoundaries(items, [
-    boundary('run-late', 'run', 'run-a', 8),
-    boundary('run-early', 'run', 'run-a', 6),
-    boundary('turn', 'provider_turn', 'turn', 7),
-    boundary('message', 'ordinary_turn', 'next', 9),
-    boundary('missing-inactive', 'ordinary_turn', 'unloaded', 1),
-    boundary('missing-active', 'ordinary_turn', 'unloaded', 2, true),
-  ])
-  assert.deepEqual(result.map((item) => item.kind === 'compaction' ? `[${item.compaction.id}]` : itemName(item)), [
-    '[missing-active]', 'user', 'tool', '[turn]', 'thought', 'answer', '[run-early]', '[run-late]', 'next', '[message]',
-  ])
 })
 
 test('a wake turn input written by Harness is a notice, not the user’s message', async () => {

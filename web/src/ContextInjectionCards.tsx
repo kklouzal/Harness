@@ -19,7 +19,7 @@ export const ContextInjectionCard = memo(function ContextInjectionCard({ injecti
   )
 })
 
-/** Harness-written text the bubble above already shows as if the user typed it. */
+/** The message above as the agent has it. */
 export const ContextInputSpanCard = memo(function ContextInputSpanCard({ span }: { span: ContextInputSpan }) {
   return (
     <details className="context-injection" data-carrier="input_span">

@@ -6,6 +6,8 @@ const runs = [{ id: 'run-a', promptTokens: 3459, completionTokens: 1115 }]
 
 test('maps provider prompt usage to the triggering user message with the semantic UI wording', () => {
   assert.equal(messageUsageLabel({ role: 'user', runId: 'run-a' }, runs), '3,459 TOKENS IN')
+  // Only once per turn: not again on what reached the agent while it worked.
+  assert.equal(messageUsageLabel({ role: 'user', runId: 'run-a', delivered: { origin: 'user_steering', offset: 5 } }, runs), null)
 })
 
 test('maps provider completion usage to the assistant message with the semantic UI wording', () => {
