@@ -298,7 +298,7 @@ after retirement; new turns are refused (`409 subagent_read_only`).
 
 #### The goal
 
-`goal` in the `conversation-state` snapshot is what the user set with [`/goal`](commands.md#goals): `{ text, status, reason, followUps, maximumFollowUps, waiting, setAt }`. It is absent without a goal and after `/goal stop`. `status` is `active`, `paused`, `met` or `blocked`; `reason` says what met it, what blocks it or why it is paused. `followUps` counts how often the agent was sent on since the goal was set or resumed, of at most `maximumFollowUps`. `waiting` says that a subagent, a background command or another event goes on with the conversation first. There is no write route: `POST /api/conversations/{conversationId}/commands` with `{ name: "goal", arguments }` sets, pauses, resumes and ends it. With no turn active, setting and resuming return the turn they start; everything else returns a reply.
+`goal` in the `conversation-state` snapshot is what the user set with [`/goal`](commands.md#goals): `{ text, status, reason, followUps, maximumFollowUps, waiting, setAt }`. It is absent without a goal and after `/goal stop`. `status` is `active`, `paused`, `met` or `blocked`; `reason` says what met it, what blocks it or why it is paused. `followUps` counts how often the agent was sent on since the goal was set or resumed, of at most `maximumFollowUps`. `waiting` says that a subagent, a background command with a time limit or another event goes on with the conversation first. There is no write route: `POST /api/conversations/{conversationId}/commands` with `{ name: "goal", arguments }` sets, pauses, resumes and ends it. With no turn active, setting and resuming return the turn they start; everything else returns a reply.
 
 ### Coding projects
 
