@@ -9,6 +9,7 @@ use ashpd::desktop::remote_desktop::{Axis, DeviceType, KeyState, RemoteDesktop, 
 use ashpd::desktop::screencast::{CursorMode, IsScreencastSession, Screencast, SelectSourcesOptions, SourceType, Stream};
 use ashpd::desktop::{PersistMode, Request, Session};
 use futures_util::StreamExt;
+use futures_util::future::Either;
 use futures_util::stream::{LocalBoxStream, select_all};
 use serde::de::DeserializeOwned;
 use std::fmt::Debug;
@@ -21,6 +22,8 @@ use std::time::{Duration, Instant};
 
 /// How long a person may leave the dialog open before the request counts as unanswered.
 const DIALOG_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long the portal may take to hand the clipboard over. Its owner's own time to write comes after that.
+const CLIPBOARD_ANSWER: Duration = Duration::from_secs(1);
 
 pub(crate) enum InputOp {
     Motion { node_id: u32, x: f64, y: f64 },
@@ -252,7 +255,7 @@ fn forward_signals<T: IsScreencastSession + Send + Sync + 'static>(session: Arc<
                 let stop_waiting = stopped.recv();
                 futures_util::pin_mut!(next, stop_waiting);
                 match futures_util::future::select(next, stop_waiting).await {
-                    futures_util::future::Either::Left((Some(command), _)) => {
+                    Either::Left((Some(command), _)) => {
                         if commands.send(command).await.is_err() {
                             return;
                         }
@@ -434,8 +437,8 @@ async fn answer<T: DeserializeOwned + zbus::wire::Type + Debug>(start: impl Futu
     futures_util::pin_mut!(start);
     futures_util::pin_mut!(timeout);
     let request = match futures_util::future::select(start, timeout).await {
-        futures_util::future::Either::Left((request, _)) => request.map_err(|error| denied(error.to_string()))?,
-        futures_util::future::Either::Right(_) => return Err(denied("the permission dialog was not answered")),
+        Either::Left((request, _)) => request.map_err(|error| denied(error.to_string()))?,
+        Either::Right(_) => return Err(denied("the permission dialog was not answered")),
     };
     request.response().map_err(|error| match error {
         ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled) => denied("the request was cancelled in the permission dialog"),
@@ -557,12 +560,17 @@ async fn read_clipboard(session: &FullSession, reply: Sender<PreviousClipboard>)
             return;
         }
     };
-    match session.clipboard.selection_read(&*session.session, mime_type).await {
-        Err(_) => {
+    // xdg-desktop-portal-kde answers a format the clipboard lacks with nothing at all, so with an empty clipboard and no
+    // signal yet the wait would never end.
+    let read = session.clipboard.selection_read(&*session.session, mime_type);
+    let too_long = async_io::Timer::after(CLIPBOARD_ANSWER);
+    futures_util::pin_mut!(read);
+    match futures_util::future::select(read, too_long).await {
+        Either::Left((Err(_), _)) | Either::Right(_) => {
             // The signal may simply not have come yet; an empty read is the honest result.
             let _ = reply.send(PreviousClipboard::Empty);
         }
-        Ok(fd) => {
+        Either::Left((Ok(fd), _)) => {
             let thread = std::thread::Builder::new().name("portal-clipboard-read".into()).spawn(move || {
                 let _ = reply.send(clipboard::read_bounded(fd.into(), lost_formats));
             });
