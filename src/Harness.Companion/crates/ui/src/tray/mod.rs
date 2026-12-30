@@ -17,6 +17,8 @@ pub(crate) enum TrayCommand {
     ResumeAgent,
     /// Offered while direct control is on. Turning it on takes the explanation in Settings.
     DirectControlOff,
+    GlowOff,
+    GlowOn,
     Exit,
 }
 
@@ -28,6 +30,7 @@ pub(crate) struct TrayView {
     pub agent_stopped: bool,
     /// Never on Windows, whose desktop takes input as it is.
     pub direct_control: bool,
+    pub glow_off: bool,
 }
 
 pub(crate) trait Tray {
@@ -64,6 +67,16 @@ pub(crate) fn agent_action_label(agent_stopped: bool) -> &'static str {
 /// The command behind that text.
 pub(crate) fn agent_action(agent_stopped: bool) -> TrayCommand {
     if agent_stopped { TrayCommand::ResumeAgent } else { TrayCommand::StopAgent }
+}
+
+/// The menu text of the glow's switch.
+pub(crate) fn glow_action_label(glow_off: bool) -> &'static str {
+    if glow_off { "Turn On Screen Glow" } else { "Turn Off Screen Glow" }
+}
+
+/// The command behind that text.
+pub(crate) fn glow_action(glow_off: bool) -> TrayCommand {
+    if glow_off { TrayCommand::GlowOn } else { TrayCommand::GlowOff }
 }
 
 /// The menu text of `TrayCommand::DirectControlOff`.

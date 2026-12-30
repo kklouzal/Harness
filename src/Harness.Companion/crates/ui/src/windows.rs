@@ -3,7 +3,7 @@
 //! while another stays open, the shell starts a new loop with that one as root.
 use crate::icons::render_icon;
 use crate::shell::{SettingsForm, Shell, TICK, state_label, tooltip_text};
-use crate::tray::{DIRECT_CONTROL_OFF, TrayCommand, agent_action, agent_action_label};
+use crate::tray::{DIRECT_CONTROL_OFF, TrayCommand, agent_action, agent_action_label, glow_action, glow_action_label};
 use crate::{ActivityEvent, ActivitySnapshot, SettingsSnapshot, TrayDetail, TrayState, UiHost};
 use eframe::egui;
 use std::path::PathBuf;
@@ -320,6 +320,10 @@ pub(crate) fn draw_settings(ui: &mut egui::Ui, settings: &SettingsSnapshot, host
         if ui.checkbox(&mut start_at_sign_in, "Start at sign-in").changed() {
             host.set_start_at_sign_in(start_at_sign_in);
         }
+        let mut glow = !settings.glow_off;
+        if ui.checkbox(&mut glow, "Show a glow at the edge of the screen while an agent uses it").changed() {
+            host.set_glow(glow);
+        }
         if let Some(mut on) = settings.direct_control {
             ui.add_space(8.0);
             ui.separator();
@@ -387,6 +391,7 @@ pub(crate) fn draw_fallback(ui: &mut egui::Ui, state: TrayState, detail: &TrayDe
             ("Settings", TrayCommand::Settings, true),
             (agent_action_label(detail.agent_stopped), agent_action(detail.agent_stopped), true),
             (DIRECT_CONTROL_OFF, TrayCommand::DirectControlOff, detail.direct_control),
+            (glow_action_label(detail.glow_off), glow_action(detail.glow_off), true),
             ("Exit", TrayCommand::Exit, true),
         ] {
             if offered && ui.button(label).clicked() {

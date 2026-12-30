@@ -727,6 +727,8 @@ pub struct FakeDesktopState {
     pub recording_stopped: bool,
     /// The direct control switch of a desktop that needs one.
     pub direct_control: Option<bool>,
+    /// Every set of displays the glow was put on, newest last.
+    pub glow: Vec<Vec<String>>,
 }
 
 #[derive(Clone, Default)]
@@ -821,6 +823,9 @@ impl desktop::DesktopBackend for FakeDesktop {
     fn set_direct_control(&self, on: bool) {
         let mut state = self.0.lock().unwrap();
         state.direct_control = state.direct_control.map(|_| on);
+    }
+    fn show_glow(&self, displays: &[String]) {
+        self.0.lock().unwrap().glow.push(displays.to_vec());
     }
     fn key_names(&self) -> &'static [&'static str] {
         KEYS

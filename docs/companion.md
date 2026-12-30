@@ -129,6 +129,33 @@ The choice is kept across sign-ins, updates and repairs, and is stored on that c
 
 A permission that was remembered lasts until it is revoked in the desktop's settings or the companion is uninstalled. Ending the sharing from the desktop's own panel stops an agent at once, but its next use starts the sharing again without asking. **Stop Agent** is what keeps agents out until somebody at the computer chooses **Resume Agent**.
 
+### The glow on a screen in use
+
+While an agent works on a screen, a soft light lies along that screen's edges. It comes and goes in 0.3 seconds.
+
+- **It starts** with the agent's first screenshot, mouse action, key or recording, on that screen only. Holding the desktop without using it shows nothing. Keys go to the window in front, so they light the screen the agent looked at last.
+- **It stays** for 30 seconds after the last use, so it does not flicker while the model decides what to do next. A recording counts as use for as long as it runs. An agent that thinks for longer, or does other work meanwhile, lets it fade, and its next use brings it back.
+- **It ends at once** when the agent's turn is over, on **Stop Agent**, when the connection to Harness is lost, when the screen can no longer be used, and when the companion quits. The check for a locked screen runs every two seconds. If the companion crashes, the desktop removes the glow together with the program.
+- **It never gets in the way.** It takes no clicks, no keys and no focus, and it is in no window list. Screen corners and edges react as always.
+- **It comes and goes without a fade** when animations are switched off in the desktop's settings.
+- **To turn it off**, choose **Turn Off Screen Glow** in the companion's menu, or clear the box in its **Settings**. It is on at first. The choice is kept on that computer.
+
+What an agent's screenshots and recordings show of it, and what else differs:
+
+| Desktop | In the agent's screenshots |
+|---|---|
+| Windows 10 2004 and later, Windows 11 | Nothing: Windows leaves it out |
+| Older Windows 10 | The faint light |
+| KDE Plasma 6.6 and later, on Wayland | Nothing: Plasma leaves it out |
+| Older Plasma, Hyprland, Sway | The faint light |
+| GNOME | The faint light. GNOME has no layer for such surfaces, so XWayland draws it, and hides it while the overview is open. Without XWayland there is no glow |
+| X11 with a compositing manager | The faint light |
+| X11 without one, where nothing can be translucent | A plain line, 3 pixels wide |
+
+The light covers at most half of what is under it, at the very edge, and less than a tenth 15 pixels further in, so what is there stays readable. An agent's first screenshot is taken before it appears.
+
+The glow is a few small still pictures. It is drawn again only while it fades, and while nothing shows it takes no memory, thread or connection.
+
 ### What differs between desktops
 
 - **GNOME types only what the current keyboard layout has.** Other characters are refused before anything is typed, and the agent is told to paste. An input method such as IBus is refused in the same way.

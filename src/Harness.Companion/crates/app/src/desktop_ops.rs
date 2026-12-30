@@ -368,6 +368,7 @@ struct Owner {
 struct ActiveRecording {
     id: String,
     owner_id: String,
+    display: Option<String>,
     started_at: String,
     session: Option<Box<dyn RecordingSession>>,
     output: std::path::PathBuf,
@@ -382,9 +383,43 @@ struct Concluding {
     stopping: bool,
 }
 
+/// How long the glow stays after an agent's last look or action, so it holds still while the agent decides what to do
+/// next. The lease would be too long for this: Harness keeps that alive for as long as the agent works, on anything.
+const GLOW_HOLD: Duration = Duration::from_secs(30);
+
+/// The displays an agent uses, which the backend puts the glow on. An owner that ends takes its uses along.
+#[derive(Default)]
+struct Glow {
+    off: bool,
+    /// Displays by when each one's glow ends.
+    uses: Vec<(String, Instant)>,
+    shown: Vec<String>,
+}
+
+impl Glow {
+    fn keep(&mut self, display: &str, until: Instant) {
+        match self.uses.iter_mut().find(|(used, _)| used == display) {
+            Some(used) => used.1 = until,
+            None => self.uses.push((display.to_string(), until)),
+        }
+    }
+
+    /// Tells the backend what to light up if that changed, and after each use, which can have put a window in front.
+    fn show(&mut self, backend: &Arc<dyn DesktopBackend>, used: bool) {
+        let now = Instant::now();
+        self.uses.retain(|(_, until)| now < *until);
+        let wanted: Vec<String> = if self.off { Vec::new() } else { self.uses.iter().map(|(display, _)| display.clone()).collect() };
+        if wanted != self.shown || (used && !wanted.is_empty()) {
+            backend.show_glow(&wanted);
+            self.shown = wanted;
+        }
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     owner: Option<Owner>,
+    glow: Glow,
     recording: Option<ActiveRecording>,
     concluding: Vec<Concluding>,
     finished: VecDeque<RecordingResult>,
@@ -656,21 +691,59 @@ impl DesktopManager {
         if owner.frames.len() > MAX_FRAMES {
             owner.frames.pop_front();
         }
+        inner.glow.keep(&result.display_id, Instant::now() + GLOW_HOLD);
+        inner.glow.show(backend, true);
         Ok(result)
+    }
+
+    /// Lights up the display an agent acts on. Ends with its ownership, so what finishes late lights nothing.
+    fn light_up(&self, backend: &Arc<dyn DesktopBackend>, desktop_session_id: &str, display: Option<&str>, until: Instant) {
+        let mut inner = self.inner.lock().expect("desktop lock");
+        if let (Some(display), true) = (display, inner.owner.as_ref().is_some_and(|owner| owner.id == desktop_session_id)) {
+            inner.glow.keep(display, until);
+            inner.glow.show(backend, true);
+        }
+    }
+
+    /// The person's switch for the glow. Takes effect at once.
+    pub fn set_glow(&self, on: bool) {
+        let mut inner = self.inner.lock().expect("desktop lock");
+        inner.glow.off = !on;
+        if let Some(backend) = &self.backend {
+            inner.glow.show(backend, false);
+        }
+    }
+
+    pub fn glow_off(&self) -> bool {
+        self.inner.lock().expect("desktop lock").glow.off
+    }
+
+    /// Lets a glow that is going fade out before the program ends.
+    pub fn wait_for_glow_to_go(&self) {
+        if let Some(backend) = &self.backend {
+            backend.wait_for_glow_to_go(Duration::from_millis(500));
+        }
+    }
+
+    /// Why the glow did not show when it should have.
+    pub fn glow_problem(&self) -> Option<String> {
+        self.backend.as_ref()?.glow_problem()
     }
 
     /// Runs a validated batch in order, stopping at the first failure with progress (spec 14.3).
     pub fn perform(&self, params: &PerformParams, binding: Binding<'_>, available: Duration, call_cancel: &CancelToken) -> Result<PerformResult, CallError> {
         let backend = self.backend()?;
         let _work = self.work.lock().expect("desktop work lock");
-        let (frame, input, owner_cancel) = {
+        let (frame, last_display, input, owner_cancel) = {
             let mut inner = self.inner.lock().expect("desktop lock");
             let owner = Self::check_owner(&mut inner, &params.desktop_session_id, binding)?;
             let frame = match params.frame_id.as_deref() {
                 Some(id) => Some(owner.frames.iter().find(|f| f.frame_id == id).cloned().ok_or_else(|| CallError::new(codes::FRAME_UNKNOWN, "This frame is unknown or no longer retained."))?),
                 None => None,
             };
-            (frame, owner.input.clone(), owner.cancel.clone())
+            // Keys go to the window in front, most likely where the agent looked last.
+            let display = frame.as_ref().or(owner.frames.back()).map(|frame| frame.display_id.clone());
+            (frame, display, owner.input.clone(), owner.cancel.clone())
         };
         if let Some(error) = self.readiness_error(backend) {
             return Err(error);
@@ -680,6 +753,15 @@ impl DesktopManager {
         if let Some(frame) = &frame {
             check_generation(backend, frame, 0)?;
         }
+        let display = last_display.or_else(|| primary_display(backend));
+        self.light_up(backend, &params.desktop_session_id, display.as_deref(), Instant::now() + available + GLOW_HOLD);
+        let outcome = self.run_batch(backend, params, &steps, frame.as_ref(), &input, call_cancel, &owner_cancel);
+        self.light_up(backend, &params.desktop_session_id, display.as_deref(), Instant::now() + GLOW_HOLD);
+        outcome
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_batch(&self, backend: &Arc<dyn DesktopBackend>, params: &PerformParams, steps: &[Step], frame: Option<&FrameMap>, input: &Mutex<Box<dyn Input>>, call_cancel: &CancelToken, owner_cancel: &CancelToken) -> Result<PerformResult, CallError> {
         let mut notes = Vec::new();
         let mut completed = 0usize;
         for (index, step) in steps.iter().enumerate() {
@@ -690,10 +772,10 @@ impl DesktopManager {
             }
             let outcome = (|| {
                 if step.uses_coordinates() {
-                    let current = frame.as_ref().ok_or_else(|| CallError::new(codes::FRAME_UNKNOWN, "Coordinates require a frame."))?;
+                    let current = frame.ok_or_else(|| CallError::new(codes::FRAME_UNKNOWN, "Coordinates require a frame."))?;
                     check_generation(backend, current, completed)?;
                 }
-                self.run_step(step, frame.as_ref(), &input, &params.desktop_session_id, call_cancel, &owner_cancel, &mut notes)
+                self.run_step(step, frame, input, &params.desktop_session_id, call_cancel, owner_cancel, &mut notes)
             })();
             if let Err(error) = outcome {
                 let error = if completed > 0 { error.executed() } else { error };
@@ -911,6 +993,10 @@ impl DesktopManager {
             if let Some(recording) = &recording {
                 inner.concluding.push(Concluding { id: recording.id.clone(), stopping: true });
             }
+            if let (Some(_), Some(backend)) = (&owner, &self.backend) {
+                inner.glow.uses.clear();
+                inner.glow.show(backend, false);
+            }
             (owner, recording)
         };
         let Some(owner) = owner else { return };
@@ -970,10 +1056,11 @@ impl DesktopManager {
             self.end_ownership_if("The desktop lease expired.", true, |owner| Instant::now() >= owner.lease_until);
         }
         self.poll_recording();
+        let backend = self.backend.as_ref()?;
+        self.keep_glow(backend);
         if !check_readiness {
             return None;
         }
-        let backend = self.backend.as_ref()?;
         let readiness = backend.readiness();
         *self.known.lock().expect("readiness lock") = Some(readiness.clone());
         let mut inner = self.inner.lock().expect("desktop lock");
@@ -986,6 +1073,15 @@ impl DesktopManager {
             self.end_ownership(readiness.reason.as_deref().unwrap_or("The desktop became unavailable."), true);
         }
         changed.then(|| DesktopReadiness { ready: readiness.ready, backend: Some(readiness.backend.to_string()), reason: readiness.reason })
+    }
+
+    /// Ends the glow where nothing was done for a while. A recording looks all the time.
+    fn keep_glow(&self, backend: &Arc<dyn DesktopBackend>) {
+        let mut inner = self.inner.lock().expect("desktop lock");
+        if let Some(display) = inner.recording.as_ref().and_then(|recording| recording.display.clone()) {
+            inner.glow.keep(&display, Instant::now() + GLOW_HOLD);
+        }
+        inner.glow.show(backend, false);
     }
 
     pub fn start_recording(&self, params: &RecordingStartParams, binding: Binding<'_>) -> Result<String, CallError> {
@@ -1027,7 +1123,8 @@ impl DesktopManager {
                 CallError { code: if error.code == codes::CAPABILITY_MISSING || error.code == codes::PERMISSION_REQUIRED { error.code } else { codes::RECORDING_FAILED }, ..error }
             })?;
         let id = uuid::Uuid::new_v4().to_string();
-        inner.recording = Some(ActiveRecording { id: id.clone(), owner_id, started_at: now_rfc3339(), session: Some(session), output, reservation: Some(reservation) });
+        let display = params.display_id.clone().or_else(|| primary_display(backend));
+        inner.recording = Some(ActiveRecording { id: id.clone(), owner_id, display, started_at: now_rfc3339(), session: Some(session), output, reservation: Some(reservation) });
         Ok(id)
     }
 
@@ -1124,6 +1221,12 @@ impl DesktopManager {
     }
 }
 
+/// The display that is used when a call names none.
+fn primary_display(backend: &Arc<dyn DesktopBackend>) -> Option<String> {
+    let displays = backend.layout().ok()?.displays;
+    displays.iter().find(|display| display.primary).or(displays.first()).map(|display| display.id.clone())
+}
+
 fn lease_deadline() -> Instant {
     Instant::now() + Duration::from_secs(DESKTOP_LEASE_SECONDS as u64)
 }
@@ -1200,7 +1303,13 @@ mod tests {
     }
 
     /// A backend waiting for a person's permission, as Wayland is before its first grant, or for its portal to work.
-    struct AwaitingPermission(std::sync::atomic::AtomicUsize, &'static str);
+    struct AwaitingPermission(std::sync::atomic::AtomicUsize, &'static str, Mutex<Vec<Vec<String>>>);
+
+    impl AwaitingPermission {
+        fn new(code: &'static str) -> Self {
+            Self(std::sync::atomic::AtomicUsize::new(0), code, Mutex::default())
+        }
+    }
 
     impl DesktopBackend for AwaitingPermission {
         fn readiness(&self) -> harness_companion_desktop::Readiness {
@@ -1228,6 +1337,9 @@ mod tests {
         fn start_recording(&self, _request: harness_companion_desktop::RecordingRequest) -> Result<Box<dyn harness_companion_desktop::RecordingSession>, harness_companion_desktop::DesktopError> {
             unreachable!("no recording before permission")
         }
+        fn show_glow(&self, displays: &[String]) {
+            self.2.lock().unwrap().push(displays.to_vec());
+        }
     }
 
     #[test]
@@ -1235,7 +1347,7 @@ mod tests {
         // Also after the portal itself failed, or one failure would last until the next sign-in.
         for code in [codes::PERMISSION_REQUIRED, codes::NO_INTERACTIVE_DESKTOP] {
             let dir = std::env::temp_dir().join(format!("harness-desktop-{}", uuid::Uuid::new_v4()));
-            let backend = Arc::new(AwaitingPermission(std::sync::atomic::AtomicUsize::new(0), code));
+            let backend = Arc::new(AwaitingPermission::new(code));
             let manager = DesktopManager::new(Ok(backend.clone()), ArtifactStore::open(&dir).unwrap(), Arc::new(|_| {}));
             let refused = manager.acquire(Binding { session_id: "s", run_id: Some("r") }, None, &CancelToken::default()).expect_err("no desktop until permission");
             assert_eq!(refused.code, code);
@@ -1245,9 +1357,30 @@ mod tests {
     }
 
     #[test]
+    fn each_display_glows_until_a_while_after_its_own_last_use() {
+        let dir = std::env::temp_dir().join(format!("harness-desktop-{}", uuid::Uuid::new_v4()));
+        let backend = Arc::new(AwaitingPermission::new(codes::PERMISSION_REQUIRED));
+        let manager = DesktopManager::new(Ok(backend.clone()), ArtifactStore::open(&dir).unwrap(), Arc::new(|_| {}));
+        let now = Instant::now();
+        manager.inner.lock().unwrap().glow.keep("left", now + GLOW_HOLD);
+        manager.inner.lock().unwrap().glow.keep("right", now + GLOW_HOLD);
+        manager.tick(false);
+        manager.tick(false);
+        assert_eq!(*backend.2.lock().unwrap(), [["left", "right"]], "told once while nothing changes");
+        manager.inner.lock().unwrap().glow.keep("left", now);
+        manager.tick(false);
+        assert_eq!(backend.2.lock().unwrap().last().unwrap(), &["right"]);
+        manager.inner.lock().unwrap().glow.keep("right", now);
+        manager.tick(false);
+        manager.tick(false);
+        assert_eq!(backend.2.lock().unwrap()[2..], [[""; 0]]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_recording_stopped_as_it_ends_answers_with_how_it_ended() {
         let dir = std::env::temp_dir().join(format!("harness-desktop-{}", uuid::Uuid::new_v4()));
-        let backend = Arc::new(AwaitingPermission(std::sync::atomic::AtomicUsize::new(0), codes::PERMISSION_REQUIRED));
+        let backend = Arc::new(AwaitingPermission::new(codes::PERMISSION_REQUIRED));
         let manager = DesktopManager::new(Ok(backend), ArtifactStore::open(&dir).unwrap(), Arc::new(|_| {}));
         // As `poll_recording` leaves it while the finished file is stored off the lock.
         manager.inner.lock().unwrap().concluding.push(Concluding { id: "r".into(), stopping: false });
@@ -1256,7 +1389,7 @@ mod tests {
             let stopped = scope.spawn(|| manager.stop_recording("r"));
             std::thread::sleep(Duration::from_millis(100));
             assert!(!stopped.is_finished());
-            let recording = ActiveRecording { id: "r".into(), owner_id: "o".into(), started_at: now_rfc3339(), session: None, output: dir.join("none"), reservation: None };
+            let recording = ActiveRecording { id: "r".into(), owner_id: "o".into(), display: None, started_at: now_rfc3339(), session: None, output: dir.join("none"), reservation: None };
             manager.conclude_recording(recording, RecordingOutcome { state: "failed", bytes: 0, seconds: 0.0, width: 0, height: 0, mime_type: "", reason: Some("gone".into()) });
             assert_eq!(stopped.join().unwrap().unwrap().reason.as_deref(), Some("gone"));
         });
