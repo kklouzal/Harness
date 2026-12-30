@@ -41,6 +41,24 @@ public sealed class ClaudeCodeProtocolTests
         Assert.Equal(catalog.Models[0], ClaudeCodeProtocol.Selected(catalog, "claude-opus-5-5"));
     }
 
+    // 1920x1080 reaches Claude 4.7 and later as it is; the CLI shrinks what is over 2,000 pixels for every model.
+    [Theory]
+    [InlineData("claude-opus-5-5", 1920)]
+    [InlineData("claude-opus-4-7", 1920)]
+    [InlineData("claude-sonnet-5[1m]", 1920)]
+    [InlineData("claude-haiku-4-5-20251001", 1456)]
+    [InlineData("claude-opus-4-6", 1456)]
+    [InlineData("claude-sonnet-4-20250514", 1456)]
+    [InlineData("claude-3-5-haiku-20241022", 1456)]
+    [InlineData("default", 1456)]
+    public void APictureIsLimitedToWhatItsModelSeesUnchanged(string model, int width)
+    {
+        var limits = ClaudeCodeProtocol.ImagePixels(model);
+        Assert.Equal(width == 1920, limits.Fits(1920, 1080));
+        Assert.Equal(width == 1920 ? 2000 : 1456, limits.Largest(1920, 1080).Width);
+        Assert.False(limits.Fits(2560, 1440));
+    }
+
     // The pinned version, so each malformed row fails for its model facts.
     private const string PinnedCatalogPrefix = "{\"claude_code_version\":\"" + ClaudeCodeSettings.NativeVersion + "\",";
 

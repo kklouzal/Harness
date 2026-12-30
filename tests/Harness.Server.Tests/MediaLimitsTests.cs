@@ -40,6 +40,21 @@ public sealed class MediaLimitsTests
         Assert.Equal((5 * MiB, 64 * MiB, 64 * MiB, "override"), (configured.ImageBytes, configured.VideoBytes, configured.AudioBytes, configured.Source));
     }
 
+    // The sizes are the ones platform.claude.com/docs/en/build-with-claude/vision-coordinates gives for its two tiers.
+    [Theory]
+    [InlineData(1920, 1080, 1568, 1568, 1456, 819)]
+    [InlineData(1075, 1520, 1568, 1568, 924, 1307)]
+    [InlineData(2000, 1500, 1568, 1568, 1269, 952)]
+    [InlineData(3840, 2160, 2576, 4784, 2576, 1449)]
+    [InlineData(100, 40_000, 1568, 1568, 4, 1568)]
+    public void TheLargestPictureOfAShapeIsTheOneItsProviderWouldMakeOfIt(int width, int height, int side, int patches, int fittedWidth, int fittedHeight)
+    {
+        var limits = new ImagePixelLimits(side, 28, patches);
+        Assert.False(limits.Fits(width, height));
+        Assert.Equal((fittedWidth, fittedHeight), limits.Largest(width, height));
+        Assert.True(limits.Fits(fittedWidth, fittedHeight));
+    }
+
     [Fact]
     public void OnlyServersOperatorsConfigureOfferTheOverrideField()
     {

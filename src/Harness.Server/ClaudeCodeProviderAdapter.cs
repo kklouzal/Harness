@@ -27,7 +27,8 @@ internal sealed class ClaudeCodeProviderAdapter(IClaudeCodeRuntime runtime, ICla
         var model = ClaudeCodeProtocol.Selected(await runtime.ReadCatalogAsync(provider, cancellationToken), provider.Model);
         // Native custom rows do not establish media support. The selected native
         // Claude catalog supplies recognized models; native owns image admission.
-        return new(model?.Qualified == true, false, ReasoningEfforts: model?.Efforts);
+        return new(model?.Qualified == true, false, ReasoningEfforts: model?.Efforts,
+            MediaLimits: new(ImagePixels: ClaudeCodeProtocol.ImagePixels(model?.ResolvedModel ?? provider.Model)));
     }
 
     public async Task<IReadOnlyList<ProviderModel>> ListModelsAsync(ProviderConfig provider, CancellationToken cancellationToken) =>

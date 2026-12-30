@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Npgsql;
 
 /// <summary>Where one call goes, decided before policies run. Failure is a section 17.4 receipt.</summary>
@@ -146,7 +147,7 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
         if (session is not null && interactiveSessionId is { } terminal && session._terminals.TryGetValue(terminal, out var open))
             return new(open.Target, null, arguments);
         var deviceOnly = NodeTools.DeviceOnly.Contains(toolName);
-        if (!deviceOnly && arguments.Node is null && claim.CommandNodeId is null)
+        if (!deviceOnly && arguments.Node is null && claim.CommandNodeId is null || NamesSavedOutput(toolName, argumentsJson, arguments.Node))
             return HarnessRoute(arguments);
         if (session is null)
         {
@@ -173,6 +174,28 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
                 ? NodeRoute.Refused(NodeReceipts.Required(toolName, session.Available(book)), arguments)
                 : HarnessRoute(arguments);
         return new(resolved.Target, null, arguments, Book: book);
+    }
+
+    // Harness keeps the rest of a long result among the agent's own files, a device's too, and the result names only its path:
+    // read by that path it is found, whatever the conversation's node is. Only one call's folder, whose IDs come from that result:
+    // a conversation held to one device may not look through what others saved. A device named in the call is asked as always.
+    [GeneratedRegex(@"^/\.harness/(?:(?:exec|mcp)-output/[0-9a-f]{32}|exec-jobs/[0-9a-f-]{36}/[0-9a-f-]{36})(?:/|\z)", RegexOptions.CultureInvariant)]
+    private static partial Regex SavedOutput();
+
+    private static bool NamesSavedOutput(string toolName, string argumentsJson, string? node)
+    {
+        if (toolName is not (FileTools.ReadName or FileTools.SearchName)
+            || node is not null && !string.Equals(node, NodeTarget.HarnessName, StringComparison.OrdinalIgnoreCase)) return false;
+        try
+        {
+            using var document = JsonDocument.Parse(argumentsJson);
+            return document.RootElement.ValueKind == JsonValueKind.Object
+                && document.RootElement.TryGetProperty("path", out var value) && value.ValueKind == JsonValueKind.String
+                && value.GetString() is { Length: > 0 } path && path[0] != '/' && !path.Contains('\0')
+                && SavedOutput().IsMatch(Path.GetFullPath(path, "/"));
+        }
+        // The tool's own parser reports what is wrong with them.
+        catch (Exception exception) when (exception is JsonException or InvalidOperationException) { return false; }
     }
 
     // Harness's Bash at the workspace root is unchanged, so shell and cwd have no meaning there.
