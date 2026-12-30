@@ -241,6 +241,18 @@ internal static class SshTool
         });
     }
 
+    /// <summary>Whether the call opens a session, which needs the account's execution environment.</summary>
+    internal static bool Connects(Arguments arguments, IReadOnlyList<SshHostRecord> hosts) =>
+        ResolveTargets(arguments.Targets, hosts) is { Error: null } resolution && resolution.Hosts.Any(host => host.State == SshHostStates.Ready);
+
+    /// <summary>The longest a call takes: the time limit of a host, once for every group that runs at the same time.</summary>
+    internal static TimeSpan Limit(Arguments arguments, IReadOnlyList<SshHostRecord> hosts) => TimeSpan.FromSeconds(arguments.TimeoutSeconds)
+        * Math.Max(1, (ResolveTargets(arguments.Targets, hosts).Hosts.Count + MaximumParallel - 1) / MaximumParallel);
+
+    /// <summary>The call as a background job lists it.</summary>
+    internal static string JobCommand(Arguments arguments) =>
+        TextBounds.Truncate($"ssh {string.Join(", ", arguments.Targets)}: {arguments.Command}", MaximumCommandLength);
+
     /// <summary>Runs the command on every resolved host, a few at a time, and reports each.</summary>
     internal static async Task<(string Content, bool Success)> RunAsync(SshService ssh, IExecRuntime runtime, Guid owner,
         IReadOnlyList<SshHostRecord> hosts, Arguments arguments, CancellationToken cancellationToken)

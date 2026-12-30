@@ -3835,7 +3835,7 @@ internal sealed class RunWorker(
             if (nodeRoute?.RunsOnDevice == true)
             {
                 var settings = context.RuntimeSettingsAccessor is null ? null : await context.RuntimeSettingsAccessor.GetAsync(cancellationToken);
-                var noded = await context.Nodes!.ExecuteAsync(nodeRoute, new(call.Call.Name, call.Call.ArgumentsJson, call.ExecutionId,
+                NodeToolRequest nodeRequest = new(call.Call.Name, call.Call.ArgumentsJson, call.ExecutionId,
                     call.Command, call.Background, call.TimeoutSeconds, call.SteerOnComplete, call.Interactive,
                     call.ReadFile, call.EditFile, call.CreateFile, call.FileList, call.FileSearch,
                     context.AgentId, context.Workspace, context.Root.ProjectId is null ? null : context.Root.Descriptor,
@@ -3843,7 +3843,16 @@ internal sealed class RunWorker(
                     context.MediaLimits, hiddenPath,
                     settings?.ForegroundExecTimeoutSeconds ?? RuntimeSettingsDefaults.DefaultForegroundExecTimeoutSeconds,
                     settings?.BackgroundExecTimeoutSeconds ?? RuntimeSettingsDefaults.DefaultBackgroundExecTimeoutSeconds,
-                    context.MediaLeases, call.MaxOutputBytes ?? ExecTool.MaxOutputBytes), cancellationToken);
+                    context.MediaLeases, call.MaxOutputBytes ?? ExecTool.MaxOutputBytes);
+                NodeToolOutcome noded;
+                if (call is { Command: not null, Background: false })
+                {
+                    (noded, var movedReceipt) = await HoldAsync(context, call, call.Command, NodeRunSession.ForegroundLimit(nodeRequest), null,
+                        nodeRoute.Target!.DeviceId, streams: true, (held, token) => context.Nodes!.ExecuteAsync(nodeRoute, nodeRequest with { Held = held }, token),
+                        NodeRunSession.JobResult, cancellationToken);
+                    if (movedReceipt is not null) return new(movedReceipt, Success: true, Moved: true);
+                }
+                else noded = await context.Nodes!.ExecuteAsync(nodeRoute, nodeRequest, cancellationToken);
                 if (noded.Result.Image is not null || noded.Result.Video is not null || noded.Result.Audio is not null)
                     noded = noded with { Result = await AdmitMediaResultAsync(context, call, noded.Result, retainCapture: true, cancellationToken) };
                 EnsureProviderToolResultBound(noded.Result.Content);
@@ -3865,13 +3874,17 @@ internal sealed class RunWorker(
             if (call.Mcp is { } binding)
             {
                 var broadcaster = context.DeltaBroadcaster;
-                var called = await context.Mcp!.ExecuteAsync(new(context.Claim.OwnerUserId, context.Claim.ConversationId,
+                var (called, movedReceipt) = await HoldAsync(context, call, $"MCP call {binding.ServerName}/{binding.ToolName}",
+                    TimeSpan.FromSeconds(HarnessProviderLimits.MaxRequestTimeoutSeconds), null, null, streams: false, (held, token) =>
+                    context.Mcp!.ExecuteAsync(new(context.Claim.OwnerUserId, context.Claim.ConversationId,
                     context.Claim.Id, call.ExecutionId, context.Workspace, binding, call.Call.ArgumentsJson,
                     context.SupportsImageToolResults, context.SupportsAudioToolResults,
                     broadcaster is null ? null : progress => broadcaster.PublishToolProgress(context.Claim.OwnerUserId,
                         context.Claim.ConversationId, context.Claim.Id, call.ExecutionId, progress),
-                    context.MediaLimits, context.Media),
-                    mcpTarget, cancellationToken);
+                    context.MediaLimits, context.Media, held),
+                    mcpTarget, token),
+                    result => JobResult(result.Content, result.Success, "The MCP call failed or its outcome is uncertain; see its result."), cancellationToken);
+                if (movedReceipt is not null) return new(movedReceipt, Success: true, Moved: true);
                 if (called.Image is not null || called.Audio is not null)
                     called = await AdmitMediaResultAsync(context, call, called, retainCapture: true, cancellationToken);
                 EnsureProviderToolResultBound(called.Content);
@@ -3934,9 +3947,13 @@ internal sealed class RunWorker(
             {
                 var service = context.Ssh ?? throw new InvalidOperationException("SSH hosts are unavailable for this run; nothing was run.");
                 var hosts = await service.Store.ListHostsAsync(context.Claim.OwnerUserId, cancellationToken);
-                var (sshContent, sshSucceeded) = sshArguments.Action == SshTool.ListAction
-                    ? (SshTool.List(hosts, sshArguments.Match), true)
-                    : await SshTool.RunAsync(service, RequireRuntime(context), context.Claim.OwnerUserId, hosts, sshArguments, cancellationToken);
+                var ((sshContent, sshSucceeded), movedReceipt) = sshArguments.Action == SshTool.ListAction
+                    ? ((SshTool.List(hosts, sshArguments.Match), true), null)
+                    : await HoldAsync(context, call, SshTool.JobCommand(sshArguments), SshTool.Limit(sshArguments, hosts),
+                        SshTool.Connects(sshArguments, hosts) ? RequireRuntime(context) : null, null, streams: false, (held, token) =>
+                            SshTool.RunAsync(service, held?.Environment ?? RequireRuntime(context), context.Claim.OwnerUserId, hosts, sshArguments, token),
+                        result => JobResult(result.Content, result.Success, "A target was refused or a host did not complete; see the result."), cancellationToken);
+                if (movedReceipt is not null) return new(movedReceipt, Success: true, Moved: true);
                 EnsureProviderToolResultBound(sshContent);
                 await PersistStructuredToolCompletedAsync(context.ConnectionString, context.Claim, call.ExecutionId, sshContent,
                     sshSucceeded ? "succeeded" : "execution_failed",
@@ -4091,12 +4108,9 @@ internal sealed class RunWorker(
                             .ForegroundExecTimeoutSeconds);
                 var timeout = TimeSpan.FromSeconds(timeoutSeconds);
                 ExecTool.ExecResult result;
-                if (context.ForegroundCommands is { } commands && !context.Claim.IsSubagent)
+                if (context.ForegroundCommands is { } commands)
                 {
-                    var outcome = await commands.ExecuteAsync(new(context.Claim, context.AgentId, context.Root, call.ExecutionId, call.Command,
-                        timeout, call.MaxOutputBytes ?? ExecTool.MaxOutputBytes,
-                        context.Claim is { CronConversation: false, BackgroundAfterSeconds: { } seconds } ? TimeSpan.FromSeconds(seconds) : null),
-                        RequireRuntime(context), cancellationToken);
+                    var outcome = await commands.ExecuteAsync(MovableCall(context, call, call.Command, timeout), RequireRuntime(context), cancellationToken);
                     // Saved with its job (ForegroundCommands). As with any background job, no worktree guard follows it.
                     if (outcome.Receipt is { } receipt) return new(receipt, Success: true, Moved: true);
                     result = outcome.Result!;
@@ -6792,6 +6806,24 @@ internal sealed class RunWorker(
             providerResultContent,
             cancellationToken,
             observedExecJobId, mediaPreview);
+
+    private static ForegroundCommands.Command MovableCall(ToolExecutionContext context, ParsedToolCall call, string text, TimeSpan limit, Guid? device = null) =>
+        new(context.Claim, context.AgentId, context.Root, call.ExecutionId, text, limit, call.MaxOutputBytes ?? ExecTool.MaxOutputBytes,
+            context.Claim is { CronConversation: false, BackgroundAfterSeconds: { } seconds } ? TimeSpan.FromSeconds(seconds) : null, device);
+
+    // A long call whose work this server follows itself; it too can move to the background (ForegroundCommands.HoldAsync).
+    private static async Task<(T Result, string? MovedReceipt)> HoldAsync<T>(ToolExecutionContext context, ParsedToolCall call, string text, TimeSpan limit,
+        IExecRuntime? runtime, Guid? device, bool streams, Func<IHeldCall?, CancellationToken, Task<T>> execute, Func<T, ExecTool.ExecResult> describe,
+        CancellationToken cancellationToken)
+    {
+        if (context.ForegroundCommands is not { } commands) return (await execute(null, cancellationToken), null);
+        var (result, receipt) = await commands.HoldAsync(MovableCall(context, call, text, limit, device), runtime, streams,
+            held => execute(held, held.Token), describe, cancellationToken);
+        return (result!, receipt);
+    }
+
+    private static ExecTool.ExecResult JobResult(string content, bool success, string failure) =>
+        new(success ? "succeeded" : "execution_failed", content, "", success ? 0 : null, success ? null : failure);
 
     // No execution environment is not a reason to run anything elsewhere.
     private static IExecRuntime RequireRuntime(ToolExecutionContext context) =>
