@@ -177,7 +177,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
               <li><strong>Edit</strong> puts a message back in the box. Sending the edit hides the original message and everything after it, then continues from there.</li>
             </ul>
             <p>Use the controls beside the title for the provider, model and thinking level. On a phone, tap the model name. If the list fails to load, choose <strong>Reload models</strong>. <strong>MCP</strong> selects the tool servers available to this conversation. You can filter by tool name inside a server. Clear the filter to select all tools or none.</p>
-            <p>You can change <strong>MCP</strong> at any time, also while the agent or its subagents work. A tool you switch off stops at once: a call already sent completes, and the next one is refused. A tool you switch on reaches the agent at its next step. With Codex and Claude Code it comes with the next turn, and a running subagent gets it with its next task.</p>
+            <p>You can change <strong>MCP</strong> at any time, also while the agent or its subagents work. A tool you switch off stops at once: a call already sent completes, and the next one is refused. A tool you switch on reaches the agent at its next step. With Codex and Claude Code it comes with the next turn, and a running subagent gets it with its next task. A server that an Administrator switched off is shown as off; what you chose for it is kept.</p>
             <h4>Send another message while the agent works</h4>
             <ul>
               <li><strong>Queue</strong> adds a separate turn. You can edit or delete a waiting message until it is sent.</li>
@@ -423,7 +423,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <ul>
               <li><strong>Providers</strong> shows outages and the next connection attempt. Waiting conversations resume when the provider returns.</li>
               <li><strong>Runtime</strong> sets limits for context, commands, terminals, subagents and goals, and turns the task ledger on or off. <strong>Rules</strong> restricts tool calls and commands. <strong>Storage</strong> explains what Harness retains and for how long.</li>
-              <li><strong>MCP servers</strong> connects tools using either one shared credential or each person’s credentials from Account → MCP servers.
+              <li><strong>MCP servers</strong> connects tools using either one shared credential or each person’s credentials from Account → MCP servers. The switch beside a server turns it off for every account without losing its settings or what each conversation chose.
                 For a shared sign-in, reopen the waiting page to continue. Restart replaces the pending attempt. Cancel sign-in keeps existing access.
                 Sign out removes the shared tokens and closes every account’s connections to that server.</li>
               <li><strong>Web Search</strong> and <strong>eBay</strong> hold the keys for web and listing searches.</li>

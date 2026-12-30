@@ -142,7 +142,7 @@ import { JumpToLatest, QuestionWaitingForSelection, UserQuestionCard, WorkspaceC
 import { compactByteCount } from './byteCount.ts'
 import { McpConversationControl } from './McpConversationPanel.tsx'
 import type { McpResourceLinkActions } from './McpResourceLinks.tsx'
-import { isMcpToolProgress, mcpPaths, readMcpAttachResult, type McpConversationSelection, type McpElicitation } from './mcp.ts'
+import { isMcpToolProgress, mcpPaths, mcpServerInUse, readMcpAttachResult, type McpConversationSelection, type McpElicitation } from './mcp.ts'
 import type { DeviceConfirmation } from './deviceProtections.ts'
 import { McpLiveContext, createMcpLiveStore, hostedToolExecutionIds } from './mcpLiveActivity.ts'
 import { AnswerClock } from './answerDeadline.ts'
@@ -3830,7 +3830,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     const conversationId = selectedConversationId
     return {
       // A server that is off here, or known to offer no resources, would refuse every Attach: offer none.
-      serverId: name => currentMcpSelection.servers.find(server => server.name === name && server.enabled && server.capabilities?.resources !== false)?.serverId ?? null,
+      serverId: name => currentMcpSelection.servers.find(server => server.name === name && mcpServerInUse(server) && server.capabilities?.resources !== false)?.serverId ?? null,
       attach: async (serverId, uri) => {
         const attachments = readMcpAttachResult(await api<unknown>(mcpPaths.attachResource(conversationId), jsonRequest({ serverId, uri })))
         stableStageMcpAttachments(conversationId, attachments)
@@ -4049,7 +4049,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             <ConversationNodeField locked={conversationSelectionLocked} state={conversationNode} />
             {conversationSettingsOpen && selectionFeedback}
             </div>
-            <McpConversationControl conversationId={shownSubagent?.conversationId ?? selectedConversation.id}
+            <McpConversationControl active={active} conversationId={shownSubagent?.conversationId ?? selectedConversation.id}
               contextTokens={contextEstimateIdentity?.conversationId === selectedConversationId ? contextEstimate?.currentPromptTokens ?? null : null}
               onSelection={reportMcpSelection} refreshKey={mcpRefreshKey} subagent={shownSubagent !== null} />
             {activeRun && <button className="run-button" disabled={cancellingRunId !== null} onClick={cancelRun} type="button"
