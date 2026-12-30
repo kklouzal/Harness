@@ -158,13 +158,16 @@ impl Drop for WaylandBackend {
     }
 }
 
+/// The folder of the desktop permissions this program remembers. It holds nothing else, and uninstalling removes it.
+pub fn permissions_dir() -> Option<PathBuf> {
+    let absolute = |name| std::env::var_os(name).map(PathBuf::from).filter(|path| path.is_absolute());
+    let state = absolute("XDG_STATE_HOME").or_else(|| Some(absolute("HOME")?.join(".local/state")))?;
+    Some(state.join("harness-companion"))
+}
+
 fn default_token_path() -> Result<PathBuf, DesktopError> {
-    let state = std::env::var_os("XDG_STATE_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
-        .ok_or_else(|| DesktopError::Failed { code: errors::CAPABILITY_MISSING, message: "neither XDG_STATE_HOME nor HOME is set".into() })?;
-    Ok(state.join("harness-companion/wayland-portal-token"))
+    let dir = permissions_dir().ok_or_else(|| DesktopError::Failed { code: errors::CAPABILITY_MISSING, message: "neither XDG_STATE_HOME nor HOME is set".into() })?;
+    Ok(dir.join("wayland-portal-token"))
 }
 
 impl Shared {
@@ -223,6 +226,16 @@ impl Shared {
         let result = work(&mut control);
         *direct = Some(control);
         result
+    }
+
+    /// Puts back what a paste replaced, while direct control still has the clipboard. That types nothing, so a lock or the
+    /// end of the sharing between the two does not stop it: the person's text would be lost and the agent's left behind.
+    fn restore_direct_clipboard(&self, text: Option<Vec<u8>>) -> Result<Result<(), String>, DesktopError> {
+        match self.direct_control.lock().unwrap().as_ref().filter(|control| !control.has_ended()) {
+            Some(control) if control.holds_clipboard() => control.set_selection(text, None).map(Ok),
+            Some(_) => Ok(Err(clipboard::TAKEN.to_owned())),
+            None => Ok(Err("direct control ended during the paste, and the clipboard's contents with it".to_owned())),
+        }
     }
 
     /// Lets go of what direct control holds down. It stays for what it put on the clipboard.
@@ -289,12 +302,17 @@ impl Shared {
         }
     }
 
-    /// The streams of the granted session. Without one, a request starts and the caller gets the
-    /// `permission_required` it reports.
-    pub fn granted_streams(&self) -> Result<Vec<PortalStream>, DesktopError> {
+    fn refuse_while_locked(&self) -> Result<(), DesktopError> {
         if self.lock.refuses_use() {
             return Err(DesktopError::Failed { code: errors::NO_INTERACTIVE_DESKTOP, message: "the session is locked".into() });
         }
+        Ok(())
+    }
+
+    /// The streams of the granted session. Without one, a request starts and the caller gets the
+    /// `permission_required` it reports.
+    pub fn granted_streams(&self) -> Result<Vec<PortalStream>, DesktopError> {
+        self.refuse_while_locked()?;
         if let Status::Granted(streams) = &self.state.lock().unwrap().status {
             return Ok(streams.clone());
         }
