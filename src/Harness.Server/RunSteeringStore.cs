@@ -423,9 +423,11 @@ internal static class RunSteeringStore
 
         """ + SchemaTwentyPromotionSql;
 
-    // FirstReceipt names the first append (conversation_input_appends.receipt), where an active memory note goes.
+    // FirstReceipt names the first append (conversation_input_appends.receipt), where an active memory note goes. Joins: these
+    // follow-ups come right after others, with no work in between, so a rebuilt prompt has all of them in one message
+    // (DeliveredInput.Read) and the live one must too.
     internal sealed record BoundaryDelivery(string Content, bool ClearedPendingQuestion, string FirstReceipt = "",
-        IReadOnlyList<ChannelChatterChange>? Chatter = null);
+        IReadOnlyList<ChannelChatterChange>? Chatter = null, bool Joins = false);
 
     // Called at a tool-group boundary of the active run. Requests that no longer
     // fit the run's input message stay pending and become the next turn instead.
@@ -614,13 +616,24 @@ internal static class RunSteeringStore
             await transaction.RollbackAsync(cancellationToken);
             return null;
         }
+        bool joins;
+        await using (var before = new NpgsqlCommand("""
+            SELECT COALESCE((delivered_inputs->(-@count-1)->>3)::boolean
+                AND delivered_inputs->(-@count-1)->>0=delivered_inputs->(-@count)->>0,false)
+            FROM messages WHERE run_id=@run AND owner_user_id=@owner AND conversation_id=@conversation AND role='user' AND run_sequence=0;
+            """, connection, transaction))
+        {
+            AddRun(before, claim);
+            before.Parameters.AddWithValue("count", delivered.Count);
+            joins = await before.ExecuteScalarAsync(cancellationToken) is true;
+        }
         // Delivered user input supersedes an open question of this run's scope, as
         // for native steering and admitted turns.
         var cleared = await PendingUserQuestionStore.ClearAsync(connection, transaction,
             claim.OwnerUserId, claim.ConversationId, null, cancellationToken, scopeId);
         await transaction.CommitAsync(cancellationToken);
         return new(string.Join("\n\n", delivered.Select(content => Addition.TrimStart('\n') + content)), cleared, firstReceipt!,
-            chatterChanges);
+            chatterChanges, joins);
     }
 
     private static void AddRun(NpgsqlCommand command, RunWorker.RunClaim claim)

@@ -136,7 +136,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
 
         [PostgreSqlFact]
-        public async Task ReasoningEffortChangeRetiresEarlierStatusFrames()
+        public async Task AnotherReasoningEffortKeepsTheStatusFramesAndAnotherModelBeginsItsOwn()
         {
             var fixture = await CreateFixture();
             try
@@ -147,30 +147,43 @@ public sealed partial class RunWorkerPostgreSqlTests
                 var capability = new RuntimeStatusCapability(true);
                 var status = new RuntimeContextStatusService();
                 var workspace = Workspace(fixture);
-                var firstClaim = (await RunWorker.ClaimAsync(fixture.ConnectionString))! with { ProviderReasoningEffort = "high" };
-                await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, null, firstClaim,
-                    providerTurnExecutor: executor, providerPromptMetrics: metrics,
-                    providerCapabilities: ProviderCapabilities.DeferredToolExecution,
-                    runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(50),
-                    runtimeContextStatusService: status, providerRuntimeSystemMessage: capability);
-                var firstWindow = Assert.Single(await ReadStatusFramesAsync(fixture)).Window;
-                var nextRun = await InsertQueuedRunAsync(fixture, "Third user");
-                var secondClaim = (await RunWorker.ClaimAsync(fixture.ConnectionString))! with { ProviderReasoningEffort = null };
-                await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, null, secondClaim,
-                    providerTurnExecutor: executor, providerPromptMetrics: metrics,
-                    providerCapabilities: ProviderCapabilities.DeferredToolExecution,
-                    runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(50),
-                    runtimeContextStatusService: status, providerRuntimeSystemMessage: capability);
+                async Task RunAsync(string model, string? effort)
+                {
+                    await ExecuteAsync(fixture.ConnectionString, $"""
+                        UPDATE runs SET provider_model='{model}',provider_reasoning_effort=NULLIF('{effort}','')
+                        WHERE conversation_id=@id AND status='queued'
+                        """, fixture.ConversationId);
+                    await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, null, (await RunWorker.ClaimAsync(fixture.ConnectionString))!,
+                        providerTurnExecutor: executor, providerPromptMetrics: metrics,
+                        providerCapabilities: ProviderCapabilities.DeferredToolExecution,
+                        runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(50),
+                        runtimeContextStatusService: status, providerRuntimeSystemMessage: capability);
+                }
 
-                // A different window renders none of the earlier frames, and recording
-                // the new one retires them (a changed effort already rebuilds the prefix).
-                var frame = Assert.Single(observed[2].Messages, message => message.Kind == HarnessMessageKind.RuntimeInstruction);
-                // The block no longer names the effort (owner review); the new window is what records it.
-                Assert.StartsWith("[Harness context status]\nSnapshot: ", frame.Content, StringComparison.Ordinal);
-                Assert.DoesNotContain("thinking=", frame.Content, StringComparison.Ordinal);
-                var remaining = Assert.Single(await ReadStatusFramesAsync(fixture));
-                Assert.Equal(nextRun, remaining.RunId);
-                Assert.NotEqual(firstWindow, remaining.Window);
+                await RunAsync("test-model", "high");
+                var secondRun = await InsertQueuedRunAsync(fixture, "Third user");
+                await RunAsync("test-model", null);
+                // The effort is no text of a message, so the prompt goes on from the one before it.
+                AssertWirePrefix(observed[1].Messages, observed[2].Messages);
+                var frames = await ReadStatusFramesAsync(fixture);
+                Assert.Equal([fixture.RunId, secondRun], frames.Select(frame => frame.RunId));
+                var window = Assert.Single(frames.Select(frame => frame.Window).Distinct());
+
+                // Another model has read none of it: it begins with its own block, and the first model's stay for a day.
+                var thirdRun = await InsertQueuedRunAsync(fixture, "Fourth user");
+                await RunAsync("other-model", null);
+                Assert.StartsWith("[Harness context status]\nSnapshot: ",
+                    Assert.Single(observed[^1].Messages, message => message.Kind == HarnessMessageKind.RuntimeInstruction).Content, StringComparison.Ordinal);
+                frames = await ReadStatusFramesAsync(fixture);
+                Assert.Equal([fixture.RunId, secondRun, thirdRun], frames.Select(frame => frame.RunId));
+                Assert.NotEqual(window, frames[^1].Window);
+                await ExecuteAsync(fixture.ConnectionString, """
+                    UPDATE runtime_status_frames SET created_at=created_at-interval '25 hours'
+                    WHERE scope_id IN (SELECT id FROM execution_scopes WHERE conversation_id=@id)
+                    """, fixture.ConversationId);
+                await InsertQueuedRunAsync(fixture, "Fifth user");
+                await RunAsync("other-model", null);
+                Assert.DoesNotContain(await ReadStatusFramesAsync(fixture), frame => frame.Window == window);
             }
             finally
             {

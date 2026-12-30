@@ -126,7 +126,7 @@ internal static class NodeFrames
 
     /// <summary>
     /// One frame row (node_frames, ssh_frames or subagent_number_frames, which share a shape): recorded at the run's durable input
-    /// under execution authority, retiring the scope's frames of other windows.
+    /// under execution authority, retiring the scope's frames of old windows.
     /// </summary>
     internal static async Task<bool> RecordFrameAsync(string table, string connectionString, RunWorker.RunClaim claim, Guid scopeId,
         string windowKey, Guid anchorMessageId, string stateKey, string content, CancellationToken cancellationToken)
@@ -143,7 +143,7 @@ internal static class NodeFrames
                 SELECT m.id FROM messages m JOIN authority ON authority.id=m.run_id
                 WHERE m.id=@anchor AND m.run_sequence=0 AND m.role='user' AND m.execution_scope_id=@scope
             ), retired AS (
-                DELETE FROM {table} f USING anchor WHERE f.scope_id=@scope AND f.window_key<>@window
+                DELETE FROM {table} f USING anchor WHERE {RuntimeStatusFrames.RetiredSql}
             ), recorded AS (
                 INSERT INTO {table}(scope_id,window_key,anchor_message_id,run_id,state_key,content)
                 SELECT @scope,@window,anchor.id,@run,@key,@content FROM anchor

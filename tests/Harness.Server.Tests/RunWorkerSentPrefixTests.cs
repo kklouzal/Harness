@@ -322,8 +322,10 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Contains("\"harness_execution_pressure\":\"Busy.\"",
                     context.Messages.Single(message => message.SourceMessageId == tool).Content, StringComparison.Ordinal);
 
-                // Another reasoning effort is another window: its requests have no note.
+                // Another reasoning effort sends the same messages; another model is another window, whose requests have no note.
                 context = await RunWorker.LoadContextAsync(fixture.ConnectionString, stored with { ProviderReasoningEffort = "high" }, token);
+                Assert.Single(ToolResultNotes.SentBy(stored.Id, context.Frames));
+                context = await RunWorker.LoadContextAsync(fixture.ConnectionString, stored with { ProviderModel = "other-model" }, token);
                 Assert.Empty(ToolResultNotes.SentBy(stored.Id, context.Frames));
                 Assert.DoesNotContain("Busy.", context.Messages.Single(message => message.SourceMessageId == tool).Content, StringComparison.Ordinal);
             }

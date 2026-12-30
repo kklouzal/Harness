@@ -129,15 +129,15 @@ public sealed partial class RunWorkerPostgreSqlTests
                 var metrics = new RuntimeStatusPromptMetrics();
                 var workspaceSettings = Workspace(fixture);
                 await File.WriteAllTextAsync(Path.Combine(workspaceSettings.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId), "AGENTS.md"), "Rule.\n");
-                var firstClaim = (await RunWorker.ClaimAsync(fixture.ConnectionString))! with { ProviderReasoningEffort = "high" };
+                var firstClaim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
                 await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspaceSettings, null, firstClaim,
                     providerTurnExecutor: executor, providerPromptMetrics: metrics,
                     providerCapabilities: ProviderCapabilities.DeferredToolExecution,
                     runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(50));
                 var firstWindow = Assert.Single(await ReadInstructionFramesAsync(fixture)).Window;
                 var nextRun = await InsertQueuedRunAsync(fixture, "Third user");
-                // A changed reasoning effort is a new context window, like an adopted compaction.
-                var secondClaim = (await RunWorker.ClaimAsync(fixture.ConnectionString))! with { ProviderReasoningEffort = null };
+                // Another model is a new context window, like an adopted compaction.
+                var secondClaim = (await RunWorker.ClaimAsync(fixture.ConnectionString))! with { ProviderModel = "other-model" };
                 await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspaceSettings, null, secondClaim,
                     providerTurnExecutor: executor, providerPromptMetrics: metrics,
                     providerCapabilities: ProviderCapabilities.DeferredToolExecution,
@@ -421,8 +421,12 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await File.WriteAllTextAsync(Path.Combine(root, "AGENTS.md"), "Native rule two.\n");
                 await InsertQueuedRunAsync(fixture, "Follow up");
                 await RunAsync();
+                await InsertQueuedRunAsync(fixture, "Think longer");
+                await ExecuteAsync(fixture.ConnectionString,
+                    "UPDATE runs SET provider_reasoning_effort='high' WHERE conversation_id=@id AND status='queued'", fixture.ConversationId);
+                await RunAsync();
 
-                Assert.Equal(2, requests.Count);
+                Assert.Equal(3, requests.Count);
                 Assert.Null(requests[0].ContinuationId);
                 var fresh = Assert.Single(requests[0].Messages, message => Contains(message, InstructionsBaseline));
                 Assert.Equal(HarnessMessageKind.User, fresh.Kind);
@@ -436,6 +440,9 @@ public sealed partial class RunWorkerPostgreSqlTests
                 var input = Assert.Single(requests[1].Messages);
                 Assert.StartsWith(InstructionsUpdate, input.Content, StringComparison.Ordinal);
                 Assert.EndsWith("Native rule two.\n[/Harness project instructions]\n\nFollow up", input.Content, StringComparison.Ordinal);
+                // Another reasoning effort keeps the thread too, which has read them already.
+                Assert.Equal("thread-native-1", requests[2].ContinuationId);
+                Assert.Equal("Think longer", Assert.Single(requests[2].Messages).Content);
                 Assert.Equal(fingerprint, await FingerprintAsync());
             }
             finally

@@ -10,7 +10,7 @@ internal enum ToolResultNoteKind { MemoryPressure, CpuPressure, MemoryAndCpuPres
 /// conversation's MCP tools (<see cref="McpToolNotice"/>). It is no part of the stored result. It is recorded before the request that first carries it, and every later request renders the same bytes at
 /// the same result, so each request starts with exactly what the one before it sent and a provider's cached prefix stays
 /// valid. A note is a frame (<see cref="RuntimeStatusFrames"/>) whose anchor is a tool execution: it belongs to the
-/// retained-skill window, ends with it (a compaction, another provider or effort), and does not render on a summarized pair.
+/// retained-skill window, renders in no other (a compaction, another provider or model), and not on a summarized pair.
 /// The first two sources bound how many a run can add; the third adds one for each change the user makes.
 /// </summary>
 internal static class ToolResultNotes
@@ -61,7 +61,7 @@ internal static class ToolResultNotes
     }
 
     /// <summary>
-    /// Records a note before the request that carries it, retiring the scope's notes of other windows. False when the run lost
+    /// Records a note before the request that carries it, retiring the scope's notes of old windows. False when the run lost
     /// execution authority (the caller then sends no note, and provider admission rejects the request) or the result has one.
     /// </summary>
     internal static async Task<bool> RecordAsync(string connectionString, RunWorker.RunClaim claim, Guid scopeId, string windowKey,
@@ -76,7 +76,7 @@ internal static class ToolResultNotes
                 WHERE tool.id=@tool AND run.id=@run AND run.owner_user_id=@owner AND run.conversation_id=@conversation
                   AND run.execution_scope_id=@scope AND {RunWorker.ExecutionAuthoritySql}
             ), retired AS (
-                DELETE FROM tool_result_notes f USING anchor WHERE f.scope_id=@scope AND f.window_key<>@window
+                DELETE FROM tool_result_notes f USING anchor WHERE {RuntimeStatusFrames.RetiredSql}
             )
             INSERT INTO tool_result_notes(tool_execution_id,scope_id,window_key,run_id,kind,content)
             SELECT anchor.id,@scope,@window,@run,@kind,@content FROM anchor
