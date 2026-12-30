@@ -20,6 +20,7 @@ import {
   mcpDraftToolEnabled,
   mcpSelectionChanges,
   mcpSelectionDraft,
+  mcpSelectionEffect,
   mcpSelectionTotals,
   mcpServerFenced,
   mcpServerTotals,
@@ -30,7 +31,6 @@ import {
   withMcpToolEnabled,
   type McpSelectionDraft,
 } from './mcpRegistry.ts'
-import { conversationSelectionLockedNote } from './providerSelection.ts'
 import { useIsAdministrator } from './AccountSessionContext.ts'
 import { McpOAuthCallbackDialog, McpSignInWaiting, useMcpHeaderSignIn } from './McpOAuthSignIn.tsx'
 import { openAccountMcpServers } from './accountPanelLink.ts'
@@ -41,10 +41,11 @@ import { keepingFocus, useFocusAfter } from './focusRestore.ts'
 export type McpSelectionLoad = { conversationId: string; selection: McpConversationSelection | null; loading: boolean; error: string | null }
 
 /** The conversation's MCP selection panel, opened from the header control (McpConversationPanel.tsx). */
-export function McpSelectionDialog({ conversationId, loaded, locked, subagent, request, onAdopt, onClose, onRefresh }: {
+export function McpSelectionDialog({ conversationId, loaded, contextTokens, subagent, request, onAdopt, onClose, onRefresh }: {
   conversationId: string
   loaded: McpSelectionLoad
-  locked: boolean
+  /** The conversation's prompt in tokens, when known. */
+  contextTokens: number | null
   subagent: boolean
   request: typeof api
   onAdopt: (selection: McpConversationSelection) => void
@@ -72,11 +73,11 @@ export function McpSelectionDialog({ conversationId, loaded, locked, subagent, r
   }
   const view = base ?? selection
   const readOnly = subagent || (view?.readOnly ?? false)
-  const editable = !readOnly && !locked && !saving
+  const editable = !readOnly && !saving
   const changes = view ? mcpSelectionChanges(view, draft) : null
   const { leave, dialog } = useDialogDraft(() => changes !== null)
   const totals = view ? mcpSelectionTotals(draft, view) : null
-  // Signing in changes the registry, not this conversation's selection, so it is offered even while the selection is locked.
+  // Signing in changes the registry, not this conversation's selection.
   const signIn = useMcpHeaderSignIn(request, onRefresh)
   const waiting = signIn.state?.phase === 'waiting' ? signIn.state : null
 
@@ -93,11 +94,9 @@ export function McpSelectionDialog({ conversationId, loaded, locked, subagent, r
     } catch (failure) {
       if (signal.aborted) return
       const text = failureText(failure, 'The selection was not saved.')
-      // Only a busy conversation can be saved again later as it is; a server an Administrator disabled or removed meanwhile cannot.
-      const busy = failure instanceof ApiError && failure.status === 409 && (failure.code === null || failure.code === 'conversation_busy')
-      setError(busy ? `${text} ${conversationSelectionLockedNote} Your choices are kept; save again when the conversation is idle.`
-        : failure instanceof ApiError && failure.code === 'server_disabled' ? `${text} Switch it off here, or cancel and open this panel again to see its current state.`
-          : text)
+      // A server an Administrator disabled or removed meanwhile cannot be saved again as it is.
+      setError(failure instanceof ApiError && failure.code === 'server_disabled'
+        ? `${text} Switch it off here, or cancel and open this panel again to see its current state.` : text)
     } finally {
       if (!signal.aborted) setSaving(false)
     }
@@ -110,7 +109,7 @@ export function McpSelectionDialog({ conversationId, loaded, locked, subagent, r
   })
   return <><Dialog busy={saving} className="mcp-dialog" description={readOnly
     ? 'This subagent uses its parent conversation’s MCP selection.'
-    : 'Choose the servers and tools this conversation’s agents can use. Changes apply from the next turn.'}
+    : `Choose the servers and tools this conversation’s agents can use.${view ? ` ${mcpSelectionEffect(view.newToolsAt, contextTokens)}` : ''}`}
   footer={<>
     {totals && <p className="mcp-dialog-total" aria-live="polite">Selected: <strong>{toolCount(totals.enabledTools)}</strong> · {approximateTokens(totals.tokenEstimate)}</p>}
     <button disabled={saving} onClick={onClose} type="button">{readOnly ? 'Close' : 'Cancel'}</button>
@@ -118,7 +117,6 @@ export function McpSelectionDialog({ conversationId, loaded, locked, subagent, r
   </>} onClose={onClose} size="large" title="MCP tools">
     {readOnly && <p className="provider-switch-note mcp-dialog-note">Subagents inherit the parent conversation’s MCP selection; change it from the
       parent conversation.</p>}
-    {!readOnly && locked && <p className="provider-switch-note mcp-dialog-note" role="status">{conversationSelectionLockedNote}</p>}
     {error && <p className="error" role="alert">{error}</p>}
     {loaded.error && <p className="error" role="alert">{view ? `The selection could not be refreshed: ${loaded.error}` : loaded.error}{' '}
       <button className="link-button" disabled={loaded.loading} onClick={() => { focusAfterRead(); onRefresh() }} type="button">Retry</button></p>}

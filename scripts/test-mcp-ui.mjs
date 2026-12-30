@@ -211,7 +211,7 @@ function selectionView(state, conversationId) {
       tools: perAccount && !own ? [] : (state.tools[item.id] ?? []).filter(tool => tool.removedAt === null).map(tool => conversationTool(state, item.id, tool, row.tools[tool.name] ?? false)) }
   })
   const effective = servers.filter(item => item.enabled && item.ownCredential !== false).flatMap(item => item.tools.filter(tool => tool.enabled && tool.unavailableReason === null))
-  return { readOnly: false, servers, totals: { enabledTools: effective.length, tokenEstimate: effective.reduce((sum, tool) => sum + tool.tokenEstimate, 0) } }
+  return { readOnly: false, newToolsAt: conversationId === busy ? 'next_step' : 'next_turn', servers, totals: { enabledTools: effective.length, tokenEstimate: effective.reduce((sum, tool) => sum + tool.tokenEstimate, 0) } }
 }
 
 /** A github__create_issue call of the running run; `status` running or finished. */
@@ -492,7 +492,7 @@ async function route(state, request) {
     if (tail === 'mcp' && method === 'GET') return json(selectionView(state, id))
     if (tail === 'mcp' && method === 'PUT') {
       const request = body()
-      if (id === busy || state.refuseSelection) return json({ error: 'The conversation has queued or running work; change MCP tools when it is idle.', code: 'conversation_busy' }, 409)
+      if (state.refuseSelection) return json({ error: 'The database is not available.' }, 503)
       const selected = state.selections[id] ??= {}
       // Nothing of a server an Administrator disabled or removed can be switched on; switching off always works.
       if (request.servers.some(change => state.servers.find(item => item.id === change.serverId)?.status === 'disabled'
@@ -1123,13 +1123,13 @@ try {
       assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('conversation-mcp-button')), true)
       assert.equal(state.bodies.filter(item => item.method === 'PUT' && item.path.endsWith('/mcp')).length, 1, 'Escape discards the draft')
     })
-    await check('a refusal while a turn was queued keeps the choices and explains the lock', async () => {
+    await check('a save that failed keeps the choices and says why', async () => {
       state.refuseSelection = true
       await control.click()
       await loaded(dialog)
       await dialog.getByRole('switch', { name: 'docs' }).uncheck()
       await dialog.getByRole('button', { name: 'Save' }).click()
-      await dialog.getByRole('alert').getByText(/change MCP tools when it is idle\. Conversation selection is locked while queued or running work exists\. Your choices are kept/).waitFor()
+      await dialog.getByRole('alert').getByText('The database is not available.').waitFor()
       assert.equal(await dialog.getByRole('switch', { name: 'docs' }).isChecked(), false)
       state.refuseSelection = false
       await dialog.getByRole('button', { name: 'Cancel' }).click()
@@ -1155,21 +1155,23 @@ try {
       assert.ok(state.requests.filter(item => item.method === 'GET' && item.path === `/api/conversations/${chat}/mcp`).length > reads, 'the reply refreshes the selection')
       await shot('desktop-chat-mcp-command')
     })
-    await check('a running turn locks the panel with the model selector’s explanation', async () => {
+    await check('a running turn locks the model selector but not the panel, which says when a change takes effect', async () => {
       await page.locator('[data-view="chat"] .workspace-rail').getByRole('button', { name: /Busy conversation/ }).click()
       await page.locator('#messages-title', { hasText: 'Busy conversation' }).waitFor()
       await emitState(busy, { running: true })
-      await page.locator('.provider-switch-note', { hasText: 'Conversation selection is locked while queued or running work exists.' }).first().waitFor()
+      await page.locator('.provider-switch-note', { hasText: 'The provider, model, thinking level and node are locked while work is queued or running.' }).first().waitFor()
       assert.equal(await page.locator('#conversation-model').isDisabled(), true)
       await control.getByText('1 tool · ~1.3k tokens').waitFor()
       await control.click()
       await dialog.waitFor()
-      await dialog.getByRole('status').getByText('Conversation selection is locked while queued or running work exists.').waitFor()
-      assert.equal(await dialog.getByRole('switch', { name: 'github' }).isDisabled(), true)
-      assert.equal(await dialog.getByRole('button', { name: 'Save' }).isDisabled(), true)
-      await shot('desktop-chat-panel-locked')
-      await page.keyboard.press('Escape')
+      await dialog.getByText('Switched-off tools stop at once. New tools reach the running agent at its next step; its prompt is then read again once (~100 tokens).').waitFor()
+      await shot('desktop-chat-panel-running')
+      await dialog.getByRole('switch', { name: 'github' }).uncheck()
+      await dialog.getByRole('button', { name: 'Save' }).click()
       await dialog.waitFor({ state: 'detached' })
+      assert.deepEqual(state.bodies.filter(item => item.method === 'PUT' && item.path === `/api/conversations/${busy}/mcp`).map(item => item.body),
+        [{ servers: [{ serverId: github, enabled: false, tools: [] }] }])
+      await control.getByText('Off').waitFor()
     })
     await check('chat: no credential in any response, no unexpected requests or page errors', () => { secretFree(state); assert.deepEqual(state.errors, []) })
     await context.close()
