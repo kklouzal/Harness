@@ -4,19 +4,8 @@ using static Harness.Server.Tests.SchemaVersionFivePostgreSqlTests;
 namespace Harness.Server.Tests;
 
 /// <summary>Schema 63 makes both subagent activity limits automatic where nobody chose them, and keeps every chosen one.</summary>
-public sealed class SchemaVersionSixtyThreePostgreSqlTests
+public sealed class SchemaVersionSixtyThreeSubagentLimitsPostgreSqlTests
 {
-    // Schema 62's columns: their defaults, their bounds and the row it seeded.
-    private const string RestoreSchemaSixtyTwoSql = """
-        ALTER TABLE subagent_settings DROP CONSTRAINT subagent_settings_active_children_check, DROP CONSTRAINT subagent_settings_team_active_check;
-        ALTER TABLE subagent_settings ALTER COLUMN active_children_per_agent SET DEFAULT 4, ALTER COLUMN active_members_per_team SET DEFAULT 8;
-        UPDATE subagent_settings SET active_children_per_agent = 4, active_members_per_team = 8, revision = 0;
-        ALTER TABLE subagent_settings
-            ADD CONSTRAINT subagent_settings_active_children_check CHECK (active_children_per_agent BETWEEN 1 AND 16),
-            ADD CONSTRAINT subagent_settings_team_active_check CHECK (active_members_per_team BETWEEN 1 AND 64);
-        UPDATE harness_schema_version SET version = 62;
-        """;
-
     [PostgreSqlFact]
     public async Task AnUpgradeMakesOnlyLimitsNobodyEditedAutomatic()
     {
@@ -39,7 +28,7 @@ public sealed class SchemaVersionSixtyThreePostgreSqlTests
 
         async Task UpgradeAsync(string edit)
         {
-            await ExecuteAsync(cs, RestoreSchemaSixtyTwoSql + edit);
+            await ExecuteAsync(cs, SubagentLimitsSchemaRollback.RestoreSchemaSixtyTwoSql + edit);
             for (var pass = 0; pass < 2; pass++)
             {
                 await DatabaseInitializer.MigrateAsync(configuration, token);
