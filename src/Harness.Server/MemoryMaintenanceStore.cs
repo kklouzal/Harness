@@ -57,9 +57,9 @@ internal sealed partial class MemoryMaintenanceStore
     // A user turn ends when its run does; an assistant reply counts only from a
     // succeeded run. A run-less message is complete when written. No message is complete
     // before it exists, so a frozen run never admits one written after its cutoff.
-    // 'infinity' selects every completed turn (backlog counts).
+    // 'infinity' selects every completed turn (backlog counts). An agent's heartbeat is never evidence.
     internal static string DreamMessageEligibleSql(string message, string run, string eligibleBefore) => $"""
-        ({message}.created_at <= {eligibleBefore}
+        ({message}.created_at <= {eligibleBefore} AND NOT {AgentHeartbeat.ConversationSql($"{message}.conversation_id")}
           AND ({message}.run_id IS NULL
             OR ({run}.completed_at <= {eligibleBefore} AND (
                 ({message}.role='user' AND {run}.status IN ('succeeded','failed','cancelled'))

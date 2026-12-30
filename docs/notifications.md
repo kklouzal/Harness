@@ -10,6 +10,8 @@ A [device confirmation](companion.md#device-protections) waiting for the owner n
 
 A failed explicit memory request (a remember, revise or forget the user or the agent asked for, which a requeue in Memory status would schedule) is counted the same way (`memoryRequests`) and listed under **Memory requests failed** as "A memory request failed: …" with the next step; it opens Memory Wiki → Memory status for its agent, and leaves the list when it is requeued or superseded by a new identical request (the user's or the agent's `memory_edit`), while that one waits and after it is curated. It sends no push. There is no separate dismissal.
 
+An agent's [heartbeat](execution.md#agent-heartbeat) notifies only when it has a report (`turn_completed`), when five failures in a row switched it off (`turn_failed`), and when it asks a question. A quiet or failed beat creates no event. The two events carry `heartbeat: true`, so the in-page toast names the heartbeat; the push shows Harness's fixed text.
+
 One reminder becomes due **900 seconds** after a question is saved. The worker persists that reminder before publication. It is notification-only: it does not wake an LLM or create a run. Answer/dismissal removes associated notification retries; pending questions do not age-expire on their own.
 
 ## Web Push setup
