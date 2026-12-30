@@ -1,4 +1,5 @@
 //! Linux backends, selected from the running session at startup.
+mod hyprland_lock;
 pub(crate) mod lock;
 pub mod wayland;
 pub mod x11;

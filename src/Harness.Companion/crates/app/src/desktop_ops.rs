@@ -4,7 +4,7 @@ use crate::artifacts::{ArtifactKind, ArtifactStore, Reservation};
 use crate::cancel::CancelToken;
 use crate::failure::{CallError, codes, invalid};
 use crate::registration::{format_time, now_rfc3339};
-use harness_companion_desktop::{Button, CaptureRegion, DesktopBackend, DesktopError, Input, Readiness, RecordingOutcome, RecordingRequest, RecordingSession, ScrollUnit};
+use harness_companion_desktop::{Button, CaptureRegion, DesktopBackend, DesktopError, Input, InputAccess, Readiness, RecordingOutcome, RecordingRequest, RecordingSession, ScrollUnit};
 use harness_companion_protocol::{
     Action, CANCEL_GRACE_SECONDS, CLICK_COUNT_MAX, CaptureParams, CaptureResult, DESKTOP_BATCH_ACTIONS, DESKTOP_LEASE_SECONDS, DESKTOP_TEXT_BYTES, SCROLL_PIXELS_MAX, SCROLL_TICKS_MAX, DRAG_DURATION_MS_MAX, DRAG_POINTS_MAX, DescribeResult,
     DesktopLostFrame, DesktopReadiness, Display, ErrorBody, HOLD_MS_MAX, Origin, PerformParams, PerformResult, RECORDING_BYTES_MAX, RECORDING_FPS_MAX, RECORDING_HEIGHT_MAX, RECORDING_SECONDS_MAX,
@@ -388,7 +388,7 @@ struct Inner {
     recording: Option<ActiveRecording>,
     concluding: Vec<Concluding>,
     finished: VecDeque<RecordingResult>,
-    last_ready: Option<bool>,
+    last_reported: Option<(bool, Option<String>)>,
 }
 
 type LostSink = Arc<dyn Fn(DesktopLostFrame) + Send + Sync>;
@@ -461,8 +461,24 @@ impl DesktopManager {
         }
     }
 
+    /// The direct control switch, or `None` on a desktop that has no use for it. Read on every tick of the tray.
+    pub fn direct_control(&self) -> Option<bool> {
+        match self.backend.as_ref()?.input_access() {
+            InputAccess::Direct { on } => Some(on),
+            InputAccess::Full | InputAccess::None => None,
+        }
+    }
+
+    pub fn set_direct_control(&self, on: bool) {
+        if let Some(backend) = &self.backend {
+            backend.set_direct_control(on);
+        }
+    }
+
     pub fn describe(&self) -> Result<DescribeResult, CallError> {
         let backend = self.backend()?;
+        let takes_input = matches!(backend.input_access(), InputAccess::Full | InputAccess::Direct { on: true });
+        let methods = |names: &[&str]| -> Vec<String> { names.iter().filter(|_| takes_input).map(|name| (*name).to_string()).collect() };
         let readiness = backend.readiness();
         let layout = if readiness.ready { backend.layout().ok() } else { None };
         let (displays, generation) = match layout {
@@ -482,9 +498,9 @@ impl DesktopManager {
             ready: readiness.ready,
             backend: Some(readiness.backend.to_string()),
             reason: readiness.reason,
-            buttons: vec!["left".into(), "right".into(), "middle".into()],
-            scroll_units: backend.scroll_units().iter().map(|u| scroll_unit_name(*u).to_string()).collect(),
-            text_methods: vec!["auto".into(), "type".into(), "paste".into()],
+            buttons: methods(&["left", "right", "middle"]),
+            scroll_units: methods(&backend.scroll_units().iter().map(|unit| scroll_unit_name(*unit)).collect::<Vec<_>>()),
+            text_methods: methods(&["auto", "type", "paste"]),
         })
     }
 
@@ -963,8 +979,10 @@ impl DesktopManager {
         let readiness = backend.readiness();
         *self.known.lock().expect("readiness lock") = Some(readiness.clone());
         let mut inner = self.inner.lock().expect("desktop lock");
-        let changed = inner.last_ready != Some(readiness.ready);
-        inner.last_ready = Some(readiness.ready);
+        // A desktop that stays ready can still change what it takes, such as input.
+        let report = (readiness.ready, readiness.reason.clone().filter(|_| readiness.ready));
+        let changed = inner.last_reported.as_ref() != Some(&report);
+        inner.last_reported = Some(report);
         drop(inner);
         if !readiness.ready {
             self.end_ownership(readiness.reason.as_deref().unwrap_or("The desktop became unavailable."), true);

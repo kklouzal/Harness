@@ -1,19 +1,28 @@
 //! Wayland through `xdg-desktop-portal`: one combined RemoteDesktop and ScreenCast session with the
-//! Clipboard portal attached, PipeWire for frames. Nothing else can reach a Wayland desktop, so a
-//! person must approve the first use; the restore token then avoids the dialog until the desktop
-//! revokes it. A token is only ever a request: the portal may still ask again, and the state stays
-//! `permission_required` until a session actually starts.
+//! Clipboard portal attached, PipeWire for frames. A person must approve the first use; the restore
+//! token then avoids the dialog until the desktop revokes it. A token is only ever a request: the
+//! portal may still ask again, and the state stays `permission_required` until a session actually starts.
+//!
+//! Where the portal has no RemoteDesktop, as on Hyprland and Sway, the session is ScreenCast alone. Input then goes
+//! through the compositor (`direct`), for which nothing asks a person, so it stays off until somebody at the device
+//! switches it on, and works only while the screen is shared.
+mod clipboard;
+mod direct;
+mod direct_input;
 mod input;
+mod keymap;
 pub(crate) mod pipewire_thread;
 mod portal;
 
 use super::lock::LockWatch;
 use crate::recording::{self, FrameSource};
-use crate::{CaptureRegion, DesktopBackend, DesktopError, DisplayInfo, Input, Layout, RawFrame, Readiness, RecordingRequest, RecordingSession, ScrollUnit};
+use crate::{CaptureRegion, DesktopBackend, DesktopError, DisplayInfo, Input, InputAccess, Layout, RawFrame, Readiness, RecordingRequest, RecordingSession, ScrollUnit};
 use harness_companion_protocol::errors;
+use direct::DirectControl;
 use pipewire_thread::FrameStore;
 use portal::Command;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,6 +34,8 @@ const REQUEST_COOLDOWN: Duration = Duration::from_secs(60);
 const FIRST_FRAME_WAIT: Duration = Duration::from_secs(2);
 /// Measured against real clients; see `crates/desktop/INPUT-RATES.md`.
 pub(crate) const TYPING_RATE: u32 = 200;
+const DIRECT_CONTROL_OFF: &str = "This desktop shares its screen but has no permission for mouse and keyboard, so agents cannot use them. A person at this device can allow it with Direct control in the Harness companion's Settings. Harness cannot turn it on.";
+const NO_INPUT: &str = "This desktop shares its screen but takes no mouse or keyboard input from other programs, so only screenshots and recording work.";
 
 /// One monitor of the granted session.
 #[derive(Debug, Clone, PartialEq)]
@@ -35,6 +46,18 @@ pub(crate) struct PortalStream {
     pub y: i32,
     /// Size in the input coordinates the portal uses; `None` when the portal does not say.
     pub logical: Option<(u32, u32)>,
+    /// The compositor's name for the screen, when the portal passes it on.
+    pub output: Option<String>,
+}
+
+/// How this desktop takes input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InputPath {
+    /// With the portal's session. Also assumed until the portal has answered.
+    Portal,
+    /// The portal has no session for it, and the compositor takes it from any program.
+    Compositor,
+    None,
 }
 
 pub(crate) enum Status {
@@ -52,6 +75,7 @@ pub(crate) struct State {
     pub generation: u64,
     /// Whether the granted session includes the clipboard.
     pub clipboard_enabled: bool,
+    pub input: InputPath,
 }
 
 /// Which parts of the portal a session uses.
@@ -69,8 +93,12 @@ pub(crate) struct Shared {
     pub commands: async_channel::Sender<Command>,
     pub frames: Arc<FrameStore>,
     pub lock: LockWatch,
+    /// Where the token of a session with input is kept.
     pub token_path: PathBuf,
     pub kind: SessionKind,
+    direct_control_on: AtomicBool,
+    /// Locked before `state`, never while holding it.
+    direct_control: Mutex<Option<DirectControl>>,
 }
 
 pub struct WaylandBackend {
@@ -90,20 +118,16 @@ impl WaylandBackend {
 
     pub fn open_with(token_path: &Path, kind: SessionKind) -> Result<Self, DesktopError> {
         let (commands, receiver) = async_channel::unbounded();
-        let shared = Arc::new(Shared {
-            state: Mutex::new(State { status: Status::NotRequested, generation: 1, clipboard_enabled: false }),
-            commands,
-            frames: FrameStore::new(),
-            lock: LockWatch::start(),
-            token_path: token_path.to_owned(),
-            kind,
-        });
+        let shared = Arc::new(Shared::new(commands, token_path.to_owned(), kind, LockWatch::start()));
         let actor = shared.clone();
         std::thread::Builder::new()
             .name("wayland-portal".into())
             .spawn(move || portal::run(&actor, &receiver))
             .map_err(|error| DesktopError::Failed { code: errors::CAPABILITY_MISSING, message: format!("cannot start the portal thread: {error}") })?;
-        if token_path.exists() {
+        if !portal::always_takes_input(kind) {
+            // Which kind of session this desktop has, and so which token, is the portal's to say.
+            let _ = shared.commands.try_send(Command::Prepare);
+        } else if token_path.exists() {
             shared.request_session();
         }
         Ok(Self { shared })
@@ -134,6 +158,73 @@ fn default_token_path() -> Result<PathBuf, DesktopError> {
 }
 
 impl Shared {
+    fn new(commands: async_channel::Sender<Command>, token_path: PathBuf, kind: SessionKind, lock: LockWatch) -> Self {
+        Self {
+            state: Mutex::new(State { status: Status::NotRequested, generation: 1, clipboard_enabled: false, input: InputPath::Portal }),
+            commands,
+            frames: FrameStore::new(),
+            lock,
+            token_path,
+            kind,
+            direct_control_on: AtomicBool::new(false),
+            direct_control: Mutex::new(None),
+        }
+    }
+
+    /// Where the token of a screen-only session is kept. The two kinds of token are not interchangeable, and one
+    /// person can use desktops of both kinds on one computer.
+    pub fn screen_token_path(&self) -> PathBuf {
+        self.token_path.with_file_name("wayland-screencast-token")
+    }
+
+    fn input_access(&self) -> InputAccess {
+        match self.state.lock().unwrap().input {
+            InputPath::Portal => InputAccess::Full,
+            InputPath::Compositor => InputAccess::Direct { on: self.direct_control_on.load(Ordering::SeqCst) },
+            InputPath::None => InputAccess::None,
+        }
+    }
+
+    /// Why a desktop that is ready takes no input.
+    fn input_note(&self) -> Option<&'static str> {
+        match self.input_access() {
+            InputAccess::Full | InputAccess::Direct { on: true } => None,
+            InputAccess::Direct { on: false } => Some(DIRECT_CONTROL_OFF),
+            InputAccess::None => Some(NO_INPUT),
+        }
+    }
+
+    /// Runs one step of direct control, if everything it depends on still holds: it is switched on, the person's
+    /// screen sharing lasts and the screen is not locked. All of that is asked under the lock that ends it, so nothing
+    /// follows a switch to off.
+    fn with_direct_control<T>(&self, work: impl FnOnce(&mut DirectControl) -> Result<T, DesktopError>) -> Result<T, DesktopError> {
+        let mut direct = self.direct_control.lock().unwrap();
+        if let Some(reason) = self.input_note() {
+            return Err(DesktopError::Failed { code: errors::CAPABILITY_MISSING, message: reason.into() });
+        }
+        self.granted_streams()?;
+        // The compositor ends the connection of a program it finds at fault; the next step starts over.
+        let mut control = match direct.take().filter(|control| !control.has_ended()) {
+            Some(control) => control,
+            None => DirectControl::start()?,
+        };
+        let result = work(&mut control);
+        *direct = Some(control);
+        result
+    }
+
+    /// Lets go of what direct control holds down. It stays for what it put on the clipboard.
+    pub fn release_direct_control(&self) {
+        if let Some(control) = self.direct_control.lock().unwrap().as_mut() {
+            control.release_all();
+        }
+    }
+
+    /// Takes direct control off the desktop: with the switch, or with the end of screen sharing.
+    pub fn end_direct_control(&self) {
+        drop(self.direct_control.lock().unwrap().take());
+    }
+
     fn permission_error(&self) -> DesktopError {
         let state = self.state.lock().unwrap();
         let readiness = readiness_of(&state);
@@ -191,6 +282,18 @@ impl Shared {
         DisplayInfo { id: stream.id.clone(), x: stream.x, y: stream.y, width, height, scale, rotation: 0, primary: false }
     }
 
+    /// The shared screen at a place of the desktop.
+    pub fn stream_at(&self, x: i32, y: i32) -> Result<(PortalStream, DisplayInfo), DesktopError> {
+        self.granted_streams()?
+            .into_iter()
+            .map(|stream| {
+                let display = self.display_info(&stream);
+                (stream, display)
+            })
+            .find(|(_, display)| x >= display.x && y >= display.y && i64::from(x) < i64::from(display.x) + i64::from(display.width) && i64::from(y) < i64::from(display.y) + i64::from(display.height))
+            .ok_or_else(|| DesktopError::Failed { code: errors::COORDINATES_INVALID, message: format!("{x},{y} is outside every shared display") })
+    }
+
     fn current_layout(&self, streams: &[PortalStream]) -> Layout {
         let mut displays: Vec<DisplayInfo> = streams.iter().map(|stream| self.display_info(stream)).collect();
         let primary = displays.iter().position(|display| (display.x, display.y) == (0, 0)).unwrap_or(0);
@@ -234,7 +337,11 @@ impl DesktopBackend for WaylandBackend {
             return Readiness { ready: false, backend: BACKEND, reason: Some("the session is locked".into()), code: Some(errors::NO_INTERACTIVE_DESKTOP) };
         }
         let readiness = readiness_of(&self.shared.state.lock().unwrap());
-        Readiness { reason: readiness.reason.or_else(|| self.shared.lock.note()), ..readiness }
+        if !readiness.ready {
+            return readiness;
+        }
+        let notes: Vec<String> = self.shared.input_note().map(str::to_owned).into_iter().chain(self.shared.lock.note()).collect();
+        Readiness { reason: (!notes.is_empty()).then(|| notes.join(" ")), ..readiness }
     }
 
     fn layout(&self) -> Result<Layout, DesktopError> {
@@ -248,7 +355,11 @@ impl DesktopBackend for WaylandBackend {
 
     fn input_at_rate(&self, rate: u32) -> Result<Box<dyn Input>, DesktopError> {
         self.shared.granted_streams()?;
-        Ok(Box::new(input::WaylandInput::new(self.shared.clone(), rate)))
+        // Whoever holds the desktop for its pictures alone gets one too; each of its steps says why it cannot run.
+        Ok(match self.shared.input_access() {
+            InputAccess::Full => Box::new(input::WaylandInput::new(self.shared.clone(), rate)),
+            InputAccess::Direct { .. } | InputAccess::None => Box::new(direct_input::DirectInput::new(self.shared.clone(), rate)),
+        })
     }
 
     fn key_names(&self) -> &'static [&'static str] {
@@ -269,5 +380,16 @@ impl DesktopBackend for WaylandBackend {
 
     fn request_permission(&self) {
         self.request_permission_now();
+    }
+
+    fn input_access(&self) -> InputAccess {
+        self.shared.input_access()
+    }
+
+    fn set_direct_control(&self, on: bool) {
+        self.shared.direct_control_on.store(on, Ordering::SeqCst);
+        if !on {
+            self.shared.end_direct_control();
+        }
     }
 }

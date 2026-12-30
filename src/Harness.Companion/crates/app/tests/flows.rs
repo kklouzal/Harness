@@ -954,6 +954,39 @@ async fn a77_a_retried_stop_cannot_undo_a_resume() {
     drop(session);
 }
 
+/// Only the person's switch turns direct control on, it is kept over a restart, and turning it off never waits for the disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_control_starts_off_and_follows_the_persons_switch() {
+    let harness = FakeHarness::start().await;
+    let (bed, fake, app, mut session) = connected(&harness).await;
+    assert_eq!(app.settings_snapshot().direct_control, None, "a desktop with its own permission has no switch");
+    fake.0.lock().unwrap().direct_control = Some(false);
+    let off = session.call_ok("desktop.describe", serde_json::Value::Null, None).await;
+    assert_eq!((off["ready"].as_bool(), &off["buttons"], &off["scroll_units"], &off["text_methods"]), (Some(true), &serde_json::json!([]), &serde_json::json!([]), &serde_json::json!([])));
+
+    app.set_direct_control(true);
+    assert_eq!((app.settings_snapshot().direct_control, app.tray_detail().direct_control), (Some(true), true));
+    let on = session.call_ok("desktop.describe", serde_json::Value::Null, None).await;
+    assert_eq!(on["buttons"].as_array().map(Vec::len), Some(3));
+
+    // The next start is on, on a desktop that itself starts off.
+    fake.0.lock().unwrap().direct_control = Some(false);
+    let next = bed.app(harness.trust(), &fake);
+    assert_eq!(next.settings_snapshot().direct_control, Some(true));
+    drop(next);
+
+    // With a disk that refuses the change it is off all the same, and saved as soon as it can be.
+    std::fs::remove_file(bed.paths.config()).unwrap();
+    std::fs::create_dir(bed.paths.config()).unwrap();
+    app.set_direct_control(false);
+    assert_eq!(app.settings_snapshot().direct_control, Some(false));
+    assert!(app.activity_snapshot().recent.iter().any(|event| event.summary.contains("could not be saved")));
+    std::fs::remove_dir(bed.paths.config()).unwrap();
+    wait_for("the switch to be saved", || std::fs::read_to_string(bed.paths.config()).is_ok_and(|saved| saved.contains("\"direct_control\": false"))).await;
+    app.begin_exit();
+    wait_for("exit", || app.exit_finished()).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a77_stop_agent_ends_work_refuses_new_work_survives_restart_and_only_resume_ends_it() {
     let harness = FakeHarness::start().await;

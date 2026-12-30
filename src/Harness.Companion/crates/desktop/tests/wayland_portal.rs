@@ -10,7 +10,7 @@
 //! Plasma session: no panel, no real outputs, and the portal's own dialog on a private store.
 #![cfg(target_os = "linux")]
 use harness_companion_desktop::linux::wayland::{SessionKind, WaylandBackend};
-use harness_companion_desktop::{Button, CaptureRegion, DesktopBackend, Input, RawFrame, RecordingRequest, ScrollUnit};
+use harness_companion_desktop::{Button, CaptureRegion, DesktopBackend, Input, InputAccess, RawFrame, RecordingRequest, ScrollUnit};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -615,6 +615,166 @@ fn report_unicode(input: &mut dyn Input, client: &TextClient) {
         input.key("DELETE", false).unwrap();
         client.wait_for("").unwrap();
     }
+}
+
+fn chord(input: &mut dyn Input, modifier: &str, key: &str) {
+    for (key, down) in [(modifier, true), (key, true), (key, false), (modifier, false)] {
+        input.key(key, down).unwrap();
+    }
+}
+
+fn clear(input: &mut dyn Input, client: &TextClient) {
+    chord(input, "CTRL", "A");
+    input.key("DELETE", true).unwrap();
+    input.key("DELETE", false).unwrap();
+    client.wait_for("").unwrap();
+}
+
+/// Sway, Hyprland and others whose portal shares the screen and takes no input. This one runs in a person's session, with
+/// `HARNESS_TEST_DIRECT_CONTROL=1`: the desktop asks which screen to share, and somebody has to choose one within two
+/// minutes. `HARNESS_TEST_LOCK` names the lock program to try, which this then ends by its unlock signal.
+#[test]
+fn direct_control_works_only_while_it_is_on_and_the_screen_is_shared() {
+    if std::env::var_os("HARNESS_TEST_DIRECT_CONTROL").is_none() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("hc-direct-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let token = dir.join("token");
+    let backend = WaylandBackend::open_with(&token, SessionKind::Full).unwrap();
+    assert_eq!(backend.readiness().code, Some("permission_required"));
+    backend.request_permission();
+    println!("choose the screen to share");
+    wait_ready(&backend, 120);
+
+    // The screen is shared, and that alone gives no input.
+    assert_eq!(backend.input_access(), InputAccess::Direct { on: false });
+    let ready = backend.readiness();
+    println!("ready: {ready:?}");
+    assert!(ready.reason.is_some_and(|reason| reason.contains("Direct control")));
+    let display = backend.layout().unwrap().displays[0].clone();
+    println!("shared: {display:?}");
+    let refused = |result: Result<(), harness_companion_desktop::DesktopError>| {
+        let error = result.unwrap_err().to_string();
+        assert!(error.starts_with("capability_missing") && error.contains("Direct control"), "{error}");
+    };
+    let mut input = backend.input().unwrap();
+    refused(input.move_pointer(display.x + 5, display.y + 5));
+    refused(input.key("A", true));
+    refused(input.type_text("x"));
+    refused(input.paste_text("x").map(drop));
+
+    backend.set_direct_control(true);
+    let (width, height, region) = (display.width, display.height, CaptureRegion::default());
+    let pointer = PointerClient::start(&dir);
+    let painted = |frame: &RawFrame| close_to(pixel_at(frame, frame.width / 4, frame.height / 2), RED) && close_to(pixel_at(frame, frame.width * 3 / 4, frame.height / 2), BLUE);
+    let (frame, took) = capture_until(&backend, &region, "the client's colors", painted);
+    println!("frame {}x{} after {took:?}", frame.width, frame.height);
+
+    for (x, y) in [(width / 4 + 13, height / 3 + 7), (0, 0), (width - 1, height - 1), (width / 4, height / 2)] {
+        input.move_pointer(display.x + x as i32, display.y + y as i32).unwrap();
+        pointer.wait_line("pointer motion", |line| line == format!("motion {x} {y}"));
+    }
+    for (button, number) in [(Button::Left, 1), (Button::Right, 3), (Button::Middle, 2)] {
+        input.button(button, true).unwrap();
+        input.button(button, false).unwrap();
+        pointer.wait_line("a press", |line| line == format!("press {number} {} {}", width / 4, height / 2));
+        pointer.wait_line("its release", |line| line == format!("release {number} {} {}", width / 4, height / 2));
+    }
+    capture_until(&backend, &region, "the click's color change", |frame| close_to(pixel_at(frame, frame.width / 4, frame.height * 3 / 4), GREEN));
+    for (dx, dy, unit) in [(1, 2, ScrollUnit::WheelTicks), (10, 30, ScrollUnit::Pixels)] {
+        let from = pointer.lines().len();
+        input.scroll(dx, dy, unit).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        println!("scroll {dx} {dy} {unit:?}: {:?}", pointer.lines()[from..].iter().filter(|line| line.starts_with("scroll")).collect::<Vec<_>>());
+    }
+    let error = input.move_pointer(display.x + width as i32 + 5000, 0).unwrap_err().to_string();
+    assert!(error.starts_with("coordinates_invalid"), "{error}");
+
+    let path = dir.join("direct.mp4");
+    let mut recording = backend
+        .start_recording(RecordingRequest { region, max_duration: Duration::from_secs(2), fps: 15, max_width: 1920, max_height: 1080, byte_cap: 8 << 20, output: path.clone() })
+        .unwrap();
+    let outcome = loop {
+        if let Some(outcome) = recording.poll() {
+            break outcome;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    println!("recording: {outcome:?}");
+    assert_eq!(outcome.state, "complete", "{:?}", outcome.reason);
+    drop(pointer);
+
+    let client = TextClient::start(&dir, "direct.txt");
+    let ascii = "Hello, World! CTRL+A ~!@#$%^&*()_+{}|:\"<>? 0123456789\n\tsecond line";
+    input.type_text(ascii).unwrap();
+    client.wait_for(ascii).unwrap();
+    clear(&mut *input, &client);
+    // More different characters than the keymap has places for.
+    let unicode: String = "é € 日本語 😀 Ω Ж ß ".chars().chain('一'..='丿').chain('А'..='я').collect();
+    input.type_text(&unicode).unwrap();
+    client.wait_for(&unicode).unwrap();
+    clear(&mut *input, &client);
+    // Text is literal while a modifier is held.
+    input.key("SHIFT", true).unwrap();
+    input.type_text("lower").unwrap();
+    client.wait_for("lower").unwrap();
+    input.key("SHIFT", false).unwrap();
+    clear(&mut *input, &client);
+
+    // A paste gives the person's clipboard back.
+    assert!(Command::new("wl-copy").arg("the person's own").status().unwrap().success());
+    std::thread::sleep(Duration::from_millis(300));
+    let pasted = "pasted ✓ text\n".repeat(200);
+    let note = input.paste_text(&pasted).unwrap();
+    client.wait_for(&pasted).unwrap();
+    println!("paste note: {note:?}");
+    assert_eq!(wl_paste().as_deref(), Some("the person's own"));
+    clear(&mut *input, &client);
+
+    // Switching off stops input at once and lets go of what is held.
+    input.key("SHIFT", true).unwrap();
+    backend.set_direct_control(false);
+    refused(input.type_text("x"));
+    assert!(backend.readiness().ready, "pictures still work");
+    backend.set_direct_control(true);
+    input.key("A", true).unwrap();
+    input.key("A", false).unwrap();
+    client.wait_for("a").expect("Shift was let go of");
+
+    // Behind a lock screen there are neither pictures nor input.
+    if let Ok(program) = std::env::var("HARNESS_TEST_LOCK") {
+        let mut lock = Command::new(&program).spawn().unwrap();
+        let started = Instant::now();
+        while backend.readiness().ready {
+            assert!(started.elapsed() < Duration::from_secs(10), "the lock screen was not noticed");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        println!("locked: {:?} after {:?}", backend.readiness(), started.elapsed());
+        assert!(input.type_text("x").unwrap_err().to_string().starts_with("no_interactive_desktop"));
+        assert!(backend.capture(&CaptureRegion::default()).is_err());
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(Command::new("kill").args(["-USR1", &lock.id().to_string()]).status().unwrap().success());
+        assert!(lock.wait().unwrap().success());
+        let started = Instant::now();
+        while !backend.readiness().ready {
+            assert!(started.elapsed() < Duration::from_secs(10), "the unlock was not noticed: {:?}", backend.readiness());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        client.wait_for("a").expect("nothing was typed behind the lock screen");
+    }
+    drop(input);
+    drop(client);
+    drop(backend);
+
+    // The switch starts off each time, and a grant is asked for again only where the desktop keeps none.
+    let again = WaylandBackend::open_with(&token, SessionKind::Full).unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    println!("after a restart: {:?}, token kept: {}", again.readiness(), dir.join("wayland-screencast-token").exists());
+    assert_eq!(again.readiness().ready, dir.join("wayland-screencast-token").exists());
+    assert_eq!(again.input_access(), InputAccess::Direct { on: false });
+    drop(again);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Measures what a real client keeps up with; `HARNESS_TEST_WAYLAND_RATES` lists characters per second.

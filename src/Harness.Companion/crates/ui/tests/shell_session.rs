@@ -40,7 +40,7 @@ mod linux {
             self.state.lock().unwrap().unwrap_or(TrayState::Idle)
         }
         fn tray_detail(&self) -> TrayDetail {
-            TrayDetail { agent_stopped: self.stopped.load(Ordering::SeqCst), reason: "server_unreachable".into() }
+            TrayDetail { agent_stopped: self.stopped.load(Ordering::SeqCst), reason: "server_unreachable".into(), ..Default::default() }
         }
         fn activity(&self) -> ActivitySnapshot {
             ActivitySnapshot::default()
@@ -66,6 +66,7 @@ mod linux {
         }
         fn retry_connection(&self) {}
         fn set_start_at_sign_in(&self, _: bool) {}
+        fn set_direct_control(&self, _: bool) {}
         fn import_registration(&self, _: &std::path::Path) -> Result<String, String> {
             Err("no".into())
         }

@@ -1,7 +1,8 @@
-//! Whether the session's screen is locked. Two services are asked, because no desktop answers both the same way:
-//! `org.freedesktop.ScreenSaver`, which KDE's locker implements and GNOME refuses, and the session's `LockedHint` in
-//! logind, which KDE and GNOME keep and most other lock screens never set. The answers follow signals on a thread that
-//! sleeps between them, so readiness and capture read atomics. What neither service answers is unknown, never unlocked.
+//! Whether the session's screen is locked. Three are asked, because no desktop answers them all:
+//! `org.freedesktop.ScreenSaver`, which KDE's locker implements and GNOME refuses; the session's `LockedHint` in logind,
+//! which KDE and GNOME keep and most other lock screens never set; and the compositor, which only Hyprland answers. The
+//! answers follow signals on threads that sleep between them, so readiness and capture read atomics. What none of them
+//! answers is unknown, never unlocked.
 use futures_util::StreamExt;
 use std::future::Future;
 use std::os::unix::fs::MetadataExt;
@@ -26,7 +27,13 @@ pub(crate) enum LockState {
     Locked,
 }
 
-/// What one service last said; unknown while it cannot be asked.
+impl LockState {
+    fn from_answer(locked: bool) -> Self {
+        if locked { Self::Locked } else { Self::Unlocked }
+    }
+}
+
+/// What one of them last said; unknown while it cannot be asked.
 #[derive(Default)]
 struct Source(AtomicU8);
 
@@ -48,6 +55,7 @@ impl Source {
 struct Sources {
     screensaver: Source,
     logind: Source,
+    compositor: Source,
     programs: Mutex<Option<(Instant, bool)>>,
 }
 
@@ -59,26 +67,31 @@ impl LockWatch {
     pub fn start() -> Self {
         let sources = Arc::new(Sources::default());
         let (known, wait_known) = mpsc::channel();
-        let watched = sources.clone();
-        let spawned = std::thread::Builder::new().name("session-lock-watch".into()).spawn(move || {
+        let (watched, first) = (sources.clone(), known.clone());
+        let services = std::thread::Builder::new().name("session-lock-watch".into()).spawn(move || {
             zbus::block_on(futures_util::future::join(
-                watch(&watched.screensaver, |source| follow_screensaver(source, known.clone())),
-                watch(&watched.logind, |source| follow_logind(source, known.clone())),
+                watch(&watched.screensaver, &first, |source| follow_screensaver(source, &first)),
+                watch(&watched.logind, &first, |source| follow_logind(source, &first)),
             ));
         });
-        // So the first readiness is already right when both services answer normally.
-        if spawned.is_ok() {
-            let deadline = Instant::now() + INITIAL_WAIT;
-            for _ in 0..2 {
-                let _ = wait_known.recv_timeout(deadline.saturating_duration_since(Instant::now()));
-            }
+        let watched = sources.clone();
+        let compositor = std::thread::Builder::new().name("compositor-lock-watch".into()).spawn(move || {
+            super::hyprland_lock::follow(move |locked| {
+                watched.compositor.set(locked.map_or(LockState::Unknown, LockState::from_answer));
+                let _ = known.send(());
+            });
+        });
+        // So the first readiness is already right when they answer normally.
+        let deadline = Instant::now() + INITIAL_WAIT;
+        for _ in 0..2 * usize::from(services.is_ok()) + usize::from(compositor.is_ok()) {
+            let _ = wait_known.recv_timeout(deadline.saturating_duration_since(Instant::now()));
         }
         Self(Some(sources))
     }
 
     pub fn state(&self) -> LockState {
         let Some(sources) = &self.0 else { return LockState::Unlocked };
-        match combine([sources.screensaver.get(), sources.logind.get()]) {
+        match combine([sources.screensaver.get(), sources.logind.get(), sources.compositor.get()]) {
             LockState::Unknown if sources.lock_program_runs() => LockState::Locked,
             state => state,
         }
@@ -94,8 +107,8 @@ impl LockWatch {
     }
 }
 
-/// One service that knows of a lock is enough, and one that reliably says otherwise settles the rest.
-fn combine(states: [LockState; 2]) -> LockState {
+/// One that knows of a lock is enough, and one that reliably says otherwise settles the rest.
+fn combine(states: [LockState; 3]) -> LockState {
     [LockState::Locked, LockState::Unlocked].into_iter().find(|state| states.contains(state)).unwrap_or(LockState::Unknown)
 }
 
@@ -125,13 +138,14 @@ fn own_program_runs(names: &[&str]) -> bool {
 }
 
 /// Follows one service until it cannot be followed any more, which leaves its answer unknown.
-async fn watch<'a, F: Future<Output = zbus::Result<()>>>(source: &'a Source, follow: impl FnOnce(&'a Source) -> F) {
+async fn watch<'a, F: Future<Output = zbus::Result<()>>>(source: &'a Source, known: &mpsc::Sender<()>, follow: impl FnOnce(&'a Source) -> F) {
     let _ = follow(source).await;
     source.set(LockState::Unknown);
+    let _ = known.send(());
 }
 
-async fn follow_screensaver(source: &Source, known: mpsc::Sender<()>) -> zbus::Result<()> {
-    let answer = |locked: bool| source.set(if locked { LockState::Locked } else { LockState::Unlocked });
+async fn follow_screensaver(source: &Source, known: &mpsc::Sender<()>) -> zbus::Result<()> {
+    let answer = |locked| source.set(LockState::from_answer(locked));
     let connection = zbus::connection::Builder::session().method_timeout(CALL_TIMEOUT).build().await?;
     let proxy = zbus::Proxy::new(&connection, "org.freedesktop.ScreenSaver", "/ScreenSaver", "org.freedesktop.ScreenSaver").await?;
     // Subscribe before reading, so a change in between is not lost.
@@ -146,7 +160,7 @@ async fn follow_screensaver(source: &Source, known: mpsc::Sender<()>) -> zbus::R
     Ok(())
 }
 
-async fn follow_logind(source: &Source, known: mpsc::Sender<()>) -> zbus::Result<()> {
+async fn follow_logind(source: &Source, known: &mpsc::Sender<()>) -> zbus::Result<()> {
     const SERVICE: &str = "org.freedesktop.login1";
     const SESSION: &str = "org.freedesktop.login1.Session";
     let connection = zbus::connection::Builder::system().method_timeout(CALL_TIMEOUT).build().await?;
@@ -163,11 +177,7 @@ async fn follow_logind(source: &Source, known: mpsc::Sender<()>) -> zbus::Result
     let mut kept = super::desktop_is("KDE") || super::desktop_is("GNOME");
     let mut answer = |locked: bool| {
         kept |= locked;
-        source.set(match locked {
-            true => LockState::Locked,
-            false if kept => LockState::Unlocked,
-            false => LockState::Unknown,
-        });
+        source.set(if kept { LockState::from_answer(locked) } else { LockState::Unknown });
     };
     let mut changes = session.receive_property_changed::<bool>("LockedHint").await;
     answer(session.get_property("LockedHint").await?);
@@ -185,15 +195,16 @@ mod tests {
     #[test]
     fn an_unanswered_question_is_unknown_and_one_lock_is_enough() {
         use LockState::{Locked, Unknown, Unlocked};
-        for (screensaver, logind, expected) in [
-            (Unknown, Unknown, Unknown),
-            (Unlocked, Unknown, Unlocked),
-            (Unknown, Unlocked, Unlocked),
-            (Unlocked, Locked, Locked),
-            (Locked, Unlocked, Locked),
-            (Locked, Unknown, Locked),
+        for (states, expected) in [
+            ([Unknown, Unknown, Unknown], Unknown),
+            ([Unlocked, Unknown, Unknown], Unlocked),
+            ([Unknown, Unlocked, Unknown], Unlocked),
+            ([Unknown, Unknown, Unlocked], Unlocked),
+            ([Unlocked, Locked, Unknown], Locked),
+            ([Locked, Unlocked, Unknown], Locked),
+            ([Unlocked, Unknown, Locked], Locked),
         ] {
-            assert_eq!(combine([screensaver, logind]), expected, "{screensaver:?}, {logind:?}");
+            assert_eq!(combine(states), expected, "{states:?}");
         }
         assert_eq!(LockWatch::default().state(), Unlocked, "a display that is not watched");
         assert_eq!(Source::default().get(), Unknown);

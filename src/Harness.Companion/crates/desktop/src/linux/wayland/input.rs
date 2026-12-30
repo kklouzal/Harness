@@ -1,22 +1,18 @@
 //! Input through the RemoteDesktop portal. The portal takes keysyms, so characters need no local
 //! keymap knowledge; the compositor decides what it can produce, see `INPUT-RATES.md`.
-use super::portal::{Command, InputOp, PreviousClipboard};
+use super::clipboard::{self, ClipboardAccess, PreviousClipboard};
+use super::portal::{Command, InputOp};
 use super::{PortalStream, Shared, Status};
 use crate::keys::{self, keysym_of_char};
 use crate::{Button, DesktopError, Input, ScrollUnit};
 use harness_companion_protocol::errors;
 use std::sync::Arc;
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 const CTRL_L: i32 = 0xffe3;
 const LETTER_V: i32 = 0x76;
-const REQUEST_WAIT: Duration = Duration::from_millis(1000);
-/// After the portal has the data it still moves through the desktop's clipboard service to the client,
-/// and replacing the selection mid-way loses the paste. Measured sufficient at the 61,440-byte limit.
-const QUIET_AFTER_REQUEST: Duration = Duration::from_millis(250);
-const SELECTION_SETTLE: Duration = Duration::from_millis(150);
 /// Linux input event codes the portal's button call takes.
 const BTN_LEFT: i32 = 0x110;
 const BTN_RIGHT: i32 = 0x111;
@@ -78,17 +74,10 @@ impl WaylandInput {
 
 impl Input for WaylandInput {
     fn move_pointer(&mut self, x: i32, y: i32) -> Result<(), DesktopError> {
-        let streams = self.streams()?;
         // The portal takes coordinates relative to a stream, so layout positions never enter the
         // event and a stream that moved keeps receiving correct input.
-        for stream in &streams {
-            let display = self.shared.display_info(stream);
-            let inside = x >= display.x && y >= display.y && i64::from(x) < i64::from(display.x) + i64::from(display.width) && i64::from(y) < i64::from(display.y) + i64::from(display.height);
-            if inside {
-                return self.send(InputOp::Motion { node_id: stream.node_id, x: f64::from(x - display.x), y: f64::from(y - display.y) });
-            }
-        }
-        Err(DesktopError::Failed { code: errors::COORDINATES_INVALID, message: format!("{x},{y} is outside every shared display") })
+        let (stream, display) = self.shared.stream_at(x, y)?;
+        self.send(InputOp::Motion { node_id: stream.node_id, x: f64::from(x - display.x), y: f64::from(y - display.y) })
     }
 
     fn button(&mut self, button: Button, down: bool) -> Result<(), DesktopError> {
@@ -128,10 +117,7 @@ impl Input for WaylandInput {
         let mut keysyms = Vec::with_capacity(text.len());
         for character in text.chars() {
             let Some(keysym) = keysym_of_char(character) else {
-                return Err(DesktopError::Failed {
-                    code: errors::CAPABILITY_MISSING,
-                    message: format!("character U+{:04X} cannot be typed; it has no key", character as u32),
-                });
+                return Err(keys::untypable(character));
             };
             keysyms.push(keysym as i32);
         }
@@ -153,45 +139,41 @@ impl Input for WaylandInput {
         if !self.shared.state.lock().unwrap().clipboard_enabled {
             return Err(DesktopError::Failed { code: errors::CAPABILITY_MISSING, message: "the desktop portal did not grant clipboard access; use typed text".into() });
         }
-        let (reply, receive) = channel();
-        self.shared.commands.try_send(Command::ReadClipboard(reply)).map_err(failed)?;
-        let previous = receive.recv_timeout(REPLY_TIMEOUT).map_err(failed)?;
+        clipboard::paste(&PortalClipboard(&self.shared), text, || {
+            self.with_modifiers_released(|input| {
+                input.send(InputOp::Key { keysym: CTRL_L, down: true })?;
+                input.send(InputOp::Key { keysym: LETTER_V, down: true })?;
+                input.send(InputOp::Key { keysym: LETTER_V, down: false })?;
+                input.send(InputOp::Key { keysym: CTRL_L, down: false })
+            })
+        })
+    }
+}
 
+struct PortalClipboard<'a>(&'a Shared);
+
+impl PortalClipboard<'_> {
+    /// Sends a command and waits for its answer.
+    fn ask<T>(&self, command: impl FnOnce(std::sync::mpsc::Sender<T>) -> Command) -> Result<T, DesktopError> {
         let (reply, receive) = channel();
+        self.0.commands.try_send(command(reply)).map_err(failed)?;
+        receive.recv_timeout(REPLY_TIMEOUT).map_err(failed)
+    }
+}
+
+impl ClipboardAccess for PortalClipboard<'_> {
+    fn read(&self) -> Result<PreviousClipboard, DesktopError> {
+        self.ask(Command::ReadClipboard)
+    }
+
+    fn offer(&self, text: &str) -> Result<Receiver<()>, DesktopError> {
         let (transfer_done, transfers) = channel();
-        self.shared.commands.try_send(Command::Offer(text.as_bytes().to_vec(), reply, transfer_done)).map_err(failed)?;
-        receive.recv_timeout(REPLY_TIMEOUT).map_err(failed)?.map_err(failed)?;
+        self.ask(|reply| Command::Offer(text.as_bytes().to_vec(), reply, transfer_done))?.map_err(failed)?;
+        Ok(transfers)
+    }
 
-        // Focused clients learn of the new selection asynchronously, and the portal offers no signal
-        // for that; a chord sent at once finds the old selection, or none.
-        std::thread::sleep(SELECTION_SETTLE);
-        let chord = self.with_modifiers_released(|input| {
-            input.send(InputOp::Key { keysym: CTRL_L, down: true })?;
-            input.send(InputOp::Key { keysym: LETTER_V, down: true })?;
-            input.send(InputOp::Key { keysym: LETTER_V, down: false })?;
-            input.send(InputOp::Key { keysym: CTRL_L, down: false })
-        });
-        // Wait for the target to take the text, then for it to stop asking.
-        if chord.is_ok() && transfers.recv_timeout(REQUEST_WAIT).is_ok() {
-            while transfers.recv_timeout(QUIET_AFTER_REQUEST).is_ok() {}
-        }
-
-        let (data, note) = match previous {
-            PreviousClipboard::Empty => (None, None),
-            PreviousClipboard::Text { text, lost_formats } => {
-                let note = (!lost_formats.is_empty()).then(|| format!("the clipboard was restored as text only; these formats were lost: {}", lost_formats.join(", ")));
-                (Some(text), note)
-            }
-            PreviousClipboard::Unrestorable(reason) => (None, Some(reason)),
-        };
-        let (reply, receive) = channel();
-        self.shared.commands.try_send(Command::RestoreClipboard(data, reply)).map_err(failed)?;
-        let restored = receive.recv_timeout(REPLY_TIMEOUT).map_err(failed)?;
-        chord?;
-        match restored {
-            Ok(()) => Ok(note),
-            Err(reason) => Ok(Some(format!("the clipboard was not restored: {reason}"))),
-        }
+    fn restore(&self, text: Option<Vec<u8>>) -> Result<Result<(), String>, DesktopError> {
+        self.ask(|reply| Command::RestoreClipboard(text, reply))
     }
 }
 
@@ -211,22 +193,15 @@ impl Drop for WaylandInput {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{SessionKind, State, pipewire_thread::FrameStore};
+    use super::super::SessionKind;
     use super::*;
     use crate::linux::lock::LockWatch;
-    use std::sync::Mutex;
 
     #[test]
     fn typed_text_is_literal_while_a_modifier_is_held() {
         let (commands, receiver) = async_channel::unbounded();
-        let shared = Arc::new(Shared {
-            state: Mutex::new(State { status: Status::Granted(Vec::new()), generation: 1, clipboard_enabled: false }),
-            commands,
-            frames: FrameStore::new(),
-            lock: LockWatch::default(),
-            token_path: std::path::PathBuf::new(),
-            kind: SessionKind::InputOnly,
-        });
+        let shared = Arc::new(Shared::new(commands, Default::default(), SessionKind::InputOnly, LockWatch::default()));
+        shared.state.lock().unwrap().status = Status::Granted(Vec::new());
         let portal = std::thread::spawn(move || {
             let mut sent = Vec::new();
             while let Ok(Command::Input(InputOp::Key { keysym, down }, reply)) = receiver.recv_blocking() {
@@ -248,14 +223,8 @@ mod tests {
     fn a_portal_that_could_not_be_used_is_asked_again_later() {
         let (commands, receiver) = async_channel::unbounded();
         let failed = |at| Status::Unavailable { at, reason: "gone".into() };
-        let shared = Shared {
-            state: Mutex::new(State { status: failed(Instant::now()), generation: 1, clipboard_enabled: false }),
-            commands,
-            frames: FrameStore::new(),
-            lock: LockWatch::default(),
-            token_path: std::path::PathBuf::new(),
-            kind: SessionKind::Full,
-        };
+        let shared = Shared::new(commands, Default::default(), SessionKind::Full, LockWatch::default());
+        shared.state.lock().unwrap().status = failed(Instant::now());
         assert!(shared.granted_streams().is_err());
         assert!(receiver.try_recv().is_err(), "not at every use");
         let Some(earlier) = Instant::now().checked_sub(super::super::REQUEST_COOLDOWN) else { return };

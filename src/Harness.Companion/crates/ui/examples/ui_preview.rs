@@ -26,7 +26,7 @@ impl UiHost for Preview {
         }
     }
     fn tray_detail(&self) -> TrayDetail {
-        TrayDetail { agent_stopped: self.stopped.load(Ordering::SeqCst), reason: "server_unreachable".into() }
+        TrayDetail { agent_stopped: self.stopped.load(Ordering::SeqCst), reason: "server_unreachable".into(), ..Default::default() }
     }
     fn activity(&self) -> ActivitySnapshot {
         let event = |at: &str, summary: &str, status: &str| ActivityEvent { at: at.into(), agent: Some("Claudia".into()), conversation: Some("Refactor the parser".into()), summary: summary.into(), status: status.into() };
@@ -51,6 +51,7 @@ impl UiHost for Preview {
             version: "0.1.0".into(),
             update_state: "up to date".into(),
             desktop_permission_required: true,
+            direct_control: Some(false),
         }
     }
     fn stop_agent(&self) {
@@ -77,6 +78,7 @@ impl UiHost for Preview {
         self.settings_requested.swap(false, Ordering::SeqCst)
     }
     fn request_desktop_permission(&self) {}
+    fn set_direct_control(&self, _: bool) {}
 }
 
 fn main() {

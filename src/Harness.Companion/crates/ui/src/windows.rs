@@ -3,7 +3,7 @@
 //! while another stays open, the shell starts a new loop with that one as root.
 use crate::icons::render_icon;
 use crate::shell::{SettingsForm, Shell, TICK, state_label, tooltip_text};
-use crate::tray::{TrayCommand, agent_action, agent_action_label};
+use crate::tray::{DIRECT_CONTROL_OFF, TrayCommand, agent_action, agent_action_label};
 use crate::{ActivityEvent, ActivitySnapshot, SettingsSnapshot, TrayDetail, TrayState, UiHost};
 use eframe::egui;
 use std::path::PathBuf;
@@ -13,6 +13,8 @@ use std::sync::mpsc::channel;
 const ACTIVITY_TITLE: &str = "Harness Companion Activity";
 const SETTINGS_TITLE: &str = "Harness Companion Settings";
 const FALLBACK_TITLE: &str = "Harness Companion";
+/// Beside the switch, because no dialog of the desktop's says any of it.
+const DIRECT_CONTROL_TEXT: &str = "This desktop never asks before a program uses the mouse and keyboard, so this switch is the only question you get. While it is on and you share your screen with Harness, agents can move the mouse, click, type and use the clipboard in every program on that screen. Turn it off here or in the tray menu whenever you like; that takes effect at once.";
 /// Bytes of a job's output drawn, matching what Activity promises to keep.
 const OUTPUT_LIMIT: usize = 64 * 1024;
 
@@ -318,6 +320,15 @@ pub(crate) fn draw_settings(ui: &mut egui::Ui, settings: &SettingsSnapshot, host
         if ui.checkbox(&mut start_at_sign_in, "Start at sign-in").changed() {
             host.set_start_at_sign_in(start_at_sign_in);
         }
+        if let Some(mut on) = settings.direct_control {
+            ui.add_space(8.0);
+            ui.separator();
+            ui.strong("Direct control");
+            ui.label(DIRECT_CONTROL_TEXT);
+            if ui.checkbox(&mut on, "Let agents use the mouse and keyboard on this computer").changed() {
+                host.set_direct_control(on);
+            }
+        }
         ui.add_space(8.0);
         ui.separator();
         ui.strong("Registration file");
@@ -361,7 +372,7 @@ pub(crate) fn draw_settings(ui: &mut egui::Ui, settings: &SettingsSnapshot, host
     });
 }
 
-/// The four tray actions and the status, for a desktop with no tray host. Returns the action chosen.
+/// The tray's actions and the status, for a desktop with no tray host. Returns the action chosen.
 pub(crate) fn draw_fallback(ui: &mut egui::Ui, state: TrayState, detail: &TrayDetail, settings: &SettingsSnapshot) -> Option<TrayCommand> {
     ui.style_mut().interaction.selectable_labels = false;
     ui.heading(tooltip_text(state, detail));
@@ -370,13 +381,14 @@ pub(crate) fn draw_fallback(ui: &mut egui::Ui, state: TrayState, detail: &TrayDe
     ui.add_space(8.0);
     let mut chosen = None;
     ui.horizontal_wrapped(|ui| {
-        for (label, command) in [
-            ("Activity", TrayCommand::Activity),
-            ("Settings", TrayCommand::Settings),
-            (agent_action_label(detail.agent_stopped), agent_action(detail.agent_stopped)),
-            ("Exit", TrayCommand::Exit),
+        for (label, command, offered) in [
+            ("Activity", TrayCommand::Activity, true),
+            ("Settings", TrayCommand::Settings, true),
+            (agent_action_label(detail.agent_stopped), agent_action(detail.agent_stopped), true),
+            (DIRECT_CONTROL_OFF, TrayCommand::DirectControlOff, detail.direct_control),
+            ("Exit", TrayCommand::Exit, true),
         ] {
-            if ui.button(label).clicked() {
+            if offered && ui.button(label).clicked() {
                 chosen = Some(command);
             }
         }

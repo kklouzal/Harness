@@ -54,12 +54,16 @@ pub struct SettingsSnapshot {
     pub update_state: String,
     /// The desktop waits for a permission a person can give, so Settings offers to ask for it.
     pub desktop_permission_required: bool,
+    /// Whether direct control is on, or `None` on a desktop that does not need it.
+    pub direct_control: Option<bool>,
 }
 
 /// What the tray shows beside its state. Read on every tick, with or without a window, so it is cheap.
 #[derive(Debug, Clone, Default)]
 pub struct TrayDetail {
     pub agent_stopped: bool,
+    /// Agents can use the mouse and keyboard because a person switched direct control on.
+    pub direct_control: bool,
     /// Why a disconnected companion is disconnected.
     pub reason: String,
 }
@@ -87,6 +91,8 @@ pub trait UiHost: Send + Sync {
     fn take_show_settings_request(&self) -> bool;
     /// A person asked in Settings for the desktop's permission dialog.
     fn request_desktop_permission(&self);
+    /// A person switched direct control. Nothing else may turn it on.
+    fn set_direct_control(&self, on: bool);
 }
 
 #[derive(Debug, thiserror::Error)]

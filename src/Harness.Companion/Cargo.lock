@@ -1408,9 +1408,16 @@ dependencies = [
  "libc",
  "openh264",
  "pipewire",
+ "serde",
  "thiserror 2.0.27",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-misc",
+ "wayland-protocols-wlr",
+ "wayland-scanner",
  "windows",
  "x11rb",
+ "xkbcommon-dl",
  "zbus",
 ]
 

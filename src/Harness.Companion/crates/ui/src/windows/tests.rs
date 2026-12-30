@@ -69,6 +69,9 @@ impl UiHost for FakeHost {
     fn request_desktop_permission(&self) {
         self.record("permission");
     }
+    fn set_direct_control(&self, on: bool) {
+        self.record(&format!("direct control {on}"));
+    }
 }
 
 fn screen() -> egui::RawInput {
@@ -151,27 +154,29 @@ fn settings_shows_every_field_the_specification_lists() {
         version: "1.2.3".into(),
         update_state: "idle".into(),
         desktop_permission_required: true,
+        direct_control: Some(false),
     };
     let host: Arc<dyn UiHost> = Arc::new(FakeHost::default());
     let mut form = SettingsForm::default();
     let context = egui::Context::default();
     let (interactive, text) = inspect(&context, |ui| draw_settings(ui, &settings, &host, &mut form));
-    for expected in ["dev-01", "https://harness.example", "instance-uuid", "Registered", "Connected", "server_untrusted", "2027-01-01", "Trust generation 3", "permission needed", "1.2.3", "idle", "Retry connection", "Grant desktop access", "Start at sign-in", "Browse", "Import", "Copy", "Export"] {
+    for expected in ["dev-01", "https://harness.example", "instance-uuid", "Registered", "Connected", "server_untrusted", "2027-01-01", "Trust generation 3", "permission needed", "1.2.3", "idle", "Retry connection", "Grant desktop access", "Start at sign-in", "Direct control", "Let agents use the mouse and keyboard", "Browse", "Import", "Copy", "Export"] {
         assert!(text.contains(expected), "{expected:?} is missing from: {text}");
     }
     assert!(!interactive.is_empty());
 
-    let ready = SettingsSnapshot { desktop_permission_required: false, ..settings };
+    let ready = SettingsSnapshot { desktop_permission_required: false, direct_control: None, ..settings };
     let context = egui::Context::default();
     let (_, text) = inspect(&context, |ui| draw_settings(ui, &ready, &host, &mut form));
     assert!(!text.contains("Grant desktop access"), "only offered while a permission is needed");
+    assert!(!text.contains("Direct control"), "only on a desktop that needs it");
 }
 
 #[test]
 fn the_fallback_window_offers_all_four_actions_and_the_status() {
     for (stopped, action) in [(false, "Stop Agent"), (true, "Resume Agent")] {
         let settings = SettingsSnapshot { connection: "Connected".into(), computer_name: "dev-01".into(), ..Default::default() };
-        let detail = TrayDetail { agent_stopped: stopped, reason: String::new() };
+        let detail = TrayDetail { agent_stopped: stopped, ..Default::default() };
         let context = egui::Context::default();
         let state = if stopped { TrayState::Stopped } else { TrayState::Idle };
         let (interactive, text) = inspect(&context, |ui| {
@@ -182,6 +187,20 @@ fn the_fallback_window_offers_all_four_actions_and_the_status() {
             assert!(text.contains(expected), "{expected:?} is missing from: {text}");
         }
     }
+}
+
+#[test]
+fn direct_control_can_be_turned_off_wherever_it_is_on() {
+    let detail = TrayDetail { direct_control: true, ..Default::default() };
+    let context = egui::Context::default();
+    let (interactive, text) = inspect(&context, |ui| {
+        draw_fallback(ui, TrayState::Idle, &detail, &SettingsSnapshot::default());
+    });
+    assert_eq!(interactive.len(), 5, "{text}");
+    assert!(text.contains(DIRECT_CONTROL_OFF));
+    let host = Arc::new(FakeHost::default());
+    Shell::new(host.clone(), None).apply(TrayCommand::DirectControlOff);
+    assert_eq!(*host.calls.lock().unwrap(), ["direct control false"]);
 }
 
 #[test]
