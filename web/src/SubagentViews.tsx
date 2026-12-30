@@ -37,7 +37,7 @@ import { decodeToolOutputRow, toolOutputPath, type ToolOutput } from './toolOutp
 import { hasRunDiagnostic } from './transcript.ts'
 import { prepareTranscript } from './transcriptView.ts'
 import { useChatHistory } from './useChatHistory.ts'
-import { JumpToLatest } from './AppPrimitives.tsx'
+import { JumpToLatest, QuestionAgentName } from './AppPrimitives.tsx'
 import { useContextInjections } from './contextInjections.ts'
 import { isMcpToolProgress, type McpElicitation } from './mcp.ts'
 import { McpLiveContext, createMcpLiveStore, hostedToolExecutionIds } from './mcpLiveActivity.ts'
@@ -286,6 +286,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
   const childRef = useRef(child)
   useLayoutEffect(() => { childRef.current = child }, [child])
   // A coalesced history read starts after the commit of the read before it, once the rows reference has caught up:
+  /** Who writes here: the subagent's own name, or a cron job's agent. */
   // started earlier, it would take that read's rows as changed during it and keep a row it reports deleted.
   const historyFollowUpRef = useRef<(() => void) | null>(null)
   const [historyFollowUp, setHistoryFollowUp] = useState(0)
@@ -653,7 +654,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
       <p>{view.problem}</p>
       {!view.problem.startsWith('Live updates disconnected') && <button className="secondary-button" onClick={() => setAttempt(value => value + 1)} type="button">Retry</button>}
     </div>}
-    <AnswerClock value={serverClockOffset}><McpLiveContext.Provider value={mcpLive}><div
+    <QuestionAgentName value={assistantName}><AnswerClock value={serverClockOffset}><McpLiveContext.Provider value={mcpLive}><div
       aria-label={subject.transcriptLabel}
       className="messages subagent-messages"
       ref={history.scrollerRef}
@@ -708,6 +709,6 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
       </div>
     </div>
     <JumpToLatest following={history.following} jump={history.jumpToLatest} />
-    </McpLiveContext.Provider></AnswerClock>
+    </McpLiveContext.Provider></AnswerClock></QuestionAgentName>
   </>
 }

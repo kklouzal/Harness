@@ -138,7 +138,7 @@ import {
   type ProviderSelectionRequestIdentity,
 } from './providerSelection.ts'
 import { AcknowledgedResponseError, ApiError, api, createRequestId, jsonRequest, mergeOrdered, type ApiResponseAcknowledgement } from './appApi.ts'
-import { JumpToLatest, QuestionWaitingForSelection, UserQuestionCard, WorkspaceContent, WorkspaceEmptyState, WorkspaceFrame, WorkspaceHeader } from './AppPrimitives.tsx'
+import { JumpToLatest, QuestionAgentName, QuestionWaitingForSelection, UserQuestionCard, WorkspaceContent, WorkspaceEmptyState, WorkspaceFrame, WorkspaceHeader } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
 import { McpConversationControl } from './McpConversationPanel.tsx'
 import type { McpResourceLinkActions } from './McpResourceLinks.tsx'
@@ -777,7 +777,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     const conversation = conversations.find(item => item.id === viewedSubagent.conversationId)
     return { conversationId: viewedSubagent.conversationId, status: details?.status ?? null, error: details?.error ?? null,
       branch: details?.branch ?? null, waiting: details ?? 'unknown' as const,
-      title: details?.title ?? (conversation ? subagentConversationTitle(conversation.title) : 'Subagent') }
+      name: details?.handle ?? null, title: details?.title ?? (conversation ? subagentConversationTitle(conversation.title) : 'Subagent') }
   }, [conversations, listedSubagents, selectedConversationId, viewedSubagent])
   // A shown child reads its own record (SubagentTranscript).
   const contextInjections = useContextInjections(selectedConversationId, showInjections && active && shownSubagent === null,
@@ -3950,7 +3950,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         showOlder={showOlderChats}
       />}
     >
-      <QuestionWaitingForSelection value={switchingProvider || switchingToBuild ? activeQuestionId : null}>
+      <QuestionWaitingForSelection value={switchingProvider || switchingToBuild ? activeQuestionId : null}><QuestionAgentName value={conversationAgentName}>
       <WorkspaceContent labelledBy="messages-title">
         <WorkspaceHeader
           eyebrow={openingConversation ? 'Opening…' : selectedCoding ? `Coding · ${selectedCoding.projectName}` : codingOpen ? 'Coding'
@@ -4102,7 +4102,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         )}
         {selectedConversation && !shownSubagent && !activeRun && latestRun && <PendingWakeNotice
           key={`${selectedConversation.id}:${latestRun.id}:${latestRun.status}`} conversationId={selectedConversation.id} />}
-        {shownSubagent ? <SubagentTranscript active={active} assistantName={conversationAgentName} back={showMain}
+        {shownSubagent ? <SubagentTranscript active={active} assistantName={shownSubagent.name ?? shownSubagent.title} back={showMain}
           coding={selectedCoding !== null} conversationId={shownSubagent.conversationId} details={shownSubagent}
           expandReasoningBlocks={expandReasoningBlocks} expandTools={expandTools} key={shownSubagent.conversationId} showInjections={showInjections} stopRef={stopShownSubagent} />
         : <AnswerClock value={serverClockOffset}><McpLiveContext.Provider value={mcpLive}><BackgroundCommandContext.Provider value={backgroundCommands}><div
@@ -4343,7 +4343,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           : editedQueuedTurn || editedTurn ? 'Finish or cancel your edit before attaching files' : null}
           onFiles={stableUploadAttachments} onRefused={setAttachmentAdmissionError} />
       </WorkspaceContent>
-      </QuestionWaitingForSelection>
+      </QuestionAgentName></QuestionWaitingForSelection>
       {selectedCoding && selectedConversationId ? <LazyView label="Coding inspector" wrap={content =>
         <aside aria-label="Coding inspector" className="jobs-inspector coding-inspector collapsed">{content}</aside>}><CodingInspector
         key={selectedConversationId}

@@ -1912,7 +1912,7 @@ try {
         await hold.promise
         await route.fulfill({ json: { mode: 'build', revision: 3 } })
       })
-      const card = page.getByRole('article', { name: 'Assistant question' })
+      const card = page.getByRole('article', { name: 'Question from Reviewer' })
       const approve = card.getByRole('button', { name: 'Switch to Build and approve' })
       const dismiss = card.getByRole('button', { name: 'Dismiss', exact: true })
       try {
@@ -1960,7 +1960,7 @@ try {
       await page.locator('.rewind-notice', { hasText: /^Files rewound to checkpoint #3/ }).getByRole('button', { name: 'Redo' }).waitFor()
     })
     await check('reloading the conversation finds its pending question in the reloaded history, without reading its receipt', async () => {
-      const card = page.getByRole('article', { name: 'Assistant question' })
+      const card = page.getByRole('article', { name: 'Question from Reviewer' })
       await card.getByText(/Switch to Build mode so I can make the change/).waitFor()
       // An invalid live response offers the reload; the reload clears the rows and reads the history again.
       assert.ok(await page.evaluate((match) => window.__emit(match, 'conversation-state', null), `/conversations/${c2}/events`))
@@ -1971,7 +1971,7 @@ try {
       assert.deepEqual(state.requests.filter((request) => request.path.endsWith('/pending-question')), [])
     })
     await check('choosing a suggested answer preserves a typed response until submission', async () => {
-      const card = page.getByRole('article', { name: 'Assistant question' })
+      const card = page.getByRole('article', { name: 'Question from Reviewer' })
       const typed = card.getByRole('textbox', { name: 'Or enter a custom response' })
       const choice = card.getByRole('radio', { name: 'Keep planning' })
       await typed.fill('Please explain the final step.')
@@ -1993,7 +1993,7 @@ try {
       await typed.fill('')
     })
     await check('Switch to Build on the Plan-mode question switches the mode and answers the question', async () => {
-      const card = page.getByRole('article', { name: 'Assistant question' })
+      const card = page.getByRole('article', { name: 'Question from Reviewer' })
       await card.getByText(/Switch to Build mode so I can make the change/).waitFor()
       await shot('desktop-switch-to-build')
       await card.getByRole('button', { name: 'Switch to Build' }).click()

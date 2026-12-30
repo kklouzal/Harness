@@ -117,7 +117,7 @@ try {
   // The kept partial output renders where the live reply does; the row replaces the working indicator.
   await page.locator('.partial-assistant').filter({ hasText: 'Kept partial reply before the outage' }).waitFor()
   await page.locator('.partial-reasoning').waitFor()
-  assert.equal(await page.getByRole('status', { name: 'Assistant working' }).count(), 0)
+  assert.equal(await page.getByRole('status', { name: 'Fixture agent working' }).count(), 0)
   checks.push('A paused run shows its outage row (provider, failure, ticking down time and countdown) and its kept partial output')
 
   const recoveredWait = { ...pausedRun.providerWait, resuming: true, outageSince: null, nextAttemptAt: null, failure: null }
