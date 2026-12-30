@@ -1094,6 +1094,7 @@ internal static class ExecRuntimeHost
                 || request.ConversationId == Guid.Empty || !RuntimeSettingsDefaults.IsValidBackgroundExecTimeoutSeconds(request.TimeoutSeconds))
                 return Results.BadRequest(new { error = "Moving a command needs its execution, run and conversation IDs, a current fence and a background limit." });
             try { return Results.Ok(await fileExecutions.MoveToBackgroundAsync(request, context.RequestAborted, ExecRequestNumber.Read(context))); }
+            catch (ArgumentException exception) { return Results.BadRequest(new { error = exception.Message }); }
             catch (InvalidOperationException exception) { return Results.Conflict(new { error = exception.Message }); }
         });
         app.MapPost("/v1/interactive", async (
