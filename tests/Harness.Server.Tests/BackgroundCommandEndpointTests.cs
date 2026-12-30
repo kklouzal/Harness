@@ -74,12 +74,12 @@ public sealed class BackgroundCommandEndpointTests
             await TestWait.UntilAsync(() => worker.TryAdopt(_ => Task.CompletedTask));
 
             Assert.True(await AvailableAsync(moving));
-            // Only a command that Harness itself runs for the main agent.
+            // Only a call that a run waits for on this server.
             Assert.False(await AvailableAsync(other));
             using (var refused = await client.PostAsync($"{toolCalls}/{other}/background", null, Token))
             {
                 Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
-                Assert.Contains("Only a command that the main agent is running on Harness", (await Body(refused)).GetProperty("error").GetString(), StringComparison.Ordinal);
+                Assert.Contains("Only a running command, on Harness, a device or an SSH host, or a running MCP call", (await Body(refused)).GetProperty("error").GetString(), StringComparison.Ordinal);
             }
             using (var unknown = await client.PostAsync($"{toolCalls}/{Guid.NewGuid()}/background", null, Token))
                 Assert.Equal(HttpStatusCode.NotFound, unknown.StatusCode);

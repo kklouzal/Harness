@@ -45,6 +45,7 @@ import { useContextInjections } from './contextInjections.ts'
 import { isMcpToolProgress, type McpElicitation } from './mcp.ts'
 import { McpLiveContext, createMcpLiveStore, hostedToolExecutionIds } from './mcpLiveActivity.ts'
 import { AnswerClock } from './answerDeadline.ts'
+import { BackgroundCommandContext, useTranscriptBackgroundCommands, withMovedCommandJobs } from './backgroundCommand.ts'
 import { useStableCallback } from './workspaceControls.ts'
 
 type ListEntry = {
@@ -327,6 +328,8 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
   // The child's own MCP activity: its tool calls' progress and the requests for input they make (answered here).
   const [mcpLive] = useState(createMcpLiveStore)
   const [mcpElicitations, setMcpElicitations] = useState<McpElicitation[]>(NO_ELICITATIONS)
+  // A subagent's commands move to the background as the main agent's do; a Cron job's do not.
+  const commands = useTranscriptBackgroundCommands(conversationId)
 
   const noun = subject.noun
   const HISTORY_PROBLEM = historyProblem(noun)
@@ -491,7 +494,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
             messages: mergeOrdered(current.messages, held.messages),
             reasoningMessages: mergeReasoningMessages(current.reasoningMessages, held.reasoningMessages),
             runs: reconcileRuns(current.runs, held.runs),
-            toolExecutions: reconcileToolExecutions(current.toolExecutions, held.toolExecutions),
+            toolExecutions: withMovedCommandJobs(reconcileToolExecutions(current.toolExecutions, held.toolExecutions), snapshot.execJobs),
             compactions: snapshot.compactions,
             olderCompactions: current.olderCompactions,
             pendingSteering: snapshot.pendingSteering ?? null,
@@ -689,7 +692,8 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
       <p>{view.problem}</p>
       {!view.problem.startsWith('Live updates disconnected') && <button className="secondary-button" onClick={() => setAttempt(value => value + 1)} type="button">Retry</button>}
     </div>}
-    <QuestionAgentName value={assistantName}><AnswerClock value={serverClockOffset}><McpLiveContext.Provider value={mcpLive}><div
+    <QuestionAgentName value={assistantName}><AnswerClock value={serverClockOffset}><McpLiveContext.Provider value={mcpLive}><BackgroundCommandContext.Provider
+      value={subject === SUBAGENT_SUBJECT ? commands : null}><div
       aria-label={subject.transcriptLabel}
       className="messages subagent-messages"
       ref={history.scrollerRef}
@@ -747,6 +751,6 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
       </div>
     </div>
     <JumpToLatest following={history.following} jump={history.jumpToLatest} />
-    </McpLiveContext.Provider></AnswerClock></QuestionAgentName>
+    </BackgroundCommandContext.Provider></McpLiveContext.Provider></AnswerClock></QuestionAgentName>
   </>
 }

@@ -50,7 +50,9 @@ internal sealed record NodeToolRequest(
     int DefaultForegroundSeconds = RuntimeSettingsDefaults.DefaultForegroundExecTimeoutSeconds,
     int DefaultBackgroundSeconds = RuntimeSettingsDefaults.DefaultBackgroundExecTimeoutSeconds,
     MediaMemoryLeases? MediaLeases = null,
-    int MaxOutputBytes = ExecTool.MaxOutputBytes);
+    int MaxOutputBytes = ExecTool.MaxOutputBytes,
+    // A foreground command's way to the background.
+    IHeldCall? Held = null);
 
 internal sealed record NodeToolOutcome(HarnessToolResult Result, string? Error)
 {

@@ -3906,6 +3906,9 @@ internal sealed class DatabaseInitializer(
         // Schema 64: the user's number of subagents, of an agent and of a conversation (SubagentNumber.SchemaSql).
         await using (var subagentNumber = new NpgsqlCommand(SubagentNumber.SchemaSql, connection, transaction))
             await subagentNumber.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 64: a subagent waits for its command that moved to the background (SubagentSchema.MovedCommandWaitSql), after schema 63's steps.
+        await using (var movedCommandWait = new NpgsqlCommand(SubagentSchema.MovedCommandWaitSql, connection, transaction))
+            await movedCommandWait.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);

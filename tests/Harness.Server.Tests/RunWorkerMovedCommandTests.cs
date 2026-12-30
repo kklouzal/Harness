@@ -61,6 +61,21 @@ public sealed partial class RunWorkerPostgreSqlTests
         /// <summary>A command of the fixture's run, whose accepted call is already running as in RunWorker.</summary>
         internal async Task<(Guid Id, Task<ForegroundCommands.Outcome> Outcome)> RunAsync(string command, TimeSpan? moveAfter = null, CancellationToken run = default)
         {
+            var accepted = await AcceptAsync(command, moveAfter);
+            return (accepted.ExecutionId, Commands.ExecuteAsync(accepted, Runtime, run));
+        }
+
+        /// <summary>A call of the fixture's run that this server follows itself; <paramref name="call"/> is its work.</summary>
+        internal async Task<(Guid Id, Task<(string? Result, string? Receipt)> Outcome)> HoldAsync(Func<IHeldCall, Task<string>> call, TimeSpan? moveAfter = null,
+            CancellationToken run = default, bool succeeds = true, bool runtime = true)
+        {
+            var accepted = await AcceptAsync("a long call", moveAfter);
+            return (accepted.ExecutionId, Commands.HoldAsync(accepted, runtime ? Runtime : null, streams: false, call,
+                result => new(succeeds ? "succeeded" : "execution_failed", result, "", succeeds ? 0 : null, succeeds ? null : "It failed."), run));
+        }
+
+        private async Task<ForegroundCommands.Command> AcceptAsync(string command, TimeSpan? moveAfter)
+        {
             _claim ??= (await RunWorker.ClaimAsync(Fixture.ConnectionString))!;
             var id = Guid.NewGuid();
             await ExecuteAsync(Fixture.ConnectionString, """
@@ -72,8 +87,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 """, id, Fixture.RunId);
             var roots = Workspace.AgentRoots();
             var root = roots.Prepare(await roots.ResolveAsync(Fixture.UserId, Fixture.AgentId, Fixture.ConversationId, CancellationToken.None));
-            return (id, Commands.ExecuteAsync(new(_claim, Fixture.AgentId, root, id, command, TimeSpan.FromMinutes(1), ExecTool.MaxOutputBytes, moveAfter),
-                Runtime, run));
+            return new(_claim, Fixture.AgentId, root, id, command, TimeSpan.FromMinutes(1), ExecTool.MaxOutputBytes, moveAfter);
         }
 
         internal Task<ForegroundCommands.Move> MoveAsync(Guid id) =>
@@ -493,8 +507,10 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
 
         // With an HTTP provider the calls of one response run in order. The later ones may count on the moved one's result.
-        [PostgreSqlFact]
-        public async Task LaterCallsOfTheStepAreNotStartedAndTheNextRequestOnlyAdds()
+        [PostgreSqlTheory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task LaterCallsOfTheStepAreNotStartedAndTheNextRequestOnlyAdds(bool subagent)
         {
             await using var rig = await MoveRig.StartAsync();
             var requests = new List<JsonElement>();
@@ -509,10 +525,16 @@ public sealed partial class RunWorkerPostgreSqlTests
                     _ => TextStream("The build runs. I will report its result.")
                 });
             }));
-            var (executor, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
+            var (executor, _, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
             var running = ExecuteClaimedRunAsync(rig.Fixture.ConnectionString, null, rig.Workspace, client,
-                await ClaimForProviderAsync(rig.Fixture, ProviderTypes.LlamaCpp), providerTurnExecutor: executor, providerPromptMetrics: metrics,
+                await ClaimForProviderAsync(rig.Fixture, ProviderTypes.LlamaCpp) with { ParentConversationId = subagent ? Guid.NewGuid() : null },
+                providerTurnExecutor: executor, providerPromptMetrics: new ToolCountingMetrics(),
                 providerDisplayName: label, execRuntime: rig.Runtime, foregroundCommands: rig.Commands);
+            if (await Task.WhenAny(running, rig.StartedAsync()) == running)
+            {
+                await running;
+                Assert.Fail("The run ended without its command: " + string.Join("\n", requests.Select(request => request.GetProperty("messages").EnumerateArray().Last().GetRawText())));
+            }
             await rig.StartedAsync();
             var id = await ScalarAsync<Guid>(rig.Fixture.ConnectionString, "SELECT id FROM tool_executions WHERE run_id=@id AND status='running'", rig.Fixture.RunId);
 

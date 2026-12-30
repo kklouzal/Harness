@@ -119,10 +119,13 @@ public sealed partial class SubagentStoreTests
         await WithStore(async f =>
         {
             var small = await f.Create("Small part");
-            await f.Complete(small, LongReport(20_000));
+            await f.Complete(small, "\"x < y\" in café.\n" + LongReport(20_000));
             var large = await f.Create("Large part");
             await f.Complete(large, LongReport(50_000));
-            var listed = (await f.Status()).EnumerateArray().ToDictionary(item => item.GetProperty("handle").GetString()!, item => item.GetProperty("report").GetString()!);
+            var status = await f.Status();
+            // As the agent wrote it: an escaped quote or accent costs six characters of context.
+            Assert.Contains("\\\"x < y\\\" in café.", status.GetRawText(), StringComparison.Ordinal);
+            var listed = status.EnumerateArray().ToDictionary(item => item.GetProperty("handle").GetString()!, item => item.GetProperty("report").GetString()!);
             Assert.EndsWith(LongReport(20_000), listed[small.Handle], StringComparison.Ordinal);
             Assert.Contains("arrives by itself", listed[large.Handle], StringComparison.Ordinal);
             Assert.Equal(["observed"], await Kinds(small));

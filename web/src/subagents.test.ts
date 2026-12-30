@@ -70,6 +70,7 @@ test('team members carry their parent, depth and what a waiting one waits for', 
   accepts([member(4, { parentHandle: 'member-3', depth: 4 })], 'an orphan whose parent is not listed, at the deepest level')
   accepts([member(1, { status: 'waiting', waitingFor: 'reply' })], 'waiting for a reply')
   accepts([member(1, { status: 'waiting', waitingFor: 'children' })], 'waiting for its subagents')
+  accepts([member(1, { status: 'waiting', waitingFor: 'command' })], 'waiting for its command')
   rejects([member(1, { depth: 0 })], 'depth below 1')
   rejects([member(1, { depth: 5, parentHandle: 'member-9' })], 'depth above 4')
   rejects([member(1, { depth: 1.5 })], 'fractional depth')
@@ -234,7 +235,9 @@ test('entries label status and explain waiting', () => {
     'Asked parser-audit-1 a question and waits for its reply.')
   assert.equal(subagentStatusDescription('waiting', { parentHandle: 'parser-audit-1', waitingFor: 'children' }),
     'Waits for the reports of its own subagents.')
-  assert.match(subagentStatusDescription('waiting', 'unknown')!, /reply .* or for its own subagents/)
+  assert.equal(subagentStatusDescription('waiting', { parentHandle: 'parser-audit-1', waitingFor: 'command' }),
+    'Waits for a command that runs in the background.')
+  assert.match(subagentStatusDescription('waiting', 'unknown')!, /reply .* for its own subagents.* or for a command/)
   assert.equal(tokenCountLabel(950), '950')
   assert.equal(tokenCountLabel(12_340), '12.3k')
   assert.equal(tokenCountLabel(1_250_000), '1.25M')

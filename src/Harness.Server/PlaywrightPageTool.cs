@@ -90,7 +90,7 @@ internal static partial class PlaywrightPageTool
         text = new { type = "string", maxLength = MaxTextLength, description = "fill/type/find text; prompt or route/drop body." },
         value = new { type = "string", maxLength = MaxTextLength, description = "select option." },
         key = new { type = "string", minLength = 1, maxLength = MaxKeyLength, description = "press: e.g. Enter, Control+A." },
-        code = new { type = "string", minLength = 1, maxLength = MaxCodeLength, description = "evaluate: page expression or function. run_code: async page => {...} with page and JS built-ins only; never close page/context/browser." },
+        code = new { type = "string", minLength = 1, maxLength = MaxCodeLength, description = "evaluate: page expression or function. run_code: async page => {...} with page, JS built-ins, timers and fetch; never close page/context/browser." },
         pattern = new { type = "string", minLength = 1, maxLength = MaxPatternLength, description = "find: regex; route/unroute: URL glob." },
         filter = new { type = "string", minLength = 1, maxLength = MaxPatternLength, description = "requests: URL regex." },
         content_type = new { type = "string", minLength = 1, maxLength = 256, description = "route/drop: MIME type." },
@@ -943,7 +943,7 @@ internal static partial class PlaywrightPageTool
                                               || error.Contains("__fn__ is not a function", StringComparison.Ordinal))
                 ? "run_code code must be one JavaScript function expression called with page, e.g. async page => { await page.click('#go'); return await page.title(); }. Put statements inside its body; TypeScript syntax is not supported."
             : result.Action == "run_code" && RunCodeMissingGlobal().IsMatch(error)
-                ? "run_code runs in an isolated context with only page and JavaScript built-ins: use page.waitForTimeout(ms) instead of timers, page.evaluate(() => ...) for window/document state, and no require/process/fetch."
+                ? "run_code runs in an isolated context with page, JavaScript built-ins, timers and fetch: use page.evaluate(() => ...) for window/document state. There is no require or process."
             : null;
         var rollback = result.Action is "run_code" or "evaluate"
             ? "Earlier page changes or artifact writes may have completed; failure does not roll them back. Inspect current state before repeating mutations."
@@ -951,7 +951,7 @@ internal static partial class PlaywrightPageTool
         return specific is null ? rollback : rollback is null ? specific : $"{specific} {rollback}";
     }
 
-    [GeneratedRegex("^ReferenceError: (?:setTimeout|setInterval|clearTimeout|clearInterval|requestAnimationFrame|window|document|navigator|location|localStorage|sessionStorage|fetch|require|process|module|exports|Buffer) is not defined",
+    [GeneratedRegex("^ReferenceError: (?:requestAnimationFrame|window|document|navigator|location|localStorage|sessionStorage|require|process|module|exports) is not defined",
         RegexOptions.CultureInvariant)]
     private static partial Regex RunCodeMissingGlobal();
 

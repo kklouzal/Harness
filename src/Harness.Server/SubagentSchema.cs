@@ -233,6 +233,41 @@ internal static class SubagentSchema
         $body$;
         """;
 
+    /// <summary>
+    /// Schema 64: a member's run that ends while a command of its own runs in the background after a move
+    /// (<see cref="ForegroundCommands"/>) waits for its result, as for its children's reports.
+    /// </summary>
+    internal static readonly string MovedCommandWaitSql = MemberWaitsSql(movedCommands: true);
+
+    // A member's run that ends while its own children are still out (or their reports still undelivered) does not
+    // report yet: it waits (implicitly, for all of them) and reports from the activation their reports start, so its
+    // parent never gets a premature report. The same for a command that its run waited for until it moved to the
+    // background, while the notice of its end can still wake the member (ConversationWakeStore.UnsuppressedWakeSql).
+    internal static string MemberWaitsSql(bool movedCommands) => $$"""
+        CREATE OR REPLACE FUNCTION harness_member_waits_for_children() RETURNS trigger LANGUAGE plpgsql AS $body$
+        BEGIN
+            IF EXISTS (SELECT 1 FROM subagent_tasks ended WHERE ended.id = NEW.id AND NOT ended.ended_waiting)
+                AND (EXISTS (SELECT 1 FROM team_members child WHERE child.parent_conversation_id = NEW.conversation_id
+                        AND child.owner_user_id = NEW.owner_user_id AND child.retired_at IS NULL AND {{SubagentStore.OutstandingSql("child")}})
+                    OR EXISTS (SELECT 1 FROM conversation_wakes report WHERE report.conversation_id = NEW.conversation_id
+                        AND report.owner_user_id = NEW.owner_user_id AND report.kind = 'subagent' AND report.delivered_at IS NULL){{(movedCommands ? """
+
+                    OR EXISTS (SELECT 1 FROM exec_jobs command JOIN runs origin ON origin.id = command.originating_run_id
+                        JOIN execution_scopes scope ON scope.id = origin.execution_scope_id
+                        WHERE command.conversation_id = NEW.conversation_id AND command.owner_user_id = NEW.owner_user_id AND command.moved
+                          AND (command.status = 'running' OR EXISTS (SELECT 1 FROM conversation_wakes notice
+                              WHERE notice.kind = 'exec_job' AND notice.source_id = command.id AND notice.delivered_at IS NULL))
+                          AND origin.autonomous_epoch = scope.autonomous_epoch AND harness_activation_live(origin.id))
+        """ : "")}}) THEN
+                UPDATE subagent_tasks SET ended_waiting = TRUE WHERE id = NEW.id;
+                INSERT INTO team_waits (conversation_id, owner_user_id, run_id, tool_execution_id, mode, timeout_at, on_children)
+                VALUES (NEW.conversation_id, NEW.owner_user_id, NEW.id, NULL, 'all', NULL, TRUE)
+                ON CONFLICT (conversation_id) DO NOTHING;
+            END IF;
+            RETURN NULL;
+        END $body$;
+        """;
+
     internal static readonly string NestingSql = $$"""
         ALTER TABLE subagent_settings
             ADD COLUMN IF NOT EXISTS max_depth integer NOT NULL DEFAULT 1
@@ -301,23 +336,7 @@ internal static class SubagentSchema
             WHERE usage_member.team_conversation_id = p_team AND usage_run.created_at >= harness_team_turn_start(p_team)
         $body$;
 
-        -- A member's run that ends while its own children are still out (or their reports still undelivered) does not
-        -- report yet: it waits (implicitly, for all of them) and reports from the activation their reports start, so its
-        -- parent never gets a premature report.
-        CREATE OR REPLACE FUNCTION harness_member_waits_for_children() RETURNS trigger LANGUAGE plpgsql AS $body$
-        BEGIN
-            IF EXISTS (SELECT 1 FROM subagent_tasks ended WHERE ended.id = NEW.id AND NOT ended.ended_waiting)
-                AND (EXISTS (SELECT 1 FROM team_members child WHERE child.parent_conversation_id = NEW.conversation_id
-                        AND child.owner_user_id = NEW.owner_user_id AND child.retired_at IS NULL AND {{SubagentStore.OutstandingSql("child")}})
-                    OR EXISTS (SELECT 1 FROM conversation_wakes report WHERE report.conversation_id = NEW.conversation_id
-                        AND report.owner_user_id = NEW.owner_user_id AND report.kind = 'subagent' AND report.delivered_at IS NULL)) THEN
-                UPDATE subagent_tasks SET ended_waiting = TRUE WHERE id = NEW.id;
-                INSERT INTO team_waits (conversation_id, owner_user_id, run_id, tool_execution_id, mode, timeout_at, on_children)
-                VALUES (NEW.conversation_id, NEW.owner_user_id, NEW.id, NULL, 'all', NULL, TRUE)
-                ON CONFLICT (conversation_id) DO NOTHING;
-            END IF;
-            RETURN NULL;
-        END $body$;
+        {{MemberWaitsSql(movedCommands: false)}}
         DROP TRIGGER IF EXISTS runs_member_waits_for_children ON runs;
         CREATE TRIGGER runs_member_waits_for_children AFTER UPDATE OF status ON runs
             FOR EACH ROW WHEN (NEW.status = 'succeeded' AND OLD.status IS DISTINCT FROM 'succeeded')

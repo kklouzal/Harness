@@ -59,6 +59,8 @@ Every target must resolve before anything connects:
 - An unknown or ambiguous target refuses the whole call with `executed: false` and suggestions.
 - A disabled or unpinned host is reported as `unavailable`, not skipped.
 
+A call that takes long can [move to the background](execution.md#moving-a-running-command-to-the-background), for a user's click or the agent's setting: it goes on, and the agent gets this result when it ends.
+
 Hosts run up to 8 at a time per call, and an account can have at most 16 sessions open across calls. Each host gets one exec channel with no PTY, and its stdout and stderr are read together. The output budget is about 64 KiB shared across hosts, with at least 2 KiB each, so a call to more than about 30 hosts returns more; every result stays below the 1 MiB tool-result bound. Within a host's share, stdout gets three quarters, and long output keeps its head and tail with a marker and the total byte count. Nothing is retried.
 
 | `status` | `executed` | Meaning |

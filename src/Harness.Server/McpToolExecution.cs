@@ -24,9 +24,10 @@ internal sealed class McpToolExecutor(McpStore store, McpConnectionManager conne
     internal const int MaxProgressMessageLength = 200;
 
     /// <param name="Progress">Receives bounded, rate-limited progress of the call (the live tail).</param>
+    /// <param name="Held">Its way to the background: a call that moved there shows the model no live media.</param>
     internal sealed record Request(Guid OwnerUserId, Guid ConversationId, Guid RunId, Guid ExecutionId, string Workspace,
         McpToolBinding Binding, string ArgumentsJson, bool SupportsImages, bool SupportsAudio, Action<McpProgress>? Progress = null,
-        EffectiveMediaLimits? Limits = null, MediaAdmission? Media = null);
+        EffectiveMediaLimits? Limits = null, MediaAdmission? Media = null, IHeldCall? Held = null);
 
     internal Task<McpStore.CallTarget?> TargetAsync(Guid owner, Guid conversation, McpToolBinding binding, CancellationToken token) =>
         store.GetCallTargetAsync(owner, conversation, binding.ServerId, binding.ToolName, token);
@@ -329,6 +330,8 @@ internal sealed class McpToolExecutor(McpStore store, McpConnectionManager conne
         IReadOnlyList<McpElicitationService.Outcome>? outcomes = null)
     {
         var binding = request.Binding;
+        // From here it no longer moves, so an image is either shown with this result or only saved.
+        var moved = request.Held is { } held && !await held.AnsweredAsync();
         var directory = $"{OutputDirectory}/{request.ExecutionId:N}";
         var items = new JsonArray();
         HarnessToolResult? media = null;
@@ -376,7 +379,7 @@ internal sealed class McpToolExecutor(McpStore store, McpConnectionManager conne
                             entry["path"] = path;
                             HarnessToolResult? live = null;
                             string? mediaRefusal = null;
-                            if (media is null && item.Type != "resource")
+                            if (media is null && !moved && item.Type != "resource")
                             {
                                 // The file is saved either way, so a refusal only means it was not shown: say so loudly.
                                 try { live = await LiveMediaAsync(request, path, data, item.Type, token); }
@@ -394,7 +397,7 @@ internal sealed class McpToolExecutor(McpStore store, McpConnectionManager conne
                             else if (mediaRefusal is not null) entry["note"] = mediaRefusal;
                             else entry["note"] = item.Type == "resource"
                                 ? "Saved embedded resource; read it with file tools."
-                                : $"Saved, not shown live: {(media is not null ? "only one media item is supplied per result" : "the current model/provider does not accept this media here")}. Use media_view on the path if it is a supported format.";
+                                : $"Saved, not shown live: {(moved ? "the call ran in the background" : media is not null ? "only one media item is supplied per result" : "the current model/provider does not accept this media here")}. Use media_view on the path if it is a supported format.";
                         }
                         items.Add(entry);
                         break;

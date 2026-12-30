@@ -9,8 +9,9 @@ const subagentStatuses = ['queued', 'running', 'waiting', 'finished', 'failed', 
 export type SubagentStatus = typeof subagentStatuses[number]
 /** Main's status adds idle (no run yet); its waiting means no parent run is active while a child still works. */
 export type MainStatus = SubagentStatus | 'idle'
-/** What a waiting member waits for: a message answering its question, or its own subagents' reports. */
-const waitingReasons = ['reply', 'children'] as const
+/** What a waiting member waits for: a message answering its question, its own subagents' reports, or a command that moved to the
+ * background. */
+const waitingReasons = ['reply', 'children', 'command'] as const
 type WaitingFor = typeof waitingReasons[number]
 /** The deepest nesting the server allows (SubagentSettings maxDepth's maximum): 1 means created by Main. */
 const MAX_SUBAGENT_DEPTH = 4
@@ -211,17 +212,19 @@ export function subagentEndReason(item: Pick<Subagent, 'status' | 'error'>): str
 }
 
 /** Waiting's short reason in the list: what the member waits for. */
-export const waitingForLabel = (waitingFor: WaitingFor): string => waitingFor === 'reply' ? 'reply' : 'its subagents'
+export const waitingForLabel = (waitingFor: WaitingFor): string =>
+  waitingFor === 'reply' ? 'reply' : waitingFor === 'command' ? 'a command' : 'its subagents'
 
 /**
  * What waiting means for each kind of entry (shown as the status's title): Main (member null) waits for reports; a member
- * for its parent's reply or its own subagents' reports; one shown outside the list (its reason unknown) for either.
+ * for its parent's reply, its own subagents' reports or its command; one shown outside the list (its reason unknown) for any.
  */
 export function subagentStatusDescription(status: MainStatus, member: Pick<Subagent, 'parentHandle' | 'waitingFor'> | 'unknown' | null): string | undefined {
   if (status !== 'waiting') return undefined
   if (member === null) return 'Waiting for subagent reports; they resume the main conversation automatically.'
-  if (member === 'unknown') return 'Waits for a reply to its question or for its own subagents’ reports.'
+  if (member === 'unknown') return 'Waits for a reply to its question, for its own subagents’ reports, or for a command that runs in the background.'
   if (member.waitingFor === 'children') return 'Waits for the reports of its own subagents.'
+  if (member.waitingFor === 'command') return 'Waits for a command that runs in the background.'
   return `Asked ${member.parentHandle ?? 'the main conversation'} a question and waits for its reply.`
 }
 

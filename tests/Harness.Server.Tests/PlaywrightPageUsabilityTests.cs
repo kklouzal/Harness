@@ -377,7 +377,7 @@ public sealed class PlaywrightPageUsabilityTests : IDisposable
     [InlineData("evaluate", "SyntaxError: Unexpected token 'const'\n    at eval (eval at evaluate (:311:30), <anonymous>:2:38)", "one JavaScript expression")]
     [InlineData("run_code", "SyntaxError: Unexpected identifier 'page'", "one JavaScript function expression")]
     [InlineData("run_code", "TypeError: __fn__ is not a function", "one JavaScript function expression")]
-    [InlineData("run_code", "ReferenceError: setTimeout is not defined", "page.waitForTimeout")]
+    [InlineData("run_code", "ReferenceError: require is not defined", "no require or process")]
     [InlineData("run_code", "ReferenceError: window is not defined", "page.evaluate")]
     public void RecurringCliFailuresNameTheNextValidCall(string action, string error, string expected)
     {

@@ -241,7 +241,103 @@ public sealed partial class SubagentStoreTests
         });
     }
 
-    private static async Task<Guid> InsertJobAsync(Fixture f, Child child, string status, int timeoutSeconds = 60)
+    // A command its run waited for until it moved to the background (ForegroundCommands) is still part of its task. The member
+    // reports once, when it has the result, so its parent pays for one turn and not for one that says the build still runs.
+    [PostgreSqlTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AMemberWaitsForItsMovedCommandAndReportsOnce(bool endedBeforeItsRun)
+    {
+        await WithStore(async f =>
+        {
+            var child = await f.Create();
+            await f.Running(child);
+            var job = await InsertJobAsync(f, child, endedBeforeItsRun ? "succeeded" : "running", moved: true);
+            if (endedBeforeItsRun) await EnqueueJobNoticeAsync(f, child, job, "succeeded", 10);
+            await f.Complete(child, "The build runs in the background.");
+            Assert.Equal(0L, await f.WakeCount(child.Id));
+            Assert.Equal(("waiting", "command"), await ListedStateAsync(f, child));
+            if (!endedBeforeItsRun)
+            {
+                Assert.Equal(0L, await f.AutonomousWakes(child.Conversation));
+                await f.Execute("UPDATE exec_jobs SET status='succeeded',exit_code=0,completed_at=clock_timestamp() WHERE id=@job", ("job", job));
+                await EnqueueJobNoticeAsync(f, child, job, "succeeded", 10);
+            }
+            var resumed = Assert.IsType<Child>(await f.Activate(child.Conversation));
+            Assert.Equal("queued", (await ListedStateAsync(f, child)).Status);
+            await f.Complete(resumed, "The build passed.");
+            Assert.Equal((0L, 1L), (await f.WakeCount(child.Id), await f.WakeCount(resumed.Id)));
+            Assert.Equal(("finished", null), await ListedStateAsync(f, child));
+        });
+    }
+
+    // A background job that the member started itself is no part of its answer: it reports at once, as before.
+    [PostgreSqlFact]
+    public async Task AMemberDoesNotWaitForABackgroundJobItStarted()
+    {
+        await WithStore(async f =>
+        {
+            var child = await f.Create();
+            await f.Running(child);
+            await InsertJobAsync(f, child, "running");
+            await f.Complete(child, "Started the server.");
+            Assert.Equal(1L, await f.WakeCount(child.Id));
+            Assert.Equal("finished", await f.State(child.Handle));
+        });
+    }
+
+    // Its parent wants no answer any more: the command ends, and the notice of its end starts nothing.
+    [PostgreSqlTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CancellingAMemberEndsItsMovedCommandToo(bool running)
+    {
+        await WithStore(async f =>
+        {
+            var child = await f.Create();
+            await f.Running(child);
+            var moved = await InsertJobAsync(f, child, "running", moved: true);
+            var service = await InsertJobAsync(f, child, "running", timeoutSeconds: -1);
+            if (!running) await f.Complete(child, "The build runs in the background.");
+            await f.Store.CancelAsync(f.Parent, await f.Tool(f.Parent), [child.Handle], f.Token);
+            Assert.Equal(("cancelled", "running"), ((string?)await f.Scalar("SELECT status FROM exec_jobs WHERE id=@job", ("job", moved)),
+                (string?)await f.Scalar("SELECT status FROM exec_jobs WHERE id=@job", ("job", service))));
+            Assert.Equal(1L, await f.Scalar("SELECT count(*) FROM conversation_wakes WHERE source_id=@job", ("job", moved)));
+            Assert.Equal(0L, await f.AutonomousWakes(child.Conversation));
+            if (running) await f.Store.SettleAsync(f.Parent.OwnerUserId, child.Id, f.Token);
+            await f.Store.ReconcileAsync(f.Token);
+            Assert.Equal(running ? "cancelled" : "finished", await f.State(child.Handle));
+            Assert.Equal(0L, await f.WakeCount(child.Id));
+        });
+    }
+
+    // After a Stop of the main conversation the result wakes nobody, so the member does not wait for it for ever.
+    [PostgreSqlFact]
+    public async Task AStopOfTheMainConversationEndsTheWaitForAMovedCommand()
+    {
+        await WithStore(async f =>
+        {
+            var child = await f.Create();
+            await f.Running(child);
+            await InsertJobAsync(f, child, "running", moved: true);
+            await f.Complete(child, "The build runs in the background.");
+            await f.Execute("UPDATE execution_scopes SET autonomous_epoch=autonomous_epoch+1 WHERE id=(SELECT execution_scope_id FROM runs WHERE id=@run)");
+            Assert.Equal(("waiting", "command"), await ListedStateAsync(f, child));
+            await f.Store.ReconcileAsync(f.Token);
+            Assert.Equal(("finished", null), await ListedStateAsync(f, child));
+        });
+    }
+
+    private static async Task<(string Status, string? WaitingFor)> ListedStateAsync(Fixture f, Child child)
+    {
+        await using var connection = await f.Open();
+        await using var transaction = await connection.BeginTransactionAsync(f.Token);
+        var listed = (await SubagentStore.ReadListAsync(connection, transaction, f.Parent.OwnerUserId, f.Parent.ConversationId, f.Token))!
+            .Items.Single(item => item.ConversationId == child.Conversation);
+        return (listed.Status, listed.WaitingFor);
+    }
+
+    private static async Task<Guid> InsertJobAsync(Fixture f, Child child, string status, int timeoutSeconds = 60, bool moved = false)
     {
         var job = Guid.NewGuid();
         await f.Execute("""
@@ -251,13 +347,14 @@ public sealed partial class SubagentStoreTests
                 100+(SELECT count(*) FROM tool_executions WHERE run_id=@child),
                 @job::text,'command','succeeded',0,clock_timestamp(),clock_timestamp(),clock_timestamp());
             INSERT INTO exec_jobs(id,owner_user_id,agent_id,conversation_id,originating_run_id,tool_execution_id,
-                command,timeout_policy,timeout_seconds,steer_on_complete,status,exit_code,started_at,completed_at,process_settled_at)
+                command,timeout_policy,timeout_seconds,steer_on_complete,moved,status,exit_code,started_at,completed_at,process_settled_at)
             VALUES(@job,@owner,@agent,@child_conversation,@child,@job,'make build',CASE WHEN @timeout=-1 THEN 'unlimited' ELSE 'override' END,
-                @timeout,true,@status,CASE WHEN @status='succeeded' THEN 0 END,
+                @timeout,true,@moved,@status,CASE WHEN @status='succeeded' THEN 0 END,
                 CASE WHEN @status<>'queued' THEN clock_timestamp() END,
                 CASE WHEN @status NOT IN ('queued','running') THEN clock_timestamp() END,
                 CASE WHEN @status NOT IN ('queued','running') THEN clock_timestamp() END);
-            """, ("child", child.Id), ("child_conversation", child.Conversation), ("job", job), ("status", status), ("timeout", timeoutSeconds));
+            """, ("child", child.Id), ("child_conversation", child.Conversation), ("job", job), ("status", status), ("timeout", timeoutSeconds),
+            ("moved", moved));
         return job;
     }
 
