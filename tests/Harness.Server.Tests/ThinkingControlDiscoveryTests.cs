@@ -115,7 +115,12 @@ public sealed class ThinkingControlDiscoveryTests
                 ? Response(JsonSerializer.Serialize(new { count = 1, token_strs = text.Select(character => character.ToString()) }))
                 : Response(JsonSerializer.Serialize(new
                 {
-                    count = 1, model = "model", context_length = 8192, harness_tokenizer_version = 1, tokens = new[] { 1 }, prompt = text,
+                    count = 1,
+                    model = "model",
+                    context_length = 8192,
+                    harness_tokenizer_version = 1,
+                    tokens = new[] { 1 },
+                    prompt = text,
                     capabilities = metadata ? (object)new { reasoning_replay_field = "reasoning_content", preserve_reasoning = false } : new { }
                 }));
         }));
@@ -194,7 +199,12 @@ public sealed class ThinkingControlDiscoveryTests
                 { count = 1, token_strs = text.Replace(' ', (char)0x120).Select(character => character.ToString()) }),
                 _ => JsonSerializer.Serialize(new
                 {
-                    count = 1, model = "model", context_length = 8192, harness_tokenizer_version = 1, tokens = new[] { 1 }, prompt = text,
+                    count = 1,
+                    model = "model",
+                    context_length = 8192,
+                    harness_tokenizer_version = 1,
+                    tokens = new[] { 1 },
+                    prompt = text,
                     capabilities = new { reasoning_replay_field = "reasoning_content", preserve_reasoning = true }
                 })
             });
@@ -226,7 +236,9 @@ public sealed class ThinkingControlDiscoveryTests
                 ? new HttpResponseMessage(rendering) { Content = new StringContent("{\"prompt\":\"Current date: 2026-11-08.\"}", Encoding.UTF8, "application/json") }
                 : Response(JsonSerializer.Serialize(new
                 {
-                    chat_template = "{{ " + expression + " }}", is_sleeping = sleeping, chat_template_caps = new { supports_preserve_reasoning = true }
+                    chat_template = "{{ " + expression + " }}",
+                    is_sleeping = sleeping,
+                    chat_template_caps = new { supports_preserve_reasoning = true }
                 })));
         }));
         var profile = await discovery.ResolveProfileAsync(Provider(ProviderTypes.LlamaCpp), CancellationToken.None);
