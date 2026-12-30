@@ -3848,7 +3848,7 @@ try {
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
       await shot('phone-320-no-execution-content')
       await page.getByRole('button', { name: 'Projects', exact: true }).click()
-      await rail.getByText(/Creating projects requires a Kubernetes installation/).waitFor()
+      await rail.getByText(/The one-machine installer \(k3s\) and Kubernetes clusters support coding/).waitFor()
       assert.equal(await rail.getByRole('button', { name: /New project/ }).count(), 0)
       assert.equal(await rail.getByRole('checkbox', { name: 'Show finished' }).count(), 0)
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
