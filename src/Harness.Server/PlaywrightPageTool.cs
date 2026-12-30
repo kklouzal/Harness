@@ -90,7 +90,7 @@ internal static partial class PlaywrightPageTool
         text = new { type = "string", maxLength = MaxTextLength, description = "fill/type/find text; prompt or route/drop body." },
         value = new { type = "string", maxLength = MaxTextLength, description = "select option." },
         key = new { type = "string", minLength = 1, maxLength = MaxKeyLength, description = "press: e.g. Enter, Control+A." },
-        code = new { type = "string", minLength = 1, maxLength = MaxCodeLength, description = "evaluate: page expression or function. run_code: async page => {...} with page and JS built-ins only; never close page/context/browser." },
+        code = new { type = "string", minLength = 1, maxLength = MaxCodeLength, description = "evaluate: page expression or function. run_code: async page => {...} with page, JS built-ins, timers and fetch; never close page/context/browser." },
         pattern = new { type = "string", minLength = 1, maxLength = MaxPatternLength, description = "find: regex; route/unroute: URL glob." },
         filter = new { type = "string", minLength = 1, maxLength = MaxPatternLength, description = "requests: URL regex." },
         content_type = new { type = "string", minLength = 1, maxLength = 256, description = "route/drop: MIME type." },
