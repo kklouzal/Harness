@@ -73,7 +73,7 @@ If downloads fail with `lookup ghcr.io: Try again` while the machine otherwise r
 
 ## Coding
 
-Coding works on this installation as it does on a cluster, with nothing to turn on: add a [model](#models), open *Chat → Coding* and choose *New project*. A project starts empty, from an agent's files, or as a clone from GitHub ([coding projects](coding.md)).
+Coding works on this installation as it does on a cluster, with nothing to turn on: add a [model](#models), open *Chat* and choose *New project*. A project starts empty, from an agent's files, or as a clone from GitHub ([coding projects](coding.md)).
 
 Each account's commands, terminals, browser and git run in a container of that account's own, which starts when work needs it and stops when it has been idle. Two things to know on one machine:
 

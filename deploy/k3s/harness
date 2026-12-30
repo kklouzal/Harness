@@ -733,7 +733,7 @@ cmd_doctor() {
     https=$(https_answers 2>&1) || https_status=$?
     if (( https_status == 0 )); then ok "https://$(site_get HOSTNAME)/ answers with its certificate"
     else bad "https://$(site_get HOSTNAME)/ does not answer (${https%%$'\n'*})"; failures=$((failures+1))
-      if (( https_status == 22 )); then info "see: sudo harness logs server" # an HTTP error: HTTPS itself works
+      if (( https_status == 22 || https_status == 28 )); then info "see: sudo harness logs server" # an error, or no answer in time, behind HTTPS that works
       elif (( fix )); then kc -n harness rollout restart deploy/harness-web >/dev/null && info "restarted deploy/harness-web"
       else info "fix: sudo harness doctor --fix"; fi; fi
   fi
@@ -844,6 +844,8 @@ execution_probe() { # release
   # An older server would take the unknown argument for a normal start and run a second server beside the first.
   grep -q -- '--check-execution' "$RELEASES/$1/k3s/harness" 2>/dev/null || { echo "release $1 cannot check that coding and commands work"; return 3; }
   local probe; probe=$(cat /proc/sys/kernel/random/uuid)
+  # What is removed below is named after it: without one, that would be every account's folder.
+  [[ $probe =~ ^[0-9a-f-]{36}$ ]] || { echo "no account ID could be made for the check"; return 1; }
   (
     trap 'kc -n harness-execution delete pod -l "harness.kklouzal.com/owner=$probe" --ignore-not-found --timeout=90s >/dev/null 2>&1 || true
       rm -rf -- "$DATA/workspaces/users/$probe" "$DATA/native/$probe" "/run/hc/$probe"' EXIT
