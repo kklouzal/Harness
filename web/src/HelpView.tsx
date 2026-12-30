@@ -111,15 +111,20 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
     const section = document.getElementById(topic ?? 'help-start')
     if (!section) return
     const opener = document.activeElement
+    let left = false
     // A history traversal finishes its own fragment handling after popstate,
     // which otherwise sends focus back to the body. Respect a newer choice.
     const frame = requestAnimationFrame(() => {
       const active = document.activeElement
       if (active && active !== opener && active !== document.body && active.id !== 'workspace') return
-      focusableByScript(section.querySelector('h3'))?.focus({ preventScroll: true })
-      section.scrollIntoView({ block: 'start', behavior: 'instant' })
+      const heading = focusableByScript(section.querySelector('h3'))
+      heading?.focus({ preventScroll: true })
+      const show = () => section.scrollIntoView({ block: 'start', behavior: 'instant' })
+      show()
+      // After a reload the text above wraps anew when its font arrives, which moves the topic out of view.
+      if (document.fonts.status === 'loading') void document.fonts.ready.then(() => { if (!left && document.activeElement === heading) show() })
     })
-    return () => cancelAnimationFrame(frame)
+    return () => { left = true; cancelAnimationFrame(frame) }
   }, [topic, revision])
   return (
     <WorkspaceFrame contentRevision={revision} labelledBy="help-title" railLabel="Help topics" view="help"

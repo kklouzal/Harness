@@ -69,7 +69,7 @@ try {
       status: { status: 'reachable', metadata: { capability: { status: 'available', contextMaximum: 131072 }, compatibility: { status: 'incompatible', detail: 'The chat template has no tool role.' } } },
       settings: { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 900, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 3,
         archiveSummaryTargetCharacters: 4096, recentSummaryTargetCharacters: 8192,
-        compactionEnableThinking: false, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true,
+        compactionEnableThinking: false, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, goalMaximumFollowUps: 50, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true,
         deviceCaptureRetentionDays: 7, revision: 7 },
       outages: [], windows: { [id(1)]: 131072, [id(2)]: 32768 },
       models: [{ id: 'gpt-codex', displayName: 'GPT Codex' }, { id: 'gpt-mini', displayName: null }],

@@ -53,7 +53,7 @@ try {
   const settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600,
     interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000,
     compactionEnableThinking: false,
-    taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
+    taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, goalMaximumFollowUps: 50, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
   const messages = [{ id: 'message-0', conversationId, runId: 'paused-run', runSequence: 0, role: 'user',
     content: 'Question before the outage', createdAt: '2026-11-08T10:00:00Z' }]
   const outageStart = new Date(Date.now() - 135_000).toISOString()
