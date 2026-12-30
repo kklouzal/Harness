@@ -49,19 +49,20 @@ $FirstStartDone = '/etc/cloud/cloud-init.disabled'
 $Answers = '/etc/harness-answers'
 $GuestBackups = '/var/lib/harness/backups'
 
-$Root = if ($env:HARNESS_ROOT) { $env:HARNESS_ROOT } else { Join-Path $env:ProgramFiles 'Harness' }
+# Another folder only for the tests, which dot-source this script: what is in it decides what an Administrator's ssh starts.
+$Root = if ($env:HARNESS_ROOT -and $MyInvocation.InvocationName -eq '.') { $env:HARNESS_ROOT } else { Join-Path $env:ProgramFiles 'Harness' }
 $Vm = Join-Path $Root 'vm'
 $Backups = Join-Path $Root 'backups'
 $SetupDisc = Join-Path $Vm 'setup.iso'
 $SshKey = Join-Path $Vm 'ssh_key'
 $HostKey = Join-Path $Vm 'host_key'
 $SshConfig = Join-Path $Vm 'ssh_config'
+$DiskPlace = Join-Path $Vm 'disk_folder' # names the folder of the disk
 $System32 = "$env:SystemRoot\System32"
 $Ssh = "$System32\OpenSSH\ssh.exe"
 $Scp = "$System32\OpenSSH\scp.exe"
 $SshKeygen = "$System32\OpenSSH\ssh-keygen.exe"
 $Curl = "$System32\curl.exe"
-$Icacls = "$System32\icacls.exe"
 $WindowsPowerShell = "$System32\WindowsPowerShell\v1.0\powershell.exe"
 
 $script:Address = ''            # the virtual machine's, once Connect-Machine has found it
@@ -514,20 +515,24 @@ function Add-SetupDisc([string]$HostName, [string]$Admin) {
 
 # --- the virtual machine --------------------------------------------------------------------------------------------
 
-# Only Administrators and Windows itself. By number, because the names differ between languages of Windows.
+# Only Administrators and Windows itself (BA and SY, whatever the language of Windows). In one step, and with the owner: whoever
+# made the folder before could otherwise give themselves access again, or already have it.
 function Protect-Folder([string]$Path) {
     New-Item -ItemType Directory -Path $Path -Force | Out-Null
-    $done = Invoke-Program $Icacls @($Path, '/inheritance:r', '/grant:r', '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-18:(OI)(CI)F', '/q')
-    if ($done.ExitCode) { throw "The folder $Path could not be closed to other users: $($done.Output)$($done.Errors)" }
+    $security = New-Object Security.AccessControl.DirectorySecurity
+    $security.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)')
+    try { Set-Acl -LiteralPath $Path -AclObject $security }
+    catch { throw "The folder $Path could not be closed to other users: $($_.Exception.Message)" }
 }
 
 function Get-MachineDisk { @(Get-VMHardDiskDrive -VMName $MachineName | ForEach-Object { $_.Path })[0] }
 
-# Nothing when there is none. A checkpoint renames the disk to harness_<id>.avhdx.
+# Nothing when there is none. A checkpoint renames the disk to harness_<id>.avhdx. The name of the disk proves little: Hyper-V
+# itself calls the first one of a machine named Harness that. Ours has our note, or, until it gets it, the key made for it here.
 function Get-Machine {
     if (-not (Get-Command Get-VM -ErrorAction SilentlyContinue)) { return }
     $machine = Get-VM -Name $MachineName -ErrorAction SilentlyContinue
-    if ($machine -and "$(Get-MachineDisk)" -notmatch '[\\/]harness(_[^\\/]*)?\.a?vhdx$') {
+    if ($machine -and ("$(Get-MachineDisk)" -notmatch '[\\/]harness(_[^\\/]*)?\.a?vhdx$' -or ($machine.Notes -ne $MadeByUs -and -not (Test-Path $SshConfig)))) {
         throw "There is already a virtual machine called $MachineName that this script did not make. Rename it in Hyper-V Manager, then run this again."
     }
     $machine
@@ -628,7 +633,8 @@ function Install-Command {
     $script = Join-Path $Root 'harness.ps1'
     if ($PSCommandPath -ne $script) { Copy-Item -LiteralPath $PSCommandPath -Destination $script -Force }
     [IO.File]::WriteAllText((Join-Path $bin 'harness.cmd'),
-        "@powershell.exe -NoProfile -ExecutionPolicy Bypass -File ""%~dp0..\harness.ps1"" %* & exit /b`r`n")
+        # By its full path: a bare name would first be looked for in the folder the Administrator happens to be in.
+        "@""%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"" -NoProfile -ExecutionPolicy Bypass -File ""%~dp0..\harness.ps1"" %* & exit /b`r`n")
     Edit-MachinePath
 }
 
@@ -662,6 +668,12 @@ Use a terminal opened as administrator (right-click Start > Terminal (Admin)).
 '@
 }
 
+# An install takes longer than Windows waits before it sleeps when nobody touches the computer. Ends with this script.
+function Block-Sleep {
+    $kernel = Add-Type -Name Power -Namespace Harness -PassThru -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint state);'
+    [void]$kernel::SetThreadExecutionState([uint32]2147483649) # ES_CONTINUOUS and ES_SYSTEM_REQUIRED
+}
+
 function Invoke-Install($Option) {
     if ($Option.Name -and $Option.Name -cnotmatch '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$') {
         throw 'A name has lower-case letters, digits and hyphens, for example: -Name harness'
@@ -683,6 +695,10 @@ function Invoke-Install($Option) {
             throw 'Nothing was changed. After fixing this, run the same command again.'
         }
         Show-Good ('Windows 11, {0:0} GB of memory, {1:0} GB free on {2}' -f $fact.MemoryGB, $fact.FreeGB, $fact.Drive)
+        $disk = Join-Path $folder 'harness.vhdx'
+        if ((Test-Path $disk) -and -not (Test-Path $SshConfig)) {
+            throw "$disk is there already, but not the key that opens what is on it. Move it away, or delete it if you do not need it, then run the same command again."
+        }
         if ($fact.HyperV -ne 'Enabled') { Enable-HyperV; return }
         $lan = Get-LanAdapter $Option.NetworkAdapter
         if (-not $name) { $name = 'harness' }
@@ -704,10 +720,11 @@ function Invoke-Install($Option) {
         if ($Option.DiskGB -gt $fact.FreeGB) { Show-Warning ('Drive {0} has {1:0} GB free, less than the disk may grow to. Keep an eye on it.' -f $fact.Drive, $fact.FreeGB) }
         if (-not (Read-Choice 'Go on?')) { throw 'Nothing was changed.' }
 
+        Block-Sleep
         Install-Command
         Protect-Folder $Vm
         Protect-Folder $folder
-        $disk = Join-Path $folder 'harness.vhdx'
+        [IO.File]::WriteAllText($DiskPlace, $folder)
         if (-not (Test-Path $disk)) {
             Add-SetupDisc $name $admin
             Add-MachineDisk $folder $Option.DiskGB
@@ -722,6 +739,7 @@ function Invoke-Install($Option) {
         Initialize-Machine ($memory * 1GB) ([Math]::Min(8, $fact.Processors))
     }
     else {
+        Block-Sleep
         Install-Command
         if ($machine.State -eq 'Off') {
             # Without our note, the install was interrupted before the machine got its settings.
@@ -880,9 +898,8 @@ function Resume-Server {
 
 function Invoke-Uninstall {
     $machine = Get-Machine
-    $folder = $Vm
+    $folder = if ($machine) { Split-Path -Parent (Get-MachineDisk) } elseif (Test-Path $DiskPlace) { [IO.File]::ReadAllText($DiskPlace) } else { $Vm }
     if ($machine) {
-        $folder = Split-Path -Parent (Get-MachineDisk)
         $confirmed = $false
         try {
             try { Save-LastBackup }
