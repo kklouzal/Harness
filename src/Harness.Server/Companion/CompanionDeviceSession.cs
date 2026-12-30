@@ -179,7 +179,7 @@ internal sealed class CompanionDeviceSession
     private void SendNotification(UserNotification notification) =>
         TryQueueControl(CompanionFrames.Encode("notification", new CompanionNotificationFrame(
             notification.Id, notification.Kind, notification.ConversationId.ToString("D"),
-            CompanionFrames.ShownText(notification.ConversationTitle), CompanionFrames.ShownText(notification.AgentName),            notification.Heartbeat ? true : null, notification.DeviceConfirmationId is null ? null : true)));
+            CompanionFrames.ShownText(notification.ConversationTitle), CompanionFrames.ShownText(notification.AgentName), notification.Heartbeat ? true : null, notification.DeviceConfirmationId is null ? null : true)));
 
     // Once after the welcome: at most one summary of what happened while the companion was away, and a single event as itself.
     private async Task SendMissedNotificationsAsync(CancellationToken token)
