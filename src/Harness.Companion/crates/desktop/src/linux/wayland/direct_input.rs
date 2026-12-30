@@ -135,6 +135,6 @@ impl ClipboardAccess for DirectClipboard<'_> {
     }
 
     fn restore(&self, text: Option<Vec<u8>>) -> Result<Result<(), String>, DesktopError> {
-        self.0.with_direct_control(|control| if control.holds_clipboard() { control.set_selection(text, None).map(Ok) } else { Ok(Err(clipboard::TAKEN.to_owned())) })
+        self.0.restore_direct_clipboard(text)
     }
 }
