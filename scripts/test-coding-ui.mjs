@@ -1919,8 +1919,10 @@ try {
       await dialog.getByRole('radio', { name: 'Replace it' }).check()
       assert.equal(await dialog.locator('input[type="password"]').inputValue(), '')
       await dialog.getByRole('radio', { name: 'Keep the saved token' }).check()
+      // "Token saved" is there before the save as well: only the answer tells that it was sent.
+      const saved = page.waitForResponse(response => response.request().method() === 'PUT' && response.url().endsWith(`/api/projects/${p1}/upstream`))
       await dialog.getByRole('button', { name: 'Save GitHub settings' }).click()
-      await page.waitForFunction(() => true)
+      await saved
       await dialog.getByText(/Token saved/).waitFor()
       const upstream = state.bodies.find(item => item.method === 'PUT' && item.path === `/api/projects/${p1}/upstream`).body
       assert.equal('token' in upstream, false)
