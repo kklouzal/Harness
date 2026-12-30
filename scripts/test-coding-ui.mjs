@@ -2987,6 +2987,7 @@ try {
   for (const theme of ['dark', 'light']) for (const [size, viewport] of [['desktop', { width: 1440, height: 900 }], ['tablet', { width: 820, height: 1100 }],
     ['phone', { width: 390, height: 844 }], ['narrow', { width: 320, height: 640 }]]) sections.add(async () => {
     const { context, page, state, emitState, shot, overflow } = await open({ viewport, theme, setup: s => {
+      s.agents[1].name = 'A patient reviewer of parsers and very old configuration files'
       s.projects = s.projects.map((item, index) => ({ ...item, conversationCount: index === 0 ? 3 : 0, lastActivityAt: stamp(40 - index) }))
       for (const [index, name] of ['Home automation', 'Recipe site', 'Budget sheets', 'Photo archive', 'Old experiments'].entries())
         s.projects.push(project(uuid(1500 + index), name, { conversationCount: index + 1, lastActivityAt: stamp(30 - index) }))
@@ -3012,6 +3013,9 @@ try {
       await rail.locator('.coding-row').first().waitFor()
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
       await shot(`list-project-${size}-${theme}`)
+      const row = await rail.locator('.coding-row', { hasText: 'Explore the parser' }).locator('.coding-row-branch').evaluate(line => [...line.children].map(part =>
+        ({ width: part.getBoundingClientRect().width, end: part.getBoundingClientRect().right <= line.getBoundingClientRect().right + 1, cut: getComputedStyle(part).textOverflow })))
+      assert.ok(row.length === 2 && row.every(part => part.width > 40 && part.end && part.cut === 'ellipsis'), `branch and agent both show: ${JSON.stringify(row)}`)
     })
     await check(`one list ${size} ${theme}: a coding conversation shows its controls`, async () => {
       await rail.locator('.coding-row', { hasText: 'Add the coding UI' }).click()

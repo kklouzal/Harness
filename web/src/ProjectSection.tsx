@@ -215,7 +215,7 @@ function CodingConversationRow({ conversation, agentName, base, selected, live, 
   return (
     <button aria-current={selected ? 'true' : undefined} className={`${workspaceClasses.row} coding-row`} onClick={open} type="button">
       <strong>{conversation.title ?? 'Untitled conversation'}</strong>
-      <small className="coding-row-branch"><code>{conversation.branchName}</code>{agentName && <> · {agentName}</>}</small>
+      <small className="coding-row-branch"><code>{conversation.branchName}</code>{agentName && <span>· {agentName}</span>}</small>
       <span className="coding-row-badges">
         <span className={`tone-badge tone-${status.tone}`}>{status.label}</span>
         {needsInput && <span className="tone-badge tone-warning" title="The agent asked a question and waits for your answer">Needs input</span>}
