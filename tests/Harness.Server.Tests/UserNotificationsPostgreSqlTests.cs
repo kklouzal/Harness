@@ -306,6 +306,104 @@ public sealed class UserNotificationsPostgreSqlTests
         }
     }
 
+    // The worker tells the owner's companion, with the title and the agent, and nobody else's; what it missed is the last
+    // day's events after its last one, and a question only while it still waits.
+    [PostgreSqlFact]
+    public async Task ACompanionHearsOfItsOwnersTurnsAndOfWhatItMissed()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(connectionString, $"companion-notify-{Guid.NewGuid():N}", "Companion Notify User");
+        var owner = await TestDatabase.InitializeAsync(configuration);
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"companion-other-{Guid.NewGuid():N}", "Companion Other User"));
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync(token);
+            async Task<long> EventAsync(string kind, string age, bool published, Guid? question = null)
+            {
+                await using var insert = new NpgsqlCommand($"""
+                    WITH run AS (INSERT INTO runs (id, owner_user_id, conversation_id, status) VALUES (gen_random_uuid(), @owner, @conversation, 'succeeded') RETURNING id)
+                    INSERT INTO user_notification_events (owner_user_id, conversation_id, run_id, question_execution_id, kind, created_at, published_at)
+                    SELECT @owner, @conversation, run.id, @question, @kind, clock_timestamp() - @age::interval, CASE WHEN @published THEN clock_timestamp() END FROM run RETURNING id;
+                    """, connection);
+                insert.Parameters.AddWithValue("owner", owner.Id);
+                insert.Parameters.AddWithValue("conversation", conversation.Id);
+                insert.Parameters.Add(new("question", NpgsqlTypes.NpgsqlDbType.Uuid) { Value = (object?)question ?? DBNull.Value });
+                insert.Parameters.AddWithValue("kind", kind);
+                insert.Parameters.AddWithValue("age", age);
+                insert.Parameters.AddWithValue("published", published);
+                return (long)(await insert.ExecuteScalarAsync(token))!;
+            }
+
+            var readiness = new DatabaseInitializationReadiness();
+            readiness.MarkReady();
+            using var broadcaster = new UserNotificationBroadcaster();
+            await using var mine = new CompanionDeviceRouterTests.FakeDevice();
+            await using var theirs = new CompanionDeviceRouterTests.FakeDevice();
+            var persistence = factory.Services.GetRequiredService<ICompanionRouterPersistence>();
+            var companions = new CompanionDeviceRouter(new AnyDevice(persistence), TimeProvider.System, NullLogger<CompanionDeviceRouter>.Instance);
+            foreach (var (device, account) in new[] { (mine, owner.Id), (theirs, other.Id) })
+            {
+                _ = companions.RunConnectionAsync(device.Server, CompanionDeviceRouterTests.Authenticated(Guid.NewGuid(), owner: account), CancellationToken.None);
+                await device.SendAsync("hello", CompanionDeviceRouterTests.FakeDevice.Hello(1, 1, "dev-01") with { Capabilities = [CompanionProtocol.NotificationsCapability] });
+                using var missed = await device.ReceiveAsync("missed_notifications");
+                Assert.Equal(0, missed.RootElement.GetProperty("turn_completed").GetInt32());
+            }
+            var id = await EventAsync("turn_completed", "0 seconds", published: false);
+            using (var worker = new UserNotificationWorker(configuration, readiness, broadcaster, WebPushSettings.FromConfiguration(configuration),
+                NullLogger<UserNotificationWorker>.Instance, companions: companions))
+            {
+                await worker.StartAsync(token);
+                using var shown = await mine.ReceiveAsync("notification");
+                Assert.Equal(id, shown.RootElement.GetProperty("event_id").GetInt64());
+                Assert.Equal(conversation.Id.ToString("D"), shown.RootElement.GetProperty("conversation_id").GetString());
+                Assert.Equal(conversation.Title, shown.RootElement.GetProperty("conversation_title").GetString());
+                await worker.StopAsync(token);
+            }
+            Assert.DoesNotContain("notification", await theirs.DrainAsync());
+
+            // A new companion starts from now, one that was away hears what is still worth telling.
+            var none = await persistence.ReadMissedNotificationsAsync(owner.Id, null, token);
+            Assert.Equal(id, none.LastEventId);
+            Assert.Empty(none.Events);
+            await EventAsync("turn_completed", "25 hours", published: true);
+            var failed = await EventAsync("turn_failed", "2 hours", published: true);
+            await EventAsync("needs_input", "1 hour", published: true, question: Guid.NewGuid());
+            var waiting = await InsertPendingQuestionAsync(connectionString, owner.Id, conversation);
+            var asked = await EventAsync("needs_input", "1 hour", published: true, question: waiting);
+            await EventAsync("turn_completed", "0 seconds", published: false);
+            var away = await persistence.ReadMissedNotificationsAsync(owner.Id, id, token);
+            Assert.Equal(asked, away.LastEventId);
+            Assert.Equal([asked, failed], away.Events.Select(item => item.Id));
+            Assert.Equal(waiting, away.Events[0].QuestionExecutionId);
+            Assert.Empty((await persistence.ReadMissedNotificationsAsync(other.Id, 0, token)).Events);
+            Assert.Null(await persistence.ReadNotificationAsync(other.Id, failed, token));
+            Assert.Equal("turn_failed", (await persistence.ReadNotificationAsync(owner.Id, failed, token))!.Kind);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id);
+        }
+    }
+
+    // The real reads behind connections of devices that are not in the database.
+    private sealed class AnyDevice(ICompanionRouterPersistence inner) : ICompanionRouterPersistence
+    {
+        public Task<CompanionWelcomeContext> GetWelcomeContextAsync(string os, string architecture, string version, CancellationToken cancellationToken) =>
+            inner.GetWelcomeContextAsync(os, architecture, version, cancellationToken);
+        public Task<bool> ApplyHelloAsync(Guid ownerUserId, Guid deviceId, DeviceHelloUpdate update, DateTimeOffset now, CancellationToken cancellationToken) => Task.FromResult(true);
+        public Task ApplyDeviceStateAsync(Guid ownerUserId, Guid deviceId, DeviceStateUpdate update, DateTimeOffset now, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task TouchLastSeenAsync(Guid ownerUserId, Guid deviceId, DateTimeOffset now, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task<MissedNotifications> ReadMissedNotificationsAsync(Guid ownerUserId, long? lastEventId, CancellationToken cancellationToken) =>
+            inner.ReadMissedNotificationsAsync(ownerUserId, lastEventId, cancellationToken);
+        public Task<UserNotification?> ReadNotificationAsync(Guid ownerUserId, long eventId, CancellationToken cancellationToken) =>
+            inner.ReadNotificationAsync(ownerUserId, eventId, cancellationToken);
+    }
+
     [PostgreSqlFact]
     public async Task NotificationStateAndDismissalAreOwnerScoped()
     {

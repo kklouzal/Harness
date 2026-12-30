@@ -592,6 +592,7 @@ where
         trust_generation: 1,
         trust_phase: "stable".into(),
         update: None,
+        harness_url: None,
     };
     if sink.send(Message::text(serde_json::to_string(&Frame::Welcome(welcome)).unwrap())).await.is_err() {
         return;

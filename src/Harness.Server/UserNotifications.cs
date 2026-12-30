@@ -87,6 +87,88 @@ internal sealed record UserNotification(
     };
 }
 
+/// <summary>What a companion missed while it was not connected: the newest published event, and each event it has not had, newest first.</summary>
+internal sealed record MissedNotifications(long LastEventId, IReadOnlyList<MissedNotification> Events);
+
+internal sealed record MissedNotification(long Id, string Kind, Guid? QuestionExecutionId);
+
+internal static class UserNotificationReader
+{
+    /// <summary>A question or device confirmation that still waits for the person: nothing else about it is worth telling later.</summary>
+    internal const string StillWaitingSql = """
+        (event.device_confirmation_id IS NULL AND EXISTS (
+            SELECT 1 FROM pending_user_questions question
+            WHERE question.conversation_id=event.conversation_id
+              AND question.owner_user_id=event.owner_user_id
+              AND question.tool_execution_id=event.question_execution_id)
+         OR EXISTS (
+            SELECT 1 FROM device_action_confirmations confirmation
+            WHERE confirmation.id=event.device_confirmation_id
+              AND confirmation.owner_user_id=event.owner_user_id
+              AND confirmation.status='pending' AND confirmation.expires_at > clock_timestamp()))
+        """;
+
+    internal static async Task<IReadOnlyList<UserNotification>> ReadAsync(
+        string connectionString, Guid ownerUserId, long[] ids, CancellationToken cancellationToken)
+    {
+        var sql = $"""
+            SELECT event.id, event.owner_user_id, event.kind, event.conversation_id,
+                   conversation.agent_id, event.run_id,
+                   event.question_execution_id, conversation.title, agent.name,
+                   event.created_at, event.device_confirmation_id, {AgentHeartbeat.ConversationSql("event.conversation_id")}
+            FROM user_notification_events event
+            JOIN conversations conversation ON conversation.id=event.conversation_id
+              AND conversation.owner_user_id=event.owner_user_id
+            JOIN agents agent ON agent.id=conversation.agent_id
+              AND agent.owner_user_id=conversation.owner_user_id
+            WHERE event.owner_user_id=@owner AND event.id=ANY(@ids)
+            ORDER BY event.created_at, event.id;
+            """;
+        var notifications = new List<UserNotification>(ids.Length);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        command.Parameters.AddWithValue("ids", ids);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+            notifications.Add(new(reader.GetInt64(0), reader.GetGuid(1), reader.GetString(2), reader.GetGuid(3),
+                reader.GetGuid(4), reader.IsDBNull(5) ? null : reader.GetGuid(5),
+                reader.IsDBNull(6) ? null : reader.GetGuid(6), reader.GetString(7),
+                reader.GetString(8), reader.GetDateTime(9), reader.IsDBNull(10) ? null : reader.GetGuid(10), reader.GetBoolean(11)));
+        return notifications;
+    }
+
+    /// <summary>
+    /// The last day's events after <paramref name="lastEventId"/>. A null is a companion that has had none yet: it starts
+    /// from now, so nothing counts as missed.
+    /// </summary>
+    internal static async Task<MissedNotifications> ReadMissedAsync(
+        string connectionString, Guid ownerUserId, long? lastEventId, CancellationToken cancellationToken)
+    {
+        const string sql = $"""
+            SELECT COALESCE(MAX(id), 0) FROM user_notification_events WHERE owner_user_id=@owner AND published_at IS NOT NULL;
+            SELECT event.id, event.kind, event.question_execution_id
+            FROM user_notification_events event
+            WHERE event.owner_user_id=@owner AND event.id > @last AND event.published_at IS NOT NULL
+              AND event.created_at >= clock_timestamp() - interval '24 hours'
+              AND (event.kind NOT IN ('needs_input', 'needs_input_reminder') OR {StillWaitingSql})
+            ORDER BY event.id DESC;
+            """;
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        command.Parameters.AddWithValue("last", lastEventId ?? long.MaxValue);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        var newest = reader.GetInt64(0);
+        await reader.NextResultAsync(cancellationToken);
+        var events = new List<MissedNotification>();
+        while (await reader.ReadAsync(cancellationToken))
+            events.Add(new(reader.GetInt64(0), reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetGuid(2)));
+        return new(newest, events);
+    }
+}
+
 /// <summary>The <c>channel-chatter</c> event: refetch this conversation's chatter item (docs/api.md).</summary>
 internal sealed record ChannelChatterChange(Guid ConversationId, Guid EventId);
 
@@ -853,7 +935,8 @@ internal sealed class UserNotificationWorker(
     UserNotificationBroadcaster broadcaster,
     WebPushSettings settings,
     ILogger<UserNotificationWorker> logger,
-    HttpMessageHandler? pushHandler = null) : BackgroundService
+    HttpMessageHandler? pushHandler = null,
+    CompanionDeviceRouter? companions = null) : BackgroundService
 {
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("ConnectionStrings:Postgres is required.");
@@ -1024,7 +1107,7 @@ internal sealed class UserNotificationWorker(
             FROM claimed WHERE event.id=claimed.id
             RETURNING event.id;
             """;
-        const string dueDeliveriesSql = """
+        const string dueDeliveriesSql = $"""
             WITH expired AS (
                 UPDATE web_push_deliveries delivery
                 SET abandoned_at=clock_timestamp(), last_error='Notification expired.'
@@ -1056,17 +1139,7 @@ internal sealed class UserNotificationWorker(
                     AND subscription.notify_turn_completed)
                 OR (event.kind IN ('turn_failed', 'turn_cancelled')
                     AND subscription.notify_turn_failed))
-              AND (event.kind NOT IN ('needs_input', 'needs_input_reminder')
-                   OR event.device_confirmation_id IS NULL AND EXISTS (
-                       SELECT 1 FROM pending_user_questions question
-                       WHERE question.conversation_id=event.conversation_id
-                         AND question.owner_user_id=event.owner_user_id
-                         AND question.tool_execution_id=event.question_execution_id)
-                   OR EXISTS (
-                       SELECT 1 FROM device_action_confirmations confirmation
-                       WHERE confirmation.id=event.device_confirmation_id
-                         AND confirmation.owner_user_id=event.owner_user_id
-                         AND confirmation.status='pending' AND confirmation.expires_at > clock_timestamp()))
+              AND (event.kind NOT IN ('needs_input', 'needs_input_reminder') OR {UserNotificationReader.StillWaitingSql})
             ORDER BY delivery.next_attempt_at, delivery.event_id, delivery.subscription_id
             LIMIT 10;
             """;
@@ -1090,44 +1163,16 @@ internal sealed class UserNotificationWorker(
             await ownerDb.CommitAsync(cancellationToken);
         }
         if (published.Count == 0 && deliveries.Count == 0) return;
-        var notifications = (await ReadNotificationsAsync(ownerUserId,
+        var notifications = (await UserNotificationReader.ReadAsync(_connectionString, ownerUserId,
                 [.. published.Union(deliveries.Select(delivery => delivery.EventId))], cancellationToken))
             .ToDictionary(notification => notification.Id);
         foreach (var id in published)
             if (notifications.TryGetValue(id, out var notification))
+            {
                 broadcaster.Publish(ownerUserId, notification);
+                companions?.Notify(notification);
+            }
         await DeliverPushAsync(ownerUserId, deliveries, notifications, cancellationToken);
-    }
-
-    private async Task<IReadOnlyList<UserNotification>> ReadNotificationsAsync(
-        Guid ownerUserId, long[] ids, CancellationToken cancellationToken)
-    {
-        var sql = $"""
-            SELECT event.id, event.owner_user_id, event.kind, event.conversation_id,
-                   conversation.agent_id, event.run_id,
-                   event.question_execution_id, conversation.title, agent.name,
-                   event.created_at, event.device_confirmation_id, {AgentHeartbeat.ConversationSql("event.conversation_id")}
-            FROM user_notification_events event
-            JOIN conversations conversation ON conversation.id=event.conversation_id
-              AND conversation.owner_user_id=event.owner_user_id
-            JOIN agents agent ON agent.id=conversation.agent_id
-              AND agent.owner_user_id=conversation.owner_user_id
-            WHERE event.owner_user_id=@owner AND event.id=ANY(@ids)
-            ORDER BY event.created_at, event.id;
-            """;
-        var notifications = new List<UserNotification>(ids.Length);
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("owner", ownerUserId);
-        command.Parameters.AddWithValue("ids", ids);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        while (await reader.ReadAsync(cancellationToken))
-            notifications.Add(new(reader.GetInt64(0), reader.GetGuid(1), reader.GetString(2), reader.GetGuid(3),
-                reader.GetGuid(4), reader.IsDBNull(5) ? null : reader.GetGuid(5),
-                reader.IsDBNull(6) ? null : reader.GetGuid(6), reader.GetString(7),
-                reader.GetString(8), reader.GetDateTime(9), reader.IsDBNull(10) ? null : reader.GetGuid(10), reader.GetBoolean(11)));
-        return notifications;
     }
 
     private async Task DeliverPushAsync(

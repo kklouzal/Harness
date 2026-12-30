@@ -265,6 +265,8 @@ fn handle_frame(frame: Frame, link: &Arc<SessionLink>, dispatcher: &Arc<Dispatch
             None
         }
         Frame::HeartbeatAck(_) | Frame::Welcome(_) => None,
+        // This companion does not announce the capability, so Harness sends neither.
+        Frame::Notification(_) | Frame::MissedNotifications(_) => None,
         Frame::Call(call) => {
             dispatcher.submit(call, link.clone());
             None

@@ -566,6 +566,7 @@ impl App {
             update: self.update_state.lock().expect("update lock").clone(),
             home: crate::paths::home_dir().map(|p| p.display().to_string()).unwrap_or_default(),
             companion_url: config.companion_url,
+            last_notification_id: None,
         }
     }
 

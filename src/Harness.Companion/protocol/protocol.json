@@ -19,7 +19,8 @@
     "CANCEL_GRACE_SECONDS": 3, "SHUTDOWN_DEADLINE_SECONDS": 5, "JOB_CANCEL_REQUESTED_REASON": "Cancelled.",
     "LEAF_RENEW_BEFORE_DAYS": 30, "UPDATE_CHECK_SECONDS": 21600, "UPDATE_HEALTH_SECONDS": 120, "UPDATE_IDLE_SECONDS": 60, "UPDATE_DRAIN_AFTER_SECONDS": 7200,
     "ACTIVITY_EVENTS": 200, "ACTIVITY_OUTPUT_BYTES": 65536, "ACTIVITY_TEXT_CHARS": 80,
-    "TRUST_DOC_BYTES": 65536, "TRUST_SPOOL_FILES": 256, "TRUST_HELPER_CONTRACT": 1
+    "TRUST_DOC_BYTES": 65536, "TRUST_SPOOL_FILES": 256, "TRUST_HELPER_CONTRACT": 1,
+    "NOTIFICATIONS_CAPABILITY": "notifications", "NOTIFICATION_TEXT_CHARS": 200
   },
   "errors": [
     "protocol_unsupported","identity_conflict","registration_removed","registration_required","request_expired","request_too_large",
@@ -97,8 +98,8 @@
     "ArtifactWriteEndParams": { "transfer_id": "string" }
   },
   "frames": {
-    "hello": { "protocol_min": "int", "protocol_max": "int", "hostname": "string", "os": "string", "os_version": "string", "arch": "string", "version": "string", "capabilities": "string[]", "desktop": "DesktopReadiness", "shells": "Shell[]", "credential_serial": "string", "trust": "TrustState", "server_cert": "ServerCertSeen", "agent_stopped": "bool", "update": "UpdateState", "home": "string", "companion_url": "string" },
-    "welcome": { "session_id": "string", "protocol": "int", "heartbeat_seconds": "int", "liveness_seconds": "int", "companion_url": "string", "trust_generation": "long", "trust_phase": "string", "update": "UpdateOffer?" },
+    "hello": { "protocol_min": "int", "protocol_max": "int", "hostname": "string", "os": "string", "os_version": "string", "arch": "string", "version": "string", "capabilities": "string[]", "desktop": "DesktopReadiness", "shells": "Shell[]", "credential_serial": "string", "trust": "TrustState", "server_cert": "ServerCertSeen", "agent_stopped": "bool", "update": "UpdateState", "home": "string", "companion_url": "string", "last_notification_id": "long?" },
+    "welcome": { "session_id": "string", "protocol": "int", "heartbeat_seconds": "int", "liveness_seconds": "int", "companion_url": "string", "trust_generation": "long", "trust_phase": "string", "update": "UpdateOffer?", "harness_url": "string?" },
     "refused": { "code": "string", "message": "string", "retryable": "bool" },
     "heartbeat": { "seq": "long" },
     "heartbeat_ack": { "seq": "long" },
@@ -108,7 +109,9 @@
     "job_state": { "job_id": "string", "state": "string", "exit_code": "int?", "signal": "int?", "reason": "string?" },
     "device_state": { "hostname": "string?", "desktop": "DesktopReadiness?", "agent_stopped": "bool?", "update": "UpdateState?", "trust": "TrustState?", "companion_url_ack": "string?", "companion_url_error": "string?", "server_cert": "ServerCertSeen?" },
     "desktop_lost": { "desktop_session_id": "string", "reason": "string" },
-    "artifact_ack": { "transfer_id": "string", "next_offset": "long" }
+    "artifact_ack": { "transfer_id": "string", "next_offset": "long" },
+    "notification": { "event_id": "long", "kind": "string", "conversation_id": "string", "conversation_title": "string", "agent_name": "string", "created_at": "string", "heartbeat": "bool?", "approval": "bool?" },
+    "missed_notifications": { "last_event_id": "long", "needs_input": "int", "turn_completed": "int", "turn_failed": "int" }
   },
   "methods": {
     "desktop.describe": { "params": null, "result": "DescribeResult", "effectful": false },

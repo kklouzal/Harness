@@ -1,5 +1,5 @@
 internal sealed class CompanionRouterPersistence(
-    CompanionInstanceStore instances, CompanionDeviceStore devices, CompanionTrustView trust, CompanionPayloadStore payloads)
+    IConfiguration configuration, CompanionInstanceStore instances, CompanionDeviceStore devices, CompanionTrustView trust, CompanionPayloadStore payloads)
     : ICompanionRouterPersistence
 {
     public async Task<CompanionWelcomeContext> GetWelcomeContextAsync(string os, string architecture, string version, CancellationToken cancellationToken)
@@ -8,6 +8,7 @@ internal sealed class CompanionRouterPersistence(
         var document = trust.Document;
         return new CompanionWelcomeContext(
             instance.CompanionUrl,
+            instance.HarnessUrl,
             document?.Generations.Max(item => item.Generation) ?? instance.TrustGeneration,
             document?.Phase ?? instance.TransitionPhase,
             UpdateOffer(os, architecture, version));
@@ -31,4 +32,12 @@ internal sealed class CompanionRouterPersistence(
 
     public Task TouchLastSeenAsync(Guid ownerUserId, Guid deviceId, DateTimeOffset now, CancellationToken cancellationToken) =>
         devices.TouchLastSeenAsync(ownerUserId, deviceId, now, cancellationToken);
+
+    public Task<MissedNotifications> ReadMissedNotificationsAsync(Guid ownerUserId, long? lastEventId, CancellationToken cancellationToken) =>
+        UserNotificationReader.ReadMissedAsync(ConnectionString, ownerUserId, lastEventId, cancellationToken);
+
+    public async Task<UserNotification?> ReadNotificationAsync(Guid ownerUserId, long eventId, CancellationToken cancellationToken) =>
+        (await UserNotificationReader.ReadAsync(ConnectionString, ownerUserId, [eventId], cancellationToken)).SingleOrDefault();
+
+    private string ConnectionString => ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
 }
