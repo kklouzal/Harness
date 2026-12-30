@@ -333,6 +333,9 @@ pub fn trust_remove(paths: &MachinePaths, store: &mut dyn MachineStore) -> Resul
 
 /// Installs the helper with machine-only write access and registers its schedule (spec 10.3, 11.3).
 pub fn install_helper(paths: &MachinePaths, helper: &[u8]) -> Result<(), String> {
+    // Before anything is written: a helper that could never change this system's roots is not installed.
+    #[cfg(unix)]
+    crate::store::Layout::detect()?;
     let parent = paths.helper.parent().ok_or("helper path has no parent")?;
     std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     // First, in its administrator-only directory: a schedule an earlier setup registered then runs this
@@ -446,6 +449,7 @@ mod platform {
     }
 
     use crate::MachinePaths;
+    use crate::store::Layout;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::process::Command;
@@ -454,12 +458,11 @@ mod platform {
     const TIMER: &str = "/etc/systemd/system/harness-companion-trust.timer";
     const SYSTEMCTL: &str = "/usr/bin/systemctl";
 
-    /// Writable paths are what update-ca-certificates needs on Ubuntu 26.04, plus the ledger and
-    /// browser policy, from an strace run. /var/lib/dpkg
-    /// stays read-only on purpose: the Java hook's `dpkg --triggers-only` could run any package's
-    /// maintainer scripts, which do not belong in this sandbox. That hook then fails harmlessly after
+    /// Writable paths are what the machine's CA tool needs (`Layout`), plus the ledger and browser policy.
+    /// On Ubuntu /var/lib/dpkg stays read-only on purpose: the Java hook's `dpkg --triggers-only` could run any
+    /// package's maintainer scripts, which do not belong in this sandbox. That hook then fails harmlessly after
     /// recording its pending list, which the next package trigger applies.
-    pub fn service_unit(helper: &Path) -> String {
+    pub fn service_unit(helper: &Path, layout: &Layout) -> String {
         format!(
             "[Unit]\n\
              Description=Harness Companion machine trust helper\n\
@@ -492,9 +495,10 @@ mod platform {
              SystemCallArchitectures=native\n\
              CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_CHOWN\n\
              ReadOnlyPaths=/var/spool/harness-companion\n\
-             ReadWritePaths=/var/lib/harness-companion /usr/local/share/ca-certificates /etc/ssl/certs -/etc/ca-certificates -/etc/opt/chrome/policies/managed -/var/lib/ca-certificates-java\n\
+             ReadWritePaths=/var/lib/harness-companion {}\n\
              TimeoutStartSec=120\n",
-            helper.display()
+            helper.display(),
+            layout.writable
         )
     }
 
@@ -529,9 +533,12 @@ mod platform {
     }
 
     pub fn register_schedule(paths: &MachinePaths) -> Result<(), String> {
-        // Policy directory must exist for the sandbox's optional ReadWritePaths to apply.
-        std::fs::create_dir_all("/etc/opt/chrome/policies/managed").map_err(|e| format!("chrome policy directory: {e}"))?;
-        crate::write_atomic(Path::new(SERVICE), service_unit(&paths.helper).as_bytes(), 0o644).map_err(|e| format!("{SERVICE}: {e}"))?;
+        let layout = Layout::detect()?;
+        // A policy directory must exist for the sandbox's optional ReadWritePaths to apply.
+        for dir in layout.policy_dirs {
+            std::fs::create_dir_all(dir).map_err(|e| format!("browser policy directory {dir}: {e}"))?;
+        }
+        crate::write_atomic(Path::new(SERVICE), service_unit(&paths.helper, layout).as_bytes(), 0o644).map_err(|e| format!("{SERVICE}: {e}"))?;
         crate::write_atomic(Path::new(TIMER), TIMER_UNIT.as_bytes(), 0o644).map_err(|e| format!("{TIMER}: {e}"))?;
         systemctl(&["daemon-reload"])?;
         systemctl(&["enable", "--now", "harness-companion-trust.timer"])

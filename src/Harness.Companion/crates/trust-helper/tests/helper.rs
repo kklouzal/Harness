@@ -576,7 +576,7 @@ fn a25_linux_store_preserves_foreign_policy_and_reports_conflicts() {
     std::fs::write(&foreign, r#"{"HomepageLocation":"https://example.org"}"#).unwrap();
     std::fs::write(&conflicting, r#"{"CACertificates":["AAAA"]}"#).unwrap();
     let r1 = root("Root 1");
-    let mut store = SystemStore::at(&dir.join("ca"), &dir.join("bundle.crt"), &policy_dir);
+    let mut store = SystemStore::at(&dir.join("ca"), &dir.join("bundle.crt"), &[&policy_dir]);
     let entry = store.add(&r1.der(), &r1.fingerprint()).unwrap();
     let pem = std::fs::read_to_string(&entry).unwrap();
     assert_eq!(harness_companion_trust::cert::pem_to_der(&pem).unwrap(), r1.der());
@@ -597,6 +597,89 @@ fn a25_linux_store_preserves_foreign_policy_and_reports_conflicts() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// The layout follows from what is on the machine, and a system with neither is refused before anything is written.
+#[cfg(unix)]
+#[test]
+fn the_trust_layout_is_chosen_by_the_tool_that_exists() {
+    use harness_companion_trust::store::{ARCH, DEBIAN, Layout};
+    let dir = tempdir("layout");
+    let put = |path: &str| {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"").unwrap();
+    };
+    assert!(Layout::detect_in(&dir).unwrap_err().contains("update-ca-trust"));
+    // Fedora's tool has this name too, and reads another folder.
+    put("usr/bin/update-ca-trust");
+    assert!(Layout::detect_in(&dir).is_err());
+    std::fs::create_dir_all(dir.join("etc/ca-certificates/trust-source")).unwrap();
+    assert_eq!(Layout::detect_in(&dir).unwrap(), &ARCH);
+    std::fs::create_dir_all(dir.join("usr/local/share")).unwrap();
+    assert_eq!(Layout::detect_in(&dir).unwrap(), &ARCH);
+    put("usr/sbin/update-ca-certificates");
+    assert_eq!(Layout::detect_in(&dir).unwrap(), &DEBIAN);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Arch's bundle names each certificate in a comment, and its two browsers read two policy folders.
+#[cfg(unix)]
+#[test]
+fn a_commented_bundle_is_read_and_every_policy_folder_is_kept() {
+    use harness_companion_trust::store::SystemStore;
+    let dir = tempdir("arch");
+    let (r1, r2) = (root("Root 1"), root("Root 2"));
+    std::fs::write(dir.join("bundle.pem"), format!("# Root 1\n{}\n# Root 2\n{}", r1.pem(), r2.pem())).unwrap();
+    let folders = [dir.join("chrome"), dir.join("chromium")];
+    std::fs::create_dir_all(&folders[1]).unwrap();
+    std::fs::write(folders[1].join("admin.json"), r#"{"CACertificates":["AAAA"]}"#).unwrap();
+    let mut store = SystemStore::at(&dir.join("ca"), &dir.join("bundle.pem"), &[&folders[0], &folders[1]]);
+    assert!(store.contains(&r1.der()).unwrap() && store.contains(&r2.der()).unwrap());
+    assert!(!store.contains(&root("Root 3").der()).unwrap());
+    let (owned, conflicts) = store.commit(&[r1.der()]).unwrap();
+    assert_eq!(owned, folders.each_ref().map(|folder| folder.join("harness-companion.json").display().to_string()));
+    assert_eq!(conflicts, [folders[1].join("admin.json").display().to_string()]);
+    let (owned, _) = store.commit(&[]).unwrap();
+    assert!(owned.is_empty() && folders.iter().all(|folder| !folder.join("harness-companion.json").exists()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// The whole elevated step and its undoing, with this system's own CA tool: `cargo test -p harness-companion-trust-helper
+// --test helper -- --ignored machine_store` as root in a throwaway Ubuntu or Arch container (docs/companion.md).
+#[cfg(unix)]
+#[test]
+#[ignore = "changes this system's trusted roots: run as root in a throwaway container"]
+fn the_machine_store_works_with_this_systems_own_tool() {
+    use harness_companion_trust::store::{Layout, SystemStore};
+    let layout = Layout::detect().unwrap();
+    println!("layout: {layout:?}");
+    let dir = tempdir("machine");
+    let paths = temp_paths(&dir);
+    let (r1, r2) = (root("Harness test root 1"), root("Harness test root 2"));
+    let bundle = || std::fs::read(layout.bundle).unwrap();
+    let before = bundle();
+    let mut store = SystemStore::new();
+    assert!(!store.contains(&r1.der()).unwrap());
+    apply::trust_apply(&paths, &mut store, &apply::TrustApply { instance_id: INSTANCE, roots_der: &[r1.der(), r2.der()], generation: 2 }, now_unix()).unwrap();
+    // A store opened anew, as the next run does, reads what the tool wrote.
+    let mut store = SystemStore::new();
+    assert!(store.contains(&r1.der()).unwrap() && store.contains(&r2.der()).unwrap());
+    // What every other program uses: OpenSSL's default store, which reads the hashed directory or the bundle.
+    let pem = dir.join("root1.pem");
+    std::fs::write(&pem, r1.pem()).unwrap();
+    let verified = std::process::Command::new("openssl").args(["verify", "-CApath", "/etc/ssl/certs"]).arg(&pem).output().unwrap();
+    assert!(verified.status.success(), "{}", String::from_utf8_lossy(&verified.stderr));
+    let ledger = Ledger::load(&paths.ledger).unwrap().unwrap();
+    assert_eq!(ledger.policy_files.len(), layout.policy_dirs.len());
+    assert!(ledger.policy_files.iter().all(|file| Path::new(file).is_file()));
+    let report = apply::trust_remove(&paths, &mut store).unwrap();
+    assert_eq!(report.removed.len(), 2);
+    assert!(!store.contains(&r1.der()).unwrap() && !store.contains(&r2.der()).unwrap());
+    assert_eq!(bundle(), before, "the bundle is as it was before the first install");
+    assert!(ledger.policy_files.iter().all(|file| !Path::new(file).exists()));
+    assert!(std::fs::read_dir("/etc/ssl/certs").unwrap().flatten().all(|entry| entry.path().exists()), "a link to a removed root was left");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // The file name is the Linux mark: removal takes only the file `add` wrote for that certificate, so a
 // ledger entry cannot point it at another root's file.
 #[cfg(unix)]
@@ -606,7 +689,7 @@ fn the_linux_store_removes_only_the_file_it_wrote_for_that_certificate() {
     let dir = tempdir("linuxmark");
     let r1 = root("Root 1");
     let r2 = root("Root 2");
-    let mut store = SystemStore::at(&dir.join("ca"), &dir.join("bundle.crt"), &dir.join("policies"));
+    let mut store = SystemStore::at(&dir.join("ca"), &dir.join("bundle.crt"), &[&dir.join("policies")]);
     store.add(&r1.der(), &r1.fingerprint()).unwrap();
     let other = store.add(&r2.der(), &r2.fingerprint()).unwrap();
     assert!(store.remove(&r1.der(), &other).is_err(), "an entry naming another root's file was accepted");
