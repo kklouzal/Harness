@@ -955,6 +955,47 @@ async fn a77_a_retried_stop_cannot_undo_a_resume() {
     drop(session);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_glow_shows_while_an_agent_uses_the_screen_and_follows_the_persons_switch() {
+    let harness = FakeHarness::start().await;
+    let (bed, fake, app, mut session) = connected(&harness).await;
+    let shown = || fake.0.lock().unwrap().glow.last().cloned().unwrap_or_default();
+    let times = || fake.0.lock().unwrap().glow.len();
+    let act = |owner: &serde_json::Value| serde_json::json!({ "desktop_session_id": owner, "actions": [{ "op": "wait", "duration_ms": 1 }] });
+    let acquired = session.call_ok("desktop.acquire", serde_json::Value::Null, Some("run-1")).await;
+    let owner = &acquired["desktop_session_id"];
+    assert_eq!(times(), 0, "holding the desktop is not using it");
+    session.call_ok("desktop.capture", serde_json::json!({ "desktop_session_id": owner }), Some("run-1")).await;
+    assert_eq!(shown(), ["0"]);
+    // Another use shows it again, so it comes in front of what the last one opened.
+    let before = times();
+    session.call_ok("desktop.perform", act(owner), Some("run-1")).await;
+    assert!(times() > before && shown() == ["0"]);
+
+    app.set_glow(false);
+    assert_eq!(shown(), [""; 0], "off at once");
+    session.call_ok("desktop.perform", act(owner), Some("run-1")).await;
+    assert_eq!(shown(), [""; 0]);
+    assert!(app.settings_snapshot().glow_off && app.tray_detail().glow_off);
+    assert!(std::fs::read_to_string(bed.paths.config()).unwrap().contains("\"glow_off\": true"));
+    app.set_glow(true);
+    assert_eq!(shown(), ["0"], "on at once, while the agent is at it");
+    session.call_ok("desktop.release", serde_json::json!({ "desktop_session_id": owner }), Some("run-1")).await;
+    assert_eq!(shown(), [""; 0], "the agent is done");
+
+    // An action with no screenshot before it, a recording, and Stop Agent.
+    let acquired = session.call_ok("desktop.acquire", serde_json::Value::Null, Some("run-2")).await;
+    session.call_ok("desktop.perform", act(&acquired["desktop_session_id"]), Some("run-2")).await;
+    assert_eq!(shown(), ["0"]);
+    session.call_ok("desktop.release", serde_json::json!({ "desktop_session_id": acquired["desktop_session_id"] }), Some("run-2")).await;
+    let acquired = session.call_ok("desktop.acquire", serde_json::Value::Null, Some("run-3")).await;
+    session.call_ok("recording.start", serde_json::json!({ "desktop_session_id": acquired["desktop_session_id"], "seconds": 30, "fps": 5, "byte_cap": 1_048_576 }), Some("run-3")).await;
+    wait_for("the glow of a recording", || shown() == ["0"]).await;
+    app.stop_agent();
+    wait_for("the glow to end with Stop Agent", || shown().is_empty()).await;
+    app.begin_exit();
+}
+
 /// Only the person's switch turns direct control on, it is kept over a restart, and turning it off never waits for the disk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_control_starts_off_and_follows_the_persons_switch() {
@@ -1041,8 +1082,9 @@ async fn a77_stop_agent_ends_work_refuses_new_work_survives_restart_and_only_res
     assert_eq!(session.call_err("file.stat", serde_json::json!({ "path": "/" }), None).await.error.unwrap().code, codes::DEVICE_STOPPED_BY_USER);
     let finished = job_finished(&mut session, &job).await;
     assert_eq!(finished["state"], "cancelled");
+    // On a thread of its own, so not always before the job.
+    wait_for("held input released", || fake.0.lock().unwrap().events.contains(&InputEvent::Key("SHIFT".into(), false))).await;
     assert!(started.elapsed() < Duration::from_secs(5));
-    assert!(fake.0.lock().unwrap().events.contains(&InputEvent::Key("SHIFT".into(), false)), "held input released");
     assert_eq!(app.tray_state(), harness_companion_ui::TrayState::Stopped);
     assert!(app.connection() == Connection::Connected, "stays connected");
 

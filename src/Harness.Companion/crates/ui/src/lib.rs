@@ -56,6 +56,8 @@ pub struct SettingsSnapshot {
     pub desktop_permission_required: bool,
     /// Whether direct control is on, or `None` on a desktop that does not need it.
     pub direct_control: Option<bool>,
+    /// A person switched off the glow at the edges of a screen an agent uses.
+    pub glow_off: bool,
 }
 
 /// What the tray shows beside its state. Read on every tick, with or without a window, so it is cheap.
@@ -64,6 +66,8 @@ pub struct TrayDetail {
     pub agent_stopped: bool,
     /// Agents can use the mouse and keyboard because a person switched direct control on.
     pub direct_control: bool,
+    /// As in `SettingsSnapshot`.
+    pub glow_off: bool,
     /// Why a disconnected companion is disconnected.
     pub reason: String,
 }
@@ -93,6 +97,8 @@ pub trait UiHost: Send + Sync {
     fn request_desktop_permission(&self);
     /// A person switched direct control. Nothing else may turn it on.
     fn set_direct_control(&self, on: bool);
+    /// A person switched the glow at the edges of a screen an agent uses.
+    fn set_glow(&self, on: bool);
 }
 
 #[derive(Debug, thiserror::Error)]

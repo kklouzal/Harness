@@ -15,6 +15,7 @@ Then, in a normal unelevated session:
     desktop_selftest.exe pointer-sweep
     desktop_selftest.exe capture-compare 12 %TEMP%
     desktop_selftest.exe record out.mp4 10 15
+    desktop_selftest.exe glow 20
 
 `windows-input` opens its own window, moves it to every display, and checks: capture size on each; Desktop
 Duplication against GDI on each, which catches a wrong rotation; that a click lands on the exact pixel on each,
@@ -31,6 +32,8 @@ To check by hand, because no program can arrange them:
 3. A monitor set to portrait: rerun `windows-input`.
 4. A Remote Desktop session: capture should fall back to GDI, and `windows-input` still pass.
 5. `ffprobe out.mp4`: one H.264 stream with a duration.
+6. The glow, see below, on a real graphics card: several monitors, mixed scales, a monitor left of the main one, a game in
+   exclusive full screen, and HDR.
 
 ### Results in a VM, to compare with
 
@@ -124,6 +127,40 @@ without), so the companion does not do that. The permission window crashed the s
 lock, so the companion closes it at the lock and asks again after it.
 
 Not tried on Arch: a real graphics card, several screens, a rotated screen.
+
+## The glow
+
+    desktop_selftest glow 20
+
+It lights each display in turn for 20 seconds, then prints the color of one pixel at its left edge as a capture has it,
+without and with the glow. On Wayland it asks for the screen first. While it shows:
+
+1. The light is even along all four edges, on that display only, also over a full-screen window. It fades in and out.
+2. Clicks on the outermost pixels reach what is under them. Screen corners react. The window in front keeps the focus.
+3. It is in no window list. Ending the program by force takes it away at once.
+4. The two colors are the same on Windows and on Plasma 6.6 or later. Elsewhere the second is tinted.
+5. With animations switched off in the desktop's settings it comes and goes without a fade.
+
+Run on 2026-12-30 in KVM virtual machines: Arch Linux with the packages above on one 1920x1080 output, seen on the machine's own
+display, and the Windows 11 of the results above.
+
+| Check | Plasma | GNOME, by XWayland | Hyprland | Sway | Windows 11 |
+| --- | --- | --- | --- | --- | --- |
+| Even on all edges | Passed | Passed | Passed | Passed | Passed |
+| Over panels, and over a window that fills the screen | Passed | Passed | Passed | Passed | Passed |
+| Clicks on the outermost pixels reach the window | Passed | Passed | Passed | Passed | Passed |
+| Focus stays | Passed | Passed | Passed | Passed | Passed |
+| The hot corner | Opens the overview | Opens the activities, and the glow is hidden there | None | None | None |
+| In a capture | Not there | Tinted | Tinted | Tinted | Not there |
+| Animations off | No fade | No fade | Not tried | Not tried | No fade |
+| Another scale | 150% | 150% | 150% | 150%, and 125% on a second screen | 150% |
+| Two screens, one shared | Not tried | Not tried | Not tried | Only that one glows | Not tried |
+| The screen rotates, or one comes or goes, meanwhile | Not tried | Not tried | Not tried | Followed | Rotation followed |
+| Program killed | Gone | Gone | Gone | Gone | Gone |
+
+`windows-input` passed at 150% while the glow of a second `desktop_selftest` was on. On X11, `tests/x11_xvfb.rs` checks the
+glow on Xvfb, with and without a compositing manager. While it stood still on Sway, its process used no measurable processor
+time in 5 seconds. Not tried anywhere: a real graphics card, HDR, and a game in exclusive full screen.
 
 ## PipeWire without a session manager
 

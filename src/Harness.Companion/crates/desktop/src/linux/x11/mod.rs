@@ -1,15 +1,17 @@
 //! X11: RandR layout, XShm capture with `GetImage` fallback, XTEST input. Verified on Xvfb and on
 //! `xorgxrdp`. X11 coordinates have no negative origin, and the root window holds every monitor as
 //! displayed, so rotation needs no pixel work here; it is only reported.
-mod capture;
+pub(crate) mod capture;
 mod clipboard;
 mod input;
 
 use super::lock::LockWatch;
+use crate::glow::{self, Glow, Place};
 use crate::recording::{self, FrameSource};
 use crate::{CaptureRegion, DesktopBackend, DesktopError, Input, Layout, RawFrame, Readiness, RecordingRequest, RecordingSession, ScrollUnit};
 use harness_companion_protocol::errors;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 const BACKEND: &str = "x11";
 /// Measured against real clients; see `crates/desktop/INPUT-RATES.md`.
@@ -21,6 +23,7 @@ pub(crate) fn unavailable(reason: impl std::fmt::Display) -> DesktopError {
 
 pub struct X11Backend {
     shared: Arc<Shared>,
+    glow: Glow,
 }
 
 pub(crate) struct Shared {
@@ -52,6 +55,7 @@ impl X11Backend {
                 lock,
                 clipboard: Mutex::new(None),
             }),
+            glow: Glow::default(),
         })
     }
 
@@ -129,5 +133,18 @@ impl DesktopBackend for X11Backend {
 
     fn start_recording(&self, request: RecordingRequest) -> Result<Box<dyn RecordingSession>, DesktopError> {
         recording::start(self.shared.clone(), request)
+    }
+
+    fn show_glow(&self, displays: &[String]) {
+        let display = self.shared.display.clone();
+        self.glow.show(displays.iter().map(|id| Place { name: Some(id.clone()), area: None }).collect(), move || glow::x11::open(&display));
+    }
+
+    fn wait_for_glow_to_go(&self, longest: Duration) {
+        self.glow.wait_gone(longest);
+    }
+
+    fn glow_problem(&self) -> Option<String> {
+        self.glow.problem()
     }
 }

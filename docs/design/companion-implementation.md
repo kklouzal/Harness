@@ -183,7 +183,7 @@ If installation is temporarily offline, finish local installation when possible 
 
 ### 3.3 Companion UI
 
-**Tray menu:** **Activity**, **Settings**, **Stop Agent** (or **Resume Agent**), and **Exit**. While direct control is on, **Turn Off Direct Control** stands beside **Stop Agent**.
+**Tray menu:** **Activity**, **Settings**, **Stop Agent** (or **Resume Agent**), **Turn Off Screen Glow** (or **Turn On Screen Glow**), and **Exit**. While direct control is on, **Turn Off Direct Control** stands beside **Stop Agent**.
 
 **Tray icon** shows at a glance what the agent is doing, with the same text in its tooltip:
 
@@ -194,6 +194,8 @@ If installation is temporarily offline, finish local installation when possible 
 | Controlling | An agent owns the desktop, or a recording is running. Distinct from Working, because it means the screen is in use, and input where the desktop takes it. |
 | Stopped | The user chose Stop Agent |
 | Disconnected | Not connected, with the reason in the tooltip |
+
+**The glow** lights the edges of each screen an agent uses, for 30 seconds after its last use there. [The guide](../companion.md#the-glow-on-a-screen-in-use) says when it comes and goes and what screenshots show of it. The desktop lease does not decide this: Harness keeps the lease alive for the whole run, also while the agent does other work.
 
 **Stop Agent** is for a person who wants this to stop now. It immediately stops agent work, using the same cancellation as Exit steps 2–4 in section 12.4: queued input, batches, recording and owned jobs, with held input released and desktop ownership ended. The companion stays connected and running, reports the state to Harness, and refuses all new work until the user chooses **Resume Agent**. The state persists across restarts, so a restart cannot quietly hand control back. Models receive `device_stopped_by_user` (section 17.4), so they find out and can tell the user. The Devices page and Node dropdown show it. Only the local user can resume; Harness has no command for it.
 
@@ -215,11 +217,12 @@ It has no controls beyond closing and scrolling, because Stop Agent is the only 
 - Certificate expiry, pending trust maintenance and any root transition.
 - Registration-file import.
 - Start-at-sign-in preference.
+- The switch for the glow.
 - Desktop permission/readiness state, with relevant OS-settings actions.
 - **Direct control**, only on a Wayland desktop that asks nobody before a program uses the mouse and keyboard (section 11.3): one switch with a plain explanation, off until a person at the device turns it on.
 - Companion version, update state, and a diagnostics copy/export action that excludes secrets.
 
-Launching the application again opens the running instance's Settings. On a desktop without a tray host, or whose bar shows icons but no menus (Sway's), normal launch must expose all four actions and the status in a window; the process must not become invisible and uncontrollable.
+Launching the application again opens the running instance's Settings. On a desktop without a tray host, or whose bar shows icons but no menus (Sway's), normal launch must expose all of the menu's actions and the status in a window; the process must not become invisible and uncontrollable.
 
 ## 4. Identity and persistent records
 

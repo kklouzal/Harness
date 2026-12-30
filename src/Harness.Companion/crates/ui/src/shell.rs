@@ -38,7 +38,7 @@ pub(crate) fn tooltip_text(state: TrayState, detail: &TrayDetail) -> String {
 fn tray_view(host: &dyn UiHost) -> TrayView {
     let detail = host.tray_detail();
     let state = host.tray_state();
-    TrayView { state, tooltip: tooltip_text(state, &detail), agent_stopped: detail.agent_stopped, direct_control: detail.direct_control }
+    TrayView { state, tooltip: tooltip_text(state, &detail), agent_stopped: detail.agent_stopped, direct_control: detail.direct_control, glow_off: detail.glow_off }
 }
 
 /// Which windows a person has open. `fallback` is the always-visible one for a desktop with no tray.
@@ -112,6 +112,8 @@ impl Shell {
             TrayCommand::StopAgent => self.host.stop_agent(),
             TrayCommand::ResumeAgent => self.host.resume_agent(),
             TrayCommand::DirectControlOff => self.host.set_direct_control(false),
+            TrayCommand::GlowOff => self.host.set_glow(false),
+            TrayCommand::GlowOn => self.host.set_glow(true),
             TrayCommand::Exit => self.host.exit(),
         }
     }
