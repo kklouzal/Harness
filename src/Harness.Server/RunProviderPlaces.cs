@@ -280,6 +280,23 @@ internal sealed class RunProviderPlaces : IProviderOutageListener
         if (changed) _wakeSignal.Signal();
     }
 
+    // The slots of a llama.cpp server, which each of its requests asks for anyway; null when it does not say.
+    private async Task<int?> SlotsAsync(ProviderConfig provider, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var deadline = new CancellationTokenSource(ReadingTimeout, _clock);
+            using var reading = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
+            return await _llamaCppSlots.GetTotalSlotsAsync(provider, reading.Token);
+        }
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            if (_logger.IsEnabled(LogLevel.Debug))
+                _logger.LogDebug(exception, "Provider {Provider} did not report how many requests it serves at once", provider.Name);
+            return null;
+        }
+    }
+
     private TimeSpan BlockedLocked(Server server)
     {
         var left = server.BlockedUntil - _clock.GetUtcNow();
@@ -403,7 +420,8 @@ internal sealed class RunProviderPlaces : IProviderOutageListener
         /// <summary>
         /// Waits for this run's turn to send its provider a request: at once, unless the server limits its rate. Then it waits
         /// out the server's Retry-After and for one of the allowed places; runs that are not a subagent's go first, and up to
-        /// <see cref="PerProvider"/> of their requests do not wait for subagents'. A provider that is down, or that asked for
+        /// <see cref="PerProvider"/> of their requests do not wait for subagents'. A subagent's request also waits for a free
+        /// llama.cpp slot, because that server serves in the order of arrival. A provider that is down, or that asked for
         /// a longer wait than a run stays active for, throws <see cref="ProviderHeldException"/> before anything is sent.
         /// A native provider's turn is not held back: a person sees what the provider answers.
         /// </summary>
@@ -412,6 +430,7 @@ internal sealed class RunProviderPlaces : IProviderOutageListener
             var native = ProviderScope.IsNative(_provider.Type);
             var waiting = _subagent ? _server.WaitingSubagents : _server.WaitingOthers;
             LinkedListNode<Place>? turn = null;
+            var slots = _subagent && _provider.Type == ProviderTypes.LlamaCpp ? await _places.SlotsAsync(_provider, cancellationToken) : null;
             try
             {
                 while (true)
@@ -423,7 +442,7 @@ internal sealed class RunProviderPlaces : IProviderOutageListener
                         if (_places._outages?.Get(_provider.Id) is { } outage) throw new ProviderHeldException(outage);
                         blocked = native ? TimeSpan.Zero : _places.BlockedLocked(_server);
                         if (blocked > ProviderTransientRetry.MaxRetryAfter && _places._outages is not null) throw new ProviderHeldException(blocked);
-                        if (native || blocked == TimeSpan.Zero && MayCallLocked(turn))
+                        if (native || blocked == TimeSpan.Zero && MayCallLocked(turn, slots))
                         {
                             _server.Calls++;
                             if (_subagent) _server.SubagentCalls++;
@@ -450,8 +469,10 @@ internal sealed class RunProviderPlaces : IProviderOutageListener
             }
         }
 
-        private bool MayCallLocked(LinkedListNode<Place>? turn)
+        private bool MayCallLocked(LinkedListNode<Place>? turn, int? slots)
         {
+            // Of two slots, subagents have one to themselves (LlamaCppRequestSlotResolver).
+            if (slots is { } count && (count == 2 ? _server.SubagentCalls > 0 : _server.Calls >= count)) return false;
             if (_subagent && _server.WaitingOthers.Count > 0
                 || (_subagent ? _server.WaitingSubagents : _server.WaitingOthers).First is { } first && first != turn) return false;
             return _server.Allowance is not { } allowance || _server.Calls < allowance

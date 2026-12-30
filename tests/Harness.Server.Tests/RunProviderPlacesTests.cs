@@ -324,6 +324,35 @@ public sealed class RunProviderPlacesTests
         Assert.Equal(RunRoom.Any, places.RoomFor(provider, Token));
     }
 
+    // llama.cpp serves what waits for a slot in the order it came, so a team's requests there would all go before a person's.
+    [Theory]
+    [InlineData(1, 1)]
+    [InlineData(2, 1)]
+    [InlineData(4, 4)]
+    [InlineData(null, 6)]
+    public async Task ATeamSendsASmallServerNoMoreThanItsFreeSlotsTake(int? slots, int sent)
+    {
+        var clock = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
+        var (places, _) = new Servers { Slots = slots }.Places(clock);
+        var provider = Provider(ProviderTypes.LlamaCpp, LlamaUrl);
+        var team = Take(places, provider, 6, subagent: true).Select(member => member.EnterAsync(Token).AsTask()).ToArray();
+        await EventuallyAsync(sent);
+        var person = await EnterAsync(places.Take(provider, subagent: false)); // Never held back.
+        if (slots is null) return;
+        // One answer: the next slot is the person's, except of two, where the team keeps its own.
+        await AcceptAsync(await team.First(call => call.IsCompleted));
+        await EventuallyAsync(slots == 2 ? 2 : sent);
+        await AcceptAsync(person);
+        await EventuallyAsync(slots == 2 ? 2 : sent + 1);
+
+        async Task EventuallyAsync(int count)
+        {
+            for (var tries = 0; tries < 500 && team.Count(call => call.IsCompleted) < count; tries++) await Task.Delay(10, Token);
+            await Task.Delay(50, Token);
+            Assert.Equal(count, team.Count(call => call.IsCompletedSuccessfully));
+        }
+    }
+
     [Fact]
     public async Task AProviderThatIsDownStartsNoSubagentAndGetsNoRequest()
     {
@@ -380,8 +409,9 @@ public sealed class RunProviderPlacesTests
         Assert.True(outages.IsDown(provider.Id));
 
         Task<bool> AdmitAsync() => gate.TryAdmitAsync(provider, BackgroundProviderWorkload.MemoryCuration, Token);
+        // A full TensorFold queue answers 503 and says when to come back.
         Task<bool> RefusedAsync(TimeSpan? retryAfter) => gate.DeferForOutageAsync(provider, Guid.NewGuid(),
-            new ProviderHttpStatusException("Too many requests.", 429, retryAfter), Token);
+            new ProviderTransientCompletionException(retryAfter is null ? 429 : 503, retryAfter), Token);
         async Task HeldForAsync(TimeSpan wait, bool admitted = true)
         {
             Assert.False(await AdmitAsync());

@@ -56,6 +56,17 @@ internal static class ProviderHttp
 
     internal static HttpRequestMessage Request(ProviderConfig provider, HttpMethod method, Uri uri) => Request(provider.Id, method, uri);
 
+    /// <summary>
+    /// RFC 9110 Retry-After: delay-seconds or an HTTP-date. A date already past means "now"; an absent or unparsable
+    /// header is no hint.
+    /// </summary>
+    internal static TimeSpan? RetryAfter(HttpResponseMessage response, DateTimeOffset now)
+    {
+        if (response.Headers.RetryAfter is not { } retryAfter) return null;
+        if ((retryAfter.Delta ?? retryAfter.Date - now) is not { } wait) return null;
+        return wait < TimeSpan.Zero ? TimeSpan.Zero : wait;
+    }
+
     internal static Uri Origin(Uri uri) => new(uri.GetLeftPart(UriPartial.Authority) + "/");
 
     internal static bool SameOrigin(Uri left, Uri right) =>

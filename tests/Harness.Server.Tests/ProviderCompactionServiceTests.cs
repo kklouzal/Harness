@@ -803,6 +803,45 @@ public sealed class ProviderCompactionServiceTests
             factory.Requests.Count(request => request.Path == "/compact/v1/chat/completions"));
     }
 
+    // Never earlier than the provider asked, and not at all after a wait longer than a run's own retries take.
+    [Theory]
+    [InlineData(1, 2)]
+    [InlineData(61, 1)]
+    public async Task SummarizationWaitsAsLongAsTheProviderAsks(int seconds, int requests)
+    {
+        var completions = 0;
+        var factory = new RecordingFactory(request =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/compact/v1/chat/completions" && ++completions == 1)
+            {
+                var refusal = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+                refusal.Headers.RetryAfter = new(TimeSpan.FromSeconds(seconds));
+                return refusal;
+            }
+            return request.RequestUri.AbsolutePath switch
+            {
+                "/compact/health" => Json("{\"status\":\"ok\"}"),
+                "/compact/props" => Props(8192),
+                "/compact/v1/models" => Models("summary-model", 8192),
+                "/compact/apply-template" => Json("{\"prompt\":\"rendered\"}"),
+                "/compact/tokenize" => Json("{\"tokens\":[1,2,3,4]}"),
+                "/compact/v1/chat/completions" => Json(
+                    "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"recovered\"}}]," +
+                    "\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":1,\"total_tokens\":5}}"),
+                _ => new HttpResponseMessage(HttpStatusCode.NotFound)
+            };
+        });
+        var asked = System.Diagnostics.Stopwatch.StartNew();
+        var summary = CreateService(factory).SummarizeToolPairAsync(TestOwner, Source(), CancellationToken.None);
+        if (requests == 1) await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() => summary);
+        else
+        {
+            Assert.Equal("recovered", await summary);
+            Assert.True(asked.Elapsed >= TimeSpan.FromSeconds(seconds));
+        }
+        Assert.Equal(requests, completions);
+    }
+
     [Fact]
     public async Task SummarizationRetriesOneExplicitTransientRejectionAndNoMore()
     {
