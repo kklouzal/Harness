@@ -339,8 +339,13 @@ try {
   await page.reload({ waitUntil: 'domcontentloaded' })
   await label.waitFor()
   assert.deepEqual([await controls.getAttribute('aria-expanded'), await page.locator('#conversation-model').isVisible(), await stop.isVisible()], ['false', false, true])
+  // Beside Stop the pickers stand in the header's one row where they fit; in a narrower pane one button opens them.
   await controls.click()
-  assert.equal(await page.locator('#conversation-model').isVisible(), true)
+  await page.locator('.conversation-settings-toggle').waitFor()
+  assert.equal(await page.locator('#conversation-model').isVisible(), false)
+  await page.setViewportSize({ width: 1700, height: 1000 })
+  await page.locator('#conversation-model').waitFor()
+  await page.setViewportSize({ width: 1400, height: 1000 })
   runStatus = 'succeeded'
   checks.push('The conversation controls go away and come back at every width without covering Stop, and stay as chosen after a reload')
 
