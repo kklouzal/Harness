@@ -47,7 +47,7 @@ Computers with the [Harness companion](companion.md) keep this trust up to date 
 | `sudo harness backup` | backs up the database and its keys now, to `/var/lib/harness/backups` (the newest 7 are kept) |
 | `sudo harness restore <backup>` | puts a backup back, including the release it was taken on (backs up the current state first). Work that was waiting in it does not run, everyone signs in again and each computer is added again; `--as-is` skips that when nothing ran since the backup ([below](#going-back-to-a-backup)). On a new machine, or after `uninstall`, install first, then restore; the machine keeps the name you gave it at install |
 | `sudo harness admin <name>` | creates the first Administrator on an empty instance and prints a sign-in link |
-| `sudo harness recover <account ID>` | prints a new sign-in link for an account that lost its password (the ID is on its row in *Settings → Accounts*) |
+| `sudo harness recover <username>` | prints a new sign-in link, valid for an hour, when the first one expired or a password is lost. It ends that account's sessions and its old password |
 | `sudo harness login` | sets the token for a private registry (not needed for the public images) |
 | `sudo harness logs [server\|web\|postgres\|companion]` | the last lines of a part's log |
 | `sudo harness uninstall` | removes Harness and k3s; keeps `/srv/harness` and the backups unless `--purge`. It stops the server and backs up first, and asks again if it cannot |
