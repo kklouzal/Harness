@@ -343,7 +343,7 @@ try {
   await controls.click()
   await page.locator('.conversation-settings-toggle').waitFor()
   assert.equal(await page.locator('#conversation-model').isVisible(), false)
-  await page.setViewportSize({ width: 1700, height: 1000 })
+  await page.setViewportSize({ width: 1920, height: 1000 })
   await page.locator('#conversation-model').waitFor()
   await page.setViewportSize({ width: 1400, height: 1000 })
   runStatus = 'succeeded'
