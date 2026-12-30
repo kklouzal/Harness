@@ -55,9 +55,10 @@ export type MemoryRequestAttention = {
 
 /**
  * One bounded attention read (`GET /api/notifications/state/v2`, docs/api.md): at most
- * `attentionPageSize` questions, the exact owner total, keyset cursors, the selected agent's
- * pending conversations and the selected conversation's question. `null` agent/selected mean
- * they were not requested; a non-null selected with a null question is authoritative absence.
+ * `attentionPageSize` questions, the exact owner total, keyset cursors, the conversations of every agent with a
+ * pending question (`pendingConversationIds`: the newest questions' first, bounded by the server) and the selected
+ * conversation's question. A `null` selected means that none was requested; a non-null selected with a null question
+ * is authoritative absence.
  * `deviceConfirmations` is the exact total of pending device confirmations and the conversations
  * holding them, oldest first, at most `attentionPageSize`. `memoryRequests` is the exact total of failed explicit memory
  * requests across the owner's agents and the newest of them, at most `attentionPageSize`.
@@ -67,22 +68,22 @@ export type AttentionPage = {
   pendingQuestions: PendingUserQuestion[]
   previousCursor: string | null
   nextCursor: string | null
-  agent: { agentId: string, pendingConversationIds: string[] } | null
+  pendingConversationIds: string[]
   selected: { conversationId: string, pendingQuestion: PendingUserQuestion | null } | null
   deviceConfirmations: { totalCount: number, conversations: DeviceConfirmationAttention[] }
   memoryRequests: { totalCount: number, requests: MemoryRequestAttention[] }
 }
 
-export type AttentionRequest = { cursor: string | null, agentId: string | null, conversationId: string | null }
+export type AttentionRequest = { cursor: string | null, conversationId: string | null }
 
 const attentionPageSize = 50
+const maxPendingConversations = 1_000
 const attentionProtocol = 'attention-pages-v1'
 const attentionCursorShape = /^[ab](0|-?[1-9][0-9]{0,18})\.[0-9a-f]{32}$/
 
 export function attentionPagePath(request: AttentionRequest): string {
   const query = new URLSearchParams()
   if (request.cursor !== null) query.set('cursor', request.cursor)
-  if (request.agentId !== null) query.set('agentId', request.agentId)
   if (request.conversationId !== null) query.set('conversationId', request.conversationId)
   const text = query.toString()
   return `/api/notifications/state/v2${text ? `?${text}` : ''}`
@@ -177,7 +178,7 @@ const isCursor = (value: unknown): value is string | null =>
  */
 export function decodeAttentionPage(value: unknown, request: AttentionRequest): AttentionPage | null {
   if (!isRecord(value) || value.protocol !== attentionProtocol) return null
-  const { totalCount, pendingQuestions, previousCursor, nextCursor, agent, selected } = value
+  const { totalCount, pendingQuestions, previousCursor, nextCursor, pendingConversationIds, selected } = value
   const deviceConfirmations = decodeDeviceConfirmations(value.deviceConfirmations)
   if (deviceConfirmations === null) return null
   const memoryRequests = decodeMemoryRequests(value.memoryRequests)
@@ -188,10 +189,8 @@ export function decodeAttentionPage(value: unknown, request: AttentionRequest): 
   if (new Set(pendingQuestions.map((question) => question.executionId)).size !== pendingQuestions.length ||
       new Set(pendingQuestions.map((question) => question.conversationId)).size !== pendingQuestions.length) return null
   if (!isCursor(previousCursor) || !isCursor(nextCursor)) return null
-  let decodedAgent: AttentionPage['agent'] = null
-  if (request.agentId === null ? agent !== null : !isRecord(agent) || agent.agentId !== request.agentId ||
-      !Array.isArray(agent.pendingConversationIds) || !agent.pendingConversationIds.every(isId)) return null
-  if (isRecord(agent)) decodedAgent = { agentId: request.agentId!, pendingConversationIds: agent.pendingConversationIds as string[] }
+  if (!Array.isArray(pendingConversationIds) || pendingConversationIds.length > maxPendingConversations ||
+      !pendingConversationIds.every(isId)) return null
   let decodedSelected: AttentionPage['selected'] = null
   if (request.conversationId === null ? selected !== null : !isRecord(selected) ||
       selected.conversationId !== request.conversationId ||
@@ -199,7 +198,7 @@ export function decodeAttentionPage(value: unknown, request: AttentionRequest): 
         selected.pendingQuestion.conversationId !== request.conversationId))) return null
   if (isRecord(selected))
     decodedSelected = { conversationId: request.conversationId!, pendingQuestion: selected.pendingQuestion as PendingUserQuestion | null }
-  return { totalCount, pendingQuestions, previousCursor, nextCursor, agent: decodedAgent, selected: decodedSelected, deviceConfirmations,
+  return { totalCount, pendingQuestions, previousCursor, nextCursor, pendingConversationIds, selected: decodedSelected, deviceConfirmations,
     memoryRequests }
 }
 

@@ -76,14 +76,14 @@ export type Loadable<T> = { status: 'loading' } | { status: 'loaded'; value: T }
 export const STORAGE_RECOVERY_POLL_MS = 10_000
 
 /**
- * The owner's projects and the conversations of each expanded project, for the Coding rail and
- * its dialogs. Reads start only while `enabled` (Coding mode is shown); each project's list read
- * supersedes (aborts) the previous one for that project.
+ * The owner's projects and the conversations of each expanded project, for the Projects section of the
+ * conversation list and its dialogs. Reads start only while `enabled` (Chat is shown); each project's
+ * list read supersedes (aborts) the previous one for that project.
  *
  * `storage` is what is known of each remote project's share (docs/remote-storage.md): a
  * `503 project_storage_offline` from any coding route (`reportStorageFailure`) or a storage read
  * marks it; while a share is not online its storage endpoint is read every
- * {@link STORAGE_RECOVERY_POLL_MS} (only while the page is visible and Coding mode is shown), and
+ * {@link STORAGE_RECOVERY_POLL_MS} (only while the page is visible and Chat is shown), and
  * the return to online bumps `recoveries`, which re-reads the conversation list and the views keyed on it.
  */
 export function useCodingProjects(enabled: boolean) {
@@ -105,7 +105,9 @@ export function useCodingProjects(enabled: boolean) {
     api<unknown>(codingPaths.projects, { signal: controller.signal })
       .then(value => { if (!controller.signal.aborted) setProjects({ status: 'loaded', value: decodeProjects(value) }) })
       .catch(failure => {
-        if (!controller.signal.aborted) setProjects({ status: 'failed', error: failureText(failure, 'Projects could not be loaded.') })
+        // A list already shown stays: a failed background reread changes nothing, and the next change reads again.
+        if (!controller.signal.aborted) setProjects(current => current?.status === 'loaded' ? current
+          : { status: 'failed', error: failureText(failure, 'Projects could not be loaded.') })
       })
   }, [])
 
@@ -177,7 +179,7 @@ export function useCodingProjects(enabled: boolean) {
   }, [observe])
 
   // Bounded recovery polling: one poller per project whose share is not online, stopped when it
-  // answers, when Coding mode is hidden and on unmount.
+  // answers, when Chat is hidden and on unmount.
   const waiting = enabled ? Object.entries(storage).filter(([, view]) => view.state !== 'online').map(([id]) => id).sort().join(',') : ''
   useEffect(() => {
     const ids = new Set(waiting === '' ? [] : waiting.split(','))
@@ -223,8 +225,15 @@ export function useCodingProjects(enabled: boolean) {
   const upsertProject = useCallback((project: CodingProject) => {
     if (!listed) { reloadProjects(); return }
     setProjects(current => current?.status !== 'loaded' ? current : { status: 'loaded',
-      value: [...current.value.filter(item => item.id !== project.id), project].sort((left, right) => left.name.localeCompare(right.name)) })
+      value: [...current.value.filter(item => item.id !== project.id), withListFields(project, current.value)].sort((left, right) => left.name.localeCompare(right.name)) })
   }, [listed, reloadProjects])
+
+  /** A turn started in one of the project's conversations: it moves up in the list without a read. */
+  const stampProject = useCallback((projectId: string, at: string) => setProjects(current => {
+    const project = current?.status === 'loaded' ? current.value.find(item => item.id === projectId) : undefined
+    if (current?.status !== 'loaded' || !project || project.lastActivityAt !== null && Date.parse(project.lastActivityAt) >= Date.parse(at)) return current
+    return { status: 'loaded', value: current.value.map(item => item === project ? { ...item, lastActivityAt: at } : item) }
+  }), [])
 
   const removeProject = useCallback((projectId: string) => {
     setProjects(current => current?.status === 'loaded'
@@ -246,13 +255,20 @@ export function useCodingProjects(enabled: boolean) {
   const setUpstream = useCallback((projectId: string, view: UpstreamView) =>
     setUpstreams(current => ({ ...current, [projectId]: { status: 'loaded', value: view } })), [])
 
-  return useMemo(() => ({ projects, conversations, upstreams, storage, reloadProjects, reloadConversations, reloadUpstream, upsertProject,
+  return useMemo(() => ({ projects, conversations, upstreams, storage, reloadProjects, reloadConversations, reloadUpstream, upsertProject, stampProject,
     removeProject, removeConversations, setUpstream, checkStorage, storageObserved, reportStorageFailure }), [checkStorage, conversations, projects,
-    reloadConversations, reloadProjects, reloadUpstream, removeConversations, removeProject, reportStorageFailure, setUpstream, storage,
+    reloadConversations, reloadProjects, reloadUpstream, removeConversations, removeProject, reportStorageFailure, setUpstream, stampProject, storage,
     storageObserved, upsertProject, upstreams])
 }
 
 export type CodingProjects = ReturnType<typeof useCodingProjects>
+
+/** A single-project answer names neither the conversation count nor the last activity: the listed ones stay. */
+const withListFields = (project: CodingProject, listed: readonly CodingProject[]): CodingProject => {
+  const known = listed.find(item => item.id === project.id)
+  return known && project.conversationCount === null
+    ? { ...project, conversationCount: known.conversationCount, lastActivityAt: known.lastActivityAt } : project
+}
 
 /** How the selected conversation's reads and actions report its project's storage (useCodingProjects). */
 export type CodingStorageReporter = {

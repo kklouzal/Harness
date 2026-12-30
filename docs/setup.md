@@ -80,16 +80,25 @@ docker compose logs --tail=100 server
 
 Liveness identifies the responding runtime. Readiness checks database availability. The other diagnostics need a signed-in session, so read them in the app rather than with `curl`: runtime status (`GET /api/runtime`, Administrator only) exposes execution-side availability and lifecycle data. Provider status/capabilities diagnose model reachability and supported primitives; none of these is a substitute for a bounded real tool turn or the test suite. Keep diagnostics scoped and do not paste credential-bearing logs into public issues.
 
-## Choose an agent in Chat
+## Start and find conversations in Chat
 
-On **Chat**, use the **Agent** dropdown directly below **Conversations** to
-switch agents and see their conversations. The **Agents** page manages agent
-creation, editing and deletion; choosing an agent there does not change Chat or
-discard its draft, and **Open chat** in the editor's header goes to Chat with
-that agent selected. Chat keeps its selection across view changes and same-tab
-reloads, and returning to an agent reopens the conversation you last had open
-with it. If its selected agent is deleted, Chat selects a remaining agent, or
-shows the empty state when none remain. **Memory Wiki** has its own Agent
+**Chat** lists the conversations of all your agents on the left. **New
+conversation** asks which agent to chat with; the one you used last is already
+chosen, so Enter is enough. With one agent the conversation starts at once.
+**New project** starts work on code ([Coding](coding.md)). Projects are listed
+above the chats, each with its coding conversations. The conversation you
+choose decides whether the page shows the coding tools.
+
+Chats are ordered by their latest activity, each with its agent's name; **Show
+older** loads more. The search box finds a conversation by its title, its agent
+or the words of a message. Press **Esc** to stop the response you see, as
+**Stop** does. Chat keeps the open conversation across view changes and
+same-tab reloads.
+
+The **Agents** page manages agent creation, editing and deletion. Choosing an
+agent there does not change Chat or discard its draft, and **New chat** in the
+editor's header starts a conversation with that agent. Deleting an agent
+removes its conversations from the list. **Memory Wiki** has its own Agent
 dropdown; see [Wiki navigation](memory.md#wiki-navigation-and-maintenance-status).
 
 The editor holds the agent's name, optional [gender](api.md#agent-gender) (Not set,

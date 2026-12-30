@@ -7,19 +7,17 @@ import {
   type ComposerSessionState,
 } from './composerSession.ts'
 import { compactByteCount } from './byteCount.ts'
-import type { ChatMode } from './workspaceNavigation.ts'
 
+/** routable: the conversation is held. missing: the server does not know it (any more). unresolved: not read yet. */
 type UnsentRouteStatus = 'routable' | 'unresolved' | 'missing'
 
 type UnsentWorkItem = {
   conversationId: string
-  agentId: string | null
   title: string
   draft: boolean
   queuedCount: number
   headStatus: 'ready' | 'failed' | 'ambiguous'
   routeStatus: UnsentRouteStatus
-  orphan: boolean
 }
 
 type KnownConversation = { id: string; agentId: string; title: string }
@@ -41,25 +39,6 @@ type LocalUnsentWorkSummary = {
   deliveryUnknownCount: number
   pendingFileCount: number
   pendingFileBytes: number
-}
-
-/** A navigation that opens an agent's conversation once its list has loaded (unsent work,
- * notifications, created conversations, a Chat page mode switch). A mode switch names its `mode`,
- * accepts only that mode's conversation, and may name none (that mode's empty state). */
-export type UnsentNavigationRequest = {
-  generation: number
-  agentId: string
-  conversationId: string | null
-  mode?: ChatMode
-  /** The conversation just created must be a root in this project (null for ordinary chat).
-   * Only then may navigation place the cursor in its composer. */
-  createdProjectId?: string | null
-}
-
-type UnsentConversationLoadIdentity = {
-  generation: number
-  agentId: string
-  navigationGeneration: number | null
 }
 
 type ConversationDeletionPolicy = {
@@ -215,7 +194,7 @@ export function summarizeUnsentWork(
   state: ComposerSessionState,
   selectedConversationId: string | null,
   knownConversations: KnownConversation[] = [],
-  reconciledAgentId: string | null = null,
+  missing: ReadonlySet<string> = new Set(),
 ): UnsentWorkItem[] {
   const known = new Map(knownConversations.map((conversation) => [conversation.id, conversation]))
   const ids = composerWorkIds(state)
@@ -228,60 +207,19 @@ export function summarizeUnsentWork(
 
     const stored = Object.hasOwn(state.conversations, conversationId) ? state.conversations[conversationId] : undefined
     const current = known.get(conversationId)
-    const liveMatch = current && current.agentId === reconciledAgentId
-      && (!stored || stored.agentId === current.agentId) ? current : undefined
-    const metadata: ComposerConversationMetadata | undefined = liveMatch ?? stored
-    const agentId = metadata?.agentId ?? null
-    const routeStatus: UnsentRouteStatus = liveMatch
-      ? 'routable'
-      : agentId && agentId === reconciledAgentId ? 'missing' : 'unresolved'
+    const metadata: ComposerConversationMetadata | undefined = current ?? stored
     const head = queue[0]
     items.push({
       conversationId,
-      agentId,
       title: metadata?.title ?? 'Unavailable conversation',
       draft,
       queuedCount: queue.length,
       headStatus: head?.phase !== 'failed' ? 'ready'
         : head.error === AMBIGUOUS_DISPATCH_ERROR ? 'ambiguous' : 'failed',
-      routeStatus,
-      orphan: routeStatus !== 'routable',
+      routeStatus: current ? 'routable' : missing.has(conversationId) ? 'missing' : 'unresolved',
     })
   }
   return items.sort((left, right) => left.title.localeCompare(right.title) || left.conversationId.localeCompare(right.conversationId))
-}
-
-export function safeUnsentRoute(
-  item: Pick<UnsentWorkItem, 'agentId' | 'conversationId'>,
-  agents: { id: string }[],
-  conversations: KnownConversation[],
-  reconciledAgentId: string | null,
-): { agentId: string; conversationId: string } | null {
-  if (!item.agentId || item.agentId !== reconciledAgentId
-    || !agents.some((agent) => agent.id === item.agentId)) return null
-  const conversation = conversations.find((candidate) => candidate.id === item.conversationId)
-  if (!conversation || conversation.agentId !== item.agentId) return null
-  return { agentId: item.agentId, conversationId: item.conversationId }
-}
-
-export function unsentNavigationMatchesLoad(
-  request: UnsentNavigationRequest | null,
-  load: UnsentConversationLoadIdentity,
-  currentLoadGeneration: number,
-): request is UnsentNavigationRequest {
-  return Boolean(request && load.generation === currentLoadGeneration
-    && load.navigationGeneration === request.generation
-    && load.agentId === request.agentId)
-}
-
-export function resolveUnsentNavigation(
-  request: UnsentNavigationRequest | null,
-  load: UnsentConversationLoadIdentity,
-  currentLoadGeneration: number,
-  conversations: KnownConversation[],
-): { agentId: string; conversationId: string } | null {
-  if (!unsentNavigationMatchesLoad(request, load, currentLoadGeneration) || request.conversationId === null) return null
-  return safeUnsentRoute({ agentId: request.agentId, conversationId: request.conversationId }, [{ id: load.agentId }], conversations, load.agentId)
 }
 
 /**

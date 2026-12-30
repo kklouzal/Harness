@@ -54,7 +54,7 @@ type ChatTranscriptProps = {
   toolOutput: ContentLoader<ToolOutput> | null
   answerQuestion: (executionId: string, content: string) => boolean
   dismissQuestion: ((executionId: string) => Promise<void>) | undefined
-  /** A one-step answer for one question (Coding mode's Switch to Build); memoized by the owner. */
+  /** A one-step answer for one question (a coding conversation's Switch to Build); memoized by the owner. */
   questionAction: QuestionAction | null
   /** The conversation's agent, which labels assistant messages; null shows the role. */
   assistantName: string | null

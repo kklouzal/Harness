@@ -10,6 +10,7 @@ import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { attentionPage } from './attention-test-fixture.mjs'
 import { companionFixtureBody } from './companion-test-fixture.mjs'
+import { conversationList } from './conversation-list-fixture.mjs'
 import { WORKSPACE_NAVIGATION_KEY as WORKSPACE_NAVIGATION_NAME } from '../web/src/workspaceNavigation.ts'
 import { fixtureRoutes, authState, fixtureStorageKey, fixtureUserId, installFetchEventStreams, installSessionRoutes } from './session-test-fixture.mjs'
 import { sectionPool } from './smoke-pool-fixture.mjs'
@@ -139,7 +140,7 @@ async function route(state, request) {
   if (p.startsWith(`/api/agents/${agentA}/memory-`)) return json({ error: 'Outside the fixture' }, 503)
   if (p === '/api/push/configuration') return json({ available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true })
   if (p === '/api/storage') return json({ error: 'Outside this fixture.' }, 503)
-  if (p === `/api/agents/${agentA}/conversations`) return json([conversation])
+  if (p === '/api/conversations') return json(conversationList(url, [conversation]))
   if (p === '/api/commands') return json({ commands: [], diagnostics: [] })
   if (p === '/api/projects') return json([])
 
@@ -198,7 +199,7 @@ async function check(name, action) {
   try { await action(); checks.push(name) } catch (error) { failures.push({ name, error: (error.stack ?? String(error)).split('\n').slice(0, 6).join(' | ') }) }
 }
 
-const chatNavigation = { view: 'chat', agentId: agentA, conversationId: chat, settingsSection: 'connections', settingsRegistry: 'providers', chatMode: 'conversation' }
+const chatNavigation = { view: 'chat', agentId: agentA, conversationId: chat, settingsSection: 'connections', settingsRegistry: 'providers' }
 const devicesNavigation = { ...chatNavigation, view: 'devices' }
 
 async function open({ viewport = { width: 1440, height: 900 }, navigation = chatNavigation, forcedColors = 'none' } = {}) {
@@ -303,6 +304,10 @@ try {
       await page.keyboard.press('Escape')
       await picker.waitFor({ state: 'detached' })
       await page.waitForFunction(() => document.activeElement?.getAttribute('aria-expanded') === 'false').catch(() => assert.fail('focus returns to Add folder'))
+      // Neither press stops the running response behind the card, although Escape is also the key of Stop.
+      await page.keyboard.press('Escape')
+      await page.waitForTimeout(200)
+      assert.equal(state.requests.some((request) => request.path.endsWith('/cancel')), false)
       assert.deepEqual(answers(), [], 'nothing is sent before a decision')
     })
     await check('the keyboard picks a shallower folder, and Add folder and approve sends that folder', async () => {

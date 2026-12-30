@@ -3,6 +3,7 @@
 // session routes. No provider, no persisted data; every other API path is reported as unexpected.
 import { companionFixtureBody } from './companion-test-fixture.mjs'
 import { attentionPage } from './attention-test-fixture.mjs'
+import { conversationList } from './conversation-list-fixture.mjs'
 import { authState, fixtureUserId, installSessionRoutes } from './session-test-fixture.mjs'
 
 export const agentId = '11111111-1111-4111-8111-111111111111'
@@ -109,7 +110,8 @@ export async function installAppFixture(page, { origin, errors, feedback, role =
         notBefore: null, notAfter: null, renewAt: null, caCertificateAvailable: false, caNotAfter: null, certificateDurationDays: 825, certificateRenewBeforeDays: 95 })
       case '/api/storage': return json(storage)
       case '/api/skills/settings': return json({ mode: 'disabled' })
-      case `/api/agents/${agentId}/conversations`: return json([conversation])
+      case '/api/conversations': return json(conversationList(url, [conversation]))
+      case '/api/projects': return json([])
       case `/api/conversations/${conversationId}/history-window`: return json({ fromRunId: null })
       case `/api/conversations/${conversationId}/messages`: return json(messages)
       case `/api/conversations/${conversationId}/execution-scopes`: return json({ selectionRequired: false, scopes: [] })

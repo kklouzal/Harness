@@ -412,8 +412,11 @@ public sealed class CronJobEndpointPostgreSqlTests
             // The run history reads that conversation through the ordinary conversation routes, which the Chat list leaves out.
             using var transcript = await client.GetAsync($"/api/conversations/{conversationId}/messages", token);
             Assert.Equal(HttpStatusCode.OK, transcript.StatusCode);
-            Assert.DoesNotContain((await client.GetFromJsonAsync<JsonElement[]>($"/api/agents/{agent.Id}/conversations", token))!,
+            Assert.DoesNotContain((await client.GetFromJsonAsync<ConversationPage<JsonElement>>("/api/conversations", token))!.Conversations,
                 item => item.GetProperty("id").GetGuid() == conversationId);
+            // A read by ID says whose run history it is, so a link to it opens there.
+            Assert.Equal(jobId, Assert.Single((await client.GetFromJsonAsync<ConversationPage<JsonElement>>(
+                $"/api/conversations?ids={conversationId}", token))!.Conversations).GetProperty("cronJobId").GetGuid());
 
             using var keep = await client.PutAsJsonAsync($"/api/cron-jobs/{jobId}", Body(null, 0), token);
             Assert.Equal(chosen, (await keep.Content.ReadFromJsonAsync<JsonElement>(token)).GetProperty("nextRunAt").GetDateTimeOffset());

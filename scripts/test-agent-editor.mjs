@@ -41,15 +41,15 @@ function Fixture() {
   const [editingTurn, setEditingTurn] = useState(window.recover === 'sent' ? { conversationId: 'beta-chat' } : null)
   const controls = useMemo(() => ({
     selectedAgentIdRef: { current: window.initialAgents[0].id },
-    conversationsRef: { current: [] }, composerSessionRef: { current: { drafts: {}, queues: {},
+    directory: { held: () => [], remove() {} }, composerSessionRef: { current: { drafts: {}, queues: {},
       conversations: window.recover ? { 'beta-chat': { agentId: window.initialAgents[1].id } } : {} } },
     setEditingQueuedTurn, setEditingTurn,
     agentMutationsRef, setAgents,
-    setConversations() {}, setSelectedConversationId() {}, setComposerDrafts() {}, setQueuedTurnsByConversation() {},
+    setSelectedConversationId() {}, setComposerDrafts() {}, setQueuedTurnsByConversation() {},
     setComposerConversations() {}, setComposerSkills() {}, resetConversationState() {},
     setPendingAttachmentWork() {},
     openMemoryStatus(id) { setNavigation(value => [...value, 'memory:' + id]) },
-    selectAgent(id) { setNavigation(value => [...value, 'agent:' + id]) }, selectView(view) { setNavigation(value => [...value, 'view:' + view]) },
+    startConversation(id) { setNavigation(value => [...value, 'conversation:' + id]) },
     acknowledgeContextControlChange() { setAcknowledgements(value => value + 1) },
     tryAcquireAgentMutation(id) {
       if (agentMutationsRef.current.has(id)) return false
@@ -472,11 +472,11 @@ try {
     assert.deepEqual(writes, [])
   })
 
-  await scenario('Open chat selects the edited agent in Chat without a write and keeps the draft', async ({ page, select, writes }) => {
+  await scenario('New chat starts a conversation with the edited agent in Chat and keeps the draft', async ({ page, select, writes }) => {
     await select('Beta agent')
     await page.locator('#edit-agent-name').fill('Beta draft')
-    await page.getByRole('button', { name: 'Open chat', exact: true }).click()
-    assert.equal(await page.locator('#fixture-navigation').textContent(), `agent:${agentB} view:chat`)
+    await page.getByRole('button', { name: 'New chat', exact: true }).click()
+    assert.equal(await page.locator('#fixture-navigation').textContent(), `conversation:${agentB}`)
     assert.equal(await page.locator('#edit-agent-name').inputValue(), 'Beta draft')
     assert.equal(writes.length, 0)
   })

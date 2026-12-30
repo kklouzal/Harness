@@ -1,18 +1,19 @@
-import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import type { Agent } from './appTypes.ts'
 import type { CodingConversation, CodingConversationRow, CodingMode, CodingProject, CodingSnapshot, CodingState, PullRequest } from './codingApi.ts'
-import { branchStatusPresentation, codingAlternative, isFinishedConversation, readShowFinished, storageKindLabel, writeShowFinished } from './codingModel.ts'
+import { aheadBehindLabel, branchStatusPresentation, isFinishedConversation, readShowFinished, storageKindLabel, writeShowFinished } from './codingModel.ts'
 import { useAccountSession } from './AccountSessionContext.ts'
 import { scopedStorage } from './accountStorage.ts'
-import { AheadBehind } from './CodingBar.tsx'
 import type { CodingExecution, CodingProjects } from './codingHooks.ts'
-import { CountBadge, WorkspaceEmptyState, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
+import { orderConversationsByActivity } from './conversationCreation.ts'
 import { Icon } from './icons.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
-import { catchDroppedFocus, focusIfDropped, focusableByScript } from './focusRestore.ts'
+import { catchDroppedFocus, focusableByScript, useFocusAfter } from './focusRestore.ts'
 
-type ProjectRailProps = {
-  modeSwitch: ReactNode
+/** The projects listed before "All projects": the ones used last. */
+const RECENT_PROJECTS = 5
+
+export type ProjectSectionProps = {
   agents: Agent[]
   coding: CodingProjects
   execution: CodingExecution
@@ -26,27 +27,24 @@ type ProjectRailProps = {
     needsInput: boolean
   } | null
   openConversation: (conversation: CodingConversation) => void
-  createProject: () => void
   openSettings: (project: CodingProject) => void
   newConversation: (project: CodingProject) => void
-  /** Rename/delete of the selected conversation (shared with the conversation rail). */
-  manageControls: ReactNode
-  notice: ReactNode
   /** A project to expand once (a newly created one). */
   revealProjectId: string | null
+  /** The projects whose conversations are shown; kept while another view is open. */
+  expanded: ReadonlySet<string>
+  setExpanded: Dispatch<SetStateAction<ReadonlySet<string>>>
 }
 
 /**
- * Coding mode's rail: projects, each expandable into its coding conversations with branch,
- * status, mode, working and needs-input state, ahead/behind and pull-request badges. Memoized
- * like ConversationRail so transcript streaming does not re-render it.
+ * The conversation list's Projects section: the projects used last, each expandable into its coding conversations with
+ * branch, status, mode, working and needs-input state, ahead/behind and pull-request badges. Without a project there is
+ * no section; the list's New project button starts one.
  */
-export const ProjectRail = memo(function ProjectRail({
-  modeSwitch, agents, coding, execution, selectedConversationId, selected, openConversation, createProject, openSettings, newConversation,
-  manageControls, notice, revealProjectId,
-}: ProjectRailProps) {
+export function ProjectSection({
+  agents, coding, execution, selectedConversationId, selected, openConversation, openSettings, newConversation, revealProjectId, expanded, setExpanded,
+}: ProjectSectionProps) {
   const { projects, conversations, upstreams, storage, reloadProjects, reloadConversations, reloadUpstream, checkStorage } = coding
-  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set())
   // "Show finished": merged and abandoned conversations can be hidden; the choice is this account's, in this browser.
   const { session } = useAccountSession()
   const preferences = useMemo(() => scopedStorage(() => window.localStorage, session.scope), [session.scope])
@@ -54,14 +52,16 @@ export const ProjectRail = memo(function ProjectRail({
   const chooseShowFinished = (shown: boolean) => { setShowFinished(shown); writeShowFinished(preferences, shown) }
   const selectedProjectId = selected?.snapshot.projectId ?? null
   const revealId = revealProjectId ?? selectedProjectId
-  const items = projects?.status === 'loaded' ? projects.value : []
+  const items = useMemo(() => projects?.status === 'loaded' ? orderConversationsByActivity(projects.value) : [], [projects])
+  const [showAll, setShowAll] = useState(false)
+  const focusAfterRead = useFocusAfter(projects?.status === 'loading')
+  // The open conversation's project, and one just created, are listed however long ago the others were used.
+  const listedProjects = showAll ? items : items.filter((project, index) => index < RECENT_PROJECTS || project.id === selectedProjectId || project.id === revealProjectId)
 
   // The selected conversation's project opens with it (restored sessions, notifications).
-  const [revealed, setRevealed] = useState<string | null>(null)
-  if (revealId && revealed !== revealId) {
-    setRevealed(revealId)
-    if (!expanded.has(revealId)) setExpanded(new Set([...expanded, revealId]))
-  }
+  useLayoutEffect(() => {
+    if (revealId) setExpanded(current => current.has(revealId) ? current : new Set([...current, revealId]))
+  }, [revealId, setExpanded])
   useEffect(() => {
     for (const projectId of expanded) {
       if (!conversations[projectId]) reloadConversations(projectId)
@@ -94,39 +94,33 @@ export const ProjectRail = memo(function ProjectRail({
     return next
   })
   const count = items.length
+  if (projects?.status !== 'failed' && count === 0) return null
   return (
-    <WorkspaceRail className="project-rail" labelledBy="projects-title">
-      <WorkspaceHeader
-        actions={<CountBadge count={count} label={`${count} ${count === 1 ? 'project' : 'projects'}`} />}
-        title="Projects"
-        titleId="projects-title"
-      />
-      {modeSwitch}
-      {count > 0 && <label className="checkbox-label rail-filter">
-        <input checked={showFinished} onChange={event => chooseShowFinished(event.target.checked)} type="checkbox" />
-        <span>Show finished</span>
-      </label>}
-      {execution.unsupported ? <p className="coding-notice compact" role="status">
-        {count > 0 ? 'Open a project below to read its conversations. Creating a new branch requires Kubernetes.' : codingAlternative}
-      </p> : !execution.checking && <button aria-haspopup="dialog" className="rail-action" onClick={createProject} type="button">
-        <span className="rail-action-icon"><Icon name="plus" /></span>
-        <span><strong>New project</strong><small>Empty, from an agent’s files or one of its conversations, or cloned from GitHub</small></span>
-      </button>}
-      {notice}
-      {/* Status lines stay outside the list: a list owns only its items. */}
-      {projects?.status === 'loading' && <p className="muted" role="status">Loading projects…</p>}
+    <section aria-labelledby="projects-title" className="rail-section">
+      <div className="rail-section-heading">
+        <h3 className="context-label" id="projects-title">Projects</h3>
+        {count > 0 && <label className="checkbox-label rail-filter" title="Also list merged and abandoned conversations">
+          <input checked={showFinished} onChange={event => chooseShowFinished(event.target.checked)} type="checkbox" />
+          <span>Show finished</span>
+        </label>}
+      </div>
+      {execution.unsupported && count > 0 && <p className="coding-notice compact" role="status">
+        Open a project below to read its conversations. Creating a new branch requires Kubernetes.
+      </p>}
       {projects?.status === 'failed' && <div className="rail-error" role="alert">
         <p>{projects.error}</p>
-        <button className="secondary-button" onClick={() => { reloadProjects(); focusIfDropped(() => focusableByScript(document.getElementById('projects-title'))) }} type="button">Retry</button>
+        <button className="secondary-button" onClick={() => {
+          focusAfterRead(() => focusableByScript(document.getElementById('projects-title') ?? document.getElementById('chats-title')))
+          reloadProjects()
+        }} type="button">Retry</button>
       </div>}
-      {!execution.unsupported && !execution.checking && projects?.status === 'loaded' && count === 0 && <WorkspaceEmptyState headingLevel="h3" title="No projects yet"
-        description="Choose New project to start from scratch, copy an agent folder or clone from GitHub. Each conversation gets its own Git branch." />}
-      <div aria-label="Projects" className={`${workspaceClasses.list} project-list`} role="list">
-        {items.map(project => {
+      <div aria-label="Projects" className="project-list" role="list">
+        {listedProjects.map(project => {
           const open = expanded.has(project.id)
           const list = conversations[project.id]
           const upstream = upstreams[project.id]
           const listed = list?.status === 'loaded' ? list.value : null
+          const total = listed?.length ?? project.conversationCount
           const share = project.storageKind === 'local' ? null : storage[project.id] ?? null
           const offline = share?.state === 'offline'
           // The selected conversation is never hidden; the count badge keeps the total.
@@ -142,14 +136,14 @@ export const ProjectRail = memo(function ProjectRail({
                   <small>
                     {offline && <span className="tone-badge tone-danger project-storage-badge" title={share.reason ?? undefined}>
                       <Icon name="warning" />Offline</span>}
-                    <Icon name="branch" />{project.defaultBranch}
+                    <Icon name="branch" /><span className="project-source">{project.defaultBranch}
                     {upstream?.status === 'loaded' && upstream.value.configured
                       ? <> · {upstream.value.repositoryOwner}/{upstream.value.repositoryName}</> : null}
                     {project.storageKind !== 'local' && <> · <abbr title={storageKindLabel[project.storageKind]}>{project.storageKind.toUpperCase()}</abbr></>}
-                    {project.state === 'creating' && ' · creating…'}
+                    {project.state === 'creating' && ' · creating…'}</span>
                   </small>
                 </span>
-                {listed && <span className="count-badge" aria-hidden="true">{listed.length}</span>}
+                {total !== null && <span className="count-badge" aria-hidden="true">{total}</span>}
               </button>
               <button aria-haspopup="dialog" aria-label={`Settings for ${project.name}`} className="icon-button project-settings-button"
                 onClick={() => openSettings(project)} title="Project settings" type="button"><Icon name="sliders" /></button>
@@ -186,17 +180,27 @@ export const ProjectRail = memo(function ProjectRail({
           </section>
         })}
       </div>
-      {manageControls}
-    </WorkspaceRail>
+      {(showAll ? count > RECENT_PROJECTS : listedProjects.length < count) && <button aria-expanded={showAll} className="link-button rail-more"
+        onClick={() => setShowAll(!showAll)} type="button">{showAll ? 'Show recent projects only' : `All projects (${count})`}</button>}
+    </section>
   )
-})
+}
+
+/** Commits ahead of and behind the base branch: arrows on screen, the sentence for assistive technology. */
+export function AheadBehind({ ahead, behind, base }: { ahead: number; behind: number; base: string }) {
+  const label = aheadBehindLabel(ahead, behind, base)
+  return <span className="ahead-behind" title={label}>
+    <span aria-hidden="true">↑{ahead} ↓{behind}</span>
+    <span className="visually-hidden">{label}</span>
+  </span>
+}
 
 function CodingConversationRow({ conversation, agentName, base, selected, live, open }: {
   conversation: CodingConversationRow
   agentName: string | null
   base: string
   selected: boolean
-  live: ProjectRailProps['selected']
+  live: ProjectSectionProps['selected']
   open: () => void
 }) {
   // The selected row shows its live state; the others show what the list read reported.

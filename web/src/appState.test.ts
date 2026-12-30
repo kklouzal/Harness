@@ -6,7 +6,6 @@ import {
   decodeAcceptedTurn,
   captureEditRevision,
   latestRequestGuard,
-  adjacentConversationIdAfterDelete,
   applyToolCallStart,
   conversationSelectionMatches,
   decodeRunProviderMetrics,
@@ -22,7 +21,6 @@ import {
   reconcileToolCallStarts,
   reconcileToolExecutions,
   retainToolCallStartsForRun,
-  reconcileConversationResource,
   releaseRequest,
   relevantError,
   RunProviderMetricsDecodeError,
@@ -214,28 +212,6 @@ test('save and delete share one same-resource mutation guard', () => {
   const conversationMutation = acquireRequest(new Set<string>(), 'conversation-a')
   assert.strictEqual(acquireRequest(agentMutation, 'agent-a'), agentMutation)
   assert.strictEqual(acquireRequest(conversationMutation, 'conversation-a'), conversationMutation)
-})
-
-const listed = (...ids: string[]) => ids.map((id) => ({ id, projectId: id.startsWith('coding') ? 'project' : null }))
-
-test('post-delete selection prefers the following displayed conversation', () => {
-  const conversations = listed('first', 'target', 'following', 'last')
-  assert.equal(adjacentConversationIdAfterDelete(conversations, 'target'), 'following')
-  assert.equal(adjacentConversationIdAfterDelete(conversations, 'first'), 'target')
-})
-
-test('post-delete selection falls back to preceding only when no following item remains', () => {
-  assert.equal(adjacentConversationIdAfterDelete(listed('first', 'middle', 'last'), 'last'), 'middle')
-  assert.equal(adjacentConversationIdAfterDelete(listed('only'), 'only'), null)
-  assert.equal(adjacentConversationIdAfterDelete(listed('preserve'), 'missing'), null)
-})
-
-test('post-delete selection stays within the deleted conversation’s Chat page mode', () => {
-  // The Conversation rail skips coding conversations; deleting a coding conversation shows Coding's empty state.
-  assert.equal(adjacentConversationIdAfterDelete(listed('target', 'coding-next', 'following'), 'target'), 'following')
-  assert.equal(adjacentConversationIdAfterDelete(listed('previous', 'target', 'coding-next'), 'target'), 'previous')
-  assert.equal(adjacentConversationIdAfterDelete(listed('target', 'coding-only'), 'target'), null)
-  assert.equal(adjacentConversationIdAfterDelete(listed('plain', 'coding-target', 'coding-next'), 'coding-target'), null)
 })
 
 test('resource-scoped mutation error is hidden after switching while bootstrap remains', () => {
@@ -815,20 +791,9 @@ test('conversation-state validation rejects broken ownership and resource linkag
   assert.equal(isConversationState(mixedOwners, 'conversation-a'), false)
 })
 
-test('rename result reconciles A after A to B to A without applying stale edit effects', () => {
-  const conversations = [
-    { id: 'conversation-a', ownerUserId: 'owner-a', agentId: 'agent-a', title: 'A' },
-    { id: 'conversation-b', ownerUserId: 'owner-a', agentId: 'agent-a', title: 'B' },
-  ]
+test('a rename answered after A to B to A applies no stale edit effects', () => {
   const request = { agentId: 'agent-a', conversationId: 'conversation-a', version: 1 }
   const afterReturnToA = { agentId: 'agent-a', conversationId: 'conversation-a', version: 3 }
-  const updated = { ...conversations[0], title: 'Renamed A' }
-
-  assert.deepEqual(
-    reconcileConversationResource(conversations, updated, 'agent-a')
-      .find((conversation) => conversation.id === 'conversation-a'),
-    updated,
-  )
   assert.equal(conversationSelectionMatches(request, afterReturnToA), false)
   assert.equal(conversationSelectionMatches(request, {
     agentId: 'agent-a',

@@ -20,7 +20,7 @@ internal static class FeatureEndpoints
         app.MapPost("/api/agents", CreateAgentAsync);
         app.MapPut("/api/agents/{agentId:guid}", UpdateAgentAsync);
         app.MapDelete("/api/agents/{agentId:guid}", DeleteAgentAsync);
-        app.MapGet("/api/agents/{agentId:guid}/conversations", ListConversationsAsync);
+        app.MapConversationList();
         app.MapPost("/api/agents/{agentId:guid}/conversations", CreateConversationAsync);
         app.MapPut("/api/conversations/{conversationId:guid}", UpdateConversationAsync);
         app.MapGet("/api/conversations/search", SearchConversationsAsync);
@@ -1420,68 +1420,17 @@ internal static class FeatureEndpoints
         return Results.Ok(response);
     }
 
-    private static async Task<IResult> ListConversationsAsync(
-        Guid agentId,
-        IConfiguration configuration,
-        CurrentIdentity currentIdentity,
-        CancellationToken cancellationToken)
-    {
-        const string sql = $"""
-            SELECT EXISTS (
-                SELECT 1 FROM agents
-                WHERE id = @agent_id AND owner_user_id = @owner_user_id
-            );
-
-            SELECT c.id, c.owner_user_id, c.agent_id, c.title, c.provider_id, p.name,
-                   c.selected_model, c.reasoning_effort, cc.project_id, t.parent_conversation_id,
-                   {ConversationDirectory.LastActivitySql}, c.created_at, {ChannelChatterEndpoints.ChatterConversationSql}
-            FROM conversations c INNER JOIN providers p ON p.id=c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)
-            LEFT JOIN coding_conversations cc ON cc.conversation_id = c.id
-            LEFT JOIN team_members t ON t.conversation_id = c.id
-            WHERE c.agent_id = @agent_id AND c.owner_user_id = @owner_user_id
-              AND NOT EXISTS (
-                  SELECT 1 FROM cron_jobs j WHERE j.conversation_id=c.id)
-            ORDER BY title, id;
-            """;
-
-        var conversations = new List<ConversationResponse>();
-        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("agent_id", agentId);
-        command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        await reader.ReadAsync(cancellationToken);
-        if (!reader.GetBoolean(0))
-        {
-            return ApiErrors.NotFound("agent");
-        }
-
-        await reader.NextResultAsync(cancellationToken);
-        while (await reader.ReadAsync(cancellationToken))
-        {
-            // The list alone carries these times: the rail orders by the newest turn, else by creation.
-            conversations.Add(ReadConversationResponse(reader) with
-            {
-                LastActivityAt = reader.IsDBNull(10) ? null : reader.GetDateTime(10),
-                CreatedAt = reader.IsDBNull(11) ? null : reader.GetDateTime(11),
-                ChannelChatter = reader.GetBoolean(12),
-            });
-        }
-
-        return Results.Ok(conversations);
-    }
-
     internal const int MaxConversationSearchLength = 100;
     internal const int MaxConversationSearchResults = 50;
 
     internal sealed record ConversationSearchResult(
         Guid Id, Guid AgentId, string AgentName, string Title, Guid? ProjectId, DateTime? LastActivityAt, DateTime? CreatedAt);
 
-    // GET /api/conversations/search?q=&limit=: the caller's conversations of every agent whose title contains the text
-    // (case-insensitive, the text taken literally), most recently active first. The same conversations the rails list:
-    // no cron-job conversations and no subagent children. Titles only: an account has at most a few thousand
-    // conversations, which the owner index reads directly; searching message text needs a text index of its own.
+    // GET /api/conversations/search?q=&limit=: the caller's conversations of every agent whose title, or whose agent's
+    // name, contains the text (case-insensitive, the text taken literally): those matching by title first, each group most
+    // recently active first. The same conversations the web's list shows: no cron-job conversations and no subagent
+    // children. No message text: an account has at most a few thousand conversations, which the owner index reads
+    // directly; searching message text needs a text index of its own.
     private static async Task<IResult> SearchConversationsAsync(
         string? q, int? limit, IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
     {
@@ -1495,12 +1444,13 @@ internal static class FeatureEndpoints
             FROM conversations c
             INNER JOIN agents a ON a.id=c.agent_id AND a.owner_user_id=c.owner_user_id
             LEFT JOIN coding_conversations cc ON cc.conversation_id=c.id
+            CROSS JOIN LATERAL (SELECT c.title ILIKE '%' || @pattern || '%' ESCAPE '\' AS title) match
             LEFT JOIN LATERAL (SELECT {ConversationDirectory.LastActivitySql} AS last_activity_at) activity ON true
             WHERE c.owner_user_id=@owner
-              AND c.title ILIKE '%' || @pattern || '%' ESCAPE '\'
+              AND (match.title OR a.name ILIKE '%' || @pattern || '%' ESCAPE '\')
               AND NOT EXISTS (SELECT 1 FROM cron_jobs j WHERE j.conversation_id=c.id)
               AND NOT EXISTS (SELECT 1 FROM team_members t WHERE t.conversation_id=c.id)
-            ORDER BY activity.last_activity_at DESC NULLS LAST, c.title, c.id
+            ORDER BY match.title DESC, activity.last_activity_at DESC NULLS LAST, c.title, c.id
             LIMIT @limit;
             """;
         var results = new List<ConversationSearchResult>();
@@ -3678,7 +3628,7 @@ internal static class FeatureEndpoints
     /// A conversation as every conversation endpoint returns it. <paramref name="ProjectId"/> names the
     /// coding project of a coding conversation (its <c>coding_conversations</c> row, from its creation or since the
     /// chat moved into the project, <see cref="ProjectFromConversation"/>) and is null for an ordinary conversation;
-    /// the web's Chat and Coding modes are split by it.
+    /// the web lists it under Projects or Chats, and shows the coding tools or not, by it.
     /// <c>ParentConversationId</c> is the delegating conversation of a subagent child (its <c>team_members</c>
     /// row, fixed at creation) and null otherwise; the web shows a child only inside its parent.
     /// </summary>
@@ -3687,14 +3637,18 @@ internal static class FeatureEndpoints
         Guid ProviderId, string ProviderName, string SelectedModel, string? ReasoningEffort, Guid? ProjectId,
         Guid? ParentConversationId,
         // When the conversation's newest turn started, else when it was created, and when it was created; only
-        // GET /api/agents/{id}/conversations sets them (null there: created before schema 21, and for the first, no turn yet).
+        // GET /api/conversations and the create response set them (null there: created before schema 21, and for the first, no turn yet).
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         DateTime? LastActivityAt = null,
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         DateTime? CreatedAt = null,
         // A multi-user conversation of a Cloak channel binding, whose channel chatter the web can show
         // (ChannelChatterEndpoints.ChatterConversationSql); read by every endpoint that returns a conversation.
-        bool ChannelChatter = false);
+        bool ChannelChatter = false,
+        // The scheduled job whose own conversation this is, which the web opens as the job's run history; only
+        // GET /api/conversations?ids= can name such a conversation.
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        Guid? CronJobId = null);
 
     /// <summary>Reads the ten conversation columns, in <see cref="ConversationResponse"/> order.</summary>
     internal static ConversationResponse ReadConversationResponse(NpgsqlDataReader reader) => new(

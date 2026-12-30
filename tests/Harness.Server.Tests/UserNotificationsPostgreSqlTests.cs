@@ -635,9 +635,10 @@ public sealed class UserNotificationsPostgreSqlTests
             Assert.Equal("attention-pages-v1", root.GetProperty("protocol").GetString());
             Assert.Equal(53, root.GetProperty("totalCount").GetInt64());
             Assert.Equal(JsonValueKind.Null, root.GetProperty("previousCursor").ValueKind);
-            Assert.Equal(JsonValueKind.Null, root.GetProperty("agent").ValueKind);
             Assert.Equal(JsonValueKind.Null, root.GetProperty("selected").ValueKind);
             Assert.Equal(expected[..50], Executions(root));
+            // Every conversation that waits, for the list's badges, also those beyond this page.
+            Assert.Equal(conversations.Select(conversation => conversation.Id).Order(), PendingConversations(root).Order());
             var next = root.GetProperty("nextCursor").GetString()!;
 
             using var lastPage = await GetJsonAsync(ownerClient,
@@ -654,30 +655,27 @@ public sealed class UserNotificationsPostgreSqlTests
 
             var selected = conversations[^1];
             using var scoped = await GetJsonAsync(ownerClient,
-                $"/api/notifications/state/v2?agentId={first.AgentId}&conversationId={selected.Id}", token);
-            var agent = scoped.RootElement.GetProperty("agent");
-            Assert.Equal(first.AgentId, agent.GetProperty("agentId").GetGuid());
-            Assert.Equal(conversations.Select(conversation => conversation.Id).Order(),
-                agent.GetProperty("pendingConversationIds").EnumerateArray().Select(id => id.GetGuid()));
+                $"/api/notifications/state/v2?conversationId={selected.Id}", token);
             var point = scoped.RootElement.GetProperty("selected");
             Assert.Equal(selected.Id, point.GetProperty("conversationId").GetGuid());
             Assert.Equal(selected.Id, point.GetProperty("pendingQuestion").GetProperty("conversationId").GetGuid());
 
             // Another owner's identifiers read as absence and are never disclosed.
             using var foreignPoint = await GetJsonAsync(ownerClient,
-                $"/api/notifications/state/v2?agentId={foreign.AgentId}&conversationId={foreign.Id}", token);
-            Assert.Empty(foreignPoint.RootElement.GetProperty("agent").GetProperty("pendingConversationIds").EnumerateArray());
+                $"/api/notifications/state/v2?conversationId={foreign.Id}", token);
+            Assert.DoesNotContain(foreign.Id, PendingConversations(foreignPoint.RootElement));
             Assert.Equal(JsonValueKind.Null,
                 foreignPoint.RootElement.GetProperty("selected").GetProperty("pendingQuestion").ValueKind);
             using var otherPage = await GetJsonAsync(otherClient, "/api/notifications/state/v2", token);
             Assert.Equal(1, otherPage.RootElement.GetProperty("totalCount").GetInt64());
             Assert.Equal(foreign.Id, Assert.Single(otherPage.RootElement.GetProperty("pendingQuestions").EnumerateArray())
                 .GetProperty("conversationId").GetGuid());
+            Assert.Equal([foreign.Id], PendingConversations(otherPage.RootElement));
 
             foreach (var malformed in new[]
                      {
                          "cursor=a1.00", "cursor=a01.00000000000000000000000000000000", "cursor=a1.0&cursor=a2.0",
-                         "conversationId=nope", "agentId=", "limit=10", $"conversationId={selected.Id:N}"
+                         "conversationId=nope", $"agentId={first.AgentId}", "limit=10", $"conversationId={selected.Id:N}"
                      })
             {
                 using var rejected = await ownerClient.GetAsync($"/api/notifications/state/v2?{malformed}", token);
@@ -700,6 +698,8 @@ public sealed class UserNotificationsPostgreSqlTests
             Assert.Equal(JsonValueKind.Null, emptied.RootElement.GetProperty("previousCursor").ValueKind);
             Assert.Equal(JsonValueKind.Null, emptied.RootElement.GetProperty("nextCursor").ValueKind);
 
+            static Guid[] PendingConversations(JsonElement page) => page.GetProperty("pendingConversationIds").EnumerateArray()
+                .Select(id => id.GetGuid()).ToArray();
             static Guid[] Executions(JsonElement page) => page.GetProperty("pendingQuestions").EnumerateArray()
                 .Select(question => question.GetProperty("executionId").GetGuid()).ToArray();
         }

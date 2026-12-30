@@ -96,7 +96,7 @@ try {
       if (path === '/api/health/live') return json({ status: 'live' })
       if (path === '/api/health/ready') return json({ status: 'ready', database: 'ready' })
       if (path === '/api/me') return json({ id: fixtureUserId, displayName: 'Fixture user', recoveryEmail: null })
-      if (path === `/api/agents/${agentId}/conversations` || path === '/api/conversations') return json([])
+      if (path === '/api/conversations') return json({ conversations: [], nextCursor: null })
       if (path === '/api/push/configuration') return json({ available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true })
       if (path === '/api/notifications/state/v2') return json(attentionPage(url))
       if (path === '/api/notifications/events/v2') return route.fulfill({ contentType: 'text/event-stream', body: ': isolated fixture\n\n' })

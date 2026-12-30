@@ -1,6 +1,6 @@
 import { memo, useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { BrandMark, Icon, workspaceViewIcons } from './icons.tsx'
-import type { Agent, CurrentUser, Health, ProviderOutage, ProviderStatus } from './appTypes.ts'
+import type { CurrentUser, Health, ProviderOutage, ProviderStatus } from './appTypes.ts'
 import { notificationText, type HarnessNotification } from './notifications.ts'
 import { chatSetupCopy, type ChatSetupNeed, type ChatSetupTarget } from './chatSetup.ts'
 import { compactModelName, providerRuntimeRows, shellHealthLabel } from './shellStatus.ts'
@@ -273,13 +273,16 @@ export const NotificationToasts = memo(function NotificationToasts({ toasts, ope
 
 /** Shell-level error channels relevant to the current selection. */
 export const ShellErrors = memo(function ShellErrors({
-  bootstrapError, retryAgents, directoryError, retryDirectory, dismissMissingCreation, conversationError, conversationErrorReloadable, mutationError, composerStorageWarning, reloadConversation,
+  bootstrapError, retryAgents, directoryError, retryDirectory, conversationProblem, retryConversation, dismissConversationProblem, conversationError, conversationErrorReloadable, mutationError, composerStorageWarning, reloadConversation,
 }: {
   bootstrapError: string | null
   retryAgents: () => void
   directoryError: string | null
   retryDirectory: () => void
-  dismissMissingCreation: (() => void) | null
+  /** A conversation that could not be opened: read again unless the server said that it does not exist. */
+  conversationProblem: { message: string; missing: boolean } | null
+  retryConversation: () => void
+  dismissConversationProblem: () => void
   conversationError: string | null
   /** Whether the conversation error belongs to the selected conversation and may be retried by reloading it. */
   conversationErrorReloadable: boolean
@@ -294,7 +297,7 @@ export const ShellErrors = memo(function ShellErrors({
     if (!pressed.current) return
     pressed.current = false
     focusIfDropped(() => focusableByScript(list.current), { preventScroll: true })
-  }, [bootstrapError, directoryError, conversationError])
+  }, [bootstrapError, directoryError, conversationProblem, conversationError])
   return (
     <div className="error-list" onClick={(event) => { if (event.target instanceof Element && event.target.closest('button')) pressed.current = true }} ref={list}>
       {bootstrapError && (
@@ -307,7 +310,13 @@ export const ShellErrors = memo(function ShellErrors({
         <span>{directoryError}</span>
         <div className="directory-error-actions">
           <button onClick={retryDirectory} title="Retry loading conversations" type="button">Retry</button>
-          {dismissMissingCreation && <button className="secondary-button" onClick={dismissMissingCreation} type="button">Dismiss</button>}
+        </div>
+      </div>}
+      {conversationProblem && <div className="error" role="alert">
+        <span>{conversationProblem.message}</span>
+        <div className="directory-error-actions">
+          {!conversationProblem.missing && <button onClick={retryConversation} title="Try to open the conversation again" type="button">Retry</button>}
+          <button className="secondary-button" onClick={dismissConversationProblem} type="button">Dismiss</button>
         </div>
       </div>}
       {conversationError && (
@@ -326,12 +335,10 @@ export const ShellErrors = memo(function ShellErrors({
 
 /** Navigation to drafts and queued turns in other conversations. */
 export const UnsentWorkNavigation = memo(function UnsentWorkNavigation({
-  unsentWork, agents, reconciledConversationAgentId, openUnsentWork, removeOrphanedUnsentWork,
+  unsentWork, openUnsentWork, removeOrphanedUnsentWork,
 }: {
   unsentWork: UnsentWorkItem[]
-  agents: Agent[]
-  reconciledConversationAgentId: string | null
-  openUnsentWork: (conversationId: string, agentId: string | null) => void
+  openUnsentWork: (conversationId: string) => void
   removeOrphanedUnsentWork: (conversationId: string) => void
 }) {
   if (unsentWork.length === 0) return null
@@ -340,28 +347,25 @@ export const UnsentWorkNavigation = memo(function UnsentWorkNavigation({
       <strong>Unsent work</strong>
       <div>
         {unsentWork.map((item) => {
-          const agentAvailable = item.agentId !== null && agents.some((agent) => agent.id === item.agentId)
-          const loadingTarget = agentAvailable && item.agentId !== reconciledConversationAgentId
-          const navigable = item.routeStatus === 'routable' || loadingTarget
-          // A different agent's unverified queue can start dispatching when opened.
-          // Keep local removal available without making the person open it first.
+          const unread = item.routeStatus === 'unresolved'
+          const navigable = item.routeStatus !== 'missing'
+          // A queue can start dispatching when its conversation is opened. Keep local removal
+          // available without making the person open one that could not be read first.
           const removable = item.routeStatus !== 'routable'
           return <span className={item.headStatus !== 'ready' ? 'attention' : ''} key={item.conversationId}>
-            <button disabled={!navigable} onClick={() => openUnsentWork(item.conversationId, item.agentId)} type="button">
+            <button disabled={!navigable} onClick={() => openUnsentWork(item.conversationId)} type="button">
               {item.title}{item.draft && ' · Draft'}{item.queuedCount > 0 && ` · ${item.queuedCount} queued`}
               {item.queuedCount > 0 && item.headStatus === 'ready' && navigable ? ' (sends when opened)' : ''}
               {item.headStatus === 'failed' ? ' · First message failed' : item.headStatus === 'ambiguous' ? ' · Delivery unknown' : ''}
-              {loadingTarget ? ' · Check conversation' : !navigable ? ' · Conversation unavailable' : ''}
+              {unread ? ' · Check conversation' : !navigable ? ' · Conversation unavailable' : ''}
             </button>
-            {removable && item.removalWarning !== null && <ConfirmButton className="danger" confirmLabel="Confirm remove" label={`Remove ${loadingTarget ? 'local' : 'orphaned'} unsent work for ${item.title}`}
+            {removable && item.removalWarning !== null && <ConfirmButton className="danger" confirmLabel="Confirm remove" label={`Remove ${unread ? 'local' : 'orphaned'} unsent work for ${item.title}`}
               message={item.removalWarning} onConfirm={keepFocusInSection(async () => removeOrphanedUnsentWork(item.conversationId))}>Remove</ConfirmButton>}
           </span>
         })}
       </div>
     </nav>
   )
-}, (previous, next) => previous.agents === next.agents
-  && previous.reconciledConversationAgentId === next.reconciledConversationAgentId
-  && previous.openUnsentWork === next.openUnsentWork
+}, (previous, next) => previous.openUnsentWork === next.openUnsentWork
   && previous.removeOrphanedUnsentWork === next.removeOrphanedUnsentWork
   && JSON.stringify(previous.unsentWork) === JSON.stringify(next.unsentWork))

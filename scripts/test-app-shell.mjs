@@ -12,6 +12,7 @@ import { EventEmitter, once } from 'node:events'
 import { fileURLToPath } from 'node:url'
 import { companionFixtureBody } from './companion-test-fixture.mjs'
 import { attentionPage } from './attention-test-fixture.mjs'
+import { conversationList } from './conversation-list-fixture.mjs'
 import { fixtureStorageKey, installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
 
 const COMPOSER_SESSION_KEY = fixtureStorageKey(COMPOSER_SESSION_NAME)
@@ -24,6 +25,18 @@ import { dragFiles } from './file-drag-fixture.mjs'
 // The whole heading, exactly. Once the conversation's runs have loaded it also holds the last turn's timer, so an exact name
 // matched only if the wait saw the heading before they arrived, which left a load-dependent race in these two waits.
 const conversationTitle = (name) => new RegExp(`^${name}( (Current|Last) turn elapsed time: [\\d:]+)?$`)
+
+// The one conversation list: a chat's row by its title, and a new chat with an agent chosen in the dialog.
+const chatRow = (page, title) => page.locator('.workspace-rail .conversation-row').filter({ has: page.locator('strong', { hasText: new RegExp(`^${title}$`) }) })
+const openChat = (page, title) => chatRow(page, title).click()
+const startButton = (page) => page.locator('.workspace-rail').getByRole('button', { name: 'New conversation', exact: true })
+const startChat = async (page, agentName) => {
+  await startButton(page).click()
+  const dialog = page.getByRole('dialog', { name: 'New conversation' })
+  await dialog.getByRole('radio', { name: new RegExp(`^${agentName}`) }).check()
+  await dialog.getByRole('button', { name: 'Start chat', exact: true }).click()
+  await dialog.waitFor({ state: 'detached' })
+}
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
@@ -38,7 +51,9 @@ const uuid = (n) => `10000000-0000-4000-8000-${String(n).padStart(12, '0')}`
 const agentA = uuid(1), agentB = uuid(2), agentC = uuid(3)
 const alpha = uuid(11), empty = uuid(12), beta = uuid(13)
 const stamp = (s) => new Date(Date.UTC(2026, 9, 1, 0, 0, s)).toISOString()
-const conversation = (id, agentId, title) => ({ id, ownerUserId: 'fixture-user', agentId, title,
+// The list is ordered by the newest turn: Alpha, then Empty, then Beta.
+const lastActivity = { [alpha]: stamp(40), [empty]: stamp(30), [beta]: stamp(20) }
+const conversation = (id, agentId, title) => ({ id, ownerUserId: 'fixture-user', agentId, title, lastActivityAt: lastActivity[id] ?? null,
   providerId: 'provider-a', providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, projectId: null, parentConversationId: null })
 const run = (id, conversationId, status, s, error = null) => ({ id, ownerUserId: 'fixture-user', conversationId, status,
   createdAt: stamp(s), startedAt: stamp(s), completedAt: status === 'running' ? null : stamp(s + 1), error,
@@ -276,7 +291,7 @@ try {
     const page = await context.newPage(); page.setDefaultTimeout(15000)
     const state = { requests: [], errors: [], hold: new Map(), abort: new Set(), maintenanceFails: false, requeued: 0,
       reasoningFails: false, failed: [], callDetailsFails: false, callDetailsOverrides: new Map(), authenticationEvents: new EventEmitter(), providersFail: false,
-      wikiPages: {}, wikiPaged: new Set() }
+      wikiPages: {}, wikiPaged: new Set(), created: [] }
     page.on('pageerror', (error) => state.errors.push(error.message))
     page.on('requestfailed', (request) => state.failed.push({ path: new URL(request.url()).pathname, error: request.failure()?.errorText }))
     if (clock) await page.clock.install()
@@ -465,15 +480,21 @@ try {
         agents = agents.filter((agent) => agent.id !== agentMatch[1])
         return route.fulfill({ status: 204 })
       }
-      if (p === `/api/agents/${agentA}/conversations`) {
-        const listed = (state.agentAConversations ?? [conversation(alpha, agentA, 'Alpha conversation'), conversation(empty, agentA, 'Empty conversation')])
-          .map(value => channels?.chatModels[value.id] ? { ...value, selectedModel: channels.chatModels[value.id] } : value)
+      if (p === '/api/conversations') {
+        const listed = conversationList(url, (state.conversations ?? [conversation(alpha, agentA, 'Alpha conversation'), conversation(empty, agentA, 'Empty conversation'),
+          conversation(beta, agentB, 'Beta conversation')]).concat(state.created).filter((value) => agents.some((agent) => agent.id === value.agentId))
+          .map(value => channels?.chatModels[value.id] ? { ...value, selectedModel: channels.chatModels[value.id] } : value))
         // A read answered late still carries what the list was when it was asked.
-        await state.listGate
+        if (!url.searchParams.has('ids')) await state.listGate
         return json(listed)
       }
-      if (p === `/api/agents/${agentB}/conversations`) return json([conversation(beta, agentB, 'Beta conversation')])
-      if (p === `/api/agents/${agentC}/conversations`) return json([])
+      const creation = /^\/api\/agents\/([^/]+)\/conversations$/.exec(p)
+      if (creation && request.method() === 'POST') {
+        const created = { ...conversation(uuid(20 + state.created.length), creation[1], request.postDataJSON().title), lastActivityAt: stamp(60 + state.created.length) }
+        state.created.push(created)
+        messages[created.id] = []; runs[created.id] = []
+        return json(created, 201)
+      }
       if (/\/memory-wiki\/maintenance$/.test(p)) return state.maintenanceFails ? json({ error: 'Controlled status failure' }, 503) : json(maintenance)
       const wikiDirectory = /^\/api\/agents\/([^/]+)\/memory-wiki\/directory$/.exec(p)
       if (wikiDirectory) {
@@ -636,12 +657,6 @@ try {
         // xterm's helper textarea class appears in both its code and stylesheet.
         assert.doesNotMatch(text, /xterm-helper-textarea/, `${request.path} carries the terminal library`)
       }
-    })
-
-    await check('count badges read their full label, not a bare number', async () => {
-      const badge = page.locator('[data-view="chat"] .workspace-rail .count-badge')
-      assert.equal(await badge.locator('.visually-hidden').textContent(), '2 conversations')
-      assert.equal(await badge.locator('[aria-hidden="true"]').textContent(), '2')
     })
 
     await check('speaker headings give each message a keyboard navigation point below the conversation title', async () => {
@@ -985,28 +1000,29 @@ try {
       assert.equal(estimates() - before, 0)
     })
 
-    await check('Chat dropdown switches agents while independent editor browsing preserves Chat and drafts', async () => {
+    await check('the list opens the chats of every agent while independent editor browsing preserves Chat and drafts', async () => {
       const alphaReads = requested(new RegExp(`/api/conversations/${alpha}/messages`)).length
-      const betaLists = requested(new RegExp(`/api/agents/${agentB}/conversations`)).length
+      const listReads = requested(/^\/api\/conversations(\?|$)/).length
       await page.getByRole('button', { name: 'Agents', exact: true }).click()
       await page.getByRole('button', { name: /^Beta agent/ }).click()
       await page.waitForFunction(() => document.querySelector('#edit-agent-name')?.value === 'Beta agent')
       await page.locator('#edit-agent-prompt').fill('Unsent editor draft')
       await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
-      assert.equal(await page.getByRole('combobox', { name: 'Agent', exact: true }).inputValue(), agentA)
-      assert.equal(requested(new RegExp(`/api/agents/${agentB}/conversations`)).length, betaLists)
+      assert.equal(requested(/^\/api\/conversations(\?|$)/).length, listReads)
       assert.equal(requested(new RegExp(`/api/conversations/${alpha}/messages`)).length, alphaReads)
-      const selector = page.locator('.agent-selector')
-      // The rail header, then the Conversation/Coding switch, then the agent selector.
-      assert.deepEqual(await selector.evaluate((element) => [element.previousElementSibling?.className,
-        element.previousElementSibling?.previousElementSibling?.querySelector('h2')?.textContent]), ['chat-mode-bar', 'Conversations'])
-      await page.getByRole('combobox', { name: 'Agent', exact: true }).selectOption(agentB)
+      // No mode switch and no agent choice: the chats of both agents, each naming its agent.
+      assert.equal(await page.getByRole('combobox', { name: 'Agent', exact: true }).count(), 0)
+      assert.deepEqual((await page.locator('.workspace-rail .conversation-row .agent-list-copy').allTextContents()).map((text) => text.replace(/ · .*$/, '')),
+        ['Alpha conversationAlpha agent', 'Empty conversationAlpha agent', 'Beta conversationBeta agent'])
+      assert.equal(await chatRow(page, 'Alpha conversation').getAttribute('aria-current'), 'true')
+      await openChat(page, 'Beta conversation')
       await page.getByRole('heading', { name: 'Beta conversation' }).waitFor()
       await page.locator('[data-transcript-key]').first().waitFor()
       assert.ok(requested(new RegExp(`/api/conversations/${beta}/messages`)).length >= 1)
       const betaReads = requested(new RegExp(`/api/conversations/${beta}/messages`)).length
       await page.locator('#message').fill('Beta Chat draft')
-      await page.locator('#chat-agent').selectOption(agentB)
+      // The open chat's own row changes nothing.
+      await openChat(page, 'Beta conversation')
       assert.equal(await page.getByRole('heading', { name: 'Beta conversation' }).count(), 1)
       assert.equal(await page.locator('#message').inputValue(), 'Beta Chat draft')
       assert.equal(requested(new RegExp(`/api/conversations/${beta}/messages`)).length, betaReads)
@@ -1019,8 +1035,8 @@ try {
       await discard.waitFor({ state: 'detached' })
       await page.waitForFunction(() => document.querySelector('#edit-agent-name')?.value === 'Alpha agent')
       await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
-      assert.equal(await page.getByRole('combobox', { name: 'Agent', exact: true }).inputValue(), agentB)
       await page.getByRole('heading', { name: 'Beta conversation' }).waitFor()
+      assert.equal(await page.locator('#message').inputValue(), 'Beta Chat draft')
     })
 
     await check('browser history moves between views and a reload reopens the routed view', async () => {
@@ -2993,34 +3009,31 @@ try {
     const { context, page, state, gate, requested } = await open()
     const releaseAgents = gate(/^\/api\/agents$/)
     await page.goto(origin)
-    await check('Chat selector distinguishes loading from an available agent', async () => {
-      const selector = page.getByRole('combobox', { name: 'Agent', exact: true })
-      assert.equal(await selector.isDisabled(), true)
-      assert.equal(await selector.inputValue(), '')
-      assert.equal(await selector.innerText(), 'Loading agents…')
+    await check('the list says that it loads, and offers both ways to start once the agents are known', async () => {
+      await page.locator('.workspace-rail').getByText('Loading conversations…').waitFor()
+      assert.equal(await page.locator('.rail-new-conversation').count(), 0)
       releaseAgents()
-      await page.waitForFunction((id) => document.querySelector('#chat-agent')?.value === id, agentA)
-      assert.equal(await selector.isEnabled(), true)
+      await startButton(page).waitFor()
+      assert.deepEqual(await page.locator('.rail-new-conversation').allTextContents(), ['New conversation', 'New project'])
     })
     releaseAgents()
     await page.getByRole('heading', { name: 'Alpha conversation' }).waitFor()
-    await check('rapid Chat agent switches reject a delayed prior directory and clear the old composer immediately', async () => {
+    await check('rapid selection between chats of two agents shows only the last one and keeps the draft', async () => {
       await page.locator('#message').fill('Keep Alpha draft')
-      const releaseBeta = gate(new RegExp(`/api/agents/${agentB}/conversations$`))
+      const releaseBeta = gate(new RegExp(`/api/conversations/${beta}/`))
       try {
-        const betaRequested = page.waitForRequest((request) => new URL(request.url()).pathname === `/api/agents/${agentB}/conversations`)
-        await page.locator('#chat-agent').selectOption(agentB)
+        const betaRequested = page.waitForRequest((request) => new URL(request.url()).pathname.startsWith(`/api/conversations/${beta}/`))
+        await openChat(page, 'Beta conversation')
         await betaRequested
-        assert.equal(await page.locator('#message').count(), 0)
+        assert.equal(await page.locator('#message').inputValue(), '')
         assert.equal(await page.getByRole('heading', { name: 'Alpha conversation' }).count(), 0)
-        await page.locator('#chat-agent').selectOption(agentA)
+        await openChat(page, 'Alpha conversation')
         await page.getByRole('heading', { name: 'Alpha conversation' }).waitFor()
         assert.equal(await page.locator('#message').inputValue(), 'Keep Alpha draft')
         releaseBeta()
         await page.waitForTimeout(100)
-        assert.equal(await page.locator('#chat-agent').inputValue(), agentA)
         assert.equal(await page.getByRole('heading', { name: 'Beta conversation' }).count(), 0)
-        assert.equal(requested(new RegExp(`/api/conversations/${beta}/messages`)).length, 0)
+        assert.equal(await page.locator('#message').inputValue(), 'Keep Alpha draft')
         assert.deepEqual(state.errors, [])
       } finally { releaseBeta() }
     })
@@ -3048,27 +3061,27 @@ try {
         await page.getByRole('button', { name: /^Alpha agent/ }).click()
         await page.locator('#edit-agent-prompt').fill('Alpha editor draft')
         await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
-        const creation = page.locator('details.conversation-controls:has(summary[aria-label="New conversation options"])')
-        await creation.locator('summary').click()
-        const creationAgent = creation.getByRole('combobox', { name: 'Agent for this chat', exact: true })
-        await creationAgent.selectOption(agentB)
+        await startButton(page).click()
+        const creation = page.getByRole('dialog', { name: 'New conversation' })
+        await creation.getByRole('radio', { name: /^Beta agent/ }).check()
         const saved = page.waitForResponse((response) => response.request().method() === 'PUT' && new URL(response.url()).pathname === `/api/agents/${agentB}`)
         release()
         await (await saved).finished()
-        await page.locator('#chat-agent option').filter({ hasText: 'Beta renamed' }).waitFor({ state: 'attached' })
-        assert.equal(await creationAgent.inputValue(), agentB)
-        await creation.locator('summary').click()
+        await creation.getByRole('radio', { name: /^Beta renamed/ }).waitFor()
+        assert.equal(await creation.getByRole('radio', { name: /^Beta renamed/ }).isChecked(), true)
+        await page.keyboard.press('Escape')
+        await creation.waitFor({ state: 'detached' })
         await page.getByRole('button', { name: 'Agents', exact: true }).click()
         await page.getByRole('button', { name: /^Beta renamed/ }).waitFor()
         assert.equal(await page.locator('#edit-agent-name').inputValue(), 'Alpha agent')
         assert.equal(await page.locator('#edit-agent-prompt').inputValue(), 'Alpha editor draft')
         await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
-        assert.equal(await page.locator('#chat-agent').inputValue(), agentA)
+        assert.equal(await page.getByRole('heading', { name: 'Alpha conversation' }).count(), 1)
         assert.equal(await page.locator('#message').inputValue(), 'Preserve Chat Alpha')
         assert.equal(requested(new RegExp(`/api/agents/${agentB}/conversations`)).length, 0)
       } finally { release() }
     })
-    await check('creating and deleting an unselected agent changes the editor and dropdown without navigating Chat', async () => {
+    await check('creating and deleting an unused agent changes the editor and the agents a new chat offers without navigating Chat', async () => {
       await page.getByRole('button', { name: 'Agents', exact: true }).click()
       await page.getByRole('button', { name: /Create agent.*Define a new assistant/ }).click()
       await page.locator('#new-agent-name').fill('Gamma agent')
@@ -3082,15 +3095,17 @@ try {
       await page.getByRole('dialog', { name: 'Discard unsaved changes?' }).getByRole('button', { name: 'Discard', exact: true }).click()
       await page.waitForFunction(() => document.querySelector('#edit-agent-name')?.value === 'Gamma agent')
       await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
-      assert.equal(await page.locator('#chat-agent').inputValue(), agentA)
+      assert.equal(await page.getByRole('heading', { name: 'Alpha conversation' }).count(), 1)
       assert.equal(await page.locator('#message').inputValue(), 'Preserve Chat Alpha')
-      assert.equal(await page.locator('#chat-agent option').filter({ hasText: 'Gamma agent' }).count(), 1)
+      await startButton(page).click()
+      await page.getByRole('dialog', { name: 'New conversation' }).getByRole('radio', { name: /^Gamma agent/ }).waitFor()
+      await page.keyboard.press('Escape')
       await page.getByRole('button', { name: 'Agents', exact: true }).click()
       await page.getByRole('button', { name: 'Delete Gamma agent', exact: true }).click()
       await page.getByRole('button', { name: 'Confirm delete', exact: true }).click()
       await page.getByRole('button', { name: /^Gamma agent/ }).waitFor({ state: 'detached' })
       await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
-      assert.equal(await page.locator('#chat-agent').inputValue(), agentA)
+      assert.equal(await page.getByRole('heading', { name: 'Alpha conversation' }).count(), 1)
       assert.equal(await page.locator('#message').inputValue(), 'Preserve Chat Alpha')
       assert.equal(requested(new RegExp(`/api/agents/${agentC}/conversations`)).length, 0)
       assert.deepEqual(state.errors, [])
@@ -3118,7 +3133,7 @@ try {
         await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
         // The messages read follows the window-start read, so the heading can show before it is sent: count after it.
         const betaRead = page.waitForResponse((response) => new RegExp(`/api/conversations/${beta}/messages`).test(new URL(response.url()).pathname))
-        await page.locator('#chat-agent').selectOption(agentB)
+        await openChat(page, 'Beta conversation')
         await page.getByRole('heading', { name: 'Beta conversation' }).waitFor()
         await betaRead
         await page.locator('#message').fill('Keep Beta draft')
@@ -3126,8 +3141,9 @@ try {
         const deleted = page.waitForResponse((response) => response.request().method() === 'DELETE' && new URL(response.url()).pathname === `/api/agents/${agentA}`)
         release()
         await (await deleted).finished()
-        await page.locator('#chat-agent option').filter({ hasText: 'Alpha agent' }).waitFor({ state: 'detached' })
-        assert.equal(await page.locator('#chat-agent').inputValue(), agentB)
+        await chatRow(page, 'Alpha conversation').waitFor({ state: 'detached' })
+        assert.equal(await chatRow(page, 'Empty conversation').count(), 0)
+        assert.equal(await page.getByRole('heading', { name: 'Beta conversation' }).count(), 1)
         assert.equal(await page.locator('#message').inputValue(), 'Keep Beta draft')
         assert.equal(requested(new RegExp(`/api/conversations/${beta}/messages`)).length, betaReads)
         assert.deepEqual(state.errors, [])
@@ -3139,26 +3155,29 @@ try {
   sections.add(async () => {
     const { context, page, state } = await open({ agents: [] })
     await page.goto(origin)
-    await check('empty Chat shows an explicit disabled selector and the first created agent becomes available', async () => {
-      const selector = page.getByRole('combobox', { name: 'Agent', exact: true })
-      await page.waitForFunction(() => document.querySelector('#chat-agent')?.textContent.includes('No agents available'))
-      assert.equal(await selector.isDisabled(), true)
-      assert.equal(await selector.inputValue(), '')
+    await check('without an agent Chat leads to Agents, and the first agent makes a chat possible', async () => {
+      await page.getByRole('button', { name: 'Go to Agents', exact: true }).waitFor()
+      assert.equal(await page.locator('.conversation-start, .conversation-search').count(), 0)
       await page.getByRole('button', { name: 'Go to Agents', exact: true }).click()
       await page.locator('#new-agent-name').fill('First agent')
       await page.getByRole('form', { name: 'Create agent' }).getByRole('button', { name: 'Create agent', exact: true }).click()
       await page.waitForFunction(() => document.querySelector('#edit-agent-name')?.value === 'First agent')
       await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
-      assert.equal(await selector.isEnabled(), true)
-      assert.equal(await selector.inputValue(), agentC)
-      await page.getByText('No conversations yet.', { exact: true }).waitFor()
+      await page.getByText('No chats yet.', { exact: true }).waitFor()
+      // With one agent there is nothing to choose: the chat starts at once and its row leaves the agent out.
+      await startButton(page).click()
+      await page.getByRole('heading', { name: conversationTitle('New conversation') }).waitFor()
+      assert.equal(await page.getByRole('dialog').count(), 0)
+      assert.equal(await page.evaluate(() => document.activeElement?.id), 'message')
+      assert.doesNotMatch(await chatRow(page, 'New conversation').textContent(), /First agent/)
+      assert.deepEqual(state.created.map((row) => row.agentId), [agentC])
       await page.getByRole('button', { name: 'Agents', exact: true }).click()
       await page.getByRole('button', { name: 'Delete First agent', exact: true }).click()
       await page.getByRole('button', { name: 'Confirm delete', exact: true }).click()
       await page.getByRole('heading', { name: 'No agent selected' }).waitFor()
       await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
-      assert.equal(await selector.isDisabled(), true)
-      assert.equal(await selector.inputValue(), '')
+      await page.getByRole('button', { name: 'Go to Agents', exact: true }).waitFor()
+      assert.equal(await page.locator('.conversation-start, .conversation-row').count(), 0)
       assert.deepEqual(state.errors, [])
     })
     await context.close()
@@ -3180,20 +3199,13 @@ try {
     const openWikiPage = (name) => page.locator('.wiki-topic-page').getByRole('button', { name }).click()
     await page.goto(origin)
     await chatTitle('Alpha conversation').waitFor()
-    await check('flipping the Chat agent returns to that agent\'s last conversation, also after a reload', async () => {
-      await page.locator('.workspace-list').getByRole('button', { name: /Empty conversation/ }).click()
+    await check('a reload returns to the open conversation', async () => {
+      await openChat(page, 'Empty conversation')
       await chatTitle('Empty conversation').waitFor()
-      await page.locator('#chat-agent').selectOption(agentB)
-      await chatTitle('Beta conversation').waitFor()
-      await page.locator('#chat-agent').selectOption(agentA)
-      await chatTitle('Empty conversation').waitFor()
-      assert.equal(await chatTitle('Alpha conversation').count(), 0)
       await page.reload()
       await chatTitle('Empty conversation').waitFor()
-      await page.locator('#chat-agent').selectOption(agentB)
-      await chatTitle('Beta conversation').waitFor()
-      await page.locator('#chat-agent').selectOption(agentA)
-      await chatTitle('Empty conversation').waitFor()
+      assert.equal(await chatTitle('Alpha conversation').count(), 0)
+      assert.equal(await chatRow(page, 'Empty conversation').getAttribute('aria-current'), 'true')
     })
     await check('the Wiki opens on the Chat agent, then keeps its own agent through Chat and Agents selections', async () => {
       await viewButton('Memory Wiki').click()
@@ -3206,10 +3218,9 @@ try {
       await openWikiPage('Beta second')
       await article('Beta second').waitFor()
       await viewButton('Chat').click()
-      assert.equal(await page.locator('#chat-agent').inputValue(), agentA, 'the Wiki selector does not move Chat')
       await chatTitle('Empty conversation').waitFor()
-      await page.locator('#chat-agent').selectOption(agentC)
-      await page.getByText('No conversations yet.', { exact: true }).waitFor()
+      await startChat(page, 'Gamma agent')
+      await chatTitle('New conversation').waitFor()
       await viewButton('Agents').click()
       await page.getByRole('button', { name: /^Alpha agent/ }).click()
       await page.waitForFunction(() => document.querySelector('#edit-agent-name')?.value === 'Alpha agent')
@@ -3245,7 +3256,8 @@ try {
       await page.locator('#wiki-agent').selectOption(agentB)
       await article('Beta second').waitFor()
       await viewButton('Chat').click()
-      assert.equal(await page.locator('#chat-agent').inputValue(), agentC, 'a reload keeps each view\'s own agent')
+      // A reload keeps the open chat and the Wiki's own agent.
+      await chatTitle('New conversation').waitFor()
     })
     await check('a remembered Wiki page that was deleted falls back to the first page on an agent flip', async () => {
       await viewButton('Memory Wiki').click()
@@ -3318,8 +3330,7 @@ try {
     state.wikiPages = { [agentB]: [{ id: uuid(805), path: 'beta-only', title: 'Beta only', createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' }] }
     await page.goto(origin)
     await check('a Wiki not yet shown takes the Chat agent when first opened', async () => {
-      await page.waitForFunction((id) => document.querySelector('#chat-agent')?.value === id, agentA)
-      await page.locator('#chat-agent').selectOption(agentB)
+      await openChat(page, 'Beta conversation')
       await page.getByRole('heading', { name: 'Beta conversation' }).waitFor()
       await page.getByRole('banner').getByRole('button', { name: 'Memory Wiki', exact: true }).click()
       await page.locator('#wiki-page-title').filter({ hasText: 'Beta only' }).waitFor()
@@ -3342,19 +3353,16 @@ try {
       await page.keyboard.press('Escape')
       assert.equal(await toggle.evaluate(element => document.activeElement === element), true)
     })
-    await check('phone Chat agent selector fits the rail and switches conversations', async () => {
-      await page.waitForFunction((id) => document.querySelector('#chat-agent')?.value === id, agentA)
-      // Phones open on the conversation; its back control reveals the conversation rail.
+    await check('the phone list shows both ways to start side by side and opens a chat of another agent', async () => {
+      // Phones open on the conversation; its back control reveals the conversation list.
       await page.getByRole('button', { name: 'Conversations', exact: true }).click()
-      const bounds = await page.locator('.agent-selector').evaluate((element) => {
-        const rail = element.parentElement.getBoundingClientRect(), field = element.getBoundingClientRect()
-        return { railLeft: rail.left, railRight: rail.right, left: field.left, right: field.right, width: field.width }
-      })
-      assert.ok(bounds.width > 0 && bounds.left >= bounds.railLeft && bounds.right <= bounds.railRight)
-      await page.locator('#chat-agent').selectOption(agentB)
-      await page.getByRole('button', { name: 'Beta conversation', exact: true }).click()
+      const [chat, project, rail] = await page.evaluate(() => [...document.querySelectorAll('.rail-new-conversation'), document.querySelector('.workspace-rail')]
+        .map((element) => { const { left, right, top, bottom } = element.getBoundingClientRect(); return { left, right, top, bottom } }))
+      assert.ok(chat.left >= rail.left && project.right <= rail.right && project.left > chat.right, JSON.stringify({ chat, project, rail }))
+      assert.equal(chat.top, project.top)
+      assert.ok(chat.bottom - chat.top >= 40, 'large enough to touch')
+      await openChat(page, 'Beta conversation')
       await page.getByRole('heading', { name: 'Beta conversation' }).waitFor()
-      assert.equal(await page.locator('#chat-agent').inputValue(), agentB)
       if (process.env.HARNESS_TEST_SCREENSHOT_DIR) {
         await fs.mkdir(process.env.HARNESS_TEST_SCREENSHOT_DIR, { recursive: true })
         await page.screenshot({ path: path.join(process.env.HARNESS_TEST_SCREENSHOT_DIR, 'chat-phone.png'), fullPage: true })
@@ -3427,7 +3435,7 @@ try {
       // Revealing the rail focuses its current item, not the first control before it.
       await page.waitForFunction(() => document.activeElement?.matches('.workspace-rail [aria-current="true"]')
         && document.activeElement.textContent.includes('Alpha conversation'))
-      await page.getByRole('button', { name: 'Empty conversation', exact: true }).click()
+      await openChat(page, 'Empty conversation')
       await page.getByRole('heading', { name: 'Empty conversation' }).waitFor()
       await page.waitForFunction(() => document.activeElement?.closest('.workspace-pane-switch') !== null)
       await page.setViewportSize({ width: 1400, height: 1000 })
@@ -3452,7 +3460,7 @@ try {
       assert.equal(await search.evaluate((input) => input === document.activeElement), true, 'the search field takes focus')
       // Every view this role has is offered before anything is typed.
       assert.deepEqual(await palette.getByRole('group', { name: 'Views' }).getByRole('option').allTextContents(),
-        ['Chat', 'Cron', 'Agents', 'Devices', 'Memory Wiki', 'Skill Library', 'Channel Bindings', 'Settings', 'Usage', 'Account', 'Help', 'Coding'])
+        ['Chat', 'Cron', 'Agents', 'Devices', 'Memory Wiki', 'Skill Library', 'Channel Bindings', 'Settings', 'Usage', 'Account', 'Help'])
       await search.fill('schedule')
       assert.equal(await selected(), 'Cron')
       await search.fill('cron')
@@ -3469,7 +3477,7 @@ try {
     await check('the rail\'s search lists title and message matches, and a message match opens its conversation with its agent', async () => {
       await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
       await page.getByRole('heading', { name: conversationTitle('Alpha conversation') }).waitFor()
-      const box = page.getByRole('searchbox', { name: 'Search titles and messages of all agents\' conversations' })
+      const box = page.getByRole('searchbox', { name: 'Search titles, agents and messages of all conversations' })
       const results = page.getByRole('group', { name: 'Search results' })
       // A word no title holds: only the message group, with where and when the message was written and its fragment.
       await box.fill('itin')
@@ -3497,7 +3505,7 @@ try {
       assert.equal(await results.getByRole('alert').count(), 0)
       await box.press('Enter')
       await page.getByRole('heading', { name: conversationTitle('Beta conversation') }).waitFor()
-      await page.locator('#chat-agent').selectOption(agentA)
+      await openChat(page, 'Alpha conversation')
       await page.getByRole('heading', { name: conversationTitle('Alpha conversation') }).waitFor()
       // A word of a title: the title group; no message holds it.
       await box.fill('empty')
@@ -3505,13 +3513,12 @@ try {
       assert.equal(await results.getByText('Titles', { exact: true }).count(), 1)
       assert.equal(await results.locator('.conversation-search-message').count(), 0)
       await box.fill('nothing holds this')
-      await results.getByText('No title or message contains “nothing holds this”.').waitFor()
+      await results.getByText('No title, agent or message contains “nothing holds this”.').waitFor()
       await box.fill('itinerary')
       await hit.click()
       await page.getByRole('heading', { name: conversationTitle('Beta conversation') }).waitFor()
-      await page.waitForFunction((id) => document.querySelector('#chat-agent')?.value === id, agentB)
       assert.equal(await box.inputValue(), '')
-      await page.locator('#chat-agent').selectOption(agentA)
+      await openChat(page, 'Alpha conversation')
       await page.getByRole('heading', { name: conversationTitle('Alpha conversation') }).waitFor()
       assert.deepEqual(state.errors, [])
     })
@@ -3534,8 +3541,8 @@ try {
       const button = page.getByRole('banner').getByRole('button', { name: 'Go to', exact: true })
       await button.click()
       await search.fill('conversation')
-      // The action comes before the conversations; the other agent's conversation arrives from the title search.
-      assert.equal(await selected(), 'New conversationAlpha agent')
+      // The action comes before the conversations, which are those of every agent.
+      assert.equal(await selected(), 'New conversationChoose an agent')
       await palette.getByRole('option', { name: 'Beta conversation Beta agent' }).waitFor()
       assert.deepEqual(await palette.getByRole('group', { name: 'Conversations' }).getByRole('option').allTextContents(),
         ['Alpha conversationAlpha agent', 'Empty conversationAlpha agent', 'Beta conversationBeta agent'], 'a found conversation is listed once')
@@ -3546,7 +3553,8 @@ try {
       await page.keyboard.press('ArrowUp')
       await page.keyboard.press('ArrowUp')
       await page.keyboard.press('ArrowUp')
-      assert.equal(await selected(), 'Beta conversationBeta agent', 'the choice wraps')
+      // Last come the agents: each starts a new conversation.
+      assert.equal(await selected(), 'Beta agentNew conversation', 'the choice wraps')
       await page.keyboard.press('ArrowDown')
       await page.keyboard.press('ArrowDown')
       await page.keyboard.press('ArrowDown')
@@ -3559,16 +3567,21 @@ try {
       await search.fill('beta conv')
       await palette.getByRole('option', { name: 'Beta conversation Beta agent' }).click()
       await page.getByRole('heading', { name: conversationTitle('Beta conversation') }).waitFor()
-      await page.waitForFunction((id) => document.querySelector('#chat-agent')?.value === id, agentB)
+      // An agent starts a chat with it: the dialog opens with that agent chosen, and Enter confirms.
       await page.keyboard.press('Control+k')
       await search.fill('alpha agent')
-      await palette.getByRole('option', { name: 'Alpha agent Switch Chat to this agent' }).click()
-      await page.waitForFunction((id) => document.querySelector('#chat-agent')?.value === id, agentA)
-      await page.keyboard.press('Control+k')
-      await search.fill('beta')
-      assert.equal(await selected(), 'Beta agentSwitch Chat to this agent')
+      // The agent's conversations are found by its name too, before the agent itself.
+      assert.equal(await selected(), 'Alpha conversationAlpha agent')
+      await palette.getByRole('option', { name: 'Alpha agent New conversation' }).click()
+      const start = page.getByRole('dialog', { name: 'New conversation' })
+      await start.getByRole('radio', { name: 'Alpha agent', checked: true }).waitFor()
+      await page.waitForFunction(() => document.activeElement?.matches('dialog input[type="radio"]:checked'))
       await page.keyboard.press('Enter')
-      await page.waitForFunction((id) => document.querySelector('#chat-agent')?.value === id, agentB)
+      await chatRow(page, 'New conversation').waitFor()
+      await page.getByRole('heading', { name: conversationTitle('New conversation') }).waitFor()
+      assert.deepEqual(state.created.map((row) => row.agentId), [agentA])
+      await openChat(page, 'Beta conversation')
+      await page.getByRole('heading', { name: conversationTitle('Beta conversation') }).waitFor()
     })
     await check('Go to opens a Settings section, reports no match, and Escape returns focus to its opener', async () => {
       const button = page.getByRole('banner').getByRole('button', { name: 'Go to', exact: true })
@@ -3615,6 +3628,13 @@ try {
         await page.keyboard.press('Enter')
         await palette.waitFor({ state: 'detached' })
       }
+      // An agent's own entry comes after its conversations, which its name finds too.
+      const chooseAgent = async (agent) => {
+        await page.keyboard.press('Control+k')
+        await search.fill(agent)
+        await palette.getByRole('group', { name: 'Agents' }).getByRole('option', { name: agent + ' New conversation' }).click()
+        await palette.waitFor({ state: 'detached' })
+      }
       const keptEditing = async (what) => {
         await discard.getByRole('button', { name: 'Keep editing', exact: true }).click()
         await discard.waitFor({ state: 'detached' })
@@ -3626,11 +3646,10 @@ try {
       }
       await page.getByRole('banner').getByRole('button', { name: 'Account', exact: true }).click()
       await name.fill('Unsaved name')
-      const agentBefore = await page.evaluate(() => document.querySelector('#chat-agent')?.value)
       const before = writes()
 
       // An action: the conversation is not created while the question is open, nor after Keep editing.
-      await choose('new conversation', 'New conversationBeta agent')
+      await choose('new conversation', 'New conversationChoose an agent')
       await discard.waitFor()
       assert.equal(writes(), before, 'nothing is written before the answer')
       await keptEditing('New conversation')
@@ -3640,10 +3659,10 @@ try {
       await choose('alpha conv', 'Alpha conversationAlpha agent')
       await discard.waitFor()
       await keptEditing('a found conversation')
-      await choose('alpha agent', 'Alpha agentSwitch Chat to this agent')
+      await chooseAgent('Alpha agent')
       await discard.waitFor()
       await keptEditing('an agent')
-      assert.equal(await page.evaluate(() => document.querySelector('#chat-agent')?.value), agentBefore, 'Chat keeps its agent')
+      assert.equal(writes(), before, 'no chat is started behind the question')
 
       // A Settings section: Settings keeps the section it had (Runtime, from the check above).
       await choose('rules', 'RulesSettings')
@@ -3672,13 +3691,17 @@ try {
       await page.waitForFunction(() => window.location.hash === '#/settings/rules')
       await page.waitForFunction(() => document.activeElement?.id === 'workspace')
       assert.equal(writes(), before)
-      // And the action runs once: Discard creates the conversation the entry named.
+      // And the action runs once: Discard asks for the conversation with the agent the entry named.
       await page.getByRole('banner').getByRole('button', { name: 'Account', exact: true }).click()
       await name.fill('Unsaved again')
-      await choose('new conversation', 'New conversationBeta agent')
+      await chooseAgent('Beta agent')
       const created = page.waitForRequest((request) => request.method() === 'POST' && /\/conversations$/.test(new URL(request.url()).pathname))
       await discard.getByRole('button', { name: 'Discard', exact: true }).click()
-      await created
+      const start = page.getByRole('dialog', { name: 'New conversation' })
+      await start.getByRole('radio', { name: 'Beta agent', checked: true }).waitFor()
+      assert.equal(writes(), before)
+      await start.getByRole('button', { name: 'Start chat', exact: true }).click()
+      assert.equal(new URL((await created).url()).pathname, `/api/agents/${agentB}/conversations`)
       await page.locator('[data-view="chat"]').waitFor()
       assert.equal(writes(), before + 1, 'the conversation is created once')
       assert.deepEqual(state.errors, [])
@@ -3934,7 +3957,7 @@ try {
       assert.equal(await frame.getAttribute('data-pane'), 'content')
       // The switch is the user's: list-first applies when a selection goes away, and never takes the pane back
       // from a press, however soon after the view opened it comes.
-      // Cron has its own agent choice; changing it leaves Chat's agent alone.
+      // Cron has its own agent choice; changing it leaves Chat's conversation alone.
       await page.getByRole('button', { name: 'Cron jobs', exact: true }).click()
       const cronAgent = page.locator('#cron-agent')
       assert.equal(await cronAgent.inputValue(), agentA)
@@ -3943,7 +3966,7 @@ try {
       await page.getByRole('button', { name: /^Navigation: Cron/ }).click()
       await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
       await page.getByRole('button', { name: 'Conversations', exact: true }).click()
-      assert.equal(await page.locator('#chat-agent').inputValue(), agentA)
+      assert.equal(await chatRow(page, 'Alpha conversation').getAttribute('aria-current'), 'true')
       assert.deepEqual(state.errors, [])
     })
     await check('Go to opens Add cron job directly on a phone', async () => {
@@ -4236,15 +4259,19 @@ try {
       skills: { [alpha]: [{ id: uuid(343), title: 'Only attachment', origin: 'user' }] } })
     const { context, page, requested } = await open({ storage: [[COMPOSER_SESSION_KEY, storage]] })
     await page.goto(origin)
-    await check('an unsent skill alone keeps its conversation across agent changes and can be removed without sending', async () => {
+    await check('an unsent skill alone keeps its conversation while another is open and can be removed without sending', async () => {
       await page.getByRole('button', { name: 'Remove skill Only attachment' }).waitFor()
-      await page.locator('#chat-agent').selectOption(agentB)
+      await openChat(page, 'Beta conversation')
       await page.getByRole('heading', { name: 'Beta conversation' }).waitFor()
       const work = page.getByRole('navigation', { name: 'Unsent work in other conversations' })
       await work.getByRole('button', { name: /Alpha conversation · Draft/ }).waitFor()
       assert.doesNotMatch(await work.innerText(), /Only attachment/)
-      await work.getByRole('button', { name: 'Remove local unsent work for Alpha conversation' }).click()
-      await work.getByRole('button', { name: 'Confirm remove', exact: true }).click()
+      // The page knows the conversation (any agent's), so its unsent work is removed where it is.
+      assert.equal(await work.getByRole('button', { name: /^Remove/ }).count(), 0)
+      await work.getByRole('button', { name: /Alpha conversation · Draft/ }).click()
+      await page.getByRole('button', { name: 'Remove skill Only attachment' }).click()
+      await openChat(page, 'Beta conversation')
+      await page.getByRole('heading', { name: 'Beta conversation' }).waitFor()
       await work.waitFor({ state: 'detached' })
       await page.waitForFunction(([key, id]) => !JSON.parse(sessionStorage.getItem(key)).skills?.[id], [COMPOSER_SESSION_KEY, alpha])
       assert.equal(requested(/\/(turns|queue)$/).length, 0)
@@ -4789,13 +4816,11 @@ try {
     await check('retrying the agent directory preserves the notification destination and other view state', async () => {
       const retry = page.getByRole('button', { name: 'Retry loading agents', exact: true })
       await retry.waitFor()
-      assert.equal(await page.getByText('No conversations yet.').count(), 0)
+      assert.equal(await page.getByText('No chats yet.').count(), 0)
       const reads = requested(path).length
       const plugins = requested(/\/api\/provider-plugins$/).length
       state.abort.delete(path)
       await retry.click()
-      await page.locator('#chat-agent').waitFor({ state: 'attached' })
-      await page.waitForFunction(id => document.querySelector('#chat-agent')?.value === id, agentB)
       await page.waitForFunction(() => document.querySelector('#messages-title')?.textContent.includes('Beta conversation'))
       assert.equal(new URL(page.url()).search, '')
       assert.equal(requested(path).length, reads + 1)
@@ -5009,10 +5034,10 @@ try {
   sections.add(async () => {
     const { context, page, state } = await open()
     state.noChatProvider = true
-    state.agentAConversations = []
+    state.conversations = []
     await page.goto(origin)
     const content = page.locator('.workspace-content')
-    const railStart = page.locator('.workspace-rail .rail-new-conversation')
+    const railStart = startButton(page)
     await check('a new installation says that a provider comes first, where to add it, and stops saying so once one exists', async () => {
       await content.getByRole('heading', { name: 'Add a provider first', exact: true }).waitFor()
       assert.match(await content.innerText(), /Settings → Connections/)
@@ -5024,7 +5049,6 @@ try {
       assert.equal(await go.getByRole('option', { name: /New conversation|Add cron job/ }).count(), 0)
       await page.keyboard.press('Escape')
       await go.waitFor({ state: 'detached' })
-      assert.equal(await page.locator('.workspace-rail .conversation-controls').filter({ hasText: 'New conversation' }).count(), 0)
       const status = page.locator('.system-status')
       assert.match(await status.locator('summary').innerText(), /No provider/)
       assert.doesNotMatch(await status.locator('summary').innerText(), /unavailable/)
@@ -5054,72 +5078,153 @@ try {
     // Each change is [conversationId, change, agentId?]; several are sent in one task, as a burst arrives.
     const changed = (...changes) => page.evaluate(([match, events]) => { for (const data of events) window.__emit(match, 'conversations-changed', data) },
       [notifications, changes.map(([conversationId, change, agentId = agentA]) => ({ agentId, conversationId, change }))])
-    const listReads = () => state.requests.filter((request) => request.path === `/api/agents/${agentA}/conversations`).length
-    const railTitles = () => page.evaluate((titles) => [...document.querySelectorAll('button > strong')]
-      .map((title) => title.textContent.trim()).filter((title) => titles.includes(title)),
-    ['Made on the phone', 'Renamed elsewhere', 'Empty conversation', 'Alpha conversation'])
+    const listReads = () => state.requests.filter((request) => request.path === '/api/conversations').map((request) => request.search)
+    const railTitles = () => page.locator('.workspace-rail .conversation-row strong').allTextContents()
     await check('a conversation renamed, created, used or deleted elsewhere changes the rail and keeps the selection and the draft', async () => {
       await page.locator('#message').fill('An unsent draft')
       const rows = await page.locator('[data-transcript-key]').count()
-      const reads = listReads()
-      const phone = uuid(14)
-      state.agentAConversations = [{ ...conversation(alpha, agentA, 'Renamed elsewhere'), selectedModel: 'other-model' },
+      const reads = listReads().length
+      const phone = uuid(14), away = uuid(16)
+      messages[away] = []; runs[away] = []
+      const betaRow = conversation(beta, agentB, 'Beta conversation')
+      state.conversations = [betaRow, { ...conversation(alpha, agentA, 'Renamed elsewhere'), selectedModel: 'other-model' },
         conversation(empty, agentA, 'Empty conversation'),
         { ...conversation(phone, agentA, 'Made on the phone'), lastActivityAt: stamp(50), createdAt: stamp(50) }]
-      // Another agent's change is not this list's.
       await changed([beta, 'changed', agentB], [alpha, 'changed'], [phone, 'created'])
-      await page.getByRole('button', { name: 'Made on the phone' }).waitFor()
-      await page.getByRole('button', { name: 'Renamed elsewhere' }).first().waitFor()
-      assert.equal(await page.getByRole('button', { name: 'Alpha conversation' }).count(), 0)
-      // The two changes arrived together: one read. The selection, its transcript and the draft are as they were.
-      assert.equal(listReads(), reads + 1)
+      await chatRow(page, 'Made on the phone').waitFor()
+      await chatRow(page, 'Renamed elsewhere').waitFor()
+      assert.equal(await chatRow(page, 'Alpha conversation').count(), 0)
+      // The changes arrived together: one read, of just these conversations. The selection, its transcript and the draft
+      // are as they were.
+      assert.deepEqual(listReads().slice(reads), [`?ids=${[beta, alpha, phone].join(',')}`])
       assert.equal(await page.locator('[data-transcript-key]').count(), rows)
       assert.equal(await page.locator('#message').inputValue(), 'An unsent draft')
       // The title editor follows the rename: nothing here is an unsaved edit.
       const titleEditor = page.locator('.conversation-controls', { hasText: 'Manage selected' })
       assert.equal(await titleEditor.locator('input').inputValue(), 'Renamed elsewhere')
       assert.equal(await titleEditor.getByText('Reset title').count(), 0)
-      // The conversation made elsewhere is dated, so it leads; the ones without a time follow.
-      assert.equal((await railTitles())[0], 'Made on the phone', JSON.stringify(await railTitles()))
+      assert.deepEqual(await railTitles(), ['Made on the phone', 'Renamed elsewhere', 'Empty conversation', 'Beta conversation'])
 
       // A turn started elsewhere (another tab, a channel, the queue): its row moves to the top at once, with no read,
-      // and the selection, transcript and draft stay. A conversation this list does not hold changes nothing.
+      // and the selection, transcript and draft stay.
       const now = new Date(Date.now() + 60_000).toISOString()
       await page.evaluate(([match, events]) => { for (const data of events) window.__emit(match, 'conversations-changed', data) },
-        [notifications, [{ conversationId: beta, change: 'activity', at: now }, { conversationId: empty, change: 'activity', at: now }]])
-      await page.waitForFunction(() => [...document.querySelectorAll('.workspace-rail .workspace-list > button > strong')][0]?.textContent.trim() === 'Empty conversation')
-      assert.deepEqual((await railTitles()).slice(0, 2), ['Empty conversation', 'Made on the phone'])
-      assert.equal(listReads(), reads + 1)
+        [notifications, [{ conversationId: beta, change: 'activity', at: new Date(Date.now() + 30_000).toISOString() }, { conversationId: empty, change: 'activity', at: now }]])
+      await page.waitForFunction(() => document.querySelector('.workspace-rail .conversation-row strong')?.textContent === 'Empty conversation')
+      assert.deepEqual(await railTitles(), ['Empty conversation', 'Beta conversation', 'Made on the phone', 'Renamed elsewhere'])
+      assert.equal(listReads().length, reads + 1)
       assert.equal(await page.locator('[data-transcript-key]').count(), rows)
       assert.equal(await page.locator('#message').inputValue(), 'An unsent draft')
 
       // Deleted elsewhere: a conversation that is not shown just leaves the list (no read) ...
       await changed([empty, 'deleted'])
-      await page.waitForFunction(() => ![...document.querySelectorAll('button')].some((button) => button.textContent.trim() === 'Empty conversation'))
-      assert.equal(listReads(), reads + 1)
+      await chatRow(page, 'Empty conversation').waitFor({ state: 'detached' })
+      assert.equal(listReads().length, reads + 1)
       assert.equal(await page.locator('#message').inputValue(), 'An unsent draft')
       assert.equal(await page.locator('[data-transcript-key]').count(), rows)
-      // ... a missed change is caught up by one authoritative read (the row the server no longer lists goes) ...
-      state.agentAConversations = [conversation(alpha, agentA, 'Renamed elsewhere'), conversation(empty, agentA, 'Empty conversation')]
+      // ... missed changes are caught up by reading the list again; the one it lacks is asked for by its ID before it goes ...
+      state.conversations = [betaRow, conversation(alpha, agentA, 'Renamed elsewhere'), { ...conversation(away, agentA, 'Made while away'), lastActivityAt: stamp(45) }]
       await page.evaluate((match) => window.__emit(match, 'conversations-changed', { change: 'resync' }), notifications)
-      await page.getByRole('button', { name: 'Empty conversation' }).waitFor()
-      await page.waitForFunction(() => ![...document.querySelectorAll('button')].some((button) => button.textContent.trim() === 'Made on the phone'))
+      await chatRow(page, 'Made while away').waitFor()
+      await chatRow(page, 'Made on the phone').waitFor({ state: 'detached' })
+      assert.deepEqual(listReads().slice(reads + 1), ['?limit=100', `?ids=${phone}`])
       assert.equal(await page.locator('[data-transcript-key]').count(), rows)
       // ... an edit of the title is kept when the title changes elsewhere ...
       await titleEditor.locator('summary').click()
       await titleEditor.locator('input').fill('Being renamed here')
-      state.agentAConversations = [conversation(alpha, agentA, 'Renamed again elsewhere'), conversation(empty, agentA, 'Empty conversation')]
+      state.conversations = state.conversations.map((row) => row.id === alpha ? { ...row, title: 'Renamed again elsewhere' } : row)
       await changed([alpha, 'changed'])
-      await page.getByRole('button', { name: 'Renamed again elsewhere' }).first().waitFor()
+      await chatRow(page, 'Renamed again elsewhere').waitFor()
       assert.equal(await titleEditor.locator('input').inputValue(), 'Being renamed here')
       await titleEditor.getByRole('button', { name: 'Reset title' }).click()
       assert.equal(await titleEditor.locator('input').inputValue(), 'Renamed again elsewhere')
       // ... and the shown one moves the chat to its neighbour, as its own Delete does.
       await changed([alpha, 'deleted'])
+      await page.getByRole('heading', { name: conversationTitle('Made while away') }).waitFor()
       await page.getByText('No messages yet').first().waitFor()
-      assert.equal(await page.getByRole('button', { name: 'Renamed again elsewhere' }).count(), 0)
+      assert.equal(await chatRow(page, 'Renamed again elsewhere').count(), 0)
       assert.deepEqual(state.errors, [])
     })
+    await context.close()
+  })
+
+  // The list is read in pages: a chat outside them is not a deleted one, and changes cost one small read by ID.
+  sections.add(async () => {
+    const older = (n) => uuid(1000 + n)
+    // 120 chats, "Chat 001" the newest; the open one and the one with a draft are on later pages.
+    const chats = Array.from({ length: 120 }, (_, index) => ({ ...conversation(older(index + 1), index % 2 ? agentB : agentA, `Chat ${String(index + 1).padStart(3, '0')}`),
+      lastActivityAt: stamp(100_000 - index * 60), createdAt: stamp(100_000 - index * 60) }))
+    for (const chat of chats) { messages[chat.id] = []; runs[chat.id] = [] }
+    const title = (n) => `Chat ${String(n).padStart(3, '0')}`
+    const { context, page, state } = await open({ storage: [[WORKSPACE_NAVIGATION_KEY, JSON.stringify({ view: 'chat', agentId: agentA, conversationId: older(105),
+      settingsSection: 'connections', settingsRegistry: 'providers' })]] })
+    state.conversations = chats
+    const notifications = '/api/notifications/events/v2'
+    const emit = (...events) => page.evaluate(([match, list]) => { for (const data of list) window.__emit(match, 'conversations-changed', data) }, [notifications, events])
+    const listReads = () => state.requests.filter((request) => request.path === '/api/conversations').map((request) => request.search)
+    const settledReads = async (count) => {
+      for (const until = Date.now() + 10_000; listReads().length < count && Date.now() < until;) await page.waitForTimeout(50)
+      await page.waitForTimeout(1_500) // longer than the pause between two background reads
+      return listReads()
+    }
+    const rows = () => page.locator('.workspace-rail .conversation-row strong').allTextContents()
+    await check('a conversation outside the first page opens by its ID and stays with its draft; Show older adds pages', async () => {
+      await page.goto(origin)
+      await page.getByRole('heading', { name: conversationTitle(title(105)) }).waitFor()
+      await chatRow(page, title(1)).waitFor()
+      assert.deepEqual((await settledReads(2)).sort(), ['?limit=50', `?ids=${older(105)}`].sort())
+      // The first page, and the open chat after it although the chats between them are not loaded.
+      assert.deepEqual(await rows(), [...Array.from({ length: 50 }, (_, index) => title(index + 1)), title(105)])
+      await page.locator('#message').fill('Kept on an unlisted chat')
+      await openChat(page, title(2))
+      await page.getByRole('heading', { name: conversationTitle(title(2)) }).waitFor()
+      assert.equal(await chatRow(page, title(105)).count(), 0)
+      const unsent = page.getByRole('navigation', { name: 'Unsent work in other conversations' }).getByRole('button', { name: /^Chat 105 · Draft/ })
+      await unsent.waitFor()
+      // Missed changes: the pages are read again and lack the drafted chat; the read by ID says that it exists.
+      await emit({ change: 'resync' })
+      assert.deepEqual((await settledReads(4)).slice(2), ['?limit=100', `?ids=${older(105)}`])
+      assert.equal(await unsent.count(), 1)
+      await page.getByRole('button', { name: 'Show older', exact: true }).click()
+      await chatRow(page, title(120)).waitFor()
+      assert.equal((await rows()).length, 120)
+      assert.equal(await page.getByRole('button', { name: 'Show older', exact: true }).count(), 0)
+      await unsent.click()
+      await page.getByRole('heading', { name: conversationTitle(title(105)) }).waitFor()
+      assert.equal(await page.locator('#message').inputValue(), 'Kept on an unlisted chat')
+      assert.equal(await chatRow(page, title(105)).getAttribute('aria-current'), 'true')
+    })
+    await check('a turn elsewhere lifts a chat that is not loaded, and a burst of other activity is one read', async () => {
+      await page.reload()
+      await chatRow(page, title(1)).waitFor()
+      await settledReads(0)
+      const before = listReads().length
+      const at = (seconds) => new Date(Date.now() + seconds * 1_000).toISOString()
+      // A subagent's and a scheduled job's conversations are active all the time: read once, never again.
+      const child = { ...conversation(uuid(1201), agentA, 'A subagent'), parentConversationId: older(1) }
+      const job = { ...conversation(uuid(1202), agentA, 'A scheduled job'), cronJobId: uuid(1203) }
+      state.conversations = chats.map((chat) => chat.id === older(90) ? { ...chat, lastActivityAt: at(5) } : chat).concat(child, job)
+      const burst = [child.id, job.id, older(90)].flatMap((conversationId) => Array.from({ length: 30 }, (_, index) => ({ change: 'activity', conversationId, at: at(index / 10) })))
+      await emit(...burst)
+      await page.waitForFunction((first) => document.querySelector('.workspace-rail .conversation-row strong')?.textContent === first, title(90))
+      const reads = (await settledReads(before + 1)).slice(before)
+      assert.equal(reads.length, 1, reads.join(' '))
+      assert.deepEqual(new URLSearchParams(reads[0]).get('ids').split(',').sort(), [child.id, job.id, older(90)].sort())
+      await emit(...burst, ...burst)
+      assert.equal((await settledReads(before + 1)).length, before + 1)
+      for (const name of ['A subagent', 'A scheduled job']) assert.equal(await chatRow(page, name).count(), 0)
+    })
+    await check('only a deletion removes a chat with its draft', async () => {
+      await page.getByRole('heading', { name: conversationTitle(title(105)) }).waitFor()
+      assert.equal(await page.locator('#message').inputValue(), 'Kept on an unlisted chat')
+      await openChat(page, title(3))
+      const unsent = page.getByRole('navigation', { name: 'Unsent work in other conversations' })
+      await unsent.getByRole('button', { name: /^Chat 105 · Draft/ }).waitFor()
+      await emit({ change: 'deleted', agentId: agentA, conversationId: older(105) })
+      await unsent.waitFor({ state: 'detached' })
+      await page.getByRole('heading', { name: conversationTitle(title(3)) }).waitFor()
+    })
+    await check('no unexpected requests or page errors (pages of chats)', () => assert.deepEqual(state.errors, []))
     await context.close()
   })
 
@@ -5127,15 +5232,15 @@ try {
   sections.add(async () => {
     const { context, page, state } = await open()
     const notifications = '/api/notifications/events/v2'
-    const row = (name) => page.getByRole('button', { name, exact: true })
+    const row = (name) => chatRow(page, name)
     await check('a conversation deleted while the list is being read does not stay in it', async () => {
       const gate = Promise.withResolvers()
       state.listGate = gate.promise
-      const listed = page.waitForRequest((request) => new URL(request.url()).pathname === `/api/agents/${agentA}/conversations`)
+      const listed = page.waitForRequest((request) => new URL(request.url()).pathname === '/api/conversations')
       await page.goto(origin)
       await listed
       await page.waitForFunction((match) => { try { window.__emit(match, 'fixture-probe', {}); return true } catch { return false } }, notifications)
-      state.agentAConversations = [conversation(alpha, agentA, 'Alpha conversation')]
+      state.conversations = [conversation(alpha, agentA, 'Alpha conversation'), conversation(beta, agentB, 'Beta conversation')]
       await page.evaluate(([match, data]) => window.__emit(match, 'conversations-changed', data),
         [notifications, { agentId: agentA, conversationId: empty, change: 'deleted' }])
       gate.resolve()
@@ -5158,7 +5263,7 @@ try {
       }, notifications)
       await page.reload()
       await row('Alpha conversation').first().waitFor()
-      state.agentAConversations = [conversation(alpha, agentA, 'Alpha conversation'), conversation(uuid(14), agentA, 'Made on the phone')]
+      state.conversations = [...state.conversations, conversation(uuid(14), agentA, 'Made on the phone')]
       await page.evaluate(() => window.__openChangeStream())
       await row('Made on the phone').waitFor()
     })

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { conflictsWithChatCreation, createdConversationId, createdConversationNavigation } from './conversationCreation.ts'
+import { conflictsWithChatCreation, createdConversationId } from './conversationCreation.ts'
 
 test('a creation Location can only identify a conversation on this installation', () => {
   const id = '147fc158-f81a-4c04-b11d-382871c44fc1'
@@ -16,66 +16,6 @@ test('a partial body cannot redirect a created chat to a different record or pro
     assert.equal(conflictsWithChatCreation(value, 'agent', 'chat'), false)
   for (const value of [{ id: 'second' }, { agentId: 'another' }, { projectId: 'coding' }, { parentConversationId: 'a-parent' }])
     assert.equal(conflictsWithChatCreation(value, 'agent', 'chat'), true)
-})
-
-test('created conversation navigation reloads the current owner list and selects the result', () => {
-  assert.deepEqual(
-    createdConversationNavigation(
-      { agentId: 'agent-a', explicitNavigationGeneration: 4 },
-      'agent-a',
-      4,
-      { id: 'conversation-new', agentId: 'agent-a' },
-    ),
-    { agentId: 'agent-a', conversationId: 'conversation-new', reloadCurrentAgent: true },
-  )
-})
-
-test('a deliberately different submit-time owner is created and selected', () => {
-  assert.deepEqual(
-    createdConversationNavigation(
-      { agentId: 'agent-b', explicitNavigationGeneration: 7 },
-      'agent-a',
-      7,
-      { id: 'conversation-new', agentId: 'agent-b' },
-    ),
-    { agentId: 'agent-b', conversationId: 'conversation-new', reloadCurrentAgent: false },
-  )
-})
-
-test('created conversation navigation rejects a mismatched API owner', () => {
-  assert.equal(
-    createdConversationNavigation(
-      { agentId: 'agent-b', explicitNavigationGeneration: 2 },
-      'agent-a',
-      2,
-      { id: 'conversation-new', agentId: 'agent-c' },
-    ),
-    null,
-  )
-})
-
-test('a newer explicit agent navigation suppresses create-completion navigation', () => {
-  assert.equal(
-    createdConversationNavigation(
-      { agentId: 'agent-a', explicitNavigationGeneration: 11 },
-      'agent-b',
-      12,
-      { id: 'conversation-new', agentId: 'agent-a' },
-    ),
-    null,
-  )
-})
-
-test('a newer explicit conversation navigation suppresses same-owner create-completion navigation', () => {
-  assert.equal(
-    createdConversationNavigation(
-      { agentId: 'agent-a', explicitNavigationGeneration: 20 },
-      'agent-a',
-      21,
-      { id: 'conversation-new', agentId: 'agent-a' },
-    ),
-    null,
-  )
 })
 
 test('an untitled conversation is titled by its first message', async () => {
@@ -106,8 +46,9 @@ test('the rail lists conversations by when they were last active, newest first, 
     // A row that carries only its creation (no activity field) is dated by it.
     { id: 'g', title: 'Created only', createdAt: '2026-11-05T10:00:00Z' },
   ]
-  // The new one leads; equal times keep the listed order; the undated ones are last, in listed order.
-  assert.deepEqual(orderConversationsByActivity(list).map((item) => item.id), ['f', 'b', 'e', 'g', 'a', 'c', 'd'])
+  // The new one leads and the undated ones are last. Equal times are ordered by ID, the highest first, as the server
+  // pages them: otherwise a row could change places when the next page arrives.
+  assert.deepEqual(orderConversationsByActivity(list).map((item) => item.id), ['f', 'e', 'b', 'g', 'a', 'd', 'c'])
   assert.deepEqual(list.map((item) => item.id), ['a', 'b', 'c', 'd', 'e', 'f', 'g'])
   assert.equal(conversationActivityTime(list[0]), Date.parse('2026-11-01T10:00:00Z'))
   assert.equal(conversationActivityTime(list[6]), Date.parse('2026-11-05T10:00:00Z'))

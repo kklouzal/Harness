@@ -4,7 +4,8 @@ import type { Agent, Conversation } from './appTypes.ts'
 import { codingPaths, decodeProjectSources, MAX_PROJECT_NAME_LENGTH, workspaceFilePath, type ProjectDraft, type ProjectSource, type ProjectSources } from './codingApi.ts'
 import type { Loadable } from './codingHooks.ts'
 import { useFocusAfter } from './focusRestore.ts'
-import { decodeConversations } from './workspaceContracts.ts'
+import { conversationPagePath } from './conversationDirectory.ts'
+import { decodeConversationPage } from './workspaceContracts.ts'
 
 /** What the conversation did with it, as the reason to take it or leave it. */
 function sourceReason({ changedFiles, mentioned, otherConversations }: ProjectSource): string {
@@ -30,6 +31,9 @@ function chosen(paths: string[], sources: ProjectSources, roots: RootChoices): P
   return { conversationPaths: paths, conversationRoot: only && (roots[only.path] ?? only.listed) ? only.path : null }
 }
 
+const readChats = async (agentId: string, before: string | null, signal: AbortSignal) =>
+  decodeConversationPage(await api<unknown>(conversationPagePath({ agentId, before, limit: 100 }), { signal }), agentId)
+
 /**
  * The fields of "One conversation of a chat agent": the chat, and which files of its agent's workspace come with it. The
  * agent's chats share that workspace, so Harness proposes the files this one worked on and the user decides.
@@ -43,6 +47,9 @@ export function ConversationProjectSource({ agents, draft, set, sources, setSour
   setSources: (sources: Loadable<ProjectSources> | null) => void
 }) {
   const [conversations, setConversations] = useState<Loadable<Conversation[]>>({ status: 'loading' })
+  // The agent's chats come in pages, the newest activity first: a chat that becomes a project is usually a recent one.
+  const [older, setOlder] = useState<{ cursor: string; loading: boolean; error: string | null } | null>(null)
+  const listRead = useRef<AbortSignal | null>(null)
   const [roots, setRoots] = useState<RootChoices>({})
   const [added, setAdded] = useState<string[]>([])
   const [typed, setTyped] = useState('')
@@ -62,17 +69,32 @@ export function ConversationProjectSource({ agents, draft, set, sources, setSour
   useEffect(() => {
     if (!agentId) return
     const abort = new AbortController()
+    listRead.current = abort.signal
     setConversations({ status: 'loading' })
-    api<unknown>(`/api/agents/${encodeURIComponent(agentId)}/conversations`, { signal: abort.signal }).then(value => {
-      // The newest first: a chat that became a project is one the user was just working in.
-      const chats = decodeConversations(value, agentId).filter(item => item.projectId === null && item.parentConversationId === null)
-        .sort((left, right) => (right.lastActivityAt ?? '').localeCompare(left.lastActivityAt ?? ''))
-      if (!abort.signal.aborted) setConversations({ status: 'loaded', value: chats })
+    setOlder(null)
+    readChats(agentId, null, abort.signal).then(page => {
+      if (abort.signal.aborted) return
+      setConversations({ status: 'loaded', value: page.conversations })
+      if (page.nextCursor !== null) setOlder({ cursor: page.nextCursor, loading: false, error: null })
     }).catch(failure => {
       if (!abort.signal.aborted) setConversations({ status: 'failed', error: failureText(failure, 'The conversations could not be read.') })
     })
     return () => abort.abort()
   }, [agentId, listAttempt])
+  const readOlder = () => {
+    const signal = listRead.current
+    if (!older || older.loading || !signal) return
+    setOlder({ ...older, loading: true, error: null })
+    readChats(agentId, older.cursor, signal).then(page => {
+      if (signal.aborted) return
+      // One that moved up between the pages is already listed.
+      setConversations(current => current.status !== 'loaded' ? current : { status: 'loaded',
+        value: [...current.value, ...page.conversations.filter(item => !current.value.some(listed => listed.id === item.id))] })
+      setOlder(page.nextCursor === null ? null : { cursor: page.nextCursor, loading: false, error: null })
+    }).catch(failure => {
+      if (!signal.aborted) setOlder({ ...older, loading: false, error: failureText(failure, 'Older conversations could not be read.') })
+    })
+  }
 
   useEffect(() => {
     if (!conversationId) { setSources(null); return }
@@ -139,6 +161,8 @@ export function ConversationProjectSource({ agents, draft, set, sources, setSour
             ? 'This agent has no chats' : 'Choose a conversation'}</option>
           {conversations.status === 'loaded' && conversations.value.map(item => <option key={item.id} value={item.id}>{item.title}</option>)}
         </select></label>
+      {older && <small className="dialog-grid-wide">The newest chats are listed. <button className="link-button" onClick={readOlder} type="button">
+        {older.loading ? 'Loading older conversations…' : 'Show older conversations'}</button>{older.error && <span role="alert"> {older.error}</span>}</small>}
       <small className="dialog-grid-wide">The conversation moves here with its messages and attachments and leaves the agent’s chats. The agent’s
         other conversations and its workspace stay as they are.</small>
     </div>

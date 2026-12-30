@@ -1,6 +1,7 @@
 import { lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
 import {
   COMPOSER_SESSION_KEY,
+  composerWorkIds,
   decodeComposerSession,
   encodeComposerSession,
   normalizeComposerSession,
@@ -13,13 +14,9 @@ import { TURN_EDIT_KEY, type TurnEdit } from './turnEdit.ts'
 import {
   describeLocalUnsentWork,
   removeConversationsFromComposerSession,
-  resolveUnsentNavigation,
-  safeUnsentRoute,
   summarizeConversationUnsentWork,
   summarizeSessionUnsentWork,
   summarizeUnsentWork,
-  unsentNavigationMatchesLoad,
-  type UnsentNavigationRequest,
   type PendingAttachmentWork,
   leavingLosesUnsentWork,
 } from './unsentWork.ts'
@@ -55,26 +52,18 @@ import {
   writeWorkspaceNavigation,
   type SettingsRegistryId,
   type SettingsSectionId,
-  type ChatMode,
   type WorkspaceNavigation,
 } from './workspaceNavigation.ts'
 import { api, ApiError } from './appApi.ts'
-import { conversationSearchPath, decodeConversationSearch } from './conversationCreation.ts'
+import { conversationSearchPath, decodeConversationSearch, orderConversationsByActivity } from './conversationCreation.ts'
 import { healthPollDelay, liveHealth, readyHealth } from './shellStatus.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
+import { conversationKind, listedChats, subagentNavigation } from './chatSelection.ts'
+import { decodeAgents, decodeConversationPage } from './workspaceContracts.ts'
 import {
-  acceptsNavigationTarget,
-  conversationMode,
-  subagentNavigation,
-  defaultModeConversationId,
-  modeSwitchStep,
-  otherChatMode,
-  recordShownSelection,
-  restoredModeSelections,
-  type ChatModeSelections,
-} from './chatSelection.ts'
-import { decodeAgents, decodeConversations } from './workspaceContracts.ts'
-import { conversationDirectoryStep, createDirectoryRefresher, decodeConversationDirectoryChange, mergeConversationDirectory, stampConversationActivity, type DirectoryRefresher } from './conversationDirectory.ts'
+  conversationIdsPath, conversationPagePath, createConversationDirectory, decodeConversationDirectoryChange, emptyConversationDirectory,
+  type ConversationDirectoryView,
+} from './conversationDirectory.ts'
 import type {
   Agent,
   Conversation,
@@ -99,7 +88,7 @@ import { AgentsWorkspace } from './AgentsWorkspace.tsx'
 import { isRecord } from './jsonValues.ts'
 import { ChatWorkspace, type ChatWorkspaceHandle } from './ChatWorkspace.tsx'
 import { MemoryWikiWorkspace } from './MemoryWikiWorkspace.tsx'
-import { rememberAgentPlace, rememberedConversationId, rememberModeSelections, retainAgentPlaces, type AgentPlaces } from './agentPlaces.ts'
+import { rememberWikiPage as rememberWikiPlace, retainAgentPlaces, type AgentPlaces } from './agentPlaces.ts'
 import { SettingsWorkspace, type SettingsWorkspaceHandle } from './SettingsWorkspace.tsx'
 import { RootTransitionBanner } from './RootTransitionBanner.tsx'
 import { NotificationToasts, ShellErrors, ShellHeader, UnsentWorkNavigation } from './ShellChrome.tsx'
@@ -170,15 +159,15 @@ export function App({ session }: { session: AccountSession }) {
   const administrator = session.user.role === 'Administrator'
   const currentUser = useMemo(() => ({ id: session.user.id, displayName: session.user.displayName }), [session.user.id, session.user.displayName])
   const views = useMemo(() => visibleWorkspaceViewIds(session.user.role), [session.user.role])
-  const initialNotificationRouteRef = useRef<{ agentId: string; conversationId: string } | null>((() => {
-    const query = new URLSearchParams(window.location.search)
-    const agentId = query.get('agent')
-    const conversationId = query.get('conversation')
-    return agentId && conversationId ? { agentId, conversationId } : null
-  })())
   const initialWorkspaceNavigationRef = useRef<WorkspaceNavigation | null>((() => {
     try { return readWorkspaceNavigation(scopedStorage(sessionStorage, session.scope)) } catch { return null }
   })())
+  // What Chat opens first, until a conversation was opened: a linked one (a notification's address), else the one this
+  // tab showed last. The link's agent is not needed: a conversation says whose it is.
+  const startupRef = useRef<{ linked: string | null; restored: string | null } | null>({
+    linked: new URLSearchParams(window.location.search).get('conversation') || null,
+    restored: initialWorkspaceNavigationRef.current?.conversationId ?? null,
+  })
   const [workspaceNavigationReady, setWorkspaceNavigationReady] = useState(false)
   const [composerRecovery] = useState(() => {
     try {
@@ -194,7 +183,7 @@ export function App({ session }: { session: AccountSession }) {
   const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null)
   const [providerOutages, setProviderOutages] = useState<ProviderOutage[] | 'unavailable' | null>(null)
   const [agents, setAgents] = useState<Agent[]>([])
-  const [activeView, setActiveViewNow] = useState<WorkspaceViewId>(() => initialNotificationRouteRef.current
+  const [activeView, setActiveViewNow] = useState<WorkspaceViewId>(() => startupRef.current?.linked
     ? 'chat'
     : viewFromRouteHash(window.location.hash) ?? initialWorkspaceNavigationRef.current?.view ?? 'chat')
   const [helpTarget, setHelpTarget] = useState(() => ({
@@ -293,7 +282,7 @@ export function App({ session }: { session: AccountSession }) {
   const [pendingAttachmentWork, setPendingAttachmentWork] = useState<PendingAttachmentWork | null>(null)
   const [toasts, setToasts] = useState<HarnessNotification[]>([])
   const [arrivedToastId, setArrivedToastId] = useState<number | null>(null)
-  // The scheduled job whose run history Cron should show (showCronRunHistory).
+  // The scheduled job whose run history Cron should show (showConversation).
   const [cronHistory, setCronHistory] = useState<{ jobId: string; token: number } | null>(null)
   const clearCronHistory = useCallback(() => setCronHistory(null), [])
   const [providers, setProviders] = useState<ProviderRecord[]>([])
@@ -314,18 +303,32 @@ export function App({ session }: { session: AccountSession }) {
   const [settingsRegistry, setSettingsRegistry] = useState<SettingsRegistry>(() =>
     settingsSection === 'channels' || settingsSection === 'mcp' ? settingsSection
       : initialWorkspaceNavigationRef.current?.settingsRegistry ?? 'providers')
-  const [chatMode, setChatMode] = useState<ChatMode>(() => initialWorkspaceNavigationRef.current?.chatMode ?? 'conversation')
-  // Each Chat page mode's last selection; the shown selection is always the shown mode's.
-  const [modeSelections, setModeSelections] = useState<ChatModeSelections>(() =>
-    restoredModeSelections(initialWorkspaceNavigationRef.current))
-  const chatModeRef = useRef(chatMode)
   const [selectedSettingsProviderId, setSelectedSettingsProviderId] = useState<string | null>(null)
   const selectedSettingsProviderIdRef = useRef(selectedSettingsProviderId)
   const chatRef = useRef<ChatWorkspaceHandle>(null)
   const settingsRef = useRef<SettingsWorkspaceHandle>(null)
+  // The open conversation's agent, else the one used last: what Cron and the Wiki start with and New conversation offers.
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null)
-  const [conversations, setConversations] = useState<Conversation[]>([])
   const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null)
+  const [directoryView, setDirectoryView] = useState<ConversationDirectoryView<Conversation>>(emptyConversationDirectory)
+  const conversations = directoryView.conversations
+  // Conversations this page needs whatever the list's pages say.
+  const neededConversations = useStableCallback(() => [startupRef.current?.linked, startupRef.current?.restored,
+    selectedConversationIdRef.current, pendingAttachmentWork?.conversationId, ...composerWorkIds(composerSessionRef.current)].filter((id) => typeof id === 'string'))
+  const [directory] = useState(() => createConversationDirectory<Conversation>({
+    readPage: async (before, limit, signal) => decodeConversationPage(await api<unknown>(conversationPagePath({ before, limit }), { signal })),
+    readIds: async (ids, signal) => decodeConversationPage(await api<unknown>(conversationIdsPath(ids), { signal })).conversations,
+    needed: neededConversations,
+    inProject: (conversationId) => chatRef.current?.listedCodingConversation(conversationId) ?? null,
+    publish: setDirectoryView,
+    deleted: (conversationIds) => chatRef.current?.conversationsDeletedElsewhere(conversationIds),
+    projectsChanged: (projectIds) => chatRef.current?.projectsChangedElsewhere(projectIds),
+    projectActivity: (projectId, at) => chatRef.current?.projectActivity(projectId, at),
+  }))
+  useEffect(() => {
+    directory.start()
+    return () => directory.stop()
+  }, [directory])
   const [queuedTurnsByConversation, setQueuedTurnsByConversation] = useState<Record<string, QueuedTurn[]>>(
     () => composerRecovery.session.queues,
   )
@@ -338,14 +341,6 @@ export function App({ session }: { session: AccountSession }) {
       ? 'Same-tab reload recovery is unavailable because browser session storage could not be read. Keep this tab open; composing and sending still work.'
       : null,
   )
-  const [reconciledConversationAgentId, setReconciledConversationAgentId] = useState<string | null>(null)
-  const pendingUnsentNavigationRef = useRef<UnsentNavigationRequest | null>(null)
-  const unsentNavigationGenerationRef = useRef(0)
-  const [conversationListRevision, setConversationListRevision] = useState(0)
-  const conversationListGenerationRef = useRef(0)
-  /** Rereads the shown list in the background, and whether a change was announced since its last full load began. */
-  const directoryRefreshRef = useRef<DirectoryRefresher | null>(null)
-  const directoryChangedRef = useRef(false)
   const [agentMutations, setAgentMutations] = useState<RequestGuard>(() => new Set())
   const agentMutationsRef = useRef<RequestGuard>(new Set())
   const [composerDrafts, setComposerDrafts] = useState<Record<string, string>>(
@@ -357,19 +352,16 @@ export function App({ session }: { session: AccountSession }) {
   const [contextControlRevision, setContextControlRevision] = useState(0)
   const [loadingAgents, setLoadingAgents] = useState(true)
   const [agentsLoadFailed, setAgentsLoadFailed] = useState(false)
-  const [loadingConversations, setLoadingConversations] = useState(false)
-  // A failed directory read can follow a successful write. Retry only the read, keeping its destination.
-  const [directoryFailure, setDirectoryFailure] = useState<{ agentId: string; message: string; missingCreation?: boolean } | null>(null)
-  const directoryError = directoryFailure?.agentId === selectedAgentId ? directoryFailure.message : null
+  // Loading lasts until Chat has also opened its first conversation, so a phone never turns to the list in between.
+  const loadingConversations = directoryView.status === 'loading' || directoryView.status === 'ready' && !workspaceNavigationReady && !agentsLoadFailed
+  const directoryError = directoryView.status === 'failed' ? `Could not load conversations. ${directoryView.error ?? ''}`.trim() : null
   const retryDirectory = useCallback(() => {
     document.getElementById('workspace')?.focus()
-    setConversationListRevision(current => current + 1)
-  }, [])
-  const dismissMissingCreation = useCallback(() => {
-    pendingUnsentNavigationRef.current = null
-    setDirectoryFailure(null)
-    document.getElementById('workspace')?.focus()
-  }, [])
+    directory.reload()
+  }, [directory])
+  // A conversation being read before it opens, and one that could not be opened.
+  const [openingConversation, setOpeningConversation] = useState(false)
+  const [conversationProblem, setConversationProblem] = useState<{ conversationId: string; focusComposer: boolean; message: string; missing: boolean } | null>(null)
   const [errors, setErrors] = useState<ErrorChannels>(emptyErrors)
   const selectedConversationIdRef = useRef(selectedConversationId)
   const selectedAgentIdRef = useRef(selectedAgentId)
@@ -377,7 +369,6 @@ export function App({ session }: { session: AccountSession }) {
   useEffect(() => { chatActiveRef.current = activeView === 'chat' }, [activeView])
   const agentsRef = useRef(agents)
   const explicitNavigationGenerationRef = useRef(0)
-  const conversationsRef = useRef(conversations)
   const composerSession = useMemo(() => normalizeComposerSession({
     drafts: composerDrafts,
     queues: queuedTurnsByConversation,
@@ -434,7 +425,7 @@ export function App({ session }: { session: AccountSession }) {
     composerSession,
     selectedConversationId,
     conversations,
-    reconciledConversationAgentId,
+    directoryView.missing,
   ).map((item) => item.routeStatus === 'routable' ? { ...item, removalWarning: null } : {
     ...item,
     removalWarning: `Remove this unsent work from this tab? ${describeLocalUnsentWork(
@@ -457,9 +448,7 @@ export function App({ session }: { session: AccountSession }) {
     selectedConversationIdRef.current = selectedConversationId
     selectedAgentIdRef.current = selectedAgentId
     agentPlacesRef.current = agentPlaces
-    chatModeRef.current = chatMode
     agentsRef.current = agents
-    conversationsRef.current = conversations
     composerSessionRef.current = composerSession
   })
 
@@ -496,8 +485,6 @@ export function App({ session }: { session: AccountSession }) {
         settingsSection,
         settingsRegistry,
         wikiAgentId,
-        chatMode,
-        otherModeSelection: modeSelections[otherChatMode(chatMode)],
         agentPlaces,
       })
     } catch {
@@ -506,8 +493,6 @@ export function App({ session }: { session: AccountSession }) {
   }, [
     activeView,
     agentPlaces,
-    chatMode,
-    modeSelections,
     selectedAgentId,
     selectedConversationId,
     settingsRegistry,
@@ -517,21 +502,8 @@ export function App({ session }: { session: AccountSession }) {
   ])
 
   useEffect(() => {
-    setModeSelections((current) => recordShownSelection(current, {
-      mode: chatMode,
-      agentId: selectedAgentId,
-      conversationId: selectedConversationId,
-      reconciledAgentId: reconciledConversationAgentId,
-      conversations,
-    }))
-  }, [chatMode, conversations, reconciledConversationAgentId, selectedAgentId, selectedConversationId])
-
-  useEffect(() => setAgentPlaces((current) => rememberModeSelections(current, modeSelections)), [modeSelections])
-
-  // Also after each change of places: the other mode's selection can still name a deleted agent.
-  useEffect(() => {
-    if (!loadingAgents) setAgentPlaces((current) => retainAgentPlaces(current, agents.map((agent) => agent.id)))
-  }, [agentPlaces, agents, loadingAgents])
+    if (!loadingAgents && !agentsLoadFailed) setAgentPlaces((current) => retainAgentPlaces(current, agents.map((agent) => agent.id)))
+  }, [agents, agentsLoadFailed, loadingAgents])
 
   useEffect(() => {
     setComposerConversations((current) => {
@@ -675,26 +647,11 @@ export function App({ session }: { session: AccountSession }) {
         const items = decodeAgents(value)
         setAgentsLoadFailed(false)
         setAgents(items)
-        const requestedAgent = initialNotificationRouteRef.current?.agentId
-        const requestedMatch = items.find((agent) => agent.id === requestedAgent)
-        if (requestedAgent && !requestedMatch) {
-          initialNotificationRouteRef.current = null
-          window.history.replaceState(null, '', window.location.pathname + window.location.hash)
-        }
-        const restored = initialWorkspaceNavigationRef.current
-        if (requestedMatch) initialWorkspaceNavigationRef.current = null
-        const restoredMatch = items.find((agent) => agent.id === restored?.agentId)
-        if (restored?.agentId && !restoredMatch) {
-          restored.agentId = null
-          restored.conversationId = null
-        }
-        // A new tab has no place of its own to restore: it opens on the agent this browser used last, not on
-        // whichever is first by name (whose list may be empty while the person's conversations are another agent's).
+        // The agent used last, in this tab or else in this browser, until a conversation opens and names its own.
         let lastUsedAgentId: string | null = null
         try { lastUsedAgentId = lastAgentStorage.getItem(LAST_AGENT_KEY) } catch { /* Storage is blocked: the first agent. */ }
-        const firstAgent = requestedMatch ?? restoredMatch ?? items.find((agent) => agent.id === lastUsedAgentId) ?? items[0]
-        if (firstAgent) setSelectedAgentId(firstAgent.id)
-        setWorkspaceNavigationReady(true)
+        const known = [initialWorkspaceNavigationRef.current?.agentId, lastUsedAgentId].find((id) => items.some((agent) => agent.id === id))
+        setSelectedAgentId((current) => current ?? known ?? items[0]?.id ?? null)
       })
       .catch((reason: Error) => {
         if (controller.signal.aborted) return
@@ -711,7 +668,7 @@ export function App({ session }: { session: AccountSession }) {
   useEffect(() => {
     const controller = new AbortController()
     const request: AttentionRequest = {
-      cursor: attentionCursor, agentId: selectedAgentId, conversationId: selectedConversationId,
+      cursor: attentionCursor, conversationId: selectedConversationId,
     }
     api<unknown>(attentionPagePath(request), { signal: controller.signal })
       .then((value) => {
@@ -722,7 +679,7 @@ export function App({ session }: { session: AccountSession }) {
       })
       .catch(() => { if (!controller.signal.aborted) setAttentionStale(true) })
     return () => controller.abort()
-  }, [attentionCursor, attentionRevision, selectedAgentId, selectedConversationId])
+  }, [attentionCursor, attentionRevision, selectedConversationId])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -742,37 +699,11 @@ export function App({ session }: { session: AccountSession }) {
         setArrivedToastId(parsed.id)
       } catch { /* Ignore an invalid transient event. */ }
     }
-    // A conversation created, changed or deleted elsewhere (another tab or device, a command, a channel): the list
-    // on screen follows without the reload that would reset the selection and the composer.
-    const directory = createDirectoryRefresher(async (authoritative, isCurrent) => {
-      const agentId = selectedAgentIdRef.current
-      if (!agentId) return
-      const listGeneration = conversationListGenerationRef.current
-      // A failed background read changes nothing; the next change or reconnect reads again.
-      const items = decodeConversations(await api<unknown>(`/api/agents/${encodeURIComponent(agentId)}/conversations`,
-        { signal: controller.signal }), agentId)
-      if (!isCurrent() || controller.signal.aborted || selectedAgentIdRef.current !== agentId
-          || conversationListGenerationRef.current !== listGeneration) return
-      const keep = selectedConversationIdRef.current
-      const { removed, changedProjects } = mergeConversationDirectory(conversationsRef.current, items, { authoritative, keep })
-      setConversations((current) => mergeConversationDirectory(current, items, { authoritative, keep }).conversations)
-      if (removed.length > 0) chatRef.current?.conversationsDeletedElsewhere(agentId, removed)
-      if (changedProjects.length > 0) chatRef.current?.projectConversationsChangedElsewhere(changedProjects)
-    })
-    directoryRefreshRef.current = directory
+    // A conversation created, changed or deleted elsewhere (another tab or device, a command, a channel), or a turn
+    // started in it: the list follows without a full read (conversationDirectory.ts).
     const consumeConversations = (event: Event) => {
       const change = decodeConversationDirectoryChange((event as MessageEvent).data)
-      if (!change || controller.signal.aborted) return
-      const step = conversationDirectoryStep(change, selectedAgentIdRef.current)
-      if (step.kind === 'reread' || step.kind === 'remove') directoryChangedRef.current = true
-      if (step.kind === 'reread') directory.request(step.authoritative)
-      // A turn started elsewhere: the row moves up in the rail (ordered by newest turn) without a read.
-      else if (step.kind === 'activity') setConversations((current) => stampConversationActivity(current, step.conversationId, step.at))
-      else if (step.kind === 'remove') {
-        // A read in flight may still list the deleted conversation.
-        directory.supersede()
-        chatRef.current?.conversationsDeletedElsewhere(selectedAgentIdRef.current!, [step.conversationId])
-      }
+      if (change && !controller.signal.aborted) directory.announce(change)
     }
     // A channel message of a conversation recorded or scored (channelChatter.ts): the transcript showing it reads it.
     const consumeChatter = (event: Event) => {
@@ -790,18 +721,16 @@ export function App({ session }: { session: AccountSession }) {
       },
       () => {
         // Changes made while the stream was down, or before it first opened late, were not announced: reread once it is back.
-        if (missed) { directory.request(true); chatRef.current?.channelChatterChanged(null) }
+        if (missed) { directory.announce({ change: 'resync' }); chatRef.current?.channelChatterChanged(null) }
         missed = false
       },
       () => { missed = true },
     )
     return () => {
       controller.abort()
-      directoryRefreshRef.current = null
-      directory.stop()
       stop()
     }
-  }, [])
+  }, [directory])
 
   // This browser's push subscription is reconciled to the signed-in account at each sign-in.
   useEffect(() => { void reconcilePushDelivery(session.scope).catch(() => undefined) }, [session.scope])
@@ -833,198 +762,138 @@ export function App({ session }: { session: AccountSession }) {
 
   useEffect(() => {
     const receive = (event: MessageEvent) => {
-      const value = event.data as { type?: unknown; conversationId?: unknown; agentId?: unknown }
-      if (value?.type !== 'harness-open-conversation' ||
-          typeof value.conversationId !== 'string' || typeof value.agentId !== 'string') return
-      openChannelConversation(value.agentId, value.conversationId)
+      const value = event.data as { type?: unknown; conversationId?: unknown }
+      if (value?.type === 'harness-open-conversation' && typeof value.conversationId === 'string') stableOpenConversation(value.conversationId)
     }
     navigator.serviceWorker?.addEventListener('message', receive)
     return () => navigator.serviceWorker?.removeEventListener('message', receive)
   }, [])
 
-  // Directory changes can remove the current Chat agent or add the first one.
-  // Browsing the independent Agents editor never changes this selection.
+  // Directory changes can remove the agent used last or add the first one. The open conversation's agent stays: it can be
+  // one created elsewhere that this page has not read yet.
+  const openConversationAgentId = conversations.find((conversation) => conversation.id === selectedConversationId)?.agentId ?? null
   useEffect(() => {
-    if (loadingAgents || agents.some((agent) => agent.id === selectedAgentId)) return
+    if (loadingAgents || agentsLoadFailed || selectedAgentId !== null && selectedAgentId === openConversationAgentId
+        || agents.some((agent) => agent.id === selectedAgentId)) return
     setSelectedAgentId(agents[0]?.id ?? null)
-  }, [agents, loadingAgents, selectedAgentId])
-
+  }, [agents, agentsLoadFailed, loadingAgents, openConversationAgentId, selectedAgentId])
+  // An agent created elsewhere is first seen as the agent of a listed conversation: it is read once, and added alone.
+  const unknownAgentId = useMemo(() => {
+    const known = new Set(agents.map((agent) => agent.id))
+    return conversations.find((conversation) => !known.has(conversation.agentId))?.agentId ?? null
+  }, [agents, conversations])
+  const readAgentsForRef = useRef(new Set<string>())
   useEffect(() => {
-    const loadGeneration = ++conversationListGenerationRef.current
-    const pending = pendingUnsentNavigationRef.current
-    const navigationGeneration = pending?.agentId === selectedAgentId ? pending.generation : null
-    setDirectoryFailure(null)
-    setReconciledConversationAgentId(null)
-    setConversations([])
-    setSelectedConversationId(null)
-    chatRef.current?.resetConversationState()
-    if (!selectedAgentId) {
-      setLoadingConversations(false)
-      return
-    }
+    if (unknownAgentId === null || loadingAgents || agentsLoadFailed || readAgentsForRef.current.has(unknownAgentId)) return
+    readAgentsForRef.current.add(unknownAgentId)
+    api<unknown>('/api/agents').then((value) => {
+      const added = decodeAgents(value).find((agent) => agent.id === unknownAgentId)
+      if (added) setAgents((current) => current.some((agent) => agent.id === added.id) ? current
+        : [...current, added].sort((left, right) => left.name.localeCompare(right.name)))
+    }).catch(() => { /* Its conversations stay listed without the agent's name. */ })
+  }, [agentsLoadFailed, loadingAgents, unknownAgentId])
 
-    const controller = new AbortController()
-    setLoadingConversations(true)
-    setChannelError('conversation', null)
-    directoryChangedRef.current = false
-    const agentId = selectedAgentId
-    api<unknown>(`/api/agents/${encodeURIComponent(agentId)}/conversations`, {
-      signal: controller.signal,
-    })
-      .then((value) => {
-        if (conversationListGenerationRef.current !== loadGeneration) return
-        const items = decodeConversations(value, agentId)
-        // This is a current, successful, complete directory receipt. Empty UI
-        // state while navigating or after a failed read proves no deletion.
-        chatRef.current?.confirmConversationDirectory(agentId, items)
-        setConversations(items)
-        // Announced while this read was out: it may have been answered before the change.
-        if (directoryChangedRef.current) directoryRefreshRef.current?.request(true)
-        setReconciledConversationAgentId(selectedAgentId)
-        const pendingRequest = pendingUnsentNavigationRef.current
-        const route = resolveUnsentNavigation(
-          pendingRequest,
-          { generation: loadGeneration, agentId: selectedAgentId, navigationGeneration },
-          conversationListGenerationRef.current,
-          items,
-        )
-        const matchingPendingLoad = unsentNavigationMatchesLoad(
-          pendingRequest,
-          { generation: loadGeneration, agentId: selectedAgentId, navigationGeneration },
-          conversationListGenerationRef.current,
-        )
-        if (matchingPendingLoad && pendingRequest.createdProjectId !== undefined) {
-          // Creation cannot be a scheduled job, a subagent or a conversation in
-          // another project. Keep this route for a deliberate read-only retry.
-          const created = items.find(item => item.id === pendingRequest.conversationId)
-          if (!created || created.parentConversationId !== null || created.projectId !== pendingRequest.createdProjectId) {
-            setDirectoryFailure({ agentId, missingCreation: true,
-              message: 'The new conversation is missing from this list. Retry to look for it again or dismiss to continue.' })
-            return
-          }
-        }
-        if (matchingPendingLoad) pendingUnsentNavigationRef.current = null
-        // A scheduled job's conversation is never in this list (Cron shows it): a notification or Needs input entry
-        // naming one leads to that job's run history.
-        const unlisted = [matchingPendingLoad ? pendingRequest?.conversationId : null,
-          initialNotificationRouteRef.current?.agentId === agentId ? initialNotificationRouteRef.current.conversationId : null]
-          .find((id) => id && !items.some((conversation) => conversation.id === id))
-        if (unlisted) showCronRunHistory(agentId, unlisted)
-        // A subagent child is shown inside its parent (subagentNavigation), in the parent's mode.
-        const shown = (conversation: Conversation | undefined) => conversation ? subagentNavigation(items, conversation) : null
-        const routed = route ? shown(items.find((conversation) => conversation.id === route.conversationId)) : null
-        const target = routed && matchingPendingLoad && acceptsNavigationTarget(routed.conversation, pendingRequest.mode) ? routed : null
-        const initialRoute = initialNotificationRouteRef.current
-        const initialTarget = initialRoute?.agentId === selectedAgentId
-          ? shown(items.find((conversation) => conversation.id === initialRoute.conversationId))
-          : null
-        const restored = initialWorkspaceNavigationRef.current
-        const restoredConversationId = restored?.agentId === selectedAgentId ? restored.conversationId : null
-        if (restored?.agentId === selectedAgentId) restored.conversationId = null
-        // A restored conversation reopens only in the mode it was saved under.
-        const restoredNavigation = restoredConversationId
-          ? shown(items.find((conversation) => conversation.id === restoredConversationId)) : null
-        const restoredTarget = restoredNavigation && conversationMode(restoredNavigation.conversation) === chatModeRef.current
-          ? restoredNavigation : null
-        const showTarget = (navigation: NonNullable<ReturnType<typeof shown>>) => {
-          setSelectedConversationId(navigation.conversation.id)
-          if (navigation.subagentConversationId)
-            chatRef.current?.showSubagent(navigation.conversation.id, navigation.subagentConversationId)
-        }
-        // A linked or navigated-to conversation carries the UI into its own mode.
-        if (initialTarget) {
-          initialNotificationRouteRef.current = null
-          window.history.replaceState(null, '', window.location.pathname + window.location.hash)
-          setChatMode(conversationMode(initialTarget.conversation))
-          showTarget(initialTarget)
-        } else if (target) {
-          setChatMode(conversationMode(target.conversation))
-          showTarget(target)
-          // A mode switch leaves the phone directory open. A direct destination
-          // reveals the conversation only after the matching list has arrived.
-          if (matchingPendingLoad && !pendingRequest.mode) chatRef.current?.revealConversation(pendingRequest.createdProjectId !== undefined ? target.conversation.id : undefined)
-        } else if (restoredTarget) {
-          showTarget(restoredTarget)
-        } else if (!matchingPendingLoad || unlisted) {
-          // An agent change without a target returns to where this agent last was; so does a target that is not a Chat
-          // conversation (a scheduled job's, which Cron shows), instead of leaving Chat empty.
-          setSelectedConversationId(rememberedConversationId(agentPlacesRef.current[agentId], items, chatModeRef.current)
-            ?? defaultModeConversationId(items, chatModeRef.current))
-        }
-      })
-      .catch((reason: Error) => {
-        if (controller.signal.aborted || conversationListGenerationRef.current !== loadGeneration) return
-        const received = pending === pendingUnsentNavigationRef.current && pending?.agentId === agentId && pending.createdProjectId !== undefined
-        const action = received ? 'Conversation created. Retry to open it.' : 'Could not load conversations.'
-        setDirectoryFailure({ agentId, message: `${action} ${reason.message}` })
-      })
-      .finally(() => !controller.signal.aborted && setLoadingConversations(false))
-
-    return () => controller.abort()
-  }, [selectedAgentId, conversationListRevision])
-
-  function selectAgent(agentId: string) {
-    if (agentId === selectedAgentId) return
-    explicitNavigationGenerationRef.current += 1
-    pendingUnsentNavigationRef.current = null
-    setConversations([])
-    setSelectedConversationId(null)
-    chatRef.current?.resetConversationState()
-    setSelectedAgentId(agentId)
+  /** Every navigation the person makes: an earlier one still waiting for its conversation is dropped, with its message. */
+  function beginNavigation() {
+    setOpeningConversation(false)
+    setConversationProblem(null)
+    return ++explicitNavigationGenerationRef.current
   }
 
-  function selectConversation(conversationId: string) {
-    explicitNavigationGenerationRef.current += 1
-    pendingUnsentNavigationRef.current = null
-    if (directoryFailure?.missingCreation) setDirectoryFailure(null)
-    const conversation = conversationsRef.current.find((item) => item.id === conversationId)
-    const navigation = conversation ? subagentNavigation(conversationsRef.current, conversation) : null
-    if (conversation && !navigation) return
-    if (navigation) setChatMode(conversationMode(navigation.conversation))
-    setSelectedConversationId(navigation?.conversation.id ?? conversationId)
-    chatRef.current?.revealConversation()
-    if (navigation?.subagentConversationId) chatRef.current?.showSubagent(navigation.conversation.id, navigation.subagentConversationId)
+  function selectConversation(conversation: Conversation) {
+    setSelectedAgentId(conversation.agentId)
+    setSelectedConversationId(conversation.id)
   }
 
-  /** The Chat page mode switch: the left mode keeps its selection (recorded as it settled) and the
-   * entered mode shows its own last selection, or its empty state. */
-  function switchChatMode(mode: ChatMode) {
-    if (mode === chatMode) return
-    explicitNavigationGenerationRef.current += 1
-    pendingUnsentNavigationRef.current = null
-    if (directoryFailure?.missingCreation) setDirectoryFailure(null)
-    const step = modeSwitchStep(modeSelections[mode], mode, {
-      agentIds: agents.map((agent) => agent.id),
-      agentId: selectedAgentId,
-      reconciledAgentId: reconciledConversationAgentId,
-      conversations,
-    })
-    setChatMode(mode)
-    if (!step.navigate) {
-      setSelectedConversationId(step.conversationId)
-      return
-    }
-    pendingUnsentNavigationRef.current = {
-      generation: ++unsentNavigationGenerationRef.current,
-      agentId: step.agentId,
-      conversationId: step.conversationId,
-      mode,
-    }
-    setSelectedConversationId(null)
-    if (step.agentId === selectedAgentId) {
-      setConversationListRevision((current) => current + 1)
-      return
-    }
-    setConversations([])
-    chatRef.current?.resetConversationState()
-    setSelectedAgentId(step.agentId)
+  /** The first navigation settles what Chat opens on; the address keeps no link that was already followed. */
+  function settleStartup() {
+    const startup = startupRef.current
+    startupRef.current = null
+    setWorkspaceNavigationReady(true)
+    if (startup?.linked) window.history.replaceState(null, '', window.location.pathname + window.location.hash)
+    return startup
   }
+
+  /**
+   * Opens a conversation of any agent and kind: a chat or a coding conversation in Chat, a subagent's inside its parent,
+   * and a scheduled job's as that job's run history in Cron. One this page does not hold is read first, while the
+   * conversation shown stays.
+   */
+  async function showConversation(conversationId: string, { focusComposer = false, view = 'chat' }: { focusComposer?: boolean; view?: WorkspaceViewId } = {}) {
+    const navigation = beginNavigation()
+    settleStartup()
+    setActiveView(view)
+    try {
+      if (!directory.find(conversationId)) {
+        setOpeningConversation(true)
+        await directory.fetch([conversationId])
+      }
+      const parentId = directory.find(conversationId)?.parentConversationId
+      if (parentId && !directory.find(parentId)) {
+        setOpeningConversation(true)
+        await directory.fetch([parentId])
+      }
+    } catch (reason) {
+      if (explicitNavigationGenerationRef.current !== navigation) return
+      setOpeningConversation(false)
+      setConversationProblem({ conversationId, focusComposer, missing: false,
+        message: `The conversation could not be opened. ${reason instanceof Error ? reason.message : 'The server did not answer.'}` })
+      return
+    }
+    if (explicitNavigationGenerationRef.current !== navigation) return
+    setOpeningConversation(false)
+    const found = directory.find(conversationId)
+    const target = found ? subagentNavigation(directory.held(), found) : null
+    if (!target) {
+      setConversationProblem({ conversationId, focusComposer, missing: true, message: 'This conversation no longer exists.' })
+      return
+    }
+    if (target.conversation.cronJobId) {
+      // Cron keeps its own choice of agent: the job's agent is the one to show.
+      setCronAgentId(target.conversation.agentId)
+      setCronHistory({ jobId: target.conversation.cronJobId, token: Date.now() })
+      setActiveView('cron')
+      return
+    }
+    selectConversation(target.conversation)
+    chatRef.current?.revealConversation(focusComposer ? target.conversation.id : undefined)
+    if (target.subagentConversationId) chatRef.current?.showSubagent(target.conversation.id, target.subagentConversationId)
+  }
+  const openConversation = (conversationId: string, options?: { focusComposer?: boolean }) =>
+    whenLeaveAllowed('chat', () => { void showConversation(conversationId, options) })
+  const stableOpenConversation = useStableCallback(openConversation)
+  // Views that name a conversation together with its agent.
+  const openAgentConversation = useCallback((_agentId: string, conversationId: string) => stableOpenConversation(conversationId), [stableOpenConversation])
+
+  // Chat opens once the list and the agents are there: on the linked conversation, else on the one this tab showed last,
+  // else on the newest chat. The latter also stays under a link that leads elsewhere or nowhere.
+  useEffect(() => {
+    if (directoryView.status !== 'ready' || loadingAgents || agentsLoadFailed || startupRef.current === null) return
+    const startup = settleStartup()!
+    const linked = startup.linked === null ? null : directory.find(startup.linked)
+    const restored = startup.restored === null ? null : directory.find(startup.restored)
+    const first = restored && ['chat', 'coding'].includes(conversationKind(restored)) ? restored
+      : listedChats(directoryView.conversations, directoryView.reachesBackTo, null)[0]
+    // A saved subagent opens in its parent, which is read first, in the view the tab was left in.
+    const child = startup.linked === null && restored?.parentConversationId ? restored.id : null
+    if (first && child === null && !(linked && !linked.cronJobId)) selectConversation(first)
+    if (startup.linked !== null) void showConversation(startup.linked)
+    else if (child !== null) void showConversation(child, { view: activeViewRef.current })
+  }, [agentsLoadFailed, directory, directoryView, loadingAgents])
+
+  /** Chat with the New conversation dialog, or at once a new conversation when there is one agent to choose from. */
+  const startConversation = useStableCallback((agentId?: string) => whenLeaveAllowed('chat', () => {
+    if (activeViewRef.current !== 'chat') selectView('chat')
+    chatRef.current?.newConversation(agentId)
+  }))
+  const startProject = useStableCallback(() => whenLeaveAllowed('chat', () => {
+    if (activeViewRef.current !== 'chat') selectView('chat')
+    chatRef.current?.newProject()
+  }))
 
   function selectView(view: WorkspaceViewId, topic: HelpTopicId | null = null) {
     whenLeaveAllowed(view, () => {
-      explicitNavigationGenerationRef.current += 1
-      pendingUnsentNavigationRef.current = null
-      if (directoryFailure?.missingCreation) setDirectoryFailure(null)
+      beginNavigation()
       setActiveView(view)
       if (view === 'help') setHelpTarget(current => ({ topic, revision: current.revision + 1 }))
       if (view === 'settings' && administrator) {
@@ -1032,44 +901,6 @@ export function App({ session }: { session: AccountSession }) {
         void loadProviders()
       }
     })
-  }
-
-  const openUnsentWork = (conversationId: string, agentId: string | null) => whenLeaveAllowed('chat', () => showUnsentWork(conversationId, agentId))
-  function showUnsentWork(conversationId: string, agentId: string | null) {
-    if (!agentId || !agents.some((agent) => agent.id === agentId)) return
-    const route = safeUnsentRoute(
-      { agentId, conversationId },
-      agents,
-      conversations,
-      reconciledConversationAgentId,
-    )
-    if (route) {
-      setActiveView('chat')
-      selectConversation(route.conversationId)
-      return
-    }
-    if (agentId === reconciledConversationAgentId) return
-    explicitNavigationGenerationRef.current += 1
-    const request = { generation: ++unsentNavigationGenerationRef.current, agentId, conversationId }
-    pendingUnsentNavigationRef.current = request
-    setActiveView('chat')
-    if (agentId === selectedAgentId) setConversationListRevision((current) => current + 1)
-    else setSelectedAgentId(agentId)
-  }
-
-  function showCronRunHistory(agentId: string, conversationId: string) {
-    // The view changes only while this is still the latest navigation: one chosen meanwhile is not taken back.
-    const navigation = explicitNavigationGenerationRef.current
-    api<unknown>(`/api/agents/${encodeURIComponent(agentId)}/cron-jobs`).then((value) => {
-      const job = Array.isArray(value) ? value.find((item) => isRecord(item) && item.conversationId === conversationId) : null
-      if (!isRecord(job) || typeof job.id !== 'string' || selectedAgentIdRef.current !== agentId
-          || explicitNavigationGenerationRef.current !== navigation) return
-      if (initialNotificationRouteRef.current?.conversationId === conversationId) initialNotificationRouteRef.current = null
-      // Cron keeps its own choice of agent: the job's agent is the one to show.
-      setCronAgentId(agentId)
-      setCronHistory({ jobId: job.id, token: Date.now() })
-      setActiveView('cron')
-    }).catch(() => { /* Not a scheduled job's conversation, or unreadable: Chat stays as it is. */ })
   }
 
   // "Open run history" under a scheduled job's result in Chat: the job belongs to the agent whose conversation shows it.
@@ -1092,27 +923,6 @@ export function App({ session }: { session: AccountSession }) {
     })
     return () => setCronHistoryOpener(null)
   }, [])
-
-  const openChannelConversation = (agentId: string, conversationId: string) => whenLeaveAllowed('chat', () => showChannelConversation(agentId, conversationId))
-  function showChannelConversation(agentId: string, conversationId: string) {
-    if (!agentsRef.current.some((agent) => agent.id === agentId)) {
-      if (agentsRef.current.length === 0) {
-        initialNotificationRouteRef.current = { agentId, conversationId }
-        setActiveView('chat')
-      }
-      return
-    }
-    explicitNavigationGenerationRef.current += 1
-    pendingUnsentNavigationRef.current = {
-      generation: ++unsentNavigationGenerationRef.current,
-      agentId,
-      conversationId,
-    }
-    setActiveView('chat')
-    if (agentId === selectedAgentIdRef.current)
-      setConversationListRevision((current) => current + 1)
-    else setSelectedAgentId(agentId)
-  }
 
   /** Settings → Rules, showing only the rules that apply to one project. */
   function openProjectRules(project: { id: string; name: string }) {
@@ -1194,7 +1004,7 @@ export function App({ session }: { session: AccountSession }) {
   }
 
   const rememberWikiPage = useCallback((agentId: string, pageId: string) =>
-    setAgentPlaces((current) => rememberAgentPlace(current, agentId, 'wikiPage', pageId)), [])
+    setAgentPlaces((current) => rememberWikiPlace(current, agentId, pageId)), [])
   const stableLoadProviders = useStableCallback((signal?: AbortSignal) => loadProviders(signal))
   const stableSelectView = useStableCallback(selectView)
   useEffect(() => {
@@ -1211,11 +1021,6 @@ export function App({ session }: { session: AccountSession }) {
     window.addEventListener('popstate', restoreRoutedView)
     return () => window.removeEventListener('popstate', restoreRoutedView)
   }, [stableSelectView, whenLeaveAllowed])
-  const stableSelectAgent = useStableCallback(selectAgent)
-  const stableSelectConversation = useStableCallback(selectConversation)
-  const stableSwitchChatMode = useStableCallback(switchChatMode)
-  const stableOpenChannelConversation = useStableCallback(openChannelConversation)
-  const stableOpenUnsentWork = useStableCallback(openUnsentWork)
   const stableOpenProjectRules = useStableCallback(openProjectRules)
   // Each request reopens Memory status, also when the view already shows that agent's Wiki.
   const [wikiStatusRequest, setWikiStatusRequest] = useState(0)
@@ -1225,8 +1030,6 @@ export function App({ session }: { session: AccountSession }) {
     setActiveView('memory-wiki')
   }))
   const stableOpenHttpsSettings = useStableCallback(openConnections)
-  // Devices → Used by: a conversation set to a device opens in Chat, as a notification's does.
-  const stableOpenDeviceConversation = useStableCallback(openChannelConversation)
   const stableRemoveOrphanedUnsentWork = useStableCallback(removeOrphanedUnsentWork)
   const reloadConversation = useCallback(() => chatRef.current?.reloadConversation(), [])
   const openAgents = useCallback(() => stableSelectView('agents'), [stableSelectView])
@@ -1261,26 +1064,23 @@ export function App({ session }: { session: AccountSession }) {
     })
     return [
       ...views.map((view): PaletteDestination => ({ id: `view:${view}`, group: 'Views', label: workspaceViews[view].label, keywords: workspaceViews[view].keywords, icon: workspaceViewIcons[view],
-        run: to(view, () => {
-          stableSelectView(view)
-          if (view === 'chat') stableSwitchChatMode('conversation')
-        }) })),
-      { id: 'mode:coding', group: 'Views', label: 'Coding', keywords: 'code projects repository git terminal', icon: 'code',
-        run: to('chat', () => { stableSelectView('chat'); stableSwitchChatMode('coding'); chatRef.current?.revealConversation() }) },
-      ...(selectedAgent && !chatSetup && !loadingConversations && !directoryError && !agentMutations.has(selectedAgent.id) ? [{ id: 'action:new-conversation', group: 'Actions' as const, label: 'New conversation', detail: selectedAgent.name, keywords: 'chat start create',
-        run: to('chat', () => { stableSelectView('chat'); chatRef.current?.newConversation() }) }] : []),
+        run: to(view, () => stableSelectView(view)) })),
+      ...(agents.length > 0 && !chatSetup ? [{ id: 'action:new-conversation', group: 'Actions' as const, label: 'New conversation', detail: agents.length === 1 ? agents[0]!.name : 'Choose an agent', keywords: 'chat start create',
+        run: to('chat', () => startConversation()) }] : []),
+      ...(agents.length > 0 ? [{ id: 'action:new-project', group: 'Actions' as const, label: 'New project', detail: 'Code in a Git repository', icon: 'code' as const, keywords: 'coding code repository git clone start create',
+        run: to('chat', startProject) }] : []),
       ...(cronAgent && chatProviderCount > 0 ? [{ id: 'action:add-cron-job', group: 'Actions' as const, label: 'Add cron job', detail: cronAgent.name, keywords: 'schedule create new',
         run: to('cron', () => { setCronCreateRequested(true); stableSelectView('cron') }) }] : []),
       ...(selectedAgent && activeView !== 'memory-wiki' ? [{ id: 'action:memory-status', group: 'Actions' as const, label: 'Memory status', detail: selectedAgent.name,
         icon: workspaceViewIcons['memory-wiki'], keywords: 'dreaming upkeep maintenance pending requests',
         run: to('memory-wiki', () => stableOpenMemoryStatus(selectedAgent.id)) }] : []),
-      ...conversations.filter((conversation) => conversation.parentConversationId === null).map((conversation): PaletteDestination => ({
-        id: `conversation:${conversation.id}`, group: 'Conversations', label: conversation.title, detail: selectedAgent?.name ?? '',
-        keywords: conversation.projectId ? 'coding' : 'chat',
-        run: to('chat', () => { stableSelectView('chat'); stableSelectConversation(conversation.id) }),
+      ...orderConversationsByActivity(conversations.filter((conversation) => ['chat', 'coding'].includes(conversationKind(conversation)))).map((conversation): PaletteDestination => ({
+        id: `conversation:${conversation.id}`, group: 'Conversations', label: conversation.title, detail: agents.find((agent) => agent.id === conversation.agentId)?.name ?? '',
+        keywords: conversation.projectId ? 'coding' : 'chat', ...(conversation.projectId ? { icon: 'code' as const } : {}),
+        run: to('chat', () => stableOpenConversation(conversation.id)),
       })),
-      ...agents.map((agent): PaletteDestination => ({ id: `agent:${agent.id}`, group: 'Agents', label: agent.name, detail: agent.id === selectedAgentId ? 'Current agent' : 'Switch Chat to this agent',
-        run: to('chat', () => { stableSelectView('chat'); stableSelectAgent(agent.id) }) })),
+      ...(chatSetup ? [] : agents.map((agent): PaletteDestination => ({ id: `agent:${agent.id}`, group: 'Agents', label: agent.name, detail: 'New conversation',
+        run: to('chat', () => startConversation(agent.id)) }))),
       ...(administrator ? settingsPaletteSections.map(({ section, label, keywords }): PaletteDestination => ({ id: `settings:${section}`, group: 'Settings', label, detail: 'Settings', keywords,
         run: to('settings', () => { stableSelectView('settings'); settingsRef.current?.openSection(section) }) })) : []),
       ...visibleAccountPanels(administrator).map(({ id, label, keywords }): PaletteDestination => ({
@@ -1295,39 +1095,37 @@ export function App({ session }: { session: AccountSession }) {
         run: () => stableSelectView('help', topic.id),
       })),
     ]
-  }, [paletteOpen, views, activeView, conversations, agents, selectedAgent, cronAgent, selectedAgentId, administrator, chatProviderCount, chatSetup, loadingConversations, directoryError, agentMutations, stableSelectView, stableSelectConversation, stableSelectAgent, stableOpenMemoryStatus, stableSwitchChatMode, whenLeaveAllowed])
-  // Titles of every agent's conversations, from the server; the palette adds what the current agent's list lacks.
+  }, [paletteOpen, views, activeView, conversations, agents, selectedAgent, cronAgent, administrator, chatProviderCount, chatSetup, startConversation, startProject, stableSelectView, stableOpenConversation, stableOpenMemoryStatus, whenLeaveAllowed])
+  // Titles of every conversation, from the server; the palette adds what the loaded list lacks.
   const searchPaletteConversations = useCallback(async (text: string, signal: AbortSignal): Promise<PaletteDestination[]> =>
     decodeConversationSearch(await api<unknown>(conversationSearchPath(text), { signal })).map((hit) => ({
       id: `conversation:${hit.id}`, group: 'Conversations', label: hit.title, detail: hit.agentName, keywords: hit.projectId ? 'coding' : 'chat',
       run: () => whenLeaveAllowed('chat', () => {
-        stableOpenChannelConversation(hit.agentId, hit.id)
+        stableOpenConversation(hit.id)
         window.requestAnimationFrame(() => document.getElementById('workspace')?.focus())
       }),
-    })), [stableOpenChannelConversation, whenLeaveAllowed])
+    })), [stableOpenConversation, whenLeaveAllowed])
   const dismissToast = useCallback((id: number) => setToasts(current => current.filter(item => item.id !== id)), [])
   const openToast = useStableCallback((notification: HarnessNotification) => {
     whenLeaveAllowed('chat', () => {
-      showChannelConversation(notification.agentId, notification.conversationId)
+      stableOpenConversation(notification.conversationId)
       dismissToast(notification.id)
       document.getElementById('workspace')?.focus()
     })
   })
   const controls = useMemo<WorkspaceControls>(() => ({
-    selectedAgentIdRef, selectedConversationIdRef, agentsRef, conversationsRef, composerSessionRef,
-    explicitNavigationGenerationRef, pendingUnsentNavigationRef, unsentNavigationGenerationRef,
-    setAgents, setSelectedAgentId, setConversations, setSelectedConversationId, setConversationListRevision,
+    selectedAgentIdRef, selectedConversationIdRef, agentsRef, directory, composerSessionRef, explicitNavigationGenerationRef,
+    setAgents, setSelectedAgentId, setSelectedConversationId,
     setComposerDrafts, setQueuedTurnsByConversation, setComposerConversations, setComposerSkills, setEditingQueuedTurn, setEditingTurn, invalidateAttention, setPendingAttachmentWork,
     setProviderStatus, setRuntimeSettings, setChannelError, acknowledgeContextControlChange,
     tryAcquireAgentMutation, releaseAgentMutation,
-    agentMutationsRef, selectView: stableSelectView, selectAgent: stableSelectAgent,
-    selectConversation: stableSelectConversation, openChannelConversation: stableOpenChannelConversation,
+    agentMutationsRef, selectView: stableSelectView, openConversation: stableOpenConversation, startConversation,
     resetConversationState: () => chatRef.current?.resetConversationState(),
     setContextEstimate: (value: null) => chatRef.current?.setContextEstimate(value),
     openProjectRules: administrator ? stableOpenProjectRules : null,
     openMemoryStatus: stableOpenMemoryStatus,
-  }), [administrator, acknowledgeContextControlChange, invalidateAttention, releaseAgentMutation, setChannelError, stableOpenChannelConversation,
-    stableOpenMemoryStatus, stableOpenProjectRules, stableSelectAgent, stableSelectConversation, stableSelectView, tryAcquireAgentMutation])
+  }), [administrator, acknowledgeContextControlChange, directory, invalidateAttention, releaseAgentMutation, setChannelError, stableOpenConversation,
+    stableOpenMemoryStatus, stableOpenProjectRules, stableSelectView, startConversation, tryAcquireAgentMutation])
 
   return (
     <SessionDraftContext value={registerSessionDraft}>
@@ -1372,8 +1170,16 @@ export function App({ session }: { session: AccountSession }) {
         bootstrapError={bootstrapError}
         retryAgents={retryAgents}
         directoryError={activeView === 'chat' ? directoryError : null}
-        dismissMissingCreation={directoryFailure?.missingCreation ? dismissMissingCreation : null}
         retryDirectory={retryDirectory}
+        conversationProblem={activeView === 'chat' ? conversationProblem : null}
+        retryConversation={() => {
+          document.getElementById('workspace')?.focus()
+          if (conversationProblem) stableOpenConversation(conversationProblem.conversationId, { focusComposer: conversationProblem.focusComposer })
+        }}
+        dismissConversationProblem={() => {
+          document.getElementById('workspace')?.focus()
+          setConversationProblem(null)
+        }}
         composerStorageWarning={composerStorageWarning}
         conversationError={conversationError}
         conversationErrorReloadable={Boolean(selectedConversationId && errors.conversation?.scope?.conversationId === selectedConversationId)}
@@ -1382,9 +1188,7 @@ export function App({ session }: { session: AccountSession }) {
       />
       <RootTransitionBanner />
       <UnsentWorkNavigation
-        agents={agents}
-        openUnsentWork={stableOpenUnsentWork}
-        reconciledConversationAgentId={reconciledConversationAgentId}
+        openUnsentWork={stableOpenConversation}
         removeOrphanedUnsentWork={stableRemoveOrphanedUnsentWork}
         unsentWork={unsentWork}
       />
@@ -1416,7 +1220,7 @@ export function App({ session }: { session: AccountSession }) {
         help: () => <LazyView label="Help"><HelpView administrator={administrator} topic={helpTarget.topic}
           revision={helpTarget.revision} open={topic => stableSelectView('help', topic)} /></LazyView>,
         usage: () => <LazyView label="Usage"><UsageView administrator={administrator} /></LazyView>,
-        devices: () => <LazyView label="Devices"><DevicesView openConversation={stableOpenDeviceConversation} openHttpsSettings={administrator ? stableOpenHttpsSettings : null} /></LazyView>,
+        devices: () => <LazyView label="Devices"><DevicesView openConversation={openAgentConversation} openHttpsSettings={administrator ? stableOpenHttpsSettings : null} /></LazyView>,
         // Rendered by their always-mounted owners below.
         chat: () => null,
         account: () => null,
@@ -1429,17 +1233,16 @@ export function App({ session }: { session: AccountSession }) {
         active={activeView === 'chat'}
         agentMutations={agentMutations}
         agents={agents}
-        chatMode={chatMode}
         composerDrafts={composerDrafts}
         composerSession={composerSession}
         contextControlRevision={contextControlRevision}
         controls={controls}
-        conversations={conversations}
+        directory={directoryView}
         editingQueuedTurn={editingQueuedTurn}
         agentsLoadFailed={agentsLoadFailed}
         loadingAgents={loadingAgents}
         loadingConversations={loadingConversations}
-        directoryStatus={directoryError === null ? 'ready' : directoryFailure?.missingCreation ? 'missing-creation' : 'unavailable'}
+        openingConversation={openingConversation}
         setup={chatSetup}
         administrator={administrator}
         openSetup={openSetup}
@@ -1452,7 +1255,6 @@ export function App({ session }: { session: AccountSession }) {
         selectedAgent={selectedAgent}
         selectedAgentId={selectedAgentId}
         selectedConversationId={selectedConversationId}
-        switchChatMode={stableSwitchChatMode}
       />
       <AgentsWorkspace
         active={activeView === 'agents'}
@@ -1472,7 +1274,7 @@ export function App({ session }: { session: AccountSession }) {
         chatAgentId={selectedAgentId}
         agentsLoadFailed={agentsLoadFailed}
         loadingAgents={loadingAgents}
-        openConversation={stableOpenChannelConversation}
+        openConversation={openAgentConversation}
         rememberWikiPage={rememberWikiPage}
         setWikiAgentId={setWikiAgentId}
         statusRequest={wikiStatusRequest}

@@ -199,8 +199,7 @@ function useSettingsController({
   setSelectedSettingsProviderId, selectedSettingsProviderIdRef,
 }: SettingsWorkspaceProps) {
   const {
-    selectedAgentIdRef, setConversations, setContextEstimate, setProviderStatus, setRuntimeSettings,
-    acknowledgeContextControlChange, openChannelConversation,
+    setContextEstimate, setProviderStatus, setRuntimeSettings, acknowledgeContextControlChange, openConversation,
   } = controls
   const [rulesProjectFilter, setRulesProjectFilter] = useState<RulesProjectFilter | null>(null)
   // The server checks the headroom against the context window of the instance's Chat default, which is not this
@@ -634,12 +633,12 @@ function useSettingsController({
     providers, providerPlugins, providerMutation, providerFormMode, editingProviderId, providerForm,
     providerModelCatalogLoading, providerRemovalReview, providerFormRef, providerDiscoveryRequestRef, providerDiscoveryAbortRef,
     providerMutationPendingRef, providerLoadGenerationRef, providerEditorGenerationRef, providerFormReturnFocusRef,
-    selectedSettingsProviderIdRef, selectedAgentIdRef, setProvidersLoading, setProviderError, setProviderNotice,
+    selectedSettingsProviderIdRef, setProvidersLoading, setProviderError, setProviderNotice,
     setProviderMutation, setProviderForm, setProviderFormErrors, setProviderFormMode, setEditingProviderId,
     setProviderModelCatalog, setProviderModelCatalogLoading, setProviderDiscoveryConnectionStatus,
     setSelectedSettingsProviderId, setSettingsRegistry, setRegistryProviderStatus,
     setRegistryStatusLoading, setProviderStatus,
-    setProviderRemovalReview, setConversations,
+    setProviderRemovalReview,
     setContextEstimate, acknowledgeContextControlChange, refreshRegistryProviderStatus, loadProviders, api,
     window, document, HTMLElement,
   })
@@ -800,7 +799,7 @@ function useSettingsController({
     invalidateHttpsRead,
     loadHttpsAutomation,
     mutateProvider: keepingFocus(mutateProvider, atProviderResult),
-    openChannelConversation,
+    openConversation,
     // The panel's switches ask before dropping a form's edits; the unguarded ones stay internal.
     openProviderForm: (provider?: ProviderRecord) => {
       if (providerFormMode === 'add' && !provider || providerFormMode === 'edit' && provider?.id === editingProviderId) {

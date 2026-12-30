@@ -7,7 +7,7 @@ Harness has one server-side command registry for the web composer and channel ad
 | Command | Kind | Effect |
 |---|---|---|
 | `/new` | control | Web: opens a new conversation for the same agent with the current provider, model and thinking selection; the old one is kept. Channel: rotates the binding's conversation (see [Channels](channels.md#inbound-text-threads-and-controls)). |
-| `/stop`, `/cancel` | control | Cancels the conversation's queued or running response. When nothing is active it stops pending autonomous follow-ups (timers, job wakes) without stopping processes. |
+| `/stop`, `/cancel` | control | Cancels the conversation's queued or running response, as **Stop** and Escape do. When nothing is active it stops pending autonomous follow-ups (timers, job wakes) without stopping processes. |
 | `/model [exact-model-id]` | control | Lists the provider's models, or selects one exactly and resets thinking to the provider default. Refused while work is queued or running. |
 | `/think [level\|default]` | control | Lists or selects the current model's thinking level; `default` clears the saved level. |
 | `/status` | control | Conversation, provider, model, thinking and run state (with a provider pause), how many background commands are still running (the ones a channel `/new` waits for), a pending compaction, and a coding conversation's branch and mode. |

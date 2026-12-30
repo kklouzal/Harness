@@ -111,6 +111,10 @@ export type CodingProject = {
   revision: number
   createdAt: string
   updatedAt: string
+  /** From the project list only: how many conversations it has, and when one was last active. Null when it has none, and
+   * in the answer to a single-project request. */
+  conversationCount: number | null
+  lastActivityAt: string | null
 }
 
 /** docs/language-packs.md#project-settings: `packs` null = every installed pack; `formatOnEdit`
@@ -140,13 +144,16 @@ export function decodeProject(value: unknown): CodingProject {
     || !optionalSha(value.mainCommit) || (value.state === 'ready') !== (value.mainCommit !== null)
     || !Number.isSafeInteger(value.softQuotaBytes) || (value.softQuotaBytes as number) <= 0
     || !Number.isSafeInteger(value.revision) || (value.revision as number) < 1
-    || !isTimestamp(value.createdAt) || !isTimestamp(value.updatedAt)) invalid(label)
+    || !isTimestamp(value.createdAt) || !isTimestamp(value.updatedAt)
+    || !(value.conversationCount === undefined || value.conversationCount === null || isCount(value.conversationCount))
+    || !(value.lastActivityAt === undefined || optionalTimestamp(value.lastActivityAt))) invalid(label)
   return {
     id: value.id, name: value.name, defaultBranch: value.defaultBranch, defaultAgentId: value.defaultAgentId,
     defaultProviderId: value.defaultProviderId, defaultModel: value.defaultModel, storageKind: value.storageKind,
     storage: decodeStorageSettings(value.storage, value.storageKind, label),
     state: value.state, mainCommit: value.mainCommit, softQuotaBytes: value.softQuotaBytes as number, language,
     revision: value.revision as number, createdAt: value.createdAt, updatedAt: value.updatedAt,
+    conversationCount: value.conversationCount ?? null, lastActivityAt: value.lastActivityAt ?? null,
   }
 }
 
@@ -420,7 +427,7 @@ export type CodingConversationRow = CodingConversation & {
   pullRequest: PullRequestSummary | null
   /** A turn of the conversation is queued or running. */
   running: boolean
-  /** A question of the agent (`ask_user`) waits for the user's answer: the Chat rail's "Needs input". */
+  /** A question of the agent (`ask_user`) waits for the user's answer: the conversation list's "Needs input". */
   needsInput: boolean
 }
 

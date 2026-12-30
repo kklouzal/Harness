@@ -397,7 +397,7 @@ internal static class UserNotificationEndpoints
     {
         context.Response.Headers.CacheControl = "no-store";
         AttentionCursor? cursor = null;
-        Guid? agentId = null, conversationId = null;
+        Guid? conversationId = null;
         foreach (var (name, values) in context.Request.Query)
         {
             if (values.Count != 1 || values[0] is not { Length: > 0 } value)
@@ -407,20 +407,17 @@ internal static class UserNotificationEndpoints
                 case "cursor" when AttentionCursor.TryParse(value, out var position):
                     cursor = position;
                     break;
-                case "agentId" when Guid.TryParseExact(value, "D", out var agent):
-                    agentId = agent;
-                    break;
                 case "conversationId" when Guid.TryParseExact(value, "D", out var conversation):
                     conversationId = conversation;
                     break;
-                case "cursor" or "agentId" or "conversationId":
+                case "cursor" or "conversationId":
                     return Results.BadRequest(new { error = $"The attention {name} is malformed." });
                 default:
                     return Results.BadRequest(new { error = "The attention query has an unsupported field." });
             }
         }
         return Results.Ok(await AttentionPages.ReadAsync(configuration.GetConnectionString("Postgres"),
-            currentIdentity.User.Id, cursor, agentId, conversationId, cancellationToken));
+            currentIdentity.User.Id, cursor, conversationId, cancellationToken));
     }
 
     // The bounded protocol never reads questions here: each attention change, the initial

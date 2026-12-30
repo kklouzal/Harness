@@ -7,6 +7,7 @@ import path from 'node:path'
 import { createRequire } from 'node:module'
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
+import { conversationList } from './conversation-list-fixture.mjs'
 import { fixtureStorageKey, installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
@@ -259,7 +260,8 @@ try {
     const app = await openPage(async (url) => {
       const p = url.pathname, prefix = `/api/conversations/${conversationId}/`
       if (p === '/api/agents') return { json: [{ id: agentId, ownerUserId: owner, name: 'Fixture agent', systemPrompt: '' }] }
-      if (p === `/api/agents/${agentId}/conversations`) return { json: [conversation] }
+      if (p === '/api/projects') return { json: [] }
+      if (p === '/api/conversations') return { json: conversationList(url, [conversation]) }
       if (p.startsWith(prefix)) {
         const tail = p.slice(prefix.length)
         if (['history-window', ...lists, 'channel-chatter'].includes(tail)) app.state.reads.push({ conversationId, tail, search: url.searchParams })
@@ -734,7 +736,7 @@ try {
     const view = await openApp(found, 'Searched conversation', { messageHits: (query) => hits[query] ?? [] })
     const messages = view.page.locator('.messages')
     const row = (content) => messages.locator('[data-transcript-key]').filter({ has: view.page.getByText(content, { exact: true }) })
-    const search = view.page.getByRole('searchbox', { name: /Search titles and messages/ })
+    const search = view.page.getByRole('searchbox', { name: /Search titles, agents and messages/ })
     const openHit = async (query) => {
       await search.fill(query)
       await view.page.locator('.conversation-search-message').first().click()
@@ -813,7 +815,7 @@ try {
     const again = await openApp(found, 'Searched conversation', { failOlderLists: 1, messageHits: (query) => ({ note: [hit('Posted note')], old: hits.old })[query] ?? [] })
     const shownAgain = (content) => again.page.locator('.messages').getByText(content, { exact: true })
     const openAgain = async (query) => {
-      await again.page.getByRole('searchbox', { name: /Search titles and messages/ }).fill(query)
+      await again.page.getByRole('searchbox', { name: /Search titles, agents and messages/ }).fill(query)
       await again.page.locator('.conversation-search-message').first().click()
     }
     await again.page.goto(again.origin)

@@ -1,13 +1,14 @@
 // Transcript bottom lock (useChatHistory, chatScroll.ts): a transcript follows its newest content until the reader
 // deliberately scrolls away (wheel, touch, keys, scrollbar), layout changes never let go of it, returning to the bottom
 // locks it again, and a conversation opens at its bottom. Part 1 drives the hook alone with controlled layout changes;
-// part 2 the production App in Chat mode against isolated HTTP and event-stream fixtures. Coding mode and subagent
+// part 2 the production App with a chat against isolated HTTP and event-stream fixtures. Coding conversations and subagent
 // transcripts are covered in test-coding-ui.mjs. No production data or providers.
 import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
+import { conversationList } from './conversation-list-fixture.mjs'
 import { fixtureRoutes, installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
 import { sectionPool } from './smoke-pool-fixture.mjs'
 
@@ -591,14 +592,16 @@ try {
     await context.close()
   })
 
-  // Part 2: the production App in Chat mode.
+  // Part 2: the production App with a chat.
   sections.add(async () => {
     const live = history('22222222-2222-4222-8222-222222222222', 'aaaaaaa', 60, { running: true })
     const other = history('33333333-3333-4333-8333-333333333333', 'bbbbbbb', 60)
     const short = history('55555555-5555-4555-8555-555555555555', 'ccccccc', 2)
     const all = [[live, 'Live conversation'], [other, 'Other conversation'], [short, 'Short conversation']]
-    const conversations = all.map(([data, title]) => ({ id: data.conversationId, ownerUserId: owner, agentId, title, providerId: 'provider-a',
-      providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, projectId: null, parentConversationId: null }))
+    // The live conversation is the newest, so the App opens it.
+    const conversations = all.map(([data, title], index) => ({ id: data.conversationId, ownerUserId: owner, agentId, title, providerId: 'provider-a',
+      providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, projectId: null, parentConversationId: null,
+      lastActivityAt: at(60 - index, 0) }))
     const context = await browser.newContext({ viewport: { width: 1400, height: 900 } })
     const page = await context.newPage()
     page.setDefaultTimeout(15_000)
@@ -614,7 +617,8 @@ try {
       if (url.origin !== origin) { errors.push('Unexpected external request'); return route.abort() }
       const p = url.pathname
       if (p === '/api/agents') return route.fulfill({ json: [{ id: agentId, ownerUserId: owner, name: 'Fixture agent', systemPrompt: '' }] })
-      if (p === `/api/agents/${agentId}/conversations`) return route.fulfill({ json: conversations })
+      if (p === '/api/projects') return route.fulfill({ json: [] })
+      if (p === '/api/conversations') return route.fulfill({ json: conversationList(url, conversations) })
       for (const [data] of all) {
         const prefix = `/api/conversations/${data.conversationId}/`
         if (!p.startsWith(prefix)) continue
@@ -653,7 +657,7 @@ try {
     }
     // Opens a conversation and waits until its contexts' loading line is gone.
     const open = async (title, last) => {
-      await rail.getByRole('button', { name: title, exact: true }).click()
+      await rail.getByRole('button', { name: new RegExp('^' + title) }).click()
       await transcript.getByText(last).first().waitFor()
       await page.getByText('Loading conversation contexts…').waitFor({ state: 'detached' })
       await settle()

@@ -306,28 +306,6 @@ export function transitionConversationLoad<T>(
   }
 }
 
-type ConversationResource = {
-  id: string
-  ownerUserId: string
-  agentId: string
-  title: string
-}
-
-export function reconcileConversationResource<T extends ConversationResource>(
-  current: T[],
-  updated: T,
-  listedAgentId: string | null,
-): T[] {
-  if (updated.agentId !== listedAgentId) return current
-  const reconciled = current.some((item) => item.id === updated.id)
-    // A single-conversation response carries no list-only fields (lastActivityAt): the listed row's are kept.
-    ? current.map((item) => item.id === updated.id ? { ...item, ...updated } : item)
-    : [...current, updated]
-  return reconciled.sort(
-    (left, right) => left.title.localeCompare(right.title) || left.id.localeCompare(right.id),
-  )
-}
-
 type ConversationSelection = {
   agentId: string | null
   conversationId: string | null
@@ -340,20 +318,6 @@ export function conversationSelectionMatches(
 ): boolean {
   return request.version === current.version && request.agentId === current.agentId &&
     request.conversationId === current.conversationId
-}
-
-/** The conversation shown after deleting the shown one: its neighbour in the Chat rail
- * (ordinary conversations only); none for a coding conversation, so Coding mode shows its empty
- * state rather than a conversation of the other mode. */
-export function adjacentConversationIdAfterDelete(
-  conversations: readonly { id: string; projectId: string | null; parentConversationId?: string | null }[],
-  deletedConversationId: string,
-): string | null {
-  const deleted = conversations.find(({ id }) => id === deletedConversationId)
-  if (!deleted || deleted.projectId !== null) return null
-  const listed = conversations.filter(({ projectId, parentConversationId }) => projectId === null && !parentConversationId)
-  const deletedIndex = listed.indexOf(deleted)
-  return listed[deletedIndex + 1]?.id ?? listed[deletedIndex - 1]?.id ?? null
 }
 
 export type LiveToolCallStart = {

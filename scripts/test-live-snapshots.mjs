@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { isConversationState } from '../web/src/appState.ts'
+import { conversationList } from './conversation-list-fixture.mjs'
 import { installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
 import { webAppBuild } from './web-build-fixture.mjs'
 
@@ -63,7 +64,8 @@ try {
   const modelCatalogQueries = [], providerCatalogQueries = [], providerSelectionMutations = []
   const conversation = id => ({ id, ownerUserId: owner, agentId, title: id === conversationId ? 'Live fixture' : 'Other fixture',
     providerId: selectedProviderId, providerName: selectedProviderId === 'provider-a' ? 'Fixture provider' : 'Second provider',
-    selectedModel, reasoningEffort: selectedReasoningEffort, projectId: null, parentConversationId: null })
+    selectedModel, reasoningEffort: selectedReasoningEffort, projectId: null, parentConversationId: null,
+    lastActivityAt: id === conversationId ? stamp : '2026-10-01T00:00:00Z' })
   const settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600,
     interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000,
     compactionEnableThinking: false,
@@ -104,7 +106,8 @@ try {
     if (url.origin !== origin) { errors.push('Unexpected external request'); return route.abort() }
     if (!pathname.startsWith('/api/')) return route.continue()
     if (pathname === '/api/agents') return route.fulfill({ json: [agent] })
-    if (pathname === `/api/agents/${agentId}/conversations`) return route.fulfill({ json: [conversation(conversationId), conversation(otherId)] })
+    if (pathname === '/api/projects') return route.fulfill({ json: [] })
+    if (pathname === '/api/conversations') return route.fulfill({ json: conversationList(url, [conversation(conversationId), conversation(otherId)]) })
     if (pathname === `/api/conversations/${conversationId}/provider-selection` && route.request().method() === 'PUT') {
       const body = route.request().postDataJSON()
       assert.ok(['provider-a', 'provider-b'].includes(body.providerId))
@@ -559,7 +562,7 @@ try {
   hold = true
   await emit('conversation-history-invalidated', { conversationId })
   await eventually(() => held !== null)
-  await page.getByRole('button', { name: 'Other fixture', exact: true }).click()
+  await page.getByRole('button', { name: /^Other fixture/ }).click()
   await held.fulfill({ json: [{ ...messages[0], content: 'Stale navigation result' }] }).catch(() => {})
   held = null
   assert.equal(await page.getByText('Stale navigation result', { exact: true }).count(), 0)
@@ -573,7 +576,7 @@ try {
     createdAt: '2026-10-06T00:03:00.500Z', completedAt: '2026-10-06T00:03:00.600Z', active: true }
   const fallbackRun = { ...fixtureRuns[0], id: 'fallback-run', status: 'succeeded', completedAt: '2026-10-06T00:04:00Z' }
   fixtureCompactions = [fallbackSummary]; fixtureRuns = [fallbackRun]; fixtureSessions = []; fail = true
-  await page.getByRole('button', { name: 'Live fixture', exact: true }).click()
+  await page.getByRole('button', { name: /^Live fixture/ }).click()
   await page.getByRole('alert').filter({ hasText: 'Fixture history read failed' }).waitFor()
   await idle()
   await emit('conversation-state', snapshot(false))
@@ -766,9 +769,9 @@ try {
   await selectJob(actionJob)
   await cancelButton.click()
   await eventually(() => jobWrites.length === 1)
-  await page.getByRole('button', { name: 'Other fixture', exact: true }).click()
+  await page.getByRole('button', { name: /^Other fixture/ }).click()
   await page.locator('#messages-title').filter({ hasText: 'Other fixture' }).waitFor()
-  await page.getByRole('button', { name: 'Live fixture', exact: true }).click()
+  await page.getByRole('button', { name: /^Live fixture/ }).click()
   await selectJob(actionJob)
   await cancelButton.click()
   await eventually(() => jobWrites.length === 2)

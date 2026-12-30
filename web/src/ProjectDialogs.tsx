@@ -9,7 +9,7 @@ import {
   type ProjectSettingsDraft, type ProjectSources, type StorageCredentialView, type StorageLocation, type StorageReport, type UpstreamDraft, type UpstreamSyncResult, type UpstreamView,
 } from './codingApi.ts'
 import {
-  fetchIntervals, gitConfigFacts, tokenExpired, storageKindLabel, storageSourceLabel, storageStateLabel, storageUsage,
+  codingAlternative, codingUnavailable, fetchIntervals, gitConfigFacts, tokenExpired, storageKindLabel, storageSourceLabel, storageStateLabel, storageUsage,
 } from './codingModel.ts'
 import {
   DEFAULT_SMB_MODE, expectedStorageDifferences, forcedStorageOptions, isStorageOffline, nfsIntegerOptions, nfsVersions, smbCacheModes,
@@ -44,9 +44,22 @@ function PausedCreation({ execution, message }: { execution: CodingExecution; me
 
 // Project creation -----------------------------------------------------------------------------
 
-/** New project: an empty repository, a copy of a folder of an agent workspace (never moved), a chat that moves in with a
+/** New project: its form once Harness knows that this installation can create one, and until then, or otherwise, why not. */
+export function NewProjectDialog(props: Parameters<typeof ProjectCreateDialog>[0]) {
+  const { execution, close } = props
+  // A form once shown stays: it says itself when creating has become unavailable, and keeps what was typed.
+  const [admitted, setAdmitted] = useState(false)
+  if (!admitted && !execution.checking && !execution.unsupported) setAdmitted(true)
+  if (admitted) return <ProjectCreateDialog {...props} />
+  return <Dialog onClose={close} size="small" title={execution.unsupported ? codingUnavailable : 'New project'}
+    footer={<button className="secondary-button" data-autofocus onClick={close} type="button">Close</button>}>
+    {execution.unsupported ? <p>{codingAlternative}</p> : <p className="muted" role="status">Checking project availability…</p>}
+  </Dialog>
+}
+
+/** An empty repository, a copy of a folder of an agent workspace (never moved), a chat that moves in with a
  * copy of its files, or a clone, on this server or a share. */
-export function ProjectCreateDialog({ execution, agents, defaultAgentId, beginCreation, reloadProjects, storageObserved, close }: {
+function ProjectCreateDialog({ execution, agents, defaultAgentId, beginCreation, reloadProjects, storageObserved, close }: {
   execution: CodingExecution
   agents: readonly Agent[]
   defaultAgentId: string
@@ -496,7 +509,7 @@ export function CodingConversationDialog({ execution, project, agents, defaultAg
   defaultAgentId: string
   fork: { checkpoint: CodingCheckpoint; conversationTitle: string } | null
   /** Bind the navigation intent at submission. A null receipt means the creation was acknowledged but unreadable. */
-  beginCreation: (agentId: string) => (result: CodingConversationCreated | null) => void
+  beginCreation: () => (result: CodingConversationCreated | null) => void
   close: () => void
 }) {
   const [title, setTitle] = useState('')
@@ -517,7 +530,7 @@ export function CodingConversationDialog({ execution, project, agents, defaultAg
     catch (failure) { setError(failureText(failure, 'Check the conversation.')); return }
     if (busy) return
     setBusy(true)
-    const created = beginCreation(body.agentId)
+    const created = beginCreation()
     let acknowledged = false
     let result: CodingConversationCreated | null = null
     try {
