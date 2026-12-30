@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
@@ -94,6 +95,24 @@ public sealed partial class ChannelTransportPostgreSqlTests
             Assert.Equal("The goal is ended.", await GoalAsync(client, conversation.Id, "stop"));
             Assert.Null(await SnapshotAsync(client, conversation.Id));
             Assert.StartsWith("No goal is set.", await GoalAsync(client, conversation.Id, null), StringComparison.Ordinal);
+        });
+
+        [PostgreSqlFact]
+        public Task AGoalCommandBetweenTwoTurnsOfAGoalStartsAtOnce() => WithAsync(async (_, client, owner, cs) =>
+        {
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var run = await TurnAsync(client, conversation.Id, "All tests pass.");
+            await CompleteRunAsync(cs, run, owner.Id, conversation.Id, "Going on.");
+            await ExecuteAsync(cs, """
+                INSERT INTO conversation_wakes(id,owner_user_id,conversation_id,execution_scope_id,kind,source_id,content,wake_at)
+                SELECT gen_random_uuid(),owner_user_id,conversation_id,execution_scope_id,'goal',id,'[Harness goal]',clock_timestamp() FROM runs WHERE id=@id
+                """, run);
+            // An ordinary message waits for the follow-up; a new goal replaces it.
+            await JsonAsync(await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/turns", new { content = "Hello." }), HttpStatusCode.Conflict);
+            await TurnAsync(client, conversation.Id, "The page loads in 80 ms.");
+            Assert.Equal(0L, await ScalarAsync<long>(cs, $"""
+                SELECT count(*) FROM conversation_wakes wake WHERE wake.conversation_id=@id AND {ConversationWakeStore.AutonomousWakeSql}
+                """, conversation.Id));
         });
 
         [PostgreSqlFact]
