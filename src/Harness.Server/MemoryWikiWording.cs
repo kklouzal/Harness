@@ -136,10 +136,11 @@ internal static partial class MemoryWikiWording
             var led = ClassLead().IsMatch(line) || Led(line[(SentenceEnd().Matches(line).LastOrDefault() is { } end ? end.Index : 0)..]);
             return Bracketed(match.Groups["space"].Value, source.Label(led, line, heading: false));
         });
-        cleaned = ProvenanceLine().Replace(cleaned, match => Removable(match) && Source.Marked(match.Groups["rest"].Value, named)
+        // A bold line is the label of what follows it, or is nested in it.
+        static bool Bold(Match match) => match.Groups["lead"].Value.EndsWith("**", StringComparison.Ordinal);
+        cleaned = ProvenanceLine().Replace(cleaned, match => (Bold(match) || Removable(match)) && Source.Marked(match.Groups["rest"].Value, named)
                 && Source.Flat(match.Groups["rest"].Value) is { } source
-            // A bold line is the label of what follows it.
-            ? match.Groups["lead"].Value.EndsWith("**", StringComparison.Ordinal)
+            ? Bold(match)
                 ? match.Groups["lead"].Value + Prefix(match.Groups["class"].Value, source)[..^2] + "**" + match.Groups["end"].Value
                 : source.Qualifier is null ? "" : match.Groups["lead"].Value + Upper(source.Qualifier) + "." + match.Groups["end"].Value
             : match.Value);
@@ -166,7 +167,8 @@ internal static partial class MemoryWikiWording
                 var noun = match.Groups["class"].Value.ToLowerInvariant() switch { "direct" => "user statement", "" or "observed" or "reported" => "report", _ => "participant statement" };
                 if (match.Groups["many"].Length > 0) return $"{article} {order}{noun}s";
                 if (article is "A" or "An" or "a" or "an") article = article[..1] + (order.StartsWith("e", StringComparison.OrdinalIgnoreCase) ? "n" : "");
-                return $"{article} {order}{noun}" + (match.Groups["day"].Success ? " from " + match.Groups["day"].Value : "");
+                return $"{article} {order}{noun}" + (match.Groups["day"].Success ? " from " + match.Groups["day"].Value : "")
+                    + (match.Groups["reports"].Success ? " notes" : "");
             });
         }
         cleaned = AuthorityClause().Replace(cleaned, "$1");
@@ -195,7 +197,7 @@ internal static partial class MemoryWikiWording
         return upper && Opening().IsMatch(next + rest) ? Upper(next) : next;
     }
 
-    // A person's own statement is no unverified report; that it was not verified stays.
+    // A named person's own statement is no unverified report; that it was not verified stays.
     private static string? Limits(string? kind, string? qualifier) =>
         kind is "direct" or "speaker" or "speaker-attributed" && qualifier != "not independently verified" ? null : qualifier;
 
@@ -236,12 +238,19 @@ internal static partial class MemoryWikiWording
             {
                 var separator = index == 0 ? "" : parts[index - 1] + " ";
                 var part = parts[index].Trim();
-                if (part.Length == 0) continue;
+                if (!part.Any(char.IsLetterOrDigit)) continue;
                 var item = part.Replace("\x60", "", StringComparison.Ordinal);
                 if (separator == "; " || item.StartsWith("evidence", StringComparison.OrdinalIgnoreCase)) list = other.Count;
                 if (QualifierItem().Match(item) is { Success: true } qualified)
                 {
                     qualifier ??= qualified.Groups[1].Value.ToLowerInvariant();
+                    list = other.Count;
+                    continue;
+                }
+                if (OwnerInGroup().Match(item) is { Success: true } owner && (owner.Groups["more"].Length == 0 || IsField(owner.Groups["more"].Value)))
+                {
+                    fields++;
+                    if (from != "speaker") from = "direct";
                     list = other.Count;
                     continue;
                 }
@@ -255,7 +264,7 @@ internal static partial class MemoryWikiWording
                 }
                 if (!IsField(item))
                 {
-                    other.Add((separator, DecisionTime().Replace(part, "$1 $2")));
+                    other.Add((separator, DecisionTime().Replace(part, "$1$2 $3")));
                     continue;
                 }
                 list = other.Count;
@@ -273,7 +282,7 @@ internal static partial class MemoryWikiWording
             // The authority the text names, else whose messages it names.
             var claimed = kinds.Where(kind => kind is "observed" or "reported").ToArray();
             var type = claimed.Length > 0 ? string.Join('/', claimed) : kinds.Contains("speaker") ? "speaker" : kinds.Contains("direct") ? "direct" : from;
-            return new(type, effective ?? day, Limits(type, qualifier), names.Count == 0 ? null : string.Join(", ", names.Distinct()),
+            return new(type, effective ?? day, Limits(type == "speaker" && names.Count == 0 ? null : type, qualifier), names.Count == 0 ? null : string.Join(", ", names.Distinct()),
                 string.Concat(other.Select((entry, index) => index == 0 ? entry.Text : entry.Separator + entry.Text)), effective is not null);
         }
 
@@ -334,6 +343,8 @@ internal static partial class MemoryWikiWording
     private const string ClassEffectiveText = @"\b(?:observed|reported|direct|report)\b.*\beffective " + Day;
     // What follows a noun, not what one more noun starts with.
     private const string NoNoun = @"(?!(?:was|were|is|are|has|had|have|does|did|do|and|or|but|that|of|on|in|to|at|by|from|with|for|which|also|not|says?|said|states?|stated|reports?|reported|notes?|claims (?!(?:are|were|about|of|on|in|and|or|from|have)\b)\w+)\b)";
+    // The same after a hyphened name, which is no noun itself: "delegated-report state claims extend …".
+    private const string NoVerb = @"(?!(?:was|were|is|are|has|had|have|does|did|do|and|or|but|that|of|on|in|to|at|by|from|with|for|which|also|not|says?|said|stated|reported)\b)";
     private const RegexOptions Lines = RegexOptions.Multiline | RegexOptions.CultureInvariant;
     private const RegexOptions AnyCase = Lines | RegexOptions.IgnoreCase;
 
@@ -342,7 +353,7 @@ internal static partial class MemoryWikiWording
     private static partial Regex FieldNames();
 
     // Forms that request fields take without such a name. A text with neither is not looked at further.
-    [GeneratedRegex(@"\beffective " + Day + @"|\(source: dream\b|\bevidence(?:\*\*)?:|\bdelegated[- ](?:instruction|report)", AnyCase)]
+    [GeneratedRegex(@"\beffective " + Day + @"|\(source: dream\b|\bevidence(?:\*\*)?:|\bdelegated[- ](?:instruction|report)|\bsame authority\b|\b(?:observed|reported) assistant[- ]report\b", AnyCase)]
     private static partial Regex FieldForms();
 
     // A nomination of another kind: there a bare "the nomination" is not a request.
@@ -359,7 +370,7 @@ internal static partial class MemoryWikiWording
     private static partial Regex Nominations();
 
     // Field names that make a bracket Harness's: other brackets stay.
-    [GeneratedRegex(@"\bdream[- ]nominations?\b|\bsource: dream\b(?![- ]note)|\b(?:observed|reported|direct|speaker) authority\b|\bauthority:? (?:observed|reported|direct|speaker)\b|\bdirect (?:user )?nominations?\b|tools? ?succeeded|\bdelegated[- ](?:assistant|instruction|report)|\b(?:observed|reported) assistant[- ]report\b|\beffective " + Day + @"T|\bas (?:a )?group participants?\b|\bevidence: (?:the |an? )?(?:user(?! reports?\b)|owner in group|assistant|direct|delegated|dream nomination|scheduled|internal continuation)\b", AnyCase)]
+    [GeneratedRegex(@"\bdream[- ]nominations?\b|\bsource: dream\b(?![- ]note)|\b(?:observed|reported|direct|speaker) authority\b|\bauthority:? (?:observed|reported|direct|speaker)\b|\bsame authority\b|\bdirect (?:user )?nominations?\b|tools? ?succeeded|\bdelegated[- ](?:assistant|instruction|report)|\b(?:observed|reported) assistant[- ]report\b|\beffective " + Day + @"T|\bas (?:a )?group participants?\b|\bevidence: (?:the |an? )?(?:user(?! reports?\b)|owner in group|assistant|direct|delegated|dream nomination|scheduled|internal continuation)\b", AnyCase)]
     private static partial Regex Mark();
 
     // The same, where the text is known to hold request fields.
@@ -381,11 +392,15 @@ internal static partial class MemoryWikiWording
     private static partial Regex FieldItem();
 
     // What such a part must hold to be a field: the other words can be a statement's own.
-    [GeneratedRegex(@"\b(?:dream|nominations?|notes?|observed|reported|direct|speaker|user|owner|participants?|assistant|delegated|reports?|instructions?|messages?|scheduled|spoken|evidence|authority|effective|timestamps?|tools?|toolsSucceeded|succeeded|continuation|harness)\b|" + Day + @"|\b[0-9]{1,2}:[0-9]{2}\b", AnyCase)]
+    [GeneratedRegex(@"\b(?:dream|nominations?|notes?|observed|reported|direct|speaker|user|owner|participants?|assistant|delegated|reports?|instructions?|messages?|scheduled|spoken|evidence|authority|effective|timestamps?|tools?|toolsSucceeded|succeeded|continuation|harness|same time|qualification retained)\b|" + Day + @"|\b[0-9]{1,2}:[0-9]{2}\b", AnyCase)]
     private static partial Regex FieldWord();
 
     [GeneratedRegex(@"\A(?:evidence:? )?(?<names>[^;:]*?[^;:\s]) as (?:a )?group participants?(?: and (?<more>.+))?\z", AnyCase)]
     private static partial Regex Participants();
+
+    // Harness writes the user in a channel so; who else spoke there does not change that a statement with direct authority is theirs.
+    [GeneratedRegex(@"\A(?:evidence:? )?(?:the )?owner in group [^;:]+?(?: and (?:a )?group participants? [^;:]+?| and (?<more>(?:an? )?(?:assistant|delegated|user)\b.*))?\z", AnyCase)]
+    private static partial Regex OwnerInGroup();
 
     [GeneratedRegex(@"\A((?:not independently verified|unverified report|unverified))\b(?: (?:here|in this batch|beyond (?:the )?(?:reported |observed |dream )?(?:nominations?|(?:assistant )?reports?|tools?(?: success)?)))?\.?\z", AnyCase)]
     private static partial Regex QualifierItem();
@@ -417,7 +432,7 @@ internal static partial class MemoryWikiWording
     [GeneratedRegex(@"^\W*direct\b", AnyCase)]
     private static partial Regex DirectLead();
 
-    [GeneratedRegex(@"\Adirect (user decision) effective (" + Day + @")[T0-9:.]*Z?\z", AnyCase)]
+    [GeneratedRegex(@"\A((?:later |earlier )?)direct (user decision) effective (" + Day + @")[T0-9:.]*Z?\z", AnyCase)]
     private static partial Regex DecisionTime();
 
     [GeneratedRegex("(" + Day + ")", Lines)]
@@ -441,7 +456,7 @@ internal static partial class MemoryWikiWording
     [GeneratedRegex(@"^(#{1,6}[ \t]+)direct user (?=\S)", AnyCase)]
     private static partial Regex DirectHeading();
 
-    [GeneratedRegex(@"\bdream[- ]nominations?[- ](?=\w)" + NoNoun, AnyCase)]
+    [GeneratedRegex(@"\bdream[- ]nominations?[- ](?=\w)" + NoNoun + @"|(?<=\b(?:observed|reported) )dream-note (?=\w)", AnyCase)]
     private static partial Regex NominationAdjective();
 
     [GeneratedRegex(@"[ \t]+(?:dream[- ])?nominations?(?=[ \t]*(?:$|\())|(?<=\b(?:observed|reported) )(?:dream[- ])?nominations? and (?=\w)", AnyCase)]
@@ -486,7 +501,7 @@ internal static partial class MemoryWikiWording
     [GeneratedRegex(@"\b(?<class>observed|reported) dream[- ]nominations effective (?<rest>" + Day + @"[^\n]*?)[;,] not independently verified", AnyCase)]
     private static partial Regex ClaimsFrom();
 
-    [GeneratedRegex(@"\b(observed|reported) (?:(?:delegated[- ])?(?:assistant[- ])?report/)?(?:(?:dream-nomination|delegated-report|delegated assistant-report|assistant-report) (?=\w)" + NoNoun
+    [GeneratedRegex(@"\b(observed|reported) (?:(?:delegated[- ])?(?:assistant[- ])?report/)?(?:(?:dream-nomination|delegated-report|delegated assistant-report|assistant-report) (?=\w)" + NoVerb
         + @"|(?:dream nominations?|delegated (?:assistant )?report) (?=(?:claim|(?:fact|lesson|contrast|limitation|detail|finding|result)s?|claims(?=[ ]?(?:[.,;:()]|$|(?:are|were|about|of|on|in|and|or|from|have)\b)))\b))", AnyCase)]
     private static partial Regex ClaimAdjective();
 
@@ -506,12 +521,12 @@ internal static partial class MemoryWikiWording
     private static partial Regex DelegatedReport();
 
     // With an article: "delegated reports to the team" is what somebody did.
-    [GeneratedRegex(@"\b(an?|the|this|that|same|earlier|later) delegated[- ](?=(instruction|report)s?\b)", AnyCase)]
+    [GeneratedRegex(@"\b(an?|the|this|that|same|earlier|later|(?:observed|reported)(?= delegated instruction)) delegated[- ](?=(instruction|report)s?\b)", AnyCase)]
     private static partial Regex Delegated();
 
     [GeneratedRegex(@"(?:(?<=\breport) with (?:observed|reported)|\b(is (?:observed|reported))) authority\b", AnyCase)]
     private static partial Regex AuthorityClause();
 
-    [GeneratedRegex(@"\b(?<article>the|this|that|these|those|an?) (?<order>(?:same|supplied|later|earlier) )?(?:(?<class>observed|reported|direct|speaker(?:-attributed)?) )?(?:dream[- ]nomination|" + Bare + @")(?<many>s)?\b(?: dated (?<day>" + Day + @"))?(?: with (?<class>observed|reported|direct|speaker) authority\b)?", AnyCase)]
+    [GeneratedRegex(@"\b(?<article>the|this|that|these|those|an?) (?<order>(?:same|supplied|later|earlier) )?(?:(?<class>observed|reported|direct|speaker(?:-attributed)?) )?(?:dream[- ]nomination|" + Bare + @")(?<many>s)?\b(?: dated (?<day>" + Day + @"))?(?: with (?<class>observed|reported|direct|speaker) authority\b)?(?<reports> reports\b)?", AnyCase)]
     private static partial Regex NominationReport();
 }

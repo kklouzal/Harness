@@ -30,6 +30,11 @@ public sealed class MemoryWikiWordingTests
         "- According to a user statement (2026-12-12; later withdrawn by the user), the user may move.")]
     [InlineData("- The fan is loud (Dream nomination, observed authority, 2026-12-12; see [a, b](wiki:hw;fan)).",
         "- The fan is loud (observed 2026-12-12, see [a, b](wiki:hw;fan)).")]
+    // The user in a channel is the user, whoever else spoke there.
+    [InlineData("- According to a direct dream nomination (2026-12-12; evidence: owner in group Garden Club and assistant reports toolsSucceeded false; unverified), the user grows roses.",
+        "- The user grows roses.")]
+    [InlineData("- According to a direct dream nomination (2026-12-12; evidence: owner in group Garden Club and group participant Robin), Robin grows tulips.",
+        "- Robin grows tulips.")]
     // Another person said it: named once.
     [InlineData("- According to a speaker-attributed dream nomination (2026-12-23; evidence: Robin as group participant and assistant report toolsSucceeded false; unverified report), Robin wants a garden.",
         "- Robin wants a garden.")]
@@ -56,6 +61,11 @@ public sealed class MemoryWikiWordingTests
         "The cache is cold. This is an observed claim, not independently verified.")]
     [InlineData("- The report ran at noon (observed authority, effective 2026-12-28T06:29:56Z; delegated assistant report, toolsSucceeded=true; not independently verified).",
         "- The report ran at noon (observed 2026-12-28, not independently verified).")]
+    [InlineData("- The build is green (observed assistant report; not independently verified).", "- The build is green (observed, not independently verified).")]
+    [InlineData("- **Observed/reported by delegated assistant report (tools succeeded) at 2026-12-23T03:54:46Z**, with delegated instruction evidence at 2026-12-23T03:08:27Z; not independently verified in this batch.",
+        "- **Observed 2026-12-23 (not independently verified)**")]
+    [InlineData("- The Dream nomination reports the lamp is red.", "- The report notes the lamp is red.")]
+    [InlineData("- The lamp is red (speaker-attributed dream nomination, 2026-11-29; unverified report).", "- The lamp is red (according to a group participant, unverified report).")]
     [InlineData("- According to a dream nomination (2026-12-12; reported), the build takes six minutes.", "- Reported 2026-12-12: the build takes six minutes.")]
     [InlineData("- An observed dream nomination claims that the lamp is red.", "- Observed: the lamp is red.")]
     [InlineData("- The build ran, toolsSucceeded=false.", "- The build ran, no successful tool call.")]
@@ -69,6 +79,9 @@ public sealed class MemoryWikiWordingTests
     [InlineData("## Build steps (Dream nomination, reported authority, effective 2026-12-28T06:29:56Z; delegated instruction)",
         "## Build steps (reported 2026-12-28)")]
     [InlineData("## Direct user decision (Dream nomination, direct authority, 2026-12-28)", "## User decision")]
+    [InlineData("## Reported build guidance (same authority/time)", "## Reported build guidance")]
+    [InlineData("## Port change (Dream nomination, observed authority, effective 2026-12-28T06:29:56Z; later direct user decision effective 2026-12-29T16:00:47Z)",
+        "## Port change (observed 2026-12-28, later user decision 2026-12-29)")]
     [InlineData("## Direct flights (Dream nomination, direct authority, 2026-12-28)", "## Direct flights")]
     [InlineData("## Shop hours (Dream nomination, speaker authority, 2026-12-28; evidence: Robin as group participant)", "## Shop hours (according to Robin, 2026-12-28)")]
     public void RequestFieldsLeaveTheStatement(string written, string page)
@@ -111,6 +124,9 @@ public sealed class MemoryWikiWordingTests
     [Fact]
     public void ALineOfFieldsAloneGoesAndTheOtherBlocksKeepTheirOrigin()
     {
+        foreach (var fields in new[] { "delegated instruction and delegated assistant report (`toolsSucceeded=true`).",
+            "user message at 2026-12-26T15:11:53Z and assistant report at 2026-12-26T15:13:31Z (toolsSucceeded=true)." })
+            Assert.Equal("The lamp is red.", MemoryWikiWording.Clean("The lamp is red.\n\n- Evidence: " + fields));
         var page = MemoryWikiWording.Rewrite("# Build\n\n- The build takes six minutes.\n- Evidence: delegated assistant report, toolsSucceeded=true, 2026-12-23T03:54:46Z.\n- According to a direct dream nomination (2026-12-12), the user prefers short logs.")!;
         Assert.Equal("# Build\n\n- The build takes six minutes.\n- The user prefers short logs.", page.Markdown);
         Assert.Equal([0, 1, 3], page.Kept);
