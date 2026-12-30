@@ -323,7 +323,7 @@ function ConversationSearch({ open, openMessage, selectedConversationId }: {
     destination?.focus()
   }}>
     <input aria-label="Search titles, agents and messages of all conversations" maxLength={100} onChange={(event) => setQuery(event.target.value)}
-      placeholder="Search chats and agents" ref={search} title="Search titles, agent names and messages" type="search" value={query} />
+      placeholder="Search conversations" ref={search} title="Search titles, agent names and messages" type="search" value={query} />
     {text && <div aria-label="Search results" className={workspaceClasses.list} role="group">
       <p className="context-label">Results across all agents</p>
       {!current && <p className="muted" role="status">Searching…</p>}
