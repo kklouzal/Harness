@@ -90,7 +90,33 @@ Run on Dev-01 on 2026-11-03 with KWin 6.6.6 compositing in OpenGL on the NVIDIA 
 
 The test decides which of the last and the others applies from whether a render node opens and what KWin says
 it composites with, and fails when those disagree. `--scale 2` gave a plain 2560x1440 output at scale 1, so a real
-output scale has **not** been exercised, nor has a rotated output.
+output scale has **not** been exercised there, nor has a rotated output.
+
+## Results on Arch Linux
+
+Run on 2026-12-29 and 2026-12-30 in a KVM virtual machine with one 1280x800 output on a virtual graphics card that
+renders on the host's. A person's steps were made on the machine's console. Packages of that day: Plasma and KWin
+6.8.4, GNOME Shell 51.2, Hyprland 0.57.2, Sway 1.12, PipeWire 1.6.12, xdg-desktop-portal 1.22.2.
+
+| Check | Plasma | GNOME | Hyprland | Sway |
+| --- | --- | --- | --- | --- |
+| Setup: password window, root, browser policies, hourly timer | Passed | Passed | Passed, with `hyprpolkitagent` | Passed, with `polkit-kde-agent` |
+| Starts at sign-in | Passed | Passed | Only with the startup line | Only with the startup line |
+| Screen permission asked, and kept for the next sign-in | Passed | Passed | Passed | Passed |
+| Mouse and keyboard | With that permission | With that permission | Refused until Direct control was on | Refused until Direct control was on |
+| Click, right click, wheel, pixel scrolling | Passed | Passed | Passed | Passed |
+| Text | ASCII and Unicode | What the layout has (us, de and ru tried); the rest refused | ASCII and Unicode | ASCII and Unicode |
+| Paste, with emoji, and the clipboard restored | Passed | Passed | Passed | Passed |
+| Lock while typing | Stopped, resumed after unlocking | The same | The same, with `hyprlock`; nothing reached its password field | The same, with `swaylock`, 6 of 6 |
+| Direct control off, or sharing ended, while typing | Not applicable | Not applicable | Off stopped it at once | Both stopped it at once |
+| Recording | See the KWin test | H.264 | H.264 | H.264 |
+| Update | Passed | Passed, and a broken one was rolled back | Passed | Passed |
+
+`tests/wayland_session.sh` passed 3 of 3 against that KWin. Plasma was also started at 150% scale: the pointer landed
+where it was sent. After the scale changed **during** a session the pointer landed in the wrong place until the
+next sign-in, because the portal reports a screen's size only when the sharing starts.
+
+Not tried on Arch: a real graphics card, several screens, a rotated screen.
 
 ## PipeWire without a session manager
 
@@ -103,8 +129,7 @@ the recorded evidence:
 - So after waiting one second for a session manager, the capture thread links the two nodes on a second
   connection to this user's PipeWire socket. Frames then flow.
 
-A session with a session manager has not been run. There the link should already exist, so the thread does
-nothing. Here a restored session's first frame took about 1.0 s, consistent with that one-second wait.
+With a session manager, as in the sessions on Arch, the link already exists and the thread does nothing. Here a restored session's first frame took about 1.0 s, consistent with that one-second wait.
 
 ## Automated
 
@@ -113,8 +138,11 @@ nothing. Here a restored session's first frame took about 1.0 s, consistent with
     crates/desktop/tests/wayland_session.sh "$(cargo test -p harness-companion-desktop --test wayland_portal --no-run --message-format=json | jq -r 'select(.executable).executable')" --test-threads=1 --nocapture
 
 The third runs the OpenGL case when the user can open a render node, and otherwise the refusal case; it prints
-`compositor case:` so the log says which. A shell started before the user joined the `render` group has stale
-groups: run it from a new login. `HARNESS_TEST_KWIN_ARGS="--output-count 2"` adds outputs, and
+`compositor case:` so the log says which. On Arch set `HARNESS_TEST_KWIN_WIDTH=1920 HARNESS_TEST_KWIN_HEIGHT=1080`:
+KWin 6.8's virtual output draws the pointer into the picture as if the screen had that size, and the check of the
+pointer's place fails at any other. A real session does not do this. A shell started before the user joined the `render` group has stale
+groups: run it from a new login. `HARNESS_TEST_DIRECT_CONTROL=1` runs the direct control test in a Hyprland or Sway session: it asks for the
+screen and waits two minutes for a person to choose one. `HARNESS_TEST_KWIN_ARGS="--output-count 2"` adds outputs, and
 `HARNESS_TEST_WAYLAND_RATES=100,200` adds the typing sweep. The second needs `xorgxrdp` installed. `the_generation_follows` uses RandR 1.5 monitors, which `xorgxrdp`,
 at RandR 1.3, does not have. Set `HARNESS_TEST_LIVE_DISPLAY=:10` with its `XAUTHORITY` to add a read-only
 capture check on a live session.

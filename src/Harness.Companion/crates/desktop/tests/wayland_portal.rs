@@ -55,7 +55,7 @@ fn compositor_case() -> CompositorCase {
     let compositing = information.lines().find_map(|line| line.strip_prefix("Compositing Type: ")).expect("KWin names its compositing type").trim().to_owned();
     println!("compositor case: render node usable {render_node}, compositing {compositing}");
     match (render_node, compositing.as_str()) {
-        (true, "OpenGL") => CompositorCase::Streams,
+        (true, "OpenGL" | "OpenGL ES") => CompositorCase::Streams,
         (false, "QPainter") => CompositorCase::Software,
         other => panic!("the render node and the compositing type disagree: {other:?}"),
     }
