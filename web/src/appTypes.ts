@@ -165,6 +165,8 @@ export type Agent = {
   stepLimit: number | null
   /** Seconds after which a running command moves to the background by itself; null is never. */
   backgroundAfterSeconds: number | null
+  /** How many subagents its conversations may have at work at the same time, unless one sets its own (subagentNumber.ts). */
+  subagentNumber: number
   /** Pronouns used to identify third-person references in voice; null when unset. */
   gender: 'female' | 'male' | null
 }
@@ -641,6 +643,8 @@ export type ConversationState = {
   compactions: ConversationCompaction[]
   /** The lead's list of the task's parts (taskLedger.ts); null without one. */
   taskLedger: import('./taskLedger.ts').TaskLedger | null
+  /** The conversation's own number of subagents (subagentNumber.ts); absent while its agent's applies. */
+  subagentNumber?: number
   /** What the user set with /goal (goal.ts); absent without one. */
   goal?: import('./goal.ts').ConversationGoal
   coverage?: ConversationLiveCoverage

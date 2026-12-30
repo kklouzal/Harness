@@ -19,8 +19,8 @@ const agentA = '11111111-1111-4111-8111-111111111111'
 const agentB = '22222222-2222-4222-8222-222222222222'
 // As decodeAgent publishes them: an agent without a step limit has stepLimit null, and one whose commands never move by themselves backgroundAfterSeconds null.
 const initialAgents = [
-  { id: agentA, ownerUserId: 'fixture-user', name: 'Alpha agent', systemPrompt: 'Original alpha instructions.', stepLimit: null, backgroundAfterSeconds: null, gender: null },
-  { id: agentB, ownerUserId: 'fixture-user', name: 'Beta agent', systemPrompt: 'Original beta instructions.', stepLimit: null, backgroundAfterSeconds: null, gender: null },
+  { id: agentA, ownerUserId: 'fixture-user', name: 'Alpha agent', systemPrompt: 'Original alpha instructions.', stepLimit: null, backgroundAfterSeconds: null, subagentNumber: -1, gender: null },
+  { id: agentB, ownerUserId: 'fixture-user', name: 'Beta agent', systemPrompt: 'Original beta instructions.', stepLimit: null, backgroundAfterSeconds: null, subagentNumber: -1, gender: null },
 ]
 const agentWrite = pathname => pathname.startsWith('/api/agents') && !/\/(active-memory|instruction-files|heartbeat|heartbeat\/run|cron-delivery-channels)$/.test(pathname)
 const provider = (id, name, extra = {}) => ({ id, name, type: 'openai-compatible', enabled: true, useFor: null, isDefaultChat: false, model: 'gemma4', ...extra })
@@ -247,7 +247,7 @@ try {
     await page.locator('#edit-agent-prompt').fill('Next instructions draft.')
     await releaseAndSettle(pending)
     // PUT replaces every editable field, so the (unchanged, unlimited) step limit and the (unset) gender are sent too.
-    assert.deepEqual(writes[0].body, { name: 'Submitted alpha', systemPrompt: 'Submitted instructions.', stepLimit: null, backgroundAfterSeconds: null, gender: null })
+    assert.deepEqual(writes[0].body, { name: 'Submitted alpha', systemPrompt: 'Submitted instructions.', stepLimit: null, backgroundAfterSeconds: null, subagentNumber: -1, gender: null })
     assert.equal((await cache()).find(agent => agent.id === agentA).name, 'Submitted alpha')
     assert.equal(await page.locator('#edit-agent-name').inputValue(), 'Next alpha draft')
     assert.equal(await page.locator('#edit-agent-prompt').inputValue(), 'Next instructions draft.')
@@ -270,7 +270,7 @@ try {
     assert.equal(await page.getByText('Unsaved changes', { exact: true }).count(), 1)
     await save.click()
     await page.getByText('Saved.', { exact: true }).waitFor()
-    assert.deepEqual(writes[0].body, { name: 'Alpha agent', systemPrompt: 'Original alpha instructions.', stepLimit: 25, backgroundAfterSeconds: null, gender: null })
+    assert.deepEqual(writes[0].body, { name: 'Alpha agent', systemPrompt: 'Original alpha instructions.', stepLimit: 25, backgroundAfterSeconds: null, subagentNumber: -1, gender: null })
     assert.equal((await cache()).find(agent => agent.id === agentA).stepLimit, 25)
     assert.equal(await limit.inputValue(), '25')
     // Clearing it saves an explicit null: unlimited again.
@@ -279,6 +279,21 @@ try {
     await page.getByText('Saved.', { exact: true }).waitFor()
     assert.equal(writes[1].body.stepLimit, null)
     assert.equal(writes.length, 2)
+  })
+
+  await scenario('the number of subagents is chosen from Automatic, None and 1 to 32 and saved with the agent', async ({ page, writes, cache }) => {
+    const save = page.getByRole('button', { name: 'Save changes', exact: true })
+    const field = page.getByLabel('Subagents at work at the same time')
+    assert.equal(await field.locator('option:checked').textContent(), 'Automatic')
+    assert.deepEqual((await field.locator('option').allTextContents()).slice(0, 3), ['Automatic', 'None', '1'])
+    assert.equal(await field.locator('option').last().textContent(), '32')
+    await field.selectOption({ label: 'None' })
+    await save.click()
+    await page.getByText('Saved.', { exact: true }).waitFor()
+    assert.equal(writes[0].body.subagentNumber, 0)
+    assert.equal((await cache()).find(agent => agent.id === agentA).subagentNumber, 0)
+    assert.equal(await field.locator('option:checked').textContent(), 'None')
+    assert.equal(await save.isDisabled(), true)
   })
 
   await scenario('the time before commands move to the background is blank for never, validated and saved with the agent', async ({ page, writes, cache }) => {
@@ -659,7 +674,7 @@ try {
     await prompt.fill('Heartbeat draft.')
     await page.getByRole('button', { name: 'Save changes', exact: true }).click()
     await page.locator('.content-form .workspace-header').getByText('Saved.', { exact: true }).waitFor()
-    assert.deepEqual(writes.map(write => Object.keys(write.body).sort()), [['backgroundAfterSeconds', 'gender', 'name', 'stepLimit', 'systemPrompt']])
+    assert.deepEqual(writes.map(write => Object.keys(write.body).sort()), [['backgroundAfterSeconds', 'gender', 'name', 'stepLimit', 'subagentNumber', 'systemPrompt']])
     assert.equal(await prompt.inputValue(), 'Heartbeat draft.')
     assert.equal(heartbeat.state.saves.length, 1)
     // An unsaved heartbeat is asked about before another agent is opened.
