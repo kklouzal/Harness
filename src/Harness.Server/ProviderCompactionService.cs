@@ -711,7 +711,6 @@ internal sealed class ProviderCompactionService
         if (string.IsNullOrWhiteSpace(summary)
             || (characters is null && Encoding.UTF8.GetByteCount(summary) > MaxSummaryContentBytes)
             || IsJsonContainer(summary)
-            || summary.Contains("```", StringComparison.Ordinal)
             || summary.Contains(SourceOpenDelimiter, StringComparison.Ordinal)
             || summary.Contains(SourceCloseDelimiter, StringComparison.Ordinal)
             || summary.Contains(ConversationSourceOpenDelimiter, StringComparison.Ordinal)

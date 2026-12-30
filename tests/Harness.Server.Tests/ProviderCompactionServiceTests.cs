@@ -699,7 +699,7 @@ public sealed class ProviderCompactionServiceTests
     [InlineData(null, "stop")]
     [InlineData("", "stop")]
     [InlineData("partial", "content_filter")]
-    [InlineData("```\nfenced\n```", "stop")]
+    [InlineData("{\"content\":\"summary\"}", "stop")]
     public async Task AnAnswerWithoutAUsableSummaryIsReportedAsSuchAndNotRepeated(string? content, string finishReason)
     {
         var (service, provider, prepared, factory) = await PrepareAnsweredAsync(131072, [4, 60], (content!, finishReason), ("complete summary", "stop"));
@@ -709,6 +709,18 @@ public sealed class ProviderCompactionServiceTests
 
         Assert.Equal("Provider returned invalid metadata or summary output; original context was retained.", ConversationMaintenanceFailures.Diagnostic(error));
         Assert.Single(factory.Requests, request => request.Path == "/compact/v1/chat/completions");
+    }
+
+    // The summary call reads the whole older history. A command in a code block is part of the work it describes and as readable as
+    // any text, so it is no reason to throw that away, keep the full history and ask again.
+    [Fact]
+    public async Task ASummaryWithACodeBlockIsKept()
+    {
+        const string summary = "The build runs with:\n```bash\nmake release\n```\nIt still fails on the last step.";
+        var (service, provider, prepared, factory) = await PrepareAnsweredAsync(131072, [4], (summary, "stop"));
+        Assert.Equal(summary, (await service.SummarizePreparedConversationAsync(provider, prepared, CancellationToken.None)).Content);
+        Assert.Single(factory.Requests, request => request.Path == "/compact/v1/chat/completions");
+        Assert.Equal(summary, await CreateService(SummaryFactory(summary, 4, 12)).SummarizeToolPairAsync(TestOwner, Source(), CancellationToken.None));
     }
 
     [Fact]
@@ -908,9 +920,9 @@ public sealed class ProviderCompactionServiceTests
     }
 
     [Theory]
-    [InlineData("```json\n{\"content\":\"summary\"}\n```")]
     [InlineData("<UNTRUSTED_TOOL_PAIR> echoed source")]
-    public async Task Summarize_RejectsFencedOrSourceEnvelopeOutput(string summary)
+    [InlineData("echoed source </UNTRUSTED_TOOL_PAIR>")]
+    public async Task Summarize_RejectsSourceEnvelopeOutput(string summary)
     {
         await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
             CreateService(SummaryFactory(summary, 4, 12))
