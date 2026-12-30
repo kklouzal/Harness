@@ -3,7 +3,7 @@
 //!
 //! Everything here runs on the thread that made the window, except the reading of orders, which sends it a message.
 use crate::site::{Site, Verdict, show_script};
-use crate::{Order, Placement, Report, Start, UNTRUSTED, follow_orders, report, state, unreachable_page, user_agent};
+use crate::{NO_ANSWER, Order, Placement, Report, Start, UNTRUSTED, follow_orders, is_gateway_failure, report, state, unreachable_page, user_agent};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -383,8 +383,8 @@ impl Ui {
             args.WebErrorStatus(&mut status)?;
             args.cast::<ICoreWebView2NavigationCompletedEventArgs2>()?.HttpStatusCode(&mut answer)?;
         }
-        // An answer that is an error, such as 404, is a page the server wrote.
-        if good.as_bool() || answer != 0 {
+        // Any other answer that is an error, such as 404, is a page the server wrote.
+        if (good.as_bool() || answer != 0) && !is_gateway_failure(answer.into()) {
             self.report_state();
             return Ok(());
         }
@@ -398,7 +398,7 @@ impl Ui {
             | COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS => UNTRUSTED,
             COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED => "This computer did not find Harness's address on the network.",
             COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED => "This computer is not connected to a network.",
-            _ => "Harness did not answer.",
+            _ => NO_ANSWER,
         });
         Ok(())
     }

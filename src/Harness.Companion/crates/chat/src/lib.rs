@@ -129,6 +129,13 @@ fn user_agent(engine: &str, version: &str) -> String {
 /// Why a page did not open when its certificate is the reason. There is no way past it here: setup is where a person approves a root.
 const UNTRUSTED: &str = "This computer does not trust the certificate Harness answered with. If this computer was set up without the root certificate, run its setup file again and approve it.";
 
+const NO_ANSWER: &str = "Harness did not answer.";
+
+/// Whether a page is one a proxy wrote because it could not reach Harness, which writes no page with these itself.
+fn is_gateway_failure(status: i64) -> bool {
+    (502..=504).contains(&status)
+}
+
 /// The page shown when Harness cannot be reached. It tries again by itself, since a server that restarts comes back.
 fn unreachable_page(address: &str, problem: &str) -> String {
     let escape = |text: &str| text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");

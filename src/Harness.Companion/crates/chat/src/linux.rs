@@ -1,7 +1,7 @@
 //! WebKitGTK 6.0, opened at run time: the companion must start on a desktop that does not have it, and one program carries every
 //! role. Everything here runs on the thread that runs GTK, except the orders, which reach it through `g_idle_add`.
 use crate::site::{Site, Verdict, show_script};
-use crate::{Order, Placement, Report, Start, UNTRUSTED, follow_orders, report, state, unreachable_page, user_agent};
+use crate::{NO_ANSWER, Order, Placement, Report, Start, UNTRUSTED, follow_orders, is_gateway_failure, report, state, unreachable_page, user_agent};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_double, c_int, c_uint, c_ulong, c_void};
@@ -109,12 +109,15 @@ library! {
         fn webkit_policy_decision_download(Ptr);
         fn webkit_policy_decision_ignore(Ptr);
         fn webkit_policy_error_quark() -> u32;
+        fn webkit_response_policy_decision_get_response(Ptr) -> Ptr;
         fn webkit_response_policy_decision_is_main_frame_main_resource(Ptr) -> c_int;
         fn webkit_response_policy_decision_is_mime_type_supported(Ptr) -> c_int;
         fn webkit_settings_get_user_agent(Ptr) -> Text;
         fn webkit_settings_set_enable_media_stream(Ptr, c_int);
         fn webkit_settings_set_user_agent(Ptr, Text);
         fn webkit_uri_request_get_uri(Ptr) -> Text;
+        fn webkit_uri_response_get_status_code(Ptr) -> c_uint;
+        fn webkit_uri_response_get_uri(Ptr) -> Text;
         fn webkit_user_media_permission_is_for_audio_device(Ptr) -> c_int;
         fn webkit_user_media_permission_is_for_video_device(Ptr) -> c_int;
         fn webkit_user_media_permission_request_get_type() -> usize;
@@ -518,8 +521,16 @@ unsafe extern "C" fn decide_policy(view: Ptr, decision: Ptr, kind: c_int, data: 
     // SAFETY: the kind says which of the two decision types this live object is.
     unsafe {
         if kind == DECISION_RESPONSE {
+            let page = (lib.webkit_response_policy_decision_is_main_frame_main_resource)(decision) != 0;
+            let response = (lib.webkit_response_policy_decision_get_response)(decision);
+            if page && view == ui.view && is_gateway_failure((lib.webkit_uri_response_get_status_code)(response).into()) {
+                let address = read((lib.webkit_uri_response_get_uri)(response)).unwrap_or_default();
+                (lib.webkit_policy_decision_ignore)(decision);
+                ui.show_failure(&address, NO_ANSWER);
+                return 1;
+            }
             // A file the page cannot show is one to save.
-            let save = (lib.webkit_response_policy_decision_is_mime_type_supported)(decision) == 0 && (lib.webkit_response_policy_decision_is_main_frame_main_resource)(decision) != 0;
+            let save = page && (lib.webkit_response_policy_decision_is_mime_type_supported)(decision) == 0;
             if save {
                 (lib.webkit_policy_decision_download)(decision);
             }
