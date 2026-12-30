@@ -397,9 +397,10 @@ internal static class SkillLearningContract
                 At(path, () => Text(issue, int.MaxValue, false, violations, path));
                 index++;
             }
-            return Refs(root.GetProperty("evidenceRefs"), references, approved, "$.evidenceRefs", violations, corrections);
+            // Only an approval rests on its evidence: a refusal's citations are not read, so they cost no correction.
+            return approved ? Refs(root.GetProperty("evidenceRefs"), references, true, "$.evidenceRefs", violations, corrections) : [];
         });
-        return (approved, approved ? refs : []);
+        return (approved, refs);
     }
 }
 

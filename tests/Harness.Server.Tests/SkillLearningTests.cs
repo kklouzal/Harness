@@ -288,6 +288,9 @@ public sealed class SkillLearningTests
         // An issue decides by being there; its text is not kept, so a long one is not worth another call.
         var lengthy = Enumerable.Repeat(new string('x', 2 * SkillLearningContract.MaxReviewIssueCharacters), SkillLearningContract.MaxReviewIssues).ToArray();
         Assert.False(SkillLearningContract.Review(Response(lengthy), References).Approved);
+        // Nothing reads a refusal's citations, so an unknown one is not worth another call either.
+        Assert.False(SkillLearningContract.Review(Response(new[] { "Defect" }).Replace(Source.ToString("D"), "no such handle"), References).Approved);
+        Assert.Throws<SkillLearningResponseException>(() => SkillLearningContract.Review(Response(Array.Empty<string>()).Replace(Source.ToString("D"), "no such handle"), References));
     }
 
     [Fact]

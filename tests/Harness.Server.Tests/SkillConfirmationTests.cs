@@ -36,4 +36,15 @@ public sealed class SkillConfirmationTests
         var failure = Assert.Throws<SkillLearningResponseException>(() => confirm.Parse(text.Replace($"\"{reason}\"", "7"), references));
         Assert.Equal("$.reason", failure.SchemaPath);
     }
+
+    [Fact]
+    public void OnlyAConfirmedRecurrenceNeedsKnownEvidence()
+    {
+        var references = new SkillLearningReferences([new SkillLearningEvidence(Guid.NewGuid().ToString("D"), "tool", "ls", false, "tool_result")]);
+        var confirm = new SkillConfirmation(SkillConfirmation.Recurrence, Guid.NewGuid(), 1, "run:x", Guid.NewGuid(), Guid.NewGuid(), DateTimeOffset.UtcNow);
+        string Answer(bool performed) => System.Text.Json.JsonSerializer.Serialize(
+            new { reason = "x", sameTask = true, performed, evidenceRefs = new[] { "no such handle" }, readRequests = Array.Empty<object>() });
+        Assert.False(confirm.Parse(Answer(false), references).Confirmed);
+        Assert.Throws<SkillLearningResponseException>(() => confirm.Parse(Answer(true), references));
+    }
 }

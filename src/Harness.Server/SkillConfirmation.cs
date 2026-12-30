@@ -95,8 +95,9 @@ internal sealed record SkillConfirmation(string Kind, Guid SkillId, int Revision
         {
             // The reason only makes the model think before its verdict; nobody reads it, so its length never costs the verdict.
             SkillLearningContract.At("$.reason", () => SkillLearningContract.Text(root.GetProperty("reason"), int.MaxValue, empty: true));
-            return Kind == Recurrence
-                ? SkillLearningContract.Refs(root.GetProperty("evidenceRefs"), references, confirmed, "$.evidenceRefs", violations, corrections)
+            // Only a confirmed recurrence rests on its evidence: otherwise nothing reads the citations, so they cost no correction.
+            return Kind == Recurrence && confirmed
+                ? SkillLearningContract.Refs(root.GetProperty("evidenceRefs"), references, true, "$.evidenceRefs", violations, corrections)
                 : [];
         });
         return (confirmed, refs);
