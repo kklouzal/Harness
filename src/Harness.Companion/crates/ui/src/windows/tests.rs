@@ -75,6 +75,12 @@ impl UiHost for FakeHost {
     fn set_glow(&self, on: bool) {
         self.record(&format!("glow {on}"));
     }
+    fn open_harness(&self, token: Option<String>) {
+        self.record(&format!("open {token:?}"));
+    }
+    fn set_notifications_off(&self, off: NotificationsOff) {
+        self.record(&format!("{off:?}"));
+    }
 }
 
 fn screen() -> egui::RawInput {
@@ -159,25 +165,58 @@ fn settings_shows_every_field_the_specification_lists() {
         desktop_permission_required: true,
         direct_control: Some(false),
         glow_off: false,
+        notifications_off: NotificationsOff::default(),
+        window_problem: Some("Harness opens in your browser instead.".into()),
     };
     let host: Arc<dyn UiHost> = Arc::new(FakeHost::default());
     let mut form = SettingsForm::default();
     let context = egui::Context::default();
     let (interactive, text) = inspect(&context, |ui| draw_settings(ui, &settings, &host, &mut form));
-    for expected in ["dev-01", "https://harness.example", "instance-uuid", "Registered", "Connected", "server_untrusted", "2027-01-01", "Trust generation 3", "permission needed", "1.2.3", "idle", "Retry connection", "Grant desktop access", "Start at sign-in", "Show a glow at the edge of the screen while an agent uses it", "Direct control", "Let agents use the mouse and keyboard", "Browse", "Import", "Copy", "Export"] {
+    for expected in ["dev-01", "https://harness.example", "instance-uuid", "Registered", "Connected", "server_untrusted", "2027-01-01", "Trust generation 3", "permission needed", "1.2.3", "idle", "Retry connection", "Grant desktop access", "Start at sign-in", "Show a glow at the edge of the screen while an agent uses it", "Harness window", "Harness opens in your browser instead.", "Show notifications from Harness on this computer", "An agent needs your input or approval", "A turn is complete", "A turn failed or was cancelled", "Direct control", "Let agents use the mouse and keyboard", "Browse", "Import", "Copy", "Export"] {
         assert!(text.contains(expected), "{expected:?} is missing from: {text}");
     }
     assert!(!interactive.is_empty());
 
-    let ready = SettingsSnapshot { desktop_permission_required: false, direct_control: None, ..settings };
+    let ready = SettingsSnapshot { desktop_permission_required: false, direct_control: None, window_problem: None, ..settings };
     let context = egui::Context::default();
     let (_, text) = inspect(&context, |ui| draw_settings(ui, &ready, &host, &mut form));
     assert!(!text.contains("Grant desktop access"), "only offered while a permission is needed");
     assert!(!text.contains("Direct control"), "only on a desktop that needs it");
+    assert!(!text.contains("Harness window"), "only when it has something to say");
+}
+
+/// Draws the notification switches and clicks the one at `index`.
+fn click_notification(index: usize, off: NotificationsOff) -> Vec<String> {
+    let fake = Arc::new(FakeHost::default());
+    let host: Arc<dyn UiHost> = fake.clone();
+    let context = egui::Context::default();
+    let mut draw = |ui: &mut egui::Ui| draw_notifications(ui, off, &host);
+    let (mut switches, _) = inspect(&context, &mut draw);
+    // The heading can be selected with a drag; a checkbox only clicked.
+    switches.retain(|widget| !widget.sense.senses_drag());
+    switches.sort_by(|a, b| a.rect.top().total_cmp(&b.rect.top()));
+    let Some(switch) = switches.get(index) else { return vec!["disabled".into()] };
+    let pos = switch.rect.center();
+    for pressed in [true, false] {
+        let button = egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let input = egui::RawInput { events: vec![egui::Event::PointerMoved(pos), button], ..screen() };
+        context.run_ui(input, &mut draw).textures_delta.clear();
+    }
+    fake.calls.lock().unwrap().clone()
 }
 
 #[test]
-fn the_fallback_window_offers_all_five_actions_and_the_status() {
+fn each_notification_switch_changes_only_its_own_kind() {
+    let on = NotificationsOff::default();
+    for (index, wanted) in [NotificationsOff { all: true, ..on }, NotificationsOff { needs_input: true, ..on }, NotificationsOff { completed: true, ..on }, NotificationsOff { failed: true, ..on }].into_iter().enumerate() {
+        assert_eq!(click_notification(index, on), [format!("{wanted:?}")]);
+        assert_eq!(click_notification(0, NotificationsOff { all: true, ..wanted }), [format!("{:?}", NotificationsOff { all: false, ..wanted })], "the kinds chosen before come back");
+    }
+    assert_eq!(click_notification(1, NotificationsOff { all: true, ..on }), ["disabled"], "with everything off there is no kind to choose");
+}
+
+#[test]
+fn the_fallback_window_offers_all_six_actions_and_the_status() {
     for (stopped, action, glow) in [(false, "Stop Agent", "Turn Off Screen Glow"), (true, "Resume Agent", "Turn On Screen Glow")] {
         let settings = SettingsSnapshot { connection: "Connected".into(), computer_name: "dev-01".into(), ..Default::default() };
         let detail = TrayDetail { agent_stopped: stopped, glow_off: stopped, ..Default::default() };
@@ -186,8 +225,8 @@ fn the_fallback_window_offers_all_five_actions_and_the_status() {
         let (interactive, text) = inspect(&context, |ui| {
             draw_fallback(ui, state, &detail, &settings);
         });
-        assert_eq!(interactive.len(), 5, "{text}");
-        for expected in ["Activity", "Settings", action, glow, "Exit", "Connected", "dev-01", state_label(state)] {
+        assert_eq!(interactive.len(), 6, "{text}");
+        for expected in ["Open Harness", "Activity", "Settings", action, glow, "Exit", "Connected", "dev-01", state_label(state)] {
             assert!(text.contains(expected), "{expected:?} is missing from: {text}");
         }
     }
@@ -200,7 +239,7 @@ fn direct_control_can_be_turned_off_wherever_it_is_on() {
     let (interactive, text) = inspect(&context, |ui| {
         draw_fallback(ui, TrayState::Idle, &detail, &SettingsSnapshot::default());
     });
-    assert_eq!(interactive.len(), 6, "{text}");
+    assert_eq!(interactive.len(), 7, "{text}");
     assert!(text.contains(DIRECT_CONTROL_OFF));
     let host = Arc::new(FakeHost::default());
     Shell::new(host.clone(), None).apply(TrayCommand::DirectControlOff);
@@ -225,8 +264,9 @@ fn tray_commands_reach_the_host() {
     assert!(shell.open.settings);
     shell.apply(TrayCommand::StopAgent);
     shell.apply(TrayCommand::ResumeAgent);
+    shell.apply(TrayCommand::OpenHarness(Some("token".into())));
     shell.apply(TrayCommand::Exit);
-    assert_eq!(*host.calls.lock().unwrap(), ["stop", "resume", "exit"]);
+    assert_eq!(*host.calls.lock().unwrap(), ["stop", "resume", "open Some(\"token\")", "exit"]);
 }
 
 /// A tray that hands over a click on Stop Agent, drawn before the state changed.

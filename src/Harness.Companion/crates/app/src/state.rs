@@ -92,6 +92,8 @@ pub struct Config {
     /// The person at this device wants no glow on a screen an agent uses.
     #[serde(default)]
     pub glow_off: bool,
+    #[serde(default)]
+    pub notifications_off: harness_companion_ui::NotificationsOff,
 }
 
 impl Config {

@@ -291,7 +291,7 @@ impl SetupPlan {
         if store.get().start_at_sign_in {
             platform::startup_for(&paths).enable(&paths.launcher())?;
         }
-        platform::register_uninstall(&paths.launcher(), crate::VERSION)?;
+        platform::register(&paths, crate::VERSION)?;
         // The companion works without it, so a failure is said rather than stopping an install that is done.
         let menu_note = platform::add_menu_entry(&paths).err().map(|failure| format!("The menu entry could not be added, so after Exit start it by running {}: {}.", paths.launcher().display(), failure.message));
         progress(SetupStep::Start);
@@ -525,7 +525,7 @@ pub async fn run_uninstall(options: &UninstallOptions) -> Result<String, Failure
     platform::startup_for(&paths).disable()?;
     // Said, not fatal, as in setup: the device is already revoked, and an entry must not leave the rest behind.
     let menu_failure = platform::remove_menu_entry(&paths).err();
-    platform::remove_uninstall();
+    platform::unregister();
     keys.delete()?;
 
     let machine = MachinePaths::system();

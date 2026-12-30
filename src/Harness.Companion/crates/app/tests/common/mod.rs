@@ -11,7 +11,9 @@ use harness_companion::registration::{Registration, format_time};
 use harness_companion::tls::TrustSource;
 use harness_companion_desktop as desktop;
 use harness_companion_protocol::{self as wire, Frame, HelloFrame, RefusedFrame, WelcomeFrame};
+use harness_companion::window::WindowOptions;
 use harness_companion_trust::MachinePaths;
+use harness_companion_ui::{Notice, Toaster};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::{Method, Request, Response, StatusCode};
@@ -98,6 +100,8 @@ pub struct Script {
     pub refuse_upgrade: Vec<(u16, serde_json::Value)>,
     /// `welcome.companion_url` override.
     pub announce_url: Option<String>,
+    /// `welcome.harness_url`: the address people browse to, from a Harness that says it.
+    pub browser_url: Option<String>,
     /// Hold the next connection's welcome, after its hello, until this is notified.
     pub hold_welcome: Option<Arc<tokio::sync::Notify>>,
     /// Hold the next trust document asked of this URL, as it was published then, until this is notified.
@@ -592,7 +596,7 @@ where
         trust_generation: 1,
         trust_phase: "stable".into(),
         update: None,
-        harness_url: None,
+        harness_url: shared.script.lock().unwrap().browser_url.clone(),
     };
     if sink.send(Message::text(serde_json::to_string(&Frame::Welcome(welcome)).unwrap())).await.is_err() {
         return;
@@ -845,10 +849,27 @@ impl desktop::DesktopBackend for FakeDesktop {
 
 // ---- Arranging an app ----------------------------------------------------------------------
 
+/// Keeps the notices instead of showing them.
+#[derive(Default)]
+pub struct FakeToaster(pub Mutex<Vec<Notice>>);
+
+impl Toaster for FakeToaster {
+    fn show(&self, notice: Notice) {
+        self.0.lock().unwrap().push(notice);
+    }
+}
+
+impl FakeToaster {
+    pub fn titles(&self) -> Vec<String> {
+        self.0.lock().unwrap().iter().map(|notice| notice.title.clone()).collect()
+    }
+}
+
 pub struct Bed {
     pub root: PathBuf,
     pub paths: Paths,
     pub machine: MachinePaths,
+    pub toaster: Arc<FakeToaster>,
 }
 
 impl Bed {
@@ -857,12 +878,29 @@ impl Bed {
         std::fs::create_dir_all(root.join("spool")).unwrap();
         let paths = Paths::under(&root);
         let machine = MachinePaths { ledger: root.join("ledger/trust-ledger.json"), spool: root.join("spool"), helper: root.join("helper/trust-helper") };
-        Self { root, paths, machine }
+        Self { root, paths, machine, toaster: Arc::default() }
+    }
+
+    /// What the window was told, line by line.
+    pub fn window_lines(&self) -> Vec<String> {
+        std::fs::read_to_string(self.root.join("window.log")).unwrap_or_default().lines().map(str::to_string).collect()
+    }
+
+    /// A stand-in for the window: it keeps what it is told, says that a person looks at Harness, and closes when told to.
+    pub fn window(&self) -> WindowOptions {
+        let script = r#"while read -r line; do
+  printf '%s\n' "$line" >> "$0"
+  case $line in
+    *'"origin":'*) origin=${line#*'"origin":"'}; printf '{"report":"state","address":"%s/#/chat","focused":true}\n' "${origin%%'"'*}" ;;
+    *'"close"'*) printf '{"report":"closing"}\n'; exit 0 ;;
+  esac
+done"#;
+        WindowOptions { command: ["/bin/sh".into(), "-c".into(), script.into(), self.root.join("window.log").into()].into(), browser: Arc::new(|_| false) }
     }
 
     pub fn options(&self, trust: TrustSource, fake: &FakeDesktop) -> AppOptions {
         let backend: Arc<dyn desktop::DesktopBackend> = Arc::new(fake.clone());
-        AppOptions { paths: self.paths.clone(), machine: self.machine.clone(), trust, backend: Ok(backend), keys: Box::new(FileKeyStore { path: self.paths.key_file() }), version: "1.0.0".to_string() }
+        AppOptions { paths: self.paths.clone(), machine: self.machine.clone(), trust, backend: Ok(backend), keys: Box::new(FileKeyStore { path: self.paths.key_file() }), version: "1.0.0".to_string(), window: self.window(), toaster: self.toaster.clone() }
     }
 
     pub fn app(&self, trust: TrustSource, fake: &FakeDesktop) -> Arc<App> {

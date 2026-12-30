@@ -5,11 +5,23 @@ use std::sync::Arc;
 mod icons;
 mod setup;
 mod shell;
+mod toast;
 mod tray;
 mod windows;
 
 pub use icons::render_icon;
 pub use setup::{SetupEvent, SetupIntro, SetupOutcome, SetupSummary, run_setup_wizard};
+pub use toast::{APP_ID, Notice, OPEN_SCHEME, Toaster, toaster};
+
+/// Which notifications a person at this computer switched off. Without any choice all are shown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct NotificationsOff {
+    pub all: bool,
+    pub needs_input: bool,
+    pub completed: bool,
+    pub failed: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayState {
@@ -58,6 +70,9 @@ pub struct SettingsSnapshot {
     pub direct_control: Option<bool>,
     /// A person switched off the glow at the edges of a screen an agent uses.
     pub glow_off: bool,
+    pub notifications_off: NotificationsOff,
+    /// Why Harness opens in the browser and not in its own window, once that happened.
+    pub window_problem: Option<String>,
 }
 
 /// What the tray shows beside its state. Read on every tick, with or without a window, so it is cheap.
@@ -89,9 +104,12 @@ pub trait UiHost: Send + Sync {
     fn import_registration(&self, path: &std::path::Path) -> Result<String, String>;
     /// Secret-free diagnostics text.
     fn diagnostics(&self) -> String;
+    /// Shows Harness, in its own window or else the browser. `token` is the desktop's proof that a person asked.
+    fn open_harness(&self, token: Option<String>);
+    fn set_notifications_off(&self, off: NotificationsOff);
     /// True once the UI should close because the app is exiting.
     fn should_exit(&self) -> bool;
-    /// True when another launch asked to show Settings; clears the request.
+    /// True when something other than the tray asked to show Settings; clears the request.
     fn take_show_settings_request(&self) -> bool;
     /// A person asked in Settings for the desktop's permission dialog.
     fn request_desktop_permission(&self);

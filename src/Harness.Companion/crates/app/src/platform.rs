@@ -106,7 +106,7 @@ pub const ELEVATION_NOTE: &str = "Your system may ask for your password for that
 #[cfg(unix)]
 pub const REPLACE_HOW: &str = "In a terminal, type the file's path, then a space and --replace.";
 #[cfg(unix)]
-pub const TRAY_NOTE: &str = "Look for the Harness icon in your system tray or panel, or for its small window on a desktop without one. It shows what the agent is doing, and its menu has Activity, Settings, Stop Agent and Exit.";
+pub const TRAY_NOTE: &str = "Look for the Harness icon in your system tray or panel, or for its small window on a desktop without one. Click it to open Harness in its own window. Its menu also has Activity, Settings, Stop Agent and Exit.";
 
 /// Asks a yes/no question. On Linux only a terminal can answer; no answer means no.
 #[cfg(unix)]
@@ -199,9 +199,9 @@ const DESKTOP_FILE: &str = "harness-companion.desktop";
 
 /// A desktop entry that runs the launcher. `extra` is whole lines for what differs between its uses.
 #[cfg(unix)]
-fn desktop_entry(launcher: &Path, extra: &str) -> String {
+fn desktop_entry(launcher: &Path, arguments: &str, extra: &str) -> String {
     let exec = exec_argument(&launcher.display().to_string());
-    format!("[Desktop Entry]\nType=Application\nName=Harness Companion\nComment=Connects this computer to Harness\nExec={exec} launcher\nTerminal=false\n{extra}Categories=Utility;\n")
+    format!("[Desktop Entry]\nType=Application\nName=Harness Companion\nComment=Connects this computer to Harness\nExec={exec} {arguments}\nTerminal=false\n{extra}Categories=Utility;\n")
 }
 
 /// One quoted Exec argument, in the Desktop Entry specification's two layers: the quoting rule's backslashes first,
@@ -218,15 +218,34 @@ fn string_value(value: &str) -> String {
     value.replace('\\', "\\\\").replace('\n', "\\n")
 }
 
-/// The application menu's entry, the way to start the companion again after Exit (spec 12.4). A launch
-/// while it runs opens Settings. The icon lives in the install root, so it goes with the uninstall.
+/// The picture of the menu entry, the Harness window and its notifications. It lives in the install root, so it goes with the uninstall.
+#[cfg(unix)]
+pub fn icon_file(paths: &crate::paths::Paths) -> std::path::PathBuf {
+    paths.install_root.join("harness-companion.png")
+}
+
+/// The application menu's entry, the way to open Harness, and to start the companion again after Exit (spec 12.4). The startup
+/// notice carries the desktop's proof of the click to the window.
+#[cfg(unix)]
+fn menu_entry(paths: &crate::paths::Paths) -> String {
+    let extra = format!("Icon={}\nStartupNotify=true\n", string_value(&icon_file(paths).display().to_string()));
+    desktop_entry(&paths.launcher(), "launcher --open", &extra)
+}
+
 #[cfg(unix)]
 pub fn add_menu_entry(paths: &crate::paths::Paths) -> Result<(), Failure> {
     std::fs::create_dir_all(&paths.menu).map_err(|e| Failure::io("applications directory", e))?;
-    let icon = paths.install_root.join("harness-companion.png");
-    harness_companion_trust::write_atomic(&icon, &menu_icon_png()?, 0o644).map_err(|e| Failure::io("menu icon", e))?;
-    let extra = format!("Icon={}\nStartupNotify=false\n", string_value(&icon.display().to_string()));
-    harness_companion_trust::write_atomic(&paths.menu.join(DESKTOP_FILE), desktop_entry(&paths.launcher(), &extra).as_bytes(), 0o644).map_err(|e| Failure::io("menu entry", e))
+    harness_companion_trust::write_atomic(&icon_file(paths), &menu_icon_png()?, 0o644).map_err(|e| Failure::io("menu icon", e))?;
+    harness_companion_trust::write_atomic(&paths.menu.join(DESKTOP_FILE), menu_entry(paths).as_bytes(), 0o644).map_err(|e| Failure::io("menu entry", e))
+}
+
+/// Brings an entry an earlier version wrote up to this one. One the person deleted stays deleted.
+#[cfg(unix)]
+pub fn refresh_menu_entry(paths: &crate::paths::Paths) -> Result<(), Failure> {
+    match std::fs::read_to_string(paths.menu.join(DESKTOP_FILE)) {
+        Ok(text) if text != menu_entry(paths) => add_menu_entry(paths),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(unix)]
@@ -254,7 +273,7 @@ impl XdgAutostart {
 impl Startup for XdgAutostart {
     fn enable(&self, launcher: &Path) -> Result<(), Failure> {
         std::fs::create_dir_all(&self.dir).map_err(|e| Failure::io("autostart directory", e))?;
-        harness_companion_trust::write_atomic(&self.file(), desktop_entry(launcher, "X-GNOME-Autostart-enabled=true\n").as_bytes(), 0o644).map_err(|e| Failure::io("autostart entry", e))
+        harness_companion_trust::write_atomic(&self.file(), desktop_entry(launcher, "launcher", "X-GNOME-Autostart-enabled=true\n").as_bytes(), 0o644).map_err(|e| Failure::io("autostart entry", e))
     }
 
     fn disable(&self) -> Result<(), Failure> {
@@ -298,12 +317,16 @@ mod windows {
     use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     use windows_sys::Win32::System::Threading::{GetCurrentProcessId, INFINITE, WaitForSingleObject};
     use windows_sys::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW};
-    use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW};
+    use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SetCurrentProcessExplicitAppUserModelID, ShellExecuteExW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, GetForegroundWindow, IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW};
 
     const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     const RUN_VALUE: &str = "Harness Companion";
     const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\HarnessCompanion";
+    /// What notifications show the companion as, by its name for Windows (`APP_ID`).
+    const IDENTITY_KEY: &str = r"Software\Classes\AppUserModelId\Harness.Companion";
+    /// What a click on a notification starts (`OPEN_SCHEME`).
+    const SCHEME_KEY: &str = r"Software\Classes\harness-companion";
 
     fn wide(text: &str) -> Vec<u16> {
         std::ffi::OsStr::new(text).encode_wide().chain(Some(0)).collect()
@@ -371,7 +394,7 @@ mod windows {
     /// Opening the file from Explorer passes no options, so this names the way that does. (The setup window offers the
     /// replacement itself only where plain setup would refuse: another Harness, or a removed registration.)
     pub const REPLACE_HOW: &str = "In Command Prompt, type the file's path (in quotes if it has spaces), then a space and --replace.";
-    pub const TRAY_NOTE: &str = "Look for the Harness icon in your system tray, which may be under the arrow by the clock. It shows what the agent is doing, and its menu has Activity, Settings, Stop Agent and Exit.";
+    pub const TRAY_NOTE: &str = "Look for the Harness icon in your system tray, which may be under the arrow by the clock. Click it to open Harness in its own window. Its menu also has Activity, Settings, Stop Agent and Exit.";
 
     pub fn notify_user(title: &str, text: &str) {
         let (title, text) = (wide(title), wide(text));
@@ -499,8 +522,18 @@ mod windows {
         Box::new(HkcuRun)
     }
 
-    /// The per-user Apps & features entry (spec 11.2).
-    pub fn register_uninstall(launcher: &Path, version: &str) -> Result<(), Failure> {
+    fn set_strings(subkey: &str, values: &[(&str, &str)]) -> Result<(), Failure> {
+        let key = create_key(subkey)?;
+        let result = values.iter().try_for_each(|(name, value)| set_string(key, name, value));
+        // SAFETY: the key came from RegCreateKeyExW and is closed once.
+        unsafe { RegCloseKey(key) };
+        result
+    }
+
+    /// What Windows knows of the companion, for this user: the Apps & features entry (spec 11.2), the name and picture its
+    /// notifications carry, and what a click on one starts.
+    pub fn register(paths: &crate::paths::Paths, version: &str) -> Result<(), Failure> {
+        let launcher = paths.launcher();
         let key = create_key(UNINSTALL_KEY)?;
         let command = format!("\"{}\" uninstall", launcher.display());
         let result = set_string(key, "DisplayName", "Harness Companion")
@@ -511,13 +544,35 @@ mod windows {
             .and_then(|()| set_dword(key, "NoRepair", 1));
         // SAFETY: the key came from RegCreateKeyExW and is closed once.
         unsafe { RegCloseKey(key) };
-        result
+        result?;
+        let picture = paths.install_root.join("harness-companion.png");
+        if !picture.exists() {
+            harness_companion_trust::write_atomic(&picture, &menu_icon_png()?, 0o644).map_err(|e| Failure::io("notification icon", e))?;
+        }
+        set_strings(IDENTITY_KEY, &[("DisplayName", "Harness"), ("IconUri", &picture.display().to_string())])?;
+        set_strings(SCHEME_KEY, &[("", "URL:Harness"), ("URL Protocol", "")])?;
+        set_strings(&format!(r"{SCHEME_KEY}\shell\open\command"), &[("", &format!("\"{}\" launcher --open \"%1\"", launcher.display()))])
     }
 
-    pub fn remove_uninstall() {
-        let subkey = wide(UNINSTALL_KEY);
-        // SAFETY: the string is NUL-terminated; a missing key is simply nothing to do.
-        unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, subkey.as_ptr()) };
+    pub fn unregister() {
+        for subkey in [UNINSTALL_KEY, IDENTITY_KEY, SCHEME_KEY] {
+            let subkey = wide(subkey);
+            // SAFETY: the string is NUL-terminated; a missing key is simply nothing to do.
+            unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, subkey.as_ptr()) };
+        }
+    }
+
+    /// Passes on this process's right to come to the foreground, which it has from a person's click or start.
+    pub fn let_come_forward(process: u32) {
+        // SAFETY: no preconditions. Without the right the call does nothing, and the window's taskbar button flashes instead.
+        unsafe { AllowSetForegroundWindow(process) };
+    }
+
+    /// One name for the companion's windows and notifications, before the first of them.
+    pub fn name_process() {
+        let name = wide(harness_companion_ui::APP_ID);
+        // SAFETY: the string is NUL-terminated. A failure leaves the name Windows makes from the path.
+        unsafe { SetCurrentProcessExplicitAppUserModelID(name.as_ptr()) };
     }
 
     const SHORTCUT_FILE: &str = "Harness Companion.lnk";
@@ -548,11 +603,14 @@ mod windows {
 
     fn write_shortcut(shortcut: &Path, launcher: &Path, icon: &Path, working: &Path) -> Result<(), String> {
         use ::windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile};
+        use ::windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+        use ::windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+        use ::windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
         use ::windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
         use ::windows::core::{Interface, PCWSTR};
         let text = |value: &std::ffi::OsStr| -> Vec<u16> { value.encode_wide().chain(Some(0)).collect() };
         let (target, directory, icon_path, file) = (text(launcher.as_os_str()), text(working.as_os_str()), text(icon.as_os_str()), text(shortcut.as_os_str()));
-        let arguments = text(std::ffi::OsStr::new("launcher"));
+        let arguments = text(std::ffi::OsStr::new("launcher --open"));
         let description = text(std::ffi::OsStr::new("Connects this computer to Harness"));
         // SAFETY: this thread is ours and has no apartment yet (the caller made it). The interfaces drop, and an error,
         // which can hold a COM pointer, becomes text, before CoUninitialize. Every string is NUL-terminated and outlives its call.
@@ -565,6 +623,10 @@ mod windows {
                 link.SetWorkingDirectory(PCWSTR(directory.as_ptr()))?;
                 link.SetDescription(PCWSTR(description.as_ptr()))?;
                 link.SetIconLocation(PCWSTR(icon_path.as_ptr()), 0)?;
+                // The windows' own name, so that they appear under a pinned shortcut and not beside it.
+                let properties = link.cast::<IPropertyStore>()?;
+                properties.SetValue(&PKEY_AppUserModel_ID, &PROPVARIANT::from(harness_companion_ui::APP_ID))?;
+                properties.Commit()?;
                 link.cast::<IPersistFile>()?.Save(PCWSTR(file.as_ptr()), true)
             })()
             .map_err(|e| e.to_string());
@@ -573,11 +635,20 @@ mod windows {
         }
     }
 
-    /// The Start menu entry, the way to start the companion again after Exit (spec 12.4). A launch while it
-    /// runs opens Settings. The icon lives in the install root, so it goes with the uninstall.
+    /// The picture of the Start menu entry and the Harness window. It lives in the install root, so it goes with the uninstall.
+    pub fn icon_file(paths: &crate::paths::Paths) -> std::path::PathBuf {
+        paths.install_root.join("harness-companion.ico")
+    }
+
+    /// Brings an entry an earlier version wrote up to this one. One the person deleted stays deleted.
+    pub fn refresh_menu_entry(paths: &crate::paths::Paths) -> Result<(), Failure> {
+        if programs_folder()?.join(SHORTCUT_FILE).exists() { add_menu_entry(paths) } else { Ok(()) }
+    }
+
+    /// The Start menu entry, the way to open Harness, and to start the companion again after Exit (spec 12.4).
     pub fn add_menu_entry(paths: &crate::paths::Paths) -> Result<(), Failure> {
         let shortcut = programs_folder()?.join(SHORTCUT_FILE);
-        let icon = paths.install_root.join("harness-companion.ico");
+        let icon = icon_file(paths);
         harness_companion_trust::write_atomic(&icon, &ico_from_png(&menu_icon_png()?), 0o644).map_err(|e| Failure::io("menu icon", e))?;
         let (launcher, working) = (paths.launcher(), paths.install_root.clone());
         // Its own thread, because COM's apartment belongs to a thread and setup's other work is not to inherit one.
@@ -607,12 +678,23 @@ mod windows {
 }
 
 #[cfg(unix)]
-pub fn register_uninstall(_launcher: &Path, _version: &str) -> Result<(), Failure> {
+pub fn register(_paths: &crate::paths::Paths, _version: &str) -> Result<(), Failure> {
     Ok(())
 }
 
 #[cfg(unix)]
-pub fn remove_uninstall() {}
+pub fn unregister() {}
+
+/// Only Windows asks which program may take the foreground; elsewhere the desktop's proof of a click travels with the request.
+#[cfg(unix)]
+pub fn let_come_forward(_process: u32) {}
+
+/// Only Windows groups windows and notifications by a name the process states; elsewhere the window states it.
+#[cfg(unix)]
+pub fn name_process() {}
+
+/// For `let_come_forward`: whichever program is next.
+pub const ANY_PROCESS: u32 = u32::MAX;
 
 #[cfg(test)]
 mod tests {

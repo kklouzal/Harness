@@ -55,6 +55,8 @@ async fn capture_mapping_and_recording_on_the_real_backend() {
         backend: Ok(backend.clone()),
         keys: Box::new(FileKeyStore { path: bed.paths.key_file() }),
         version: "1.0.0".into(),
+        window: bed.window(),
+        toaster: bed.toaster.clone(),
     };
     let app = harness_companion::app::App::new(options, tokio::runtime::Handle::current()).unwrap();
     app.start();

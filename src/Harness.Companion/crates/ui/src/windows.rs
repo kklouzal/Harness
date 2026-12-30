@@ -3,8 +3,8 @@
 //! while another stays open, the shell starts a new loop with that one as root.
 use crate::icons::render_icon;
 use crate::shell::{SettingsForm, Shell, TICK, state_label, tooltip_text};
-use crate::tray::{DIRECT_CONTROL_OFF, TrayCommand, agent_action, agent_action_label, glow_action, glow_action_label};
-use crate::{ActivityEvent, ActivitySnapshot, SettingsSnapshot, TrayDetail, TrayState, UiHost};
+use crate::tray::{DIRECT_CONTROL_OFF, OPEN_HARNESS, TrayCommand, agent_action, agent_action_label, glow_action, glow_action_label};
+use crate::{ActivityEvent, ActivitySnapshot, NotificationsOff, SettingsSnapshot, TrayDetail, TrayState, UiHost};
 use eframe::egui;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -297,6 +297,9 @@ pub(crate) fn draw_settings(ui: &mut egui::Ui, settings: &SettingsSnapshot, host
         egui::Grid::new("settings-values").num_columns(2).striped(true).min_col_width(150.0).show(ui, |ui| {
             row(ui, "Computer name", &settings.computer_name);
             row(ui, "Harness URL", &settings.harness_url);
+            if let Some(problem) = &settings.window_problem {
+                row(ui, "Harness window", problem);
+            }
             row(ui, "Instance", &settings.instance_id);
             row(ui, "Registration", &settings.registration);
             row(ui, "Connection", &settings.connection);
@@ -324,6 +327,7 @@ pub(crate) fn draw_settings(ui: &mut egui::Ui, settings: &SettingsSnapshot, host
         if ui.checkbox(&mut glow, "Show a glow at the edge of the screen while an agent uses it").changed() {
             host.set_glow(glow);
         }
+        draw_notifications(ui, settings.notifications_off, host);
         if let Some(mut on) = settings.direct_control {
             ui.add_space(8.0);
             ui.separator();
@@ -376,6 +380,32 @@ pub(crate) fn draw_settings(ui: &mut egui::Ui, settings: &SettingsSnapshot, host
     });
 }
 
+/// The kinds are those of Harness's own notification settings in a browser.
+fn draw_notifications(ui: &mut egui::Ui, mut off: NotificationsOff, host: &Arc<dyn UiHost>) {
+    ui.add_space(8.0);
+    ui.separator();
+    ui.strong("Notifications");
+    let mut changed = false;
+    let mut choice = |ui: &mut egui::Ui, off: &mut bool, label: &str| {
+        let mut on = !*off;
+        if ui.checkbox(&mut on, label).changed() {
+            *off = !on;
+            changed = true;
+        }
+    };
+    choice(ui, &mut off.all, "Show notifications from Harness on this computer");
+    if !off.all {
+        ui.indent("notification-kinds", |ui| {
+            choice(ui, &mut off.needs_input, "An agent needs your input or approval");
+            choice(ui, &mut off.completed, "A turn is complete");
+            choice(ui, &mut off.failed, "A turn failed or was cancelled");
+        });
+    }
+    if changed {
+        host.set_notifications_off(off);
+    }
+}
+
 /// The tray's actions and the status, for a desktop with no tray, or none that shows its menu. Returns the action
 /// chosen.
 pub(crate) fn draw_fallback(ui: &mut egui::Ui, state: TrayState, detail: &TrayDetail, settings: &SettingsSnapshot) -> Option<TrayCommand> {
@@ -387,6 +417,7 @@ pub(crate) fn draw_fallback(ui: &mut egui::Ui, state: TrayState, detail: &TrayDe
     let mut chosen = None;
     ui.horizontal_wrapped(|ui| {
         for (label, command, offered) in [
+            (OPEN_HARNESS, TrayCommand::OpenHarness(None), true),
             ("Activity", TrayCommand::Activity, true),
             ("Settings", TrayCommand::Settings, true),
             (agent_action_label(detail.agent_stopped), agent_action(detail.agent_stopped), true),

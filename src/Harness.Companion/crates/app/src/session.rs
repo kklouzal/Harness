@@ -149,7 +149,7 @@ async fn drain_control<S: futures_util::Sink<Message> + Unpin>(sink: &mut S, con
 
 /// Runs the established session until it ends. `shutdown` ends it for Exit, and `planned` for a
 /// scheduled reconnect. Reader and writer share this task, but neither can block the other.
-pub async fn run(established: Established, channels: SessionChannels, dispatcher: Arc<Dispatcher>, shutdown: Arc<Notify>, planned: Arc<Notify>) -> SessionEnd {
+pub async fn run(established: Established, channels: SessionChannels, dispatcher: Arc<Dispatcher>, shutdown: Arc<Notify>, planned: Arc<Notify>, notices: Arc<dyn Fn(Frame) + Send + Sync>) -> SessionEnd {
     let Established { socket, welcome } = established;
     let (mut sink, mut stream) = socket.split();
     let SessionChannels { link, mut control_rx, mut binary_rx } = channels;
@@ -217,7 +217,7 @@ pub async fn run(established: Established, channels: SessionChannels, dispatcher
                     }
                     match serde_json::from_str::<Frame>(text.as_str()) {
                         Ok(frame) => {
-                            if let Some(end) = handle_frame(frame, &link, &dispatcher) {
+                            if let Some(end) = handle_frame(frame, &link, &dispatcher, &*notices) {
                                 return end;
                             }
                         }
@@ -257,7 +257,7 @@ fn violation(message: &str) -> SessionEnd {
 }
 
 /// Handles one inbound control frame without blocking. `Some` ends the session.
-fn handle_frame(frame: Frame, link: &Arc<SessionLink>, dispatcher: &Arc<Dispatcher>) -> Option<SessionEnd> {
+fn handle_frame(frame: Frame, link: &Arc<SessionLink>, dispatcher: &Arc<Dispatcher>, notices: &(dyn Fn(Frame) + Send + Sync)) -> Option<SessionEnd> {
     match frame {
         Frame::Heartbeat(HeartbeatFrame { seq }) => {
             // Our own heartbeats also prove liveness, so a full queue may drop one acknowledgment.
@@ -265,8 +265,6 @@ fn handle_frame(frame: Frame, link: &Arc<SessionLink>, dispatcher: &Arc<Dispatch
             None
         }
         Frame::HeartbeatAck(_) | Frame::Welcome(_) => None,
-        // This companion does not announce the capability, so Harness sends neither.
-        Frame::Notification(_) | Frame::MissedNotifications(_) => None,
         Frame::Call(call) => {
             dispatcher.submit(call, link.clone());
             None
@@ -284,6 +282,10 @@ fn handle_frame(frame: Frame, link: &Arc<SessionLink>, dispatcher: &Arc<Dispatch
                 Ok(()) | Err(AckError::UnknownTransfer) => None,
                 Err(AckError::BeyondSent) => Some(violation("Harness acknowledged artifact bytes that were never sent.")),
             }
+        }
+        Frame::Notification(_) | Frame::MissedNotifications(_) => {
+            notices(frame);
+            None
         }
         // A refusal mid-session is how Harness tells a live device why it is ending (spec 18.2).
         Frame::Refused(RefusedFrame { code, message, retryable }) => Some(SessionEnd::Failure(Failure { code, message, retryable })),

@@ -1,6 +1,6 @@
 //! The Win32 notification area through `tray-icon`. Its hidden window needs this thread's messages
 //! pumped: `wait` does that with no window open, and `winit` does it otherwise.
-use super::{Tray, TrayCommand, TrayView, agent_action, agent_action_label, glow_action, glow_action_label};
+use super::{OPEN_HARNESS, Tray, TrayCommand, TrayView, agent_action, agent_action_label, glow_action, glow_action_label};
 use crate::render_icon;
 use std::time::Duration;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
@@ -23,6 +23,7 @@ pub(crate) struct Win32Tray {
     icon: TrayIcon,
     agent_item: MenuItem,
     glow_item: MenuItem,
+    open_id: tray_icon::menu::MenuId,
     activity_id: tray_icon::menu::MenuId,
     settings_id: tray_icon::menu::MenuId,
     agent_id: tray_icon::menu::MenuId,
@@ -42,16 +43,18 @@ fn tip(text: &str) -> String {
 
 impl Win32Tray {
     pub fn start(view: &TrayView) -> Option<Self> {
+        let open = MenuItem::new(OPEN_HARNESS, true, None);
         let activity = MenuItem::new("Activity", true, None);
         let settings = MenuItem::new("Settings", true, None);
         let agent_item = MenuItem::new(agent_action_label(view.agent_stopped), true, None);
         let glow_item = MenuItem::new(glow_action_label(view.glow_off), true, None);
         let exit = MenuItem::new("Exit", true, None);
         let menu = Menu::new();
-        menu.append_items(&[&activity, &settings, &agent_item, &glow_item, &exit]).ok()?;
+        menu.append_items(&[&open, &activity, &settings, &agent_item, &glow_item, &exit]).ok()?;
         let icon = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip(tip(&view.tooltip)).with_icon(icon_for(view)?).build().ok()?;
         Some(Self {
             icon,
+            open_id: open.id().clone(),
             activity_id: activity.id().clone(),
             settings_id: settings.id().clone(),
             agent_id: agent_item.id().clone(),
@@ -84,7 +87,9 @@ impl Tray for Win32Tray {
     fn take_commands(&mut self) -> Vec<TrayCommand> {
         let mut commands = Vec::new();
         while let Ok(event) = MenuEvent::receiver().try_recv() {
-            if event.id == self.activity_id {
+            if event.id == self.open_id {
+                commands.push(TrayCommand::OpenHarness(None));
+            } else if event.id == self.activity_id {
                 commands.push(TrayCommand::Activity);
             } else if event.id == self.settings_id {
                 commands.push(TrayCommand::Settings);
@@ -98,7 +103,7 @@ impl Tray for Win32Tray {
         }
         while let Ok(event) = TrayIconEvent::receiver().try_recv() {
             if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
-                commands.push(TrayCommand::Activity);
+                commands.push(TrayCommand::OpenHarness(None));
             }
         }
         commands

@@ -119,9 +119,9 @@ async fn a01_a45_a07_setup_installs_tampering_is_caught_and_a_valid_install_surv
     let autostart = std::fs::read_to_string(env.root.join("config/autostart/harness-companion.desktop")).unwrap();
     assert!(autostart.contains("launcher"));
     assert!(autostart.contains(launcher.to_str().unwrap()));
-    // The way to start it again after Exit: it runs the launcher, shows in the menu, and its icon is a real file.
+    // The way to open Harness, and to start it again after Exit: it runs the launcher, shows in the menu, and its icon is a real file.
     let menu = std::fs::read_to_string(env.root.join("data/applications/harness-companion.desktop")).unwrap();
-    assert!(menu.contains(&format!("Exec=\"{}\" launcher\n", launcher.to_str().unwrap())), "{menu}");
+    assert!(menu.contains(&format!("Exec=\"{}\" launcher --open\n", launcher.to_str().unwrap())), "{menu}");
     assert!(!menu.contains("NoDisplay") && !menu.contains("Hidden") && !menu.contains("Autostart"), "{menu}");
     let icon = menu.lines().find_map(|line| line.strip_prefix("Icon=")).expect("an icon");
     assert_eq!(&std::fs::read(icon).unwrap()[..8], b"\x89PNG\r\n\x1a\n");
@@ -374,7 +374,7 @@ async fn a48_uninstall_works_offline_and_preserves_user_files() {
 }
 
 #[tokio::test]
-async fn a46_a_second_launch_opens_the_running_instances_settings() {
+async fn a46_a_second_launch_opens_harness_in_the_running_instance() {
     let env = Env::new();
     let paths = harness_companion::paths::Paths {
         install_root: env.install_root(),
@@ -389,13 +389,14 @@ async fn a46_a_second_launch_opens_the_running_instances_settings() {
     harness_companion::ipc::serve(&paths, std::sync::Arc::new(move |verb| seen.lock().unwrap().send(verb).unwrap())).unwrap();
     // This process's session is the instance's.
     let session = harness_companion::platform::session_id();
-    let output = env.command(Path::new(BIN)).arg("launcher").env("XDG_SESSION_ID", &session).output().unwrap();
-    assert!(output.status.success(), "{}", stderr(&output));
-    assert_eq!(verbs.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), harness_companion::ipc::Verb::ShowSettings);
-    // The app role sees the same instance and does not start a second one.
-    let output = env.command(Path::new(BIN)).arg("app").env("XDG_SESSION_ID", &session).output().unwrap();
-    assert!(output.status.success(), "{}", stderr(&output));
-    assert_eq!(verbs.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), harness_companion::ipc::Verb::ShowSettings);
+    let conversation = "0b9d6c1e-3f52-4a77-9f6b-5a5f0c2f8b11".to_string();
+    // The app role sees the same instance too, and does not start a second one.
+    for (args, shown) in [(vec!["launcher"], None), (vec!["launcher", "--open", &conversation], Some(conversation.clone())), (vec!["app"], None)] {
+        let output = env.command(Path::new(BIN)).args(&args).env("XDG_SESSION_ID", &session).env("XDG_ACTIVATION_TOKEN", "proof").output().unwrap();
+        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+        let opened = harness_companion::ipc::Verb::Open { conversation: shown, token: Some("proof".into()) };
+        assert_eq!(verbs.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), opened, "{args:?}");
+    }
     // Without a session in common, the instance says so and shows nothing here.
     let output = env.command(Path::new(BIN)).arg("launcher").env("XDG_SESSION_ID", "another-session").output().unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
