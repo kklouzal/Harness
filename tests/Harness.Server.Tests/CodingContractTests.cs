@@ -38,6 +38,8 @@ public sealed class CodingContractTests
     [InlineData(GitTools.InspectName, "{\"action\":\"show\",\"commit\":\"xyz1234\"}", "hexadecimal")]
     [InlineData(GitTools.InspectName, "{\"action\":\"history\",\"limit\":0}", "limit must be")]
     [InlineData(GitTools.InspectName, "{\"action\":\"diff\",\"max_bytes\":10}", "max_bytes must be")]
+    [InlineData(GitTools.InspectName, "{\"action\":\"show\",\"commit\":\"abcdef1\",\"max_output_tokens\":255}", "max_output_tokens must be a whole number from 256 to 32768, about 4 bytes each")]
+    [InlineData(GitTools.InspectName, "{\"action\":\"history\",\"max_output_tokens\":500}", "does not accept max_output_tokens")]
     [InlineData(GitTools.InspectName, "{\"action\":\"log\"}", "action must be one of")]
     [InlineData(GitTools.CheckpointName, "{\"action\":\"save\"}", "needs message")]
     [InlineData(GitTools.CheckpointName, "{\"action\":\"save\",\"message\":\"two\\nlines\"}", "one line")]
@@ -70,6 +72,11 @@ public sealed class CodingContractTests
         Assert.Null(restore!.CheckpointId);
         Assert.True(GitTools.TryParseArguments(GitTools.InspectName, "{\"action\":\"show\",\"commit\":\"ABCDEF1\"}", out var show, out _));
         Assert.Equal("abcdef1", show!.Commit);
+        // In tokens instead: more than the default when the call says so, and the smaller of both.
+        Assert.True(GitTools.TryParseArguments(GitTools.InspectName, "{\"action\":\"diff\",\"max_output_tokens\":10000}", out diff, out _));
+        Assert.Equal(40_000, diff!.MaxBytes);
+        Assert.True(GitTools.TryParseArguments(GitTools.InspectName, "{\"action\":\"diff\",\"max_output_tokens\":10000,\"max_bytes\":2000}", out diff, out _));
+        Assert.Equal(2_000, diff!.MaxBytes);
     }
 
     [Fact]

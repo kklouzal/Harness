@@ -111,11 +111,29 @@ public sealed class ExecOutputBoundaryTests : IDisposable
     [InlineData("""{"command":"true","max_output_bytes":1023}""", "from 1024 to 65536")]
     [InlineData("""{"command":"true","max_output_bytes":65537}""", "from 1024 to 65536")]
     [InlineData("""{"command":"true","max_output_bytes":"2048"}""", "from 1024 to 65536")]
-    [InlineData("""{"command":"true","background":true,"max_output_bytes":2048}""", "exec_status, whose tail_bytes bounds it")]
+    [InlineData("""{"command":"true","background":true,"max_output_bytes":2048}""", "'max_output_bytes' is for foreground commands. A background job's output is read with exec_status, whose tail_bytes or max_output_tokens bounds it")]
+    [InlineData("""{"command":"true","max_output_tokens":255}""", "'max_output_tokens' must be a whole number from 256 to 16384, about 4 bytes each")]
+    [InlineData("""{"command":"true","max_output_tokens":16385}""", "from 256 to 16384")]
+    [InlineData("""{"command":"true","max_output_tokens":512.5}""", "from 256 to 16384")]
+    [InlineData("""{"command":"true","max_output_tokens":512,"max_output_tokens":512}""", "duplicate property 'max_output_tokens'")]
+    [InlineData("""{"command":"true","background":true,"max_output_tokens":512}""", "'max_output_tokens' is for foreground commands")]
     public void AnOutputBoundThatCannotApplyIsRejected(string json, string expected)
     {
         Assert.False(ExecTool.TryParseArguments(json, out _, out _, out _, out _, out _, out _, out var error));
         Assert.Contains(expected, error, StringComparison.Ordinal);
+    }
+
+    // A token counts as four bytes; given both, the smaller limit holds, in either order.
+    [Theory]
+    [InlineData("""{"command":"true"}""", null)]
+    [InlineData("""{"command":"true","max_output_tokens":256}""", 1_024)]
+    [InlineData("""{"command":"true","max_output_tokens":16384}""", ExecTool.MaxOutputBytes)]
+    [InlineData("""{"command":"true","max_output_tokens":500,"max_output_bytes":4000}""", 2_000)]
+    [InlineData("""{"command":"true","max_output_bytes":1500,"max_output_tokens":500}""", 1_500)]
+    public void ALimitInTokensIsALimitInBytes(string json, int? expected)
+    {
+        Assert.True(ExecTool.TryParseArguments(json, out _, out _, out _, out _, out _, out var bytes, out var error), error);
+        Assert.Equal(expected, bytes);
     }
 
     [Fact]

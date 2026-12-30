@@ -68,7 +68,7 @@ Coding conversations receive the base catalogue plus three tools (a subagent chi
 
 | Tool | Actions | Notes |
 |---|---|---|
-| `git_inspect` | `status`, `diff`, `history`, `show` | `diff` compares the working tree (including untracked files) with the merge base (`against: base`, default), the last commit (`head`) or a checkpoint; by path; bounded patch (`max_bytes` 1–128 KiB, default 32 KiB) with a stat summary. Works in Plan mode. |
+| `git_inspect` | `status`, `diff`, `history`, `show` | `diff` compares the working tree (including untracked files) with the merge base (`against: base`, default), the last commit (`head`) or a checkpoint; by path; bounded patch (`max_bytes` 1–128 KiB, default 32 KiB, or [`max_output_tokens`](execution.md#output-limits)) with a stat summary. Works in Plan mode. |
 | `git_checkpoint` | `save`, `restore` | `restore` with `paths` restores those paths from `checkpoint_id` (or the last commit); without paths it rolls back every changed file, crossing branch commits as above. |
 | `git_sync` | `start`, `continue`, `abort` | Rebase (default) or merge of the base branch (the default branch; an isolated subagent's parent branch) into the branch; refused with uncommitted changes (save a milestone first); conflict state survives between calls; `continue` refuses while conflict markers remain, and a rebase commit the resolution leaves empty (its changes already in the base branch) is dropped, which the result says. Where a rebase stops, the server deletes the worktree's `CHERRY_PICK_HEAD`, which git writes and could not delete itself (`packed-refs` is read-only under the sandbox). `start` with `source: <handle>` squash-merges an isolated subagent's branch ([below](#isolated-subagent-branches)). |
 
