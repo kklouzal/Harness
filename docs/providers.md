@@ -177,11 +177,11 @@ without an output schema retain their existing path.
 
 When a shared HTTP model provider (llama.cpp, vLLM, TensorFold) stops answering, work that needs it pauses and resumes by itself when it is back, instead of failing ([`ProviderOutage.cs`](../src/Harness.Server/ProviderOutage.cs), [`RunProviderPauses.cs`](../src/Harness.Server/RunProviderPauses.cs)). Nothing is added to the model's context or the transcript, and nothing is spoken.
 
-**What counts as down.** One definition, `ProviderTransientRetry.Classify`: a connection failure, DNS failure or reset, a response that ended early, a timeout with no response, HTTP 5xx and HTTP 429, and a stream that disconnects after output. A TLS, HTTP-protocol or proxy failure, a stored [credential](#credentials) that cannot be used, a redirect Harness refuses, any other 4xx (400, 401/403, 404, 413, 422), protocol and schema errors, context too long, output limits and the provider's own stream error event are not outages and fail exactly as before. A stream that stalls after output until its inactivity timeout is not an outage either: a model that stalls mid-turn (TensorFold withholding reasoning after a `<tool_call>` opener, for example) would stall again, so that failure stays a failure. Nor is a background completion (compaction, memory or skill work) refused with a 5xx other than 503: its generation may already have been spent, so the job keeps its own retry policy ([curation](memory.md#curation-retry-and-recovery), for example). Pre-turn requests keep their status: exact counting, model metadata and template requests refused with 5xx or 429, or unreachable, count as down, except a llama.cpp count of a prompt with an image or video refused with HTTP 500, which is how that server reports media it cannot decode ([media](media.md#media_view)). Thinking-profile discovery that cannot reach the provider at all now reports it instead of caching an unknown profile, so a run resumed right after an outage never runs on a degraded profile and another prompt prefix.
+**What counts as down.** One definition, `ProviderTransientRetry.Classify`: a connection failure, DNS failure or reset, a response that ended early, a timeout with no response, HTTP 5xx and HTTP 429, and a stream that disconnects after output. HTTP 503 with a `Retry-After` is a server at its limit (TensorFold with a full request queue), and counts everywhere as HTTP 429 does. A TLS, HTTP-protocol or proxy failure, a stored [credential](#credentials) that cannot be used, a redirect Harness refuses, any other 4xx (400, 401/403, 404, 413, 422), protocol and schema errors, context too long, output limits and the provider's own stream error event are not outages and fail exactly as before. A stream that stalls after output until its inactivity timeout is not an outage either: a model that stalls mid-turn (TensorFold withholding reasoning after a `<tool_call>` opener, for example) would stall again, so that failure stays a failure. Nor is a background completion (compaction, memory or skill work) refused with a 5xx other than 503: its generation may already have been spent, so the job keeps its own retry policy ([curation](memory.md#curation-retry-and-recovery), for example). Pre-turn requests keep their status: exact counting, model metadata and template requests refused with 5xx or 429, or unreachable, count as down, except a llama.cpp count of a prompt with an image or video refused with HTTP 500, which is how that server reports media it cannot decode ([media](media.md#media_view)). Thinking-profile discovery that cannot reach the provider at all now reports it instead of caching an unknown profile, so a run resumed right after an outage never runs on a degraded profile and another prompt prefix.
 
 **Which work pauses.** Conversation runs and everything that runs as a run: subagents, wakes, scheduled (cron) runs and Cloak text and voice replies. A run pauses on its pre-turn provider calls (model metadata and thinking discovery, exact counting, completion admission) and on its generation call. For a failure before any output, the quick retries above come first; once they are spent, or the stream disconnected after output, the run pauses. Background model work defers instead of failing while its provider is down: skill learning, memory curation, Dreaming and Wiki consolidation (the background admission gate refuses dispatch to a provider that is down, with no 10-minute bound, and a job whose own call finds the provider down reports it and is deferred without spending an attempt or recording a hold), and memory indexing (a job waits for the outage's next attempt without spending one of its eight retries). A consolidation also embeds, but its embedding calls handle their own failures (that night's comparison falls back to wording), so a failure that ends a consolidation quantum is always the curator provider's. Compaction and skill guidance inside a run leave the previous context in place on failure, as before, and the run's own provider call then pauses the run. Manual compaction (a person waiting for its answer) fails as before. A background call's timeout is not an outage: background calls legitimately wait behind foreground work.
 
-**Rate limits.** HTTP 429 first makes Harness send less ([Rate limits](#rate-limits)); the run whose request was refused retries as above. While the server answers others, a refused run only waits for its turn again, and no outage opens. After 10 refusals in a row that request is taken to be refused for itself (one larger than the account's limit, for example), and its refusals count as failures like any other. A server that refuses everything, or asks for more than 60 s, is down for as long as it asked.
+**Rate limits.** HTTP 429 (or 503 with a `Retry-After`) first makes Harness send less ([Rate limits](#rate-limits)); the run whose request was refused retries as above. While the server answers others, a refused run only waits for its turn again, and no outage opens. After 10 refusals in a row that request is taken to be refused for itself (one larger than the account's limit, for example), and its refusals count as failures like any other. A server that refuses everything, or asks for more than 60 s, is down for as long as it asked.
 
 **Not paused.** Native Codex and Claude Code run their own tool loops in the owner's Pod: tools run inline during a native turn, so repeating the turn could repeat a tool, and most of their failures (process exit, sign-in) do not say whether the vendor is down. Their failures end the turn, a usage or rate limit in the vendor's own words; such a limit also holds back the account's queued subagents ([Rate limits](#rate-limits)). Speech-to-text, text-to-speech and image or audio generation are not paused: they are called by a person or tool waiting for an answer now, with their own failure messages, and a late transcription or clip is not wanted; they are unchanged. Their health checks (AUTOMATIC1111, Stable Audio, and the speech types' [`GET /v1/models`](media.md#speech)) only feed the status shown in Settings: an outage is opened by a failed conversation, background or embedding call, never by a status read, so no outage exists for these providers and nothing probes them on a schedule.
 
@@ -474,6 +474,11 @@ one-slot server, one long coding task would keep every other conversation waitin
   agent's own turns, scheduled runs) waiting behind a whole team: up to
   `RunWorker:ConcurrencyPerProvider` of those (or Requests at once, when that is smaller) start
   whatever subagents hold. So a server can get that many runs more than its number.
+- llama.cpp serves the requests that wait for a slot in the order they came. So a subagent's
+  request waits in Harness while the runs' requests fill the slots (with exactly two slots, while
+  another subagent uses [theirs](#prompt-caching-and-accounting)), and a person's request is the
+  next one served. Waiting there does not use up the request timeout. Background jobs start by the
+  same rule, and their requests fill slots too ([Background admission](#background-admission)).
 - While TensorFold holds a request for memory, its lanes do not count: runs start as on a provider
   that does not report a number.
 - `RunWorker:MaxConcurrency` (default 64) bounds the whole installation. Its last places (an eighth,
@@ -491,14 +496,16 @@ were queued, except where the first rule above lets a later one start.
 
 ### Rate limits
 
-A server that refuses a request for its rate (HTTP 429; for Codex and Claude Code a usage limit, a
-rate limit or an overloaded service) gets an allowance, for every run and provider entry on it:
+A server that refuses a request for its rate (HTTP 429, or 503 with a `Retry-After`; for Codex and
+Claude Code a usage limit, a rate limit or an overloaded service) gets an allowance, for every run
+and provider entry on it:
 
 - Refused once, it gets half the requests it had in progress, and never more than it let through.
   The refusals of one burst count as one.
 - Nothing is sent before its `Retry-After` has passed (without one: 2 s, doubled for each further
   refusal in a row, at most 30 s). Codex and Claude Code: until the limit resets where they say
-  when, else 1 minute, doubled up to 15.
+  when (Codex in its last notice of the account's used-up window), but at most an hour before one
+  request asks again; else 1 minute, doubled up to 15.
 - Each request that succeeds after that adds one, up to what the server let through; past that
   number only a minute after the refusal, so its limit is not tried again and again. Once the
   allowance reaches the server's number, or after 10 minutes without a request, it is gone.
@@ -533,8 +540,11 @@ or a request held for memory (so a server with every lane running is busy too). 
 not separate foreground from background requests, so every request counts, including Harness's
 own background work and other clients'. A provider of any type counts as busy while its runs take
 turns within a [rate limit](#rate-limits), or have as many requests in progress as its Requests at
-once states. A server without statistics, an unusable reading, or a reading without load fields
-admits the work.
+once states. A llama.cpp server counts as busy while a subagent's request would wait for a slot
+([Runs at once](#runs-at-once)), or one does; a background job's own request holds its slot against
+subagents and other jobs until it is answered. Only what is listed above is checked: the further
+requests of one stage, batch or quantum go when it makes them. A server without statistics, an
+unusable reading, or a reading without load fields or slots admits the work.
 
 A busy reading defers the job without consuming an attempt or recording an error: skill
 learning and memory curation return the job or batch to pending for 30 seconds, and a maintenance

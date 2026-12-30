@@ -16,7 +16,33 @@ internal sealed partial class NodeRunSession : DesktopTurns.IHolder
     {
         private readonly CancellationTokenSource _stop = new();
         private Task? _keepalive;
+        // What the last frames showed, as many as the device keeps.
+        private const int FramesKept = 64;
+        private readonly List<(CompanionCaptureParams Asked, CompanionCaptureResult Frame)> _shown = [];
         internal string SessionId { get; } = sessionId;
+
+        internal void Shown(CompanionCaptureParams asked, CompanionCaptureResult frame)
+        {
+            lock (_shown)
+            {
+                if (_shown.Count == FramesKept) _shown.RemoveAt(0);
+                _shown.Add((asked, frame));
+            }
+        }
+
+        /// <summary>The display a frame showed; with no frame named, the one seen last.</summary>
+        internal string? DisplayOf(string? frameId)
+        {
+            lock (_shown) return _shown.FindLast(seen => frameId is null || seen.Frame.FrameId == frameId).Frame?.DisplayId;
+        }
+
+        /// <summary>The size a whole display was last shown in; null names the primary one.</summary>
+        internal (int Width, int Height)? SizeOf(string? display)
+        {
+            lock (_shown)
+                return _shown.FindLast(seen => seen.Asked.CropWidth is null && (seen.Asked.DisplayId == display || seen.Frame.DisplayId == display)).Frame
+                    is { } frame ? (frame.Width, frame.Height) : null;
+        }
 
         internal void StartKeepalive(ICompanionDeviceRouter router, Guid deviceId, Guid runId, TimeSpan interval, TimeProvider time) =>
             _keepalive = Task.Run(async () =>
@@ -155,10 +181,35 @@ internal sealed partial class NodeRunSession : DesktopTurns.IHolder
     private static bool LostOwnership(CompanionCallOutcome outcome) =>
         outcome.Error?.Code is CompanionProtocol.Errors.DesktopSessionInvalid;
 
-    // Fits what the selected model can take: its byte limit, and the per-side limit media_view enforces.
-    private CompanionCaptureParams CaptureBounds(string sessionId, string? display, CropArguments? crop, NodeToolRequest request) =>
-        new(sessionId, display, crop?.X, crop?.Y, crop?.Width, crop?.Height, ImageMaxSide, ImageMaxSide,
-            request.Limits.ImageBytes);
+    // Fits what the selected model can take: its byte limit, the per-side limit media_view enforces, and the size its provider
+    // passes on unchanged, since the model gives places in the picture it sees.
+    private static CompanionCaptureParams CaptureBounds(DeviceDesktop desktop, string? display, CropArguments? crop, NodeToolRequest request)
+    {
+        var bounds = (Width: ImageMaxSide, Height: ImageMaxSide);
+        if (PixelLimits(request) is { } pixels)
+            bounds = (crop is { Width: > 0, Height: > 0 } ? (crop.Width, crop.Height) : crop is null ? desktop.SizeOf(display) : null) is { } shape
+                ? pixels.Largest(shape.Width, shape.Height) : (pixels.Side, pixels.Side);
+        return new(desktop.SessionId, display, crop?.X, crop?.Y, crop?.Width, crop?.Height, bounds.Width, bounds.Height, request.Limits.ImageBytes);
+    }
+
+    private static ImagePixelLimits? PixelLimits(NodeToolRequest request) => request.SupportsImages ? request.Limits.ImagePixels : null;
+
+    // The first look at a screen is taken without knowing its shape. When the provider would shrink that frame, it is taken
+    // once more at the size that fits; the next ones fit at once.
+    private async Task<CompanionCaptureResult> FittedAsync(NodeTarget target, DeviceDesktop desktop, CompanionCaptureParams asked,
+        CompanionCaptureResult frame, NodeToolRequest request, CancellationToken cancellationToken)
+    {
+        desktop.Shown(asked, frame);
+        if (PixelLimits(request) is not { } pixels || pixels.Fits(frame.Width, frame.Height)) return frame;
+        var (width, height) = pixels.Largest(frame.Width, frame.Height);
+        var again = await CallAsync(target, CompanionProtocol.Methods.DesktopCapture, asked with { MaxWidth = width, MaxHeight = height },
+            Guid.Empty, TimeSpan.FromSeconds(30), cancellationToken);
+        if (!again.IsOk) return frame;
+        var fitted = again.ResultAs<CompanionCaptureResult>() ?? throw new ProviderProtocolException("The device returned no capture.");
+        desktop.Shown(asked, fitted);
+        await DeleteArtifactAsync(target, frame.ArtifactId);
+        return fitted;
+    }
 
     private async Task<NodeToolOutcome> DesktopViewAsync(NodeTarget target, NodeToolRequest request, NodeBook book, CancellationToken cancellationToken)
     {
@@ -168,8 +219,8 @@ internal sealed partial class NodeRunSession : DesktopTurns.IHolder
         {
             var (desktop, failure) = await DesktopAsync(target, request.ExecutionId, cancellationToken);
             if (failure is not null) return NodeToolOutcome.Failed(ToReceipt(target, failure, book, NodeTools.DesktopViewName));
-            var captured = await CallAsync(target, CompanionProtocol.Methods.DesktopCapture,
-                CaptureBounds(desktop!.SessionId, arguments!.Display, arguments.Crop, request), Guid.Empty, TimeSpan.FromSeconds(30), cancellationToken);
+            var asked = CaptureBounds(desktop!, arguments!.Display, arguments.Crop, request);
+            var captured = await CallAsync(target, CompanionProtocol.Methods.DesktopCapture, asked, Guid.Empty, TimeSpan.FromSeconds(30), cancellationToken);
             if (!captured.IsOk)
             {
                 if (attempt == 0 && LostOwnership(captured)) { await ForgetDesktopAsync(target.DeviceId!.Value); continue; }
@@ -177,6 +228,7 @@ internal sealed partial class NodeRunSession : DesktopTurns.IHolder
             }
             var frame = captured.ResultAs<CompanionCaptureResult>() ?? throw new ProviderProtocolException("The device returned no capture.");
             _lookAgain.TryRemove(target.DeviceId!.Value, out _);
+            frame = await FittedAsync(target, desktop!, asked, frame, request, cancellationToken);
             return await FrameOutcomeAsync(target, frame, request, new JsonObject { ["status"] = "visual_input" }, book, true, cancellationToken);
         }
     }
@@ -279,7 +331,8 @@ internal sealed partial class NodeRunSession : DesktopTurns.IHolder
                 $"This batch has {textBytes} bytes of text, over the {CompanionProtocol.DesktopTextBytes}-byte limit of one desktop_act call. Nothing was done. Send larger text across several calls, in order, or by file.", Available(book)));
         var (desktop, failure) = await DesktopAsync(target, request.ExecutionId, cancellationToken);
         if (failure is not null) return NodeToolOutcome.Failed(ToReceipt(target, failure, book, NodeTools.DesktopActName));
-        var capture = arguments.CaptureAfter == true ? CaptureBounds(desktop!.SessionId, null, null, request) : null;
+        // The display that was acted on: the one of the frame the call names, else of the last one seen.
+        var capture = arguments.CaptureAfter == true ? CaptureBounds(desktop!, desktop!.DisplayOf(arguments.FrameId), null, request) : null;
         var performed = await CallAsync(target, CompanionProtocol.Methods.DesktopPerform,
             new CompanionPerformParams(desktop!.SessionId, arguments.FrameId, actions, capture), request.ExecutionId, BatchTimeout(actions, textBytes), cancellationToken);
         if (!performed.IsOk)
@@ -302,7 +355,7 @@ internal sealed partial class NodeRunSession : DesktopTurns.IHolder
             ["reminder"] = "Input was submitted; that does not prove the application did what you intended."
         };
         if (result.Capture is { } frame)
-            return await FrameOutcomeAsync(target, frame, request, receipt, book, true, cancellationToken);
+            return await FrameOutcomeAsync(target, await FittedAsync(target, desktop, capture!, frame, request, cancellationToken), request, receipt, book, true, cancellationToken);
         receipt["node"] = target.Label;
         return NodeToolOutcome.Succeeded(ModelInputJson.WithoutNullProperties(receipt));
     }

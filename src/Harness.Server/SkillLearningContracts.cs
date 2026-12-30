@@ -298,7 +298,8 @@ internal static class SkillLearningContract
                 { SchemaPath = "$.unresolved" };
             return parsed;
         });
-        if (root.GetProperty("capacityExceeded").GetBoolean())
+        // More routines than fit is no reason to lose those that did; the flag without any is a refusal.
+        if (root.GetProperty("capacityExceeded").GetBoolean() && result.Item1.Length == 0)
             throw new SkillLearningResponseException(SkillLearningFailure.CapacityExceeded, "Skill discovery capacity was insufficient; frozen work was preserved.", reason: "capacity_exceeded") { SchemaPath = "$.capacityExceeded" };
         return result;
     }
@@ -383,7 +384,8 @@ internal static class SkillLearningContract
             // A method the user stated rests on their description: no tool result has to show its outcome.
             if ((!requested || RequestedReviewChecks.Contains(name, StringComparer.Ordinal)) && !(stated && name == "outcomeSupported"))
                 approved &= check.GetProperty("passed").GetBoolean();
-            At(path + ".reason", () => Text(check.GetProperty("reason"), MaxReviewReasonCharacters, false, violations, path + ".reason"));
+            // The reason only makes the model think before its verdict; nobody reads it, so its length never costs the verdict.
+            At(path + ".reason", () => Text(check.GetProperty("reason"), int.MaxValue, empty: true));
         }
         var refs = Collect(violations, references, () =>
         {
@@ -391,12 +393,14 @@ internal static class SkillLearningContract
             foreach (var issue in issues.EnumerateArray())
             {
                 var path = $"$.issues[{index}]";
-                At(path, () => Text(issue, MaxReviewIssueCharacters, false, violations, path));
+                // An issue counts, its text is not kept: only a blank one is unclear.
+                At(path, () => Text(issue, int.MaxValue, false, violations, path));
                 index++;
             }
-            return Refs(root.GetProperty("evidenceRefs"), references, approved, "$.evidenceRefs", violations, corrections);
+            // Only an approval rests on its evidence: a refusal's citations are not read, so they cost no correction.
+            return approved ? Refs(root.GetProperty("evidenceRefs"), references, true, "$.evidenceRefs", violations, corrections) : [];
         });
-        return (approved, approved ? refs : []);
+        return (approved, refs);
     }
 }
 

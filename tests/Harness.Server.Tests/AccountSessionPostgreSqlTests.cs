@@ -21,7 +21,8 @@ public sealed partial class AccountSessionPostgreSqlTests
 {
     private const string Password = "correct horse battery staple";
 
-    internal sealed class RealSessionFactory(string connectionString, Action<IServiceCollection>? configureServices = null) : WebApplicationFactory<Program>
+    internal sealed class RealSessionFactory(string connectionString, Action<IServiceCollection>? configureServices = null,
+        string publicOrigin = "https://harness.example.test") : WebApplicationFactory<Program>
     {
         internal TestTime Time { get; } = new();
 
@@ -31,8 +32,8 @@ public sealed partial class AccountSessionPostgreSqlTests
             {
                 ["ConnectionStrings:Postgres"] = connectionString,
                 [ApiProxyKeyGate.ConfigurationKey] = HarnessWebApplicationFactory.ProxyKey,
-                [AccountAuthentication.PublicOriginSetting] = "https://harness.example.test",
-                ["ApiAccess:AllowedHosts"] = "harness.example.test",
+                [AccountAuthentication.PublicOriginSetting] = publicOrigin,
+                ["ApiAccess:AllowedHosts"] = new Uri(publicOrigin).Host,
                 // Only a location: these tests' disabled accounts have no files to reach it for.
                 ["Workspaces:RootPath"] = Path.Combine(Path.GetTempPath(), "harness-account-session-tests")
             }));
@@ -418,6 +419,40 @@ public sealed partial class AccountSessionPostgreSqlTests
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
             var cookie = Assert.Single(response.Headers.GetValues("Set-Cookie"), value => value.StartsWith(AccountAuthentication.AntiforgeryCookieName, StringComparison.Ordinal));
             Assert.Contains("secure", cookie, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Compose's default origin is http://localhost, and every session route answered it with a 500: nobody could sign in there.
+        [PostgreSqlFact]
+        public async Task ALoopbackOriginWithoutTlsSignsIn()
+        {
+            const string origin = "http://localhost:8080";
+            await using var fixture = await StartAsync();
+            var (_, username) = await fixture.AccountAsync();
+            await using var factory = new RealSessionFactory(fixture.ConnectionString, publicOrigin: origin);
+            using var client = factory.CreateClient(new WebApplicationFactoryClientOptions { BaseAddress = new Uri(origin), HandleCookies = false, AllowAutoRedirect = false });
+            client.DefaultRequestHeaders.Add(ApiProxyKeyGate.HeaderName, HarnessWebApplicationFactory.ProxyKey);
+            client.DefaultRequestHeaders.Add(OwnerOriginGate.ForwardedProtoHeader, "http");
+            var cookies = new Dictionary<string, string>();
+            async Task<JsonElement> Send(HttpMethod method, string path, string? token = null, object? body = null)
+            {
+                using var request = new HttpRequestMessage(method, path);
+                if (body is not null) request.Content = JsonContent.Create(body);
+                if (token is not null) request.Headers.Add(AccountAuthentication.AntiforgeryHeaderName, token);
+                // A browser returns secure cookies to its own computer without TLS; the test client's cookie jar would not.
+                if (cookies.Count > 0) request.Headers.Add("Cookie", string.Join("; ", cookies.Select(cookie => $"{cookie.Key}={cookie.Value}")));
+                using var response = await client.SendAsync(request);
+                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+                foreach (var set in response.Headers.TryGetValues("Set-Cookie", out var values) ? values : [])
+                {
+                    Assert.Contains("secure", set, StringComparison.OrdinalIgnoreCase);
+                    var pair = set.Split(';')[0].Split('=', 2);
+                    cookies[pair[0]] = pair[1];
+                }
+                return await response.Content.ReadFromJsonAsync<JsonElement>();
+            }
+            var state = await Send(HttpMethod.Get, "/api/auth/state");
+            await Send(HttpMethod.Post, "/api/auth/login", state.GetProperty("antiforgeryToken").GetString(), new { username, password = Password });
+            Assert.Equal(JsonValueKind.String, (await Send(HttpMethod.Get, "/api/auth/state")).GetProperty("sessionContext").ValueKind);
         }
 
         [PostgreSqlFact]

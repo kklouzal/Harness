@@ -30,7 +30,11 @@ public sealed class DreamSkillStageTests
         Assert.Equal([Assistant.Id], signals[1].EvidenceMessageIds);
         Assert.Empty(DreamSkillStage.Parse(Answer(), Supplied));
         // The note's bound is in Unicode characters, not UTF-16 units.
-        Assert.Single(DreamSkillStage.Parse(Answer(Signal("correction", string.Concat(Enumerable.Repeat("😀", DreamSkillStage.MaxNoteRunes)), "m1")), Supplied));
+        var full = string.Concat(Enumerable.Repeat("😀", DreamSkillStage.MaxNoteRunes));
+        Assert.Equal(full, Assert.Single(DreamSkillStage.Parse(Answer(Signal("correction", full, "m1")), Supplied)).Note);
+        // A note only points the skill learner to its window: a long one is cut and lines are joined, and no signal is lost for it.
+        signals = DreamSkillStage.Parse(Answer(Signal("correction", full + "x", "m1"), Signal("error_fix", "Two\nlines.", "m2")), Supplied);
+        Assert.Equal([full[..^2] + "…", "Two lines."], signals.Select(signal => signal.Note));
     }
 
     // explicit_request, procedure_taught and correction rest on what the user said: their evidence must include the
@@ -70,8 +74,7 @@ public sealed class DreamSkillStageTests
             Answer(tooMany),
             Answer(Signal("skill", "A method.", "m2")),
             Answer(Signal("error_fix", "", "m2")),
-            Answer(Signal("error_fix", "Two\nlines.", "m2")),
-            Answer(Signal("error_fix", new string('x', DreamSkillStage.MaxNoteRunes + 1), "m2")),
+            Answer(Signal("error_fix", " \n", "m2")),
             Answer(Signal("error_fix", "A method.")),
             Answer(Signal("error_fix", "A method.", tooMuchEvidence)),
             // Only supplied handles: never a raw id, a handle beyond the chunk or an id mentioned inside content.

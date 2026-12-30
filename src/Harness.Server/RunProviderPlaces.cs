@@ -151,15 +151,53 @@ internal sealed class RunProviderPlaces : IProviderOutageListener
                 && (BlockedLocked(server) > TimeSpan.Zero || _clock.GetUtcNow() < server.BackgroundUntil);
     }
 
-    /// <summary>Why background work leaves the server to its runs for now: they take turns within its rate limit, or use all of its Requests at once.</summary>
-    internal string? BackgroundBusyReason(ProviderConfig provider)
+    /// <summary>
+    /// Why background work leaves the server to its runs for now: they take turns within its rate limit, use all of its
+    /// Requests at once, or leave no llama.cpp slot free that a subagent's request could take.
+    /// </summary>
+    internal async Task<string?> BackgroundBusyReasonAsync(ProviderConfig provider, CancellationToken cancellationToken)
     {
+        var slots = provider.Type == ProviderTypes.LlamaCpp ? await SlotsAsync(provider, cancellationToken) : null;
         lock (_gate)
         {
             if (!_servers.TryGetValue(ServerKey(provider), out var server)) return null;
             ExpireLimitLocked(server);
             return server.Allowance is { } allowance ? $"a rate limit of {allowance} requests at once"
-                : server.Stated is { } stated && server.Calls >= stated ? $"{server.Calls} of its {stated} requests at once in use" : null;
+                : server.Stated is { } stated && server.Calls >= stated ? $"{server.Calls} of its {stated} requests at once in use"
+                : slots is { } count && (server.WaitingSubagents.Count > 0 || SlotsFullLocked(server, count)) ? $"none of its {count} slots free" : null;
+        }
+    }
+
+    /// <summary>
+    /// Counts a background job's request to a llama.cpp server until it is disposed, so subagents and other jobs do not queue
+    /// there behind it; null for any other server.
+    /// </summary>
+    internal IDisposable? BeginBackground(ProviderConfig provider)
+    {
+        if (provider.Type != ProviderTypes.LlamaCpp) return null;
+        var key = ServerKey(provider);
+        lock (_gate)
+        {
+            if (!_servers.TryGetValue(key, out var server)) _servers.Add(key, server = new());
+            server.BackgroundCalls++;
+            return new BackgroundCall(this, key, server);
+        }
+    }
+
+    private sealed class BackgroundCall(RunProviderPlaces places, string key, Server server) : IDisposable
+    {
+        private bool _ended;
+
+        public void Dispose()
+        {
+            lock (places._gate)
+            {
+                if (_ended) return;
+                _ended = true;
+                server.BackgroundCalls--;
+                SignalLocked(server);
+                places.ForgetLocked(key, server);
+            }
         }
     }
 
@@ -201,7 +239,7 @@ internal sealed class RunProviderPlaces : IProviderOutageListener
     private void ForgetLocked(string key, Server server)
     {
         ExpireLimitLocked(server);
-        if (server.Running == 0 && server.Reading is null && server.Allowance is null && BlockedLocked(server) == TimeSpan.Zero
+        if (server.Running == 0 && server.BackgroundCalls == 0 && server.Reading is null && server.Allowance is null && BlockedLocked(server) == TimeSpan.Zero
             && _clock.GetUtcNow() - server.BackgroundUntil > ProviderOutageSchedule.RecoveryGrace) _servers.Remove(key);
     }
 
@@ -279,6 +317,28 @@ internal sealed class RunProviderPlaces : IProviderOutageListener
                 Math.Max(reported.Requests ?? 0, PerProvider));
         if (changed) _wakeSignal.Signal();
     }
+
+    // The slots of a llama.cpp server, which each of its requests asks for anyway; null when it does not say.
+    private async Task<int?> SlotsAsync(ProviderConfig provider, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var deadline = new CancellationTokenSource(ReadingTimeout, _clock);
+            using var reading = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
+            return await _llamaCppSlots.GetTotalSlotsAsync(provider, reading.Token);
+        }
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            if (_logger.IsEnabled(LogLevel.Debug))
+                _logger.LogDebug(exception, "Provider {Provider} did not report how many requests it serves at once", provider.Name);
+            return null;
+        }
+    }
+
+    // Whether another request of a subagent or a background job would wait at llama.cpp, which serves in the order of arrival,
+    // so before a person's. Of two slots, those have one to themselves (LlamaCppRequestSlotResolver).
+    private static bool SlotsFullLocked(Server server, int slots) => slots == 2
+        ? server.SubagentCalls + server.BackgroundCalls > 0 : server.Calls + server.BackgroundCalls >= slots;
 
     private TimeSpan BlockedLocked(Server server)
     {
@@ -362,6 +422,8 @@ internal sealed class RunProviderPlaces : IProviderOutageListener
         // The requests of its runs in progress, and those that wait for their turn while the server is rate limited.
         internal int Calls;
         internal int SubagentCalls;
+        // The requests of background jobs in progress, for llama.cpp only: they are no run's, and no rate limit counts them.
+        internal int BackgroundCalls;
         internal readonly LinkedList<Place> WaitingOthers = new();
         internal readonly LinkedList<Place> WaitingSubagents = new();
         internal TaskCompletionSource? Changed;
@@ -403,7 +465,8 @@ internal sealed class RunProviderPlaces : IProviderOutageListener
         /// <summary>
         /// Waits for this run's turn to send its provider a request: at once, unless the server limits its rate. Then it waits
         /// out the server's Retry-After and for one of the allowed places; runs that are not a subagent's go first, and up to
-        /// <see cref="PerProvider"/> of their requests do not wait for subagents'. A provider that is down, or that asked for
+        /// <see cref="PerProvider"/> of their requests do not wait for subagents'. A subagent's request also waits for a free
+        /// llama.cpp slot, because that server serves in the order of arrival. A provider that is down, or that asked for
         /// a longer wait than a run stays active for, throws <see cref="ProviderHeldException"/> before anything is sent.
         /// A native provider's turn is not held back: a person sees what the provider answers.
         /// </summary>
@@ -412,6 +475,7 @@ internal sealed class RunProviderPlaces : IProviderOutageListener
             var native = ProviderScope.IsNative(_provider.Type);
             var waiting = _subagent ? _server.WaitingSubagents : _server.WaitingOthers;
             LinkedListNode<Place>? turn = null;
+            var slots = _subagent && _provider.Type == ProviderTypes.LlamaCpp ? await _places.SlotsAsync(_provider, cancellationToken) : null;
             try
             {
                 while (true)
@@ -423,7 +487,7 @@ internal sealed class RunProviderPlaces : IProviderOutageListener
                         if (_places._outages?.Get(_provider.Id) is { } outage) throw new ProviderHeldException(outage);
                         blocked = native ? TimeSpan.Zero : _places.BlockedLocked(_server);
                         if (blocked > ProviderTransientRetry.MaxRetryAfter && _places._outages is not null) throw new ProviderHeldException(blocked);
-                        if (native || blocked == TimeSpan.Zero && MayCallLocked(turn))
+                        if (native || blocked == TimeSpan.Zero && MayCallLocked(turn, slots))
                         {
                             _server.Calls++;
                             if (_subagent) _server.SubagentCalls++;
@@ -450,8 +514,9 @@ internal sealed class RunProviderPlaces : IProviderOutageListener
             }
         }
 
-        private bool MayCallLocked(LinkedListNode<Place>? turn)
+        private bool MayCallLocked(LinkedListNode<Place>? turn, int? slots)
         {
+            if (slots is { } count && SlotsFullLocked(_server, count)) return false;
             if (_subagent && _server.WaitingOthers.Count > 0
                 || (_subagent ? _server.WaitingSubagents : _server.WaitingOthers).First is { } first && first != turn) return false;
             return _server.Allowance is not { } allowance || _server.Calls < allowance

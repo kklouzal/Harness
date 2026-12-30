@@ -1121,12 +1121,16 @@ public sealed class OpenAiCompatibleContextServiceTests
         Assert.Contains("exact prompt counting timed out", exception.Message);
     }
 
-    [Fact]
-    public async Task RequiredMetadataReportsHttpStatusWithoutProviderBody()
+    [Theory]
+    [InlineData(null)]
+    [InlineData(9)]
+    public async Task RequiredMetadataReportsHttpStatusWithoutProviderBody(int? retryAfter)
     {
-        var service = CreateService(new RecordingHandler(_ => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+        var service = CreateService(new RecordingHandler(_ =>
         {
-            Content = new StringContent("sensitive provider diagnostic")
+            var refusal = new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = new StringContent("sensitive provider diagnostic") };
+            if (retryAfter is { } seconds) refusal.Headers.RetryAfter = new(TimeSpan.FromSeconds(seconds));
+            return refusal;
         }));
         var exception = await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() =>
             service.GetVllmOrchestrationMetadataAsync(Provider(), CancellationToken.None));
@@ -1135,8 +1139,10 @@ public sealed class OpenAiCompatibleContextServiceTests
         // The status survives the metadata-discovery wrapper, so the run pauses for the outage (or retries) instead of
         // failing: found live, when a LiteLLM route's /v1/models answered 502 for minutes while chat still worked.
         Assert.Equal(HttpStatusCode.ServiceUnavailable, exception.StatusCode);
-        Assert.Equal(ProviderTransientRetry.FailureKind.ServerError,
-            ProviderTransientRetry.Classify(exception, providerDeadlineExpired: false)!.Kind);
+        // So does the wait the provider asked for: then it is full, not down.
+        Assert.Equal(retryAfter is { } wait ? new(ProviderTransientRetry.FailureKind.RateLimited, 503, TimeSpan.FromSeconds(wait))
+            : new(ProviderTransientRetry.FailureKind.ServerError, 503, null),
+            ProviderTransientRetry.Classify(exception, providerDeadlineExpired: false));
     }
 
     private static ProviderConfig Provider(string model = "selected") => new(

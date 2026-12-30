@@ -44,6 +44,15 @@ public sealed class SkillLearningTests
         Assert.DoesNotContain("secret-value", failure.Diagnostic("discovery"));
     }
 
+    // The instruction asks for the flag when more routines exist than fit, so the routines that came with it are kept.
+    [Fact]
+    public void RoutinesThatFitAreKeptWhenMoreExist()
+    {
+        var routine = new { operation = "Inspect archive", avoidedDiscovery = "Probe", evidenceRefs = new[] { Source.ToString("D") }, unknowns = "", kind = "technique" };
+        var json = DiscoveryJson(Enumerable.Repeat<object>(routine, 4).ToArray(), []).Replace("\"capacityExceeded\":false", "\"capacityExceeded\":true");
+        Assert.Equal(4, SkillLearningContract.Discovery(json, References).Routines.Length);
+    }
+
     [Theory]
     [InlineData("{\"secret-field\":\"secret-value\"}", "unknown_field", "$")]
     [InlineData("{\"routines\":[{\"operation\":false,\"avoidedDiscovery\":\"x\",\"evidenceRefs\":[],\"unknowns\":\"\",\"kind\":\"technique\"}],\"unresolved\":[],\"capacityExceeded\":false,\"readRequests\":[]}", "invalid_string", "$.routines[0].operation")]
@@ -264,7 +273,7 @@ public sealed class SkillLearningTests
     }
 
     [Fact]
-    public void ReviewIssuesRequireBoundedNonemptyStrings()
+    public void ReviewIssuesRequireAFewNonemptyStringsOfAnyLength()
     {
         string Response(object issues) => JsonSerializer.Serialize(new
         {
@@ -274,11 +283,14 @@ public sealed class SkillLearningTests
             readRequests = Array.Empty<SkillLearningRead>()
         });
         foreach (var invalid in new object[] { "", new[] { "" }, new[] { " " }, new string?[] { null },
-            Enumerable.Repeat("Defect", SkillLearningContract.MaxReviewIssues + 1).ToArray(),
-            new[] { new string('x', SkillLearningContract.MaxReviewIssueCharacters + 1) } })
+            Enumerable.Repeat("Defect", SkillLearningContract.MaxReviewIssues + 1).ToArray() })
             Assert.Throws<SkillLearningResponseException>(() => SkillLearningContract.Review(Response(invalid), References));
-        var maximum = Enumerable.Repeat(new string('x', SkillLearningContract.MaxReviewIssueCharacters), SkillLearningContract.MaxReviewIssues).ToArray();
-        Assert.False(SkillLearningContract.Review(Response(maximum), References).Approved);
+        // An issue decides by being there; its text is not kept, so a long one is not worth another call.
+        var lengthy = Enumerable.Repeat(new string('x', 2 * SkillLearningContract.MaxReviewIssueCharacters), SkillLearningContract.MaxReviewIssues).ToArray();
+        Assert.False(SkillLearningContract.Review(Response(lengthy), References).Approved);
+        // Nothing reads a refusal's citations, so an unknown one is not worth another call either.
+        Assert.False(SkillLearningContract.Review(Response(new[] { "Defect" }).Replace(Source.ToString("D"), "no such handle"), References).Approved);
+        Assert.Throws<SkillLearningResponseException>(() => SkillLearningContract.Review(Response(Array.Empty<string>()).Replace(Source.ToString("D"), "no such handle"), References));
     }
 
     [Fact]
@@ -460,17 +472,17 @@ public sealed class SkillLearningTests
     }
 
     [Fact]
-    public void ReviewIssueBoundsAreReportedTogether()
+    public void EveryBlankReviewIssueIsReportedTogether()
     {
         var json = JsonSerializer.Serialize(new
         {
             checks = SkillContractTests.ReviewChecks(sourceFidelity: false, outcomeSupported: true, privacySafe: true, boundedApplicability: true),
             evidenceRefs = Array.Empty<string>(),
-            issues = new[] { new string('x', 501), "Fine", " " },
+            issues = new[] { "", new string('x', 501), " " },
             readRequests = Array.Empty<SkillLearningRead>()
         });
         var failure = Assert.Throws<SkillLearningResponseException>(() => SkillLearningContract.Review(json, References));
-        Assert.Equal(new SkillLearningViolation[] { new("$.issues[0]", "string_too_long", 501, 500, 333), new("$.issues[2]", "blank_string") }, failure.Violations);
+        Assert.Equal(new SkillLearningViolation[] { new("$.issues[0]", "blank_string"), new("$.issues[2]", "blank_string") }, failure.Violations);
     }
 
     [Fact]
@@ -564,7 +576,6 @@ public sealed class SkillLearningTests
         var covered = SkillLearningWorker.ParseCandidate(Distilled(Array.Empty<object>(), new[] { id.ToString("D") }), References, related: related);
         Assert.Equal(id, covered.CoveredBy);
         Assert.Null(covered.Candidate);
-        Assert.Equal([Source.ToString("D")], covered.Refs);
         var unrelated = Assert.Throws<SkillLearningResponseException>(() => SkillLearningWorker.ParseCandidate(Distilled(Array.Empty<object>(), new[] { Guid.NewGuid().ToString("D") }), References, related: related));
         Assert.Equal("invalid_response:candidate_mismatch; stage=distill; path=$.coveredBy[0]; reason=covered_not_related", unrelated.Diagnostic("distill"));
         Assert.Contains(id.ToString("D"), unrelated.Message);
@@ -572,6 +583,31 @@ public sealed class SkillLearningTests
             SkillLearningWorker.ParseCandidate(Distilled(Array.Empty<object>(), new[] { id.ToString("D") }), References, related: [])).Message);
         Assert.Equal("covered_with_candidate", Assert.Throws<SkillLearningResponseException>(() => SkillLearningWorker.ParseCandidate(
             Distilled(new[] { SkillContractTests.Candidate(SkillContractTests.Example) }, new[] { id.ToString("D") }), References, related: related)).Reason);
+    }
+
+    // Only a new skill rests on the citations, and nobody reads the author's statement of its worth beyond what it counts: neither
+    // costs a correction, which reads the evidence again.
+    [Fact]
+    public void WhatNothingReadsDoesNotCostADistillation()
+    {
+        var id = Guid.NewGuid();
+        string Without(string[] refs, params string[] coveredBy) => JsonSerializer.Serialize(new
+        { candidates = Array.Empty<object>(), evidenceRefs = refs, coveredBy, readRequests = Array.Empty<object>() });
+        Assert.Equal(id, SkillLearningWorker.ParseCandidate(Without([], id.ToString("D")), References, related: [Stored(id, 3)]).CoveredBy);
+        Assert.Null(SkillLearningWorker.ParseCandidate(Without(["e99"]), References).Candidate);
+        Assert.Null(SkillUsageReview.Parse("""{"operations":[],"evidenceRefs":["e99"],"readRequests":[]}""", References, Stored(id, 3)).Candidate);
+
+        var candidate = SkillContractTests.Candidate(SkillContractTests.Example);
+        candidate["nonObvious"] = new System.Text.Json.Nodes.JsonArray(new string('x', 5_000), "Links escape too.");
+        candidate["reusableBeyond"] = new string('y', 5_000);
+        var parsed = SkillLearningWorker.ParseCandidate(Distilled(new[] { candidate }), References);
+        Assert.Equal((2, SkillContractTests.Example.Title), (parsed.NonObvious, parsed.Candidate!.Title));
+        candidate["nonObvious"] = new System.Text.Json.Nodes.JsonArray(" ");
+        Assert.Equal("blank_string", Assert.Throws<SkillLearningResponseException>(() =>
+            SkillLearningWorker.ParseCandidate(Distilled(new[] { candidate }), References)).Reason);
+        candidate["nonObvious"] = new System.Text.Json.Nodes.JsonArray("Links escape too.");
+        Assert.Equal("reference_count_or_type", Assert.Throws<SkillLearningResponseException>(() => SkillLearningWorker.ParseCandidate(
+            Distilled(new[] { candidate }).Replace($"\"{Source:D}\"", ""), References)).Reason);
     }
 
     // The usage review is the only source of refinements (round 14): typed operations against the reviewed revision,
@@ -953,7 +989,7 @@ public sealed class SkillLearningTests
         Assert.Equal("invalid_response:invalid_evidence; stage=distill; path=$.evidenceRefs[1]; reason=unknown_reference", Assert.Throws<SkillLearningResponseException>(() =>
             SkillLearningWorker.ParseCandidate(JsonSerializer.Serialize(new
             {
-                candidates = Array.Empty<object>(),
+                candidates = new[] { SkillContractTests.Candidate(SkillContractTests.Example) },
                 evidenceRefs = new[] { "e1", "e9" },
                 readRequests = Array.Empty<object>()
             }), references)).Diagnostic("distill"));

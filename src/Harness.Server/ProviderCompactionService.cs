@@ -48,6 +48,7 @@ internal sealed class ProviderCompactionService
     internal const int MaxConversationSummaryCharacters = 100_000;
     // A usual ratio for a slot's worth of output tokens, not a guarantee: denser text is cut off earlier and corrected.
     private const int CharactersPerToken = 4;
+    private static readonly TimeSpan RetryDelay = TimeSpan.FromMilliseconds(250);
     private const string FragmentSeparator = "\n\n";
     internal const int MaxSummaryCompletionTokens = 4_096;
     private const string ConversationSummaryRules =
@@ -711,7 +712,6 @@ internal sealed class ProviderCompactionService
         if (string.IsNullOrWhiteSpace(summary)
             || (characters is null && Encoding.UTF8.GetByteCount(summary) > MaxSummaryContentBytes)
             || IsJsonContainer(summary)
-            || summary.Contains("```", StringComparison.Ordinal)
             || summary.Contains(SourceOpenDelimiter, StringComparison.Ordinal)
             || summary.Contains(SourceCloseDelimiter, StringComparison.Ordinal)
             || summary.Contains(ConversationSourceOpenDelimiter, StringComparison.Ordinal)
@@ -759,12 +759,12 @@ internal sealed class ProviderCompactionService
                 return await operation();
             }
             catch (CompactionProviderUnavailableException exception) when (
-                attempt == 0 && exception.InnerException is ProviderTransientCompletionException
-                && !cancellationToken.IsCancellationRequested)
+                attempt == 0 && exception.InnerException is ProviderTransientCompletionException { RetryAfter: var asked }
+                && !(asked > ProviderTransientRetry.MaxRetryAfter) && !cancellationToken.IsCancellationRequested)
             {
                 // Only an explicit temporary rejection permits replay; protocol failures and
-                // ambiguous transport timeouts must not duplicate expensive generation.
-                await Task.Delay(TimeSpan.FromMilliseconds(250), cancellationToken);
+                // ambiguous transport timeouts must not duplicate expensive generation. Not before the provider's Retry-After.
+                await Task.Delay(asked is { } wait && wait > RetryDelay ? wait : RetryDelay, cancellationToken);
             }
         }
     }

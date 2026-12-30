@@ -100,7 +100,27 @@ internal static class AccountAuthentication
             options.Cookie.Path = "/";
             options.HeaderName = AntiforgeryHeaderName;
         });
+        // Antiforgery answers a request without TLS with an exception when its cookie must be secure. The only origin without TLS is
+        // the computer itself (OwnerOriginGate.ReadPublicOrigin), where browsers keep secure cookies all the same, as the session's.
+        services.AddOptions<AntiforgeryOptions>().Configure<IConfiguration>((options, configuration) =>
+        {
+            if (OwnerOriginGate.ReadPublicOrigin(configuration)?.Scheme == Uri.UriSchemeHttp)
+                options.Cookie = new LoopbackCookie { Name = options.Cookie.Name, SameSite = options.Cookie.SameSite, Path = options.Cookie.Path, HttpOnly = true, IsEssential = true };
+        });
         return services;
+    }
+
+    /// <summary>A cookie that is always secure, without the policy that would refuse the loopback origin's plain connection.</summary>
+    private sealed class LoopbackCookie : CookieBuilder
+    {
+        internal LoopbackCookie() => SecurePolicy = CookieSecurePolicy.None;
+
+        public override CookieOptions Build(HttpContext context, DateTimeOffset expiresFrom)
+        {
+            var options = base.Build(context, expiresFrom);
+            options.Secure = true;
+            return options;
+        }
     }
 
     /// <summary>Authentication, the request's identity, antiforgery and session-context checks, then authorization.</summary>

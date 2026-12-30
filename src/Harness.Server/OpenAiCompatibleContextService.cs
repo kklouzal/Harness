@@ -915,14 +915,15 @@ internal sealed class OpenAiCompatibleContextService
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
+            var retryAfter = ProviderHttp.RetryAfter(response, DateTimeOffset.UtcNow);
             if (visualInput)
                 throw new ProviderContextDiagnosticException(
                     $"{providerLabel} rejected multimodal context measurement (HTTP {(int)response.StatusCode}); no generation request was sent. " +
                     "The live provider validates model modalities, media limits and context capacity; its configured limits are not advertised by the standard model API.")
-                { StatusCode = response.StatusCode };
+                { StatusCode = response.StatusCode, RetryAfter = retryAfter };
             var detail = await RejectionDetailAsync(response, cancellationToken);
             throw new ProviderContextDiagnosticException($"{providerLabel} {endpoint} failed (HTTP {(int)response.StatusCode}).{detail}")
-            { StatusCode = response.StatusCode };
+            { StatusCode = response.StatusCode, RetryAfter = retryAfter };
         }
 
         var mediaType = response.Content.Headers.ContentType?.MediaType;
@@ -1029,12 +1030,13 @@ internal sealed class OpenAiCompatibleContextService
         return false;
     }
 
-    // A failed pre-turn request (metadata, counting) as a context diagnostic that keeps the HTTP status a provider refused it
-    // with: ProviderTransientRetry.Classify reads it, so a 5xx or 429 is a retry or an outage pause, not a failed run.
+    // A failed pre-turn request (metadata, counting) as a context diagnostic that keeps the HTTP status and Retry-After a provider
+    // refused it with: ProviderTransientRetry.Classify reads them, so a 5xx or 429 is a retry or an outage pause, not a failed run.
     private static ProviderContextDiagnosticException Wrapped(string provider, string stage, Exception exception) =>
         new(ContextFailureMessage(provider, stage, exception), exception)
         {
-            StatusCode = (exception as ProviderContextDiagnosticException)?.StatusCode
+            StatusCode = (exception as ProviderContextDiagnosticException)?.StatusCode,
+            RetryAfter = (exception as ProviderContextDiagnosticException)?.RetryAfter
         };
 
     private static string ContextFailureMessage(string provider, string stage, Exception exception) =>
@@ -1107,6 +1109,7 @@ internal sealed record HttpProviderModel(string Id, int? ContextMaximum);
 internal sealed class ProviderContextDiagnosticException(string message, Exception? inner = null)
     : ProviderContextUnavailableException(message, inner)
 {
-    // The provider's HTTP rejection status, when one was received.
+    // The provider's HTTP rejection status, when one was received, and the wait it asked for.
     internal HttpStatusCode? StatusCode { get; init; }
+    internal TimeSpan? RetryAfter { get; init; }
 }

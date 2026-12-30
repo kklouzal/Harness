@@ -69,7 +69,7 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory,
         {
             throw new ProviderHttpStatusException(
                 $"{providerLabel} returned HTTP {(int)response.StatusCode} ({response.StatusCode}).",
-                (int)response.StatusCode, RetryAfter(response));
+                (int)response.StatusCode, ProviderHttp.RetryAfter(response, clock.GetUtcNow()));
         }
 
         var mediaType = response.Content.Headers.ContentType?.MediaType;
@@ -123,17 +123,6 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory,
             ProviderMetrics: turn.ProviderMetrics);
     }
 
-    // RFC 9110 Retry-After: delay-seconds or an HTTP-date. A date already past
-    // means "now"; an absent or unparsable header is no hint.
-    private TimeSpan? RetryAfter(HttpResponseMessage response)
-    {
-        if (response.Headers.RetryAfter is not { } retryAfter) return null;
-        if (retryAfter.Delta is { } delta) return delta < TimeSpan.Zero ? TimeSpan.Zero : delta;
-        if (retryAfter.Date is not { } date) return null;
-        var remaining = date - clock.GetUtcNow();
-        return remaining < TimeSpan.Zero ? TimeSpan.Zero : remaining;
-    }
-
     internal async Task<HarnessTextCompletion> CompleteNonStreamingAsync(
         ProviderConfig provider,
         string providerLabel,
@@ -169,7 +158,7 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory,
             request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
         if (response.StatusCode is System.Net.HttpStatusCode.TooManyRequests
             or System.Net.HttpStatusCode.ServiceUnavailable)
-            throw new ProviderTransientCompletionException((int)response.StatusCode);
+            throw new ProviderTransientCompletionException((int)response.StatusCode, ProviderHttp.RetryAfter(response, clock.GetUtcNow()));
         if (!response.IsSuccessStatusCode)
             throw new ProviderUnavailableException(
                 $"{providerLabel} returned HTTP {(int)response.StatusCode} ({response.StatusCode}).");
@@ -433,8 +422,9 @@ internal sealed class ProviderTextCompletionException(
     internal HarnessTextUsage? Usage { get; } = usage;
 }
 
-internal sealed class ProviderTransientCompletionException(int statusCode)
+internal sealed class ProviderTransientCompletionException(int statusCode, TimeSpan? retryAfter = null)
     : ProviderUnavailableException($"Provider temporarily rejected completion (HTTP {statusCode}).")
 {
     internal int StatusCode { get; } = statusCode;
+    internal TimeSpan? RetryAfter { get; } = retryAfter;
 }

@@ -208,6 +208,9 @@ public sealed class MemoryCuratorWorkerTests
                 new { requestId = request, status = "applied", reason = "Applied." }))).Message);
         Assert.Equal(256, MemoryCuratorWorker.ParseDecision(Outcome(
             new { requestId = request, status = "applied", reason = new string('é', 256), pagePaths = Array.Empty<string>() })).Outcomes[1].Reason.Length);
+        // The same page named twice is one destination.
+        Assert.Equal(["notes/page", "notes/other"], MemoryCuratorWorker.ParseDecision(Outcome(
+            new { requestId = request, status = "applied", reason = "Applied.", pagePaths = new[] { "notes/page", "notes/other", "notes/page" } })).Outcomes[1].PagePaths);
 
         var page = Guid.NewGuid().ToString("D");
         string Load(params string[] ids) => JsonSerializer.Serialize(new
@@ -322,7 +325,9 @@ public sealed class MemoryCuratorWorkerTests
     {
         var suppressed = Parse($"{{\"operations\":[],\"suppressMemoryIds\":[\"{Id}\"]}}");
         Assert.Equal(Guid.Parse(Id), Assert.Single(suppressed.SuppressedMemoryIds));
-        AssertInvalid($"{{\"operations\":[],\"suppressMemoryIds\":[\"{Id}\",\"{Id}\"]}}");
+        // The same memory named twice is withdrawn once.
+        Assert.Equal([Guid.Parse(Id)], Parse($"{{\"operations\":[],\"suppressMemoryIds\":[\"{Id}\",\"{Id}\"]}}").SuppressedMemoryIds);
+        AssertInvalid("{\"operations\":[],\"suppressMemoryIds\":[\"notes/page\"]}");
         AssertInvalid(Operation("page", ",\"existingPageId\":null"));
         AssertInvalid(Operation("page", $",\"existingPageId\":\"{Id}\",\"existingUpdatedAt\":\"{Timestamp}\""));
         AssertInvalid(Operation("page", ",\"existingUpdatedAt\":null"));

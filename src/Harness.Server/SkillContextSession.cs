@@ -684,7 +684,8 @@ internal sealed partial class SkillContextSession
         await ReleaseAsync(connection, transaction, token);
         if (!windowAccepted)
         {
-            await using var prune = new NpgsqlCommand("DELETE FROM skill_context_deliveries WHERE scope_id=@scope AND window_key<>@window", connection, transaction);
+            await using var prune = new NpgsqlCommand("DELETE FROM skill_context_deliveries f WHERE " +
+                (native ? "f.scope_id=@scope AND f.window_key<>@window" : RuntimeStatusFrames.RetiredSql), connection, transaction);
             prune.Parameters.AddWithValue("scope", scopeId); prune.Parameters.AddWithValue("window", windowKey);
             await prune.ExecuteNonQueryAsync(token);
         }

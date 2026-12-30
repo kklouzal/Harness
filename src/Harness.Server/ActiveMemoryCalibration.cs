@@ -361,6 +361,7 @@ internal sealed class ActiveMemoryCalibrationWorker(
         deadline.CancelAfter(judge.RequestTimeout);
         try
         {
+            using var request = loadGate.BeginRequest(judge);
             var response = await completion.CompleteNonStreamingAsync(judge, JudgePrompt(query, candidate), JudgeTokens, 0, 4096,
                 HarnessPromptCaching.PreferReuse, new HarnessTextCompletionOptions(EnableThinking: false,
                     Attribution: ProviderCallAttribution.For(owner, ProviderCallPurpose.ActiveMemoryCalibration)), deadline.Token);

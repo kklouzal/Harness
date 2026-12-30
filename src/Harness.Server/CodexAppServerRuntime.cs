@@ -875,8 +875,10 @@ internal sealed class CodexAppServerRuntime(
                                             ? TextBounds.Truncate(nativeError, CodexAppServerClient.MaxErrorLength)
                                             : "Codex app-server turn failed.";
                                         limited = completedTurn.Turn.Error?.Limited == true;
+                                        var now = DateTimeOffset.UtcNow;
                                         throw new CodexAppServerProtocolException(failure, limited
-                                            ? new NativeRateLimitException(failure, retryAfter: null) : null);
+                                            ? new NativeRateLimitException(failure, completedTurn.Turn.Error!.UsageLimited
+                                                ? connection.RateLimits?.ExhaustedUntil(now) - now : null) : null);
                                     }
                                     if (status == "interrupted" && !contextCheckpoint)
                                         throw new OperationCanceledException("Codex app-server turn was interrupted.");

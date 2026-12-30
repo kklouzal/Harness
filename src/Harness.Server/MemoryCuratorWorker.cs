@@ -507,11 +507,13 @@ internal sealed class MemoryCuratorWorker(
             var caching = runtimeSettings is null
                 ? HarnessPromptCaching.NoReuse
                 : RuntimePromptCaching.For(await runtimeSettings.GetAsync(token), HarnessBackgroundPromptWorkload.Memory);
-            var content = await CompleteAsync(providerAdapters, provider, source, token, history,
-                allowAdmissionShrink: !expanded && !repaired, completionTokens: CompletionReserve(requests, context),
-                mode: mode, requestIds: admittedRequestIds, needsChangeIds: needsChangeIds, promptCaching: caching,
-                blockIds: view?.Ids(context),
-                attribution: ProviderCallAttribution.For(first.OwnerUserId, ProviderCallPurpose.MemoryCurator));
+            string content;
+            using (loadGate?.BeginRequest(provider))
+                content = await CompleteAsync(providerAdapters, provider, source, token, history,
+                    allowAdmissionShrink: !expanded && !repaired, completionTokens: CompletionReserve(requests, context),
+                    mode: mode, requestIds: admittedRequestIds, needsChangeIds: needsChangeIds, promptCaching: caching,
+                    blockIds: view?.Ids(context),
+                    attribution: ProviderCallAttribution.For(first.OwnerUserId, ProviderCallPurpose.MemoryCurator));
             if (input is not null) attempt.Input = input;
             try
             {
@@ -1247,14 +1249,13 @@ internal sealed class MemoryCuratorWorker(
             || suppressions.GetArrayLength() > MaxContextMemories)
             throw new ProviderProtocolException("Memory curator returned invalid operations.");
         var suppressedMemoryIds = new List<Guid>();
-        var seenMemoryIds = new HashSet<Guid>();
         foreach (var suppression in suppressions.EnumerateArray())
         {
             if (suppression.ValueKind != JsonValueKind.String
-                || !TryParseCanonicalGuid(suppression.GetString(), out var id)
-                || !seenMemoryIds.Add(id))
+                || !TryParseCanonicalGuid(suppression.GetString(), out var id))
                 throw new ProviderProtocolException("Memory curator returned an invalid suppression id.");
-            suppressedMemoryIds.Add(id);
+            // Naming a memory or a page twice names it once; dropping the repeat is lossless, here and in the lists below.
+            if (!suppressedMemoryIds.Contains(id)) suppressedMemoryIds.Add(id);
         }
         var outcomes = new List<WikiRequestOutcome>();
         var loads = new List<Guid>();
@@ -1289,10 +1290,9 @@ internal sealed class MemoryCuratorWorker(
                 var references = new List<string>();
                 foreach (var value in outcome.GetProperty("pagePaths").EnumerateArray())
                 {
-                    if (value.ValueKind != JsonValueKind.String || !MemoryWikiValidation.TryNormalizePath(value.GetString(), out var path, out _)
-                        || references.Contains(path!, StringComparer.Ordinal))
-                        throw new ProviderProtocolException($"outcomes[{outcomeIndex}].pagePaths must be unique normalized Wiki paths.");
-                    references.Add(path!);
+                    if (value.ValueKind != JsonValueKind.String || !MemoryWikiValidation.TryNormalizePath(value.GetString(), out var path, out _))
+                        throw new ProviderProtocolException($"outcomes[{outcomeIndex}].pagePaths must be normalized Wiki paths.");
+                    if (!references.Contains(path!, StringComparer.Ordinal)) references.Add(path!);
                 }
                 outcomes.Add(new(id, outcome.GetProperty("status").GetString()!, BoundReason(outcome.GetProperty("reason").GetString()!), references.ToArray()));
             }
@@ -1306,7 +1306,6 @@ internal sealed class MemoryCuratorWorker(
                 if (value.ValueKind != JsonValueKind.String || !TryParseCanonicalGuid(value.GetString(), out var id))
                     throw new ProviderProtocolException(
                         $"loadPageIds[{loadIndex}] is not a page id; copy each id exactly from pageDirectory[].id. loadPageIds must contain unique canonical page ids.");
-                // Naming the same page twice asks for it once; dropping the repeat is lossless.
                 if (!loads.Contains(id)) loads.Add(id);
             }
         }
@@ -1343,11 +1342,10 @@ internal sealed class MemoryCuratorWorker(
     // at temperature 0 repeats the same over-long reason on every retry, so rejecting it failed an otherwise valid
     // decision for good (production 2026-11-16: a correct change review lost to a 262-character reason). Core keeps the
     // first 255 Unicode characters and marks the cut; dropping text adds nothing a reason may not say.
-    internal static string BoundReason(string reason)
+    internal static string BoundReason(string reason, int maximum = 256)
     {
-        const int Maximum = 256;
         var runes = reason.EnumerateRunes().ToArray();
-        return runes.Length <= Maximum ? reason : string.Concat(runes.Take(Maximum - 1).Select(rune => rune.ToString())) + "…";
+        return runes.Length <= maximum ? reason : string.Concat(runes.Take(maximum - 1).Select(rune => rune.ToString())) + "…";
     }
 
     // An object with exactly these property names, each once. Shared by every memory decision parser.

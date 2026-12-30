@@ -104,10 +104,11 @@ internal static class DreamSkillStage
             var kind = item.GetProperty("kind").GetString()!;
             if (!Kinds.Contains(kind, StringComparer.Ordinal))
                 throw new ProviderProtocolException($"signals[{index}].kind must be one of {string.Join(", ", Kinds)}.");
-            var note = item.GetProperty("note").GetString()!.Trim();
-            if (note.Length == 0 || note.EnumerateRunes().Count() > MaxNoteRunes || note.Contains('\n'))
-                throw new ProviderProtocolException(
-                    $"signals[{index}].note must be one nonempty line of at most {MaxNoteRunes} Unicode characters.");
+            // Only a pointer for the skill learner: shortened to its line, it still points, and the other signals are kept.
+            var note = MemoryCuratorWorker.BoundReason(
+                string.Join(' ', item.GetProperty("note").GetString()!.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)), MaxNoteRunes);
+            if (note.Length == 0)
+                throw new ProviderProtocolException($"signals[{index}].note must not be empty.");
             var evidence = item.GetProperty("evidenceMessageIds");
             if (evidence.GetArrayLength() is 0 or > MaxSignalEvidence)
                 throw new ProviderProtocolException(

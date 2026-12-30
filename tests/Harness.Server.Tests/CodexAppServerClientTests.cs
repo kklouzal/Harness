@@ -1,7 +1,9 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO.Pipelines;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading.Channels;
 using Xunit;
 
@@ -2463,6 +2465,46 @@ public sealed partial class CodexAppServerClientTests
         // Codex keeps the thread of a turn that a limit ended, so the next turn goes on in it.
         Assert.Equal(limited ? new NativeKeptTurn("thread-existing", "turn-failed", 0) : null,
             (error as IHarnessProviderStreamFailure)?.PartialTurn.Kept);
+    }
+
+    // Codex 0.180.0 says when a usage limit resets only in the account's rate-limit notice that it sends before the end of the turn
+    // the limit refused. "@" stands for now in Unix seconds.
+    [Theory]
+    [InlineData("""{"primary":{"usedPercent":100,"resetsAt":@600},"secondary":{"usedPercent":40,"resetsAt":@9000}}""", 600)]
+    [InlineData("""{"primary":{"usedPercent":12,"resetsAt":@600},"secondary":{"usedPercent":100,"resetsAt":@9000},"rateLimitReachedType":"rate_limit_reached"}""", 9000)]
+    [InlineData("""{"primary":{"usedPercent":100,"resetsAt":@9000},"secondary":{"usedPercent":100,"resetsAt":@600}}""", 600)]
+    [InlineData("""{"primary":{"usedPercent":99,"resetsAt":@600},"secondary":null}""", null)]
+    [InlineData("""{"primary":{"usedPercent":100,"resetsAt":null}}""", null)]
+    [InlineData("""{"primary":{"usedPercent":100,"resetsAt":@-5}}""", null)]
+    [InlineData("""{"primary":{"usedPercent":100,"resetsAt":@600},"rateLimitReachedType":"workspace_member_credits_depleted"}""", null)]
+    [InlineData("""{"primary":{"usedPercent":"all","resetsAt":@600}}""", null)]
+    [InlineData("""{"primary":{"usedPercent":100,"resetsAt":@600}}""", null, "rateLimitExceeded")]
+    [InlineData("""{"primary":{"usedPercent":100,"resetsAt":@600}}""", null, "usageLimitExceeded", true)]
+    public async Task AUsageLimitLastsUntilItsUsedUpWindowResets(string rateLimits, int? seconds, string error = "usageLimitExceeded",
+        bool otherAccount = false)
+    {
+        var factory = RuntimeFactory(async process =>
+        {
+            using var resume = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, resume, new { thread = new { id = "thread-limit" } });
+            using var turnStart = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turnStart, new { turn = new { id = "turn-limit", status = "inProgress", items = Array.Empty<object>() } });
+            var notice = Regex.Replace(rateLimits, "@(-?[0-9]+)", match =>
+                (DateTimeOffset.UtcNow.ToUnixTimeSeconds() + int.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture)).ToString(CultureInfo.InvariantCulture));
+            await process.WriteServerMessageAsync(new { method = "account/rateLimits/updated", @params = new { rateLimits = JsonSerializer.Deserialize<JsonElement>(notice) } });
+            if (otherAccount) await process.WriteServerMessageAsync(new { method = "account/updated", @params = new { authMode = "chatgpt", planType = "plus" } });
+            await process.WriteServerMessageAsync(new { method = "turn/completed", @params = new { threadId = "thread-limit", turn = new { id = "turn-limit", status = "failed", items = Array.Empty<object>(), error = new { message = "You've hit your usage limit.", codexErrorInfo = error } } } });
+            await process.ServerLifetime;
+        });
+        var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+
+        var failure = await Assert.ThrowsAnyAsync<CodexAppServerProtocolException>(() => runtime.ExecuteAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo,
+            new CodexAppServerExecution("hello", "thread-limit"), timeout: TimeSpan.FromSeconds(5)));
+
+        var limit = Assert.IsType<NativeRateLimitException>(NativeRateLimitException.Find(failure));
+        if (seconds is { } expected) Assert.InRange(limit.RetryAfter!.Value.TotalSeconds, expected - 30, expected);
+        else Assert.Null(limit.RetryAfter);
     }
 
     [Fact]

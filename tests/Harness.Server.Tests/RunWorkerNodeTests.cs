@@ -114,7 +114,7 @@ public sealed partial class RunWorkerPostgreSqlTests
     // Runs one native turn that makes these tool calls in order, returning each result.
     private static async Task<IReadOnlyList<HarnessToolResult>> NodeTurnAsync(NodeRig rig, RunWorker.RunClaim claim, IEnumerable<(string Tool, object Arguments)> calls,
         ToolCallPolicyChain? policy = null, Action<HarnessTurnRequest>? observe = null, IExecRuntime? runtime = null, ExecJobStore? jobs = null, bool images = true, bool videos = true, IRuntimeSettingsAccessor? settings = null,
-        ForegroundCommands? commands = null)
+        ForegroundCommands? commands = null, ImagePixelLimits? pixels = null)
     {
         var results = new List<HarnessToolResult>();
         var executor = new DelegateTurnExecutor(async (_, request, token) =>
@@ -124,7 +124,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             foreach (var (tool, arguments) in calls)
                 results.Add(await request.OrderedToolCallback!(new(new($"node-call-{index++}", tool, JsonSerializer.Serialize(arguments)), []), token));
             return new("node-thread", "node-turn", "Done.", null, [], new(null, null, null), HarnessFinishReason.Completed);
-        }, supportsImageToolResults: images, supportsVideoToolResults: videos);
+        }, supportsImageToolResults: images, supportsVideoToolResults: videos, mediaLimits: new(ImagePixels: pixels));
         await ExecuteClaimedRunAsync(rig.Fixture.ConnectionString, null, rig.Workspaces, null, claim,
             providerTurnExecutor: executor, providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution,
             nodeTools: rig.Service, toolPolicy: policy, execRuntime: runtime ?? new RecordingExecRuntime(rig.Workspaces), execJobStore: jobs,
@@ -168,6 +168,30 @@ public sealed partial class RunWorkerPostgreSqlTests
             CompanionProtocol.Methods.DesktopPerform => FakeDeviceRouter.Ok(call, new CompanionPerformResult(1, null, null, [], null)),
             _ => FakeDeviceRouter.Ok(call, new { })
         };
+    }
+
+    // Two displays, "first" the primary: a capture takes the one it names, of the given size, within the asked bounds. Returns what
+    // was asked for, one per frame, which are frame-1, frame-2 and so on.
+    private static List<CompanionCaptureParams> ScriptScreens(NodeRig rig, Func<CompanionCaptureParams, (int Width, int Height)> size)
+    {
+        ScriptDesktop(rig, TinyPng());
+        var (other, taken) = (rig.Router.OnCall, new List<CompanionCaptureParams>());
+        CompanionCaptureResult Take(CompanionCaptureParams capture)
+        {
+            taken.Add(capture);
+            var (width, height) = size(capture);
+            var scale = Math.Min(1, Math.Min((double)(capture.MaxWidth ?? width) / width, (double)(capture.MaxHeight ?? height) / height));
+            return new($"frame-{taken.Count}", capture.DisplayId ?? "first", 3, "2026-11-02T18:00:00Z", (int)(width * scale + 1e-6), (int)(height * scale + 1e-6), "image/png",
+                $"artifact-{taken.Count}", TinyPng().Length, Convert.ToHexString(SHA256.HashData(TinyPng())).ToLowerInvariant());
+        }
+        rig.Router.OnCall = (call, token) => call.Method switch
+        {
+            CompanionProtocol.Methods.DesktopCapture => FakeDeviceRouter.Ok(call, Take((CompanionCaptureParams)call.Params!)),
+            CompanionProtocol.Methods.DesktopPerform => FakeDeviceRouter.Ok(call, new CompanionPerformResult(1, null, null, [],
+                ((JsonElement)call.Params!).Deserialize<CompanionPerformParams>(CompanionFrames.ReadOptions)!.CaptureAfter is { } capture ? Take(capture) : null)),
+            _ => other(call, token)
+        };
+        return taken;
     }
 
     private static (DeviceJobSupervisor Supervisor, ExecJobStore Store, ExecJobCancellationCoordinator Cancellations) JobRig(NodeRig rig, IHostApplicationLifetime? lifetime = null)
@@ -496,6 +520,53 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.InRange(stdout.Length, 512, 1024);
             Assert.Contains("HARNESS_SPILL", stdout, StringComparison.Ordinal);
             Assert.EndsWith("2999\n3000\n", stdout, StringComparison.Ordinal);
+        }
+
+        // The model gets only the path of what Harness saved, in a result that names the device: read there, it would not be found.
+        [PostgreSqlTheory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task TheSavedRestOfADevicesOutputIsReadByItsPathAloneWhereTheDeviceIsTheDefault(bool fixedToIt)
+        {
+            await using var rig = await NodeRigAsync();
+            if (fixedToIt)
+                await rig.SqlAsync("""
+                    INSERT INTO channel_accounts(id,state_namespace,name,type,configuration,authentication_state,enabled)
+                    VALUES(@account,@owner,'Node account','cloak','{}','authenticated',TRUE);
+                    INSERT INTO channel_bindings(id,owner_user_id,account_id,agent_id,conversation_id,display_name,conversation_kind,native_scope_id,native_conversation_id,node_id)
+                    VALUES(gen_random_uuid(),@owner,@account,@agent,@conversation,'Room','group','server','room',@device);
+                    """, ("account", Guid.NewGuid()));
+            else await rig.SqlAsync("UPDATE conversations SET default_node_id=@device WHERE id=@conversation");
+            var output = string.Concat(Enumerable.Range(1, 3000).Select(number => $"line {number}\n"));
+            rig.Router.OnCall = (call, _) => call.Method switch
+            {
+                CompanionProtocol.Methods.ProcessStart => FakeDeviceRouter.Ok(call, new CompanionStartResult("job-1", 7)),
+                CompanionProtocol.Methods.ProcessInspect => FakeDeviceRouter.Ok(call, ((CompanionInspectParams)call.Params!).StdoutOffset is > 0 and var read
+                    ? Terminal("exited", "", read, exit: 0) : Terminal("exited", output, exit: 0)),
+                CompanionProtocol.Methods.FileStat => new(call.CallId ?? Guid.NewGuid(), "error", null,
+                    new(CompanionProtocol.Errors.PathNotFound, "No such file.", false, false), true),
+                _ => FakeDeviceRouter.Ok(call, new { })
+            };
+            string Saved() => Path.GetRelativePath(rig.WorkspaceOf, Assert.Single(Directory.GetFiles(Path.Combine(rig.WorkspaceOf, ".harness/exec-output"), "stdout.log", SearchOption.AllDirectories)));
+            // Read lazily: the later calls name the path the first one's result gives.
+            IEnumerable<(string, object)> Calls()
+            {
+                yield return (ExecTool.Name, new { command = "seq", max_output_bytes = 1024 });
+                yield return (FileTools.ReadName, new { path = Saved(), start_line = 1500, end_line = 1500 });
+                yield return (FileTools.SearchName, new { path = "./" + Saved(), query = "line 1501" });
+                yield return (FileTools.ReadName, new { path = Saved(), start_line = 1500, end_line = 1500, node = "harness" });
+                yield return (FileTools.ReadName, new { path = "notes.txt" });
+                yield return (FileTools.ReadName, new { path = Saved() + "/../../../../notes.txt" });
+                yield return (FileTools.ReadName, new { path = ".harness/exec-output/" });
+            }
+            var results = await NodeTurnAsync(rig, (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!, Calls());
+            Assert.Equal((Saved(), "dev-01"), ((string)JsonNode.Parse(results[0].Content)!["stdout_spill_path"]!, (string)JsonNode.Parse(results[0].Content)!["node"]!));
+            Assert.All(results.Skip(1).Take(3), result => Assert.True(result.Success, result.Content));
+            Assert.Contains("line 1500", results[1].Content, StringComparison.Ordinal);
+            Assert.Equal(1501, (int)Assert.Single(JsonNode.Parse(results[2].Content)!["matches"]!.AsArray())!["line"]!);
+            // Every other path stays the device's, the folder of all saved output too.
+            Assert.All(results.Skip(4), result => Assert.Equal(("dev-01", CompanionProtocol.Errors.PathNotFound),
+                ((string)JsonNode.Parse(result.Content)!["node"]!, (string)JsonNode.Parse(result.Content)!["code"]!)));
         }
 
         [PostgreSqlFact]
@@ -888,6 +959,51 @@ public sealed partial class RunWorkerPostgreSqlTests
             // Origin is display data supplied by Harness.
             var acquire = rig.Router.Calls.First(call => call.Method == CompanionProtocol.Methods.DesktopAcquire);
             Assert.Equal("Worker", acquire.Origin!.Agent);
+        }
+
+        [PostgreSqlFact]
+        public async Task TheFrameAfterAnActionShowsTheDisplayThatWasActedOn()
+        {
+            await using var rig = await NodeRigAsync();
+            var frames = ScriptScreens(rig, _ => (1, 1));
+            var results = await NodeTurnAsync(rig, (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!, [
+                (NodeTools.DesktopActName, new { node = "dev-01", capture_after = true, actions = new object[] { new { op = "wait", duration_ms = 1 } } }),
+                (NodeTools.DesktopViewName, new { node = "dev-01", display = "second" }),
+                (NodeTools.DesktopActName, new { node = "dev-01", frame_id = "frame-2", capture_after = true, actions = new object[] { new { op = "click", x = 0, y = 0 } } }),
+                (NodeTools.DesktopActName, new { node = "dev-01", capture_after = true, actions = new object[] { new { op = "key_chord", keys = new[] { "ENTER" } } } }),
+                (NodeTools.DesktopActName, new { node = "dev-01", frame_id = "frame-1", capture_after = true, actions = new object[] { new { op = "click", x = 0, y = 0 } } })]);
+            Assert.All(results, result => Assert.True(result.Success, result.Content));
+            Assert.Equal(["first", "second", "second", "second", "first"], results.Select(result => (string)JsonNode.Parse(result.Content)!["display_id"]!));
+            Assert.Equal(5, frames.Count);
+        }
+
+        // A provider shrinks a larger picture before the model sees it, and the places the model then names are in the smaller one.
+        [PostgreSqlFact]
+        public async Task AScreenIsCapturedAtTheSizeItsModelSees()
+        {
+            await using var rig = await NodeRigAsync();
+            var frames = ScriptScreens(rig, capture => capture.CropWidth is { } width ? (width * 2, capture.CropHeight!.Value * 2)
+                : capture.DisplayId == "second" ? (1080, 1920) : (1920, 1080));
+            var act = new object[] { new { op = "wait", duration_ms = 1 } };
+            var results = await NodeTurnAsync(rig, (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!, [
+                (NodeTools.DesktopActName, new { node = "dev-01", capture_after = true, actions = act }),
+                (NodeTools.DesktopViewName, new { node = "dev-01" }),
+                (NodeTools.DesktopActName, new { node = "dev-01", capture_after = true, actions = act }),
+                (NodeTools.DesktopViewName, new { node = "dev-01", display = "second" }),
+                (NodeTools.DesktopViewName, new { node = "dev-01", crop = new { x = 0, y = 0, width = 960, height = 540 } }),
+                (NodeTools.DesktopViewName, new { node = "dev-01" })], pixels: ClaudeCodeProtocol.ImagePixels("claude-haiku-4-5"));
+            Assert.Equal([(1456, 819), (1456, 819), (1456, 819), (819, 1456), (1456, 819), (1456, 819)], results.Select(result =>
+                ((int)JsonNode.Parse(result.Content)!["width"]!, (int)JsonNode.Parse(result.Content)!["height"]!)));
+            // Only the first look at each screen is taken twice, and its first frame does not stay on the device.
+            Assert.Equal(8, frames.Count);
+            Assert.Equal(["artifact-1", "artifact-5"], rig.Router.Calls.Where(call => call.Method == CompanionProtocol.Methods.ArtifactDelete)
+                .Select(call => ((CompanionArtifactDeleteParams)call.Params!).ArtifactId).Where(artifact => artifact is "artifact-1" or "artifact-5"));
+
+            // Where the whole screen reaches the model as it is, it is taken once and not made smaller.
+            await InsertQueuedRunAsync(rig.Fixture, "Again");
+            var whole = await NodeTurnAsync(rig, (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!,
+                [(NodeTools.DesktopViewName, new { node = "dev-01" })], pixels: ClaudeCodeProtocol.ImagePixels("claude-opus-5-5"));
+            Assert.Equal((1920, 9), ((int)JsonNode.Parse(whole[0].Content)!["width"]!, frames.Count));
         }
 
         [PostgreSqlFact]
@@ -1461,6 +1577,69 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal("copied", (string)JsonNode.Parse(results[0].Content)!["status"]!);
             Assert.True(results[1].Success, results[1].Content);
             Assert.Equal(2, uploads);
+        }
+
+        // The model would otherwise read the same piece with every call.
+        [PostgreSqlFact]
+        public async Task ATerminalWhoseDeviceRepeatsItsOutputIsAFailedCall()
+        {
+            await using var rig = await NodeRigAsync();
+            var (supervisor, store, _) = JobRig(rig);
+            rig.Router.OnCall = (call, _) => call.Method switch
+            {
+                CompanionProtocol.Methods.ProcessStart => FakeDeviceRouter.Ok(call, new CompanionStartResult("pty-1", 1)),
+                CompanionProtocol.Methods.ProcessInspect => FakeDeviceRouter.Ok(call, Terminal("running", "ready\n")),
+                _ => FakeDeviceRouter.Ok(call, new { })
+            };
+            var results = new List<HarnessToolResult>();
+            var executor = new DelegateTurnExecutor(async (_, request, token) =>
+            {
+                results.Add(await request.OrderedToolCallback!(new(new("pty", ExecInteractiveTool.Name, JsonSerializer.Serialize(new { action = "start", command = "bash", node = "dev-01", wait_seconds = 0 })), []), token));
+                results.Add(await request.OrderedToolCallback!(new(new("pty2", ExecInteractiveTool.Name, JsonSerializer.Serialize(new { action = "interact", session_id = (string)JsonNode.Parse(results[0].Content)!["session_id"]!, wait_seconds = 0 })), []), token));
+                return new("t", "t", "Done.", null, [], new(null, null, null), HarnessFinishReason.Completed);
+            });
+            await ExecuteClaimedRunAsync(rig.Fixture.ConnectionString, null, rig.Workspaces, null, (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!,
+                providerTurnExecutor: executor, providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution,
+                nodeTools: WithJobs(rig, supervisor), execRuntime: new RecordingExecRuntime(rig.Workspaces), execJobStore: store, runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(100));
+            Assert.Equal("ready\n", (string)JsonNode.Parse(results[0].Content)!["output"]!);
+            Assert.False(results[1].Success);
+            Assert.DoesNotContain("ready", results[1].Content, StringComparison.Ordinal);
+            Assert.Equal("succeeded", await RunStatusAsync(rig));
+        }
+
+        // As on Harness: one answer holds 32 KiB, and what the program left beyond that is still there to read after its end.
+        [PostgreSqlTheory]
+        [InlineData(0)]
+        [InlineData(5)]
+        public async Task ATerminalsLongOutputIsReadToItsEndAfterItsProgramEnded(int wait)
+        {
+            await using var rig = await NodeRigAsync();
+            var (supervisor, store, _) = JobRig(rig);
+            var output = string.Concat(Enumerable.Range(0, 5_000).Select(line => $"{line:D7}\n"));
+            rig.Router.OnCall = (call, _) =>
+            {
+                if (call.Method == CompanionProtocol.Methods.ProcessStart) return FakeDeviceRouter.Ok(call, new CompanionStartResult("pty-1", 1));
+                if (call.Method != CompanionProtocol.Methods.ProcessInspect) return FakeDeviceRouter.Ok(call, new { });
+                var asked = (CompanionInspectParams)call.Params!;
+                var offset = (int)asked.StdoutOffset!.Value;
+                return FakeDeviceRouter.Ok(call, Terminal("exited", output.Substring(offset, Math.Min(asked.MaxBytes!.Value, output.Length - offset)), offset, exit: 0));
+            };
+            var results = new List<HarnessToolResult>();
+            var executor = new DelegateTurnExecutor(async (_, request, token) =>
+            {
+                results.Add(await request.OrderedToolCallback!(new(new("pty", ExecInteractiveTool.Name, JsonSerializer.Serialize(new { action = "start", command = "report", node = "dev-01", wait_seconds = wait })), []), token));
+                foreach (var id in new[] { "pty2", "pty3" })
+                    results.Add(await request.OrderedToolCallback!(new(new(id, ExecInteractiveTool.Name, JsonSerializer.Serialize(new { action = "interact", session_id = (string)JsonNode.Parse(results[0].Content)!["session_id"]!, wait_seconds = wait, node = "dev-01" })), []), token));
+                return new("t", "t", "Done.", null, [], new(null, null, null), HarnessFinishReason.Completed);
+            });
+            await ExecuteClaimedRunAsync(rig.Fixture.ConnectionString, null, rig.Workspaces, null, (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!,
+                providerTurnExecutor: executor, providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution,
+                nodeTools: WithJobs(rig, supervisor), execRuntime: new RecordingExecRuntime(rig.Workspaces), execJobStore: store, runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(100));
+            var (first, rest) = (JsonNode.Parse(results[0].Content)!, JsonNode.Parse(results[1].Content)!);
+            Assert.Equal((ExecInteractiveTool.MaxResultOutputBytes, true), (((string)first["output"]!).Length, (bool)first["has_more"]!));
+            Assert.Equal(("exited", false), ((string)rest["status"]!, (bool)rest["has_more"]!));
+            Assert.Equal(output, (string)first["output"]! + (string)rest["output"]!);
+            Assert.Contains("session_not_found", results[2].Content, StringComparison.Ordinal);
         }
 
         // Spec 4.2 and 17.4: the same pair as a job, listed with its run's sessions, read by exec_status, and it ends with its run.

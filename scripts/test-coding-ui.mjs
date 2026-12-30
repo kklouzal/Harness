@@ -1919,8 +1919,10 @@ try {
       await dialog.getByRole('radio', { name: 'Replace it' }).check()
       assert.equal(await dialog.locator('input[type="password"]').inputValue(), '')
       await dialog.getByRole('radio', { name: 'Keep the saved token' }).check()
+      // "Token saved" is there before the save as well: only the answer tells that it was sent.
+      const saved = page.waitForResponse(response => response.request().method() === 'PUT' && response.url().endsWith(`/api/projects/${p1}/upstream`))
       await dialog.getByRole('button', { name: 'Save GitHub settings' }).click()
-      await page.waitForFunction(() => true)
+      await saved
       await dialog.getByText(/Token saved/).waitFor()
       const upstream = state.bodies.find(item => item.method === 'PUT' && item.path === `/api/projects/${p1}/upstream`).body
       assert.equal('token' in upstream, false)
@@ -2987,6 +2989,7 @@ try {
   for (const theme of ['dark', 'light']) for (const [size, viewport] of [['desktop', { width: 1440, height: 900 }], ['tablet', { width: 820, height: 1100 }],
     ['phone', { width: 390, height: 844 }], ['narrow', { width: 320, height: 640 }]]) sections.add(async () => {
     const { context, page, state, emitState, shot, overflow } = await open({ viewport, theme, setup: s => {
+      s.agents[1].name = 'A patient reviewer of parsers and very old configuration files'
       s.projects = s.projects.map((item, index) => ({ ...item, conversationCount: index === 0 ? 3 : 0, lastActivityAt: stamp(40 - index) }))
       for (const [index, name] of ['Home automation', 'Recipe site', 'Budget sheets', 'Photo archive', 'Old experiments'].entries())
         s.projects.push(project(uuid(1500 + index), name, { conversationCount: index + 1, lastActivityAt: stamp(30 - index) }))
@@ -3012,6 +3015,9 @@ try {
       await rail.locator('.coding-row').first().waitFor()
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
       await shot(`list-project-${size}-${theme}`)
+      const row = await rail.locator('.coding-row', { hasText: 'Explore the parser' }).locator('.coding-row-branch').evaluate(line => [...line.children].map(part =>
+        ({ width: part.getBoundingClientRect().width, end: part.getBoundingClientRect().right <= line.getBoundingClientRect().right + 1, cut: getComputedStyle(part).textOverflow })))
+      assert.ok(row.length === 2 && row.every(part => part.width > 40 && part.end && part.cut === 'ellipsis'), `branch and agent both show: ${JSON.stringify(row)}`)
     })
     await check(`one list ${size} ${theme}: a coding conversation shows its controls`, async () => {
       await rail.locator('.coding-row', { hasText: 'Add the coding UI' }).click()
@@ -3129,6 +3135,18 @@ try {
       await page.locator('#conversation-subagents').focus()
       await page.keyboard.type('f')
       assert.equal(await page.evaluate(() => document.activeElement?.id), 'conversation-subagents')
+      await onPage()
+      // By mouse the list keeps the focus after it closed; what is typed then is a message, not another choice.
+      const list = page.locator('#conversation-subagents'), chosen = await list.inputValue()
+      const saves = () => state.requests.filter(request => request.method === 'PUT' && request.path.endsWith('/subagent-number')).length
+      const saved = saves()
+      await list.click()
+      await list.click()
+      assert.equal(await list.evaluate(element => element === document.activeElement && !element.matches(':open')), true)
+      await page.keyboard.type('Now add tests')
+      assert.equal(await message.inputValue(), 'Now add tests')
+      assert.deepEqual([await list.inputValue(), saves()], [chosen, saved], 'the choice stays')
+      await clear()
       await inspector.getByRole('tab', { name: /^Terminal/ }).click()
       await inspector.getByRole('button', { name: 'New terminal' }).click()
       await inspector.getByRole('tab', { name: /Terminal 1/ }).waitFor()
@@ -3355,6 +3373,22 @@ try {
       await wait()
       for (let click = 0; click < 2; click++) await rail.getByRole('checkbox', { name: 'Show finished' }).click()
       assert.equal(await page.evaluate(() => document.activeElement?.type), 'checkbox')
+      await press()
+      assert.equal(stopped().at(-1), run)
+      await stop.waitFor({ state: 'detached' })
+      await wait()
+    })
+    await check('Escape closes an open list, and stops the response once the list that keeps the focus is closed', async () => {
+      const list = page.locator('#conversation-subagents'), before = stopped().length
+      const run = await running(649)
+      await wait()
+      await list.click()
+      assert.equal(await list.evaluate(element => element.matches(':open')), true)
+      await press()
+      assert.equal(await list.evaluate(element => element.matches(':open')), false)
+      assert.equal(stopped().length, before, 'the key only closed the list')
+      assert.equal(await page.evaluate(() => document.activeElement?.id), 'conversation-subagents')
+      await wait()
       await press()
       assert.equal(stopped().at(-1), run)
       await stop.waitFor({ state: 'detached' })

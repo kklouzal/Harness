@@ -324,6 +324,84 @@ public sealed class RunProviderPlacesTests
         Assert.Equal(RunRoom.Any, places.RoomFor(provider, Token));
     }
 
+    // llama.cpp serves what waits for a slot in the order it came, so a team's requests there would all go before a person's.
+    [Theory]
+    [InlineData(1, 1)]
+    [InlineData(2, 1)]
+    [InlineData(4, 4)]
+    [InlineData(null, 6)]
+    public async Task ATeamSendsASmallServerNoMoreThanItsFreeSlotsTake(int? slots, int sent)
+    {
+        var clock = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
+        var (places, _) = new Servers { Slots = slots }.Places(clock);
+        var provider = Provider(ProviderTypes.LlamaCpp, LlamaUrl);
+        var team = Take(places, provider, 6, subagent: true).Select(member => member.EnterAsync(Token).AsTask()).ToArray();
+        await EventuallyAsync(sent);
+        var person = await EnterAsync(places.Take(provider, subagent: false)); // Never held back.
+        if (slots is null) return;
+        // One answer: the next slot is the person's, except of two, where the team keeps its own.
+        await AcceptAsync(await team.First(call => call.IsCompleted));
+        await EventuallyAsync(slots == 2 ? 2 : sent);
+        await AcceptAsync(person);
+        await EventuallyAsync(slots == 2 ? 2 : sent + 1);
+
+        async Task EventuallyAsync(int count)
+        {
+            for (var tries = 0; tries < 500 && team.Count(call => call.IsCompleted) < count; tries++) await Task.Delay(10, Token);
+            await Task.Delay(50, Token);
+            Assert.Equal(count, team.Count(call => call.IsCompletedSuccessfully));
+        }
+    }
+
+    // The fault: a memory, skill or feedback job went to llama.cpp whatever ran there, so a person's next request stood behind it.
+    [Theory]
+    [InlineData(1, 1)]
+    [InlineData(2, 1)]
+    [InlineData(4, 4)]
+    [InlineData(null, 6)]
+    public async Task ABackgroundJobTakesOnlyAFreeSlotOfASmallServer(int? slots, int requests)
+    {
+        var clock = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
+        var (places, _) = new Servers { Slots = slots }.Places(clock);
+        var gate = Gate(clock, null, places);
+        var provider = Provider(ProviderTypes.LlamaCpp, LlamaUrl);
+        var team = new List<RunProviderPlaces.Place.Call>();
+        foreach (var member in Take(places, provider, requests, subagent: true))
+        {
+            Assert.True(await AdmitAsync(BackgroundProviderWorkload.MemoryCuration));
+            team.Add(await EnterAsync(member));
+        }
+        Assert.Equal(slots is null, await AdmitAsync(BackgroundProviderWorkload.MemoryCuration));
+        if (slots is null) return;
+        // One job goes after ten minutes all the same.
+        var waited = TimeSpan.Zero;
+        for (; !await AdmitAsync(BackgroundProviderWorkload.MemoryCuration); waited += BackgroundProviderLoadGate.RecheckDelay)
+            clock.Advance(BackgroundProviderLoadGate.RecheckDelay);
+        Assert.Equal(BackgroundProviderLoadGate.MaximumDeferral, waited);
+
+        // A free slot, which the job's request then holds against another job and the team, but not against a person.
+        await AcceptAsync(team[0]);
+        Assert.True(await AdmitAsync(BackgroundProviderWorkload.SkillLearning));
+        var request = gate.BeginRequest(provider)!;
+        Assert.False(await AdmitAsync(BackgroundProviderWorkload.FeedbackCuration));
+        var next = places.Take(provider, subagent: true).EnterAsync(Token).AsTask();
+        await AcceptAsync(await EnterAsync(places.Take(provider, subagent: false)));
+        Assert.False(next.IsCompleted);
+        request.Dispose();
+        request.Dispose();
+        var answered = await next.WaitAsync(TimeSpan.FromSeconds(10), Token);
+        Assert.False(await AdmitAsync(BackgroundProviderWorkload.FeedbackCuration));
+        await AcceptAsync(answered);
+        Assert.True(await AdmitAsync(BackgroundProviderWorkload.FeedbackCuration));
+
+        // A person's request leaves a job no slot only where people and jobs share them.
+        for (var call = 1; call < team.Count; call++) await AcceptAsync(team[call]);
+        foreach (var person in Take(places, provider, requests)) await EnterAsync(person);
+        Assert.Equal(slots == 2, await AdmitAsync(BackgroundProviderWorkload.FeedbackCuration));
+
+        Task<bool> AdmitAsync(BackgroundProviderWorkload workload) => gate.TryAdmitAsync(provider, workload, Token);
+    }
+
     [Fact]
     public async Task AProviderThatIsDownStartsNoSubagentAndGetsNoRequest()
     {
@@ -380,8 +458,9 @@ public sealed class RunProviderPlacesTests
         Assert.True(outages.IsDown(provider.Id));
 
         Task<bool> AdmitAsync() => gate.TryAdmitAsync(provider, BackgroundProviderWorkload.MemoryCuration, Token);
+        // A full TensorFold queue answers 503 and says when to come back.
         Task<bool> RefusedAsync(TimeSpan? retryAfter) => gate.DeferForOutageAsync(provider, Guid.NewGuid(),
-            new ProviderHttpStatusException("Too many requests.", 429, retryAfter), Token);
+            new ProviderTransientCompletionException(retryAfter is null ? 429 : 503, retryAfter), Token);
         async Task HeldForAsync(TimeSpan wait, bool admitted = true)
         {
             Assert.False(await AdmitAsync());
@@ -421,7 +500,7 @@ public sealed class RunProviderPlacesTests
         Task<bool> AdmitAsync() => gate.TryAdmitAsync(provider, BackgroundProviderWorkload.SkillLearning, Token);
     }
 
-    private static BackgroundProviderLoadGate Gate(TimeProvider clock, ProviderOutageTracker? outages, RunProviderPlaces places) =>
+    internal static BackgroundProviderLoadGate Gate(TimeProvider clock, ProviderOutageTracker? outages, RunProviderPlaces places) =>
         new(new TensorFoldServerStatsReader(new Servers().Http, NullLogger<TensorFoldServerStatsReader>.Instance, clock),
             NullLogger<BackgroundProviderLoadGate>.Instance, clock, outages, places);
 
@@ -631,7 +710,7 @@ public sealed class RunProviderPlacesTests
     private static IConfiguration Configuration(params (string Key, string? Value)[] values) => new ConfigurationBuilder()
         .AddInMemoryCollection(values.Where(item => item.Value is not null).ToDictionary(item => item.Key, item => item.Value)).Build();
 
-    private sealed class Servers
+    internal sealed class Servers
     {
         internal int? Lanes { get; set; }
         internal int? Slots { get; set; }

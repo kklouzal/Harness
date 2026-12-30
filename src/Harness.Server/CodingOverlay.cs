@@ -364,7 +364,7 @@ internal static class CodingOverlay
                 SELECT m.id FROM messages m JOIN authority ON authority.id=m.run_id
                 WHERE m.id=@anchor AND m.run_sequence=0 AND m.role='user' AND m.execution_scope_id=@scope
             ), retired AS (
-                DELETE FROM coding_frames f USING anchor WHERE f.scope_id=@scope AND f.window_key<>@window
+                DELETE FROM coding_frames f USING anchor WHERE {RuntimeStatusFrames.RetiredSql}
             ), recorded AS (
                 INSERT INTO coding_frames(scope_id,window_key,anchor_message_id,run_id,mode,content)
                 SELECT @scope,@window,anchor.id,@run,@mode,@content FROM anchor

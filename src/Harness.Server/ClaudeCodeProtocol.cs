@@ -1,12 +1,14 @@
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 internal sealed record ClaudeCodeModel(string Id, string? ResolvedModel, string DisplayName,
     string Description, IReadOnlyList<string>? Efforts, bool Qualified);
 
 internal sealed record ClaudeCodeCatalog(IReadOnlyList<ClaudeCodeModel> Models);
 
-internal static class ClaudeCodeProtocol
+internal static partial class ClaudeCodeProtocol
 {
     internal const string ServerName = "harness";
     internal const string ToolPrefix = "mcp__harness__";
@@ -71,6 +73,21 @@ internal static class ClaudeCodeProtocol
             throw Failure("ambiguous native model capabilities");
         return matches[0];
     }
+
+    /// <summary>
+    /// The largest picture a model gets as it was sent. The native CLI (2.1.358) shrinks a tool's picture with an edge over 2,000
+    /// pixels, and the API one over its model's own limits: 4,784 squares of 28 pixels from Claude 4.7 on, 1,568 squares and no
+    /// edge over 1,568 pixels for every other model (platform.claude.com/docs/en/build-with-claude/vision, "Resolution and token
+    /// cost"). A name without a version gets the smaller limits, which fit every model.
+    /// </summary>
+    internal static ImagePixelLimits ImagePixels(string model) =>
+        ModelVersion().Match(model) is { Success: true } version
+        && (int.Parse(version.Groups[1].ValueSpan, CultureInfo.InvariantCulture),
+            version.Groups[2].Success ? int.Parse(version.Groups[2].ValueSpan, CultureInfo.InvariantCulture) : 0).CompareTo((4, 7)) >= 0
+            ? new(2000, 28, 4784) : new(1568, 28, 1568);
+
+    [GeneratedRegex(@"^claude-[a-z]+-(\d{1,2})(?:-(\d{1,2}))?(?!\d)")]
+    private static partial Regex ModelVersion();
 
     internal static ProviderAuthenticationStatus Authentication(JsonElement value, int exitCode)
     {

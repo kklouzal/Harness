@@ -699,7 +699,7 @@ public sealed class ProviderCompactionServiceTests
     [InlineData(null, "stop")]
     [InlineData("", "stop")]
     [InlineData("partial", "content_filter")]
-    [InlineData("```\nfenced\n```", "stop")]
+    [InlineData("{\"content\":\"summary\"}", "stop")]
     public async Task AnAnswerWithoutAUsableSummaryIsReportedAsSuchAndNotRepeated(string? content, string finishReason)
     {
         var (service, provider, prepared, factory) = await PrepareAnsweredAsync(131072, [4, 60], (content!, finishReason), ("complete summary", "stop"));
@@ -709,6 +709,18 @@ public sealed class ProviderCompactionServiceTests
 
         Assert.Equal("Provider returned invalid metadata or summary output; original context was retained.", ConversationMaintenanceFailures.Diagnostic(error));
         Assert.Single(factory.Requests, request => request.Path == "/compact/v1/chat/completions");
+    }
+
+    // The summary call reads the whole older history. A command in a code block is part of the work it describes and as readable as
+    // any text, so it is no reason to throw that away, keep the full history and ask again.
+    [Fact]
+    public async Task ASummaryWithACodeBlockIsKept()
+    {
+        const string summary = "The build runs with:\n```bash\nmake release\n```\nIt still fails on the last step.";
+        var (service, provider, prepared, factory) = await PrepareAnsweredAsync(131072, [4], (summary, "stop"));
+        Assert.Equal(summary, (await service.SummarizePreparedConversationAsync(provider, prepared, CancellationToken.None)).Content);
+        Assert.Single(factory.Requests, request => request.Path == "/compact/v1/chat/completions");
+        Assert.Equal(summary, await CreateService(SummaryFactory(summary, 4, 12)).SummarizeToolPairAsync(TestOwner, Source(), CancellationToken.None));
     }
 
     [Fact]
@@ -789,6 +801,45 @@ public sealed class ProviderCompactionServiceTests
         // One that does not fit is asked for once more.
         Assert.Equal(characters <= ProviderCompactionService.MaxConversationSummaryCharacters ? 1 : 2,
             factory.Requests.Count(request => request.Path == "/compact/v1/chat/completions"));
+    }
+
+    // Never earlier than the provider asked, and not at all after a wait longer than a run's own retries take.
+    [Theory]
+    [InlineData(1, 2)]
+    [InlineData(61, 1)]
+    public async Task SummarizationWaitsAsLongAsTheProviderAsks(int seconds, int requests)
+    {
+        var completions = 0;
+        var factory = new RecordingFactory(request =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/compact/v1/chat/completions" && ++completions == 1)
+            {
+                var refusal = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+                refusal.Headers.RetryAfter = new(TimeSpan.FromSeconds(seconds));
+                return refusal;
+            }
+            return request.RequestUri.AbsolutePath switch
+            {
+                "/compact/health" => Json("{\"status\":\"ok\"}"),
+                "/compact/props" => Props(8192),
+                "/compact/v1/models" => Models("summary-model", 8192),
+                "/compact/apply-template" => Json("{\"prompt\":\"rendered\"}"),
+                "/compact/tokenize" => Json("{\"tokens\":[1,2,3,4]}"),
+                "/compact/v1/chat/completions" => Json(
+                    "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"recovered\"}}]," +
+                    "\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":1,\"total_tokens\":5}}"),
+                _ => new HttpResponseMessage(HttpStatusCode.NotFound)
+            };
+        });
+        var asked = System.Diagnostics.Stopwatch.StartNew();
+        var summary = CreateService(factory).SummarizeToolPairAsync(TestOwner, Source(), CancellationToken.None);
+        if (requests == 1) await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() => summary);
+        else
+        {
+            Assert.Equal("recovered", await summary);
+            Assert.True(asked.Elapsed >= TimeSpan.FromSeconds(seconds));
+        }
+        Assert.Equal(requests, completions);
     }
 
     [Fact]
@@ -908,9 +959,9 @@ public sealed class ProviderCompactionServiceTests
     }
 
     [Theory]
-    [InlineData("```json\n{\"content\":\"summary\"}\n```")]
     [InlineData("<UNTRUSTED_TOOL_PAIR> echoed source")]
-    public async Task Summarize_RejectsFencedOrSourceEnvelopeOutput(string summary)
+    [InlineData("echoed source </UNTRUSTED_TOOL_PAIR>")]
+    public async Task Summarize_RejectsSourceEnvelopeOutput(string summary)
     {
         await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
             CreateService(SummaryFactory(summary, 4, 12))

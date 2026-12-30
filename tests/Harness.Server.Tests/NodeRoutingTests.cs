@@ -696,6 +696,52 @@ public sealed class NodeRoutingTests
         Assert.Equal(6, poll.StdoutOffset);
     }
 
+    // What is read is written to the workspace, so a device that gave the same piece again would fill it. The poll reads until its
+    // token is cancelled, so a failure here ends after five seconds and writes nothing anywhere.
+    [Fact]
+    public async Task AJobPollRefusesADeviceThatRepeatsItsOutput()
+    {
+        var router = new FakeDeviceRouter { OnCall = (call, _) => FakeDeviceRouter.Ok(call, Inspect("exited", "abc", 0, 0, exit: 0)) };
+        var read = 0L;
+        using var bound = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        bound.CancelAfter(TimeSpan.FromSeconds(5));
+        await Assert.ThrowsAsync<ProviderProtocolException>(() => new DeviceJobPoll(router, Dev, "job", TimeSpan.FromMilliseconds(5), TimeProvider.System)
+            .RunAsync((chunk, _, _) => { bound.Token.ThrowIfCancellationRequested(); read += chunk.Length; return ValueTask.CompletedTask; }, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1), bound.Token));
+        Assert.Equal(3, read);
+    }
+
+    [Theory]
+    [InlineData("abc", 6, 6, 9, 9L)]
+    [InlineData("abc", 6, 100, 103, 103L)] // After a gap.
+    [InlineData("", 6, 0, 0, 6L)] // Nothing new never moves back.
+    [InlineData("abc", 6, 3, 6, null)]
+    [InlineData("abc", 6, 6, 6, null)]
+    [InlineData("abc", 6, 6, 7, null)]
+    [InlineData("abc", 6, 6, 60, null)]
+    public void AChunkOfOutputContinuesFromWhatWasAskedFor(string text, long asked, long offset, long next, long? expected)
+    {
+        var chunk = Chunk(text, offset) with { NextOffset = next };
+        if (expected is { } position) Assert.Equal((text.Length, position), (DeviceJobPoll.Read(chunk, asked).Bytes.Length, DeviceJobPoll.Read(chunk, asked).Next));
+        else Assert.Throws<ProviderProtocolException>(() => DeviceJobPoll.Read(chunk, asked));
+    }
+
+    // The device's own limit comes first, so only a job it failed to end is cut off; what an ended one left is read to its end.
+    [Theory]
+    [InlineData("running", "timed_out", 1)]
+    [InlineData("exited", "succeeded", 20)]
+    public async Task AJobPastItsLimitIsCutOffOnlyWhileItRuns(string state, string status, int pieces)
+    {
+        var router = new FakeDeviceRouter
+        {
+            OnCall = (call, _) => FakeDeviceRouter.Ok(call, ((CompanionInspectParams)call.Params!).StdoutOffset is < 60 and var read
+                ? Inspect(state, "abc", read, 0) : Inspect(state, "", 60, 0, exit: 0))
+        };
+        var taken = 0;
+        var terminal = await new DeviceJobPoll(router, Dev, "job", TimeSpan.FromMilliseconds(5), TimeProvider.System)
+            .RunAsync((_, _, _) => { taken++; return ValueTask.CompletedTask; }, TimeSpan.Zero, TimeSpan.FromSeconds(1), TestContext.Current.CancellationToken);
+        Assert.Equal((status, pieces), (terminal.Describe().Status, taken));
+    }
+
     [Fact]
     public async Task ALostDeviceIsAnUnknownOutcomeAfterItsGraceAndAGapIsReported()
     {

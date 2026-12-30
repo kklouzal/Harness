@@ -1,5 +1,5 @@
 import { useEffect } from 'react'
-import { panelOpen } from './escapeStop.ts'
+import { isClosedList, panelOpen } from './escapeStop.ts'
 
 // Typing on a conversation page starts the message: with the keyboard nowhere in particular, the message box takes the
 // focus while the key is still going down, so the browser puts that first character (or the start of a composition) into
@@ -31,24 +31,32 @@ const usesLetters = [
   ...['textbox', 'searchbox', 'combobox', 'spinbutton', 'listbox', 'menu', 'menubar', 'tree', 'grid', 'application'].map((role) => `[role="${role}"]`),
 ].join(', ')
 
-/** The message box, when what is typed now can only be meant for it. */
-function freeMessageBox(): HTMLTextAreaElement | null {
+/** The message box, when what is typed now can only be meant for it. `pointed` is the select last used with the mouse: once its list
+ * is closed, letters would change the choice just made. Someone who came to a select with the keyboard searches it by letters. */
+function freeMessageBox(pointed: Element | null): HTMLTextAreaElement | null {
   const box = document.querySelector<HTMLTextAreaElement>('textarea#message')
   if (!box || box.disabled || box.readOnly || box.getClientRects().length === 0) return null
-  return document.activeElement?.closest(usesLetters) || panelOpen() ? null : box
+  const user = document.activeElement?.closest(usesLetters)
+  return user && !(user === pointed && isClosedList(user)) || panelOpen() ? null : box
 }
 
 /** Listens while `enabled`: typing and pasting outside any field go to the message box (`#message`). */
 export function useTypeToMessage(enabled: boolean): void {
   useEffect(() => {
     if (!enabled) return
+    let pointed: Element | null = null
+    const pressed = (event: PointerEvent) => {
+      const hit = event.target instanceof Element ? event.target.closest('select, label') : null
+      pointed = hit instanceof HTMLLabelElement ? hit.control : hit
+    }
     const typed = (event: KeyboardEvent) => {
+      if (event.key === 'Tab') pointed = null
       if (writesText({ key: event.key, ctrlKey: event.ctrlKey, altKey: event.altKey, metaKey: event.metaKey,
         altGraph: event.getModifierState('AltGraph'), composing: event.isComposing || event.keyCode === 229, taken: event.defaultPrevented }))
-        freeMessageBox()?.focus()
+        freeMessageBox(pointed)?.focus()
     }
     const pasted = (event: ClipboardEvent) => {
-      const box = event.defaultPrevented || !event.clipboardData ? null : freeMessageBox()
+      const box = event.defaultPrevented || !event.clipboardData ? null : freeMessageBox(pointed)
       if (!box) return
       event.preventDefault()
       box.focus()
@@ -56,9 +64,11 @@ export function useTypeToMessage(enabled: boolean): void {
       const again = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: event.clipboardData })
       if (box.dispatchEvent(again)) document.execCommand('insertText', false, event.clipboardData!.getData('text/plain'))
     }
+    window.addEventListener('pointerdown', pressed, true)
     window.addEventListener('keydown', typed)
     window.addEventListener('paste', pasted)
     return () => {
+      window.removeEventListener('pointerdown', pressed, true)
       window.removeEventListener('keydown', typed)
       window.removeEventListener('paste', pasted)
     }

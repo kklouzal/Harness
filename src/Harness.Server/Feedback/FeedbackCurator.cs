@@ -555,6 +555,7 @@ internal sealed class FeedbackCurator(
                 deadline.CancelAfter(call.Provider.RequestTimeout);
                 try
                 {
+                    using var request = loadGate.BeginRequest(call.Provider);
                     result = await executor.ExecuteTurnAsync(call.Provider, new HarnessTurnRequest(messages.ToArray(), call.Provider.Model,
                         Tools: tools,
                         MaxCompletionTokens: FeedbackCuratorBudget.CompletionTokensPerCall,

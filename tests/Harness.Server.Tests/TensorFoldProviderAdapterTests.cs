@@ -208,7 +208,11 @@ public sealed class TensorFoldProviderAdapterTests
     public async Task CompletionHttpFailuresPreserveTransientStatus(HttpStatusCode status)
     {
         var factory = new TensorFoldTestHttpClientFactory((_, _) =>
-            Task.FromResult(TensorFoldTestHttpClientFactory.Json("{}", status)));
+        {
+            var refusal = TensorFoldTestHttpClientFactory.Json("{}", status);
+            refusal.Headers.RetryAfter = new(TimeSpan.FromSeconds(7));
+            return Task.FromResult(refusal);
+        });
         IProviderTextCompletionCapability adapter = CreateAdapter(factory, ThinkingTestConfiguration.UnavailableMetadata());
 
         var error = await Assert.ThrowsAsync<ProviderTransientCompletionException>(() =>
@@ -217,6 +221,7 @@ public sealed class TensorFoldProviderAdapterTests
                 TestContext.Current.CancellationToken));
 
         Assert.Contains($"HTTP {(int)status}", error.Message, StringComparison.Ordinal);
+        Assert.Equal(TimeSpan.FromSeconds(7), error.RetryAfter);
         Assert.Single(factory.Requests);
     }
 
