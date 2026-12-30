@@ -106,7 +106,7 @@ pub const ELEVATION_NOTE: &str = "Your system may ask for your password for that
 #[cfg(unix)]
 pub const REPLACE_HOW: &str = "In a terminal, type the file's path, then a space and --replace.";
 #[cfg(unix)]
-pub const TRAY_NOTE: &str = "Look for the Harness icon in your system tray or panel. It shows what the agent is doing, and its menu has Activity, Settings, Stop Agent and Exit.";
+pub const TRAY_NOTE: &str = "Look for the Harness icon in your system tray or panel, or for its small window on a desktop without one. It shows what the agent is doing, and its menu has Activity, Settings, Stop Agent and Exit.";
 
 /// Asks a yes/no question. On Linux only a terminal can answer; no answer means no.
 #[cfg(unix)]
@@ -131,8 +131,37 @@ pub fn run_elevated(program: &Path, args: &[&str]) -> Result<bool, Failure> {
     if !Path::new(PKEXEC).exists() {
         return Err(Failure::new(crate::failure::codes::TRUST_APPROVAL_REQUIRED, "pkexec is not available, so the root certificate cannot be installed."));
     }
-    let status = std::process::Command::new(PKEXEC).arg(program).args(args).status().map_err(|e| Failure::new(crate::failure::codes::TRUST_APPROVAL_REQUIRED, format!("pkexec: {e}")))?;
+    let mut command = std::process::Command::new(PKEXEC);
+    let unseen = has_display() && !in_terminal_window();
+    if unseen {
+        // With no agent in the desktop session pkexec asks on the controlling terminal, and for a program the desktop
+        // started that is the console behind it, where nobody ever sees the question.
+        command.arg("--disable-internal-agent");
+    }
+    let status = command.arg(program).args(args).status().map_err(|e| Failure::new(crate::failure::codes::TRUST_APPROVAL_REQUIRED, format!("pkexec: {e}")))?;
+    if unseen && status.code() == Some(PKEXEC_NOT_AUTHORIZED) {
+        return Err(Failure::new(
+            crate::failure::codes::TRUST_APPROVAL_REQUIRED,
+            "Your password was not accepted, or this desktop could not ask for it. If no password window came up, start a polkit agent first, or run this in a terminal.",
+        ));
+    }
     Ok(status.success())
+}
+
+/// What pkexec exits with when nobody could authorize, as opposed to somebody closing the question.
+#[cfg(unix)]
+const PKEXEC_NOT_AUTHORIZED: i32 = 127;
+
+/// Whether this program's terminal is a window or a remote login, not a console or nothing.
+#[cfg(unix)]
+fn in_terminal_window() -> bool {
+    std::fs::read_to_string("/proc/self/stat").ok().and_then(|stat| controlling_terminal(&stat)).is_some_and(|device| (136..=143).contains(&libc::major(device)))
+}
+
+/// The device number in a `/proc/PID/stat` line. The program's name before it can hold anything, brackets too.
+#[cfg(unix)]
+fn controlling_terminal(stat: &str) -> Option<libc::dev_t> {
+    stat.rsplit_once(')')?.1.split_whitespace().nth(4)?.parse().ok()
 }
 
 /// A native file choice for the generic installer: Linux relies on the command line or a prompt.
@@ -601,6 +630,17 @@ mod tests {
         assert_eq!(exec_argument(r"/h/\x"), r#""/h/\\\\x""#);
         assert_eq!(exec_argument("/h/a%fb"), r#""/h/a%%fb""#, "not a field code");
         assert_eq!(exec_argument("/h/a\nb"), r#""/h/a\nb""#);
+    }
+
+    /// Seen on Hyprland: a program the desktop starts has the compositor's own console, major 4, as its terminal.
+    #[cfg(unix)]
+    #[test]
+    fn a_terminal_window_is_told_from_the_console_behind_the_desktop() {
+        let terminal = |stat: &str| super::controlling_terminal(stat).map(|device| (libc::major(device), libc::minor(device)));
+        assert_eq!(terminal("637 (a (b) c) S 636 637 460 1026 637 4194560"), Some((4, 2)));
+        assert_eq!(terminal("900 (bash) S 899 900 900 34817 900 4194304"), Some((136, 1)));
+        assert_eq!(terminal("900 (bash) S 899 900 900 0 -1 4194304"), Some((0, 0)));
+        assert_eq!(terminal("garbage"), None);
     }
 
     /// Two uninstalls before the next sign-in each queue their own copy's deletion (the first was overwritten before).

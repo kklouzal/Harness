@@ -316,9 +316,9 @@ fn draw_progress(ui: &mut egui::Ui, steps: &[String], current: usize) {
         } else {
             (StepState::Waiting, egui::RichText::new(step).weak())
         };
-        ui.horizontal(|ui| {
+        ui.horizontal_top(|ui| {
             step_mark(ui, state);
-            ui.label(text);
+            ui.add(egui::Label::new(text).wrap());
         });
     }
 }
