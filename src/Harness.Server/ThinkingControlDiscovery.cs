@@ -418,17 +418,22 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
             _ => null
         };
         if (field is null) return profile;
+        var kept = (Steps: false, Replies: false);
         if (profile.ReplayPolicy == ProviderReasoningReplayPolicy.Unknown)
         {
-            var kept = await RendersEarlierReasoningAsync(profile.KeepingReasoning(field));
             // A server that renders no conversation at all does not with a switch either.
-            if (kept != false) return kept is null ? profile : profile.KeepingReasoning(field);
+            if (await RenderedAsync(profile.KeepingReasoning(field)) is not { } byItself) return profile;
+            kept = byItself;
         }
+        if (kept is { Steps: true, Replies: true }) return profile.KeepingReasoning(field);
+        // The steps with tool calls are nearly all of a run's reasoning. Gemma 4's switch keeps those alone: its model card wants
+        // the reasoning of other replies gone at the next user message.
         var switched = profile.KeepingReasoning(field, ReplaySwitches);
-        return await RendersEarlierReasoningAsync(switched) == true ? switched : profile;
+        if (await RenderedAsync(switched) is { Steps: true } more && (more.Replies || !kept.Steps)) return switched;
+        return kept.Steps ? profile.KeepingReasoning(field) : profile;
 
-        // Null when the server gave no rendered text.
-        async Task<bool?> RendersEarlierReasoningAsync(ProviderThinkingProfile candidate)
+        // Which reasoning of the earlier turn is in the rendered text; null when the server gave none.
+        async Task<(bool Steps, bool Replies)?> RenderedAsync(ProviderThinkingProfile candidate)
         {
             var payload = ProbePayload(provider);
             payload["messages"] = OpenAiChatMessageTranslator.Translate(
@@ -462,7 +467,8 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
                 ? response.RootElement.TryGetProperty("prompt", out var prompt) && ConfigurationJson.TryReadString(prompt, out var text) ? text : null
                 : response.RootElement.TryGetProperty("token_strs", out var tokens) && tokens.ValueKind == JsonValueKind.Array
                     ? string.Concat(tokens.EnumerateArray().Select(token => ConfigurationJson.TryReadString(token, out var part) ? part : " ")) : null;
-            return rendered is null ? null : rendered.Contains(ReplayedStep, StringComparison.Ordinal) && rendered.Contains(ReplayedReply, StringComparison.Ordinal);
+            return rendered is null ? null
+                : (rendered.Contains(ReplayedStep, StringComparison.Ordinal), rendered.Contains(ReplayedReply, StringComparison.Ordinal));
         }
     }
 

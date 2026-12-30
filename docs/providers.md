@@ -687,7 +687,9 @@ back wherever the server or its template keeps it, and sends the template's own 
 | TensorFold | `preserve_reasoning: true`, or the same render through `/v1/tokenize` (a server says nothing when its template keeps reasoning only in requests with tools, as DeepSeek V4's does) | `reasoning_content` or the declared field, and the same switches when needed |
 
 The check generates nothing and is part of the discovery above. A template that keeps reasoning only with a switch gets the
-switch with every request, so the prompt stays the same from one request to the next. The reasoning counts in the prompt
+switch with every request, so the prompt stays the same from one request to the next. Gemma 4's switch keeps the reasoning of
+steps with tool calls and still drops that of the reply after them, as its model card asks; the server then reads
+only that reply again. The reasoning counts in the prompt
 size, the context limit and compaction like everything else that is sent. It makes the prompt longer, but the server has it
 cached. A template that drops earlier reasoning and has no switch still reads the turns after the previous user message
 again. That is the template's rule, and Harness does not work around it.

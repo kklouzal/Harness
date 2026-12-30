@@ -16,8 +16,10 @@ public sealed partial class RunWorkerPostgreSqlTests
     {
         /// <summary>Dropped, without a switch to keep it.</summary>
         Dropped,
-        /// <summary>Kept when preserve_thinking is true (Qwen3.6; Gemma 4 for turns with tool calls).</summary>
+        /// <summary>Kept when preserve_thinking is true (Qwen3.6).</summary>
         PreserveThinking,
+        /// <summary>Kept for the steps with tool calls alone when preserve_thinking is true (Gemma 4).</summary>
+        PreserveStepThinking,
         /// <summary>Kept when clear_thinking is false (GLM).</summary>
         ClearThinking,
         /// <summary>Kept whenever the request has tools (DeepSeek V4).</summary>
@@ -47,7 +49,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             var tools = request.TryGetProperty("tools", out var declared) && declared.GetArrayLength() > 0;
             var keeps = template switch
             {
-                EarlierReasoning.PreserveThinking => preserve ?? Switch("preserve_thinking") ?? false,
+                EarlierReasoning.PreserveThinking or EarlierReasoning.PreserveStepThinking => preserve ?? Switch("preserve_thinking") ?? false,
                 EarlierReasoning.ClearThinking => preserve ?? !(Switch("clear_thinking") ?? true),
                 EarlierReasoning.KeptWithTools => tools,
                 _ => template == EarlierReasoning.Kept
@@ -60,7 +62,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                 var message = messages[index];
                 var role = message.GetProperty("role").GetString()!;
                 prompt.Append("<|").Append(role).Append("|>");
-                if (role == "assistant" && (keeps || index > lastUser))
+                if (role == "assistant" && (index > lastUser
+                    || keeps && (template != EarlierReasoning.PreserveStepThinking || message.TryGetProperty("tool_calls", out _))))
                     prompt.Append("<think>").Append(message.TryGetProperty(providerType == ProviderTypes.Vllm ? "reasoning" : "reasoning_content",
                         out var reasoning) ? reasoning.GetString() : "").Append("</think>");
                 if (message.TryGetProperty("content", out var content) && content.ValueKind != JsonValueKind.Null)
@@ -195,6 +198,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 data.Add(ProviderTypes.LlamaCpp, EarlierReasoning.PreserveThinking, ending);
                 data.Add(ProviderTypes.Vllm, EarlierReasoning.Dropped, ending);
                 data.Add(ProviderTypes.Vllm, EarlierReasoning.PreserveThinking, ending);
+                data.Add(ProviderTypes.Vllm, EarlierReasoning.PreserveStepThinking, ending);
             }
             return data;
         }
@@ -333,8 +337,9 @@ public sealed partial class RunWorkerPostgreSqlTests
                 var kept = SharedPrefix(known, prompt);
                 // A template that drops earlier reasoning and has no switch reads the last user message's turn again, no more.
                 if (template == EarlierReasoning.Dropped) Assert.InRange(kept, steps[^1].LastIndexOf("<|user|>", StringComparison.Ordinal), known.Length);
-                // Everything else goes on from the end of the last request, and from the end of a reply that was shown.
-                else if (ending is RunEnding.StoppedInReasoning or RunEnding.StoppedInTool or RunEnding.StoppedBeforeOutput or RunEnding.Failed)
+                // Everything else goes on from the end of the last request, and from the end of a reply that was shown,
+                // unless the template drops the reasoning of that reply.
+                else if (template == EarlierReasoning.PreserveStepThinking || ending is RunEnding.StoppedInReasoning or RunEnding.StoppedInTool or RunEnding.StoppedBeforeOutput or RunEnding.Failed)
                     Assert.InRange(kept, steps[^1].Length - opening.Length, known.Length);
                 else Assert.Equal(known.Length, kept);
             }

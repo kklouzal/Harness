@@ -89,7 +89,12 @@ public sealed class ThinkingControlDiscoveryTests
     [InlineData(ProviderTypes.TensorFold, false, null, "", "reasoning_content")]
     [InlineData(ProviderTypes.TensorFold, true, "preserve_thinking", "preserve_thinking=true,clear_thinking=false", "reasoning_content")]
     [InlineData(ProviderTypes.TensorFold, true, "other_switch", null, "reasoning_content")]
-    public async Task ATemplatesOwnSwitchForEarlierReasoningIsFoundByRendering(string type, bool metadata, string? needed, string? sent, string? field)
+    // Gemma 4 keeps the reasoning of steps with tool calls alone; a template may do so without a switch.
+    [InlineData(ProviderTypes.TensorFold, true, "preserve_thinking", "preserve_thinking=true,clear_thinking=false", "reasoning_content", true)]
+    [InlineData(ProviderTypes.Vllm, false, "preserve_thinking", "preserve_thinking=true,clear_thinking=false", "reasoning", true)]
+    [InlineData(ProviderTypes.Vllm, false, null, "", "reasoning", true)]
+    public async Task ATemplatesOwnSwitchForEarlierReasoningIsFoundByRendering(string type, bool metadata, string? needed, string? sent, string? field,
+        bool stepsAlone = false)
     {
         var discovery = new ThinkingControlDiscovery(new AsyncFactory(async (request, token) =>
         {
@@ -101,7 +106,8 @@ public sealed class ThinkingControlDiscoveryTests
             var kept = needed is null || root.TryGetProperty("chat_template_kwargs", out var arguments) && arguments.TryGetProperty(needed, out var value)
                 && value.GetBoolean() == (needed != "clear_thinking");
             var text = string.Concat(root.GetProperty("messages").EnumerateArray().Select(message =>
-                (kept && message.TryGetProperty(field ?? "reasoning", out var reasoning) ? reasoning.GetString() : "")
+                (kept && (!stepsAlone || message.TryGetProperty("tool_calls", out _))
+                    && message.TryGetProperty(field ?? "reasoning", out var reasoning) ? reasoning.GetString() : "")
                 + (message.TryGetProperty("content", out var content) ? content.ToString() : "")));
             Assert.False(root.TryGetProperty("max_tokens", out _));
             return type == ProviderTypes.Vllm
