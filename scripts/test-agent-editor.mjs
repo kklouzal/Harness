@@ -17,10 +17,10 @@ const htmlName = `.agent-editor-check-${randomUUID()}.html`
 const htmlPath = root + '/web/' + htmlName
 const agentA = '11111111-1111-4111-8111-111111111111'
 const agentB = '22222222-2222-4222-8222-222222222222'
-// As decodeAgent publishes them: an agent without a step limit has stepLimit null.
+// As decodeAgent publishes them: an agent without a step limit has stepLimit null, and one whose commands never move by themselves backgroundAfterSeconds null.
 const initialAgents = [
-  { id: agentA, ownerUserId: 'fixture-user', name: 'Alpha agent', systemPrompt: 'Original alpha instructions.', stepLimit: null, gender: null },
-  { id: agentB, ownerUserId: 'fixture-user', name: 'Beta agent', systemPrompt: 'Original beta instructions.', stepLimit: null, gender: null },
+  { id: agentA, ownerUserId: 'fixture-user', name: 'Alpha agent', systemPrompt: 'Original alpha instructions.', stepLimit: null, backgroundAfterSeconds: null, gender: null },
+  { id: agentB, ownerUserId: 'fixture-user', name: 'Beta agent', systemPrompt: 'Original beta instructions.', stepLimit: null, backgroundAfterSeconds: null, gender: null },
 ]
 const agentWrite = pathname => pathname.startsWith('/api/agents') && !/\/(active-memory|instruction-files)$/.test(pathname)
 const html = `<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/src/styles.css"></head><body>
@@ -207,7 +207,7 @@ try {
     await page.locator('#edit-agent-prompt').fill('Next instructions draft.')
     await releaseAndSettle(pending)
     // PUT replaces every editable field, so the (unchanged, unlimited) step limit and the (unset) gender are sent too.
-    assert.deepEqual(writes[0].body, { name: 'Submitted alpha', systemPrompt: 'Submitted instructions.', stepLimit: null, gender: null })
+    assert.deepEqual(writes[0].body, { name: 'Submitted alpha', systemPrompt: 'Submitted instructions.', stepLimit: null, backgroundAfterSeconds: null, gender: null })
     assert.equal((await cache()).find(agent => agent.id === agentA).name, 'Submitted alpha')
     assert.equal(await page.locator('#edit-agent-name').inputValue(), 'Next alpha draft')
     assert.equal(await page.locator('#edit-agent-prompt').inputValue(), 'Next instructions draft.')
@@ -230,7 +230,7 @@ try {
     assert.equal(await page.getByText('Unsaved changes', { exact: true }).count(), 1)
     await save.click()
     await page.getByText('Saved.', { exact: true }).waitFor()
-    assert.deepEqual(writes[0].body, { name: 'Alpha agent', systemPrompt: 'Original alpha instructions.', stepLimit: 25, gender: null })
+    assert.deepEqual(writes[0].body, { name: 'Alpha agent', systemPrompt: 'Original alpha instructions.', stepLimit: 25, backgroundAfterSeconds: null, gender: null })
     assert.equal((await cache()).find(agent => agent.id === agentA).stepLimit, 25)
     assert.equal(await limit.inputValue(), '25')
     // Clearing it saves an explicit null: unlimited again.
@@ -238,6 +238,25 @@ try {
     await save.click()
     await page.getByText('Saved.', { exact: true }).waitFor()
     assert.equal(writes[1].body.stepLimit, null)
+    assert.equal(writes.length, 2)
+  })
+
+  await scenario('the time before commands move to the background is blank for never, validated and saved with the agent', async ({ page, writes, cache }) => {
+    const save = page.getByRole('button', { name: 'Save changes', exact: true })
+    const after = page.getByLabel('Move to the background after (seconds)')
+    assert.equal(await after.inputValue(), '')
+    await after.fill('4')
+    await page.getByRole('alert').filter({ hasText: 'Enter a whole number from 5 to 86,400 seconds' }).waitFor()
+    assert.equal(await save.isDisabled(), true)
+    await after.fill('60')
+    await save.click()
+    await page.getByText('Saved.', { exact: true }).waitFor()
+    assert.equal(writes[0].body.backgroundAfterSeconds, 60)
+    assert.equal((await cache()).find(agent => agent.id === agentA).backgroundAfterSeconds, 60)
+    await after.fill('')
+    await save.click()
+    await page.getByText('Saved.', { exact: true }).waitFor()
+    assert.equal(writes[1].body.backgroundAfterSeconds, null)
     assert.equal(writes.length, 2)
   })
 
@@ -503,7 +522,7 @@ try {
     if (!await page.locator('#edit-agent-prompt').isVisible()) await select('Alpha agent')
     await page.locator('#edit-agent-prompt').waitFor({ state: 'visible' })
     const box = async selector => page.locator(selector).evaluate(element => { const r = element.getBoundingClientRect(); return { top: r.top, bottom: r.bottom } })
-    const surface = await box('.agent-prompt-surface'), prompt = await box('#edit-agent-prompt'), next = await box('.agent-limits-surface')
+    const surface = await box('.agent-prompt-surface'), prompt = await box('#edit-agent-prompt'), next = await box('[aria-labelledby="agent-limits-title"]')
     assert.ok(prompt.bottom <= surface.bottom, JSON.stringify({ surface, prompt }))
     assert.ok(surface.bottom <= next.top, JSON.stringify({ surface, next }))
     // The gender choice fits inside its section, without a horizontal page scroll.
