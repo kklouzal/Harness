@@ -37,10 +37,12 @@ const POLL = { activeMs: 5_000, idleMs: 60_000 }
 /** Unsaved edits, and the revision they were made on (null: before the first save). */
 export type HeartbeatEdits = { fields: HeartbeatDraft; revision: number | null }
 
-export function AgentHeartbeat({ agentId, edits, onEdits, providers, providerPlugins }: {
+export function AgentHeartbeat({ agentId, edits, onEdits, onSaved, providers, providerPlugins }: {
   agentId: string
   edits: HeartbeatEdits | null
   onEdits: (next: HeartbeatEdits | null) => void
+  /** These edits are saved. Called also when the card is gone by then, as after a change of view. */
+  onSaved: (saved: HeartbeatEdits) => void
   providers: readonly ProviderRecord[]
   providerPlugins: readonly ProviderPluginDescriptor[]
 }) {
@@ -66,7 +68,7 @@ export function AgentHeartbeat({ agentId, edits, onEdits, providers, providerPlu
   const heartbeat = view?.heartbeat ?? null
   const saved = heartbeatDraft(heartbeat, defaultProviderId)
   const draft = edits?.fields ?? saved
-  const open = view !== null && (heartbeat !== null || draft.enabled)
+  const open = view !== null && (heartbeat !== null || edits !== null || draft.enabled)
   const models = catalog?.providerId === draft.providerId && catalog.value?.availability === 'available' ? catalog.value.models : null
   const model = models?.find((item) => item.id === draft.model) ?? (draft.model ? null : models?.find((item) => item.isDefault) ?? models?.[0]) ?? null
   const modelId = draft.model || model?.id || ''
@@ -162,7 +164,8 @@ export function AgentHeartbeat({ agentId, edits, onEdits, providers, providerPlu
     }
     await write('save', async () => {
       const next = decodeHeartbeatView(await api<unknown>(path, jsonRequest(request.body, 'PUT')), agentId)
-      if (mountedRef.current) { show(next); onEdits(null) }
+      if (mountedRef.current) show(next)
+      onSaved(edits)
       return 'Saved.'
     }, 'The heartbeat could not be saved.')
   }, inSection)
@@ -260,7 +263,7 @@ export function AgentHeartbeat({ agentId, edits, onEdits, providers, providerPlu
           </select></label>
         <label>Model
           <select aria-describedby={described('model')} aria-invalid={refused?.field === 'model'} disabled={!models} id={`${id}-model`} onChange={(event) => change({ model: event.target.value, reasoningEffort: null })} value={modelId}>
-            {!model && <option value={draft.model}>{draft.model || (modelsError ? 'Unavailable' : 'Loading models…')}{draft.model && models ? ' (unavailable)' : ''}</option>}
+            {!model && <option value={draft.model}>{draft.model || (modelsError ? 'Unavailable' : draft.providerId ? 'Loading models…' : 'Choose a provider first')}{draft.model && models ? ' (unavailable)' : ''}</option>}
             {models?.map((item) => <option key={item.id} value={item.id}>{providerModelLabel(item)}</option>)}
           </select></label>
         <label>Thinking
@@ -293,7 +296,7 @@ export function AgentHeartbeat({ agentId, edits, onEdits, providers, providerPlu
       {channelsError && <small className="muted" role="status">The agent’s channels could not be read. The saved choice is kept.</small>}
     </fieldset>}
     {error && <p className="error" role="alert">{error}</p>}
-    {(open || edits) && <div className="agent-heartbeat-actions" ref={actions}>
+    {open && <div className="agent-heartbeat-actions" ref={actions}>
       <button className="primary-button" disabled={!edits || busy !== null} onClick={() => void save()} type="button">{busy === 'save' ? 'Saving…' : 'Save heartbeat'}</button>
       {heartbeat && (active
         ? <button className="secondary-button" disabled={busy !== null || Boolean(lastRun?.cancellationRequestedAt)} onClick={stop} type="button">{busy === 'stop' || lastRun?.cancellationRequestedAt ? 'Stopping…' : 'Stop'}</button>
