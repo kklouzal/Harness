@@ -16,13 +16,17 @@ internal sealed class ForegroundCommands(
     IRuntimeSettingsAccessor settings,
     ILogger<ForegroundCommands> logger,
     ExecJobSchedulingPolicy? schedulingPolicy = null,
-    TimeProvider? timeProvider = null)
+    TimeProvider? timeProvider = null,
+    RunSteeringCoordinator? steering = null)
 {
     internal const string OldEnvironmentError =
         "This command stays in the foreground: its execution environment is from an earlier release, which cannot move a running command. It can once the environment has restarted.";
     /// <summary>The bounds of an agent's setting (agents.background_after_seconds). Null, the default, moves nothing by itself.</summary>
     internal const int MinimumAfterSeconds = 5;
     internal const int MaximumAfterSeconds = RuntimeSettingsDefaults.MaximumForegroundExecTimeoutSeconds;
+    /// <summary>How long a command runs before it makes way for a message that the user gave the working agent: a short one ends
+    /// by then, and the agent reads its result with the message.</summary>
+    internal static readonly TimeSpan MakeWayAfter = TimeSpan.FromSeconds(MinimumAfterSeconds);
     internal static bool IsValidAfterSeconds(int? seconds) => seconds is null or (>= MinimumAfterSeconds and <= MaximumAfterSeconds);
 
     internal const string SchemaSql = """
@@ -56,8 +60,9 @@ internal sealed class ForegroundCommands(
     /// <param name="Settled">With <see cref="MoveState.Ended"/>: its processes are proved gone.</param>
     internal sealed record Move(MoveState State, string? Error = null, string? Receipt = null, bool Settled = true);
 
-    private sealed class Running(Command command, IExecRuntime runtime, ForegroundRequest request, Task<ExecTool.ExecResult> execution)
+    private sealed class Running(Command command, IExecRuntime runtime, ForegroundRequest request, Task<ExecTool.ExecResult> execution, long started)
     {
+        internal long Started { get; } = started;
         internal Lock Gate { get; } = new();
         internal Command Command { get; } = command;
         internal IExecRuntime Runtime { get; } = runtime;
@@ -77,10 +82,13 @@ internal sealed class ForegroundCommands(
         // A cold start spends neither the command's limit nor the time before it moves by itself.
         var environment = await runtime.ReadyAsync(runToken);
         var request = new ForegroundRequest(runToken, _time);
-        var running = new Running(command, runtime, request, RequestAsync());
+        var running = new Running(command, runtime, request, RequestAsync(), _time.GetTimestamp());
         _running[command.ExecutionId] = running;
         await using var automatic = command.MoveAfter is { } after
             ? _time.CreateTimer(_ => _ = MoveAutomaticallyAsync(running, after), null, after, Timeout.InfiniteTimeSpan) : null;
+        // The timer is for a message that already waited when the command started, or came in its first seconds.
+        await using var makeWay = _time.CreateTimer(_ => _ = MoveForMessageAsync(running), null, MakeWayAfter, Timeout.InfiniteTimeSpan);
+        if (steering is not null) steering.MessageAccepted += OnMessage;
         try
         {
             while (true)
@@ -112,7 +120,18 @@ internal sealed class ForegroundCommands(
                 return new(new("execution_failed", "", "", null, move.Error, ProcessSettlementConfirmed: true), null);
             }
         }
-        finally { _running.TryRemove(command.ExecutionId, out _); }
+        finally
+        {
+            if (steering is not null) steering.MessageAccepted -= OnMessage;
+            _running.TryRemove(command.ExecutionId, out _);
+        }
+
+        // The user gave the agent a message for the turn it works on (Steer), which reaches it only between its steps. A command
+        // that already runs for a while would hold it back, so it goes on in the background and its result follows as usual.
+        void OnMessage(Guid run)
+        {
+            if (run == command.Claim.Id && _time.GetElapsedTime(running.Started) >= MakeWayAfter) _ = MoveForMessageAsync(running);
+        }
 
         async Task<ExecTool.ExecResult> RequestAsync()
         {
@@ -162,6 +181,36 @@ internal sealed class ForegroundCommands(
         var move = await Begin(running, $"This command had run for {ExecTool.FormatTimeout(after)}, so Harness moved it to the background as this agent is set up.");
         if (move.State == MoveState.Refused && logger.IsEnabled(LogLevel.Information))
             logger.LogInformation("Command {ToolExecutionId} was not moved to the background automatically: {Reason}", running.Command.ExecutionId, move.Error);
+    }
+
+    // Moves the command when a message waits for its run: one for the run's next step, or one that a provider with steering of
+    // its own took while the command ran, which it reads after its tool call too.
+    private async Task MoveForMessageAsync(Running running)
+    {
+        var claim = running.Command.Claim;
+        try
+        {
+            await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, claim.OwnerUserId, CancellationToken.None))
+            {
+                await using var waits = new NpgsqlCommand("""
+                    SELECT EXISTS (SELECT 1 FROM run_steering_requests s JOIN tool_executions tool ON tool.id=@id
+                        WHERE s.run_id=@run AND (s.disposition='boundary' AND s.delivery_status='pending'
+                            OR s.disposition='steer' AND s.delivery_status='delivered' AND s.delivered_at>=tool.started_at));
+                    """, ownerDb.Connection);
+                waits.Parameters.AddWithValue("id", running.Command.ExecutionId);
+                waits.Parameters.AddWithValue("run", claim.Id);
+                if (await waits.ExecuteScalarAsync(CancellationToken.None) is not true) return;
+            }
+            var move = await Begin(running, "The user sent a message for this turn, so Harness moved this command to the background and the message reaches you now.");
+            if (move.State == MoveState.Refused && logger.IsEnabled(LogLevel.Information))
+                logger.LogInformation("Command {ToolExecutionId} did not make way for a message: {Reason}", running.Command.ExecutionId, move.Error);
+        }
+        catch (Exception exception)
+        {
+            // The message then waits for the command, as for any other step.
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(exception, "Command {ToolExecutionId} could not make way for a message", running.Command.ExecutionId);
+        }
     }
 
     private Task<Move> Begin(Running running, string reason)
