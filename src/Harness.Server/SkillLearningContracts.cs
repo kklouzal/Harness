@@ -383,7 +383,8 @@ internal static class SkillLearningContract
             // A method the user stated rests on their description: no tool result has to show its outcome.
             if ((!requested || RequestedReviewChecks.Contains(name, StringComparer.Ordinal)) && !(stated && name == "outcomeSupported"))
                 approved &= check.GetProperty("passed").GetBoolean();
-            At(path + ".reason", () => Text(check.GetProperty("reason"), MaxReviewReasonCharacters, false, violations, path + ".reason"));
+            // The reason only makes the model think before its verdict; nobody reads it, so its length never costs the verdict.
+            At(path + ".reason", () => Text(check.GetProperty("reason"), int.MaxValue, empty: true));
         }
         var refs = Collect(violations, references, () =>
         {
@@ -391,7 +392,8 @@ internal static class SkillLearningContract
             foreach (var issue in issues.EnumerateArray())
             {
                 var path = $"$.issues[{index}]";
-                At(path, () => Text(issue, MaxReviewIssueCharacters, false, violations, path));
+                // An issue counts, its text is not kept: only a blank one is unclear.
+                At(path, () => Text(issue, int.MaxValue, false, violations, path));
                 index++;
             }
             return Refs(root.GetProperty("evidenceRefs"), references, approved, "$.evidenceRefs", violations, corrections);

@@ -264,7 +264,7 @@ public sealed class SkillLearningTests
     }
 
     [Fact]
-    public void ReviewIssuesRequireBoundedNonemptyStrings()
+    public void ReviewIssuesRequireAFewNonemptyStringsOfAnyLength()
     {
         string Response(object issues) => JsonSerializer.Serialize(new
         {
@@ -274,11 +274,11 @@ public sealed class SkillLearningTests
             readRequests = Array.Empty<SkillLearningRead>()
         });
         foreach (var invalid in new object[] { "", new[] { "" }, new[] { " " }, new string?[] { null },
-            Enumerable.Repeat("Defect", SkillLearningContract.MaxReviewIssues + 1).ToArray(),
-            new[] { new string('x', SkillLearningContract.MaxReviewIssueCharacters + 1) } })
+            Enumerable.Repeat("Defect", SkillLearningContract.MaxReviewIssues + 1).ToArray() })
             Assert.Throws<SkillLearningResponseException>(() => SkillLearningContract.Review(Response(invalid), References));
-        var maximum = Enumerable.Repeat(new string('x', SkillLearningContract.MaxReviewIssueCharacters), SkillLearningContract.MaxReviewIssues).ToArray();
-        Assert.False(SkillLearningContract.Review(Response(maximum), References).Approved);
+        // An issue decides by being there; its text is not kept, so a long one is not worth another call.
+        var lengthy = Enumerable.Repeat(new string('x', 2 * SkillLearningContract.MaxReviewIssueCharacters), SkillLearningContract.MaxReviewIssues).ToArray();
+        Assert.False(SkillLearningContract.Review(Response(lengthy), References).Approved);
     }
 
     [Fact]
@@ -460,17 +460,17 @@ public sealed class SkillLearningTests
     }
 
     [Fact]
-    public void ReviewIssueBoundsAreReportedTogether()
+    public void EveryBlankReviewIssueIsReportedTogether()
     {
         var json = JsonSerializer.Serialize(new
         {
             checks = SkillContractTests.ReviewChecks(sourceFidelity: false, outcomeSupported: true, privacySafe: true, boundedApplicability: true),
             evidenceRefs = Array.Empty<string>(),
-            issues = new[] { new string('x', 501), "Fine", " " },
+            issues = new[] { "", new string('x', 501), " " },
             readRequests = Array.Empty<SkillLearningRead>()
         });
         var failure = Assert.Throws<SkillLearningResponseException>(() => SkillLearningContract.Review(json, References));
-        Assert.Equal(new SkillLearningViolation[] { new("$.issues[0]", "string_too_long", 501, 500, 333), new("$.issues[2]", "blank_string") }, failure.Violations);
+        Assert.Equal(new SkillLearningViolation[] { new("$.issues[0]", "blank_string"), new("$.issues[2]", "blank_string") }, failure.Violations);
     }
 
     [Fact]

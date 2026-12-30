@@ -93,7 +93,8 @@ internal sealed record SkillConfirmation(string Kind, Guid SkillId, int Revision
         var violations = new List<SkillLearningViolation>();
         var refs = SkillLearningContract.Collect(violations, references, () =>
         {
-            SkillLearningContract.Text(root.GetProperty("reason"), MaxReasonCharacters, false, violations, "$.reason");
+            // The reason only makes the model think before its verdict; nobody reads it, so its length never costs the verdict.
+            SkillLearningContract.At("$.reason", () => SkillLearningContract.Text(root.GetProperty("reason"), int.MaxValue, empty: true));
             return Kind == Recurrence
                 ? SkillLearningContract.Refs(root.GetProperty("evidenceRefs"), references, confirmed, "$.evidenceRefs", violations, corrections)
                 : [];
