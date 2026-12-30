@@ -126,10 +126,13 @@ The companion looks at what the desktop offers and takes the first that fits:
 
 The choice is kept across sign-ins and updates. It is stored on that computer only.
 
+A permission that was remembered lasts until it is revoked in the desktop's settings. Ending the sharing from the desktop's own panel stops an agent at once, but its next use starts the sharing again without asking. **Stop Agent** is what keeps agents out until somebody at the computer chooses **Resume Agent**.
+
 ### What differs between desktops
 
 - **GNOME types only what the current keyboard layout has.** Other characters are refused before anything is typed, and the agent is told to paste. An input method such as IBus is refused in the same way.
-- **GNOME ends the sharing when the screen locks**, and gives it back without asking after unlocking.
+- **KDE Plasma asks twice in the beginning**: at the first use, and once more after the next sign-in, when it knows the companion by name.
+- **GNOME ends the sharing when the screen locks**, and gives it back without asking after unlocking. If the lock comes while an agent is typing, GNOME 51's own sharing program can crash. No program can share the screen then, and the companion says that the desktop portal is unavailable until you sign out and in again.
 - **GNOME and Sway show no tray menu.** There the companion's own small window stays open with the same actions. **Exit** there quits the companion.
 - **A lock is noticed** through the desktop's own signal, logind, Hyprland's lock signal, or a running `swaylock`, `hyprlock`, `gtklock` or `waylock`. When none of these can answer, the companion says that it does not know, never that the screen is unlocked. Another lock program on Sway goes unnoticed.
 - **Changing a screen's scale while sharing** can put the pointer in the wrong place until the screen is shared again, on every Wayland desktop. Sign in again after such a change.

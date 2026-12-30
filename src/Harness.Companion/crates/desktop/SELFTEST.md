@@ -107,7 +107,7 @@ renders on the host's. A person's steps were made on the machine's console. Pack
 | Click, right click, wheel, pixel scrolling | Passed | Passed | Passed | Passed |
 | Text | ASCII and Unicode | What the layout has (us, de and ru tried); the rest refused | ASCII and Unicode | ASCII and Unicode |
 | Paste, with emoji, and the clipboard restored | Passed | Passed | Passed | Passed |
-| Lock while typing | Stopped, resumed after unlocking | The same | The same, with `hyprlock`; nothing reached its password field | The same, with `swaylock`, 6 of 6 |
+| Lock while typing | Stopped, resumed after unlocking, 6 of 6 | Stopped every time; see below | Stopped and resumed, with `hyprlock`, 8 of 8; nothing reached its password field | The same, with `swaylock`, 6 of 6 |
 | Direct control off, or sharing ended, while typing | Not applicable | Not applicable | Off stopped it at once | Both stopped it at once |
 | Recording | See the KWin test | H.264 | H.264 | H.264 |
 | Update | Passed | Passed, and a broken one was rolled back | Passed | Passed |
@@ -115,6 +115,13 @@ renders on the host's. A person's steps were made on the machine's console. Pack
 `tests/wayland_session.sh` passed 3 of 3 against that KWin. Plasma was also started at 150% scale: the pointer landed
 where it was sent. After the scale changed **during** a session the pointer landed in the wrong place until the
 next sign-in, because the portal reports a screen's size only when the sharing starts.
+
+On GNOME the lock itself ends the sharing. A key that is on its way at that moment crashes `xdg-desktop-portal-gnome` 51.0:
+11 of 25 rounds, with text typed at full speed. No character came late in any of them. After such a crash
+`xdg-desktop-portal` reports no devices and no screens until the next sign-in, for every program. Without a crash the work
+resumed after unlocking. Holding input back at GNOME's own signal did not help (7 crashes in 17 rounds, against 4 in 8
+without), so the companion does not do that. The permission window crashed the same program when it was answered after a
+lock, so the companion closes it at the lock and asks again after it.
 
 Not tried on Arch: a real graphics card, several screens, a rotated screen.
 
