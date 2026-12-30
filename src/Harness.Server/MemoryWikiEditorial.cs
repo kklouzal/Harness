@@ -127,7 +127,7 @@ internal static class MemoryWikiEditorial
         "applied" or "already_represented" or "not_retained" or "deferred" => null,
         "needs_change" when mode == CuratorMode.AdditionsOnly && MemoryCuratorChangeReview.MayNeedChange(request) => null,
         "needs_change" => request.Action == MemoryEditAction.Nominate && mode == CuratorMode.AdditionsOnly
-            ? $"needs_change is not available to this request (authority {request.Authority}); append it qualified and attributed, or not_retained"
+            ? $"needs_change is not available to this request (authority {request.Authority}); append it as a statement of its own (a speaker's under that person's name, a reported one marked '(unverified report)'), or not_retained"
             : "needs_change is only for a nominate request in the additive pass",
         "updated" when mode == CuratorMode.Change || request.Action == MemoryEditAction.Revise => null,
         "removed" when mode == CuratorMode.Change || request.Action == MemoryEditAction.Forget => null,
