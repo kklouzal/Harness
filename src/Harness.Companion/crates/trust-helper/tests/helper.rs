@@ -644,7 +644,7 @@ fn a_commented_bundle_is_read_and_every_policy_folder_is_kept() {
 }
 
 // The whole elevated step and its undoing, with this system's own CA tool: `cargo test -p harness-companion-trust-helper
-// --test helper -- --ignored machine_store` as root in a throwaway Ubuntu or Arch container (docs/companion.md).
+// --test helper -- --ignored machine_store` as root in a throwaway Ubuntu or Arch container (docs/development.md).
 #[cfg(unix)]
 #[test]
 #[ignore = "changes this system's trusted roots: run as root in a throwaway container"]

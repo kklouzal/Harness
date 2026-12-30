@@ -202,7 +202,7 @@ host `nfsd` module) and command.
 
 ### Native companion
 
-From `src/Harness.Companion`: `cargo test --workspace`, and `cargo clippy --workspace --all-targets -- -D warnings`, also with `--target x86_64-pc-windows-gnu`. Windows here is compile-only. `node scripts/generate-companion-protocol.mjs --check` from the repository root proves the wire definitions match [`protocol.json`](../src/Harness.Companion/protocol/protocol.json). Real desktop tests: [`crates/desktop/SELFTEST.md`](../src/Harness.Companion/crates/desktop/SELFTEST.md). The proxy: `node scripts/test-companion-proxy.mjs`.
+From `src/Harness.Companion`: `cargo test --workspace`, and `cargo clippy --workspace --all-targets -- -D warnings`, also with `--target x86_64-pc-windows-gnu`. Windows here is compile-only. `node scripts/generate-companion-protocol.mjs --check` from the repository root proves the wire definitions match [`protocol.json`](../src/Harness.Companion/protocol/protocol.json). Real desktop tests: [`crates/desktop/SELFTEST.md`](../src/Harness.Companion/crates/desktop/SELFTEST.md). One test changes the certificate store of the machine it runs on, so it is ignored by default: run `cargo test -p harness-companion-trust-helper --test helper -- --ignored` as root in a throwaway container of each supported distribution, never on your own computer. The proxy: `node scripts/test-companion-proxy.mjs`.
 
 ### Isolated PostgreSQL
 

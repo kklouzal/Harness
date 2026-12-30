@@ -264,6 +264,42 @@ export function setupStateLabel(setup: Pick<PendingSetup, 'state' | 'expiresAt' 
   return 'Waiting for install'
 }
 
+// What the companion's manifest (scripts/build-companion-payload-manifest) calls desktops and browsers. A name says
+// where that one was tested when that is not everywhere the companion runs (docs/companion.md#linux-desktops).
+const TARGET_NAMES: Record<string, string> = {
+  'kde-plasma-x11': 'KDE Plasma on X11 (Ubuntu)',
+  'kde-plasma-wayland': 'KDE Plasma on Wayland',
+  'gnome-wayland': 'GNOME (Arch)',
+  hyprland: 'Hyprland (Arch)',
+  sway: 'Sway (Arch)',
+  'windows-interactive': 'Windows desktop',
+  chrome: 'Chrome',
+  chromium: 'Chromium (Arch)',
+  edge: 'Edge',
+}
+
+export const targetNames = (names: string[]): string => names.map((name) => TARGET_NAMES[name] ?? name).join(', ') || 'Not stated'
+
+/** What an Arch Linux desktop needs before the installer runs, and the lines that start the companion where the desktop does not. */
+export const ARCH_DESKTOPS: Array<{ name: string; commands: string[]; startup: { file: string; lines: string[] } | null }> = (() => {
+  const install = (...packages: string[]) => `sudo pacman -Syu --needed pipewire wireplumber polkit xdg-desktop-portal ${packages.join(' ')}`
+  const launcher = '.local/share/harness-companion/harness-companion launcher'
+  return [
+    { name: 'KDE Plasma', commands: [install('xdg-desktop-portal-kde')], startup: null },
+    { name: 'GNOME', commands: [install('xdg-desktop-portal-gnome')], startup: null },
+    {
+      name: 'Hyprland',
+      commands: [install('xdg-desktop-portal-hyprland', 'hyprpolkitagent'), 'systemctl --user enable --now hyprpolkitagent'],
+      startup: { file: '~/.config/hypr/hyprland.lua', lines: [`hl.on("hyprland.start", function () hl.exec_cmd("$HOME/${launcher}") end)`] },
+    },
+    {
+      name: 'Sway',
+      commands: [install('xdg-desktop-portal-wlr', 'slurp', 'polkit-kde-agent')],
+      startup: { file: '~/.config/sway/config', lines: ['exec /usr/lib/polkit-kde-authentication-agent-1', `exec ~/${launcher}`] },
+    },
+  ]
+})()
+
 /** The exact way to start a downloaded setup file. */
 export function setupRunInstructions(platform: string, fileName: string | null): string[] {
   if (platform === 'windows') return ['Run the downloaded file as your usual desktop user, not as an administrator.']

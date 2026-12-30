@@ -18,8 +18,7 @@ const BTN_RIGHT: i32 = 0x111;
 const BTN_MIDDLE: i32 = 0x112;
 /// KDE's portal (xdg-desktop-portal-kde 6.6, `waylandintegration.cpp`) passes "discrete" steps straight
 /// to the compositor as axis values, where one wheel click is ten units, and negates a smooth vertical
-/// value. Plasma is the only advertised Wayland desktop; another compositor gets the portal's documented
-/// meaning until it has been measured.
+/// value. Every other portal gets the documented meaning, which GNOME's was measured to follow.
 const KDE_UNITS_PER_WHEEL_TICK: i32 = 10;
 
 /// A key as the portal is told about it, the same way down and up.

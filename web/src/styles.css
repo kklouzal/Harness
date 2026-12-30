@@ -3237,6 +3237,9 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
 .devices-pending li > span:first-child { display: grid; min-width: 0; gap: 0.125rem; flex: 1 1 16rem; }
 .devices-pending-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .devices-created h4 { margin: var(--space-4) 0 0; color: var(--color-heading); font-size: var(--text-sm); font-weight: 600; }
+.devices-created > details { margin-top: var(--space-4); }
+.devices-created summary { width: fit-content; color: var(--color-text-soft); font-size: var(--text-sm); font-weight: 550; }
+.devices-created h5 { margin: var(--space-3) 0 0; color: var(--color-muted-strong); font-size: var(--text-sm); font-weight: 600; }
 .devices-created .https-certificate-details { margin-top: var(--space-2); }
 .devices-commands { margin: var(--space-2) 0 0; padding: var(--space-2) var(--space-3); overflow-x: auto; border: 1px solid var(--color-divider); border-radius: var(--radius-control); background: var(--color-frame); font-size: var(--text-xs); }
 .devices-download { max-width: 100%; overflow-wrap: anywhere; }

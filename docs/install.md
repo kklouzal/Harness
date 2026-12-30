@@ -31,7 +31,7 @@ Harness serves HTTPS with a certificate from its own certificate authority, crea
 - **macOS**: open the file (Keychain Access adds it to *login*), double-click it → *Trust* → *When using this certificate: Always Trust*.
 - **iPhone / iPad**: open the link in Safari → *Allow*; *Settings → General → VPN & Device Management* → install the profile; then *Settings → General → About → Certificate Trust Settings* → turn it on.
 - **Android**: *Settings → Security → More security settings → Encryption & credentials → Install a certificate → CA certificate*, and pick the file. (Menu names vary by maker.)
-- **Linux**: `sudo cp harness-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates`. Firefox keeps its own list: *Settings → Privacy & Security → Certificates → View Certificates → Authorities → Import*.
+- **Linux**: `sudo cp harness-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates`. On Arch Linux: `sudo cp harness-ca.crt /etc/ca-certificates/trust-source/anchors/ && sudo update-ca-trust`. Firefox keeps its own list: *Settings → Privacy & Security → Certificates → View Certificates → Authorities → Import*.
 
 Computers with the [Harness companion](companion.md) keep this trust up to date by themselves. The companion reaches Harness at `https://companion.<name>:8443`.
 
