@@ -498,6 +498,53 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.EndsWith("2999\n3000\n", stdout, StringComparison.Ordinal);
         }
 
+        // The model gets only the path of what Harness saved, in a result that names the device: read there, it would not be found.
+        [PostgreSqlTheory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task TheSavedRestOfADevicesOutputIsReadByItsPathAloneWhereTheDeviceIsTheDefault(bool fixedToIt)
+        {
+            await using var rig = await NodeRigAsync();
+            if (fixedToIt)
+                await rig.SqlAsync("""
+                    INSERT INTO channel_accounts(id,state_namespace,name,type,configuration,authentication_state,enabled)
+                    VALUES(@account,@owner,'Node account','cloak','{}','authenticated',TRUE);
+                    INSERT INTO channel_bindings(id,owner_user_id,account_id,agent_id,conversation_id,display_name,conversation_kind,native_scope_id,native_conversation_id,node_id)
+                    VALUES(gen_random_uuid(),@owner,@account,@agent,@conversation,'Room','group','server','room',@device);
+                    """, ("account", Guid.NewGuid()));
+            else await rig.SqlAsync("UPDATE conversations SET default_node_id=@device WHERE id=@conversation");
+            var output = string.Concat(Enumerable.Range(1, 3000).Select(number => $"line {number}\n"));
+            rig.Router.OnCall = (call, _) => call.Method switch
+            {
+                CompanionProtocol.Methods.ProcessStart => FakeDeviceRouter.Ok(call, new CompanionStartResult("job-1", 7)),
+                CompanionProtocol.Methods.ProcessInspect => FakeDeviceRouter.Ok(call, ((CompanionInspectParams)call.Params!).StdoutOffset is > 0 and var read
+                    ? Terminal("exited", "", read, exit: 0) : Terminal("exited", output, exit: 0)),
+                CompanionProtocol.Methods.FileStat => new(call.CallId ?? Guid.NewGuid(), "error", null,
+                    new(CompanionProtocol.Errors.PathNotFound, "No such file.", false, false), true),
+                _ => FakeDeviceRouter.Ok(call, new { })
+            };
+            string Saved() => Path.GetRelativePath(rig.WorkspaceOf, Assert.Single(Directory.GetFiles(Path.Combine(rig.WorkspaceOf, ".harness/exec-output"), "stdout.log", SearchOption.AllDirectories)));
+            // Read lazily: the later calls name the path the first one's result gives.
+            IEnumerable<(string, object)> Calls()
+            {
+                yield return (ExecTool.Name, new { command = "seq", max_output_bytes = 1024 });
+                yield return (FileTools.ReadName, new { path = Saved(), start_line = 1500, end_line = 1500 });
+                yield return (FileTools.SearchName, new { path = "./" + Saved(), query = "line 1501" });
+                yield return (FileTools.ReadName, new { path = Saved(), start_line = 1500, end_line = 1500, node = "harness" });
+                yield return (FileTools.ReadName, new { path = "notes.txt" });
+                yield return (FileTools.ReadName, new { path = Saved() + "/../../../../notes.txt" });
+                yield return (FileTools.ReadName, new { path = ".harness/exec-output/" });
+            }
+            var results = await NodeTurnAsync(rig, (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!, Calls());
+            Assert.Equal((Saved(), "dev-01"), ((string)JsonNode.Parse(results[0].Content)!["stdout_spill_path"]!, (string)JsonNode.Parse(results[0].Content)!["node"]!));
+            Assert.All(results.Skip(1).Take(3), result => Assert.True(result.Success, result.Content));
+            Assert.Contains("line 1500", results[1].Content, StringComparison.Ordinal);
+            Assert.Equal(1501, (int)Assert.Single(JsonNode.Parse(results[2].Content)!["matches"]!.AsArray())!["line"]!);
+            // Every other path stays the device's, the folder of all saved output too.
+            Assert.All(results.Skip(4), result => Assert.Equal(("dev-01", CompanionProtocol.Errors.PathNotFound),
+                ((string)JsonNode.Parse(result.Content)!["node"]!, (string)JsonNode.Parse(result.Content)!["code"]!)));
+        }
+
         [PostgreSqlFact]
         public async Task ACopyIsRefusedForADigestTheDeviceWouldNotCompare()
         {
