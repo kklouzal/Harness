@@ -313,6 +313,8 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             JOIN user_skill_settings settings ON settings.owner_user_id=s.owner_user_id
                 AND settings.mode<>'disabled' AND settings.learning_started_at IS NOT NULL
             WHERE s.owner_user_id=@owner AND s.kind<>'legacy_unknown' AND NOT EXISTS(SELECT 1 FROM skill_learning_scopes cursor WHERE cursor.scope_id=s.id)
+            """ + $"  AND NOT {AgentHeartbeat.ConversationSql("s.conversation_id")}" + """
+
             ORDER BY s.id LIMIT 100
             ON CONFLICT DO NOTHING;
             """, scope.Connection))
