@@ -2056,14 +2056,14 @@ internal sealed class RunWorker(
             for (var callIndex = 0; callIndex < acceptedCalls.Length; callIndex++)
             {
                 var parsedCall = acceptedCalls[callIndex];
-                var concurrency = CallConcurrency(parsedCall, claim.DefaultNodeId);
+                var concurrency = CallConcurrency(parsedCall, claim.CommandNodeId);
                 if (concurrency != ToolCallConcurrency.Exclusive)
                 {
                     // A wave: consecutive calls of one concurrency class run together. Results join the
                     // provider context in call order whatever order they finish in.
                     var waveEnd = callIndex + 1;
                     while (waveEnd < acceptedCalls.Length
-                           && CallConcurrency(acceptedCalls[waveEnd], claim.DefaultNodeId) == concurrency)
+                           && CallConcurrency(acceptedCalls[waveEnd], claim.CommandNodeId) == concurrency)
                         waveEnd++;
 
                     var wave = acceptedCalls[callIndex..waveEnd];
@@ -3543,10 +3543,12 @@ internal sealed class RunWorker(
         };
     }
 
-    // D1.7 potentially mutating calls; read-only groups skip git entirely.
+    // D1.7 potentially mutating calls; read-only groups skip git entirely, and so does work on a device, which has no part of
+    // the worktree. A node_copy may put a file there.
     private static bool MayChangeFiles(ParsedToolCall call) => call.ArgumentError is null
         && (call.EditFile is not null || call.CreateFile is not null || call.Command is not null && !call.Background
-            || call.Interactive is not null || call.Git is { Mutating: true });
+            || call.Interactive is not null || call.Git is { Mutating: true } || call.Call.Name == NodeTools.CopyName)
+        && (call.Node?.Node is not { } node || string.Equals(node, NodeTarget.HarnessName, StringComparison.OrdinalIgnoreCase));
 
     private static string ModelFacingResult(ParsedToolCall call, string content) =>
         call.Correction is { } correction ? ToolCallNormalizer.WithNote(content, correction.Note) : content;
@@ -7571,7 +7573,8 @@ internal sealed class RunWorker(
         // CompactedHistoryPayload.OmitSql for the run's scope at claim: the run's first context load
         // omits compacted-prefix payloads. A form choice only; never a correctness input.
         bool OmitCompactedPayloads = false,
-        // The run's node snapshot (companion specification 17.2): null means Harness.
+        // The run's node snapshot (companion specification 17.2): null means Harness. In a project it is the device the
+        // user chose, which only the device tools use without a node argument (NodeScopes.Project).
         Guid? DefaultNodeId = null, string NodeScope = NodeScopes.AnyDevice,
         // Tools an Administrator switched off for the run's channel binding (ChannelToolSwitches), as claimed.
         IReadOnlySet<string>? DisabledToolSet = null,
@@ -7596,6 +7599,8 @@ internal sealed class RunWorker(
         // The provider as snapshotted at admission.
         internal ProviderConfig Provider => new(ProviderId, OwnerUserId, ProviderName, ProviderType, ProviderBaseUrl, ProviderModel,
             ProviderRequestTimeout, Enabled: true, DisplayOrder: 0, ConfigurationJson: ProviderConfigurationJson);
+        // Where a command or file tool runs that names no node: in a project always on Harness, in the worktree.
+        internal Guid? CommandNodeId => NodeScopes.InProject(NodeScope) ? null : DefaultNodeId;
         internal DateTime? CronWrapUpAt => ScheduledRunTimeLimit.WrapUpAt(CronDeadline, CronMaxRunSeconds);
         // The run's provider calls in usage statistics: a subagent member's, a cron job's or ordinary chat.
         internal ProviderCallAttribution UsageAttribution => ProviderCallAttribution.For(OwnerUserId,
