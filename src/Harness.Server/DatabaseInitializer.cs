@@ -3872,6 +3872,9 @@ internal sealed class DatabaseInitializer(
         // Schema 62: where in its run each later input was sent (DeliveredInput.SchemaSql), after schema 61's step.
         await using (var deliveredInputs = new NpgsqlCommand(DeliveredInput.SchemaSql, connection, transaction))
             await deliveredInputs.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 63: the goal of a conversation (ConversationGoals.SchemaSql), after the runs and execution scopes it watches.
+        await using (var goals = new NpgsqlCommand(ConversationGoals.SchemaSql, connection, transaction))
+            await goals.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);

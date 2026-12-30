@@ -84,7 +84,7 @@ public sealed class RuntimeSettingsTests
         var original = await store.GetAsync();
         var value = original.ReservedCompletionTokens == 2048 ? 2049 : 2048;
         var updated = await store.UpdateAsync(value, 1200, 7200, 5, 2048, 4096, original.Revision,
-            deviceCaptureRetentionDays: 30, taskLedgerEnabled: false, taskLedgerMaximumContinuations: 0);
+            deviceCaptureRetentionDays: 30, taskLedgerEnabled: false, taskLedgerMaximumContinuations: 0, goalMaximumFollowUps: 500);
         Assert.NotNull(updated);
         var persisted = await store.GetAsync();
         Assert.Equal(value, persisted.ReservedCompletionTokens);
@@ -94,7 +94,7 @@ public sealed class RuntimeSettingsTests
         Assert.Equal(2048, persisted.ArchiveSummaryTargetCharacters);
         Assert.Equal(4096, persisted.RecentSummaryTargetCharacters);
         Assert.Equal(30, persisted.DeviceCaptureRetentionDays);
-        Assert.Equal((false, 0), (persisted.TaskLedgerEnabled, persisted.TaskLedgerMaximumContinuations));
+        Assert.Equal((false, 0, 500), (persisted.TaskLedgerEnabled, persisted.TaskLedgerMaximumContinuations, persisted.GoalMaximumFollowUps));
         Assert.Equal(original.Revision + 1, persisted.Revision);
         Assert.Null(await store.UpdateAsync(value + 1, 1201, 7201, 4, 4096, 8192, original.Revision));
         Assert.Equal(persisted, await store.GetAsync());

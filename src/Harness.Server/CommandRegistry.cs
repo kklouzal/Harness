@@ -126,12 +126,14 @@ internal sealed record CommandInvocation(
 // in the admission transaction; SeparateAgentId runs it in a new conversation of that agent.
 // Media are files the turn carries (an MCP prompt's images and audio): the surface stages
 // them through its attachment seam, under the per-turn limits, and admits them with the turn.
+// Goal is stored in the admission transaction (/goal).
 internal sealed record CommandTurn(
     string Content,
     CommandModelSelection? Model = null,
     Guid? SeparateAgentId = null,
     string? SeparateTitle = null,
-    IReadOnlyList<CommandTurnMedia>? Media = null);
+    IReadOnlyList<CommandTurnMedia>? Media = null,
+    ConversationGoalStart? Goal = null);
 
 // FileName is a valid attachment file name; Data is at most AttachmentLimits.MaxFileBytes.
 internal sealed record CommandTurnMedia(string FileName, string? MediaType, byte[] Data);

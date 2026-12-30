@@ -3,7 +3,7 @@ using static Harness.Server.Tests.SchemaVersionFivePostgreSqlTests;
 
 namespace Harness.Server.Tests;
 
-/// <summary>Schema 63 lets reports and agents' messages be stored whole, and keeps what is waiting.</summary>
+/// <summary>Schema 63 lets reports and agents' messages be stored whole, keeps what is waiting, and adds a conversation's goal.</summary>
 public sealed class SchemaVersionSixtyThreeReportsPostgreSqlTests
 {
     [PostgreSqlFact]
@@ -20,8 +20,9 @@ public sealed class SchemaVersionSixtyThreeReportsPostgreSqlTests
         var conversation = await PostgresTestSupport.CreateConversation(client);
         var freshCatalog = await CatalogAsync(cs);
 
-        await ExecuteAsync(cs, LongReportSchemaRollback.RestoreSchemaSixtyTwoSql);
-        await ExecuteAsync(cs, LongReportSchemaRollback.RestoreSchemaSixtyTwoSql);
+        // Each part's rollback also runs after the others, and again.
+        for (var pass = 0; pass < 2; pass++)
+            await ExecuteAsync(cs, GoalSchemaRollback.RestoreSchemaSixtyTwoSql + LongReportSchemaRollback.RestoreSchemaSixtyTwoSql);
         Assert.Equal(62, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         await ExecuteAsync(cs, """
             INSERT INTO conversation_wakes(id,owner_user_id,conversation_id,kind,source_id,content,wake_at,execution_scope_id)
