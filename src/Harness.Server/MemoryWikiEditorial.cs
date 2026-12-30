@@ -232,9 +232,6 @@ internal static class MemoryWikiEditorial
         if (!requests.Any(MemoryCuratorChangeReview.MaySuppress))
             throw new WikiEditorialException([new("wiki_suppression_action", "suppressMemoryIds",
                 "Only an admitted revise or forget request, or a change review with direct or speaker authority, permits suppression. This batch has neither; return an empty suppressMemoryIds array. No operations were applied.", true)]);
-        if (suppressedMemoryIds.Count != suppressedMemoryIds.Distinct().Count())
-            throw new WikiEditorialException([new("wiki_suppression_identity", "suppressMemoryIds",
-                "Copy each selected id from existingMemories at most once. No operations were applied.", true)]);
         var known = supplied.Select(memory => memory.Id).ToHashSet();
         if (suppressedMemoryIds.Any(id => !known.Contains(id)))
             throw new WikiEditorialException([new("wiki_suppression_identity", "suppressMemoryIds",
