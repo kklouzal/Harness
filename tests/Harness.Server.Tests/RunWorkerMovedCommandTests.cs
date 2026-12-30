@@ -576,8 +576,10 @@ public sealed partial class RunWorkerPostgreSqlTests
                 foreach (var (callId, command, step) in new[] { ("long", MovedCommand, firstStep), ("next", "touch second", secondStep) })
                 {
                     await request.ToolCallStartedCallback!(new HarnessToolCallStart(callId, ExecTool.Name));
+                    // The second one never moves itself, however slow the machine is.
+                    var arguments = callId == "long" ? JsonSerializer.Serialize(new { command }) : JsonSerializer.Serialize(new { command, background = false });
                     results.Add(await request.OrderedToolCallback!(new HarnessToolInvocation(
-                        new HarnessToolCall(callId, ExecTool.Name, JsonSerializer.Serialize(new { command })), [], step), token));
+                        new HarnessToolCall(callId, ExecTool.Name, arguments), [], step), token));
                 }
                 return new HarnessTurnResult("thread", "turn", "Finished", null, [], new HarnessTurnUsage(null, null, null), HarnessFinishReason.Completed);
             });
