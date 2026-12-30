@@ -253,6 +253,15 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <p>In <strong>Agents</strong>, edit the name, system prompt and step limit. Voice channels use the gender setting to distinguish speech about the agent from speech addressed to it. Choose <strong>Open chat</strong> to see this agent’s conversations.</p>
             <p><strong>Instruction files</strong> previews the workspace instructions for each run. Harness reads <code>AGENTS.md</code>, falling back to <code>CLAUDE.md</code>. Subagents use <code>SUBAGENTS.md</code> when present. Coding conversations use the project’s files.</p>
             <p>Deleting an agent removes its conversations, history, memory, cron jobs and channel bindings. Your skills stay in the Skill Library.</p>
+            <h4>Let the agent check on something</h4>
+            <p>Under the system prompt, turn on <strong>Run the heartbeat</strong>, write what the agent should look at and choose how often. Each check (a beat) starts with a fresh context. If there is nothing new, the agent stays quiet and you get no notification.</p>
+            <ul>
+              <li>Reports stay in <strong>Run history</strong>. You can also send them to one of the agent’s conversations or channels.</li>
+              <li>Set <strong>Active hours</strong> and <strong>Days</strong> to limit when it runs. The times are on the server’s clock.</li>
+              <li>A beat uses your provider like a message does. It waits while the provider is busy, and missed beats are not made up.</li>
+              <li>After five failures in a row, Harness switches the heartbeat off and tells you once.</li>
+              <li><strong>Run now</strong> tries the saved heartbeat, even while it is off.</li>
+            </ul>
             <h4>Check what the agent recalls</h4>
             <p><strong>Active memory</strong> looks up relevant facts before each reply. <strong>Try a message</strong> previews the results without saving a message. <strong>Calibrate now</strong> requests the weekly threshold adjustment when the compaction model is idle. Only one request can wait at a time. Choose <strong>Withdraw request</strong> to cancel it before it starts.</p>
             <p>Agents update the <strong>Memory Wiki</strong> when asked to remember something. <strong>Dreaming</strong> also reviews finished conversations at midnight in the server’s time zone. It reads full batches nightly and the remainder after eight quiet hours.</p>
@@ -300,6 +309,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
               <li><strong>Run history</strong> shows each reply and action. Answer any question from a run here.</li>
               <li><strong>Pause</strong> prevents new runs. The current run finishes, and <strong>Resume</strong> skips missed runs.</li>
               <li><strong>On hold</strong> means the provider is disabled. Enable it or choose another.</li>
+              <li><strong>Heartbeat</strong> is the agent’s own check. Change it in the agent’s settings.</li>
             </ul>
             <h4>Deliver results</h4>
             <p>Every run stays in <strong>Run history</strong>. Under <strong>Deliver results to</strong>, choose <strong>Nowhere</strong> to keep results there, or choose one of the agent’s named Cloak text channels or threads.</p>

@@ -3,6 +3,7 @@ import { Icon } from './icons.tsx'
 import { catchDroppedFocus, keepFocusInSection, keepingFocus } from './focusRestore.ts'
 import { NodeSelectField } from './NodeControls.tsx'
 import { nodeOptionLabel, nodeWriteField } from './nodes.ts'
+import { openAgentHeartbeat } from './agentEditorLink.ts'
 import { AcknowledgedResponseError, ApiError, jsonRequest, type ApiResponseAcknowledgement } from './appApi.ts'
 import {
   CRON_MAXIMUM_DURATION_SECONDS,
@@ -12,6 +13,7 @@ import {
   CRON_WEEKDAYS,
   acknowledgedCronJobPath,
   cronAgentRequestIsCurrent,
+  cronCadenceText,
   cronChannelLabel,
   cronDeliveryText,
   cronDestinationText,
@@ -240,7 +242,9 @@ export function CronJobsView({
   ) : jobs, [jobs, searchTerm])
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null)
   const [editRevision, setEditRevision] = useState<EditRevision | null>(null)
-  const [formMode, setFormMode] = useState<'closed' | 'create' | 'edit'>('closed')
+  const [formMode, setFormMode] = useState<'closed' | 'create' | 'edit' | 'heartbeat'>('closed')
+  // A heartbeat is shown, not edited: its settings are the agent's.
+  const editorOpen = formMode === 'create' || formMode === 'edit'
   const [prompt, setPrompt] = useState('')
   const [selection, setSelection] = useState<ConversationProviderSelection | null>(null)
   const [cadence, setCadence] = useState<DurationParts>(() => durationParts(DEFAULT_CADENCE_SECONDS))
@@ -266,7 +270,7 @@ export function CronJobsView({
   // Whether the open editor holds edits that were not saved (a new job counts once anything was entered).
   const [dirty, setDirty] = useState(false)
   const { confirmDiscard, dialog: discardDialog } = useDiscardConfirmation()
-  const draftAtRisk = dirty && formMode !== 'closed'
+  const draftAtRisk = dirty && editorOpen
   // The current draft when it is worth keeping, read by the agent effect's cleanup (leaving the view or the agent).
   const keptDraftRef = useRef<KeptCronDraft | null>(null)
   const pendingRestoreRef = useRef<KeptCronDraft | null>(null)
@@ -298,7 +302,7 @@ export function CronJobsView({
   const loadGenerationRef = useRef(0)
   const selectedJob = jobs.find((job) => job.id === selectedJobId) ?? null
   const historyJob = historyJobId === null ? null : jobs.find((job) => job.id === historyJobId) ?? null
-  keptDraftRef.current = dirty && formMode !== 'closed' && (formMode === 'create' || editRevision !== null) ? {
+  keptDraftRef.current = dirty && (formMode === 'create' || formMode === 'edit') && (formMode === 'create' || editRevision !== null) ? {
     mode: formMode, jobId: formMode === 'edit' ? editRevision!.id : null, revision: formMode === 'edit' ? editRevision!.revision : null,
     prompt, cadence, maximumDuration, isolated, oneShot, nodeId, nextRun, nextRunEdited, selection,
     scheduleKind, localTime, weekdays, destination,
@@ -454,7 +458,7 @@ export function CronJobsView({
     setCatalog(null)
     setCatalogLoading(false)
     setCatalogError(null)
-    if (formMode === 'closed' || !selection?.providerId) return
+    if (!editorOpen || !selection?.providerId) return
     const providerId = selection.providerId
     const model = selection.model
     const controller = new AbortController()
@@ -488,10 +492,9 @@ export function CronJobsView({
       }
     })
     return () => controller.abort()
-  }, [formMode, request, selection?.providerId, selection?.model, catalogAttempt])
+  }, [editorOpen, formMode, request, selection?.providerId, selection?.model, catalogAttempt])
 
   // The agent's channels a job can post its results to, read while the editor is open.
-  const editorOpen = formMode !== 'closed'
   useEffect(() => {
     setDeliveryChannels(null)
     setDeliveryChannelsError(null)
@@ -647,7 +650,7 @@ export function CronJobsView({
       reasoningEffort: job.reasoningEffort,
     })
     defaultSelectionOnCatalog.current = false
-    setFormMode('edit')
+    setFormMode(job.kind === 'heartbeat' ? 'heartbeat' : 'edit')
     setError(null)
     setNotice(null)
   }
@@ -1070,7 +1073,7 @@ export function CronJobsView({
             ? 'No jobs match this search.' : `Showing ${visibleJobs.length} of ${jobs.length} jobs`}</p>}
           {visibleJobs.map((job) => (
             <button aria-current={job.id === (historyJobId ?? selectedJobId) ? 'true' : undefined} className={`${workspaceClasses.row} cron-job-row`} key={job.id} onClick={() => confirmDiscard(draftAtRisk, () => openEdit(job))} type="button">
-              <span><strong>{cronPromptPreview(job.prompt)}</strong><small>{cronJobStatus(job)}</small><small>{cronScheduleSummary(job, rowNextRun)}{job.node?.id ? ` · on ${nodeOptionLabel(job.node)}` : ''}</small></span>
+              <span><strong>{job.kind === 'heartbeat' ? 'Heartbeat' : cronPromptPreview(job.prompt)}</strong><small>{cronJobStatus(job)}</small><small>{cronScheduleSummary(job, rowNextRun)}{job.node?.id ? ` · on ${nodeOptionLabel(job.node)}` : ''}</small></span>
             </button>
           ))}
         </div>
@@ -1081,10 +1084,12 @@ export function CronJobsView({
         {historyJob?.conversationId ? (
           <div className="cron-history" onClick={catchDroppedFocus}>
             <SubagentTranscript active assistantName={agent?.name ?? null} back={closeHistory} coding={false}
-              conversationId={historyJob.conversationId} details={{ title: cronPromptPreview(historyJob.prompt, 60), status: null, error: null, waiting: 'unknown' }}
+              conversationId={historyJob.conversationId} details={{ title: historyJob.kind === 'heartbeat' ? 'Heartbeat' : cronPromptPreview(historyJob.prompt, 60), status: null, error: null, waiting: 'unknown' }}
               expandReasoningBlocks={false} expandTools={false} key={historyJob.conversationId} showInjections={false} subject={RUN_HISTORY}
               summary={<CronRunList job={historyJob} request={request} />} />
-            <p className="subagent-read-only" role="note">Every run of this job, oldest first. It takes no messages here, except the answer to a question it asked; change its prompt or schedule under Back to schedule.</p>
+            <p className="subagent-read-only" role="note">{historyJob.kind === 'heartbeat'
+              ? 'The beats of the last 30 days, oldest first, and the last report. Each one started fresh. Change the heartbeat in the agent’s settings.'
+              : 'Every run of this job, oldest first. It takes no messages here, except the answer to a question it asked; change its prompt or schedule under Back to schedule.'}</p>
           </div>
         ) : loading && jobs.length === 0 && formMode === 'closed' ? (
           <WorkspaceEmptyState description="Getting the schedules for this agent." title="Loading cron jobs…" />
@@ -1092,6 +1097,41 @@ export function CronJobsView({
           <WorkspaceEmptyState title="No cron job selected" description="Have this agent run a prompt once or repeat it at a time you choose.">
             <button onClick={chooseCreate} type="button"><Icon name="clock" />Schedule a prompt</button>
           </WorkspaceEmptyState>
+        ) : formMode === 'heartbeat' ? selectedJob && (
+          <>
+            <WorkspaceHeader
+              actions={<>
+                {cronJobIsActive(selectedJob) && <button className="secondary-button" disabled={busy || Boolean(selectedJob.lastRun?.cancellationRequestedAt)} onClick={() => void keepingFocus(cancel, inPlace)(selectedJob)} type="button">{selectedAction === 'cancel' || selectedJob.lastRun?.cancellationRequestedAt ? 'Cancelling…' : 'Cancel run'}</button>}
+                <button onClick={() => openAgentHeartbeat(selectedJob.agentId)} type="button">Open agent settings</button>
+              </>}
+              eyebrow={cronJobStatus(selectedJob)}
+              meta={cronNextRunText(selectedJob, (value) => formatCronTimeWithInstance(value, selectedJob.instanceTimeZone))}
+              title="Heartbeat"
+            />
+            <WorkspaceBody className="cron-editor-body">
+              <section aria-labelledby="cron-heartbeat-title" className={workspaceClasses.surface}>
+                <WorkspaceSurfaceHeader description={`${agent?.name ?? 'The agent'} checks this by itself and reports only when there is news. It is changed in the agent’s settings, not here.`}
+                  meta={cronCadenceText(selectedJob)} title="Prompt" titleId="cron-heartbeat-title" />
+                <pre className="cron-heartbeat-prompt" tabIndex={0}>{selectedJob.prompt}</pre>
+                <p className="muted">{selectedJob.providerName} · {selectedJob.selectedModel}{selectedJob.reasoningEffort ? ` · ${selectedJob.reasoningEffort}` : ''}</p>
+              </section>
+              <section aria-labelledby="cron-last-run-title" className={`${workspaceClasses.surface} cron-last-run`}>
+                <WorkspaceSurfaceHeader
+                  actions={<>
+                    {selectedJob.lastRun && <span className={`job-status ${selectedJob.lastRun.status}`}>{selectedJob.lastRun.timedOutAt ? 'timed out' : selectedJob.lastRun.status}</span>}
+                    {selectedJob.conversationId && selectedJob.lastRun && <button className="secondary-button" id="cron-run-history" onClick={() => setHistoryJobId(selectedJob.id)} type="button">Run history</button>}
+                  </>}
+                  description={selectedJob.lastRun ? <>Started {formatCronTime(selectedJob.lastRun.startedAt ?? selectedJob.lastRun.scheduledFor)}</> : 'No beat has run yet.'}
+                  title="Latest run"
+                  titleId="cron-last-run-title"
+                />
+                {selectedJob.held === 'provider' && !selectedJob.pausedAt && <p className="job-error">On hold: its provider is disabled or no longer used for chat.</p>}
+                {selectedJob.lastRun?.error && <p className="job-error">{selectedJob.lastRun.error}</p>}
+                <p className="muted cron-delivery">{cronDestinationText(selectedJob)}</p>
+                {selectedJob.lastRun && cronDeliveryText(selectedJob.lastRun, true) && <p className="muted cron-delivery">{cronDeliveryText(selectedJob.lastRun, true)}</p>}
+              </section>
+            </WorkspaceBody>
+          </>
         ) : formMode === 'closed' ? (
           <WorkspaceEmptyState
             description={agent ? 'Choose a job or add one from the list.' : agentsLoadFailed ? 'The agent list could not be read. Check your connection and choose Retry loading agents.' : 'Create an agent in Agents first.'}

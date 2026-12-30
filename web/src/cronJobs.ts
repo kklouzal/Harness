@@ -93,6 +93,14 @@ export type CronJob = Partial<NodeAssignment> & {
   origin?: CronOrigin | null
   /** The channel chosen to take each run's reply instead (never together with deliverToOrigin). */
   deliveryBinding?: CronDeliveryBinding | null
+  /** "heartbeat": the agent's own check. Only the agent's settings change it (AgentHeartbeat.tsx); Cron shows it read-only. */
+  kind?: 'job' | 'heartbeat'
+  /** A heartbeat's active hours ("HH:mm", instance time zone) and weekday bits; null: all day, every day. */
+  activeFrom?: string | null
+  activeUntil?: string | null
+  activeDays?: number | null
+  /** Harness switched the heartbeat off after five failures in a row. */
+  pausedByFailures?: boolean
 }
 
 /** The owned create endpoint supplies this exact relative resource Location.
@@ -128,7 +136,12 @@ export function decodeCronJob(value: unknown, agentId: string, expectedId?: stri
         && (value.origin.title === null || typeof value.origin.title === 'string') && typeof value.origin.available === 'boolean')
       || !(value.deliveryBinding === undefined || value.deliveryBinding === null || validChannelNames(value.deliveryBinding)
         && (value.deliveryBinding.unavailable === null || text(value.deliveryBinding.unavailable, 500)))
-      || value.deliverToOrigin === true && isRecord(value.deliveryBinding))
+      || value.deliverToOrigin === true && isRecord(value.deliveryBinding)
+      || !(value.kind === undefined || value.kind === 'job' || value.kind === 'heartbeat')
+      || !(value.activeFrom === undefined && value.activeUntil === undefined || value.activeFrom === null && value.activeUntil === null
+        || typeof value.activeFrom === 'string' && CRON_LOCAL_TIME.test(value.activeFrom) && typeof value.activeUntil === 'string' && CRON_LOCAL_TIME.test(value.activeUntil))
+      || !(value.activeDays === undefined || value.activeDays === null || integer(value.activeDays, 1, CRON_EVERY_DAY))
+      || !(value.pausedByFailures === undefined || typeof value.pausedByFailures === 'boolean'))
     throw new Error('Scheduled job data is invalid, stale, or belongs to another agent. Refresh the job list.')
   if (expectedRevision !== undefined && value.revision !== expectedRevision)
     throw new Error('Scheduled job changed after this write. Review the current server revision before saving this draft.')
@@ -241,8 +254,10 @@ export function cronDaysText(weekdays: number): string {
 }
 
 /** A job's cadence in words: "Every day", "Every 30m", "Weekdays at 9:00 AM", "One-shot". */
-export function cronCadenceText(job: Pick<CronJob, 'oneShot' | 'intervalSeconds' | 'localTime' | 'weekdays'>): string {
+export function cronCadenceText(job: Pick<CronJob, 'oneShot' | 'intervalSeconds' | 'localTime' | 'weekdays' | 'activeFrom' | 'activeUntil' | 'activeDays'>): string {
   if (job.oneShot) return 'One-shot'
+  if (job.activeDays || job.activeFrom && job.activeUntil) return [`Every ${cadenceInterval(job.intervalSeconds)}`, job.activeDays ? cronDaysText(job.activeDays) : null,
+    job.activeFrom && job.activeUntil ? `${calendarTime(job.activeFrom)} to ${calendarTime(job.activeUntil)}` : null].filter(Boolean).join(', ')
   return job.localTime && job.weekdays ? `${cronDaysText(job.weekdays)} at ${calendarTime(job.localTime)}` : `Every ${cadenceInterval(job.intervalSeconds)}`
 }
 
@@ -329,6 +344,7 @@ export function cronJobStatus(job: CronJob): string {
   if (job.lastRun?.status === 'running' && job.lastRun.cancellationRequestedAt) return 'Cancelling'
   if (job.lastRun?.status === 'running') return 'Running'
   if (job.lastRun?.status === 'queued') return 'Queued'
+  if (job.kind === 'heartbeat' && job.pausedAt) return job.pausedByFailures ? 'Off after five failures' : 'Off'
   if (job.pausedAt && !job.oneShotAdmitted) return 'Paused'
   // Nothing runs while the provider cannot serve the job; said before the last run's outcome, which no longer repeats.
   if (job.held === 'provider' && !job.oneShotAdmitted) return 'On hold: provider unavailable'
@@ -357,7 +373,7 @@ export function formatCronTime(value: string, locale?: string, timeZone?: string
  */
 export function cronNextRunText(job: CronJob, format: (value: string) => string = formatCronTime): string {
   if (job.oneShotAdmitted) return 'No further runs: a one-shot job is removed 3 days after it finishes'
-  if (job.pausedAt) return 'Paused: no runs until it is resumed'
+  if (job.pausedAt) return job.kind === 'heartbeat' ? 'Off: no beats run' : 'Paused: no runs until it is resumed'
   const next = `Next run ${format(job.nextRunAt)}`
   if (job.held === 'provider') return `On hold until its provider is available · ${next.replace('Next run', 'scheduled')}`
   return job.pending ? `${next} · one occurrence waiting` : next
@@ -390,7 +406,7 @@ export function validateCronNextRun(value: string, now: number): { instant: stri
 export function cronScheduleSummary(job: CronJob, formatNext: (value: string) => string): string {
   const next = job.oneShotAdmitted ? 'no further runs'
     : job.held === 'provider' || job.pausedAt || cronJobIsActive(job) ? null : `next ${formatNext(job.nextRunAt)}`
-  return [cronCadenceText(job), next, job.isolated ? 'isolated' : 'continuous'].filter(Boolean).join(' · ')
+  return [cronCadenceText(job), next, job.kind === 'heartbeat' ? null : job.isolated ? 'isolated' : 'continuous'].filter(Boolean).join(' · ')
 }
 
 /**
