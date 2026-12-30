@@ -106,7 +106,7 @@ mod tests {
     const ID: &str = "0b9d6c1e-3f52-4a77-9f6b-5a5f0c2f8b11";
 
     fn event(kind: &str) -> NotificationFrame {
-        NotificationFrame { event_id: 1, kind: kind.into(), conversation_id: ID.into(), conversation_title: "Fix the build".into(), agent_name: "Nova".into(), created_at: "2026-12-30T10:00:00Z".into(), heartbeat: None, approval: None }
+        NotificationFrame { event_id: 1, kind: kind.into(), conversation_id: ID.into(), conversation_title: "Fix the build".into(), agent_name: "Nova".into(), heartbeat: None, approval: None }
     }
 
     #[test]

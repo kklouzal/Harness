@@ -321,7 +321,7 @@ public sealed class CompanionDeviceRouterTests
     }
 
     private static UserNotification Notification(long id, string kind = "turn_completed", Guid? owner = null, string title = "Fix the build") =>
-        new(id, owner ?? DeviceOwner, kind, Guid.Parse("77777777-7777-4777-8777-777777777777"), Guid.NewGuid(), Guid.NewGuid(), null, title, "Claudia", DateTime.UtcNow);
+        new(id, owner ?? DeviceOwner, kind, Guid.Parse("77777777-7777-4777-8777-777777777777"), Guid.NewGuid(), Guid.NewGuid(), null, title, "Nova", DateTime.UtcNow);
 
     [Fact]
     public async Task ANotificationReachesOnlyTheOwnersCompanionsThatShowThem()
@@ -350,7 +350,7 @@ public sealed class CompanionDeviceRouterTests
                 Assert.Equal(42, root.GetProperty("event_id").GetInt64());
                 Assert.Equal("turn_completed", root.GetProperty("kind").GetString());
                 Assert.Equal("77777777-7777-4777-8777-777777777777", root.GetProperty("conversation_id").GetString());
-                Assert.Equal("Claudia", root.GetProperty("agent_name").GetString());
+                Assert.Equal("Nova", root.GetProperty("agent_name").GetString());
                 Assert.True(root.GetProperty("heartbeat").GetBoolean());
                 Assert.False(root.TryGetProperty("approval", out _));
                 var title = root.GetProperty("conversation_title").GetString()!;
@@ -656,7 +656,7 @@ public sealed class CompanionDeviceRouterTests
         {
             var runId = Guid.NewGuid();
             var call = router.CallAsync(id, new CompanionCall(
-                CompanionProtocol.Methods.DesktopDescribe, new { }, TimeSpan.FromSeconds(5), runId, new CompanionOrigin("Claudia", "Fix")), CancellationToken.None);
+                CompanionProtocol.Methods.DesktopDescribe, new { }, TimeSpan.FromSeconds(5), runId, new CompanionOrigin("Nova", "Fix")), CancellationToken.None);
             using var frame = await device.ReceiveAsync("call");
             var root = frame.RootElement;
             Assert.Equal(1, root.GetProperty("protocol").GetInt32());

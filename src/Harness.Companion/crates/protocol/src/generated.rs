@@ -799,7 +799,6 @@ pub struct NotificationFrame {
     pub conversation_id: String,
     pub conversation_title: String,
     pub agent_name: String,
-    pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heartbeat: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

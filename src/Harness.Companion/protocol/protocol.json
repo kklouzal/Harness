@@ -110,7 +110,7 @@
     "device_state": { "hostname": "string?", "desktop": "DesktopReadiness?", "agent_stopped": "bool?", "update": "UpdateState?", "trust": "TrustState?", "companion_url_ack": "string?", "companion_url_error": "string?", "server_cert": "ServerCertSeen?" },
     "desktop_lost": { "desktop_session_id": "string", "reason": "string" },
     "artifact_ack": { "transfer_id": "string", "next_offset": "long" },
-    "notification": { "event_id": "long", "kind": "string", "conversation_id": "string", "conversation_title": "string", "agent_name": "string", "created_at": "string", "heartbeat": "bool?", "approval": "bool?" },
+    "notification": { "event_id": "long", "kind": "string", "conversation_id": "string", "conversation_title": "string", "agent_name": "string", "heartbeat": "bool?", "approval": "bool?" },
     "missed_notifications": { "last_event_id": "long", "needs_input": "int", "turn_completed": "int", "turn_failed": "int" }
   },
   "methods": {

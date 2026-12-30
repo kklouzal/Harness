@@ -594,7 +594,6 @@ internal sealed record CompanionNotificationFrame(
     [property: JsonPropertyName("conversation_id")] string ConversationId,
     [property: JsonPropertyName("conversation_title")] string ConversationTitle,
     [property: JsonPropertyName("agent_name")] string AgentName,
-    [property: JsonPropertyName("created_at")] string CreatedAt,
     [property: JsonPropertyName("heartbeat")] bool? Heartbeat = null,
     [property: JsonPropertyName("approval")] bool? Approval = null);
 
