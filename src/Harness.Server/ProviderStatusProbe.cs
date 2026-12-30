@@ -9,8 +9,10 @@ internal sealed class ProviderStatusProbe
     }
 
     /// <summary>
-    /// One <c>GET health</c>. An unavailable answer says why in <see cref="ProviderHealthStatus.Detail"/>, from fixed
-    /// wording and the HTTP status only: nothing the server sent and no part of the request is repeated.
+    /// One <c>GET health</c>, and for a server without that route (or behind a proxy that passes only <c>/v1</c>) one
+    /// <c>GET v1/models</c>: judged by the missing route alone, such a server would be down for good after one outage.
+    /// An unavailable answer says why in <see cref="ProviderHealthStatus.Detail"/>, from fixed wording and the HTTP
+    /// status only: nothing the server sent and no part of the request is repeated.
     /// </summary>
     internal async Task<ProviderHealthStatus> GetStatusAsync(ProviderConfig provider, CancellationToken cancellationToken)
     {
@@ -20,16 +22,19 @@ internal sealed class ProviderStatusProbe
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(limit);
-            using var request = ProviderHttp.Request(provider, HttpMethod.Get, new Uri(baseUrl, "health"));
             using var client = _httpClientFactory.CreateClient(
                 OpenAiCompatibleContextService.HttpClientName);
-            using var response = await client.SendAsync(
-                request,
-                HttpCompletionOption.ResponseHeadersRead,
-                timeout.Token);
-            return response.IsSuccessStatusCode
-                ? new(ProviderHealthState.Reachable)
-                : new(ProviderHealthState.Unavailable, Refused(response.StatusCode));
+            var health = await StatusAsync("health");
+            if (health is not (System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.MethodNotAllowed)) return Judged("health check (GET /health)", health);
+            var models = await StatusAsync("v1/models");
+            return models == System.Net.HttpStatusCode.NotFound ? Judged("health check (GET /health)", health) : Judged("model list (GET /v1/models)", models);
+
+            async Task<System.Net.HttpStatusCode> StatusAsync(string path)
+            {
+                using var request = ProviderHttp.Request(provider, HttpMethod.Get, new Uri(baseUrl, path));
+                using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+                return response.StatusCode;
+            }
         }
         // The stored credential cannot be read (no credential key, or another key): nothing was sent, and the message names the fix.
         catch (ProviderCredentialUnavailableException unusable)
@@ -85,7 +90,10 @@ internal sealed class ProviderStatusProbe
             $"The server could not be reached: {reason}. Check that it is running and the Base URL in {GenerationProviderFailures.Settings}.");
     }
 
-    private static string Refused(System.Net.HttpStatusCode status) => $"The server answered its health check (GET /health) with HTTP {(int)status}. " + status switch
+    private static ProviderHealthStatus Judged(string request, System.Net.HttpStatusCode status) =>
+        (int)status is >= 200 and < 300 ? new(ProviderHealthState.Reachable) : new(ProviderHealthState.Unavailable, Refused(request, status));
+
+    private static string Refused(string request, System.Net.HttpStatusCode status) => $"The server answered its {request} with HTTP {(int)status}. " + status switch
     {
         System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden =>
             $"It requires authentication: check the provider's credential in {GenerationProviderFailures.Settings}.",
