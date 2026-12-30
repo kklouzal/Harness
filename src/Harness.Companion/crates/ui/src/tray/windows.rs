@@ -51,7 +51,8 @@ impl Win32Tray {
         let exit = MenuItem::new("Exit", true, None);
         let menu = Menu::new();
         menu.append_items(&[&open, &activity, &settings, &agent_item, &glow_item, &exit]).ok()?;
-        let icon = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip(tip(&view.tooltip)).with_icon(icon_for(view)?).build().ok()?;
+        // A left click opens Harness; without this it would show the menu as well, and Harness only after that closes.
+        let icon = TrayIconBuilder::new().with_menu(Box::new(menu)).with_menu_on_left_click(false).with_tooltip(tip(&view.tooltip)).with_icon(icon_for(view)?).build().ok()?;
         Some(Self {
             icon,
             open_id: open.id().clone(),
