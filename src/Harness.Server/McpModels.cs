@@ -159,7 +159,14 @@ internal sealed record McpCredentialInput(string Action, IReadOnlyDictionary<str
 
 internal sealed record McpServerInput(string? Name, string? Url, string? Transport, string? AuthKind, bool? AllowPrivateNetwork,
     bool? TrustAnnotations, bool? DefaultEnabled, int? ConnectTimeoutSeconds, int? CallTimeoutSeconds, int? ResultModelBytes,
-    McpCredentialInput? Credential, bool? OfferPrompts = null, bool? Enabled = null, string? CredentialMode = null);
+    McpCredentialInput? Credential, bool? OfferPrompts = null, bool? Enabled = null, string? CredentialMode = null)
+{
+    private static readonly McpServerInput Nothing = new(null, null, null, null, null, null, null, null, null, null, null);
+
+    /// <summary>An edit that only switches the server off or on, so what it has in flight may end as it would have.</summary>
+    internal bool OnlySwitches => Enabled is not null && Credential is null or { Action: "keep" }
+        && this with { Enabled = null, Credential = null } == Nothing;
+}
 
 /// <summary>Decrypted static credentials. Never logged, placed in URLs or arguments, or sent to a sandbox.</summary>
 internal sealed record McpStaticCredential(IReadOnlyDictionary<string, string> Headers, string? Token)

@@ -386,6 +386,7 @@ internal static partial class McpWireContract
             Status(server, path);
             Text(server, "lastError", path, 4000, nullable: true);
             var serverEnabled = Flag(server, "enabled", path);
+            Flag(server, "removed", path);
             // A boolean exactly for a per-account server; without the account's own credential nothing of it counts.
             var mode = Field(server, "credentialMode", path).GetString();
             Assert.Contains(mode, CredentialModes);

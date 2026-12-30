@@ -44,9 +44,22 @@ public sealed partial class RunWorkerPostgreSqlTests
                 [new(server.Id, enabled, [.. tools.Select(tool => new McpSelectionStore.ToolChange(tool.Tool, tool.On))])],
                 (_, _) => (McpStatus.Unknown, null), TestContext.Current.CancellationToken))!;
 
-        // The run then does not wait for the user's next save.
-        internal Task AgeSavesAsync() => ExecuteAsync(fixture.ConnectionString,
-            "UPDATE mcp_conversation_servers SET changed_at=changed_at-interval '1 minute' WHERE conversation_id=@id", fixture.ConversationId);
+        // As an Administrator switches a server for every account in Settings.
+        internal async Task SwitchAsync(McpServerConfig server, bool on)
+        {
+            var token = TestContext.Current.CancellationToken;
+            var input = new McpServerInput(null, null, null, null, null, null, null, null, null, null, null, Enabled: on);
+            Assert.True(input.OnlySwitches);
+            await Store.UpdateServerAsync(server.Id, (await Store.GetConfigAsync(server.Id, token))!.Revision, input, token);
+            Connections.Switched(server.Id);
+        }
+
+        // The run then does not wait for the next save.
+        internal Task AgeSavesAsync() => ExecuteAsync(fixture.ConnectionString, """
+            UPDATE mcp_conversation_servers SET changed_at=changed_at-interval '1 minute' WHERE conversation_id=@id;
+            UPDATE mcp_servers SET updated_at=updated_at-interval '1 minute'
+            WHERE id IN (SELECT server_id FROM mcp_conversation_servers WHERE conversation_id=@id)
+            """, fixture.ConversationId);
 
         internal async Task RunAsync(RunWorker.RunClaim claim, Func<int, Task<HttpResponseMessage>> reply, IProviderPromptMetricsCapability? metrics = null)
         {
@@ -170,17 +183,92 @@ public sealed partial class RunWorkerPostgreSqlTests
             // The following turn is the same prompt again, and has nothing to tell.
             await rig.RunAsync(await rig.NextRunAsync(providerType), _ => Task.FromResult(DoneReply()));
             Assert.Equal([3], rig.PrefixChanges());
-            Assert.DoesNotContain("MCP tools the user changed", rig.Bodies[5], StringComparison.Ordinal);
+            Assert.DoesNotContain("MCP tools changed since", rig.Bodies[5], StringComparison.Ordinal);
             // A change between turns is in the next one's catalogue and status.
             await rig.SaveAsync(rig.More, false);
             var last = await rig.NextRunAsync(providerType);
             await rig.RunAsync(last, _ => Task.FromResult(DoneReply()));
             Assert.Equal(["ref__slow"], rig.McpTools(6));
-            Assert.Contains("MCP tools the user changed since your last turn: Switched off: more__search; calls are refused.",
+            Assert.Contains("MCP tools changed since your last turn: Switched off: more__search; calls are refused.",
                 rig.Bodies[6], StringComparison.Ordinal);
             Assert.Equal(last.Id, await ScalarAsync<Guid>(fixture.ConnectionString, """
                 SELECT id FROM runs WHERE conversation_id=@id AND mcp_selection_revision=harness_mcp_selection_revision(conversation_id)
                 """, fixture.ConversationId));
+        }
+
+        // An Administrator switches whole servers while the agent works. A server that the prompt has goes off and on without a change
+        // of the prompt, and what it was answering ends well; one that was off at the start comes with the next step.
+        [PostgreSqlFact]
+        public async Task AnAdministratorsSwitchOfAServerReachesTheRunningAgentAndKeepsTheConversationsChoices()
+        {
+            var fixture = await CreateFixture();
+            await using var reference = await McpReferenceServer.StartAsync(McpEra.November2025, instructions: "Prefer echo.");
+            await using var rig = await McpChangeRig.CreateAsync(fixture, reference);
+            await rig.SaveAsync(rig.More, true, ("search", true));
+            await rig.SwitchAsync(rig.More, false);
+            reference.Call = async (request, _, token) =>
+            {
+                if (reference.CalledTools.Count == 1)
+                {
+                    await rig.SwitchAsync(rig.Ref, false);
+                    // Longer than a close at once takes.
+                    await Task.Delay(TimeSpan.FromSeconds(1), token);
+                }
+                return new CallToolResult { Content = [new TextContentBlock { Text = "answer:" + request.Arguments!["text"].GetString() }] };
+            };
+
+            await rig.RunAsync((await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.LlamaCpp)).Executed, async request =>
+            {
+                switch (request)
+                {
+                    case 1: return CallReply("one", "ref__echo");
+                    case 2: return CallReply("two", "ref__echo");
+                    case 3:
+                        await rig.SwitchAsync(rig.Ref, true);
+                        return CallReply("three", "ref__echo");
+                    case 4:
+                        await rig.SwitchAsync(rig.More, true);
+                        await rig.AgeSavesAsync();
+                        return CallReply("four", "ref__echo");
+                    case 5: return CallReply("five", "more__search");
+                    default: return DoneReply();
+                }
+            });
+
+            var receipts = await ReadReceiptsAsync(fixture);
+            Assert.Equal(["succeeded", "execution_failed", "succeeded", "succeeded", "succeeded"], receipts.Select(receipt => receipt.Status));
+            Assert.Contains("answer:one", receipts[0].Result, StringComparison.Ordinal);
+            Assert.Contains("server_disabled", receipts[1].Result, StringComparison.Ordinal);
+            Assert.Contains("nothing was sent", receipts[1].Result, StringComparison.Ordinal);
+            Assert.Equal(["echo", "echo", "echo", "search"], reference.CalledTools);
+
+            Assert.Equal([0, 1, 1, 2, 3, 3], rig.Bodies.Select(body => body.Split(McpToolNotice.NoteKey).Length - 1));
+            Assert.Contains("This conversation's MCP tools changed. Switched off: ref__echo; calls are refused.", ToolText(rig, 1), StringComparison.Ordinal);
+            Assert.Contains("This conversation's MCP tools changed. Now available: ref__echo.", ToolText(rig, 3), StringComparison.Ordinal);
+            Assert.Contains("This conversation's MCP tools changed. Now available: more__search.", ToolText(rig, 4), StringComparison.Ordinal);
+            Assert.Equal([4], rig.PrefixChanges());
+            Assert.Equal(["ref__echo"], rig.McpTools(3));
+            Assert.Equal(["more__search", "ref__echo"], rig.McpTools(4));
+
+            // Off between turns: the next prompt has nothing of the server, its instructions included, and says so once.
+            await rig.SwitchAsync(rig.More, false);
+            await rig.RunAsync(await rig.NextRunAsync(ProviderTypes.LlamaCpp), _ => Task.FromResult(DoneReply()));
+            Assert.Equal(["ref__echo"], rig.McpTools(6));
+            Assert.DoesNotContain("<mcp_server name=\"more\">", rig.SystemText(6), StringComparison.Ordinal);
+            Assert.Contains("MCP tools changed since your last turn: Switched off: more__search; calls are refused.", rig.Bodies[6], StringComparison.Ordinal);
+            // What is saved here meanwhile takes effect with the server.
+            await rig.SaveAsync(rig.More, null, ("search", false));
+            Assert.Equal([], (await rig.SaveAsync(rig.Ref, true)).Servers.Single(server => server.ServerId == rig.More.Id).Tools.Where(tool => tool.Enabled));
+            await rig.SwitchAsync(rig.More, true);
+            await rig.RunAsync(await rig.NextRunAsync(ProviderTypes.LlamaCpp), _ => Task.FromResult(DoneReply()));
+            Assert.Equal(["ref__echo"], rig.McpTools(7));
+            Assert.DoesNotContain("MCP tools changed since", rig.Bodies[7].Split("Switched off: more__search")[^1], StringComparison.Ordinal);
+
+            static string ToolText(McpChangeRig rig, int request)
+            {
+                using var json = JsonDocument.Parse(rig.Bodies[request]);
+                return MessagesText(json.RootElement).Last();
+            }
         }
 
         // Three saves within seconds, as single commands make them: the run waits for the last one and its prompt changes once. What an
@@ -338,7 +426,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             // Its status says so (a native agent has none: its new thread starts with the current tools).
             if (native) return;
             var context = await RunWorker.LoadContextAsync(fixture.ConnectionString, next, TestContext.Current.CancellationToken);
-            Assert.Equal("MCP tools the user changed since your last turn: Now available: more__search. Switched off: ref__echo; calls are refused.",
+            Assert.Equal("MCP tools changed since your last turn: Now available: more__search. Switched off: ref__echo; calls are refused.",
                 context.McpChange);
         }
     }

@@ -448,24 +448,26 @@ export function readMcpConnectionResult(value: unknown, serverId: string): McpCo
 
 /**
  * What a finished Test or Refresh tells the Administrator: a success notice, or the failure when the server's own
- * status does not already show it (`lastError`, in the Connection section). A disabled server can be tested; it
- * stays `disabled`, and its `lastError` is then the failed attempt's.
+ * status does not already show it (`lastError`, in the Connection section). A server that is off (`disabled`) can be
+ * tested; it stays off, and its `lastError` is then the failed attempt's.
  */
 export function mcpConnectionOutcome(kind: 'test' | 'refresh', result: McpConnectionResult): { notice: string | null; error: string | null } {
   const { server } = result
   const reached = result.error === null && (server.status === 'connected' || (server.status === 'disabled' && server.lastError === null))
   if (!reached) return { notice: null, error: result.error !== null && server.lastError === null ? result.error : null }
   const tools = `${toolCount(listedMcpTools(result.tools).length)} listed`
-  const disabled = server.status === 'disabled' ? ' It stays disabled for every account until you enable it.' : ''
-  return { notice: `${server.name}: ${kind === 'test' ? `connected, ${tools}` : `tool list refreshed, ${tools}`}.${disabled}`, error: null }
+  const off = server.status === 'disabled' ? ' It is still off.' : ''
+  return { notice: `${server.name}: ${kind === 'test' ? `connected, ${tools}` : `tool list refreshed, ${tools}`}.${off}`, error: null }
 }
 
 /**
  * What follows a saved server without another click: `test` after a new server or a change to what the connection
  * uses (URL, transport, authentication, credential, private-network allowance), `sign-in` when that leaves an oauth
- * server signed out, nothing after any other change. The follow-up reads; the save stays the edit's one revision.
+ * server signed out, nothing after any other change or for a server that is off. The follow-up reads; the save stays the
+ * edit's one revision.
  */
 export function mcpSaveFollowUp(draft: McpServerDraft, saved: McpServer | null, result: McpServer): 'test' | 'sign-in' | null {
+  if (!result.enabled) return null
   const connectionChanged = saved === null || result.url !== saved.url || result.transport !== saved.transport
     || result.authKind !== saved.authKind || result.allowPrivateNetwork !== saved.allowPrivateNetwork
     || mcpEffectiveCredentialAction(draft, saved) !== 'keep' || result.credentialMode !== (saved?.credentialMode ?? 'shared')
@@ -552,7 +554,6 @@ export type McpServerDraft = {
   allowPrivateNetwork: boolean
   trustAnnotations: boolean
   defaultEnabled: boolean
-  enabled: boolean
   offerPrompts: boolean
   connectTimeoutSeconds: string
   callTimeoutSeconds: string
@@ -572,7 +573,7 @@ export type McpServerField = 'name' | 'url' | 'transport' | 'authKind' | 'creden
 export type McpServerDraftErrors = Partial<Record<McpServerField, string>>
 
 export const emptyMcpServerDraft = (): McpServerDraft => ({
-  name: '', url: '', transport: 'auto', authKind: 'none', allowPrivateNetwork: false, trustAnnotations: false, defaultEnabled: false, enabled: true,
+  name: '', url: '', transport: 'auto', authKind: 'none', allowPrivateNetwork: false, trustAnnotations: false, defaultEnabled: false,
   offerPrompts: true, connectTimeoutSeconds: String(MCP_DEFAULT_CONNECT_TIMEOUT_SECONDS), callTimeoutSeconds: String(MCP_DEFAULT_CALL_TIMEOUT_SECONDS),
   resultModelBytes: String(MCP_DEFAULT_RESULT_MODEL_BYTES), credentialAction: 'replace', headers: emptyCredentialHeaders(), token: '',
   clientId: '', clientSecret: '', credentialMode: 'shared',
@@ -581,7 +582,7 @@ export const emptyMcpServerDraft = (): McpServerDraft => ({
 /** The edit form of a saved server. Secrets are write-only: the draft never holds a saved value. */
 export const mcpServerDraft = (server: McpServer): McpServerDraft => ({
   name: server.name, url: server.url, transport: server.transport, authKind: server.authKind,
-  allowPrivateNetwork: server.allowPrivateNetwork, trustAnnotations: server.trustAnnotations, defaultEnabled: server.defaultEnabled, enabled: server.enabled,
+  allowPrivateNetwork: server.allowPrivateNetwork, trustAnnotations: server.trustAnnotations, defaultEnabled: server.defaultEnabled,
   offerPrompts: server.offerPrompts, connectTimeoutSeconds: String(server.connectTimeoutSeconds), callTimeoutSeconds: String(server.callTimeoutSeconds),
   resultModelBytes: String(server.resultModelBytes),
   credentialAction: server.credential.configured ? 'keep' : 'replace',
@@ -691,7 +692,7 @@ export function mcpServerRequestBody(draft: McpServerDraft, saved: McpServer | n
   const body: Record<string, unknown> = {
     ...(saved === null ? { name: draft.name } : { expectedRevision: saved.revision }),
     url: draft.url.trim(), transport: draft.transport, authKind: draft.authKind,
-    allowPrivateNetwork: draft.allowPrivateNetwork, trustAnnotations: draft.trustAnnotations, defaultEnabled: draft.defaultEnabled, enabled: draft.enabled,
+    allowPrivateNetwork: draft.allowPrivateNetwork, trustAnnotations: draft.trustAnnotations, defaultEnabled: draft.defaultEnabled,
     offerPrompts: draft.offerPrompts, connectTimeoutSeconds: Number(draft.connectTimeoutSeconds), callTimeoutSeconds: Number(draft.callTimeoutSeconds),
     resultModelBytes: Number(draft.resultModelBytes), credentialMode: draft.credentialMode,
   }
@@ -705,11 +706,20 @@ export function mcpServerDraftChanged(draft: McpServerDraft, saved: McpServer): 
   const base = mcpServerDraft(saved)
   return draft.url !== base.url || draft.transport !== base.transport || draft.authKind !== base.authKind
     || draft.allowPrivateNetwork !== base.allowPrivateNetwork || draft.trustAnnotations !== base.trustAnnotations
-    || draft.defaultEnabled !== base.defaultEnabled || draft.enabled !== base.enabled || draft.offerPrompts !== base.offerPrompts || draft.connectTimeoutSeconds !== base.connectTimeoutSeconds
+    || draft.defaultEnabled !== base.defaultEnabled || draft.offerPrompts !== base.offerPrompts || draft.connectTimeoutSeconds !== base.connectTimeoutSeconds
     || draft.callTimeoutSeconds !== base.callTimeoutSeconds || draft.resultModelBytes !== base.resultModelBytes
     || draft.credentialMode !== base.credentialMode
     || mcpEffectiveCredentialAction(draft, saved) !== 'keep'
 }
+
+/** The form that was started from `base` may go on from `next`: a newer save changed nothing the form edits (the server's switch, for one). */
+export const mcpServerFormUnaffected = (base: McpServer, next: McpServer) => !mcpServerDraftChanged(mcpServerDraft(next), base)
+  && base.credential.configured === next.credential.configured
+  && base.credential.headerNames.join('\n') === next.credential.headerNames.join('\n')
+
+/** What the switch of a server says after it was used. */
+export const mcpSwitchedNotice = (server: McpServer) => server.enabled ? `${server.name} is on.`
+  : `${server.name} is off for every account. Its settings and what each conversation chose are kept.`
 
 const serverFields: readonly McpServerField[] = ['name', 'url', 'transport', 'authKind', 'credential', 'connectTimeoutSeconds',
   'callTimeoutSeconds', 'resultModelBytes', 'allowPrivateNetwork']
@@ -722,7 +732,7 @@ export function mcpServerErrorField(failure: unknown): McpServerField | null {
 // ---- Presentation ----
 
 const statusLabels: Record<McpServerStatus, string> = {
-  connected: 'Connected', connecting: 'Connecting', failed: 'Failed', sign_in_required: 'Sign-in required', disabled: 'Disabled',
+  connected: 'Connected', connecting: 'Connecting', failed: 'Failed', sign_in_required: 'Sign-in required', disabled: 'Off',
 }
 export const mcpStatusLabel = (value: McpServerStatus | null) => value === null ? 'Not checked' : statusLabels[value]
 /** The shared status-chip tone. */
@@ -823,8 +833,8 @@ export function withMcpToolEnabled(draft: McpSelectionDraft, server: McpConversa
   const current = entry(draft, server)
   return { ...draft, [server.serverId]: { ...current, tools: { ...current.tools, [tool.name]: enabled } } }
 }
-/** An Administrator disabled or removed the server: nothing of it can be switched on (the server refuses it);
- * switching off always works. */
+/** An Administrator switched the server off or removed it: nothing of it can be switched on (the server refuses it).
+ * What the conversation chose of a removed one can still be cleared; of one that is off it stays for when it is on again. */
 export const mcpServerFenced = (server: McpConversationServer) => server.status === 'disabled'
 
 /** The per-server "All" and "None" shortcuts: every listed tool's checkbox. */
@@ -855,7 +865,7 @@ export function mcpSelectionEffect(newToolsAt: McpNewToolsAt, contextTokens: num
 /**
  * The partial `PUT /api/conversations/{id}/mcp` body: changed servers with their changed tools, or null when unchanged.
  * `enabled` is sent only when the switch changed: the server refuses `enabled: true` for a server an Administrator
- * disabled or removed, and unchecking one of its tools must still work.
+ * switched off or removed, and unchecking one of its tools must still work.
  */
 export function mcpSelectionChanges(selection: McpConversationSelection, draft: McpSelectionDraft):
   { servers: Array<{ serverId: string; enabled?: boolean; tools: Array<{ name: string; enabled: boolean }> }> } | null {

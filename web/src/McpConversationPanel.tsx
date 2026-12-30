@@ -2,7 +2,7 @@ import { lazy, useEffect, useRef, useState } from 'react'
 import { api, failureText } from './appApi.ts'
 import { latestRequestGuard } from './appState.ts'
 import { Dialog } from './AppPrimitives.tsx'
-import { mcpHeaderSummary, mcpNeedsOwnCredential, mcpOwnCredentialNoun, mcpPaths, mcpServerNeedsAttention, readMcpConversationSelection, type McpConversationSelection } from './mcp.ts'
+import { mcpHeaderSummary, mcpNeedsOwnCredential, mcpOwnCredentialNoun, mcpPaths, mcpServerInUse, mcpServerNeedsAttention, readMcpConversationSelection, type McpConversationSelection } from './mcp.ts'
 import type { McpSelectionLoad as Loaded } from './McpSelectionDialog.tsx'
 import { LazyView } from './ViewLoading.tsx'
 
@@ -13,10 +13,12 @@ const McpSelectionDialog = lazy(() => import('./McpSelectionDialog.tsx').then(mo
 /**
  * The conversation header's MCP control: a summary of the conversation's selected
  * MCP tools that opens the selection panel. The selection is read when the conversation is shown, when
- * the panel opens and whenever `refreshKey` changes (after an `/mcp` command); the conversation stream
- * does not carry it. A subagent child shows its parent's selection, read-only.
+ * the panel opens, whenever `refreshKey` changes (after an `/mcp` command) and when the chat is shown again (after
+ * Settings, for one); the conversation stream does not carry it. A subagent child shows its parent's selection, read-only.
  */
-export function McpConversationControl({ conversationId, contextTokens, subagent, refreshKey, onSelection, request = api }: {
+export function McpConversationControl({ active, conversationId, contextTokens, subagent, refreshKey, onSelection, request = api }: {
+  /** The chat is the view on screen. */
+  active: boolean
   conversationId: string
   /** The conversation's prompt in tokens, when known: what a tool added during a run makes the agent read again. */
   contextTokens: number | null
@@ -47,14 +49,15 @@ export function McpConversationControl({ conversationId, contextTokens, subagent
     }
   }
 
-  // Each conversation, panel opening and /mcp reply reads the current selection.
+  // Each conversation, panel opening, /mcp reply and return to the chat reads the current selection.
   useEffect(() => {
+    if (!active) return
     const controller = new AbortController()
     void load(controller.signal)
     return () => controller.abort()
     // request is a stable injected client.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [conversationId, refreshKey, openings])
+  }, [active, conversationId, refreshKey, openings])
 
   // A different conversation closes the panel of the previous one.
   const [shownFor, setShownFor] = useState(conversationId)
@@ -65,7 +68,7 @@ export function McpConversationControl({ conversationId, contextTokens, subagent
   // Sign-in is the one attention state the user can fix from here, so the control names it.
   const signIn = selection?.servers.some(server => server.enabled && server.status === 'sign_in_required') ?? false
   // A per-account server this account has not signed in to: the fix is the account's own, under Account → MCP servers.
-  const needsOwn = selection?.servers.find(server => server.enabled && mcpNeedsOwnCredential(server)) ?? null
+  const needsOwn = selection?.servers.find(server => mcpServerInUse(server) && mcpNeedsOwnCredential(server)) ?? null
   const ownSignIn = needsOwn !== null
   // Named as Account → MCP servers names it: a sign-in for an OAuth server, a credential for a token or headers.
   const ownNoun = needsOwn ? mcpOwnCredentialNoun(needsOwn) : 'sign-in'
