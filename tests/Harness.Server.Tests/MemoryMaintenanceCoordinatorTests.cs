@@ -38,7 +38,7 @@ public sealed class MemoryMaintenanceCoordinatorTests
     }
 
     [Fact]
-    public void DreamDecisionRejectsHallucinatedEvidenceDuplicatesAndOversizedContent()
+    public void DreamDecisionRejectsHallucinatedEvidenceAndOversizedContent()
     {
         var message = Message("user", "Durable preference.");
         string Decision(string evidence, string content = "Durable preference.") =>
@@ -56,16 +56,29 @@ public sealed class MemoryMaintenanceCoordinatorTests
         Assert.Throws<ProviderProtocolException>(() =>
             MemoryMaintenanceCoordinator.ParseDreamDecision(
                 Decision("m1", new string('x', 1_001)), [message]));
-        var duplicate = JsonSerializer.Serialize(new
+    }
+
+    // A repeat says nothing new. Refusing the decision for one threw away every other memory of the page and cost another read of
+    // it, and after a second refusal the page was read again in halves.
+    [Fact]
+    public void DreamDecisionMergesWhatItSaysTwice()
+    {
+        var messages = Enumerable.Range(0, MemoryMaintenanceCoordinator.MaxDreamEvidenceMessages + 2)
+            .Select(index => Message("user", $"Durable fact {index}.")).ToArray();
+        string[] Handles(int from, int count) => [.. Enumerable.Range(from, count).Select(index => $"m{index}")];
+        var merged = MemoryMaintenanceCoordinator.ParseDreamDecision(JsonSerializer.Serialize(new
         {
-            memories = Enumerable.Repeat(new
+            memories = new[]
             {
-                content = "Durable preference.",
-                evidenceMessageIds = new[] { "m1" }
-            }, 2)
-        });
-        Assert.Throws<ProviderProtocolException>(() =>
-            MemoryMaintenanceCoordinator.ParseDreamDecision(duplicate, [message]));
+                new { content = "One.", evidenceMessageIds = new[] { "m1", "m2", "m1" } },
+                new { content = "Two.", evidenceMessageIds = Handles(1, 16).Append("m16").ToArray() },
+                new { content = " One.\n", evidenceMessageIds = new[] { "m2", "m3" } },
+                new { content = "Two.", evidenceMessageIds = new[] { "m17" } }
+            }
+        }), messages);
+        Assert.Equal(["One.", "Two."], merged.Select(memory => memory.Content));
+        Assert.Equal(messages[..3].Select(message => message.Id), merged[0].EvidenceMessageIds);
+        Assert.Equal(messages[..16].Select(message => message.Id), merged[1].EvidenceMessageIds);
     }
 
     [Fact]
@@ -129,14 +142,12 @@ public sealed class MemoryMaintenanceCoordinatorTests
                 "memories[1].evidenceMessageIds[0] is not an exact supplied message id: no supplied message has this id; copy one of messages[].id, such as m1.",
             [Decision(modelText, Guid.NewGuid().ToString("D"))] =
                 "memories[1].evidenceMessageIds[0] is not an exact supplied message id: no supplied message has this id; copy one of messages[].id, such as m1.",
-            [Decision(modelText, "m1", "m1")] =
-                "memories[1].evidenceMessageIds[1] repeats an earlier id.",
+            [Decision(modelText, "m1", "m1", "m3")] =
+                "memories[1].evidenceMessageIds[2] is not an exact supplied message id: no supplied message has this id; copy one of messages[].id, such as m1.",
             [Decision(modelText + new string('x', 1_000), "m1")] =
-                "memories[1].content must be trimmed, nonempty and at most 1000 Unicode characters.",
-            [Decision(" " + modelText, "m1")] =
-                "memories[1].content must be trimmed, nonempty and at most 1000 Unicode characters.",
-            [Decision("Valid first.", "m1")] =
-                "memories[1] duplicates an earlier item with the same content.",
+                "memories[1].content must be nonempty and at most 1000 Unicode characters.",
+            [Decision(" ", "m1")] =
+                "memories[1].content must be nonempty and at most 1000 Unicode characters.",
             [Decision(modelText)] =
                 "memories[1].evidenceMessageIds must contain 1 to 16 ids; found 0.",
             [Decision(modelText, user.ConversationId.ToString("D"))] =

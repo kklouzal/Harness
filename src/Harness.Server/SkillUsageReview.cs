@@ -86,11 +86,11 @@ internal static class SkillUsageReview
         var root = SkillLearningContract.Parse(text);
         SkillLearningContract.Shape(root, Fields);
         var operations = root.GetProperty("operations");
-        var none = operations.ValueKind == JsonValueKind.Array && operations.GetArrayLength() == 0;
+        // Only a change rests on evidence: without one nothing reads the citations, so they cost no correction.
+        if (operations.ValueKind == JsonValueKind.Array && operations.GetArrayLength() == 0) return new(null, [], skill.Id, skill.Revision);
         var violations = new List<SkillLearningViolation>();
         var refs = SkillLearningContract.Collect(violations, references, () =>
-            SkillLearningContract.Refs(root.GetProperty("evidenceRefs"), references, !none, "$.evidenceRefs", violations, corrections));
-        if (none) return new(null, [], skill.Id, skill.Revision);
+            SkillLearningContract.Refs(root.GetProperty("evidenceRefs"), references, true, "$.evidenceRefs", violations, corrections));
         var (applied, rewording) = SkillLearningWorker.ApplyOperations(operations, "$", skill.Document);
         // Only rewording: nothing changes (33 of 129 production refinements changed no procedural text).
         return new(rewording == operations.GetArrayLength() ? null : applied, refs, skill.Id, skill.Revision, RewordingOps: rewording);

@@ -1474,7 +1474,7 @@ internal sealed class MemoryMaintenanceCoordinator(
         var handles = suppliedMessages.Select((message, index) => (DreamHandle(index), message.Id))
             .ToDictionary(pair => pair.Item1, pair => pair.Id, StringComparer.Ordinal);
         var nominations = new List<MemoryMaintenanceStore.DreamNomination>();
-        var contents = new HashSet<string>(StringComparer.Ordinal);
+        var contents = new Dictionary<string, int>(StringComparer.Ordinal);
         var index = -1;
         foreach (var item in root.GetProperty("memories").EnumerateArray())
         {
@@ -1484,19 +1484,17 @@ internal sealed class MemoryMaintenanceCoordinator(
                 || item.GetProperty("evidenceMessageIds").ValueKind != JsonValueKind.Array)
                 throw new ProviderProtocolException(
                     $"memories[{index}] must contain exactly a string content and an evidenceMessageIds array.");
-            var content = item.GetProperty("content").GetString();
-            if (content is null || content != content.Trim() || content.Length == 0
-                || content.EnumerateRunes().Count() > MaxDreamCandidateRunes)
+            var content = item.GetProperty("content").GetString()!.Trim();
+            if (content.Length == 0 || content.EnumerateRunes().Count() > MaxDreamCandidateRunes)
                 throw new ProviderProtocolException(
-                    $"memories[{index}].content must be trimmed, nonempty and at most {MaxDreamCandidateRunes} Unicode characters.");
-            var evidence = item.GetProperty("evidenceMessageIds");
-            var evidenceCount = evidence.GetArrayLength();
-            if (evidenceCount is 0 or > MaxDreamEvidenceMessages)
-                throw new ProviderProtocolException(
-                    $"memories[{index}].evidenceMessageIds must contain 1 to {MaxDreamEvidenceMessages} ids; found {evidenceCount}.");
+                    $"memories[{index}].content must be nonempty and at most {MaxDreamCandidateRunes} Unicode characters.");
+            // An id or a memory given twice says nothing new. It is merged here: a refusal would cost the whole page's decision
+            // another read, and the same answer again from a model that decodes deterministically.
             var evidenceIds = new List<Guid>();
-            foreach (var value in evidence.EnumerateArray())
+            var position = -1;
+            foreach (var value in item.GetProperty("evidenceMessageIds").EnumerateArray())
             {
+                position++;
                 // The correction needs the exact rule that failed; the rejected value itself is
                 // never echoed (it is model output and would reach the logs).
                 var id = Guid.Empty;
@@ -1505,16 +1503,17 @@ internal sealed class MemoryMaintenanceCoordinator(
                     : "no supplied message has this id; copy one of messages[].id, such as m1";
                 if (invalid is not null)
                     throw new ProviderProtocolException(
-                        $"memories[{index}].evidenceMessageIds[{evidenceIds.Count}] is not an exact supplied message id: {invalid}.");
-                if (evidenceIds.Contains(id))
-                    throw new ProviderProtocolException(
-                        $"memories[{index}].evidenceMessageIds[{evidenceIds.Count}] repeats an earlier id.");
-                evidenceIds.Add(id);
+                        $"memories[{index}].evidenceMessageIds[{position}] is not an exact supplied message id: {invalid}.");
+                if (!evidenceIds.Contains(id)) evidenceIds.Add(id);
             }
-            if (!contents.Add(content))
+            if (evidenceIds.Count is 0 or > MaxDreamEvidenceMessages)
                 throw new ProviderProtocolException(
-                    $"memories[{index}] duplicates an earlier item with the same content.");
-            nominations.Add(new MemoryMaintenanceStore.DreamNomination(content, evidenceIds));
+                    $"memories[{index}].evidenceMessageIds must contain 1 to {MaxDreamEvidenceMessages} ids; found {evidenceIds.Count}.");
+            if (contents.TryAdd(content, nominations.Count))
+                nominations.Add(new MemoryMaintenanceStore.DreamNomination(content, evidenceIds));
+            else
+                nominations[contents[content]] = new(content,
+                    [.. nominations[contents[content]].EvidenceMessageIds.Union(evidenceIds).Take(MaxDreamEvidenceMessages)]);
         }
         return nominations;
     }

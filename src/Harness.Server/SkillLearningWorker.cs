@@ -972,8 +972,6 @@ internal sealed class SkillLearningWorker(
             if (root.GetProperty(name) is not { ValueKind: JsonValueKind.Array } optional || optional.GetArrayLength() > 1)
                 throw new SkillLearningResponseException(SkillLearningFailure.InvalidSchema, "Skill distillation requires an array of at most one item.", reason: "array_count_or_type") { SchemaPath = "$." + name };
         var violations = new List<SkillLearningViolation>();
-        string[] Cited(bool required) => SkillLearningContract.Collect(violations, references, () =>
-            SkillLearningContract.Refs(root.GetProperty("evidenceRefs"), references, required, "$.evidenceRefs", violations, corrections));
         if (hasCovered && root.GetProperty("coveredBy").GetArrayLength() == 1)
         {
             var named = root.GetProperty("coveredBy")[0];
@@ -988,13 +986,10 @@ internal sealed class SkillLearningWorker(
                 throw new SkillLearningResponseException(SkillLearningFailure.InvalidSchema,
                     "A routine covered by a related skill is not learned again: submit candidates: [] with coveredBy.", reason: "covered_with_candidate")
                 { SchemaPath = "$.candidates" };
-            return new(null, Cited(true), null, null, CoveredBy: covered);
+            return new(null, [], null, null, CoveredBy: covered);
         }
-        if (root.GetProperty("candidates").GetArrayLength() == 0)
-        {
-            Cited(false);
-            return new(null, [], null, null);
-        }
+        // Evidence is the source of a new skill. Without one nothing reads the citations, so they cost no correction.
+        if (root.GetProperty("candidates").GetArrayLength() == 0) return new(null, [], null, null);
         const string prefix = "$.candidates[0]";
         var item = root.GetProperty("candidates")[0];
         SkillLearningContract.At(prefix, () => { SkillLearningContract.Shape(item, "kind", "nonObvious", "reusableBeyond", "title", "summary", "useWhen", "requires", "procedure", "avoid", "verify", "capabilityRequirements"); return true; });
@@ -1006,20 +1001,23 @@ internal sealed class SkillLearningWorker(
         var nonObvious = item.GetProperty("nonObvious");
         if (nonObvious.ValueKind != JsonValueKind.Array || nonObvious.GetArrayLength() > MaxNonObviousItems)
             throw new SkillLearningResponseException(SkillLearningFailure.InvalidSchema, $"nonObvious must be an array of at most {MaxNonObviousItems} strings.", reason: "array_count_or_type") { SchemaPath = prefix + ".nonObvious" };
+        // What is not obvious counts, its text is not kept, and nothing reads reusableBeyond: they only make the author think, so
+        // their length never costs the candidate.
         var position = 0;
         foreach (var point in nonObvious.EnumerateArray())
         {
             var path = $"{prefix}.nonObvious[{position++}]";
-            SkillLearningContract.At(path, () => SkillLearningContract.Text(point, MaxAssessmentCharacters, false, violations, path));
+            SkillLearningContract.At(path, () => SkillLearningContract.Text(point, int.MaxValue, false, violations, path));
         }
-        SkillLearningContract.At(prefix + ".reusableBeyond", () => SkillLearningContract.Text(item.GetProperty("reusableBeyond"), MaxAssessmentCharacters, false, violations, prefix + ".reusableBeyond"));
+        SkillLearningContract.At(prefix + ".reusableBeyond", () => SkillLearningContract.Text(item.GetProperty("reusableBeyond"), int.MaxValue, empty: true));
         var document = new System.Text.Json.Nodes.JsonObject();
         foreach (var property in item.EnumerateObject())
             if (property.Name is not ("kind" or "nonObvious" or "reusableBeyond"))
                 document[property.Name] = System.Text.Json.Nodes.JsonNode.Parse(property.Value.GetRawText());
         var candidate = Document(document.Deserialize<JsonElement>(), prefix);
         CheckText(candidate, prefix, violations);
-        var refs = Cited(true);
+        var refs = SkillLearningContract.Collect(violations, references, () =>
+            SkillLearningContract.Refs(root.GetProperty("evidenceRefs"), references, true, "$.evidenceRefs", violations, corrections));
         return new(candidate, refs, null, null, kind, nonObvious.GetArrayLength());
     }
 

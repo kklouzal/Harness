@@ -204,7 +204,6 @@ public sealed class MemoryWikiEditorialTests
     [Theory]
     [InlineData("unknown_id")]
     [InlineData("request_id")]
-    [InlineData("duplicate")]
     [InlineData("no_supplied_memories")]
     [InlineData("remember_only")]
     public void InvalidSuppressionSelectionReceivesBoundedImmutableViewFeedback(string scenario)
@@ -215,7 +214,6 @@ public sealed class MemoryWikiEditorialTests
         var selection = scenario switch
         {
             "request_id" => new[] { request.Id },
-            "duplicate" => new[] { known.Id, known.Id },
             "unknown_id" or "no_supplied_memories" => new[] { Guid.NewGuid() },
             _ => new[] { known.Id }
         };

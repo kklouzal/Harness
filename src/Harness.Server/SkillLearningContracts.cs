@@ -298,7 +298,8 @@ internal static class SkillLearningContract
                 { SchemaPath = "$.unresolved" };
             return parsed;
         });
-        if (root.GetProperty("capacityExceeded").GetBoolean())
+        // More routines than fit is no reason to lose those that did; the flag without any is a refusal.
+        if (root.GetProperty("capacityExceeded").GetBoolean() && result.Item1.Length == 0)
             throw new SkillLearningResponseException(SkillLearningFailure.CapacityExceeded, "Skill discovery capacity was insufficient; frozen work was preserved.", reason: "capacity_exceeded") { SchemaPath = "$.capacityExceeded" };
         return result;
     }
