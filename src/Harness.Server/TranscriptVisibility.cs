@@ -158,7 +158,11 @@ internal static class TranscriptVisibility
                         SELECT run_sequence FROM messages WHERE run_id=@target
                         UNION ALL SELECT run_sequence FROM tool_executions WHERE run_id=@target
                         UNION ALL SELECT run_sequence FROM reasoning_messages WHERE run_id=@target) row
-                        WHERE row.run_sequence>@through AND (@previous IS NULL OR row.run_sequence<=@previous));
+                        WHERE row.run_sequence>@through AND (@previous IS NULL OR row.run_sequence<=@previous))
+                    -- What reached the agent after that tool group is in the tail too (DeliveredMessages).
+                    OR EXISTS (SELECT 1 FROM conversation_input_appends part JOIN messages input ON input.id=part.message_id
+                        WHERE input.run_id=@target AND part.after_sequence>0 AND part.after_sequence>=@through
+                          AND (@previous IS NULL OR part.after_sequence<@previous));
                 """, connection, transaction);
             tail.Parameters.AddWithValue("target", rewind.TargetRunId);
             tail.Parameters.AddWithValue("through", through);

@@ -72,7 +72,7 @@ internal static partial class ContextInjectionExtractor
                     Standalone(messages, index, "guidance", message.SystemRole ? "system_message" : "guidance", result);
                     break;
                 case HarnessMessageKind.User when message.Delivery is { } delivery:
-                    // Text of the run's input message, which the transcript shows (InputSpans): only a memory note is an
+                    // Text of the run's input message, which the transcript shows in its place (InputSpans): only a memory note is an
                     // addition. "Input" stands for the text before it there, so the note gets the same row wherever it renders.
                     Compare("Input\n\n" + message.Content, "Input\n\n" + delivery.Text, ContextInjectionAnchor.Message,
                         delivery.MessageId, "user", result);
@@ -376,7 +376,8 @@ internal static class ContextInjectionStore
     internal sealed record Row(Guid Id, long Sequence, Guid? RunId, int ProviderRequest, string Kind, string Label, string Carrier,
         string AnchorKind, Guid? AnchorId, string Position, string Content, int ContentChars, DateTime CreatedAt);
 
-    /// <summary>Text Harness wrote into a user row, which the transcript shows as if the user typed it.</summary>
+    /// <summary>Text of a user row as the model has it: one that Harness wrote, or one that reached a working agent with a label
+    /// before it, which the transcript leaves out.</summary>
     internal sealed record InputSpan(Guid MessageId, string Origin, string Content);
 
     /// <summary>One page of up to <see cref="PageRows"/> injections after a sequence cursor. <c>InputSpans</c> (the newest 500)
@@ -399,7 +400,7 @@ internal static class ContextInjectionStore
             WHERE owner_user_id=@owner AND conversation_id=@conversation AND sequence > @after
             ORDER BY sequence LIMIT @limit;
             SELECT span.message_id, span.origin, span.content FROM (
-                SELECT message.id AS message_id, append.origin,
+                SELECT append.id AS message_id, append.origin,
                        left(substring(message.content FROM append.start_offset + 1 FOR append.end_offset - append.start_offset), 65536) AS content,
                        message.created_at, append.start_offset
                 FROM conversation_input_appends append
@@ -507,7 +508,7 @@ internal sealed class ContextInjectionRecorder(string connectionString, Guid own
                 .Select(index => messages[index].SourceMessageId).OfType<Guid>().Distinct().ToArray();
             var toolSources = fresh.Keys.Where(index => messages[index].Kind == HarnessMessageKind.ToolResult)
                 .Select(index => messages[index].SourceMessageId).OfType<Guid>().Distinct().ToArray();
-            var visibleMessages = await ReadTextAsync(connection, "SELECT id, content FROM messages WHERE owner_user_id=@owner AND id=ANY(@ids);", messageSources, token);
+            var visibleMessages = await ReadTextAsync(connection, $"SELECT m.id, {DeliveredInput.VisibleContentSql} FROM messages m WHERE m.owner_user_id=@owner AND m.id=ANY(@ids);", messageSources, token);
             var visibleTools = await ReadTextAsync(connection, StoredToolTextSql, toolSources, token);
             _runInput ??= await ReadRunInputAsync(connection, token);
             var items = ContextInjectionExtractor.Extract(messages, visibleMessages, visibleTools, _runInput,
