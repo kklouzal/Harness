@@ -136,13 +136,13 @@ internal sealed class ConversationWakeStore(
                     AND slot_member.retired_at IS NULL
                     AND EXISTS (SELECT 1 FROM subagent_tasks slot_task JOIN runs slot_run ON slot_run.id=slot_task.id
                         WHERE slot_task.member_id=slot_member.id AND (slot_run.status IN ('queued','running') OR slot_task.settled_at IS NULL)))
-                < (SELECT active_children_per_agent FROM subagent_settings WHERE singleton)
+                < (SELECT COALESCE(NULLIF(active_children_per_agent,0),2147483647) FROM subagent_settings WHERE singleton)
               AND (SELECT count(*) FROM team_members slot_member
                   WHERE slot_member.team_conversation_id=slot_self.team_conversation_id AND slot_member.owner_user_id=slot_self.owner_user_id
                     AND slot_member.retired_at IS NULL
                     AND EXISTS (SELECT 1 FROM subagent_tasks slot_task JOIN runs slot_run ON slot_run.id=slot_task.id
                         WHERE slot_task.member_id=slot_member.id AND (slot_run.status IN ('queued','running') OR slot_task.settled_at IS NULL)))
-                < (SELECT active_members_per_team FROM subagent_settings WHERE singleton))))
+                < (SELECT COALESCE(NULLIF(active_members_per_team,0),2147483647) FROM subagent_settings WHERE singleton))))
         AND (wake.kind IN ('timer', 'ledger')
          OR (wake.kind = 'subagent' AND NOT EXISTS (
              SELECT 1 FROM team_waits held_wait WHERE held_wait.conversation_id=wake.conversation_id

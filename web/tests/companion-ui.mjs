@@ -953,12 +953,12 @@ try {
 
     if (!phone) await check(`${label}: without SSH support the reason is shown, keys and tests are disabled, and hosts stay editable`, async () => {
       const s = state()
-      s.ssh = { available: false, unavailableReason: 'This deployment has no per-account execution environment, so Harness cannot open SSH connections (Kubernetes only).', keys: [sshKeyRow()], hosts: [sshHostRow()] }
+      s.ssh = { available: false, unavailableReason: 'Harness opens SSH connections from an account\'s execution environment. This server has no execution environments, as with Docker Compose.', keys: [sshKeyRow()], hosts: [sshHostRow()] }
       const { page, context } = await open(browser, origin, width, height, s)
       await go(page, origin, 'devices')
       await page.getByRole('group', { name: 'SSH', exact: true }).getByRole('button', { name: /^SSH keys/ }).click()
       await page.getByRole('heading', { name: 'SSH connections are unavailable' }).waitFor()
-      await page.getByText(/Kubernetes only/).waitFor()
+      await page.getByText(/as with Docker Compose/).waitFor()
       assert.equal(await page.getByRole('button', { name: 'Generate key' }).isDisabled(), true)
       assert.equal(await page.getByRole('button', { name: 'Import key' }).isDisabled(), true)
       assert.equal(await page.getByRole('textbox', { name: 'Public key for homelab' }).inputValue(), `${sshPublicKey} harness:homelab`, 'keys are still listed')

@@ -55,6 +55,8 @@ fakes() {
   fetch_release() { printf '%s' "$NEW"; }
   hostname() { echo box; }
   timedatectl() { echo Europe/Paris; }
+  sleep() { printf 'sleep %s\n' "$*" >>"$HARNESS_LIB/calls"; }
+  curl() { printf 'curl %s\n' "$*" >>"$HARNESS_LIB/calls"; }
   install() { if [[ ${*: -1} == /usr/local/bin/harness ]]; then return 0; fi; command install "$@"; }
   # The cluster. $refuse names the call that fails.
   kc() {
@@ -271,6 +273,95 @@ harness-mdns@my\x2dai.local.service'
   expect "the current one does not" refute called 'disable -q --now harness-mdns@companion.box.local.service'
 }
 
+# A machine whose k3s started at $k3s_started, where everything else runs.
+a_running_machine() {
+  installed 1
+  k3s_started='2 hours ago'
+  systemctl() { printf 'systemctl %s\n' "$*" >>"$HARNESS_LIB/calls"; [[ $1 != show ]] || date -d "$k3s_started"; }
+  cilium() { :; }
+  policy_probe() { echo enforced; }
+}
+
+asking_harness_over_https() {
+  a_running_machine
+  site_set ADDRESS 192.0.2.7
+  attempt cmd_doctor
+  expect "it asks by name at this machine's address" called '--resolve box.local:443:192.0.2.7 https://box.local/api/health/ready --cacert '
+  expect "it says that HTTPS works: $(cat "$HARNESS_LIB/output")" said 'https://box.local/ answers with its certificate'
+  curl() { printf 'curl: (35) unrecognized name\nMore details here\n' >&2; return 35; }
+  attempt cmd_doctor
+  expect "a refused connection is a problem, with the reason" said 'https://box.local/ does not answer (curl: (35) unrecognized name)'
+  expect "and with the way to fix it" said 'fix: sudo harness doctor --fix'
+  expect "which it does not do unasked" refute called 'rollout restart'
+  attempt cmd_doctor --fix
+  expect "the repair restarts the proxy" called 'rollout restart deploy/harness-web'
+  : >"$HARNESS_LIB/calls"
+  curl() { echo 'curl: (22) The requested URL returned error: 502' >&2; return 22; }
+  attempt cmd_doctor --fix
+  expect "a server that does not answer the proxy is not the proxy's fault" refute called 'rollout restart'
+  expect "it names the server's log" said 'see: sudo harness logs server'
+}
+
+repairing_right_after_a_boot() {
+  a_running_machine
+  k3s_started='1 minute ago'
+  # The database needs four looks to be ready.
+  eval "running_$(declare -f kc)"
+  kc() {
+    running_kc "$@"
+    [[ "$*" != *'status statefulset/harness-postgres'* ]] || (( $(grep -cF 'status statefulset/harness-postgres' "$HARNESS_LIB/calls") > late ))
+  }
+  late=3
+  attempt cmd_doctor --fix
+  expect "a part that is starting is not restarted" refute called 'rollout restart'
+  expect "it is waited for: $(cat "$HARNESS_LIB/output")" test "$(grep -c '^sleep' "$HARNESS_LIB/calls")" = 3
+  expect "which is said once" test "$(grep -cF 'still starting' "$HARNESS_LIB/output")" = 1
+  expect "and then it runs" said 'statefulset/harness-postgres is running'
+  : >"$HARNESS_LIB/calls"; late=1000
+  attempt cmd_doctor --fix
+  expect "the wait ends" test "$(grep -c '^sleep' "$HARNESS_LIB/calls")" = 60
+  expect "and what still does not run is restarted" called 'rollout restart statefulset/harness-postgres'
+  : >"$HARNESS_LIB/calls"; k3s_started='2 hours ago'
+  attempt cmd_doctor --fix
+  expect "on a machine that has long been up nothing is waited for" refute called sleep
+  expect "and the repair is made at once" called 'rollout restart statefulset/harness-postgres'
+  : >"$HARNESS_LIB/calls"; late=3
+  systemctl() {
+    printf 'systemctl %s\n' "$*" >>"$HARNESS_LIB/calls"
+    case $1 in is-active) called 'systemctl restart k3s' ;; show) date ;; esac
+  }
+  attempt cmd_doctor --fix
+  expect "parts that start with a restarted k3s are waited for too" called sleep
+  expect "and not restarted" refute called 'rollout restart'
+}
+
+checking_that_accounts_can_run_commands() {
+  a_running_machine
+  probe_says='' probe_status=0
+  server_exec() { printf 'server %s\n' "$*" >>"$HARNESS_LIB/calls"; printf '%s' "$probe_says"; return "$probe_status"; }
+  probe_says="an account's execution container is running"
+  attempt cmd_doctor
+  expect "a server too old to check it is not asked" refute called 'server --check-execution'
+  expect "and that is said" said "release $OLD cannot check"
+  echo 'server_exec --check-execution' >"$RELEASES/$OLD/k3s/harness"
+  attempt cmd_doctor
+  expect "it says that coding works: $(cat "$HARNESS_LIB/output")" said "coding and commands work: an account's execution container is running"
+  local probe; probe=$(sed -n 's/^server --check-execution //p' "$HARNESS_LIB/calls")
+  expect "the check has an account ID of its own" test ${#probe} = 36
+  expect "and only that account's container is removed" test "$(grep -F 'delete pod' "$HARNESS_LIB/calls")" = "-n harness-execution delete pod -l harness.kklouzal.com/owner=$probe --ignore-not-found --timeout=90s"
+  probe_says='this server has no execution settings' probe_status=78
+  attempt cmd_doctor
+  expect "missing settings are a problem" test "$result" != 0
+  expect "with what puts them back" said 'coding and commands are off: this server has no execution settings'
+  probe_says="an account's execution container does not start (ErrImagePull)" probe_status=1
+  attempt cmd_doctor
+  expect "a container that does not start is a problem" said 'coding and commands do not work: an account'
+  expect "with where to look" said 'harness-execution get events'
+  probe_says=''
+  attempt cmd_doctor
+  expect "so is a server that does not answer" said 'coding and commands do not work: the server did not answer'
+}
+
 test_case 'restoring the oldest backup keeps it' restoring_the_oldest_backup
 test_case 'a restore keeps waiting work from running again' restoring_keeps_waiting_work_from_running_again
 test_case 'a restore as it is changes nothing in the backup' restoring_as_it_is
@@ -287,4 +378,7 @@ test_case 'a repair that cannot apply is not reported as done' a_repair_that_can
 test_case 'the registry named at install is kept' the_registry_named_at_install
 test_case 'install does not move an installed release' installing_another_release_over_one
 test_case 'names announced on the network follow the host name' names_on_the_network
+test_case 'doctor asks Harness over HTTPS' asking_harness_over_https
+test_case 'doctor waits for parts that are still starting' repairing_right_after_a_boot
+test_case 'doctor checks that accounts can run commands' checking_that_accounts_can_run_commands
 exit "$failed"

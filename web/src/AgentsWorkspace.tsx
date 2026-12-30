@@ -65,7 +65,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
     selectedAgentIdRef: chatAgentIdRef, directory, composerSessionRef, agentMutationsRef, setAgents,
     setSelectedConversationId, setComposerDrafts, setQueuedTurnsByConversation,
     setComposerConversations, setComposerSkills, acknowledgeContextControlChange, tryAcquireAgentMutation,
-    releaseAgentMutation, resetConversationState, startConversation,
+    releaseAgentMutation, resetConversationState, selectView, startConversation,
   } = controls
   // Editor selection stays local: changing it must not navigate the chat owner.
   const [editingAgentId, setEditingAgentId] = useState<string | null>(null)

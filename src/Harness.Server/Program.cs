@@ -27,6 +27,11 @@ if (HttpsOperatorCommand.Handles(args))
     Environment.ExitCode = await HttpsOperatorCommand.RunAsync(args);
     return;
 }
+if (ExecutionCheckCommand.Handles(args))
+{
+    Environment.ExitCode = await ExecutionCheckCommand.RunAsync(args);
+    return;
+}
 if (args.Length > 0 && args[0] == DatabaseInitializer.MigrateArgument)
 {
     Environment.ExitCode = await DatabaseInitializer.RunMigrationAsync();
@@ -364,6 +369,7 @@ builder.Services.AddHostedService<CompanionLifecycleWorker>();
 builder.Services.AddSingleton(_ => new SseBaselineIdGenerator());
 builder.Services.AddSingleton<RunWorkerWakeSignal>();
 builder.Services.AddSingleton<RunExecutionSettlement>();
+builder.Services.AddSingleton<VllmLoadReader>();
 builder.Services.AddSingleton<RunProviderPlaces>();
 builder.Services.AddSingleton<ConversationDeletionSettlement>();
 builder.Services.AddSingleton<ConversationTurnAdmissionService>();

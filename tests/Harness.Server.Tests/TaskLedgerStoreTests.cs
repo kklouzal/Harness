@@ -298,7 +298,7 @@ public sealed partial class SubagentStoreTests
 
     // A status that exceeds its frame fails the run: everything a lead's can hold, at its longest.
     [PostgreSqlFact]
-    public Task TheLargestLedgerAndTeamFitTheStatusFrame() => WithSettings("active_children_per_agent=16,active_members_per_team=64,team_token_budget=50000000", async f =>
+    public Task TheLargestLedgerAndTeamFitTheStatusFrame() => WithSettings("active_children_per_agent=64,active_members_per_team=64,team_token_budget=50000000", async f =>
     {
         for (var index = 0; index < SubagentStore.MaximumListed; index++)
         {

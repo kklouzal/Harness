@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import type { Agent } from './appTypes.ts'
 import type { CodingConversation, CodingConversationRow, CodingMode, CodingProject, CodingSnapshot, CodingState, PullRequest } from './codingApi.ts'
-import { aheadBehindLabel, branchStatusPresentation, isFinishedConversation, readShowFinished, storageKindLabel, writeShowFinished } from './codingModel.ts'
+import { aheadBehindLabel, branchStatusPresentation, codingReadOnly, isFinishedConversation, readShowFinished, storageKindLabel, writeShowFinished } from './codingModel.ts'
 import { useAccountSession } from './AccountSessionContext.ts'
 import { scopedStorage } from './accountStorage.ts'
 import type { CodingExecution, CodingProjects } from './codingHooks.ts'
@@ -105,7 +105,7 @@ export function ProjectSection({
         </label>}
       </div>
       {execution.unsupported && count > 0 && <p className="coding-notice compact" role="status">
-        Open a project below to read its conversations. Creating a new branch requires Kubernetes.
+        {codingReadOnly}
       </p>}
       {projects?.status === 'failed' && <div className="rail-error" role="alert">
         <p>{projects.error}</p>

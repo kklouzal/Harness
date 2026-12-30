@@ -93,12 +93,12 @@ public sealed partial class SubagentStoreTests
     [PostgreSqlFact]
     public async Task FailedToolPersistenceRollsBackCreationAndCreationsBeyondTheActiveLimitQueue()
     {
-        await WithStore(async f =>
+        const int limit = 4;
+        await WithSettings($"active_children_per_agent={limit}", async f =>
         {
             await Assert.ThrowsAsync<PostgresException>(() => f.Store.CreateAsync(f.Parent, Guid.NewGuid(),
                 SubagentTestSupport.CreateArguments("Invalid tool", "Must roll back"), null, f.Token));
             Assert.Equal(1L, await f.Scalar("SELECT count(*) FROM conversations WHERE owner_user_id=@owner"));
-            var limit = SubagentSettings.Defaults.ActiveChildrenPerAgent;
             var members = new List<Guid>();
             for (var i = 0; i < limit + 2; i++) members.Add((await f.CreateQueued($"Part {i}")).Conversation);
             var started = new List<Child>();
@@ -111,6 +111,23 @@ public sealed partial class SubagentStoreTests
             Assert.Equal(1L, await f.AutonomousWakes(members[limit]));
             Assert.NotNull(await f.Activate(members[limit]));
             Assert.Null(await f.Activate(members[limit + 1]));
+        });
+    }
+
+    // The provider's places decide then (RunProviderPlaces): no subagent waits for another of its team.
+    [PostgreSqlFact]
+    public async Task AutomaticLimitsActivateEveryCreationAndHoldNoWake()
+    {
+        await WithStore(async f =>
+        {
+            var members = new List<Child>();
+            for (var i = 0; i < 12; i++)
+            {
+                var (conversation, _) = await f.CreateQueued($"Part {i}");
+                Assert.Equal(1L, await f.AutonomousWakes(conversation));
+                members.Add(Assert.IsType<Child>(await f.Activate(conversation)));
+            }
+            Assert.Equal(12L, await f.Scalar("SELECT count(*) FROM subagent_tasks WHERE owner_user_id=@owner AND settled_at IS NULL"));
         });
     }
 
@@ -268,7 +285,8 @@ public sealed partial class SubagentStoreTests
     [PostgreSqlFact]
     public async Task CleanupFailureNotifiesParentWithoutReleasingQuarantinedCapacity()
     {
-        await WithStore(async f =>
+        const int limit = 4;
+        await WithSettings($"active_children_per_agent={limit}", async f =>
         {
             var child = await f.Create();
             await f.Finish(child, "succeeded", "Prepared the bounded result before foreground cleanup failed.");
@@ -279,7 +297,6 @@ public sealed partial class SubagentStoreTests
             Assert.Contains("Status: cleanup_failed", report);
             Assert.Contains("quarantined", report);
             Assert.Contains("do not assume its processes stopped", report);
-            var limit = SubagentSettings.Defaults.ActiveChildrenPerAgent;
             for (var index = 1; index < limit; index++) await f.Create($"Fill {index}");
             var (waiting, _) = await f.CreateQueued("Over the limit");
             Assert.Null(await f.Activate(waiting)); // The quarantined child still holds its slot.

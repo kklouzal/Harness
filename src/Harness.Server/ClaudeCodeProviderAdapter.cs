@@ -17,7 +17,8 @@ internal sealed class ClaudeCodeProviderAdapter(IClaudeCodeRuntime runtime, ICla
         ProviderCapabilities.Chat | ProviderCapabilities.Streaming | ProviderCapabilities.Tools
         | ProviderCapabilities.InlineToolExecution | ProviderCapabilities.NativeContinuation
         | ProviderCapabilities.ModelCatalog | ProviderCapabilities.ReasoningEffortSelection
-        | ProviderCapabilities.Health | ProviderCapabilities.Authentication | ProviderCapabilities.InteractiveAuthentication, []);
+        | ProviderCapabilities.Health | ProviderCapabilities.Authentication | ProviderCapabilities.InteractiveAuthentication,
+        [ProviderRequestsAtOnce.ClaudeCodeField]);
     public string ProviderType => ProviderTypeName;
     public bool SupportsImageToolResults => true;
 

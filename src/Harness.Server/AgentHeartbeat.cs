@@ -415,20 +415,24 @@ internal sealed class HeartbeatAdmission(IConfiguration configuration, IProvider
     internal async Task<IReadOnlyDictionary<Guid, bool>> CheckDueAsync(Guid owner, DateTime utcNow, CancellationToken cancellationToken)
     {
         var due = new Dictionary<Guid, Guid>();
+        Dictionary<string, int> stated;
         await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken))
         {
-            await using var command = new NpgsqlCommand(DueSql, ownerDb.Connection);
+            await using var command = new NpgsqlCommand(DueSql + ProviderRequestsAtOnce.StatedSql, ownerDb.Connection);
             command.Parameters.AddWithValue("owner", owner);
             command.Parameters.AddWithValue("now", NpgsqlDbType.TimestampTz, utcNow);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken)) due.Add(reader.GetGuid(0), reader.GetGuid(1));
+            await reader.NextResultAsync(cancellationToken);
+            stated = await ProviderRequestsAtOnce.ReadStatedAsync(reader, cancellationToken);
         }
         var room = new Dictionary<Guid, bool>();
         foreach (var (job, providerId) in due)
             try
             {
                 room[job] = await providers.GetAsync(owner, providerId, cancellationToken) is { } provider
-                    && places.RoomFor(provider, cancellationToken) == RunRoom.Any
+                    && places.RoomFor(provider, cancellationToken,
+                        stated.TryGetValue(RunProviderPlaces.ServerKey(provider), out var requests) ? requests : null) == RunRoom.Any
                     && await load.TryAdmitAsync(provider, BackgroundProviderWorkload.Heartbeat, cancellationToken);
             }
             catch (Exception exception) when (!cancellationToken.IsCancellationRequested && !DatabaseFailure.IsTransient(exception))

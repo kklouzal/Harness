@@ -280,9 +280,11 @@ test('subagent settings decode their bounded limits and validate a draft', () =>
   const settings = { activeChildrenPerAgent: 4, creationsPerRun: 32, activationMinutes: 60, retirementMinutes: 60, waitTimeoutMinutes: 60,
     maxDepth: 1, activeMembersPerTeam: 8, messagesPerTurn: 200, messagesPerActivation: 20, teamTokenBudget: 0, revision: 3 }
   assert.deepEqual(decodeSubagentSettings(settings), settings)
+  const automatic = { ...settings, activeChildrenPerAgent: 0, activeMembersPerTeam: 0 }
+  assert.deepEqual(decodeSubagentSettings(automatic), automatic)
   for (const teamTokenBudget of [50_000, 1_234_567, 50_000_000])
     assert.equal(decodeSubagentSettings({ ...settings, teamTokenBudget }).teamTokenBudget, teamTokenBudget)
-  for (const invalid of [null, { ...settings, revision: -1 }, { ...settings, activeChildrenPerAgent: 17 }, { ...settings, retirementMinutes: 4 },
+  for (const invalid of [null, { ...settings, revision: -1 }, { ...settings, activeChildrenPerAgent: 65 }, { ...settings, activeChildrenPerAgent: -1 }, { ...settings, retirementMinutes: 4 },
     { ...settings, creationsPerRun: 1.5 }, { ...settings, waitTimeoutMinutes: '60' }, { ...settings, maxDepth: 0 }, { ...settings, maxDepth: 5 },
     { ...settings, activeMembersPerTeam: 65 }, { ...settings, messagesPerTurn: 9 }, { ...settings, messagesPerTurn: 2001 },
     { ...settings, messagesPerActivation: 0 }, { ...settings, messagesPerActivation: 201 }, { ...settings, teamTokenBudget: 1 },
@@ -296,6 +298,8 @@ test('subagent settings decode their bounded limits and validate a draft', () =>
   assert.equal(subagentSettingsError({ ...draft, teamTokenBudget: '50000000' }), null)
   assert.match(subagentSettingsError({ ...draft, activationMinutes: '241' })!, /Activation time limit .* 5 to 240/)
   assert.match(subagentSettingsError({ ...draft, activeChildrenPerAgent: '' })!, /Active subagents/)
+  assert.equal(subagentSettingsError({ ...draft, activeChildrenPerAgent: '0', activeMembersPerTeam: '64' }), null)
+  assert.match(subagentSettingsError({ ...draft, activeChildrenPerAgent: '65' })!, /Active subagents .* 0 \(automatic\) or from 1 to 64/)
   assert.equal(subagentSettingsError({ ...draft, maxDepth: '5' }), 'Maximum nesting depth must be a whole number from 1 to 4.')
   assert.match(subagentSettingsError({ ...draft, messagesPerTurn: '9' })!, /Team messages per user turn .* 10 to 2000/)
   for (const teamTokenBudget of ['1', '49999', '50000001', '-1', '1e5', ''])

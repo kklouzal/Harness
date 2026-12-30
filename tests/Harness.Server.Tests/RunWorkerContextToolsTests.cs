@@ -781,7 +781,6 @@ public sealed partial class RunWorkerContextToolsTests
         [PostgreSqlFact]
         public async Task AProviderDownAtAContextCheckpointPausesTheRunInsteadOfFailingIt()
         {
-            var token = TestContext.Current.CancellationToken;
             await using var fixture = await Fixture.CreateAsync();
             await using var harness = new RunWorkerPostgreSqlTests.PauseHarness(fixture.ConnectionString);
             var metrics = new Metrics(fixture.Claim.ProviderType);
@@ -810,7 +809,7 @@ public sealed partial class RunWorkerContextToolsTests
             Assert.Equal("execution_failed", (await fixture.ToolStateAsync("compact")).Status);
 
             metrics.Down = false;
-            await harness.Pauses.ProviderRecoveredAsync(fixture.Claim.ProviderId, RunWorkerPostgreSqlTests.Live(fixture.Claim), token);
+            await harness.RecoverAsync(RunWorkerPostgreSqlTests.Live(fixture.Claim));
             var resumed = Assert.IsType<RunWorker.RunClaim>(await RunWorker.ClaimAsync(fixture.ConnectionString));
             Assert.Equal(fixture.Claim.Id, resumed.Id);
             harness.Pauses.Claimed(resumed.Id);

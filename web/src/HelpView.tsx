@@ -224,6 +224,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <WorkspaceSurfaceHeader title="Coding" description="Work with an agent on a Git repository managed by Harness." />
             <h4>Choose a project and branch</h4>
             <p>In Chat, select <strong>New project</strong>. Create an empty project, copy an agent’s workspace or clone a GitHub repository. Store it on the server or a network share. Open the project under <strong>Projects</strong> and select <strong>New conversation</strong> there. Each coding conversation has its own branch and working folder.</p>
+            <p>Coding works on a one-machine installation (k3s) and on Kubernetes clusters. A server that runs with Docker Compose has no execution environments, so it offers Chat only.</p>
             <p>The bar above the messages shows the branch and its state. Use <strong>Plan</strong> to read and propose changes without editing files. Switch to <strong>Build</strong> to carry them out. Harness commits file changes to the conversation’s branch when a turn finishes.</p>
             <h4>Follow a long task</h4>
             <p>For a longer task, the main agent keeps a <strong>Task ledger</strong> above the messages: the goal, its parts, and which subagents work on them. Open it to read each part, or choose a subagent’s name to see its work. A part marked <strong>Needs you</strong> says what you must decide or provide. Answer in a message.</p>
@@ -246,7 +247,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <p>In a coding conversation, the main agent leads. It splits larger work into parts, gives them to subagents, then checks and combines the results. It makes small changes itself. In a chat, the agent decides when a subagent helps.</p>
             <p>Each member’s row shows its state and token use. Open it to read the transcript, then choose <strong>Back to Main</strong> to return. Only the main conversation takes your messages. <strong>Team messages</strong> shows what members sent each other.</p>
             <p><strong>Stop subagent</strong> stops that member’s current run. The main agent learns that you stopped it and may resume it later. An ended row shows who stopped it or which time or token limit it reached.</p>
-            <p>The <strong>turn budget</strong> covers the whole team. Once it runs out, all members stop and no others start. Administrators set limits in Settings → Runtime → Subagents. Ended members retire after the configured inactivity period (one hour by default). Each row shows when, and Harness keeps the transcript.</p>
+            <p>The <strong>turn budget</strong> covers the whole team. Once it runs out, all members stop and no others start. As many subagents work at once as the provider serves; the others wait for a place. Administrators set limits in Settings → Runtime → Subagents. Ended members retire after the configured inactivity period (one hour by default). Each row shows when, and Harness keeps the transcript.</p>
           </section>
 
           <section className={workspaceClasses.surface} id="help-agents">
@@ -397,6 +398,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <ol>
               <li>Choose <strong>Add provider</strong> in Settings → Providers. Connections also offers it on a new installation. <strong>Discover models</strong> lists models the server offers.</li>
               <li>Harness uses the first chat-capable provider for new conversations. To change it, open <strong>Connections → Default providers</strong>. You can also assign providers for compaction, memory, embeddings, speech and other tasks.</li>
+              <li>Harness runs as many conversations and subagents at once as the provider says it serves. If it does not say, or you may use only part of it, set <strong>Requests at once</strong> on the provider. After a provider limits its rate, Harness sends less until it accepts more.</li>
               <li>Open <strong>Chat</strong> and select <strong>New conversation</strong>. Each account starts with an agent called Assistant. Rename it or create another in <strong>Agents</strong>. If all agents were deleted, Chat directs you there.</li>
             </ol>
             <p>Only administrators can add shared providers. Other users can ask an administrator or connect their own Codex or Claude Code subscription in Account.</p>

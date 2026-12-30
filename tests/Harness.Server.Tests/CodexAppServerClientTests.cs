@@ -2426,8 +2426,15 @@ public sealed partial class CodexAppServerClientTests
         Assert.Equal("connection still usable", (await connection.RequestAsync<ValueResult>("after-limits")).Value);
     }
 
-    [Fact]
-    public async Task RuntimeResumesExistingThreadAndRejectsFailedTerminal()
+    [Theory]
+    [InlineData("null", false)]
+    [InlineData("\"contextWindowExceeded\"", false)]
+    [InlineData("\"usageLimitExceeded\"", true)]
+    [InlineData("\"serverOverloaded\"", true)]
+    [InlineData("{\"responseTooManyFailedAttempts\":{\"httpStatusCode\":429}}", true)]
+    [InlineData("{\"responseTooManyFailedAttempts\":{\"httpStatusCode\":500}}", false)]
+    [InlineData("{\"httpConnectionFailed\":{\"httpStatusCode\":null}}", false)]
+    public async Task RuntimeResumesExistingThreadAndRejectsFailedTerminal(string info, bool limited)
     {
         var factory = RuntimeFactory(async process =>
         {
@@ -2442,7 +2449,7 @@ public sealed partial class CodexAppServerClientTests
             Assert.Empty(turnStart.RootElement.GetProperty("params")
                 .GetProperty("environments").EnumerateArray());
             await ReplyAsync(process, turnStart, new { turn = new { id = "turn-failed", status = "inProgress", items = Array.Empty<object>() } });
-            await process.WriteServerMessageAsync(new { method = "turn/completed", @params = new { threadId = "thread-existing", turn = new { id = "turn-failed", status = "failed", items = Array.Empty<object>(), error = new { message = "model failed" } } } });
+            await process.WriteServerMessageAsync(new { method = "turn/completed", @params = new { threadId = "thread-existing", turn = new { id = "turn-failed", status = "failed", items = Array.Empty<object>(), error = new { message = "model failed", codexErrorInfo = JsonSerializer.Deserialize<JsonElement>(info) } } } });
             await process.ServerLifetime;
         });
         var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
@@ -2452,6 +2459,7 @@ public sealed partial class CodexAppServerClientTests
             new CodexAppServerExecution("hello", "thread-existing"), timeout: TimeSpan.FromSeconds(5)));
 
         Assert.Equal("model failed", error.Message);
+        Assert.Equal(limited, NativeRateLimitException.Find(error) is not null);
     }
 
     [Fact]

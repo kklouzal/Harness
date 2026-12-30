@@ -21,7 +21,7 @@ internal enum ProviderUseFor
 /// the two together. Reranking is exclusive: it serves the Reranking purpose alone, and no other value includes it. A
 /// configuration without the key, which only a row from before the setting has, is Both; a type without the setting
 /// is not narrowed at all (<see cref="ProviderPluginDescriptor.Supports(ProviderPurpose, ProviderUseFor)"/>).
-/// It never changes what a provider generates, so it is left out of every identity hash (<see cref="WithoutUseFor"/>).
+/// It never changes what a provider generates, so it is left out of every identity hash (<see cref="WithoutRouting"/>).
 /// </summary>
 internal static class ProviderUsage
 {
@@ -184,12 +184,17 @@ internal static class ProviderUsage
     }
 
     /// <summary>
-    /// The configuration text without the top-level Use for property and its separator, byte for byte otherwise, so it
-    /// equals PostgreSQL's <c>(configuration - 'useFor')::text</c> for stored text and is unchanged when the key is absent.
+    /// The configuration text without the settings that only decide what work a provider gets (Use for, Requests at once):
+    /// neither changes what it generates. It equals PostgreSQL's <c>(configuration - 'useFor' - 'requestsAtOnce')::text</c>
+    /// for stored text and is unchanged when both are absent.
     /// </summary>
-    internal static string WithoutUseFor(string configurationJson)
+    internal static string WithoutRouting(string configurationJson) =>
+        Without(Without(configurationJson, ConfigurationKey), ProviderRequestsAtOnce.ConfigurationKey);
+
+    // Without one top-level property and its separator, byte for byte otherwise.
+    private static string Without(string configurationJson, string key)
     {
-        if (!configurationJson.Contains(ConfigurationKey, StringComparison.Ordinal)) return configurationJson;
+        if (!configurationJson.Contains(key, StringComparison.Ordinal)) return configurationJson;
         var bytes = Encoding.UTF8.GetBytes(configurationJson);
         var reader = new Utf8JsonReader(bytes);
         if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
@@ -199,7 +204,7 @@ internal static class ProviderUsage
         while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
         {
             var start = reader.TokenStartIndex;
-            if (reader.ValueTextEquals(ConfigurationKey)) index = properties.Count;
+            if (reader.ValueTextEquals(key)) index = properties.Count;
             reader.Read();
             reader.Skip();
             properties.Add((start, reader.BytesConsumed));

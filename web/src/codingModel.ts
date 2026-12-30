@@ -134,7 +134,10 @@ export function executionUnsupported(environment: ExecutionEnvironment | null): 
 }
 
 export const codingUnavailable = 'Project creation is unavailable here'
-export const codingAlternative = 'Creating projects requires a Kubernetes installation. You can still discuss code in Chat.'
+const noExecution = 'This server runs with Docker Compose, which has no execution environments. The one-machine installer (k3s) and Kubernetes clusters support coding.'
+export const codingAlternative = `${noExecution} You can still discuss code in Chat.`
+/** The same, over projects that exist already. */
+export const codingReadOnly = `${noExecution} Open a project below to read its conversations.`
 
 /**
  * What a quarantined environment means and who ends it (docs/execution.md "Owner Pods"): Harness admits nothing for

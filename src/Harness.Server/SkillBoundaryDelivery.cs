@@ -66,7 +66,7 @@ internal sealed partial class SkillContextSession
 
     private static string NativeWindowKey(Guid? compaction, ProviderConfig provider, string? accountScope, string thread) =>
         "native:" + Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
-        { compaction, provider.Id, provider.Type, provider.Model, provider.ConfigurationJson, accountScope, thread })));
+        { compaction, provider.Id, provider.Type, provider.Model, ConfigurationJson = ProviderUsage.WithoutRouting(provider.ConfigurationJson), accountScope, thread })));
 
     private sealed record Boundary(SkillMode Mode, string CatalogVersion, long Epoch, bool Running,
         Guid? UserId, Guid? MessageId, Guid? ToolId, string? Operation, string? Task, string? TaskHash)

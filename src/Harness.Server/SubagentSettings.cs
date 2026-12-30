@@ -4,8 +4,8 @@ using Npgsql;
 /// The instance-wide subagent limits (Settings -> Runtime -> Subagents, docs/execution.md#subagents): Administrators
 /// only. One row (subagent_settings, schema 11, nesting and message limits schema 13), read where the limits are
 /// enforced: delegation and nesting, activation admission (per agent and per team), the activation time limit,
-/// retirement, team.wait, message budgets and the team token budget. The defaults reproduce the limits Harness had
-/// before teams (depth 1: only the main agent delegates; no token budget).
+/// retirement, team.wait, message budgets and the team token budget. Both activity limits are automatic (0) by default:
+/// subagents run as many at once as their provider serves (RunProviderPlaces), and a number here only lowers that.
 /// </summary>
 internal sealed record SubagentSettings(
     int ActiveChildrenPerAgent,
@@ -21,18 +21,19 @@ internal sealed record SubagentSettings(
     long TeamTokenBudget,
     long Revision)
 {
-    internal static readonly SubagentSettings Defaults = new(4, 32, 60, 60, 60, 1, 8, 200, 20, 0, 0);
+    internal static readonly SubagentSettings Defaults = new(Automatic, 32, 60, 60, 60, 1, Automatic, 200, 20, 0, 0);
+    internal const int Automatic = 0;
     internal const long MinimumTeamTokenBudget = 50_000, MaximumTeamTokenBudget = 50_000_000;
 
     internal static readonly (string Name, int Minimum, int Maximum)[] Ranges =
     [
-        (nameof(ActiveChildrenPerAgent), 1, 16),
+        (nameof(ActiveChildrenPerAgent), Automatic, 64),
         (nameof(CreationsPerRun), 1, 128),
         (nameof(ActivationMinutes), 5, 240),
         (nameof(RetirementMinutes), 5, 1_440),
         (nameof(WaitTimeoutMinutes), 1, 1_440),
         (nameof(MaxDepth), 1, 4),
-        (nameof(ActiveMembersPerTeam), 1, 64),
+        (nameof(ActiveMembersPerTeam), Automatic, 64),
         (nameof(MessagesPerTurn), 10, 2_000),
         (nameof(MessagesPerActivation), 1, 200),
     ];
@@ -49,15 +50,33 @@ internal sealed record SubagentSettings(
         return Revision < 0 ? "Revision must be non-negative." : null;
     }
 
-    // SQL reading one limit inside any statement (the row always exists: the migration seeds it).
-    internal const string ActiveChildrenSql = "(SELECT active_children_per_agent FROM subagent_settings WHERE singleton)";
+    /// <summary>Whether another member may be active under a limit; an automatic one leaves it to the provider's places.</summary>
+    internal static bool Allows(int limit, long active) => limit == Automatic || active < limit;
+
+    // SQL reading one limit inside any statement (the row always exists: the migration seeds it). An automatic activity
+    // limit reads as one that no count reaches. ConversationWakes.AutonomousWakeSql spells out the same two expressions.
+    internal const string ActiveChildrenSql = "(SELECT COALESCE(NULLIF(active_children_per_agent,0),2147483647) FROM subagent_settings WHERE singleton)";
     /// <summary>Whether an activation's run is over its time limit. The limit counts from the run's start: a subagent that
     /// waits for a place at its provider has not worked yet.</summary>
     internal static string ExpiredSql(string run) =>
         $"{run}.started_at < clock_timestamp()-(SELECT make_interval(mins => activation_minutes) FROM subagent_settings WHERE singleton)";
     internal const string RetirementIntervalSql = "(SELECT make_interval(mins => retirement_minutes) FROM subagent_settings WHERE singleton)";
-    internal const string TeamActiveSql = "(SELECT active_members_per_team FROM subagent_settings WHERE singleton)";
+    internal const string TeamActiveSql = "(SELECT COALESCE(NULLIF(active_members_per_team,0),2147483647) FROM subagent_settings WHERE singleton)";
     internal const string TeamTokenBudgetSql = "(SELECT team_token_budget FROM subagent_settings WHERE singleton)";
+
+    /// <summary>Schema 63: both activity limits may be automatic, which a row nobody edited (revision 0) becomes. Runs after
+    /// SubagentSchema, which creates the columns with their earlier defaults and bounds.</summary>
+    internal const string AutomaticLimitsSchemaSql = """
+        ALTER TABLE subagent_settings
+            ALTER COLUMN active_children_per_agent SET DEFAULT 0,
+            ALTER COLUMN active_members_per_team SET DEFAULT 0,
+            DROP CONSTRAINT IF EXISTS subagent_settings_active_children_check,
+            ADD CONSTRAINT subagent_settings_active_children_check CHECK (active_children_per_agent BETWEEN 0 AND 64),
+            DROP CONSTRAINT IF EXISTS subagent_settings_team_active_check,
+            ADD CONSTRAINT subagent_settings_team_active_check CHECK (active_members_per_team BETWEEN 0 AND 64);
+        UPDATE subagent_settings SET active_children_per_agent = 0, active_members_per_team = 0
+        WHERE revision = 0 AND active_children_per_agent = 4 AND active_members_per_team = 8;
+        """;
 
     private const string Columns = "active_children_per_agent,creations_per_run,activation_minutes,retirement_minutes,wait_timeout_minutes,"
         + "max_depth,active_members_per_team,messages_per_turn,messages_per_activation,team_token_budget,revision";

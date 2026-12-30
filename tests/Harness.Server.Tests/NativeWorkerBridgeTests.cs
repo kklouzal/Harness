@@ -786,6 +786,14 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         {
             (new(NativeFailure.Unavailable, "gone"), exception => Assert.IsType<ProviderUnavailableException>(exception)),
             (new(NativeFailure.Unavailable, "gone", partial), exception => Assert.Equal("Partial.", Assert.IsType<ClaudeCodeStreamException>(exception).PartialTurn.Content)),
+            // A provider's limit stays one, with the wait it asked for.
+            (new(NativeFailure.RateLimited, "limit reached", partial, RetryAfterSeconds: 90), exception =>
+            {
+                var limited = Assert.IsType<NativeRateLimitException>(exception);
+                Assert.Equal(("limit reached", "Partial.", TimeSpan.FromSeconds(90)), (limited.Message, limited.PartialTurn.Content, limited.RetryAfter));
+                Assert.Same(limited, NativeRateLimitException.Find(limited));
+            }),
+            (new(NativeFailure.RateLimited, "limit reached"), exception => Assert.Null(Assert.IsType<NativeRateLimitException>(exception).RetryAfter)),
             (new(NativeFailure.Protocol, "bad", partial), exception => Assert.IsType<CodexAppServerPartialProtocolException>(exception)),
             (new(NativeFailure.Timeout, "slow", partial), exception => Assert.IsType<CodexAppServerPartialTimeoutException>(exception)),
             (new(NativeFailure.Unsupported, "no", Capability: "RunSteering"), exception => Assert.Equal("RunSteering", Assert.IsType<UnsupportedProviderCapabilityException>(exception).Capability)),

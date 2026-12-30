@@ -7,6 +7,12 @@ internal sealed record ClaudeCodeSettings(string ExecutablePath, string HomePath
     // The image pins this exact official native release (Dockerfile claude-code stage).
     internal const string NativeVersion = "2.1.358";
     internal const string DefaultRequiredVersion = NativeVersion + " (Claude Code)";
+    /// <summary>
+    /// The most Claude Code sessions subagents may fill, and the most in all, for the account's native container (1 GiB,
+    /// OwnerPodTemplate). Each session is a process of its own: measured with this release, six streaming at once held 180 MiB
+    /// (at most 239 MiB) beyond the program's 80 MiB, which they share. The rest is for longer transcripts, the worker and Codex.
+    /// </summary>
+    internal const int MaximumRequestsAtOnce = 8, MaximumSessions = 12;
     private const UnixFileMode PrivateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
 
     internal string PrepareHome()
