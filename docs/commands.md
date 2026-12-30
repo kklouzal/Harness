@@ -14,7 +14,7 @@ Harness has one server-side command registry for the web composer and channel ad
 | `/help` | control | The commands available in this conversation, including its templates. |
 | `/compact` | control | Starts the same manual compaction as the Compact button (idle conversations only). On the web, a compaction that ends without a summary (nothing eligible, not needed, could not run, failed) is reported in a notice with the reason. |
 | `/btw <question>` | control | Answers a side question from the conversation's current context without adding anything to it ([below](#side-questions)). |
-| `/mcp [on\|off\|tools\|tool\|status\|reconnect …]` | control | Lists this conversation's [MCP servers](mcp.md#the-mcp-command) and switches servers or single tools on and off from the next turn (refused while work is queued or running), or reconnects a server. |
+| `/mcp [on\|off\|tools\|tool\|status\|reconnect …]` | control | Lists this conversation's [MCP servers](mcp.md#the-mcp-command) and switches servers or single tools on and off, also [while the agent works](mcp.md#changes-during-a-run), or reconnects a server. |
 | `/init [focus]` | turn | Asks the agent to inspect the workspace and create or improve the root `AGENTS.md` (build/test commands, layout, conventions, gotchas), using only facts it verified. The prompt matches how [project instructions](context.md#project-instructions) are delivered. |
 
 In a coding conversation (not its subagent transcripts), including one created by a [coding binding](channels.md#coding-bindings) on Cloak, the coding module adds these control commands ([Coding projects](coding.md)):
