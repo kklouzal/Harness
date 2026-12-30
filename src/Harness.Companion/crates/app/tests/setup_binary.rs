@@ -14,6 +14,15 @@ struct Env {
     root: PathBuf,
 }
 
+/// Another process copies it into place. A file this process wrote cannot run while a program another test is starting still
+/// holds it open ("Text file busy").
+fn write_program(path: &Path, bytes: &[u8]) {
+    let part = path.with_extension("part");
+    std::fs::write(&part, bytes).unwrap();
+    assert!(Command::new("install").args(["-m", "755"]).args([&part, path]).status().unwrap().success());
+    std::fs::remove_file(&part).unwrap();
+}
+
 impl Env {
     fn new() -> Self {
         let root = std::env::temp_dir().join(format!("hc-e2e-{}", &uuid::Uuid::new_v4().to_string()[..12]));
@@ -52,9 +61,7 @@ impl Env {
     fn setup_file(&self, name: &str, registration_json: &[u8]) -> PathBuf {
         let bytes = append_trailer(&std::fs::read(BIN).unwrap(), registration_json);
         let path = self.root.join("downloads").join(name);
-        std::fs::write(&path, bytes).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_program(&path, &bytes);
         path
     }
 
@@ -99,9 +106,7 @@ async fn a01_a45_a07_setup_installs_tampering_is_caught_and_a_valid_install_surv
     let at = tampered.len() - json.len() - 40;
     tampered[at] ^= 1;
     let corrupt = env.root.join("downloads/corrupt");
-    std::fs::write(&corrupt, tampered).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&corrupt, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_program(&corrupt, &tampered);
     let output = env.run_setup(&corrupt, &[]);
     assert!(!output.status.success());
     assert!(stderr(&output).contains("setup_invalid"), "{}", stderr(&output));
@@ -413,7 +418,6 @@ async fn a46_a_second_launch_opens_harness_in_the_running_instance() {
 #[test]
 fn a_start_while_an_update_is_tried_waits_for_it_and_then_opens_harness() {
     use harness_companion::update::UpdateRecord;
-    use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
     let env = Env::new();
     let paths = env.paths();
@@ -427,8 +431,7 @@ fn a_start_while_an_update_is_tried_waits_for_it_and_then_opens_harness() {
         lock = paths.instance_lock().display(),
         report = paths.health_report().display()
     );
-    std::fs::write(&slot, app).unwrap();
-    std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_program(&slot, app.as_bytes());
     UpdateRecord { current: Some("1.0.0".into()), pending: Some("2.0.0".into()), ..Default::default() }.save(&paths).unwrap();
     let (seen, verbs) = std::sync::mpsc::channel();
     let seen = std::sync::Mutex::new(seen);
