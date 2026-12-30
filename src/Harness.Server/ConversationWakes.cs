@@ -119,7 +119,9 @@ internal sealed class ConversationWakeStore(
     // Retired members never hold a slot (SubagentStore.OccupiesSlotSql), so the counts skip them. A pending team.wait(for:
     // all) holds its agent's subagent reports while any child is outstanding, so N children cost the parent one activation; a
     // wait naming members holds them while any named member is outstanding (for: any: holds only the others' reports). A superseded wait's timeout never wakes (team_waits row gone). A Harness notice (team_notices) wakes
-    // only when it is a reminder, and is held while its agent waits in team wait: what ends the wait delivers it too.
+    // only when it is a reminder, and is held while its agent waits in team wait: what ends the wait delivers it too. A job that
+    // a restart interrupted wakes nobody, unless its command had moved to the background while a call waited for it
+    // (ForegroundCommands): that agent was told that the result arrives by itself.
     internal const string AutonomousWakeSql = "(" + UnsuppressedWakeSql + " AND " + """
         (NOT EXISTS (SELECT 1 FROM team_members wake_member
             WHERE wake_member.conversation_id=wake.conversation_id
@@ -169,7 +171,7 @@ internal sealed class ConversationWakeStore(
              AND NOT EXISTS (SELECT 1 FROM team_waits notice_wait WHERE notice_wait.conversation_id=wake.conversation_id))
          OR (wake.kind = 'exec_job' AND NOT EXISTS (
              SELECT 1 FROM exec_jobs wake_job WHERE wake_job.id=wake.source_id
-               AND wake_job.status = 'interrupted'))
+               AND wake_job.status = 'interrupted' AND NOT wake_job.moved))
          OR (wake.kind = 'runtime' AND EXISTS (
              SELECT 1 FROM runs wake_run WHERE wake_run.id=wake.source_id
                AND wake_run.status='failed'))))
