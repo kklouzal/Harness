@@ -81,6 +81,8 @@ pub(crate) struct State {
     pub ended_at: Option<Instant>,
     /// It ended because the screen was locked, as GNOME does, so it is taken up again afterwards.
     pub ended_by_lock: bool,
+    /// The lock came before the person answered, and took the question back.
+    pub ask_after_lock: bool,
 }
 
 /// How long before the lock is known the desktop can have ended the session for it.
@@ -168,7 +170,7 @@ fn default_token_path() -> Result<PathBuf, DesktopError> {
 impl Shared {
     fn new(commands: async_channel::Sender<Command>, token_path: PathBuf, kind: SessionKind, lock: LockWatch) -> Self {
         Self {
-            state: Mutex::new(State { status: Status::NotRequested, generation: 1, clipboard_enabled: false, input: InputPath::Portal, ended_at: None, ended_by_lock: false }),
+            state: Mutex::new(State { status: Status::NotRequested, generation: 1, clipboard_enabled: false, input: InputPath::Portal, ended_at: None, ended_by_lock: false, ask_after_lock: false }),
             commands,
             frames: FrameStore::new(),
             lock,
@@ -270,7 +272,8 @@ impl Shared {
     }
 
     /// Takes a session up again that ended because the screen was locked, if the person's grant is remembered: that asks
-    /// nobody. A session the person ended stays ended until the desktop is next used.
+    /// nobody. A session the person ended stays ended until the desktop is next used. A question that the lock took back is
+    /// asked again.
     fn resume_after_lock(&self, locked: bool) {
         let mut state = self.state.lock().unwrap();
         if locked {
@@ -278,9 +281,10 @@ impl Shared {
             return;
         }
         let resume = std::mem::take(&mut state.ended_by_lock);
+        let ask = std::mem::take(&mut state.ask_after_lock);
         let remembered = if state.input == InputPath::Portal { self.token_path.exists() } else { self.screen_token_path().exists() };
         drop(state);
-        if resume && remembered {
+        if ask || (resume && remembered) {
             self.request_session_forced();
         }
     }

@@ -272,6 +272,14 @@ mod tests {
             assert!(receiver.try_recv().is_err(), "once");
         }
         std::fs::remove_file(token).unwrap();
+        // A question the lock took back is asked again, whatever is remembered.
+        let (commands, receiver) = async_channel::unbounded();
+        let shared = Shared::new(commands, Default::default(), SessionKind::Full, LockWatch::default());
+        shared.state.lock().unwrap().ask_after_lock = true;
+        shared.resume_after_lock(true);
+        assert!(receiver.try_recv().is_err(), "not while it lasts");
+        shared.resume_after_lock(false);
+        assert!(matches!(receiver.try_recv(), Ok(Command::StartSession)));
     }
 
     /// The portal may still be starting when the companion does, at sign-in.

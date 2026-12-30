@@ -5,13 +5,15 @@ use super::clipboard::{self, PreviousClipboard};
 use super::pipewire_thread::PipewireHandle;
 use super::{InputPath, PortalStream, SessionKind, Shared, Status, direct};
 use ashpd::desktop::clipboard::{Clipboard, SetSelectionOptions};
-use ashpd::desktop::remote_desktop::{Axis, DeviceType, KeyState, RemoteDesktop, SelectDevicesOptions};
-use ashpd::desktop::screencast::{CursorMode, IsScreencastSession, Screencast, SelectSourcesOptions, SourceType, Stream};
+use ashpd::desktop::remote_desktop::{Axis, DeviceType, KeyState, RemoteDesktop, SelectDevicesOptions, StartOptions};
+use ashpd::desktop::screencast::{CursorMode, IsScreencastSession, Screencast, SelectSourcesOptions, SourceType, StartCastOptions, Stream};
 use ashpd::desktop::{PersistMode, Request, Session};
 use futures_util::StreamExt;
 use futures_util::future::Either;
 use futures_util::stream::{LocalBoxStream, select_all};
+use serde::Serialize;
 use serde::de::DeserializeOwned;
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::io::Write;
 use std::os::fd::OwnedFd;
@@ -19,9 +21,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
+use zbus::wire::serialized::Context;
+use zbus::wire::{LE, OwnedVariant, Type, to_bytes};
 
 /// How long a person may leave the dialog open before the request counts as unanswered.
 const DIALOG_TIMEOUT: Duration = Duration::from_secs(300);
+/// How often a lock is looked for meanwhile.
+const LOCK_LOOK: Duration = Duration::from_millis(500);
 /// How long the portal may take to hand the clipboard over. Its owner's own time to write comes after that.
 const CLIPBOARD_ANSWER: Duration = Duration::from_secs(1);
 
@@ -351,7 +357,8 @@ fn is_missing(error: &ashpd::Error) -> bool {
 }
 
 fn unavailable(error: ashpd::Error) -> Status {
-    Status::Unavailable { at: Instant::now(), reason: format!("The desktop portal is unavailable: {error}") }
+    let hint = if crate::linux::desktop_is("GNOME") { ". If this stays so, sign out of the desktop and in again" } else { "" };
+    Status::Unavailable { at: Instant::now(), reason: format!("The desktop portal is unavailable: {error}{hint}") }
 }
 
 fn denied(reason: impl Into<String>) -> Status {
@@ -394,7 +401,9 @@ async fn start_full(shared: &Arc<Shared>, proxy: RemoteDesktop) -> Result<FullSe
     // Optional: a desktop without the clipboard portal still has capture and input.
     let clipboard_requested = clipboard.request(&session, Default::default()).await.is_ok();
 
-    let selected = closed(&session, answer(proxy.start(&session, None, Default::default())).await).await?;
+    let options = StartOptions::default();
+    let question = question(&proxy, &options);
+    let selected = closed(&session, answer(shared, question, proxy.start(&session, None, options)).await).await?;
     let granted = selected.devices().contains(INPUT_DEVICES);
     // Remembering a lesser grant would restore it without asking, so the person could never add to it.
     keep_token(&shared.token_path, selected.restore_token().filter(|_| granted));
@@ -432,7 +441,9 @@ async fn start_screen(shared: &Arc<Shared>) -> Result<Live, Status> {
         }
         return Err(unavailable(error));
     }
-    let selected = closed(&session, answer(screencast.start(&session, None, Default::default())).await).await?;
+    let options = StartCastOptions::default();
+    let question = question(&screencast, &options);
+    let selected = closed(&session, answer(shared, question, screencast.start(&session, None, options)).await).await?;
     keep_token(&token_path, selected.restore_token());
     let streams = portal_streams(selected.streams());
     let started = start_pipewire(shared, &screencast, &session, &streams).await;
@@ -448,16 +459,61 @@ fn monitors() -> SelectSourcesOptions {
     SelectSourcesOptions::default().set_sources(SourceType::MONITOR).set_multiple(true).set_cursor_mode(CursorMode::EMBEDDED)
 }
 
+/// A dialog on the screen. The library hands its request out only once it is answered, so taking it back needs the path
+/// that the portal's specification gives it.
+struct Question {
+    connection: zbus::Connection,
+    path: Option<String>,
+}
+
+fn question(proxy: &zbus::Proxy<'_>, options: &(impl Serialize + Type)) -> Question {
+    let connection = proxy.connection().clone();
+    let path = connection.unique_name().and_then(|sender| request_path(sender, options));
+    Question { connection, path }
+}
+
+fn request_path(sender: &str, options: &(impl Serialize + Type)) -> Option<String> {
+    let bytes = to_bytes(Context::new(LE, 0), options).ok()?;
+    let (mut fields, _): (HashMap<String, OwnedVariant>, _) = bytes.deserialize().ok()?;
+    let token: String = fields.remove("handle_token")?.try_into().ok()?;
+    Some(format!("/org/freedesktop/portal/desktop/request/{}/{token}", sender.trim_start_matches(':').replace('.', "_")))
+}
+
+impl Question {
+    async fn withdraw(self) {
+        if let Some(path) = self.path {
+            // The person may be answering at this very moment, and then there is nothing to close.
+            let _ = self.connection.call_method(Some("org.freedesktop.portal.Desktop"), path, Some("org.freedesktop.portal.Request"), "Close", &()).await;
+        }
+    }
+}
+
 /// Waits for the person's answer to the dialog that starting a session shows.
-async fn answer<T: DeserializeOwned + zbus::wire::Type + Debug>(start: impl Future<Output = ashpd::Result<Request<T>>>) -> Result<T, Status> {
-    let timeout = async {
-        async_io::Timer::after(DIALOG_TIMEOUT).await;
+///
+/// On GNOME the question does not outlive a lock, and is asked again after it: an answer to the old dialog crashes
+/// GNOME 51's part of the portal, and then no program can share the screen until the next sign-in.
+async fn answer<T: DeserializeOwned + Type + Debug>(shared: &Shared, question: Question, start: impl Future<Output = ashpd::Result<Request<T>>>) -> Result<T, Status> {
+    let given_up = async {
+        let asked = Instant::now();
+        loop {
+            async_io::Timer::after(LOCK_LOOK).await;
+            if asked.elapsed() >= DIALOG_TIMEOUT {
+                return denied("the permission dialog was not answered");
+            }
+            if crate::linux::desktop_is("GNOME") && shared.lock.is_locked() {
+                shared.state.lock().unwrap().ask_after_lock = true;
+                return Status::NotRequested;
+            }
+        }
     };
     futures_util::pin_mut!(start);
-    futures_util::pin_mut!(timeout);
-    let request = match futures_util::future::select(start, timeout).await {
+    futures_util::pin_mut!(given_up);
+    let request = match futures_util::future::select(start, given_up).await {
         Either::Left((request, _)) => request.map_err(|error| denied(error.to_string()))?,
-        Either::Right(_) => return Err(denied("the permission dialog was not answered")),
+        Either::Right((status, _)) => {
+            question.withdraw().await;
+            return Err(status);
+        }
     };
     request.response().map_err(|error| match error {
         ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled) => denied("the request was cancelled in the permission dialog"),
@@ -639,7 +695,17 @@ fn write_token(path: &Path, token: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_missing, token_refused};
+    use super::{StartCastOptions, StartOptions, is_missing, request_path, token_refused};
+
+    /// The library keeps the token to itself, so an update of it must not lose it unseen.
+    #[test]
+    fn an_open_question_has_the_path_the_portal_gives_it() {
+        for path in [request_path(":1.42", &StartOptions::default()), request_path(":1.42", &StartCastOptions::default())] {
+            let path = path.expect("the token is in the options");
+            let token = path.strip_prefix("/org/freedesktop/portal/desktop/request/1_42/").expect(&path);
+            assert!(token.len() > 8 && token.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'), "{path}");
+        }
+    }
 
     /// The first is how Hyprland's portal and `zbus` really answer.
     #[test]
