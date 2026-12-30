@@ -504,7 +504,8 @@ and provider entry on it:
   The refusals of one burst count as one.
 - Nothing is sent before its `Retry-After` has passed (without one: 2 s, doubled for each further
   refusal in a row, at most 30 s). Codex and Claude Code: until the limit resets where they say
-  when, else 1 minute, doubled up to 15.
+  when (Codex in its last notice of the account's used-up window), but at most an hour before one
+  request asks again; else 1 minute, doubled up to 15.
 - Each request that succeeds after that adds one, up to what the server let through; past that
   number only a minute after the refusal, so its limit is not tried again and again. Once the
   allowance reaches the server's number, or after 10 minutes without a request, it is gone.

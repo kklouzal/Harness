@@ -149,6 +149,7 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
     private Task? _credentialRetirementTask;
     private readonly HashSet<CodexAppServerNotificationCollector> _notificationCollectors = [];
     private long _inboundSequence;
+    private CodexAppServerProtocol.RateLimitSnapshot? _rateLimits;
     private int _disposed;
 
     internal CodexAppServerConnection(ICodexAppServerProcess process, bool protectCredentialWriter = false)
@@ -174,6 +175,11 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
         get { lock (_stateLock) return _terminalFailure is not null; }
     }
     internal int DroppedObserverMessageCount => Volatile.Read(ref _droppedObserverMessageCount);
+    /// <summary>
+    /// The signed-in account's usage as Codex last reported it. Codex sends it just before the end of a turn that a usage limit
+    /// ended, but names no thread, so no turn's collector gets it.
+    /// </summary>
+    internal CodexAppServerProtocol.RateLimitSnapshot? RateLimits => Volatile.Read(ref _rateLimits);
 
     internal void ProtectCredentialWriter()
     {
@@ -764,6 +770,8 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
                 else
                 {
                     ValidateRequiredNotificationScope(method, parameters);
+                    if (method == CodexAppServerProtocol.AccountRateLimitsUpdatedMethod) Volatile.Write(ref _rateLimits, ReadRateLimits(parameters));
+                    else if (method == CodexAppServerProtocol.AccountUpdatedMethod) Volatile.Write(ref _rateLimits, null); // Maybe another account's.
                     var notification = new CodexAppServerNotification(method, parameters);
                     var sequenced = new SequencedNotification(
                         Interlocked.Increment(ref _inboundSequence), notification);
@@ -807,6 +815,14 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
                 throw new CodexAppServerProtocolException("Codex app-server response omitted result and error.");
             completion.TrySetResult(result.Clone());
         }
+    }
+
+    // Only a hint for how long to wait: one that cannot be read is none.
+    private static CodexAppServerProtocol.RateLimitSnapshot? ReadRateLimits(JsonElement parameters)
+    {
+        if (parameters.ValueKind != JsonValueKind.Object) return null;
+        try { return parameters.Deserialize<CodexAppServerProtocol.AccountRateLimitsUpdatedNotification>(JsonOptions)?.RateLimits; }
+        catch (JsonException) { return null; }
     }
 
     private static (JsonDocument Document, int OversizedAssistantBytes) ReadInboundDocument(byte[] line)

@@ -21,6 +21,7 @@ internal static class CodexAppServerProtocol
     internal const string DynamicToolCallMethod = "item/tool/call";
     internal const string AccountReadMethod = "account/read";
     internal const string AccountUpdatedMethod = "account/updated";
+    internal const string AccountRateLimitsUpdatedMethod = "account/rateLimits/updated";
     internal const string AccountLoginStartMethod = "account/login/start";
     internal const string AccountLoginCancelMethod = "account/login/cancel";
     internal const string AccountLoginCompletedMethod = "account/login/completed";
@@ -82,6 +83,31 @@ internal static class CodexAppServerProtocol
         [property: JsonPropertyName("success"), JsonRequired] bool Success,
         [property: JsonPropertyName("error")] string? Error,
         [property: JsonPropertyName("onboardingEntrypoint")] string? OnboardingEntrypoint);
+
+    internal sealed record AccountRateLimitsUpdatedNotification(
+        [property: JsonPropertyName("rateLimits")] RateLimitSnapshot? RateLimits);
+
+    /// <summary>The usage windows of one of the account's limits, and what refused the last request where that is known.</summary>
+    internal sealed record RateLimitSnapshot(
+        [property: JsonPropertyName("primary")] RateLimitWindow? Primary,
+        [property: JsonPropertyName("secondary")] RateLimitWindow? Secondary,
+        [property: JsonPropertyName("rateLimitReachedType")] string? ReachedType)
+    {
+        /// <summary>
+        /// When a used-up window resets; null without one, or where credits or a spending limit ended the usage. Of two the
+        /// earlier: Codex rounds the percentages, and the next refusal tells which one still holds.
+        /// </summary>
+        internal DateTimeOffset? ExhaustedUntil(DateTimeOffset now) => ReachedType is null or "rate_limit_reached"
+            ? new[] { Primary, Secondary }.Min(window => window?.ExhaustedUntil(now)) : null;
+    }
+
+    internal sealed record RateLimitWindow(
+        [property: JsonPropertyName("usedPercent"), JsonRequired] double UsedPercent,
+        [property: JsonPropertyName("resetsAt")] long? ResetsAt)
+    {
+        internal DateTimeOffset? ExhaustedUntil(DateTimeOffset now) => UsedPercent >= 100 && ResetsAt is { } seconds
+            && seconds > now.ToUnixTimeSeconds() && seconds < 253_402_300_800 ? DateTimeOffset.FromUnixTimeSeconds(seconds) : null;
+    }
 
     internal sealed record ModelListParams(
         [property: JsonPropertyName("cursor"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Cursor = null,
@@ -229,6 +255,9 @@ internal static class CodexAppServerProtocol
                 && status.TryGetInt32(out var code) && code == 429),
             _ => false
         };
+
+        /// <summary>Whether that is a usage limit, which holds until its window resets.</summary>
+        internal bool UsageLimited => Info is { ValueKind: JsonValueKind.String } name && name.ValueEquals("usageLimitExceeded");
     }
     internal sealed record TurnCompletedNotification(
         [property: JsonPropertyName("threadId")] string ThreadId,
