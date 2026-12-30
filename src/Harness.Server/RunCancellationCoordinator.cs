@@ -130,7 +130,7 @@ internal static class RunCancellationPersistence
                 SELECT id, CASE WHEN channel_origin_event_id IS NULL AND esphome_voice_device_id IS NULL AND transcript_hidden_by IS NULL
                     THEN provider_wait_state::text END AS waiting
                 FROM runs WHERE id = @id AND owner_user_id = @owner_user_id AND status IN ('queued', 'running')
-                FOR UPDATE
+                FOR NO KEY UPDATE
             ), cancelled AS (
                 UPDATE runs
                 SET status = 'cancelled',
