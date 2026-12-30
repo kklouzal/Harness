@@ -1193,6 +1193,8 @@ try {
       assert.equal(await row('Add the coding UI').getByText('Working', { exact: true }).count(), 0)
       await shot('desktop-rail-activity')
     })
+    await check('the list and the open conversation share one read of the project’s GitHub settings', () =>
+      assert.equal(state.requests.filter(r => r.path === `/api/projects/${p1}/upstream`).length, 1))
     await check('a turn starting in the selected conversation shows Working on its row and re-reads the list once', async () => {
       const bar = page.locator('.coding-bar')
       const plan = bar.getByRole('button', { name: 'Plan', exact: true })
@@ -1219,6 +1221,26 @@ try {
       assert.equal(await stopJobs.count(), 0)
       assert.equal(state.bodies.some(item => item.path.endsWith('/coding/mode') && item.body.cancelRunning), false)
 
+    })
+    await check('the row of another conversation says Working when its turn starts, without a read, and follows its end with one', async () => {
+      const emit = (type, data) => page.evaluate(([kind, value]) => window.__emit('/notifications/events/v2', kind, value), [type, data])
+      const ended = (id, conversationId) => emit('notification', { id, kind: 'turn_completed', conversationId, agentId: agentA, runId: uuid(id), questionExecutionId: null,
+        conversationTitle: 'A coding conversation', agentName: 'Alpha agent', createdAt: stamp(21) })
+      const before = listReads()
+      for (const id of [c2, c3]) await emit('conversations-changed', { change: 'activity', conversationId: id, at: stamp(20) })
+      await row('Old spike').getByText('Working', { exact: true }).waitFor()
+      await row('Explore the parser').getByText('Working', { exact: true }).waitFor()
+      assert.equal(await row('Explore the parser').getByText('Needs input', { exact: true }).count(), 0, 'the turn answers its question')
+      assert.equal(listReads(), before)
+      state.activity = { [c2]: { running: false, needsInput: true } }
+      await ended(810, c3)
+      await row('Old spike').getByText('Working', { exact: true }).waitFor({ state: 'detached' })
+      await row('Explore the parser').getByText('Needs input', { exact: true }).waitFor()
+      // The selected conversation's own end and one no project lists here read nothing.
+      await ended(811, c1)
+      await ended(812, plain)
+      await page.waitForTimeout(300)
+      assert.equal(listReads(), before + 1)
     })
     await check('rail activity: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
@@ -3116,6 +3138,15 @@ try {
       await wait()
       await press()
       assert.equal(stopped().length, 4, 'nothing runs: Escape does nothing')
+    })
+    await check('Escape stops the response also after a click on a checkbox, which keeps the focus', async () => {
+      const run = await running(644)
+      for (let click = 0; click < 2; click++) await rail.getByRole('checkbox', { name: 'Show finished' }).click()
+      assert.equal(await page.evaluate(() => document.activeElement?.type), 'checkbox')
+      await press()
+      assert.equal(stopped().at(-1), run)
+      await stop.waitFor({ state: 'detached' })
+      await wait()
     })
     await check('Escape in a subagent view stops the subagent also while a message edit waits behind it', async () => {
       const child = childConversations.running, banner = page.getByRole('region', { name: 'Subagent view' })

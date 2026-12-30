@@ -55,7 +55,8 @@ function focusedPlace(): EscapePress['focus'] {
   if (!focused) return 'page'
   if (focused.closest('.xterm')) return 'terminal'
   if (focused.id === 'message') return 'message'
-  return focused.matches('input, textarea, select, [contenteditable]:not([contenteditable="false"])') ? 'field' : 'page'
+  // A checkbox keeps the focus after a click, but Escape means nothing to it.
+  return focused.matches('input:not([type="checkbox"], [type="radio"]), textarea, select, [contenteditable]:not([contenteditable="false"])') ? 'field' : 'page'
 }
 
 /**

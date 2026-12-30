@@ -265,8 +265,10 @@ export type ChatWorkspaceHandle = {
   /** Coding conversations of these projects (null: maybe of any) were created, renamed or deleted elsewhere: the
    * projects are read again, and so is the conversation list of each that has one loaded. */
   projectsChangedElsewhere(projectIds: readonly string[] | null): void
-  /** A turn started in a conversation of the project. */
-  projectActivity(projectId: string, at: string): void
+  /** A turn started in a conversation of the project; `started` names it when that was just now. */
+  projectActivity(projectId: string, at: string, started: string | null): void
+  /** A turn of the conversation ended, or its question still waits: its project's row is read again. */
+  turnEnded(conversationId: string): void
   discardPendingAttachments(conversationId: string): void
   /** Asks which agent to chat with, that one (or the one used last) chosen; with one agent it is created at once. */
   newConversation(agentId?: string): void
@@ -370,7 +372,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     [conversations, directoryView.reachesBackTo, selectedConversationId])
   // Bindings are an Administrator's (the same role that gets openProjectRules); nobody else has channel conversations.
   const conversationListSignal = useMemo(() => shownChats.map((conversation) => conversation.id).sort().join(','), [shownChats])
-  const channelConversations = useChannelConversations(active && openProjectRules !== null, conversationListSignal, api)
+  const channelConversations = useChannelConversations(active && openProjectRules !== null && directoryView.status !== 'loading', conversationListSignal, api)
   const [switchingProvider, setSwitchingProvider] = useState(false)
   const [conversationProviderError, setConversationProviderError] = useState<string | null>(null)
   const [catalogRevision, setCatalogRevision] = useState(0)
@@ -823,11 +825,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     storage: { report: reportCodingStorage, suspect: suspectCodingStorage },
     treeReadable: codingTreeWait === null,
   })
-  const { reloadUpstream: reloadCodingUpstream } = codingProjects
+  const { readUpstream: readCodingUpstream } = codingProjects
   const codingUpstreamKnown = codingUpstream !== undefined
   useEffect(() => {
-    if (selectedCodingProjectId && !codingUpstreamKnown) reloadCodingUpstream(selectedCodingProjectId)
-  }, [codingUpstreamKnown, reloadCodingUpstream, selectedCodingProjectId])
+    if (selectedCodingProjectId && !codingUpstreamKnown) readCodingUpstream(selectedCodingProjectId)
+  }, [codingUpstreamKnown, readCodingUpstream, selectedCodingProjectId])
   const codingStorageKnown = codingStorage !== null
   useEffect(() => {
     if (selectedCodingProjectId && codingStorageRemote && !codingStorageKnown) void checkStorage(selectedCodingProjectId)
@@ -3564,6 +3566,17 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     }
     return null
   })
+  const stableProjectActivity = useStableCallback((projectId: string, at: string, started: string | null) => {
+    codingProjects.stampProject(projectId, at)
+    if (started) codingProjects.markWorking(projectId, started)
+  })
+  const stableTurnEnded = useStableCallback((conversationId: string) => {
+    // The selected conversation's row follows its live state (ProjectSection.tsx).
+    const projectId = conversationId === selectedConversationId ? null : stableListedCodingConversation(conversationId)?.projectId
+    if (!projectId) return
+    if (active) codingProjects.reloadConversations(projectId)
+    else stableProjectsChangedElsewhere([projectId])
+  })
   const stableConversationsDeletedElsewhere = useStableCallback((ids: readonly string[]) => {
     const shown = selectedConversationIdRef.current
     // The neighbour is chosen among the chats that remain; the list on screen still has the deleted ones.
@@ -3606,7 +3619,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     conversationsDeletedElsewhere: stableConversationsDeletedElsewhere,
     listedCodingConversation: stableListedCodingConversation,
     projectsChangedElsewhere: stableProjectsChangedElsewhere,
-    projectActivity: codingProjects.stampProject,
+    projectActivity: stableProjectActivity,
+    turnEnded: stableTurnEnded,
     discardPendingAttachments: stableDiscardPendingAttachments,
     setContextEstimate: (value: null) => setContextEstimate(value),
     showSubagent: (parentConversationId: string, conversationId: string) =>
@@ -3614,7 +3628,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     newConversation: stableNewConversation,
     newProject,
     channelChatterChanged: (change: ChatterChange) => chatterSignals.emit(change),
-  }), [chatterSignals, codingProjects.stampProject, newProject, stableNewConversation, stableReloadConversation, providerEdited, revealConversation, stableResetConversationState, stableConversationsDeletedElsewhere, stableListedCodingConversation, stableProjectsChangedElsewhere, stableDiscardPendingAttachments])
+  }), [chatterSignals, stableProjectActivity, newProject, stableNewConversation, stableReloadConversation, providerEdited, revealConversation, stableResetConversationState, stableConversationsDeletedElsewhere, stableListedCodingConversation, stableProjectsChangedElsewhere, stableTurnEnded, stableDiscardPendingAttachments])
 
   // Identity-stable handlers keep the memoized rail, transcript, composer and
   // inspector from re-rendering when only unrelated chat state changes.

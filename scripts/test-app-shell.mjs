@@ -2989,7 +2989,6 @@ try {
         await page.getByRole('button', { name: 'Join voice', exact: true }).click()
         await page.getByRole('status').filter({ hasText: 'Joined the voice channel.' }).waitFor()
         await page.getByRole('checkbox', { name: 'Allow voice participant Guest', exact: true }).waitFor()
-        await page.locator('.primary-navigation [aria-current="page"]').scrollIntoViewIfNeeded()
         await page.locator('[data-view="channel-bindings"]').evaluate(element => { element.scrollTop = 0 })
         await page.screenshot({ path: path.join(process.env.HARNESS_TEST_SCREENSHOT_DIR, 'bindings-phone.png') })
         await page.locator('.binding-voice-roster').scrollIntoViewIfNeeded()

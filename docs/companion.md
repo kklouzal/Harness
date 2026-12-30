@@ -109,6 +109,14 @@ exec /usr/lib/polkit-kde-authentication-agent-1
 exec ~/.local/share/harness-companion/harness-companion launcher
 ```
 
+Uninstalling the companion does not touch these files, so delete its line there afterwards.
+
+Distributions built on Arch, such as EndeavourOS, CachyOS and Manjaro, have the same packages and certificate tool. The same steps should work there, but none was tried. One that holds updates back can be too old: the companion needs glibc 2.43 or newer. Its Hyprland may also be older than 0.57 and still read `hyprland.conf`. Then do not create a `hyprland.lua`, because Hyprland would read only that file and drop your settings. Put this into `hyprland.conf` instead:
+
+```text
+exec-once = $HOME/.local/share/harness-companion/harness-companion launcher
+```
+
 ### Screen, mouse and keyboard
 
 The companion looks at what the desktop offers and takes the first that fits:

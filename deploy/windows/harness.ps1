@@ -565,8 +565,10 @@ function Initialize-Machine([long]$Memory, [int]$Processors) {
 }
 
 function Invoke-MachineStart {
-    if ((Get-VM -Name $MachineName).State -eq 'Running') { return }
-    try { Start-VM -Name $MachineName }
+    $state = "$((Get-VM -Name $MachineName).State)"
+    if ($state -eq 'Running') { return }
+    # Hyper-V pauses a machine whose drive is full. That one is resumed, not started.
+    try { if ($state -like 'Paused*') { Resume-VM -Name $MachineName } else { Start-VM -Name $MachineName } }
     catch { throw "The virtual machine did not start: $($_.Exception.Message) If memory is short, close some programs and run this again." }
 }
 
@@ -577,6 +579,9 @@ function Get-MachineAddress {
 
 # Finds the address the virtual machine reports and waits until the given command succeeds there.
 function Connect-Machine([int]$Minutes = 5, [string]$Until = 'true') {
+    # Without this the wait would run its whole time and then blame the network.
+    $state = "$((Get-VM -Name $MachineName).State)".ToLowerInvariant()
+    if ($state -ne 'running') { throw "The virtual machine is not running (it is $state). Start it with: harness start" }
     $started = Get-Date
     $told = 0
     $answer = $null
@@ -739,6 +744,8 @@ function Invoke-Install($Option) {
         Initialize-Machine ($memory * 1GB) ([Math]::Min(8, $fact.Processors))
     }
     else {
+        $fixed = @($Option.Given | Where-Object { $_ -in 'DiskGB', 'DiskFolder', 'NetworkAdapter' } | ForEach-Object { "-$_" })
+        if ($fixed) { Show-Warning "$($fixed -join ', '): no effect, because the virtual machine exists already and keeps the disk and network adapter it was made with." }
         Block-Sleep
         Install-Command
         if ($machine.State -eq 'Off') {
@@ -976,5 +983,6 @@ function Invoke-Main([string]$Name, [string[]]$With, $Option) {
 if ($MyInvocation.InvocationName -ne '.') {
     exit (Invoke-Main -Name $Command -With @($Argument) -Option @{
             Name = $Name; Admin = $Admin; MemoryGB = $MemoryGB; DiskGB = $DiskGB; DiskFolder = $DiskFolder; NetworkAdapter = $NetworkAdapter
+            Given = @($PSBoundParameters.Keys)
         })
 }
