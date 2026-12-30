@@ -488,8 +488,11 @@ internal sealed record HarnessMessage
     // The wire role of a Guidance message; a SkillGuidance message keeps its own in Skill.
     internal bool SystemRole { get; private init; }
     // A persisted runtime status frame (RuntimeStatusFrames), as opposed to a
-    // transient runtime instruction that a later projection may replace.
+    // transient runtime instruction that a later projection may replace; or a user message with one before its text.
     internal bool RuntimeStatusFrame { get; private init; }
+    // On the instruction of a conversation's prompt: the day its context window began, in the instance's time zone. It goes to a chat
+    // template that writes a date at the start of the prompt (ProviderThinkingProfile.ApplyTemplate).
+    internal DateOnly? ContextDay { get; private init; }
     internal string? ToolCallId { get; }
     internal IReadOnlyList<HarnessToolCall> ToolCalls { get; }
     [System.Text.Json.Serialization.JsonIgnore]
@@ -517,10 +520,15 @@ internal sealed record HarnessMessage
             Skill! with { Form = SkillForm.AttachedCard }, optional: true);
 
     internal HarnessMessage WithSource(Guid id) =>
-        new(Kind, Content, ToolCallId, ToolCalls) { SourceMessageId = id, ReasoningContent = ReasoningContent, ReasoningSource = ReasoningSource, Image = Image, Video = Video, Audio = Audio, Skill = Skill, OptionalSkill = OptionalSkill, SystemRole = SystemRole, GuidanceCreatedAt = GuidanceCreatedAt, RuntimeStatusFrame = RuntimeStatusFrame, Delivery = Delivery };
+        new(Kind, Content, ToolCallId, ToolCalls) { SourceMessageId = id, ReasoningContent = ReasoningContent, ReasoningSource = ReasoningSource, Image = Image, Video = Video, Audio = Audio, Skill = Skill, OptionalSkill = OptionalSkill, SystemRole = SystemRole, GuidanceCreatedAt = GuidanceCreatedAt, RuntimeStatusFrame = RuntimeStatusFrame, ContextDay = ContextDay, Delivery = Delivery };
 
     internal HarnessMessage WithContent(string content) =>
-        new(Kind, RequireContent(content), ToolCallId, ToolCalls) { SourceMessageId = SourceMessageId, ReasoningContent = ReasoningContent, ReasoningSource = ReasoningSource, Image = Image, Video = Video, Audio = Audio, Skill = Skill, OptionalSkill = OptionalSkill, SystemRole = SystemRole, GuidanceCreatedAt = GuidanceCreatedAt, RuntimeStatusFrame = RuntimeStatusFrame, Delivery = Delivery };
+        new(Kind, RequireContent(content), ToolCallId, ToolCalls) { SourceMessageId = SourceMessageId, ReasoningContent = ReasoningContent, ReasoningSource = ReasoningSource, Image = Image, Video = Video, Audio = Audio, Skill = Skill, OptionalSkill = OptionalSkill, SystemRole = SystemRole, GuidanceCreatedAt = GuidanceCreatedAt, RuntimeStatusFrame = RuntimeStatusFrame, ContextDay = ContextDay, Delivery = Delivery };
+
+    /// <summary>With a persisted runtime status before its text, where the provider takes no system message there.</summary>
+    internal HarnessMessage WithRuntimeStatus(string status) => WithContent(status + "\n\n" + Content) with { RuntimeStatusFrame = true };
+
+    internal HarnessMessage WithContextDay(DateOnly day) => this with { ContextDay = day };
 
     internal HarnessMessage WithoutReasoning() => this with { ReasoningContent = null };
     internal HarnessMessage WithoutMedia() => this with { Image = null, Video = null, Audio = null };
@@ -1243,7 +1251,9 @@ internal static class HarnessTranscript
         IReadOnlyList<HarnessDurableToolExecution> durableTools,
         string? candidateUserMessage = null,
         int maximumContentBytes = HarnessProviderLimits.MaxConversationContextContentBytes,
-        ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Preserve) => CreateCompacted(
+        ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Preserve)
+    {
+        var result = CreateCompacted(
             WithCompactionAwareness(instruction),
             compaction?.ArchiveContent,
             compaction?.RecentContent,
@@ -1252,6 +1262,11 @@ internal static class HarnessTranscript
             durableTools,
             candidateUserMessage,
             maximumContentBytes, replayPolicy);
+        // The context window began with its compaction, else with the conversation's first message.
+        var began = compaction is null ? durableMessages.Min(message => (DateTime?)message.CreatedAt) : compaction.CompletedAt;
+        if (began is { } at) result[0] = result[0].WithContextDay(InstanceTimeZone.Day(at, InstanceTimeZone.Current));
+        return result;
+    }
 
     private static string FormatCompactionReceipt(ConversationCompactionReceipt receipt)
     {

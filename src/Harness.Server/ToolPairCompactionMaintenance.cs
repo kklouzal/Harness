@@ -383,7 +383,7 @@ internal sealed class ToolPairCompactionMaintenance(
                    cc.id, cc.cutoff_kind, cc.cutoff_source_id, cc.content, cc.recent_content,
                    cc.context_tokens_before, cc.context_tokens_after,
                    cc.context_maximum_tokens, cc.protected_suffix_rendered_tokens,
-                   cc.context_usage_unit, scope.id,
+                   cc.context_usage_unit, cc.completed_at, scope.id,
                    CASE WHEN @scope_run IS NULL THEN c.reasoning_effort ELSE (
                        SELECT provider_reasoning_effort FROM runs selected_run
                        WHERE selected_run.id=@scope_run AND selected_run.owner_user_id=c.owner_user_id
@@ -459,13 +459,13 @@ internal sealed class ToolPairCompactionMaintenance(
         command.Parameters.AddWithValue("include_reasoning", replayPolicy != ProviderReasoningReplayPolicy.Unknown);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
-        var isSubagent = !reader.IsDBNull(15);
-        var delegates = isSubagent && reader.GetBoolean(15);
+        var isSubagent = !reader.IsDBNull(16);
+        var delegates = isSubagent && reader.GetBoolean(16);
         var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(0), isSubagent, codingOverlay, mcpInstructions,
             multiUserChannel, delegates, voiceBinding && !isSubagent, subagents?.InPrompt ?? SubagentNumber.Automatic);
-        var scopeId = reader.GetGuid(12);
-        var effort = reader.IsDBNull(13) ? null : reader.GetString(13);
-        var agentId = reader.GetGuid(14);
+        var scopeId = reader.GetGuid(13);
+        var effort = reader.IsDBNull(14) ? null : reader.GetString(14);
+        var agentId = reader.GetGuid(15);
         var activeRunId = reader.IsDBNull(1) ? (Guid?)null : reader.GetGuid(1);
         var activeCompaction = ActiveConversationCompaction.Read(reader, 2);
 

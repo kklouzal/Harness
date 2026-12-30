@@ -77,12 +77,16 @@ internal sealed class SideQuestionService(
 
     internal string ConnectionString => _connectionString;
 
-    /// <summary>The model-facing input: the question, framed so the model answers from context alone.</summary>
-    internal static string Input(string question) =>
+    /// <summary>
+    /// The model-facing input: the question, framed so the model answers from context alone. It names today's date, because the last
+    /// status in the conversation, and the date a template writes first, can be days old.
+    /// </summary>
+    internal static string Input(string question, DateOnly today) =>
         "[Harness side question]\n" +
         "The user asks a side question about this conversation. Answer it directly from the conversation so far. " +
         "Your answer is shown to the user separately and is not added to the conversation. Do not call tools; if " +
-        "answering needs information you do not have, say what you would check.\n[/Harness side question]\n\n" + question;
+        "answering needs information you do not have, say what you would check. Today is " +
+        today.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture) + ".\n[/Harness side question]\n\n" + question;
 
     /// <param name="routeProvider">The conversation's provider as the invoker's route saw it.</param>
     internal async Task<SideAnswer> AskAsync(Guid ownerUserId, Guid conversationId, ProviderConfig routeProvider, string question,
@@ -103,7 +107,8 @@ internal sealed class SideQuestionService(
         try
         {
             await RefuseBusyAsync(ownerUserId, conversationId, cancellationToken);
-            request = await contexts.PrepareNextTurnAsync(conversationId, ownerUserId, Input(question), deadline.Token);
+            request = await contexts.PrepareNextTurnAsync(conversationId, ownerUserId,
+                Input(question, InstanceTimeZone.Day(_clock.GetUtcNow().UtcDateTime, InstanceTimeZone.Current)), deadline.Token);
         }
         catch (ProviderContextUnavailableException exception)
         {

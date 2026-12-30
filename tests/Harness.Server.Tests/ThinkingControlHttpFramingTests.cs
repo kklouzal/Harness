@@ -55,7 +55,7 @@ public sealed class ThinkingControlHttpFramingTests
         Assert.StartsWith("application/json", request.ContentType);
         // Tokens, or the rendered text that shows whether the template keeps earlier reasoning.
         Assert.True(request.Body.GetProperty(request.Body.TryGetProperty("return_prompt", out _) ? "return_prompt" : "return_tokens").GetBoolean());
-        Assert.Equal("user", request.Body.GetProperty("messages")[0].GetProperty("role").GetString());
+        Assert.Equal("user", request.Body.GetProperty("messages").EnumerateArray().Last().GetProperty("role").GetString());
         Assert.Equal("model", request.Body.GetProperty("model").GetString());
     }
 

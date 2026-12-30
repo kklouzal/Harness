@@ -38,6 +38,19 @@ public sealed class RuntimeContextStatusTests
         }
     }
 
+    // The prompt starts with the day the context began, for a template that writes one. Once another day has come the status says so.
+    [Fact]
+    public void ANewDayIsNamedOnlyWhereThePromptStartsWithAnother()
+    {
+        // 05:30 UTC on Monday is still Sunday in Phoenix.
+        var service = new RuntimeContextStatusService(
+            new StaticTimeProvider(new DateTimeOffset(2026, 8, 31, 5, 30, 0, TimeSpan.Zero)), timeZoneId: "America/Phoenix");
+        Assert.DoesNotContain("Today is", service.Create(1, 2), StringComparison.Ordinal);
+        Assert.DoesNotContain("Today is", service.Create(1, 2, promptDay: new DateOnly(2026, 8, 30)), StringComparison.Ordinal);
+        Assert.Contains("time=22:30 MST\nToday is 2026-08-30; the date at the start of the prompt is the day this context began.\n",
+            service.Create(1, 2, promptDay: new DateOnly(2026, 8, 27)), StringComparison.Ordinal);
+    }
+
     [Fact]
     public void UserFallbackPrependsStatusToTheActiveTurnWithoutAddingASecondUserRole()
     {

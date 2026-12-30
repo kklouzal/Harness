@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -140,6 +141,132 @@ public sealed class ThinkingControlDiscoveryTests
         }
     }
 
+    // A template that writes the server's day at the start of the prompt changes every prompt at midnight. Its argument for the day is
+    // found by rendering, with one request more, and only where a day is written. Nothing is found where a template writes the day and
+    // takes none (gpt-oss), or always the same one (Llama 3.3; llama.cpp gives that one the day itself).
+    [Theory]
+    [InlineData(ProviderTypes.LlamaCpp, "current_date", "yyyy-MM-dd", true, 2)]
+    [InlineData(ProviderTypes.LlamaCpp, "date_string", "dd MMM yyyy", true, 2)]
+    [InlineData(ProviderTypes.LlamaCpp, "conversation_start_date", "yyyy-MM-dd", true, 2)]
+    [InlineData(ProviderTypes.LlamaCpp, null, "yyyy-MM-dd", false, 1)]
+    [InlineData(ProviderTypes.LlamaCpp, null, null, false, 1)]
+    [InlineData(ProviderTypes.Vllm, "current_date", "yyyy-MM-dd", true, 3)]
+    [InlineData(ProviderTypes.Vllm, "date_string", "dd MMM yyyy", true, 3)]
+    [InlineData(ProviderTypes.Vllm, "date_string", "'26 Jul 2024'", false, 2)]
+    [InlineData(ProviderTypes.Vllm, null, "yyyy-MM-dd", false, 3)]
+    [InlineData(ProviderTypes.Vllm, null, null, false, 2)]
+    [InlineData(ProviderTypes.TensorFold, "current_date", "yyyy-MM-dd", true, 2)]
+    [InlineData(ProviderTypes.TensorFold, "date_string", "dd MMM yyyy", true, 2)]
+    [InlineData(ProviderTypes.TensorFold, "conversation_start_date", "yyyy-MM-dd", true, 2)]
+    [InlineData(ProviderTypes.TensorFold, null, "yyyy-MM-dd", false, 2)]
+    [InlineData(ProviderTypes.TensorFold, null, null, false, 1)]
+    public async Task ATemplatesArgumentForTheDayIsFoundByRendering(string type, string? argument, string? writes, bool found, int expected)
+    {
+        var clock = new Clock { Now = new(2026, 11, 8, 23, 30, 0, TimeSpan.Zero) };
+        // The server's own time zone is ahead.
+        var serverDay = new DateOnly(2026, 11, 9);
+        var written = writes is null ? "not told" : serverDay.ToString(writes, CultureInfo.InvariantCulture);
+        var requests = 0;
+        var discovery = new ThinkingControlDiscovery(new AsyncFactory(async (request, token) =>
+        {
+            requests++;
+            if (request.Method == HttpMethod.Get)
+                return Response(type == ProviderTypes.Vllm ? "{}" : JsonSerializer.Serialize(new
+                {
+                    chat_template = argument is null ? "{{ 'Current date: ' + strftime_now('%Y-%m-%d') }}"
+                        : "{%- set day = " + argument + " | default(strftime_now('%Y-%m-%d')) -%}",
+                    chat_template_caps = new { supports_preserve_reasoning = true }
+                }));
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
+            var root = body.RootElement;
+            Assert.False(root.TryGetProperty("max_tokens", out _));
+            // As in a run. Some templates write the day only in a prompt without a system message.
+            Assert.Equal("system", root.GetProperty("messages")[0].GetProperty("role").GetString());
+            var text = "Current date: " + (argument is not null && root.TryGetProperty("chat_template_kwargs", out var arguments)
+                    && arguments.TryGetProperty(argument, out var given) ? given.GetString() : written) + ". "
+                + string.Concat(root.GetProperty("messages").EnumerateArray().Select(message =>
+                    message.TryGetProperty("reasoning", out var reasoning) ? reasoning.GetString() : ""));
+            return Response(type switch
+            {
+                ProviderTypes.LlamaCpp => JsonSerializer.Serialize(new { prompt = text }),
+                // Pieces of a tokenizer that marks a space with a character of its own.
+                ProviderTypes.Vllm => JsonSerializer.Serialize(new
+                { count = 1, token_strs = text.Replace(' ', (char)0x120).Select(character => character.ToString()) }),
+                _ => JsonSerializer.Serialize(new
+                {
+                    count = 1, model = "model", context_length = 8192, harness_tokenizer_version = 1, tokens = new[] { 1 }, prompt = text,
+                    capabilities = new { reasoning_replay_field = "reasoning_content", preserve_reasoning = true }
+                })
+            });
+        }), timeProvider: clock);
+
+        var profile = await discovery.ResolveProfileAsync(Provider(type), CancellationToken.None);
+
+        Assert.Equal(expected, requests);
+        Assert.Equal(ProviderReasoningReplayPolicy.Preserve, profile.ReplayPolicy);
+        Assert.Equal(found ? argument : null, profile.Date?.Argument);
+        // Today's day in the form the template writes it: a context that began today keeps the prompt it had.
+        if (found) Assert.Equal(written, profile.Date!.Text(serverDay));
+    }
+
+    [Theory]
+    // Rendering would make a sleeping server load its model again; its template's source answers.
+    [InlineData("current_date | default(strftime_now('%Y-%m-%d'))", true, HttpStatusCode.OK, "current_date", 1)]
+    // A field of a message is not an argument (MiniMax).
+    [InlineData("messages[0].current_date", false, HttpStatusCode.OK, null, 1)]
+    // A template may refuse the request; the server is up, and what it said about itself stands.
+    [InlineData("current_date | default(strftime_now('%Y-%m-%d'))", false, HttpStatusCode.InternalServerError, null, 2)]
+    public async Task LlamaCppsTemplateSourceShowsWhetherToRender(string expression, bool sleeping, HttpStatusCode rendering, string? found, int expected)
+    {
+        var requests = 0;
+        var discovery = new ThinkingControlDiscovery(new AsyncFactory((request, _) =>
+        {
+            requests++;
+            return Task.FromResult(request.Method == HttpMethod.Post
+                ? new HttpResponseMessage(rendering) { Content = new StringContent("{\"prompt\":\"Current date: 2026-11-08.\"}", Encoding.UTF8, "application/json") }
+                : Response(JsonSerializer.Serialize(new
+                {
+                    chat_template = "{{ " + expression + " }}", is_sleeping = sleeping, chat_template_caps = new { supports_preserve_reasoning = true }
+                })));
+        }));
+        var profile = await discovery.ResolveProfileAsync(Provider(ProviderTypes.LlamaCpp), CancellationToken.None);
+        Assert.Equal(found, profile.Date?.Argument);
+        Assert.Equal(ProviderReasoningReplayPolicy.Preserve, profile.ReplayPolicy);
+        Assert.Equal(expected, requests);
+    }
+
+    // The day goes to the template with every kind of request of a conversation, and only where a status tells the model today's date.
+    [Fact]
+    public void TheDayAContextBeganGoesWithEveryRequestThatTellsToday()
+    {
+        var profile = ProviderThinkingProfile.Unknown with { Date = PromptDate.Known.Single(date => date.Argument == "date_string") };
+        var instruction = HarnessMessage.Instruction("Policy.");
+        var dated = instruction.WithContextDay(new DateOnly(2026, 11, 7));
+        var user = HarnessMessage.User("Go.");
+        foreach (var (messages, dates, sent) in new (HarnessMessage[], bool, string?)[]
+        {
+            ([dated, HarnessMessage.PersistedRuntimeStatus("status"), user], true, "07 Nov 2026"),
+            ([dated.WithContent("Another policy."), user.WithRuntimeStatus("status").WithSource(Guid.NewGuid())], true, "07 Nov 2026"),
+            ([dated, user], true, null),
+            ([instruction, user.WithRuntimeStatus("status")], true, null),
+            ([dated, user.WithRuntimeStatus("status")], false, null)
+        })
+            foreach (var bytes in Requests(messages, dates ? profile : ProviderThinkingProfile.Unknown))
+            {
+                using var request = JsonDocument.Parse(bytes);
+                Assert.Equal(sent, request.RootElement.TryGetProperty("chat_template_kwargs", out var arguments)
+                    ? arguments.GetProperty("date_string").GetString() : null);
+            }
+
+        static byte[][] Requests(HarnessMessage[] messages, ProviderThinkingProfile profile) =>
+        [
+            OpenAiCompatibleRequestBuilder.SerializeChatRequest("model", messages, true, 32, tools: [], thinkingProfile: profile),
+            OpenAiCompatibleRequestBuilder.SerializeApplyTemplateRequest(messages, tools: [], thinkingProfile: profile),
+            OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest("model", messages, "auto", tools: [], thinkingProfile: profile),
+            OpenAiCompatibleRequestBuilder.SerializePlainChatRequest("model", messages, 1, thinkingProfile: profile)
+        ];
+    }
+
     // llama.cpp sets its template's own switch for this one name.
     [Fact]
     public async Task LlamaCppKeepsEarlierReasoningWhereItsTemplateCan()
@@ -250,8 +377,8 @@ public sealed class ThinkingControlDiscoveryTests
         {
             Assert.Equal("/v1/tokenize", request.RequestUri!.AbsolutePath);
             using var body = JsonDocument.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
-            // The one render that looks for a switch asks for the text; this template has none.
-            if (body.RootElement.TryGetProperty("return_prompt", out _))
+            // The one render that looks for a switch asks for the text alone; this template has none.
+            if (!body.RootElement.TryGetProperty("return_tokens", out _))
             { replayProbes++; return """{"count":1,"model":"model","context_length":8192,"harness_tokenizer_version":1,"prompt":"Go on."}"""; }
             Assert.True(body.RootElement.GetProperty("return_tokens").GetBoolean());
             bool? enabled = body.RootElement.TryGetProperty("chat_template_kwargs", out var kwargs)
@@ -613,7 +740,7 @@ public sealed class ThinkingControlDiscoveryTests
             using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
             if (body.RootElement.TryGetProperty("chat_template_kwargs", out var kwargs))
                 return Response(Envelope(kwargs.GetProperty("enable_thinking").GetBoolean() ? 1 : 0));
-            if (body.RootElement.TryGetProperty("return_prompt", out _)) return Response(Envelope(0));
+            if (!body.RootElement.TryGetProperty("return_tokens", out _)) return Response(Envelope(0));
             if (Interlocked.Increment(ref metadataRequests) == 1)
             {
                 shortProbeEntered.TrySetResult();
@@ -774,7 +901,7 @@ public sealed class ThinkingControlDiscoveryTests
             using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
             if (body.RootElement.TryGetProperty("chat_template_kwargs", out var kwargs))
                 return Response(Envelope(kwargs.GetProperty("enable_thinking").GetBoolean() ? 1 : 0));
-            if (body.RootElement.TryGetProperty("return_prompt", out _)) return Response(Envelope(0));
+            if (!body.RootElement.TryGetProperty("return_tokens", out _)) return Response(Envelope(0));
             if (Interlocked.Increment(ref metadataRequests) == capacity) entered.TrySetResult();
             await release.Task.WaitAsync(token);
             return Response(request.RequestUri!.Host == "overflow" ? Envelope(0, control: false) : Envelope(0));

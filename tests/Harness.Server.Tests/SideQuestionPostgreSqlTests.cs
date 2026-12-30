@@ -195,7 +195,8 @@ public sealed class SideQuestionPostgreSqlTests
                 && message.Content == "Done: the parser now keeps a token buffer and a line buffer.");
             var question = request.Messages[^1];
             Assert.Equal(HarnessMessageKind.User, question.Kind);
-            Assert.Equal(SideQuestionService.Input("How many buffers does the parser keep?"), question.Content);
+            Assert.Equal(SideQuestionService.Input("How many buffers does the parser keep?", InstanceTimeZone.Day(DateTime.UtcNow, InstanceTimeZone.Current)),
+                question.Content);
             Assert.Equal(HarnessToolCatalog.ForConversation(false, false, false).Select(tool => tool.Name),
                 request.Tools!.Select(tool => tool.Name));
             Assert.Same(plugin.CountedTools[^1], request.Tools);

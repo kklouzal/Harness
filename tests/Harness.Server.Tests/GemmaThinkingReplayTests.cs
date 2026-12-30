@@ -106,7 +106,8 @@ public sealed class GemmaThinkingReplayTests
         var requests = factory.Requests.Where(request =>
         {
             using var body = JsonDocument.Parse(request.Body!);
-            return body.RootElement.GetProperty("messages").GetArrayLength() == messages.Length;
+            // Not the discovery's own render, which asks for the text.
+            return body.RootElement.GetProperty("messages").GetArrayLength() == messages.Length && !body.RootElement.TryGetProperty("return_prompt", out _);
         }).ToArray();
         Assert.Equal(2, requests.Length);
         using var counted = JsonDocument.Parse(requests.Single(request => request.Path.EndsWith("/tokenize", StringComparison.Ordinal)).Body!);

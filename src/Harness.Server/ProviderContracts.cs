@@ -13,7 +13,9 @@ internal enum ProviderReasoningReplayPolicy
 // ReasoningEfforts are the selectable efforts the model advertises (null: none known); subagent create accepts these.
 internal sealed record HarnessProviderModelSupport(bool Images, bool Videos,
     ProviderReasoningReplayPolicy ReplayPolicy = ProviderReasoningReplayPolicy.Unknown, bool Audio = false,
-    ProviderMediaLimits? MediaLimits = null, IReadOnlyList<string>? ReasoningEfforts = null)
+    ProviderMediaLimits? MediaLimits = null, IReadOnlyList<string>? ReasoningEfforts = null,
+    // ProviderThinkingProfile.Date: its prompts start with the day the context began.
+    bool DatesPrompt = false)
 {
     internal static HarnessProviderModelSupport Validate(HarnessProviderModelSupport? support) =>
         support is not null && Enum.IsDefined(support.ReplayPolicy) ? support
