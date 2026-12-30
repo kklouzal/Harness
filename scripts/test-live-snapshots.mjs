@@ -225,6 +225,8 @@ try {
   await idle()
   assert.equal(modelCatalogQueries.at(-1), 'fixture-model')
   assert.equal(await page.locator('#conversation-thinking').isDisabled(), true)
+  // In a pane of this width Provider, Model and Thinking are behind the button named after the model.
+  await page.getByRole('button', { name: /^Conversation settings/ }).click()
   await page.locator('#conversation-model').selectOption('secondary/model')
   await page.waitForFunction(() => !document.querySelector('#conversation-thinking').disabled)
   await eventually(() => modelCatalogQueries.at(-1) === 'secondary/model')
@@ -259,6 +261,7 @@ try {
   await eventually(() => modelCatalogQueries.at(-1) === 'fixture-model')
   await idle()
   assert.equal(modelCatalogQueries.at(-1), 'fixture-model')
+  await page.getByRole('dialog', { name: 'Conversation settings' }).getByRole('button', { name: 'Done' }).click()
   checks.push('Chat model switches refresh model-specific thinking capabilities and save the selected level')
   await idle()
   const initialReads = reads

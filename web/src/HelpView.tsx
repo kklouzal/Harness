@@ -176,7 +176,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
               <li><strong>Copy</strong> copies a message’s Markdown source. Each code block has its own copy button.</li>
               <li><strong>Edit</strong> puts a message back in the box. Sending the edit hides the original message and everything after it, then continues from there.</li>
             </ul>
-            <p>Use the controls beside the title for the provider, model and thinking level. On a phone, tap the model name. If the list fails to load, choose <strong>Reload models</strong>. <strong>MCP</strong> selects the tool servers available to this conversation. You can filter by tool name inside a server. Clear the filter to select all tools or none.</p>
+            <p>Use the controls beside the title for the provider, model and thinking level. Where there is no room for them, choose the button with the model’s name: it opens all of them. If the list fails to load, choose <strong>Reload models</strong>. <strong>MCP</strong> selects the tool servers available to this conversation. You can filter by tool name inside a server. Clear the filter to select all tools or none.</p>
             <p>You can change <strong>MCP</strong> at any time, also while the agent or its subagents work. A tool you switch off stops at once: a call already sent completes, and the next one is refused. A tool you switch on reaches the agent at its next step. With Codex and Claude Code it comes with the next turn, and a running subagent gets it with its next task. A server that an Administrator switched off is shown as off; what you chose for it is kept.</p>
             <h4>Send another message while the agent works</h4>
             <ul>

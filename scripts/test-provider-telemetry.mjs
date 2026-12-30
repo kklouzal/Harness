@@ -301,6 +301,7 @@ try {
     const open = await header.evaluate(element => element.offsetHeight)
     await controls.click()
     assert.deepEqual([await controls.getAttribute('aria-expanded'), await stop.isVisible()], ['false', true], size)
+    assert.ok(await header.locator('h2').evaluate(element => element.clientWidth) >= 32, `the title keeps room, put away at ${size}`)
     assert.equal(await page.locator('.conversation-selection-field, .conversation-settings-toggle, .conversation-mcp-button, .selection-locked').filter({ visible: true }).count(), 0, size)
     assert.deepEqual(await headerFits(), [], `put away at ${size}`)
     const height2 = await header.evaluate(element => element.offsetHeight)
@@ -343,7 +344,7 @@ try {
   await controls.click()
   await page.locator('.conversation-settings-toggle').waitFor()
   assert.equal(await page.locator('#conversation-model').isVisible(), false)
-  await page.setViewportSize({ width: 1920, height: 1000 })
+  await page.setViewportSize({ width: 2560, height: 1000 })
   await page.locator('#conversation-model').waitFor()
   await page.setViewportSize({ width: 1400, height: 1000 })
   runStatus = 'succeeded'

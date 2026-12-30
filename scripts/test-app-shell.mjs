@@ -30,6 +30,12 @@ const conversationTitle = (name) => new RegExp(`^${name}( (Current|Last) turn el
 const chatRow = (page, title) => page.locator('.workspace-rail .conversation-row').filter({ has: page.locator('strong', { hasText: new RegExp(`^${title}$`) }) })
 const openChat = (page, title) => chatRow(page, title).click()
 const startButton = (page) => page.locator('.workspace-rail').getByRole('button', { name: 'New conversation', exact: true })
+/** Changes the model of the shown conversation: in a pane of the usual width it is behind the button named after the model. */
+const chooseModel = async (page, model) => {
+  await page.getByRole('button', { name: /^Conversation settings/ }).click()
+  await page.locator('#conversation-model').selectOption(model)
+  await page.getByRole('dialog', { name: 'Conversation settings' }).getByRole('button', { name: 'Done' }).click()
+}
 const startChat = async (page, agentName) => {
   await startButton(page).click()
   const dialog = page.getByRole('dialog', { name: 'New conversation' })
@@ -2808,7 +2814,7 @@ try {
       const before = structuredClone(channels.bindings.find(binding => binding.id === uuid(802)))
       await page.getByRole('button', { name: 'Open voice transcript for Voice room', exact: true }).click()
       const model = page.locator('#conversation-model')
-      await model.waitFor()
+      await model.waitFor({ state: 'attached' })
       const savedModel = page.waitForResponse(response => response.request().method() === 'PUT'
         && new URL(response.url()).pathname === `/api/conversations/${alpha}/provider-selection`)
       const holdSelection = gate(/\/provider-selection$/)
@@ -2817,7 +2823,7 @@ try {
       const composer = page.locator('#message')
       try {
         await composer.fill('Keep this draft while changing models')
-        await model.selectOption('secondary-model')
+        await chooseModel(page, 'secondary-model')
         await page.locator('#selection-pending').waitFor()
         assert.equal(await page.locator('.message-submit').isDisabled(), true)
         await composer.press('Enter')
@@ -5455,7 +5461,7 @@ try {
       assert.equal(await card.evaluate(el => Boolean(el.closest('.earlier-question'))), earlier)
       const release = gate(/\/provider-selection$/)
       try {
-        await page.locator('#conversation-model').selectOption('secondary-model')
+        await chooseModel(page, 'secondary-model')
         await card.getByText('Waiting for conversation settings…').waitFor()
         for (const control of [typed, card.getByRole('radio', { name: 'Route A' }), submit, dismiss])
           assert.equal(await control.isDisabled(), true)

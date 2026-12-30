@@ -332,7 +332,7 @@ try {
 
   for (const [label, width, height] of [['desktop', 1400, 1000], ['phone', 390, 844]]) {
     const phone = label === 'phone'
-    // On a phone the conversation's provider, model, thinking and node sit in a sheet behind one button.
+    // On a phone the conversation's node sits in a sheet behind one button, with its provider, model and thinking.
     const openConversationSettings = async (page) => { if (phone) await page.locator('.conversation-settings-toggle').click() }
     // A phone shows one pane: its switch reveals the rail, unless the view already opened on it (nothing selected yet).
     const openRail = async (page) => {
@@ -1279,7 +1279,8 @@ try {
       const notice = page.locator('.attachment-notice')
       await notice.filter({ hasText: /clip\.mp4 is over this model’s 1 MiB limit for video.*compressed when the model views it/ }).waitFor()
       await shot(page, `${label}-composer-notice`)
-      await openConversationSettings(page)
+      // At both widths the model is behind the button named after it.
+      await page.locator('.conversation-settings-toggle').click()
       await page.locator('#conversation-model').selectOption('large')
       await page.waitForFunction(() => document.querySelectorAll('.attachment-notice').length === 0)
       await page.getByRole('button', { name: 'Remove clip.mp4', exact: true }).waitFor()

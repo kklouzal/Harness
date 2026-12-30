@@ -1050,7 +1050,8 @@ try {
       const field = page.locator('#conversation-subagents')
       const shown = value => page.waitForFunction(expected => document.querySelector('#conversation-subagents')?.selectedOptions[0]?.textContent === expected, value)
       await shown('2')
-      // Beside the open inspector the fields are in the sheet behind one button.
+      // Beside the open inspector the number stays in the header; Provider, Model and Thinking are in the sheet behind one button, with all the others.
+      assert.equal(await field.isVisible(), true)
       await page.getByRole('button', { name: /^Conversation settings/ }).click()
       const sheet = page.getByRole('dialog', { name: 'Conversation settings' })
       assert.equal(await field.locator('option').first().textContent(), 'Automatic (agent)')
@@ -3120,9 +3121,9 @@ try {
       await page.keyboard.type('par')
       assert.equal(await search.inputValue(), 'par')
       await search.fill('')
-      await page.locator('#conversation-provider').evaluate(select => { select.disabled = false; select.focus() })
+      await page.locator('#conversation-subagents').focus()
       await page.keyboard.type('f')
-      assert.equal(await inMessage(), false)
+      assert.equal(await page.evaluate(() => document.activeElement?.id), 'conversation-subagents')
       await inspector.getByRole('tab', { name: /^Terminal/ }).click()
       await inspector.getByRole('button', { name: 'New terminal' }).click()
       await inspector.getByRole('tab', { name: /Terminal 1/ }).waitFor()
@@ -4744,6 +4745,42 @@ try {
       await rail.locator('.coding-row[aria-current="true"]', { hasText: 'Plain chat' }).waitFor()
     })
     await check(`${name}: no unexpected requests or page errors`, () => assert.deepEqual(state.errors, []))
+    await context.close()
+  })
+  // The header is one row in every pane, so that the messages get the height, and keeps the number of subagents, which can
+  // change while the agent works, and room for the title.
+  for (const [kind, id] of [['coding', c1], ['chat', plain]]) sections.add(async () => {
+    const { context, page, state, emitState } = await open({ viewport: { width: 1920, height: 1000 }, navigation: { ...coding, conversationId: id } })
+    const device = { id: uuid(960), kind: 'device', label: 'Workshop laptop', state: 'active', online: true, agentStopped: false, updating: false, removed: false,
+      lastSeenAt: null, platform: 'windows', capabilities: ['exec'], desktop: null }
+    const harness = { ...device, id: null, kind: 'harness', label: 'Harness', platform: null, capabilities: [] }
+    await page.route(`**/api/conversations/${id}/node-selection`, route => route.fulfill({ json: { conversationId: id, source: kind === 'chat' ? 'web' : 'coding',
+      editable: true, reason: null, hidden: false, scope: kind === 'chat' ? 'any_device' : 'project', nodeId: device.id, node: device, options: [harness, device] } }))
+    await page.reload()
+    const inspector = page.locator('.jobs-inspector').first(), subagents = page.locator('#conversation-subagents'), stop = page.locator('.run-button')
+    for (const work of [false, true]) await check(`the header of a ${kind} conversation is one row at every width, ${work ? 'at work' : 'idle'}, with its title and the number of subagents`, async () => {
+      if (work) (state.transcripts[id] ??= { messages: [], runs: [], tools: [] }).runs.push({ ...runOf(uuid(650), id, 'running', 30), createdAt: new Date(Date.now() - 754_000).toISOString() })
+      await emitState(id, agentA)
+      if (work) await stop.waitFor()
+      await page.locator('#conversation-node').waitFor({ state: 'attached' })
+      for (const beside of [false, true]) {
+        await page.setViewportSize({ width: 1920, height: 1000 })
+        if (await inspector.evaluate(element => element.classList.contains('open')) !== beside) await inspector.locator('.jobs-inspector-toggle').click()
+        for (const width of [1280, 1366, 1440, 1600, 1920, 2560]) {
+          await page.setViewportSize({ width, height: 1000 })
+          const size = `${width} px${beside ? ' beside the inspector' : ''}`
+          const header = await page.locator('[data-view="chat"] .workspace-content > .workspace-header').evaluate(element => {
+            const boxes = [...element.querySelectorAll('.conversation-title-with-timer > span:first-child, button, select')].map(item => item.getBoundingClientRect()).filter(box => box.width > 1)
+            const outer = element.getBoundingClientRect(), title = element.querySelector('.conversation-title-with-timer > span:first-child')
+            return { height: outer.height, title: Math.min(1, title.clientWidth / title.scrollWidth), titleWidth: title.clientWidth,
+              overlaps: boxes.some((a, index) => a.right > outer.right + 1 || boxes.slice(index + 1).some(b => a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1)) }
+          })
+          assert.ok(header.height <= 49 && !header.overlaps && (header.title === 1 || header.titleWidth >= 64), `${size}: ${JSON.stringify(header)}`)
+          assert.deepEqual([await subagents.isVisible(), await subagents.isEnabled()], [true, true], size)
+        }
+      }
+    })
+    await check(`no unexpected requests or page errors (header of a ${kind} conversation)`, () => assert.deepEqual(state.errors, []))
     await context.close()
   })
   // The goal and the task ledger are one row above the messages, also on a phone; an opened one takes a row of its own.
