@@ -468,7 +468,7 @@ export const ChatComposer = memo(function ChatComposer({
           {showUsage && callMetrics && (
             <span className="provider-metrics-status" role="status"
               title="Counts and timings describe the latest provider call. TTFT is observed by Harness, from request dispatch to the first meaningful text, reasoning, or tool-call output. Phase averages are backend-computed for that same call; the input phase average excludes cached tokens.">
-              {callMetrics.replaceAll('\n', ' · ')}
+              {callMetrics}
             </span>
           )}
         </div>
