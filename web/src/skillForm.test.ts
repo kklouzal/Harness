@@ -3,7 +3,7 @@ import test from 'node:test'
 import { readFileSync } from 'node:fs'
 import {
   decodeSkillPage, describeSkillRetention, documentFromForm, emptySkillForm, formFromDocument, libraryListPath, renderSkillBody,
-  SKILL_BODY_MAX_BYTES, skillParts, skillSaveReceipt, validateSkillForm, type SkillDocument,
+  decodeSkillDetail, SKILL_BODY_MAX_BYTES, skillParts, skillSaveReceipt, validateSkillForm, type SkillDocument,
 } from './skillLibrary.ts'
 import { MAX_ATTACHED_SKILLS, movePickerIndex, skillPickerPath, skillPickerUnavailable, withSkill } from './skillChips.ts'
 import { createTurnRequest, decodeComposerSession } from './composerSession.ts'
@@ -44,13 +44,34 @@ test('validation names each part that breaks a rule, and counts the bytes agents
   assert.equal(validateSkillForm(formFromDocument(document)).errors.title, undefined)
   assert.deepEqual(validateSkillForm(formFromDocument(document)).errors, {})
   assert.match(validateSkillForm({ ...formFromDocument(document), title: 'x'.repeat(161) }).errors.title!, /at most 160/)
-  assert.match(validateSkillForm({ ...formFromDocument(document), avoid: Array.from({ length: 25 }, (_, index) => `a${index}`).join('\n') }).errors.avoid!, /at most 24 lines/)
+  const lines = (count: number) => Array.from({ length: count }, (_, index) => `a${index}`).join('\n')
+  assert.deepEqual(validateSkillForm({ ...formFromDocument(document), avoid: lines(400) }).errors, {})
+  assert.match(validateSkillForm({ ...formFromDocument(document), avoid: lines(401) }).errors.avoid!, /at most 400 lines/)
   // Characters are Unicode scalar values, as on the server: an emoji is one.
   assert.equal(validateSkillForm({ ...formFromDocument(document), title: '😀'.repeat(160) }).errors.title, undefined)
-  const big = validateSkillForm({ ...formFromDocument(document), procedure: Array.from({ length: 5 }, () => 'y'.repeat(2000)).join('\n') })
-  assert.equal(big.tooLarge, true)
-  assert.ok(big.bytes > SKILL_BODY_MAX_BYTES)
   assert.equal(validateSkillForm(formFromDocument(document)).bytes, new TextEncoder().encode(renderSkillBody(document)).length)
+})
+
+/** A document whose text is exactly `bytes` UTF-8 bytes, most of them in letters of three bytes. */
+function sizedDocument(bytes: number): SkillDocument {
+  const size = (candidate: SkillDocument) => new TextEncoder().encode(renderSkillBody(candidate)).length
+  const procedure: string[] = []
+  while (size({ ...document, procedure: [...procedure, '界'.repeat(500)] }) <= bytes - 100) procedure.push('界'.repeat(500))
+  return { ...document, procedure: [...procedure, 'y'.repeat(bytes - size({ ...document, procedure: [...procedure, ''] }))] }
+}
+
+test('a skill of your own holds 64 KiB of text to the byte, and the page reads it back', () => {
+  assert.equal(SKILL_BODY_MAX_BYTES, 65_536)
+  for (const [bytes, tooLarge] of [[8192, false], [8193, false], [65_536, false], [65_537, true]] as const) {
+    const sized = sizedDocument(bytes)
+    const checked = validateSkillForm(formFromDocument(sized))
+    assert.deepEqual([checked.bytes, checked.tooLarge, checked.errors], [bytes, tooLarge, {}])
+    const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    const detail = { id, revision: 1, status: 'active', body: renderSkillBody(sized), validation: 'user_authored', originAgentId: null,
+      originAgentName: null, document: sized, origin: 'user' }
+    if (tooLarge) assert.throws(() => decodeSkillDetail(detail, id))
+    else assert.deepEqual(decodeSkillDetail(detail, id).document, sized)
+  }
 })
 
 test('the Library lists one tab at a time and an own skill has no removal date', () => {
@@ -118,16 +139,18 @@ test('unsent skill pills are kept in the composer session like the draft, and le
   assert.equal(removeConversationsFromComposerSession(restored, ['c1']).skills, undefined)
 })
 
-test('the picker says which attached skill the 24 KiB delivery window would hold back', async () => {
-  const { heldBackSkills, heldBackWarning } = await import('./skillChips.ts')
+// An attached skill is never held back any more: one that does not fit goes as a card that the agent reads (SkillForms on the server).
+test('the picker says what happens to attached skills that a small context cannot take whole', async () => {
+  const { attachedSizeNote } = await import('./skillChips.ts')
   const sized = (n: number, bytes: number) => ({ ...chip(n), bytes })
-  assert.equal(heldBackWarning([sized(1, 8400), sized(2, 8400)]), null)
-  assert.deepEqual(heldBackSkills([sized(1, 8400), sized(2, 8400), sized(3, 8400)]), [sized(3, 8400)])
-  assert.equal(heldBackWarning([sized(1, 8400), sized(2, 8400), sized(3, 8400)]),
-    'Together these skills are 25 KiB, more than the 24 KiB an agent receives at once: “Skill 3” would be held back. Remove one to send them all.')
-  // As the server: a skill that does not fit is skipped and a later smaller one still fits.
-  assert.deepEqual(heldBackSkills([sized(1, 8400), sized(2, 8400), sized(3, 8400), sized(4, 500)]), [sized(3, 8400)])
-  assert.equal(heldBackWarning([chip(1), chip(2), chip(3)]), null)
+  assert.equal(attachedSizeNote([]), null)
+  assert.equal(attachedSizeNote([sized(1, 8400), sized(2, 8400)]), null)
+  assert.equal(attachedSizeNote([sized(1, 24 * 1024)]), null)
+  assert.equal(attachedSizeNote([sized(1, 40_000)]),
+    'This skill is 40 KiB. If that does not fit the model’s context, the agent gets a short card for it and reads the text itself.')
+  assert.equal(attachedSizeNote([sized(1, 8400), sized(2, 60_000), chip(3)]),
+    'Together these skills are 67 KiB. If that does not fit the model’s context, the agent gets a short card for the largest and reads the text itself.')
+  assert.equal(attachedSizeNote([chip(1), chip(2), chip(3)]), null)
 })
 
 test('Edit and resend offers a sent message’s attachable skills, at most three, and names what it left out', async () => {

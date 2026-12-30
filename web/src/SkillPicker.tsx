@@ -3,7 +3,7 @@ import { api } from './appApi.ts'
 import type { SkillChip } from './appTypes.ts'
 import { decodeSkillPage, type SkillSummary } from './skillLibrary.ts'
 import {
-  heldBackWarning, MAX_ATTACHED_SKILLS, movePickerIndex, skillOriginLabel, skillPickerPath, skillPickerUnavailable, type SkillPickerOrigin,
+  attachedSizeNote, MAX_ATTACHED_SKILLS, movePickerIndex, skillOriginLabel, skillPickerPath, skillPickerUnavailable, type SkillPickerOrigin,
 } from './skillChips.ts'
 
 const SEARCH_DELAY_MS = 200
@@ -104,7 +104,7 @@ export function SkillPicker({ staged, onChoose, onClose, returnFocus }: {
   }
 
   const full = staged.length >= MAX_ATTACHED_SKILLS
-  const tooLarge = heldBackWarning(staged)
+  const sizeNote = attachedSizeNote(staged)
   return <div aria-label="Attach a skill" aria-modal="false" className="skill-picker" onKeyDown={onKeyDown} ref={panel} role="dialog">
     <div className="composer-popover-heading">
       <strong role="status">Skills · {staged.length} of {MAX_ATTACHED_SKILLS} attached</strong>
@@ -120,7 +120,7 @@ export function SkillPicker({ staged, onChoose, onClose, returnFocus }: {
           type="button">{item.label}</button>)}
       </div>
     </div>
-    {tooLarge && <p className="skill-picker-note skill-size-warning" role="status">{tooLarge}</p>}
+    {sizeNote && <p className="skill-picker-note" role="status">{sizeNote}</p>}
     {full && <p className="skill-picker-note" role="status">A message can carry at most {MAX_ATTACHED_SKILLS} skills. Remove one above the message box to attach another.</p>}
     <ul aria-label="Skills" className="skill-picker-list" id={listId} role="listbox">
       {skills.map((skill, index) => {

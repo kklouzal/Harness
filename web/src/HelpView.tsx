@@ -273,6 +273,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <h4>Write or attach a skill</h4>
             <p>Choose <strong>Mine → New skill</strong> to write a skill one part at a time. On the <strong>Learned</strong> tab, choose <strong>Keep</strong> to copy a procedure into Mine. Only you can remove your copies.</p>
             <p>Use <strong>Skills</strong> beside the gear in Chat to attach up to three skills to a message. Attached skills travel with that message in any mode.</p>
+            <p>A skill you write can hold up to 64 KiB of text. A skill over 8 KiB is not sent to agents by itself: they get a short card and read the text when they need it. If you attach it, it is sent whole when it fits in the model’s context. Otherwise the agent gets the card and reads the skill part by part.</p>
             <h4>Choose how agents learn</h4>
             <ul>
               <li><strong>Disabled</strong> turns off automatic learning and selection.</li>
