@@ -6386,20 +6386,23 @@ internal sealed class RunWorker(
             durableTools.Add(HarnessDurableToolExecution.Read(reader, compaction?.CompletedAt, payloadOmit ? 17 : null));
         }
 
-        // Other windows are retired when this run records; the scope holds few rows.
+        // Other windows are kept for a day (RuntimeStatusFrames.RetiredSql); the scope holds few rows.
         var statusWindow = SkillContextSession.WindowKey(compaction?.Id, claim.ProviderId,
             claim.ProviderModel, claim.ProviderConfigurationJson, claim.ProviderReasoningEffort);
-        var statusFrames = new List<RuntimeStatusFrame>();
+        // An active memory note has no window: it renders for as long as its message renders verbatim.
+        var frames = new List<(string? Window, RuntimeStatusFrame Frame)>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
-        {
-            // An active memory note has no window: it renders for as long as its message renders verbatim.
-            if (reader.IsDBNull(0) || reader.GetString(0) == statusWindow) statusFrames.Add(RuntimeStatusFrames.Read(reader, 1));
-        }
+            frames.Add((reader.IsDBNull(0) ? null : reader.GetString(0), RuntimeStatusFrames.Read(reader, 1)));
+        await reader.DisposeAsync();
+        var continued = frames.Any(item => item.Window == statusWindow) ? null
+            : await RuntimeStatusFrames.ContinueAsync(connection, ownerDb.Transaction, claim, scopeId, compaction?.Id, statusWindow,
+                frames.Select(item => item.Window).OfType<string>(), cancellationToken);
+        var statusFrames = frames.Where(item => item.Window is null || item.Window == statusWindow || item.Window == continued)
+            .Select(item => item.Frame).ToList();
         // A frame whose turn the user took back (TranscriptVisibility) is not in the context, so what it said is said again.
         var shown = durableMessages.Select(message => message.Id).ToHashSet();
         statusFrames.RemoveAll(frame => frame.Kind != RuntimeFrameKind.ToolResultNote && !shown.Contains(frame.AnchorMessageId));
-        await reader.DisposeAsync();
         await ownerDb.CommitAsync(cancellationToken);
 
         var statusAnchor = durableMessages.SingleOrDefault(message =>

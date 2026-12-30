@@ -100,7 +100,7 @@ internal static class ProjectDiagnosticsFrames
 
     /// <summary>
     /// Records the frame at the run's durable input under the run's execution authority (the coding
-    /// notice's statement shape); other windows' frames are retired. False when authority was lost.
+    /// notice's statement shape); old windows' frames are retired. False when authority was lost.
     /// </summary>
     internal static async Task<bool> RecordAsync(string connectionString, RunWorker.RunClaim claim, Guid scopeId, string windowKey,
         Guid anchorMessageId, string summaryKey, string content, CancellationToken cancellationToken)
@@ -116,7 +116,7 @@ internal static class ProjectDiagnosticsFrames
                 SELECT m.id FROM messages m JOIN authority ON authority.id=m.run_id
                 WHERE m.id=@anchor AND m.run_sequence=0 AND m.role='user' AND m.execution_scope_id=@scope
             ), retired AS (
-                DELETE FROM project_diagnostic_frames f USING anchor WHERE f.scope_id=@scope AND f.window_key<>@window
+                DELETE FROM project_diagnostic_frames f USING anchor WHERE {RuntimeStatusFrames.RetiredSql}
             ), recorded AS (
                 INSERT INTO project_diagnostic_frames(scope_id,window_key,anchor_message_id,run_id,summary_key,content)
                 SELECT @scope,@window,anchor.id,@run,@key,@content FROM anchor

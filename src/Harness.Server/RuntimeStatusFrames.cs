@@ -5,9 +5,10 @@ using Npgsql;
 // rebuild in the same window renders the exact bytes the provider already
 // processed. The window is the retained-skill window (active compaction, provider
 // configuration and reasoning effort): adopting a compaction or switching provider
-// or effort already rebuilds the prefix, and it retires every frame. Frames are
-// never message content, so compaction summarizer sources (durable rows) cannot
-// contain them.
+// already rebuilds the prefix, and no frame of another window renders. Another
+// reasoning effort alone does not: most templates put it at the end of the prompt, so
+// the frames go on under its key (ContinueAsync). Frames are never message content, so
+// compaction summarizer sources (durable rows) cannot contain them.
 //
 // Project instructions (ProjectInstructions) and coding-mode notices (CodingOverlay)
 // and the project-diagnostics summary (ProjectDiagnosticsFrames) use the same anchor and window in
@@ -50,6 +51,17 @@ internal static class RuntimeStatusFrames
         JOIN messages anchor ON anchor.id=f.anchor_message_id AND anchor.execution_scope_id=f.scope_id
             AND anchor.run_id=f.run_id AND anchor.run_sequence=0 AND anchor.role='user'
         """;
+
+    // Which rows of the scope in a frame table f go when a run records in @window: those of a window whose last run began
+    // more than a day ago. Until then the conversation can go back to that window's model, which may still have the
+    // prompt cached that it was sent.
+    internal const string RetiredSql = """
+        f.scope_id=@scope AND f.window_key<>@window AND NOT EXISTS (SELECT 1 FROM runtime_status_frames used
+            WHERE used.scope_id=f.scope_id AND used.window_key=f.window_key AND used.created_at>clock_timestamp()-interval '1 day')
+        """;
+
+    private static readonly string[] WindowTables = ["runtime_status_frames", "project_instruction_frames", "coding_frames",
+        "project_diagnostic_frames", "node_frames", "ssh_frames", "tool_result_notes", "subagent_number_frames"];
 
     // Every frame table as one relation: scope_id, window_key (NULL for a memory note, which has no window), the seven Read
     // columns, created_at.
@@ -254,8 +266,44 @@ internal static class RuntimeStatusFrames
         return true;
     }
 
-    // Recording is part of request admission. Frames of other windows can no longer
-    // render (their window changed), so they are retired like skill deliveries.
+    /// <summary>
+    /// A run whose window has no frame yet, and whose scope last ran on the same model with another reasoning effort: the
+    /// frames and skill deliveries of that window go on under this run's key, so its prompt starts with what was sent.
+    /// Returns the key they had, or null when there is no such window.
+    /// </summary>
+    /// <param name="stored">The windows of the scope's frames, the last recorded last.</param>
+    internal static async Task<string?> ContinueAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction,
+        RunWorker.RunClaim claim, Guid scopeId, Guid? compactionId, string windowKey, IEnumerable<string> stored,
+        CancellationToken cancellationToken)
+    {
+        var known = stored.ToList();
+        if (known.Count == 0) return null;
+        var efforts = new List<string?>();
+        await using (var command = new NpgsqlCommand(
+            "SELECT DISTINCT provider_reasoning_effort FROM runs WHERE execution_scope_id=@scope AND owner_user_id=@owner", connection, transaction))
+        {
+            command.Parameters.AddWithValue("scope", scopeId);
+            command.Parameters.AddWithValue("owner", claim.OwnerUserId);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken)) efforts.Add(reader.IsDBNull(0) ? null : reader.GetString(0));
+        }
+        var earlier = efforts.Select(effort => SkillContextSession.WindowKey(compactionId, claim.ProviderId, claim.ProviderModel,
+            claim.ProviderConfigurationJson, effort)).ToHashSet();
+        if (known.FindLast(earlier.Contains) is not { } from) return null;
+        await using var move = new NpgsqlCommand(string.Concat(WindowTables.Select(table =>
+            $"UPDATE {table} SET window_key=@window WHERE scope_id=@scope AND window_key=@from;\n")) + """
+            UPDATE skill_context_deliveries SET window_key=@window WHERE scope_id=@scope AND window_key=@from
+                AND NOT EXISTS (SELECT 1 FROM skill_context_deliveries begun WHERE begun.scope_id=@scope AND begun.window_key=@window);
+            """, connection, transaction);
+        move.Parameters.AddWithValue("scope", scopeId);
+        move.Parameters.AddWithValue("window", windowKey);
+        move.Parameters.AddWithValue("from", from);
+        await move.ExecuteNonQueryAsync(cancellationToken);
+        return from;
+    }
+
+    // Recording is part of request admission. Frames of other windows do not render; the old ones are
+    // retired like skill deliveries (RetiredSql).
     // Returns false only when the run lost execution authority; the caller then
     // sends no status and provider admission rejects the request.
     internal static async Task<bool> RecordAsync(string connectionString, RunWorker.RunClaim claim,
@@ -277,7 +325,7 @@ internal static class RuntimeStatusFrames
                 WHERE m.id=@anchor AND m.run_sequence=0 AND m.role='user' AND m.execution_scope_id=@scope
             ), retired AS (
                 DELETE FROM runtime_status_frames f USING anchor
-                WHERE f.scope_id=@scope AND f.window_key<>@window
+                WHERE {RetiredSql}
             ), recorded AS (
                 INSERT INTO runtime_status_frames(scope_id,window_key,anchor_message_id,run_id,system_role,content)
                 SELECT @scope,@window,anchor.id,@run,@system_role,@content FROM anchor

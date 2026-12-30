@@ -215,8 +215,8 @@ internal static class ProjectInstructions
     }
 
     // Recording precedes the request that carries the frame, so every later rebuild
-    // renders what was sent. Frames of other windows can no longer render and are
-    // retired. False means the run lost execution authority; nothing is then sent.
+    // renders what was sent. Frames of old windows are retired. False means the run
+    // lost execution authority; nothing is then sent.
     internal static async Task<bool> RecordFrameAsync(string connectionString, RunWorker.RunClaim claim,
         Guid scopeId, string windowKey, Guid anchorMessageId, RootFrame frame, CancellationToken cancellationToken)
     {
@@ -233,7 +233,7 @@ internal static class ProjectInstructions
                 WHERE m.id=@anchor AND m.run_sequence=0 AND m.role='user' AND m.execution_scope_id=@scope
             ), retired AS (
                 DELETE FROM project_instruction_frames f USING anchor
-                WHERE f.scope_id=@scope AND f.window_key<>@window
+                WHERE {RuntimeStatusFrames.RetiredSql}
             ), recorded AS (
                 INSERT INTO project_instruction_frames(scope_id,window_key,anchor_message_id,run_id,source_sha256,content)
                 SELECT @scope,@window,anchor.id,@run,@sha,@content FROM anchor

@@ -59,9 +59,9 @@ public sealed partial class RunWorkerPostgreSqlTests
             var state = await ReadState(cs, nextRun, fixture.ConversationId);
             Assert.DoesNotContain(state.Messages, message => message.Contains("[Harness active memory]", StringComparison.Ordinal));
 
-            // Another effort (a new frame window) still renders the note before its message.
+            // Another model (a new frame window) still renders the note before its message.
             var third = await InsertQueuedRunAsync(fixture, "Bye now, see you.");
-            var thirdClaim = (await RunWorker.ClaimAsync(cs))! with { ProviderReasoningEffort = null };
+            var thirdClaim = (await RunWorker.ClaimAsync(cs))! with { ProviderModel = "other-model" };
             Assert.Equal(third, thirdClaim.Id);
             await ExecuteClaimedRunAsync(cs, null, workspace, null, thirdClaim, providerTurnExecutor: executor,
                 providerPromptMetrics: new RuntimeStatusPromptMetrics(), providerCapabilities: ProviderCapabilities.DeferredToolExecution,

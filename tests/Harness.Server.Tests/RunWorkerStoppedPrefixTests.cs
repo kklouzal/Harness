@@ -190,6 +190,20 @@ public sealed partial class RunWorkerPostgreSqlTests
         return length;
     }
 
+    private static OpenAiCompatibleProviderAdapter Adapter(string providerType, StubHttpClientFactory factory, ThinkingControlDiscovery discovery)
+    {
+        var context = new OpenAiCompatibleContextService(factory, discovery);
+        return providerType switch
+        {
+            ProviderTypes.Vllm => new VllmProviderAdapter(context, new ProviderStatusProbe(factory),
+                new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory)),
+            ProviderTypes.TensorFold => new TensorFoldProviderAdapter(new TensorFoldContextService(context, discovery),
+                new ProviderStatusProbe(factory), new OpenAiChatTransport(factory, discovery)),
+            _ => new LlamaCppProviderAdapter(context, new ProviderStatusProbe(factory),
+                new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory))
+        };
+    }
+
     public enum RunEnding { Finished, StoppedInReasoning, StoppedInReply, StoppedInTool, StoppedBeforeOutput, Failed, Steered, Woken, Notice }
 
     /// <summary>One of RunWorkerPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
@@ -211,20 +225,6 @@ public sealed partial class RunWorkerPostgreSqlTests
                 data.Add(ProviderTypes.Vllm, EarlierReasoning.PreserveStepThinking, ending);
             }
             return data;
-        }
-
-        private static OpenAiCompatibleProviderAdapter Adapter(string providerType, StubHttpClientFactory factory, ThinkingControlDiscovery discovery)
-        {
-            var context = new OpenAiCompatibleContextService(factory, discovery);
-            return providerType switch
-            {
-                ProviderTypes.Vllm => new VllmProviderAdapter(context, new ProviderStatusProbe(factory),
-                    new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory)),
-                ProviderTypes.TensorFold => new TensorFoldProviderAdapter(new TensorFoldContextService(context, discovery),
-                    new ProviderStatusProbe(factory), new OpenAiChatTransport(factory, discovery)),
-                _ => new LlamaCppProviderAdapter(context, new ProviderStatusProbe(factory),
-                    new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory))
-            };
         }
 
         // A template that writes the server's day at the start of the prompt (Muse, Llama 3.2): the provider would read all of the
