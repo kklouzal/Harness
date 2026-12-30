@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState, type SelectHTMLAttributes } from 're
 import { api, failureText, jsonRequest } from './appApi.ts'
 import { latestRequestGuard } from './appState.ts'
 import { rememberFocus } from './focusRestore.ts'
+import { Icon } from './icons.tsx'
 import { subagentNumberFromOption, subagentNumberOptions } from './subagentNumber.ts'
 
 /** A choice of how many subagents may be at work at the same time. With `agentNumber` null follows the agent. */
@@ -55,7 +56,7 @@ export function useConversationSubagentNumber(conversationId: string | null) {
 export function ConversationSubagentsField({ state, agentNumber }: { state: ReturnType<typeof useConversationSubagentNumber>; agentNumber: number }) {
   return <label className="conversation-selection-field" htmlFor="conversation-subagents"
     title="How many subagents may work at the same time in this conversation. The first choice follows the agent’s own setting. The agent reads a change with your next message; subagents already at work go on.">
-    <span>Subagents</span>
+    <Icon name="agent" /><span>Subagents</span>
     <SubagentNumberSelect agentNumber={agentNumber} aria-describedby={state.error ? 'conversation-subagents-error' : undefined}
       disabled={state.number === undefined || state.saving} id="conversation-subagents" onChange={state.choose} value={state.number ?? null} />
   </label>

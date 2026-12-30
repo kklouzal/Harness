@@ -230,7 +230,8 @@ async function open({ viewport = { width: 1440, height: 900 }, navigation = chat
     return handle.fulfill({ status: 404, json: { error: 'Outside the fixture' } }).catch(() => {})
   })
   await installSessionRoutes(page, { auth: () => authState() })
-  await page.goto(origin + '/#/' + navigation.view)
+  // The first load compiles the whole app; on a busy machine that alone can take longer than any check may.
+  await page.goto(origin + '/#/' + navigation.view, { timeout: 60_000 })
   const shot = async (name) => { if (screenshots) await page.screenshot({ path: `${screenshots}/${name}.png`, fullPage: false }) }
   const overflow = () => page.evaluate(() => {
     const wide = [...document.querySelectorAll('body *')].filter((element) => {

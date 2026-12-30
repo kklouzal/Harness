@@ -5,7 +5,8 @@ import { ESCAPE_CLOSED_MS, ESCAPE_STOPPED_MS, escapeAction, type EscapePress } f
 // The main agent works and nothing else is going on: the press that stops. Every rule below takes it from there.
 const working: EscapePress = {
   taken: false, focus: 'message', somethingOpen: false, editingMessage: false,
-  sinceClosed: Number.POSITIVE_INFINITY, sinceStopped: Number.POSITIVE_INFINITY, subagent: null, running: true,
+  sinceClosed: Number.POSITIVE_INFINITY, sinceStopped: Number.POSITIVE_INFINITY, sinceFollowed: Number.POSITIVE_INFINITY,
+  subagent: null, running: true,
 }
 const action = (press: Partial<EscapePress>) => escapeAction({ ...working, ...press })
 
@@ -42,6 +43,12 @@ test('right after closing something, or after a stop, a second press does nothin
   assert.equal(action({ sinceStopped: ESCAPE_STOPPED_MS - 1 }), 'none')
   assert.equal(action({ sinceStopped: ESCAPE_STOPPED_MS }), 'stop')
   assert.equal(action({ subagent: 'running', sinceStopped: ESCAPE_STOPPED_MS - 1 }), 'none')
+})
+
+test('the response that follows a stopped one is safe until it was shown for a moment', () => {
+  assert.equal(action({ sinceStopped: 60_000, sinceFollowed: ESCAPE_STOPPED_MS - 1 }), 'none')
+  assert.equal(action({ sinceStopped: 60_000, sinceFollowed: -5 }), 'none', 'the key went down before the page showed it')
+  assert.equal(action({ sinceStopped: 60_000, sinceFollowed: ESCAPE_STOPPED_MS }), 'stop')
 })
 
 test('with a subagent shown the key stops that subagent and never the main run', () => {

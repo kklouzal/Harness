@@ -3872,11 +3872,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
 
   useTypeToMessage(active)
   const stopShownSubagent = useRef<(() => void) | null>(null)
-  useEscapeStop(active, () => ({
+  useEscapeStop(active, activeRun?.id ?? null, () => ({
     // A subagent's view hides the message box, and with it the edit.
     editingMessage: !shownSubagent && Boolean(editedTurn || editedQueuedTurn),
     subagent: shownSubagent ? stopShownSubagent.current ? 'running' : 'idle' : null,
-    running: activeRun !== null,
   }), (action) => {
     if (action === 'stop') void cancelRun()
     else if (action === 'stop-subagent') stopShownSubagent.current?.()
@@ -3966,12 +3965,13 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           meta={selectedChannelConversation && <span className="channel-conversation-note">{channelConversationNote(selectedChannelConversation)}{' '}
             <button className="link-button" onClick={() => selectView('channel-bindings')} type="button">Channel Bindings</button></span>}
           actions={selectedConversation ? (<>
-            {/* Narrow screens: the selection controls sit in a sheet behind this one button (styles.css); on wider
-                screens the button is hidden and the wrapper below lays its controls out in the toolbar as before. */}
+            {/* Where the header has no room for every selection control (styles.css), those left out are in a sheet
+                behind this one button; else the button is hidden and the wrapper below lays them all out in the toolbar. */}
             <button aria-controls="conversation-settings" aria-expanded={conversationSettingsOpen} aria-haspopup="dialog"
               className="conversation-settings-toggle" onClick={() => setConversationSettingsOpen(true)} ref={conversationSettingsToggleRef}
               title="Provider, model, thinking, subagents and node of this conversation" type="button">
               <Icon name="sliders" /><span className="visually-hidden">Conversation settings · </span><span>{selectedConversationModel ? providerModelLabel(selectedConversationModel) : selectedConversation.selectedModel}</span>
+              {selectedReasoningEffort && <span className="conversation-settings-thinking">{selectedReasoningEffort}</span>}
             </button>
             {conversationSettingsOpen && <div aria-hidden="true" className="conversation-settings-backdrop" onClick={closeConversationSettings} />}
             <div aria-label="Conversation settings" className="conversation-settings" data-open={conversationSettingsOpen || undefined}

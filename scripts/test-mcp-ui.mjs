@@ -1053,12 +1053,12 @@ try {
     await page.locator('#messages-title', { hasText: 'Triage parser issues' }).waitFor()
     await emitState(chat)
     const control = page.locator('.conversation-mcp-button')
-    await check('the header shows the conversation’s MCP summary beside Provider, Model and Thinking', async () => {
+    await check('the header shows the conversation’s MCP summary beside Provider, Model, Thinking and Subagents', async () => {
       await control.getByText('2 tools · ~3.1k tokens').waitFor()
-      // The selection controls sit in a wrapper (a sheet on narrow screens, transparent to the layout here).
+      // The selection controls sit in a wrapper (a sheet where the header has no room for all, transparent to the layout else).
       const order = await page.locator('[data-view="chat"] .workspace-content > .workspace-header .workspace-toolbar :is(.conversation-selection-field, .conversation-mcp-button)')
         .evaluateAll(items => items.map(item => item.querySelector('span')?.textContent ?? item.textContent))
-      assert.deepEqual(order.slice(0, 4), ['Provider', 'Model', 'Thinking', 'MCP'])
+      assert.deepEqual(order, ['Provider', 'Model', 'Thinking', 'Subagents', 'MCP'])
       assert.equal(await control.textContent(), 'MCP 2 tools · ~3.1k tokens')
       assert.equal(await control.getAttribute('aria-haspopup'), 'dialog')
       await shot('desktop-chat-header')

@@ -303,8 +303,11 @@ try {
   await context.filter({ hasText: 'snapshot 500' }).waitFor()
   checks.push('Acknowledged system prompt change invalidates context measurement without message ID changes')
   await page.locator('#message').fill('')
+  // In a pane of this width Provider, Model and Thinking are behind the button named after the model.
+  await page.getByRole('button', { name: /^Conversation settings/ }).click()
   await page.locator('#conversation-provider').selectOption(codexProviderId)
   await page.waitForFunction(id => document.querySelector('#conversation-provider')?.value === id && !document.querySelector('#conversation-provider')?.disabled, codexProviderId)
+  await page.getByRole('dialog', { name: 'Conversation settings' }).getByRole('button', { name: 'Done' }).click()
   currentRunId = 'run-b'; runStatus = 'running'; await emit()
   await page.getByRole('button', { name: 'Stop', exact: true }).waitFor()
   await page.locator('#message').fill('one ambiguous steering request')
