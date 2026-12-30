@@ -3179,7 +3179,7 @@ try {
     await emitState(c1, agentA)
     const stop = page.locator('.run-button')
     const stopped = () => state.cancelledRuns ?? []
-    // Longer than both waiting rules: 600 ms after something closed, 1 s after a Stop.
+    // Longer than the waiting rules: 600 ms after something closed, 1 s after a Stop, and 1 s for the response that follows one.
     const wait = () => page.waitForTimeout(1_150)
     const press = async () => { await page.keyboard.press('Escape'); await page.waitForTimeout(200) }
     const heading = page.locator('#messages-title')
@@ -3295,6 +3295,7 @@ try {
       const second = await running(641)
       await press()
       const third = await running(642)
+      await wait()
       await page.keyboard.press('Escape')
       await page.keyboard.press('Escape')
       await page.waitForTimeout(200)
@@ -3311,8 +3312,43 @@ try {
     })
     await check('Escape stops the response also after a click on a checkbox, which keeps the focus', async () => {
       const run = await running(644)
+    await check('nor does a double press whose second half a busy page reads late, or one for a response that took long to end', async () => {
+      await wait()
+      const slow = await running(645)
+      await wait()
+      await press()
+      const next = await running(646)
+      // The key goes down right after the first press; the page comes to it long after.
+      const busy = page.evaluate(() => { const end = performance.now() + 1_500; while (performance.now() < end); })
+      await page.waitForTimeout(50)
+      await page.keyboard.press('Escape')
+      await busy
+      await page.waitForTimeout(200)
+      assert.equal(stopped().at(-1), slow)
+      await press()
+      assert.equal(stopped().at(-1), next, 'it was shown for a while by then')
+      await wait()
+      const last = await running(647)
+      await press()
+      assert.equal(stopped().at(-1), next, 'it has only just begun')
+      await wait()
+      await press()
+      assert.equal(stopped().at(-1), last)
+      await stop.waitFor({ state: 'detached' })
+      await wait()
+      // Someone who wrote since the Stop means what they sent.
+      await message.fill('')
+      await message.press('x')
+      const own = await running(648)
+      await press()
+      assert.equal(stopped().at(-1), own)
+      await message.fill('')
+      await stop.waitFor({ state: 'detached' })
+      await wait()
+    })
       for (let click = 0; click < 2; click++) await rail.getByRole('checkbox', { name: 'Show finished' }).click()
       assert.equal(await page.evaluate(() => document.activeElement?.type), 'checkbox')
+      await wait()
       await press()
       assert.equal(stopped().at(-1), run)
       await stop.waitFor({ state: 'detached' })

@@ -3872,11 +3872,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
 
   useTypeToMessage(active)
   const stopShownSubagent = useRef<(() => void) | null>(null)
-  useEscapeStop(active, () => ({
+  useEscapeStop(active, activeRun?.id ?? null, () => ({
     // A subagent's view hides the message box, and with it the edit.
     editingMessage: !shownSubagent && Boolean(editedTurn || editedQueuedTurn),
     subagent: shownSubagent ? stopShownSubagent.current ? 'running' : 'idle' : null,
-    running: activeRun !== null,
   }), (action) => {
     if (action === 'stop') void cancelRun()
     else if (action === 'stop-subagent') stopShownSubagent.current?.()
