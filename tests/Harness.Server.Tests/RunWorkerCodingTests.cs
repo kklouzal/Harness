@@ -129,8 +129,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                 using (var first = JsonDocument.Parse(bodies[0]))
                 {
                     var messages = first.RootElement.GetProperty("messages").EnumerateArray().Select(message => message.GetProperty("content").ToString()).ToArray();
-                    Assert.Contains(CodingLead.RoleWithLedger.ReplaceLineEndings("\n"), messages[0], StringComparison.Ordinal);
-                    Assert.Contains(messages, content => content.Contains(CodingLead.TurnRule, StringComparison.Ordinal));
+                    Assert.Contains(CodingLead.Role(ledger: true).ReplaceLineEndings("\n"), messages[0], StringComparison.Ordinal);
+                    Assert.Contains(messages, content => content.Contains(CodingLead.TurnRule(), StringComparison.Ordinal));
                 }
                 Assert.Equal([1, 1, 2, 2], bodies.Select(body => body.Split(CodingLead.ReminderKey).Length));
                 Assert.Contains($"you had made {CodingLeadReminder.FirstAfter} tool calls with no subagent at work.", bodies[2], StringComparison.Ordinal);

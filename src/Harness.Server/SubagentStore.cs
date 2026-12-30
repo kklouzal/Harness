@@ -334,6 +334,41 @@ internal sealed class SubagentStore(
         return await admitted.ReadAsync(token) && admitted.GetBoolean(0);
     }
 
+    /// <summary>
+    /// The team's room under the user's number of subagents (<see cref="SubagentNumber"/>): its subagents at work, at any depth.
+    /// </summary>
+    private static async Task<SubagentNumber.Room> RoomAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid team,
+        CancellationToken token)
+    {
+        var number = await SubagentNumber.ReadAsync(connection, transaction, team, token);
+        var working = new List<string>();
+        if (number == SubagentNumber.Automatic) return new(number, working);
+        await using var command = new NpgsqlCommand($"""
+            SELECT m.handle FROM team_members m {LatestActivationSql("m")}
+            WHERE m.team_conversation_id=@team AND m.retired_at IS NULL AND {StateSql("m")} IN ('queued','running','waiting')
+            ORDER BY m.created_at,m.id;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("team", team);
+        await using var reader = await command.ExecuteReaderAsync(token);
+        while (await reader.ReadAsync(token)) working.Add(reader.GetString(0));
+        return new(number, working);
+    }
+
+    /// <summary>
+    /// Refuses a create that the user's number does not allow, before any work for it (an isolated subagent's worktree snapshot).
+    /// <see cref="CreateAsync"/> decides under the team lock.
+    /// </summary>
+    internal async Task CheckRoomAsync(RunWorker.RunClaim parent, CancellationToken token)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, parent.OwnerUserId, token);
+        await using var team = new NpgsqlCommand(
+            "SELECT COALESCE((SELECT team_conversation_id FROM team_members WHERE conversation_id=@conversation),@conversation)",
+            ownerDb.Connection, ownerDb.Transaction);
+        team.Parameters.AddWithValue("conversation", parent.ConversationId);
+        var room = await RoomAsync(ownerDb.Connection, ownerDb.Transaction, (Guid)(await team.ExecuteScalarAsync(token))!, token);
+        if (!room.TryTake()) throw new InvalidOperationException(room.Refusal);
+    }
+
     // ---- subagent create ----
 
     /// <param name="fork">For <c>isolation: worktree</c>: the parent worktree's snapshot the member's branch starts at
@@ -399,6 +434,9 @@ internal sealed class SubagentStore(
                 throw new InvalidOperationException($"{existing} already has this title and task and is still on it; nothing was created. " +
                     $"Wait for its report (subagent wait), or send it more with subagent send to {existing}.");
         }
+        // After the duplicate check: a create the model repeats while that subagent works is told so.
+        var room = await RoomAsync(connection, transaction, team, token);
+        if (!room.TryTake()) throw new InvalidOperationException(room.Refusal);
         if (created >= settings.CreationsPerRun)
             throw new InvalidOperationException($"Delegation limit reached: at most {settings.CreationsPerRun} subagents per parent run. " +
                 "Continue existing members with subagent send instead.");
@@ -432,7 +470,8 @@ internal sealed class SubagentStore(
             command.Parameters.AddWithValue("team", team);
             command.Parameters.AddWithValue("parent_member", NpgsqlDbType.Uuid, (object?)self.Member ?? DBNull.Value);
             command.Parameters.AddWithValue("depth", (short)depth);
-            command.Parameters.AddWithValue("delegates", depth < settings.MaxDepth);
+            // With at most one at work a subagent has no room for its own, so it is not told that it may create any.
+            command.Parameters.AddWithValue("delegates", depth < settings.MaxDepth && room.Number is SubagentNumber.Automatic or > 1);
             command.Parameters.AddWithValue("member", member);
             command.Parameters.AddWithValue("handle", handle);
             command.Parameters.AddWithValue("title", arguments.Title!);
@@ -1051,6 +1090,8 @@ internal sealed class SubagentStore(
         {
             var broadcast = to is [SubagentTools.ChildrenAddress];
             var reachesParent = (string?)null;
+            // A message that has a subagent work again takes a place under the user's number; one to a subagent at work does not.
+            var room = await RoomAsync(connection, transaction, self.Team, token);
             // Addressing scope (plan section 3): the sender's children, its siblings and its parent, by handle. Others are
             // reached through the board or a relaying parent, so one deep agent cannot wake (and bill) the whole tree.
             await using (var command = new NpgsqlCommand($"""
@@ -1084,6 +1125,11 @@ internal sealed class SubagentStore(
                         if (reader.GetBoolean(3)) { skipped[handle] = "retired"; continue; }
                         var relation = reader.IsDBNull(6) ? null : reader.GetString(6);
                         if (overBudget && relation is "child" or "sibling") { skipped[handle] = BudgetNotSent; continue; }
+                        if (relation is "child" or "sibling" && !reader.GetBoolean(4) && (arguments.Wake ?? true) && !room.TryTake())
+                        {
+                            skipped[handle] = room.NotSent;
+                            continue;
+                        }
                         switch (relation)
                         {
                             case "child":
@@ -1287,8 +1333,15 @@ internal sealed class SubagentStore(
                 next.Parameters.AddWithValue("team", self.Team);
                 number = (int)(await next.ExecuteScalarAsync(token))!;
             }
+            // An author that has finished reads the reply when it works again, unless the user's number leaves a place for it now.
+            var wakes = arguments.Wake ?? false;
+            if (wakes && author is not null && author.Conversation != self.Team)
+            {
+                var room = await RoomAsync(connection, transaction, self.Team, token);
+                wakes = room.Works(author.Label) || room.TryTake();
+            }
             await InsertMessageAsync(connection, transaction, caller, self.Team, "post", number, replyTo, body,
-                author is null ? [] : [author], arguments.Wake ?? false, token);
+                author is null ? [] : [author], wakes, token);
             content = JsonSerializer.Serialize(new Dictionary<string, object?>
             {
                 ["posted"] = number,
@@ -1781,10 +1834,10 @@ internal sealed class SubagentStore(
     /// added. A coding conversation's main agent (<paramref name="lead"/>, <see cref="CodingLead"/>) also gets its turn's rule,
     /// its <see cref="TaskLedger"/> (<paramref name="ledger"/>) and its subagents by state, with or without a team; also in a run its subagents' reports started, whose status is
     /// written anew after a compaction, when the team line in its input is out of date. A subagent gets its own handle and its siblings (<see cref="SiblingsAsync"/>). Null when there is nothing
-    /// to say. Read-only: the caller advances the read position (<see cref="RecordDigestAsync"/>) once the frame is recorded.
+    /// to say. With no subagents wanted (<paramref name="number"/> 0, <see cref="SubagentNumber"/>) nobody leads, and those left over still show. Read-only: the caller advances the read position (<see cref="RecordDigestAsync"/>) once the frame is recorded.
     /// </summary>
     internal static async Task<TeamStatus?> TeamStatusAsync(string connectionString, RunWorker.RunClaim claim, bool lead, bool ledger,
-        CancellationToken token)
+        CancellationToken token, int number = SubagentNumber.Automatic)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, token);
         var lines = new List<string>();
@@ -1794,7 +1847,7 @@ internal sealed class SubagentStore(
         {
             members = await RosterAsync(ownerDb.Connection, ownerDb.Transaction, claim.ConversationId, token);
             tasks = ledger ? (await TaskLedgerStore.ReadAsync(ownerDb.Connection, ownerDb.Transaction, claim.ConversationId, token))?.Ledger : null;
-            lines.Add(CodingLead.TurnRule + (ledger && tasks is null ? " " + CodingLead.StartLedgerRule : ""));
+            if (number != 0) lines.Add(CodingLead.TurnRule(number) + (ledger && tasks is null ? " " + CodingLead.StartLedgerRule : ""));
             if (CodingLead.RosterLine(members) is { } roster) lines.Add(roster);
         }
         if (claim.IsSubagent && await SiblingsAsync(ownerDb.Connection, ownerDb.Transaction, claim.ConversationId, token) is { Siblings.Count: > 0 } known)
@@ -1855,7 +1908,7 @@ internal sealed class SubagentStore(
         TeamStatus? Status(int? boardThrough)
         {
             if (tasks is not null)
-                lines.Insert(1, tasks.Describe(members, Math.Min(TaskLedger.MaximumDescribedCharacters, MaximumLeadCharacters - lines.Sum(line => line.Length + 1))));
+                lines.Insert(number == 0 ? 0 : 1, tasks.Describe(members, Math.Min(TaskLedger.MaximumDescribedCharacters, MaximumLeadCharacters - lines.Sum(line => line.Length + 1))));
             return lines.Count == 0 ? null : new(string.Join('\n', lines), boardThrough);
         }
     }

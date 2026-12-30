@@ -827,6 +827,7 @@ internal static class ConversationEvents
             connection, transaction, ownerUserId, conversationId, null, cancellationToken);
         var coding = await CodingStateSnapshot.ReadAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
         var subagents = await SubagentStore.ReadListAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
+        var subagentNumber = await SubagentNumber.ReadOwnAsync(connection, transaction, conversationId, cancellationToken);
         var taskLedger = coding is null ? null
             : await TaskLedgerStore.ReadViewAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
         var goal = await ConversationGoals.ReadViewAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
@@ -866,6 +867,7 @@ internal static class ConversationEvents
             MaintenanceFailures: maintenanceFailures,
             Coding: coding,
             Subagents: subagents,
+            SubagentNumber: subagentNumber,
             TaskLedger: taskLedger,
             Goal: goal,
             McpElicitations: elicitations.Count == 0 ? null : elicitations,
@@ -935,6 +937,9 @@ internal static class ConversationEvents
         // The conversation's listed subagent children (SubagentStore.ReadListAsync); omitted when none is listed.
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         SubagentStore.SubagentList? Subagents,
+        // The conversation's own number of subagents (SubagentNumber); omitted while its agent's applies.
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        int? SubagentNumber,
         // The lead's task ledger (TaskLedgerStore.ReadViewAsync); null without one.
         TaskLedgerStore.View? TaskLedger,
         // The conversation's goal (ConversationGoals.ReadViewAsync); omitted without one.

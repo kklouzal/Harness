@@ -83,6 +83,8 @@ function fixture() {
       lastFetch: { at: stamp(3), status: 'up_to_date', error: null, upstreamCommit: sha('a'), localCommit: sha('a'), nextAt: stamp(18) } } },
     pullRequests: {},
     modes: { [c1]: { mode: 'build', revision: 1 } },
+    /** Conversation -> its own number of subagents (absent: the agent's applies). */
+    subagentNumbers: {},
     checkpoints: { [c1]: [checkpoint(6, 'turn', runB, 'Coder: Wire the inspector panes', 30, 3, 40, 6),
       checkpoint(5, 'snapshot', runB, null, 28, 2, 31, 4), checkpoint(4, 'turn', runA, 'Coder: Add the coding rail', 20, 2, 18, 2),
       checkpoint(3, 'snapshot', runA, null, 18), checkpoint(2, 'snapshot', runA, null, 15), checkpoint(1, 'base', null, null, 1, 0, 0, 0)] },
@@ -373,6 +375,7 @@ const snapshot = (state, conversationId, agentId) => {
     content: 'Build the Coding mode UI.', createdAt: stamp(2) }], runs: transcript?.runs ?? [], reasoningMessages: [],
   toolExecutions: transcript?.toolExecutions ?? [], execJobs: state.execJobs?.[conversationId] ?? [],
   interactiveSessions: [], compactions: [], taskLedger: state.taskLedgers[conversationId] ?? null,
+  ...(typeof state.subagentNumbers[conversationId] === 'number' ? { subagentNumber: state.subagentNumbers[conversationId] } : {}),
   ...(state.goals[conversationId] ? { goal: state.goals[conversationId] } : {}), maintenanceFailures: [], ...(coding ? { coding } : {}),
   ...(state.subagents[conversationId] ? { subagents: { ...state.subagents[conversationId],
     teamMessagesVersion: teamMessagesVersion(state.teamMessages[conversationId] ?? []) } } : {}) }
@@ -572,6 +575,7 @@ async function route(state, request) {
       state.projectConversations[id].unshift(value)
       state.agentConversations[request.agentId].push(conversation(created, request.agentId, value.title, id))
       state.checkpoints[created] = [checkpoint(1, 'base', null, null, 40, 0, 0, 0)]
+      state.subagentNumbers[created] = request.subagentNumber
       if (state.unreadableCreation) return { status: 201, contentType: 'application/json', body: '{' }
       return json({ conversation: value, worktreeError: null }, 201)
     }
@@ -737,6 +741,12 @@ async function route(state, request) {
       state.counts[id] = { ahead: counts.ahead, behind: 0 }
       state.checkpoints[id].unshift(checkpoint(state.checkpoints[id][0].sequence + 1, 'sync', null, 'Synced with main', 46, 0, 0, 0))
       return json({ status: 'synced', ahead: counts.ahead, behind: 0 })
+    }
+    if (tail === 'subagent-number' && method === 'PUT') {
+      const { number } = body()
+      if (number === 32) return json({ error: 'The number was refused.' }, 400)
+      state.subagentNumbers[id] = number
+      return { status: 204 }
     }
     if (tail === 'coding/mode') {
       const request = body()
@@ -1016,21 +1026,54 @@ try {
       await group.getByRole('button', { name: 'New conversation' }).click()
       const dialog = page.getByRole('dialog', { name: 'New coding conversation' })
       await dialog.getByLabel('Title').fill('Fix the build')
-      assert.equal(await dialog.getByLabel('Agent').inputValue(), agentA)
+      assert.equal(await dialog.getByRole('combobox', { name: /^Agent/ }).inputValue(), agentA)
+      const subagents = dialog.getByLabel('Subagents at work at the same time')
+      assert.equal(await subagents.locator('option:checked').textContent(), 'Automatic (agent)')
+      await subagents.selectOption('2')
+      await shot('desktop-new-coding-conversation')
       await dialog.getByRole('button', { name: 'Create conversation' }).click()
       await dialog.waitFor({ state: 'detached' })
       assert.deepEqual(state.bodies.find(item => item.path === `/api/projects/${p3}/conversations`).body,
-        { title: 'Fix the build', agentId: agentA, forkFromCheckpointId: null })
+        { title: 'Fix the build', agentId: agentA, forkFromCheckpointId: null, subagentNumber: 2 })
       await page.locator('#messages-title', { hasText: 'Fix the build' }).waitFor()
       await emitState(created, agentA)
       await page.locator('.coding-bar').getByText('harness/fix-the-build-1000').waitFor()
       await rail.locator('.coding-row[aria-current="true"]', { hasText: 'Fix the build' }).waitFor()
     })
-    await check('a coding conversation header carries the MCP control beside Provider, Model and Thinking', async () => {
+    await check('a coding conversation header carries the MCP control beside Provider, Model, Thinking and Subagents', async () => {
       const control = page.locator('.conversation-mcp-button')
       await control.getByText('1 tool · ~900 tokens').waitFor()
-      // The control follows the selection controls (which share a wrapper), Thinking last among them.
-      assert.equal(await control.evaluate(element => [...element.previousElementSibling.querySelectorAll('label')].at(-1)?.getAttribute('for')), 'conversation-thinking')
+      // The control follows the selection controls (which share a wrapper), Subagents last among them.
+      assert.equal(await control.evaluate(element => [...element.previousElementSibling.querySelectorAll('label')].at(-1)?.getAttribute('for')), 'conversation-subagents')
+    })
+    await check('the header shows the number of subagents and where it comes from, and changes it', async () => {
+      const field = page.locator('#conversation-subagents')
+      const shown = value => page.waitForFunction(expected => document.querySelector('#conversation-subagents')?.selectedOptions[0]?.textContent === expected, value)
+      await shown('2')
+      // Beside the open inspector the fields are in the sheet behind one button.
+      await page.getByRole('button', { name: /^Conversation settings/ }).click()
+      const sheet = page.getByRole('dialog', { name: 'Conversation settings' })
+      assert.equal(await field.locator('option').first().textContent(), 'Automatic (agent)')
+      await field.selectOption({ label: 'None' })
+      await shown('None')
+      await page.waitForFunction(() => !document.querySelector('#conversation-subagents').disabled)
+      assert.equal(state.subagentNumbers[created], 0)
+      // A refused change leaves the number as it is and says why.
+      await field.selectOption({ label: '32' })
+      await sheet.getByRole('alert').filter({ hasText: 'The number was refused.' }).waitFor()
+      await shown('None')
+      await field.selectOption({ label: 'Automatic (agent)' })
+      await shown('Automatic (agent)')
+      assert.deepEqual(state.bodies.filter(item => item.path === `/api/conversations/${created}/subagent-number`).map(item => item.body),
+        [{ number: 0 }, { number: 32 }, { number: null }])
+      assert.equal(await page.getByText('The number was refused.').count(), 0)
+      // Changed elsewhere: it arrives with the live state.
+      state.subagentNumbers[created] = 5
+      await emitState(created, agentA)
+      await shown('5')
+      await shot('desktop-subagents-field')
+      await sheet.getByRole('button', { name: 'Done' }).click()
+      await sheet.waitFor({ state: 'detached' })
     })
     await check('a project is cloned from GitHub with a write-only token', async () => {
       await rail.getByRole('button', { name: /New project/ }).click()

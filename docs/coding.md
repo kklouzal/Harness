@@ -68,7 +68,7 @@ Coding conversations receive the base catalogue plus three tools (a subagent chi
 
 | Tool | Actions | Notes |
 |---|---|---|
-| `git_inspect` | `status`, `diff`, `history`, `show` | `diff` compares the working tree (including untracked files) with the merge base (`against: base`, default), the last commit (`head`) or a checkpoint; by path; bounded patch (`max_bytes` 1–128 KiB, default 32 KiB) with a stat summary. Works in Plan mode. |
+| `git_inspect` | `status`, `diff`, `history`, `show` | `diff` compares the working tree (including untracked files) with the merge base (`against: base`, default), the last commit (`head`) or a checkpoint; by path; bounded patch (`max_bytes` 1–128 KiB, default 32 KiB, or [`max_output_tokens`](execution.md#output-limits)) with a stat summary. Works in Plan mode. |
 | `git_checkpoint` | `save`, `restore` | `restore` with `paths` restores those paths from `checkpoint_id` (or the last commit); without paths it rolls back every changed file, crossing branch commits as above. |
 | `git_sync` | `start`, `continue`, `abort` | Rebase (default) or merge of the base branch (the default branch; an isolated subagent's parent branch) into the branch; refused with uncommitted changes (save a milestone first); conflict state survives between calls; `continue` refuses while conflict markers remain, and a rebase commit the resolution leaves empty (its changes already in the base branch) is dropped, which the result says. Where a rebase stops, the server deletes the worktree's `CHERRY_PICK_HEAD`, which git writes and could not delete itself (`packed-refs` is read-only under the sandbox). `start` with `source: <handle>` squash-merges an isolated subagent's branch ([below](#isolated-subagent-branches)). |
 
@@ -88,6 +88,8 @@ In a coding conversation the main agent is the **lead**: it keeps the whole pict
 | A long stretch of its own tool calls | After 25 calls since it last used `subagent` and since the last of its subagents stopped working: a `harness_lead_reminder` note on the latest tool result, then after 50 and 100 more calls, at most three in a turn and context window. Like a [pressure note](execution.md#owner-pods) it stays on that result in later requests and is no part of the stored result. |
 
 The role belongs to the conversation's own agent. A subagent, shared or isolated, works on its own task, ordinary chats have no lead, and a channel binding whose tool switches turn `subagent` off has none either, because the role would ask for a tool the agent does not have. Native providers (Codex, Claude Code) receive no status block, and a report that steers their running turn comes without the closing lines; they read the role, the reminder and, in a turn that reports start, those lines. The subagent limits in Settings → Runtime apply unchanged.
+
+These texts follow the user's [number of subagents](execution.md#the-number-of-subagents). With 1 to 32 the role, the rule and the reminder say how many may be at work at the same time instead of *all at once*. With None there is no lead: the block says that the agent does all the work itself, and there is no rule and no reminder; reports of subagents that were still at work end with the same words.
 
 ### The task ledger
 

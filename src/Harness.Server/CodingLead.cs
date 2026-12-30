@@ -10,7 +10,8 @@ using Npgsql;
 /// <item><see cref="ReportRule"/>, after the reports of its subagents: integrate, then start what comes next.</item>
 /// <item><see cref="CodingLeadReminder"/>, during a long stretch of its own tool calls with no subagent at work.</item>
 /// </list>
-/// A lead also keeps the parts of its task in the <see cref="TaskLedger"/>, unless that is switched off.
+/// A lead also keeps the parts of its task in the <see cref="TaskLedger"/>, unless that is switched off. The texts name the
+/// user's number of subagents (<see cref="SubagentNumber"/>) when there is one; with 0 nobody leads and none of them is said.
 /// Only the coding conversation itself leads: a subagent works on its own task, and ordinary chat has no lead. A channel
 /// binding that switches the subagent tool off has none either (<see cref="ReadAsync"/>).
 /// </summary>
@@ -18,16 +19,19 @@ internal static class CodingLead
 {
     // Fixed texts, so the prompt prefix stays cached. They name the cycle and the one exception (small work), not the tools'
     // options, which their definitions have.
-    internal static readonly string Role = Compose(ledger: false);
-    internal static readonly string RoleWithLedger = Compose(ledger: true);
-
-    private static string Compose(bool ledger)
+    internal static string Role(bool ledger, int number = SubagentNumber.Automatic)
     {
         string With(string text) => ledger ? text : "";
+        var give = number switch
+        {
+            SubagentNumber.Automatic => $"create a subagent for each, all independent parts at once{With(", naming its part")}. Parts that edit files at the same time get isolation worktree.",
+            1 => $"give them to one subagent at a time{With(", naming the part")}: the user wants at most one at work. When it has finished, give it the next part with send, or create another when nothing it learned helps.",
+            _ => $"give them to subagents{With(", naming the part")}, at most {number} at work at the same time: the user set this number. Start that many at once when as many parts are independent, and when one has finished, give it the next part with send, or create another when nothing it learned helps. Parts that edit files at the same time get isolation worktree."
+        };
         return $"""
             Your role here is the lead. You hold the whole picture and own the result; your subagents do the work. Except for a question or one small change, which you do yourself, work like this:
             1. Understand the goal, what exists, what remains and what depends on what. Give broad reading and searching to subagents too.
-            2. Split the work into parts that stand on their own (an investigation, a feature, a fix, tests, a review){With(", write them in the ledger with what each needs first and when it is done,")} and create a subagent for each, all independent parts at once{With(", naming its part")}. Parts that edit files at the same time get isolation worktree. A subagent knows only its prompt: give it the goal, its scope and files, what you already learned, the constraints, how to verify and what to report. Where parts touch, fix what they share (names, formats, files) in every prompt concerned.
+            2. Split the work into parts that stand on their own (an investigation, a feature, a fix, tests, a review){With(", write them in the ledger with what each needs first and when it is done,")} and {give} A subagent knows only its prompt: give it the goal, its scope and files, what you already learned, the constraints, how to verify and what to report. Where parts touch, fix what they share (names, formats, files) in every prompt concerned.
             3. Oversee: answer questions, redirect with send, tell a subagent when another one's work changes its own, and give a finished subagent the next step of its part. Do not redo their work; when nothing is left for you to do meanwhile, wait.
             4. Integrate: check each report against the code (git_inspect diff), merge isolated work (git_sync), fix what does not fit together and run the project's checks on the combined result.{With(" Only then is a part done: mark it in the ledger.")}
             5. Keep going: whenever a subagent reports, start the next part that is ready. Finish only when the whole task is done and checked, then tell the user the result. In Plan mode the plan is the whole task: use subagents, without isolation, to investigate for it.
@@ -35,9 +39,13 @@ internal static class CodingLead
             """;
     }
 
-    internal const string TurnRule =
-        "You are the lead: for more than a question or one small change, give the independent parts to subagents, all at once, " +
-        "then check and combine their work.";
+    internal static string TurnRule(int number = SubagentNumber.Automatic) =>
+        "You are the lead: for more than a question or one small change, give the " + number switch
+        {
+            SubagentNumber.Automatic => "independent parts to subagents, all at once,",
+            1 => "parts to a subagent, one at work at a time as the user wants,",
+            _ => $"independent parts to subagents, at most {number} at work at the same time as the user wants,"
+        } + " then check and combine their work.";
 
     internal const string StartLedgerRule = "With more than two parts, write them in the ledger first.";
 
@@ -45,11 +53,20 @@ internal static class CodingLead
         "As the lead: check the reported work against the code, merge what is ready, then start the next part or give a subagent " +
         "more to do. Finish only when the whole task is done and checked.";
 
+    /// <summary>For the reports of subagents that went on when the user asked for none.</summary>
+    private const string AloneReportRule =
+        "Check the reported work against the code and merge what is ready, then do the rest yourself: the user wants no subagents here. " +
+        "Finish only when the whole task is done and checked.";
+
     internal const string ReportLedgerRule = "Mark each part you checked and merged done in the ledger.";
 
-    internal static string Reminder(int calls) =>
-        $"When this result came, you had made {calls} tool calls with no subagent at work. You are the lead: give the independent " +
-        "parts that remain to subagents, with what you have learned in their prompts. If only one small piece is left, finish it yourself.";
+    internal static string Reminder(int calls, int number = SubagentNumber.Automatic) =>
+        $"When this result came, you had made {calls} tool calls with no subagent at work. You are the lead: give the " + number switch
+        {
+            SubagentNumber.Automatic => "independent parts that remain to subagents,",
+            1 => "parts that remain to a subagent, one at work at a time,",
+            _ => $"independent parts that remain to subagents, at most {number} at work at the same time,"
+        } + " with what you have learned in their prompts. If only one small piece is left, finish it yourself.";
 
     // The key of the note on a tool result (ToolCallNormalizer.WithNote).
     internal const string ReminderKey = "harness_lead_reminder";
@@ -57,7 +74,8 @@ internal static class CodingLead
     /// <summary>
     /// Whether the conversation has a lead: it codes in a worktree of its own, is nobody's subagent, and the run (or, without
     /// one, its latest: <see cref="ChannelToolSwitches.ReadSnapshotAsync"/>) has the subagent tool; and whether that lead has
-    /// the ledger tool (<see cref="TaskLedger"/>).
+    /// the ledger tool (<see cref="TaskLedger"/>). Whether it leads now is also the user's choice (<see cref="SubagentNumber"/>): the
+    /// ledger stays in use without subagents.
     /// </summary>
     internal static async Task<(bool Lead, bool Ledger)> ReadAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid owner,
         Guid conversation, Guid? runId, CancellationToken token)
@@ -87,8 +105,9 @@ internal static class CodingLead
         var roster = await SubagentStore.RosterAsync(connection, transaction, conversation, token);
         var stored = ledger ? await TaskLedgerStore.ReadAsync(connection, transaction, conversation, token) : null;
         string[] waiting = [.. roster.Where(member => member.AwaitsReply).Select(member => member.Handle)];
+        var number = await SubagentNumber.ReadAsync(connection, transaction, conversation, token);
         return (stored is null ? "" : stored.Ledger.Summary(roster) + "\n") + $"{RosterLine(roster) ?? "Team now: nobody is working."}\n" +
-            (waiting.Length == 0 ? "" : SubagentStore.WaitingLine(waiting) + "\n") + ReportRule + (stored is null ? "" : " " + ReportLedgerRule);
+            (waiting.Length == 0 ? "" : SubagentStore.WaitingLine(waiting) + "\n") + (number == 0 ? AloneReportRule : ReportRule) + (stored is null ? "" : " " + ReportLedgerRule);
     }
 
     /// <summary>
@@ -145,7 +164,10 @@ internal sealed class CodingLeadReminder(string connectionString, RunWorker.RunC
         _since = roster.Any(member => member.Working) ? sequence
             : _since + await SubagentStore.CallsBesideSubagentsAsync(ownerDb.Connection, ownerDb.Transaction, claim, _since, token);
         var calls = sequence - _since;
-        return calls < FirstAfter << sent ? null : CodingLead.Reminder(calls);
+        if (calls < FirstAfter << sent) return null;
+        // The number as it is now: the user may have changed it during the run.
+        var number = await SubagentNumber.ReadAsync(ownerDb.Connection, ownerDb.Transaction, claim.ConversationId, token);
+        return number == 0 ? null : CodingLead.Reminder(calls, number);
     }
 
     internal void Delivered(int sequence) => _since = sequence;

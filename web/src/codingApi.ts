@@ -461,7 +461,9 @@ export function decodeCodingConversationCreated(value: unknown, projectId: strin
   return { conversation: decodeCodingConversation(value.conversation, projectId), worktreeError: value.worktreeError }
 }
 
-export type CodingConversationDraft = { title: string; agentId: string; forkFromCheckpointId: string | null }
+export type CodingConversationDraft = { title: string; agentId: string; forkFromCheckpointId: string | null
+  /** Its own number of subagents (subagentNumber.ts). Null takes the agent's, or for a fork the number of the original. */
+  subagentNumber: number | null }
 
 /** POST /api/projects/{id}/conversations. A blank title takes the server's default. */
 export function codingConversationBody(draft: CodingConversationDraft) {
@@ -469,7 +471,7 @@ export function codingConversationBody(draft: CodingConversationDraft) {
   if (title.length > MAX_CODING_TITLE_LENGTH) throw new Error(`Titles are limited to ${MAX_CODING_TITLE_LENGTH} characters.`)
   if (!isId(draft.agentId)) throw new Error('Choose the agent for this conversation.')
   if (draft.forkFromCheckpointId !== null && !isId(draft.forkFromCheckpointId)) throw new Error('The fork checkpoint is invalid.')
-  return { title: title === '' ? null : title, agentId: draft.agentId, forkFromCheckpointId: draft.forkFromCheckpointId }
+  return { title: title === '' ? null : title, agentId: draft.agentId, forkFromCheckpointId: draft.forkFromCheckpointId, subagentNumber: draft.subagentNumber }
 }
 
 // Checkpoints, diagnostics and the live coding state ----------------------------------------

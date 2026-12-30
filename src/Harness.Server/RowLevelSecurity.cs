@@ -48,6 +48,7 @@ internal static class RowLevelSecurity
         ("coding_frames", "scope_id", "execution_scopes", "id"),
         ("node_frames", "scope_id", "execution_scopes", "id"),
         ("ssh_frames", "scope_id", "execution_scopes", "id"),
+        ("subagent_number_frames", "scope_id", "execution_scopes", "id"),
         ("project_diagnostic_frames", "scope_id", "execution_scopes", "id"),
         ("project_instruction_deliveries", "scope_id", "execution_scopes", "id"),
         ("project_instruction_frames", "scope_id", "execution_scopes", "id"),

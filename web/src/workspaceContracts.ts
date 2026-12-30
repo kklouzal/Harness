@@ -1,6 +1,7 @@
 import type { Agent, Conversation, ExecutionScopes } from './appTypes.ts'
 import { hasServerText, isRecord, isUuid } from './jsonValues.ts'
 import { isAgentBackgroundAfter, isAgentGender, isAgentStepLimit } from './agentView.ts'
+import { SUBAGENTS_AUTOMATIC, isSubagentNumber } from './subagentNumber.ts'
 
 // Workspace entity DTOs (FeatureEndpoints AgentResponse/ConversationResponse). Identifiers are server GUIDs; like the other
 // row decoders they are accepted as non-empty strings and always URL-encoded.
@@ -21,11 +22,13 @@ export function decodeAgent(value: unknown): Agent {
       || typeof value.systemPrompt !== 'string'
       || !(value.stepLimit === undefined || value.stepLimit === null || isAgentStepLimit(value.stepLimit))
       || !(value.backgroundAfterSeconds === undefined || value.backgroundAfterSeconds === null || isAgentBackgroundAfter(value.backgroundAfterSeconds))
+      || !(value.subagentNumber === undefined || isSubagentNumber(value.subagentNumber))
       || !(value.gender === undefined || value.gender === null || isAgentGender(value.gender)))
     throw new Error('Agent data is invalid.')
   return {
     id: value.id, ownerUserId: value.ownerUserId, name: value.name, systemPrompt: value.systemPrompt,
-    stepLimit: value.stepLimit ?? null, backgroundAfterSeconds: value.backgroundAfterSeconds ?? null, gender: value.gender ?? null,
+    stepLimit: value.stepLimit ?? null, backgroundAfterSeconds: value.backgroundAfterSeconds ?? null,
+    subagentNumber: value.subagentNumber ?? SUBAGENTS_AUTOMATIC, gender: value.gender ?? null,
   }
 }
 

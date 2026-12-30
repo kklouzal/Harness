@@ -59,11 +59,11 @@ public sealed partial class SubagentStoreTests
     [PostgreSqlFact]
     public Task ALedgerFollowsTheSubagentsOfItsParts() => WithWorktrees(async (f, rig) =>
     {
-        Assert.Equal($"{CodingLead.TurnRule} {CodingLead.StartLedgerRule}", await LeadStatus(f));
+        Assert.Equal($"{CodingLead.TurnRule()} {CodingLead.StartLedgerRule}", await LeadStatus(f));
         Assert.Null(await LedgerView(f));
         Assert.StartsWith("No ledger yet", await Ledger(f, "{}"));
         Assert.Equal("Ledger: 0 of 2 parts done. Ready to start: parser. Waiting for others: report.", await Ledger(f, TwoParts));
-        Assert.Equal($"{CodingLead.TurnRule}\nTask ledger, 0 of 2 parts done. Goal: Fix the importer.\n- parser [ready] Parser fix\n- report [waits for parser] Report",
+        Assert.Equal($"{CodingLead.TurnRule()}\nTask ledger, 0 of 2 parts done. Goal: Fix the importer.\n- parser [ready] Parser fix\n- report [waits for parser] Report",
             await LeadStatus(f));
 
         // The new subagent's title names its part; the receipt says so.
@@ -136,7 +136,7 @@ public sealed partial class SubagentStoreTests
         await rig.Age(parser.Conversation, 61);
         await f.Store.ReconcileAsync(f.Token);
         Assert.Equal("parked", await rig.Status(parser.Conversation));
-        Assert.Equal($"{CodingLead.TurnRule}\nTask ledger, 0 of 2 parts done. Goal: Fix the importer.\n- parser [ended, not merged: {parser.Handle}] Parser fix\n" +
+        Assert.Equal($"{CodingLead.TurnRule()}\nTask ledger, 0 of 2 parts done. Goal: Fix the importer.\n- parser [ended, not merged: {parser.Handle}] Parser fix\n" +
             "- report [waits for parser] Report", (await LeadStatus(f))!);
         Assert.Equal("completed", (await rig.Merge(parser.Handle!)).Status);
         Assert.Equal("ended", (await LedgerView(f))!.Parts[0].State);
@@ -194,7 +194,7 @@ public sealed partial class SubagentStoreTests
         var executor = new ChildExecutor(claim.ProviderType, async request =>
         {
             Assert.Contains(request.Tools!, tool => tool.Name == TaskLedgerTool.Name);
-            Assert.Contains(CodingLead.RoleWithLedger.ReplaceLineEndings("\n"), request.Messages[0].Content, StringComparison.Ordinal);
+            Assert.Contains(CodingLead.Role(ledger: true).ReplaceLineEndings("\n"), request.Messages[0].Content, StringComparison.Ordinal);
             if (inline)
             {
                 Assert.Contains(next, (await request.OrderedToolCallback!(new(calls[0], []), f.Token)).Content, StringComparison.Ordinal);
@@ -397,7 +397,7 @@ public sealed partial class SubagentStoreTests
             await using var connection = await f.Open();
             return CodingOverlay.Block((await CodingOverlay.LoadAsync(connection, null, f.Parent.ConversationId, f.Parent.Id, f.Token))!);
         }
-        Assert.Contains(CodingLead.RoleWithLedger.ReplaceLineEndings("\n"), await Prompt(), StringComparison.Ordinal);
+        Assert.Contains(CodingLead.Role(ledger: true).ReplaceLineEndings("\n"), await Prompt(), StringComparison.Ordinal);
         Assert.Empty(await Excluded(f.Parent.ConversationId));
         await Ledger(f, TwoParts);
 
@@ -411,7 +411,7 @@ public sealed partial class SubagentStoreTests
 
         // As a claim takes it: no ledger lines, no tool, and nothing follows a subagent.
         await f.Execute("UPDATE runs SET disabled_tools='{ledger}' WHERE id=@run");
-        Assert.Contains(CodingLead.Role.ReplaceLineEndings("\n"), await Prompt(), StringComparison.Ordinal);
+        Assert.Contains(CodingLead.Role(ledger: false).ReplaceLineEndings("\n"), await Prompt(), StringComparison.Ordinal);
         Assert.StartsWith("This conversation has no task ledger.", (await Assert.ThrowsAsync<InvalidOperationException>(() => Ledger(f, "{}"))).Message);
         await f.Create("Parser fix");
         Assert.Equal(1L, await f.Scalar("SELECT count(*) FROM task_ledger_revisions WHERE conversation_id=@conversation"));

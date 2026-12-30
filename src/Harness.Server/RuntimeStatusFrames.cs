@@ -20,7 +20,7 @@ using Npgsql;
 // and always innermost, so every other frame wraps it the same way on every rebuild.
 //
 // A tool result note (ToolResultNotes) is the one frame at a tool result, not at a run's input: its anchor is the tool execution.
-internal enum RuntimeFrameKind { Status, ProjectInstructions, Coding, ProjectDiagnostics, Nodes, SshHosts, ActiveMemory, ToolResultNote }
+internal enum RuntimeFrameKind { Status, ProjectInstructions, Coding, ProjectDiagnostics, Nodes, SshHosts, ActiveMemory, ToolResultNote, SubagentNumber }
 
 internal sealed record RuntimeStatusFrame(Guid AnchorMessageId, bool SystemRole, string Content,
     RuntimeFrameKind Kind = RuntimeFrameKind.Status, string? SourceSha256 = null, int Offset = 0, Guid? RunId = null);
@@ -54,7 +54,7 @@ internal static class RuntimeStatusFrames
     // Every frame table as one relation: scope_id, window_key (NULL for a memory note, which has no window), the seven Read
     // columns, created_at.
     // source_sha256 is each frame's state key: the instruction file state, a coding frame's mode,
-    // the project-diagnostics summary key, or a tool result note's kind.
+    // the project-diagnostics summary key, a tool result note's kind, or the user's number of subagents.
     internal const string FrameUnionSql = $"""
         SELECT f.scope_id,f.window_key,f.anchor_message_id,f.system_role,f.content,0 AS kind,
             NULL::text AS source_sha256,0 AS input_offset,f.run_id,f.created_at
@@ -80,6 +80,9 @@ internal static class RuntimeStatusFrames
         UNION ALL
         SELECT f.scope_id,f.window_key,f.tool_execution_id,false,f.content,7,f.kind,0,f.run_id,f.created_at
         FROM tool_result_notes f
+        UNION ALL
+        SELECT f.scope_id,f.window_key,f.anchor_message_id,false,f.content,8,f.state_key,0,f.run_id,f.created_at
+        FROM subagent_number_frames f {RenderableJoin}
         """;
 
     internal static RuntimeStatusFrame Read(NpgsqlDataReader reader, int offset) =>
@@ -94,6 +97,7 @@ internal static class RuntimeStatusFrames
                 5 => RuntimeFrameKind.SshHosts,
                 6 => RuntimeFrameKind.ActiveMemory,
                 7 => RuntimeFrameKind.ToolResultNote,
+                8 => RuntimeFrameKind.SubagentNumber,
                 _ => throw new InvalidOperationException("Runtime frame kind is unknown.")
             },
             reader.IsDBNull(offset + 4) ? null : reader.GetString(offset + 4), reader.GetInt32(offset + 5), reader.GetGuid(offset + 6));
@@ -166,7 +170,8 @@ internal static class RuntimeStatusFrames
             .GroupBy(frame => frame.AnchorMessageId)
             .ToDictionary(group => group.Key, group => group.ToArray());
         var byAnchor = frames.Where(frame => frame.Kind is RuntimeFrameKind.ProjectInstructions or RuntimeFrameKind.Coding
-                or RuntimeFrameKind.ProjectDiagnostics or RuntimeFrameKind.Nodes or RuntimeFrameKind.SshHosts)
+                or RuntimeFrameKind.ProjectDiagnostics or RuntimeFrameKind.Nodes or RuntimeFrameKind.SshHosts
+                or RuntimeFrameKind.SubagentNumber)
             .GroupBy(frame => frame.AnchorMessageId)
             .ToDictionary(group => group.Key, group => group.ToArray());
         if (byAnchor.Count == 0 && notes.Count == 0) return messages.ToList();

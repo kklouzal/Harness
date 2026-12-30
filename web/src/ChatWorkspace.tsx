@@ -219,6 +219,7 @@ import { STORAGE_RECOVERY_POLL_MS, useCodingConversation, useCodingExecution, us
 import type { ProjectSettingsTab } from './CodingBar.tsx'
 import type { CodingInspectorTab } from './CodingInspector.tsx'
 import { LazyView } from './ViewLoading.tsx'
+import { ConversationSubagentsField, useConversationSubagentNumber } from './SubagentNumberControls.tsx'
 import { SubagentList, SubagentReadOnlyNote, SubagentTranscript } from './SubagentViews.tsx'
 import { PendingWakeNotice } from './PendingWakeNotice.tsx'
 import type { SubagentLinks } from './SubagentLink.tsx'
@@ -636,9 +637,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   // The transcript's agent is the conversation's own: across an agent switch the old
   // transcript is still rendered once before the conversation state resets.
   const selectedChannelConversation = selectedConversation ? channelConversations.get(selectedConversation.id) ?? null : null
-  const conversationAgentName = selectedConversation
-    ? agents.find((agent) => agent.id === selectedConversation.agentId)?.name ?? null
-    : null
+  const conversationAgent = selectedConversation ? agents.find((agent) => agent.id === selectedConversation.agentId) ?? null : null
+  const conversationAgentName = conversationAgent?.name ?? null
   const selectedConversationModel = selectedConversation && conversationModelCatalog?.providerId === selectedConversation.providerId
     ? conversationModelCatalog.models.find((model) => model.id === selectedConversation.selectedModel) ?? null
     : null
@@ -935,6 +935,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     conversationId: shownSubagent?.conversationId ?? selectedConversation?.id ?? null, active, working: activeRun !== null,
     locked: conversationNodeLocked,
   })
+  const conversationSubagents = useConversationSubagentNumber(selectedConversation?.id ?? null)
   const mediaLimits = useMemo(() => composerMediaLimits(conversationModelCatalog?.providerId === selectedConversation?.providerId ? conversationModelCatalog : null),
     [conversationModelCatalog, selectedConversation?.providerId])
   const mediaLimitsRef = useRef<ComposerMediaLimits>(mediaLimits)
@@ -1387,6 +1388,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       setCompactions(nextCompactions)
       setMaintenanceFailures(snapshot.maintenanceFailures ?? [])
       setTaskLedger(snapshot.taskLedger)
+      conversationSubagents.observe({ conversationId, number: snapshot.subagentNumber ?? null })
       setGoal(snapshot.goal ?? null)
       setListedPendingSteering(snapshot.pendingSteering ?? null)
       setPendingSteering(null)
@@ -3901,6 +3903,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           else document.getElementById('workspace')?.focus()
         }} type="button">Reload models</button>}
     </p>}
+    {conversationSubagents.error && <p className="provider-switch-error" id="conversation-subagents-error" role="alert">{conversationSubagents.error}</p>}
     {switchingProvider && <p className="provider-switch-note" id="selection-pending" role="status">Changing conversation settings… Wait for the change to finish before sending.</p>}
     {selectedConversation && !switchingProvider && !conversationProviderError && conversationModelCatalogLoading && <p className="provider-switch-note" role="status">Loading model catalog…</p>}
     {selectedConversation && !conversationProviderError && conversationModelCatalog?.availability === 'available' && !selectedConversationModel && <p className="provider-switch-note" role="status">The saved model is not in the current provider catalog.</p>}
@@ -3958,16 +3961,16 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               && <TurnTimer key={timerRun.id} run={timerRun} serverClockOffset={serverClockOffset} />}
           </span>}
           titleId="messages-title"
-          disclosure={selectedConversation ? { name: 'Conversation controls', contents: 'the provider, model, thinking, node and MCP controls',
+          disclosure={selectedConversation ? { name: 'Conversation controls', contents: 'the provider, model, thinking, subagents, node and MCP controls',
             open: showHeaderControls, setOpen: setShowHeaderControls } : undefined}
           meta={selectedChannelConversation && <span className="channel-conversation-note">{channelConversationNote(selectedChannelConversation)}{' '}
             <button className="link-button" onClick={() => selectView('channel-bindings')} type="button">Channel Bindings</button></span>}
           actions={selectedConversation ? (<>
-            {/* Narrow screens: the four selection controls sit in a sheet behind this one button (styles.css); on wider
+            {/* Narrow screens: the selection controls sit in a sheet behind this one button (styles.css); on wider
                 screens the button is hidden and the wrapper below lays its controls out in the toolbar as before. */}
             <button aria-controls="conversation-settings" aria-expanded={conversationSettingsOpen} aria-haspopup="dialog"
               className="conversation-settings-toggle" onClick={() => setConversationSettingsOpen(true)} ref={conversationSettingsToggleRef}
-              title="Provider, model, thinking and node of this conversation" type="button">
+              title="Provider, model, thinking, subagents and node of this conversation" type="button">
               <Icon name="sliders" /><span className="visually-hidden">Conversation settings · </span><span>{selectedConversationModel ? providerModelLabel(selectedConversationModel) : selectedConversation.selectedModel}</span>
             </button>
             {conversationSettingsOpen && <div aria-hidden="true" className="conversation-settings-backdrop" onClick={closeConversationSettings} />}
@@ -4043,6 +4046,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                 {selectedReasoningEfforts?.map((effort) => <option key={effort} value={effort}>{effort}</option>)}
               </select>
             </label>
+            {conversationAgent && <ConversationSubagentsField agentNumber={conversationAgent.subagentNumber} state={conversationSubagents} />}
             <ConversationNodeField locked={conversationNodeLocked} state={conversationNode} />
             {conversationSettingsOpen && selectionFeedback}
             </div>

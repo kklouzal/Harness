@@ -178,9 +178,9 @@ test('conversation rows carry ahead/behind and their pull request', () => {
     { pullRequest: { number: 1, state: 'draft', url: 'https://github.com/a/b/pull/1' } }, { pullRequest: { number: 1, state: 'open', url: 'https://example.com/pull/1' } }])
     assert.throws(() => decodeCodingConversations([row(change)], id(1)), JSON.stringify(change))
   assert.throws(() => decodeCodingConversations([branch()], id(1)), 'a row without its branch details')
-  assert.deepEqual(codingConversationBody({ title: ' ', agentId: id(2), forkFromCheckpointId: null }),
-    { title: null, agentId: id(2), forkFromCheckpointId: null })
-  assert.throws(() => codingConversationBody({ title: '', agentId: '', forkFromCheckpointId: null }), /agent/)
+  assert.deepEqual(codingConversationBody({ title: ' ', agentId: id(2), forkFromCheckpointId: null, subagentNumber: 2 }),
+    { title: null, agentId: id(2), forkFromCheckpointId: null, subagentNumber: 2 })
+  assert.throws(() => codingConversationBody({ title: '', agentId: '', forkFromCheckpointId: null, subagentNumber: null }), /agent/)
 })
 
 test('conversation rows say whether a turn is working and whether a question waits', () => {

@@ -93,7 +93,7 @@ const applePlatform = typeof navigator !== 'undefined' && isApplePlatform(naviga
 const viewPurposes: Record<WorkspaceViewId, string> = {
   chat: 'Talk with your agents, or work with one on a coding project.',
   cron: 'Prompts an agent runs on a schedule.',
-  agents: 'Each agent’s name, system prompt, step limit and active memory.',
+  agents: 'Each agent’s name, system prompt, step limit, number of subagents and active memory.',
   devices: 'Connect computers, SSH hosts and voice satellites.',
   'memory-wiki': 'The pages an agent has remembered, with their upkeep.',
   'skill-library': 'Procedures learned from past work or written by you, shared by all your agents.',
@@ -193,7 +193,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <p>The title shows when work is running, waiting to start, paused for a provider or compacting. <strong>Paused until</strong> shows an agent’s timer and reason. Choose <strong>Cancel</strong> to prevent that timer from resuming the conversation.</p>
             <h4>Manage context and display options</h4>
             <p>The line at the message box shows how much of the model’s context the conversation uses. Harness summarizes older history as context fills. A divider stays in the chat where that happened; open it to read the summary the agent works with. <strong>Compact</strong> summarizes it now. <strong>Clear context</strong> starts with empty model context, ends the task ledger and keeps your messages on screen. On a phone, both actions are under <strong>Context</strong> beside Send.</p>
-            <p>To give the conversation more room, choose the arrow at the top right of the conversation: it puts the provider, model, thinking, node and MCP controls away and brings them back. <strong>Stop</strong> stays, and so does <strong>MCP</strong> while a server needs your attention. After a reply, <strong>Usage</strong> at the end of the line at the message box does the same for token counts and speeds; on a phone they are away until you ask for them. This browser remembers both choices.</p>
+            <p>To give the conversation more room, choose the arrow at the top right of the conversation: it puts the provider, model, thinking, subagents, node and MCP controls away and brings them back. <strong>Stop</strong> stays, and so does <strong>MCP</strong> while a server needs your attention. After a reply, <strong>Usage</strong> at the end of the line at the message box does the same for token counts and speeds; on a phone they are away until you ask for them. This browser remembers both choices.</p>
             <p>Open the gear beside <strong>Skills</strong> to change what you see.</p>
             <ul>
               <li><strong>Expand Tools</strong> opens tool groups, which start collapsed.</li>
@@ -261,13 +261,14 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <p>Each member’s row shows its state and token use. Open it to read the transcript, then choose <strong>Back to Main</strong> to return. Only the main conversation takes your messages. <strong>Team messages</strong> shows what members sent each other.</p>
             <p>Choose <strong>Subagents</strong> above the rows to close the list and give the messages its room. One line stays: it says how many members work, wait and are done, and keeps a button for a member that failed. This browser remembers your choice.</p>
             <p><strong>Stop subagent</strong> stops that member’s current run. The main agent learns that you stopped it and may resume it later. An ended row shows who stopped it or which time or token limit it reached.</p>
+            <p><strong>You decide how many work at the same time.</strong> Set the number of subagents for an agent in <strong>Agents</strong>, or for one conversation in its <strong>Subagents</strong> field at the top. <strong>Automatic</strong> lets the agent decide. With <strong>None</strong> it does all the work itself. A number from 1 to 32 is the most that may be at work at once, counting subagents of subagents. You can change it while the agent works: subagents already at work go on, and the agent reads the new number with your next message.</p>
             <p>The <strong>turn budget</strong> covers the whole team. Once it runs out, all members stop and no others start. As many subagents work at once as the provider serves; the others wait for a place. Administrators set limits in Settings → Runtime → Subagents. Ended members retire after the configured inactivity period (one hour by default). Each row shows when, and Harness keeps the transcript.</p>
           </section>
 
           <section className={workspaceClasses.surface} id="help-agents">
             <WorkspaceSurfaceHeader title="Agents and memory" description="An agent is a name, a system prompt and its own memory and workspace." />
             <h4>Configure an agent</h4>
-            <p>In <strong>Agents</strong>, edit the name, system prompt, step limit and when long commands move to the background. Voice channels use the gender setting to distinguish speech about the agent from speech addressed to it. Choose <strong>New chat</strong> to start a conversation with this agent.</p>
+            <p>In <strong>Agents</strong>, edit the name, system prompt, step limit, number of subagents and when long commands move to the background. Voice channels use the gender setting to distinguish speech about the agent from speech addressed to it. Choose <strong>New chat</strong> to start a conversation with this agent.</p>
             <p><strong>Instruction files</strong> previews the workspace instructions for each run. Harness reads <code>AGENTS.md</code>, falling back to <code>CLAUDE.md</code>. Subagents use <code>SUBAGENTS.md</code> when present. Coding conversations use the project’s files.</p>
             <p>Deleting an agent removes its conversations, history, memory, cron jobs and channel bindings. Your skills stay in the Skill Library.</p>
             <h4>Let the agent check on something</h4>

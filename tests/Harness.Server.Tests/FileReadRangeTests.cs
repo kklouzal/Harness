@@ -148,10 +148,23 @@ public sealed class FileReadRangeTests : IDisposable
     [InlineData("""{"path":"a","tail_lines":"2"}""", "tail_lines")]
     [InlineData("""{"path":"a","max_bytes":15}""", "max_bytes")]
     [InlineData("""{"path":"a","max_bytes":131073}""", "max_bytes")]
+    [InlineData("""{"path":"a","max_output_tokens":3}""", "file_read argument 'max_output_tokens' must be a whole number from 4 to 32768, about 4 bytes each.")]
+    [InlineData("""{"path":"a","max_output_tokens":32769}""", "from 4 to 32768")]
     public void BoundsThatCannotApplyAreRejectedByName(string json, string expected)
     {
         Assert.False(FileTools.TryParseReadArguments(json, out _, out var error));
         Assert.Contains(expected, error, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("""{"path":"a"}""", 131_072)]
+    [InlineData("""{"path":"a","max_output_tokens":10}""", 40)]
+    [InlineData("""{"path":"a","max_output_tokens":10,"max_bytes":30}""", 30)]
+    [InlineData("""{"path":"a","max_bytes":50,"max_output_tokens":10}""", 40)]
+    public void ALimitInTokensIsALimitInBytes(string json, int expected)
+    {
+        Assert.True(FileTools.TryParseReadArguments(json, out var arguments, out var error), error);
+        Assert.Equal(expected, arguments!.MaxBytes);
     }
 
     // A link has the same reason whatever it points to.

@@ -292,6 +292,7 @@ public sealed class EndpointClassificationTests
         "PUT /api/conversations/{conversationId}/queue/{entryId}",
         "PUT /api/conversations/{conversationId}/provider-selection",
         "PUT /api/conversations/{conversationId}/provider/{providerId}",
+        "PUT /api/conversations/{conversationId}/subagent-number",
         "PUT /api/conversations/{id}/mcp",
         "PUT /api/cron-jobs/{jobId}",
         "PUT /api/devices/{id}/approved-folders",

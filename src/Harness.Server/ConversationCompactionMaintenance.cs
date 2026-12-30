@@ -676,6 +676,7 @@ internal sealed class ConversationCompactionMaintenance(
         var multiUserChannel = await MultiUserChannel.LoadAsync(connection, snapshot, ownerUserId, conversationId,
             triggerRunId, cancellationToken);
         var voiceBinding = await VoiceChannel.LoadAsync(connection, snapshot, ownerUserId, conversationId, false, cancellationToken);
+        var subagents = await SubagentNumber.LoadAsync(connection, snapshot, ownerUserId, conversationId, triggerRunId, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection, snapshot);
         command.Parameters.Add("run_id", NpgsqlDbType.Uuid).Value = (object?)triggerRunId ?? DBNull.Value;
         command.Parameters.AddWithValue("scope_run", NpgsqlTypes.NpgsqlDbType.Uuid, (object?)triggerRunId ?? DBNull.Value);
@@ -691,7 +692,7 @@ internal sealed class ConversationCompactionMaintenance(
         var agentId = reader.GetGuid(15);
         var evidenceEpoch = reader.GetInt64(16);
         var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(0), isSubagent, codingOverlay, mcpInstructions,
-            multiUserChannel, delegates, voiceBinding && !isSubagent);
+            multiUserChannel, delegates, voiceBinding && !isSubagent, subagents?.InPrompt ?? SubagentNumber.Automatic);
         var active = ActiveConversationCompaction.Read(reader, 1);
         var compactedAt = reader.IsDBNull(11) ? (DateTime?)null : reader.GetDateTime(11);
 

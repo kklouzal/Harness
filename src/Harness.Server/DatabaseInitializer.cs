@@ -3903,6 +3903,9 @@ internal sealed class DatabaseInitializer(
         // Its second part finds the passes that summarized tool results, for their place in the transcript.
         await using (var transcriptEvents = new NpgsqlCommand(DeliveredMessages.SchemaSql + ConversationCompactionResponse.SchemaSql, connection, transaction))
             await transcriptEvents.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 64: the user's number of subagents, of an agent and of a conversation (SubagentNumber.SchemaSql).
+        await using (var subagentNumber = new NpgsqlCommand(SubagentNumber.SchemaSql, connection, transaction))
+            await subagentNumber.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);
