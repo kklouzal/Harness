@@ -173,6 +173,9 @@ internal sealed class PromptTokenBounds(TimeProvider? timeProvider = null)
         return bytes;
     }
 
+    /// <summary>The most bytes a chat template can turn a new user message of this text into.</summary>
+    internal static long RenderedMessageBytes(string text) => MessageMargin + RenderedBytes(text);
+
     private static long ArgumentCount(string arguments)
     {
         try
@@ -200,4 +203,6 @@ internal sealed class RunPromptBounds(PromptTokenBounds bounds, PromptTokenBound
         && underPressure?.Invoke(most, contextMaximum, reservedTokens) != true;
 
     internal int? Estimate(IReadOnlyList<HarnessMessage> messages) => (int?)bounds.Estimate(identity, tools(), messages);
+
+    internal long? UpperBound(IReadOnlyList<HarnessMessage> messages) => bounds.UpperBound(identity, tools(), messages);
 }

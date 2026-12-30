@@ -27,7 +27,7 @@ export type TeamMessagePage = { items: TeamMessage[]; hasMore: boolean }
 
 /** The server's bounds: a page's items and a body's characters. */
 const TEAM_MESSAGE_PAGE_SIZE = 100
-const MAX_TEAM_MESSAGE_CHARACTERS = 16_000
+const MAX_TEAM_MESSAGE_CHARACTERS = 60_000
 /** The most messages the view keeps after loading older pages (ten pages). */
 export const MAX_KEPT_TEAM_MESSAGES = 1_000
 export const MAIN_SENDER = 'main'

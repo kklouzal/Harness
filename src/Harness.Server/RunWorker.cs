@@ -1041,7 +1041,7 @@ internal sealed class RunWorker(
         }
         catch (Exception exception) when (PreTurnOutage(pauses, provider, exception, cancellationToken) is { } outage)
         {
-            throw await PauseRunAsync(pauses!, connectionString, claim, provider, outage, resume ?? new(), logger, cancellationToken);
+            throw await PauseRunAsync(pauses!, connectionString, claim, provider, outage, resume ?? new() { InputOpen = true }, logger, cancellationToken);
         }
         if (provider.Type == ProviderTypes.Codex
             && claim.ProviderReasoningEffort is { } effort
@@ -1053,14 +1053,19 @@ internal sealed class RunWorker(
             ? ProviderReasoningReplayPolicy.Unknown : modelSupport.ReplayPolicy;
         // Passive restart notices must reach native as well as deferred providers
         // on the next natural turn, before context loading.
-        // A resumed run repeats its interrupted call, which is not a new turn.
-        if (conversationWakeStore is not null && resume is null)
+        // A resumed run repeats its interrupted call, which is not a new turn, unless it paused before its first call.
+        // The long events it was queued for (LongWakes) join its input too: at once by an estimate when its provider keeps its
+        // own context, otherwise below, once its prompt can be counted.
+        IReadOnlyList<WithheldWake> longEvents = [];
+        if (conversationWakeStore is not null && resume is null or { InputOpen: true })
         {
-            var notice = await conversationWakeStore.TryDeliverAtProviderBoundaryAsync(claim,
-                (timeProvider ?? TimeProvider.System).GetUtcNow().UtcDateTime,
-                cancellationToken, passiveOnly: true);
-            if (notice is not null)
+            var now = (timeProvider ?? TimeProvider.System).GetUtcNow().UtcDateTime;
+            var notice = usesInlineTools
+                ? await conversationWakeStore.DeliverByEstimateAsync(claim, now, cancellationToken)
+                : await conversationWakeStore.TryDeliverAtProviderBoundaryAsync(claim, now, cancellationToken, passiveOnly: true, room: WakeRoom.None);
+            if (notice is { Count: > 0 })
                 deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
+            if (!usesInlineTools) longEvents = notice?.Withheld ?? [];
         }
         // Load the main-model context after maintenance. A resumed run already did
         // its start-of-run maintenance; boundary maintenance still applies.
@@ -1121,6 +1126,52 @@ internal sealed class RunWorker(
             connectionString, claim, loaded, workspace, codingSession, nodeSession, modelSupport,
             ssh is not null && toolCatalog.Tools.Any(tool => tool.Name == SshTool.Name) ? ssh : null, token);
         context = await DeliverFramesAsync(context, cancellationToken);
+        LongEventAdmission? longEventAdmission = null;
+        LongEventAdmission EventAdmission() => longEventAdmission ??= new(provider,
+            providerPromptMetrics ?? throw new UnsupportedProviderCapabilityException(provider.Type, nameof(IProviderPromptMetricsCapability)),
+            runtimeSettingsAccessor ?? throw new InvalidOperationException("Runtime settings are unavailable."),
+            claim.ProviderReasoningEffort, PrepareReasoningAsync);
+        if (longEvents.Count > 0)
+        {
+            try { context = await DeliverLongEventsAsync(); }
+            catch (Exception exception) when (PreTurnOutage(pauses, provider, exception, cancellationToken) is { } outage)
+            {
+                throw await PauseRunAsync(pauses!, connectionString, claim, provider, outage, resume ?? new() { InputOpen = true }, logger, cancellationToken);
+            }
+        }
+        // As many as the counted prompt has room for, whole and in order. When not even the oldest fits, the history is
+        // compacted once; when it still does not fit, its next part goes instead (docs/execution.md, Reports).
+        async Task<RunContext> DeliverLongEventsAsync()
+        {
+            var admission = EventAdmission();
+            var current = context;
+            for (var compacted = false; ; compacted = true)
+            {
+                var count = await admission.CountAsync(current.Messages, longEvents, cancellationToken);
+                if (count.Fitting.Count > 0 && await TakeAsync(WakeRoom.None with { Counted = count.Fitting })) return await ReloadAsync();
+                if (!compacted && count.Compact && conversationCompactionMaintenance is not null
+                    && (await conversationCompactionMaintenance.MaintainAtBoundaryAsync(claim.OwnerUserId, claim.ConversationId, claim.Id,
+                        provider, count.WithOldest, cancellationToken, current.OmitCompactedPayloads, count.RoomNeeded)).Status == "compacted")
+                {
+                    compactedAtStart = true;
+                    current = await ReloadAsync();
+                    continue;
+                }
+                return await admission.PartCharactersAsync(current.Messages, longEvents[0], count, cancellationToken) is > 0 and var characters
+                    && await TakeAsync(WakeRoom.None with { PartOf = longEvents[0].Id, PartCharacters = characters }) ? await ReloadAsync() : current;
+            }
+
+            async Task<bool> TakeAsync(WakeRoom room)
+            {
+                if (await conversationWakeStore!.TryDeliverAtProviderBoundaryAsync(claim, (timeProvider ?? TimeProvider.System).GetUtcNow().UtcDateTime,
+                        cancellationToken, passiveOnly: true, room: room) is not { Count: > 0 }) return false;
+                deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
+                return true;
+            }
+
+            async Task<RunContext> ReloadAsync() => await DeliverFramesAsync(await LoadContextAsync(connectionString, claim, cancellationToken,
+                omitCompactedPayloads: claim.OmitCompactedPayloads || compactedAtStart, replayPolicy: replayPolicy), cancellationToken);
+        }
         contextTools.Context = context;
         SkillContextSession? skillSession = null;
         if (skillStore is not null && (providerCapabilities & ProviderCapabilities.InlineToolExecution) == 0)
@@ -1287,6 +1338,9 @@ internal sealed class RunWorker(
         var leadReminder = context.Lead ? new CodingLeadReminder(connectionString, claim, toolSequence) : null;
         // The latest tool result of a completed group whose next request has not been sent: the one that can still get a note.
         Guid? noteReceipt = null;
+        // Long events due at a boundary: the bound on the prompt's tokens decides, and what it refuses is counted.
+        long KnownFreeTokens() => contextTools.Measurement is { UsageUnit: "tokens" } last && bounds.UpperBound(messages) is { } most
+            ? LongEventAdmission.Limit(last.MaximumUsage, last.ReservedResponseTokens ?? 0) - most : 0;
 
         // At most one note, decided once per group for the request that first carries it. It then stays in messages, recorded
         // (ToolResultNotes), so a retry and every later request repeat the same bytes. counted: the reply's allowance of a prompt
@@ -1981,13 +2035,19 @@ internal sealed class RunWorker(
             if (conversationWakeStore is not null
                 && (providerCapabilities & ProviderCapabilities.RunSteering) == 0)
             {
+                var now = (timeProvider ?? TimeProvider.System).GetUtcNow().UtcDateTime;
                 var boundary = await conversationWakeStore.TryDeliverAtProviderBoundaryAsync(
-                    claim,
-                    (timeProvider ?? TimeProvider.System).GetUtcNow().UtcDateTime,
-                    cancellationToken);
-                if (boundary is not null)
+                    claim, now, cancellationToken, room: new(KnownFreeTokens, PromptTokenBounds.RenderedMessageBytes));
+                AddDelivered(boundary);
+                if (boundary is { Withheld: { Count: > 0 } withheld }
+                    && await OrPauseAsync(EventAdmission().FittingAsync(messages, withheld, bounds.Estimate(messages), cancellationToken)) is { Count: > 0 } fitting)
+                    AddDelivered(await conversationWakeStore.TryDeliverAtProviderBoundaryAsync(
+                        claim, now, cancellationToken, room: WakeRoom.None with { Counted = fitting }));
+
+                void AddDelivered(ConversationWakeBoundaryDelivery? delivered)
                 {
-                    messages.Add(HarnessMessage.User(boundary.Content));
+                    if (delivered is not { Count: > 0 }) return;
+                    messages.Add(HarnessMessage.User(delivered.Content));
                     preparedMaxCompletionTokens = null;
                     deltaBroadcaster?.NotifyDurableStateChanged(
                         claim.OwnerUserId, claim.ConversationId);
@@ -5563,7 +5623,7 @@ internal sealed class RunWorker(
         }
     }
 
-    private static async Task<int> ReadContextMaximumAsync(IProviderPromptMetricsCapability metrics, ProviderConfig provider,
+    internal static async Task<int> ReadContextMaximumAsync(IProviderPromptMetricsCapability metrics, ProviderConfig provider,
         CancellationToken cancellationToken) =>
         ProviderResultContract.Validate(await metrics.GetOrchestrationMetadataAsync(provider, cancellationToken)).Capability.ContextMaximum
             ?? throw new ProviderContextUnavailableException("Provider context metadata was unavailable.");

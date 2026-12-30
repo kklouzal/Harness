@@ -101,7 +101,8 @@ internal sealed class ConversationTurnAdmissionService(
         pendingRewinds ?? NoPendingConversationRewindSource.Instance;
     private const string ActiveSql = "SELECT EXISTS (SELECT 1 FROM runs WHERE conversation_id = @conversation_id AND status IN ('queued', 'running'))";
     private const string CompactionSql = "SELECT EXISTS (SELECT 1 FROM conversation_compactions WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id AND status = 'pending')";
-    private static readonly string DueWakeSql = $"SELECT EXISTS (SELECT 1 FROM conversation_wakes wake WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id AND delivered_at IS NULL AND wake_at <= clock_timestamp() AND {ConversationWakeStore.AutonomousWakeSql})";
+    // The rest of a long delivery (reports an earlier turn had no room for, the next part of one) lets the user go first.
+    private static readonly string DueWakeSql = $"SELECT EXISTS (SELECT 1 FROM conversation_wakes wake WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id AND delivered_at IS NULL AND wake_at <= clock_timestamp() AND offered_run_id IS NULL AND part_ends IS NULL AND {ConversationWakeStore.AutonomousWakeSql})";
 
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(

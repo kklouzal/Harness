@@ -119,8 +119,8 @@ public sealed partial class SubagentStoreTests
                 Assert.False(thread.RootElement.TryGetProperty("more_in_thread", out _));
             }
             // A thread one read cannot hold says how much of it is missing.
-            for (var reply = 0; reply < SubagentStore.MaximumBoardCharacters / SubagentSchema.MaximumMessageCharacters; reply++)
-                await Board(f, f.Parent, new string('x', SubagentSchema.MaximumMessageCharacters), replyTo: 1);
+            for (var reply = 0; reply < SubagentStore.MaximumBoardCharacters / SubagentSchema.MaximumPostCharacters; reply++)
+                await Board(f, f.Parent, new string('x', SubagentSchema.MaximumPostCharacters), replyTo: 1);
             using (var thread = JsonDocument.Parse(await Board(f, f.Parent, replyTo: 1)))
                 Assert.Equal((5, 1), (thread.RootElement.GetProperty("posts").GetArrayLength(), thread.RootElement.GetProperty("more_in_thread").GetInt32()));
         });

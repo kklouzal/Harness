@@ -40,7 +40,7 @@ internal static partial class SubagentTools
     private const string SystemPromptEnd = """
 
         file_edit returns the diff; reread only text you have not seen.
-        End each activation with a self-contained report for your parent (at most 8000 characters): the result first; what you did and verified, with evidence and tests actually run; changed files and branch; what is uncertain or not done; decisions it must make. Never claim unperformed work. You may be continued later.
+        End each activation with a complete, focused and self-contained report for your parent, which gets all of it: the result first; what you did and verified, with evidence and tests actually run; changed files and branch; what is uncertain or not done; decisions it must make. Never claim unperformed work. You may be continued later.
         """;
 
     internal const string SystemPrompt = SystemPromptStart + " Do not delegate further." + SystemPromptEnd;
@@ -158,6 +158,10 @@ internal static partial class SubagentTools
 
     internal static bool IsHandle(string value) => HandlePattern().IsMatch(value);
 
+    // One part of a member's report (status only): the handle, then #n. A part's own heading names it, so the tool need not.
+    [GeneratedRegex("^[a-z][a-z0-9-]{0,22}[0-9]#[1-9][0-9]{0,4}\\z")]
+    private static partial Regex ReportPartPattern();
+
     internal static bool TryParseArguments(string name, string json, out Arguments? arguments, out string? error)
     {
         arguments = null;
@@ -242,7 +246,7 @@ internal static partial class SubagentTools
             case Status:
             case Cancel:
             case Retire:
-                if (!TryAddresses(root, "handles", action != Status, false, out var handles, out error)) return false;
+                if (!TryAddresses(root, "handles", action != Status, false, out var handles, out error, parts: action == Status)) return false;
                 var discard = false;
                 if (root.TryGetProperty("discard_unmerged", out var discardValue) && discardValue.ValueKind != JsonValueKind.Null)
                 {
@@ -283,7 +287,7 @@ internal static partial class SubagentTools
                 return true;
             case Board:
                 // With a message it posts (replying to reply_to); without one it reads (new posts, or the reply_to thread).
-                if (!TryText(root, "message", SubagentSchema.MaximumMessageCharacters, false, out var post, out error)
+                if (!TryText(root, "message", SubagentSchema.MaximumPostCharacters, false, out var post, out error)
                     || !TryWake(root, out var replyWake, out error))
                     return false;
                 // The post replied to or read: to "#n" (as team advertises; handles for the subagent tool), or reply_to (a common
@@ -374,7 +378,7 @@ internal static partial class SubagentTools
 
     // Handles (and for team send also parent or children), separated by commas or spaces, lowercased, each once.
     private static bool TryAddresses(JsonElement root, string property, bool required, bool groups,
-        out IReadOnlyList<string>? addresses, out string? error)
+        out IReadOnlyList<string>? addresses, out string? error, bool parts = false)
     {
         addresses = null;
         error = null;
@@ -401,7 +405,7 @@ internal static partial class SubagentTools
         }
         foreach (var item in items)
         {
-            if (IsHandle(item) || (groups && item is ParentAddress or ChildrenAddress)) continue;
+            if (IsHandle(item) || (groups && item is ParentAddress or ChildrenAddress) || (parts && ReportPartPattern().IsMatch(item))) continue;
             // An agent that knows a subagent only by its title learns where its handle is (to is team's, handles subagent's).
             // A team wait names no sibling or parent (SubagentStore.WaitAsync): their messages end one that names nobody.
             error = $"\"{TextBounds.Truncate(item, 40)}\" is not a handle" + (groups ? ", parent or children" : "") +

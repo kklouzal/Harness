@@ -111,11 +111,11 @@ test('team message pages decode their bounded, oldest-first contract', () => {
     teamMessage(2, { kind: 'post', number: 1, sender: 'parser-audit-1', recipients: [] }),
     teamMessage(3, { kind: 'post', number: 2, sender: 'tests-2', senderRetired: true, recipients: ['parser-audit-1'], replyTo: 1 }),
     teamMessage(4, { kind: 'post', number: 3, sender: 'main', recipients: [], replyTo: 2 }),
-    teamMessage(5, { sender: 'tests-2', recipients: ['main', 'parser-audit-1'], body: 'x'.repeat(16_000) })]
+    teamMessage(5, { sender: 'tests-2', recipients: ['main', 'parser-audit-1'], body: 'x'.repeat(60_000) })]
   assert.deepEqual(decodeTeamMessagePage({ items, hasMore: true }), { items, hasMore: true })
   assert.deepEqual(decodeTeamMessagePage({ items: [], hasMore: false }), { items: [], hasMore: false })
-  // 16,000 characters is the bound in code points: astral ones count once.
-  decodeTeamMessagePage({ items: [teamMessage(1, { body: '\u{1F50E}'.repeat(16_000) })], hasMore: false })
+  // 60,000 characters, what an agent may send whole, is the bound in code points: astral ones count once.
+  decodeTeamMessagePage({ items: [teamMessage(1, { body: '\u{1F50E}'.repeat(60_000) })], hasMore: false })
   const rejects = (value: unknown, reason: string) => assert.throws(() => decodeTeamMessagePage(value), /invalid/, reason)
   const page = (...overrides: Partial<TeamMessage>[]) => ({ items: overrides.map((item, index) => teamMessage(index + 1, item)), hasMore: false })
   rejects(null, 'not an object')
@@ -140,7 +140,7 @@ test('team message pages decode their bounded, oldest-first contract', () => {
   rejects(page({ recipients: ['parser-audit'] }), 'recipient not a handle')
   rejects(page({ senderRetired: true }), 'main never retires')
   rejects(page({ body: '' }), 'empty body')
-  rejects(page({ body: 'x'.repeat(16_001) }), 'body above its bound')
+  rejects(page({ body: 'x'.repeat(60_001) }), 'body above its bound')
   rejects(page({ kind: 'note' as TeamMessage['kind'] }), 'unknown kind')
   rejects(page({ id: 'message-1' }), 'id not a UUID')
   rejects(page({ createdAt: 'yesterday' }), 'invalid timestamp')
