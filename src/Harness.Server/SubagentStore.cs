@@ -703,7 +703,8 @@ internal sealed class SubagentStore(
             await reader.ReadAsync(token);
             teamTokens = TokenPair(reader.GetInt64(0), reader.GetInt64(1));
         }
-        var content = JsonSerializer.Serialize(new { members = listed.Concat(shownParts).Concat(missing), team_tokens = teamTokens });
+        // A report's part is shown as it was written, not with every quote and accent escaped.
+        var content = ModelInputJson.Serialize(new { members = listed.Concat(shownParts).Concat(missing), team_tokens = teamTokens });
         await CompleteToolAsync(connection, transaction, parent, toolId, content, token);
         await transaction.CommitAsync(token);
         return content;
