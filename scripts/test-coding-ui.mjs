@@ -3293,9 +3293,9 @@ try {
     await check('a double press does not stop the queued message that follows; a later press does, from the page too', async () => {
       await wait()
       const second = await running(641)
+      await wait()
       await press()
       const third = await running(642)
-      await wait()
       await page.keyboard.press('Escape')
       await page.keyboard.press('Escape')
       await page.waitForTimeout(200)
@@ -3310,8 +3310,6 @@ try {
       await press()
       assert.equal(stopped().length, 4, 'nothing runs: Escape does nothing')
     })
-    await check('Escape stops the response also after a click on a checkbox, which keeps the focus', async () => {
-      const run = await running(644)
     await check('nor does a double press whose second half a busy page reads late, or one for a response that took long to end', async () => {
       await wait()
       const slow = await running(645)
@@ -3346,9 +3344,11 @@ try {
       await stop.waitFor({ state: 'detached' })
       await wait()
     })
+    await check('Escape stops the response also after a click on a checkbox, which keeps the focus', async () => {
+      const run = await running(644)
+      await wait()
       for (let click = 0; click < 2; click++) await rail.getByRole('checkbox', { name: 'Show finished' }).click()
       assert.equal(await page.evaluate(() => document.activeElement?.type), 'checkbox')
-      await wait()
       await press()
       assert.equal(stopped().at(-1), run)
       await stop.waitFor({ state: 'detached' })
