@@ -932,7 +932,8 @@ async function open({ viewport = { width: 1440, height: 900 }, navigation = null
     return handle.fulfill({ status: 404, json: { error: 'Outside the fixture' } }).catch(() => {})
   })
   await installSessionRoutes(page, { auth, bootstrap: () => clientBootstrap({ languagePacks: [{ id: 'python', language: 'Python' }] }) })
-  await page.goto(origin + '/' + search + '#/chat')
+  // The first load compiles the whole app; on a busy machine that alone can take longer than any check may.
+  await page.goto(origin + '/' + search + '#/chat', { timeout: 60_000 })
   // The conversation's own stream (/api/conversations/{id}/events), not a terminal's under it.
   const emitState = async (conversationId, agentId) => {
     const match = `/conversations/${conversationId}/events`
@@ -3902,7 +3903,10 @@ try {
     const rail = page.locator('[data-view="chat"] .workspace-rail')
     const title = page.locator('#messages-title')
     const transcript = page.locator('.messages')
-    const gap = () => transcript.evaluate(element => element.scrollHeight - element.clientHeight - element.scrollTop)
+    // As painted: measured right after a frame. On a busy machine something may arrive just before a measurement, and the
+    // transcript follows it with the next frame.
+    const gap = () => transcript.evaluate(element => new Promise(resolve => requestAnimationFrame(() => setTimeout(() =>
+      resolve(element.scrollHeight - element.clientHeight - element.scrollTop)))))
     const settle = async () => {
       await page.getByText('Loading conversation contexts…').waitFor({ state: 'detached' })
       await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
