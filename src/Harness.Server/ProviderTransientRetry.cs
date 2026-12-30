@@ -4,7 +4,8 @@
 // so repeating the identical request cannot duplicate content or tool work.
 //
 // Retried: connection failures, a timeout before any streamed output, HTTP 5xx
-// and HTTP 429. A provider Retry-After is honoured; one beyond the cap ends the
+// and HTTP 429. HTTP 503 with a Retry-After is a rate limit as 429 is: a server
+// that is full, not down. A provider Retry-After is honoured; one beyond the cap ends the
 // retries instead of retrying earlier than the provider asked. Everything else
 // (other 4xx, protocol and schema failures, context admission refusals, output
 // limits, the provider's own stream error events) is not retried.
@@ -32,20 +33,11 @@ internal static class ProviderTransientRetry
     // run itself was not cancelled.
     internal static Failure? Classify(Exception exception, bool providerDeadlineExpired) => exception switch
     {
-        ProviderHttpStatusException { StatusCode: 429 } status =>
-            new(FailureKind.RateLimited, 429, status.RetryAfter),
-        ProviderHttpStatusException { StatusCode: >= 500 and <= 599 } status =>
-            new(FailureKind.ServerError, status.StatusCode, status.RetryAfter),
-        ProviderHttpStatusException => null,
+        ProviderHttpStatusException refused => Refused(refused.StatusCode, refused.RetryAfter),
         // Exact counting, metadata and template requests (OpenAiCompatibleContextService) keep the status they were refused with.
-        ProviderContextDiagnosticException { StatusCode: System.Net.HttpStatusCode.TooManyRequests } =>
-            new(FailureKind.RateLimited, 429, null),
-        ProviderContextDiagnosticException { StatusCode: { } status } when (int)status is >= 500 and <= 599 =>
-            new(FailureKind.ServerError, (int)status, null),
-        ProviderContextDiagnosticException { StatusCode: not null } => null,
+        ProviderContextDiagnosticException { StatusCode: { } status } refused => Refused((int)status, refused.RetryAfter),
         // Non-streaming maintenance completions (OpenAiChatTransport.CompleteNonStreamingAsync).
-        ProviderTransientCompletionException { StatusCode: 429 } => new(FailureKind.RateLimited, 429, null),
-        ProviderTransientCompletionException transient => new(FailureKind.ServerError, transient.StatusCode, null),
+        ProviderTransientCompletionException refused => Refused(refused.StatusCode, refused.RetryAfter),
         OperationCanceledException when providerDeadlineExpired => new(FailureKind.Timeout, null, null),
         ProviderUnavailableException { InnerException: OperationCanceledException or TimeoutException } =>
             new(FailureKind.Timeout, null, null),
@@ -53,6 +45,15 @@ internal static class ProviderTransientRetry
         // reports a read disconnect with its partial output (empty before output).
         ProviderUnavailableException { InnerException: { } inner } when IsUnreachable(inner) =>
             new(FailureKind.Connection, null, null),
+        _ => null
+    };
+
+    // A 503 that says when to come back is a server at its limit (TensorFold with a full request queue): it serves others.
+    private static Failure? Refused(int status, TimeSpan? retryAfter) => status switch
+    {
+        429 => new(FailureKind.RateLimited, status, retryAfter),
+        503 when retryAfter is not null => new(FailureKind.RateLimited, status, retryAfter),
+        >= 500 and <= 599 => new(FailureKind.ServerError, status, retryAfter),
         _ => null
     };
 
@@ -116,7 +117,7 @@ internal static class ProviderTransientRetry
 
     internal static string Describe(Failure failure) => failure.Kind switch
     {
-        FailureKind.RateLimited => "HTTP 429",
+        FailureKind.RateLimited => $"HTTP {failure.StatusCode ?? 429}",
         FailureKind.ServerError => $"HTTP {failure.StatusCode}",
         FailureKind.Timeout => "timeout before output",
         _ => "connection failure"

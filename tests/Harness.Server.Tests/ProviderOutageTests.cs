@@ -55,6 +55,12 @@ public sealed class ProviderOutageTests
         Assert.Equal(ProviderTransientRetry.FailureKind.Connection, Classify(new ProviderContextDiagnosticException("count",
             new HttpRequestException(HttpRequestError.ConnectionError, "refused")))!.Kind);
         Assert.Equal(503, Classify(new ProviderTransientCompletionException(503))!.StatusCode);
+        // Full, not down: a 503 that says when to come back, from any request.
+        var soon = TimeSpan.FromSeconds(1);
+        foreach (var refused in new Exception[] { new ProviderHttpStatusException("x", 503, soon), new ProviderTransientCompletionException(503, soon),
+            new ProviderContextDiagnosticException("count") { StatusCode = HttpStatusCode.ServiceUnavailable, RetryAfter = soon } })
+            Assert.Equal(new(ProviderTransientRetry.FailureKind.RateLimited, 503, soon), Classify(refused));
+        Assert.Equal(ProviderTransientRetry.FailureKind.ServerError, Classify(new ProviderHttpStatusException("x", 502, soon))!.Kind);
         // Not down: other 4xx, TLS and protocol faults, the provider's own stream error, protocol and context errors.
         foreach (var status in new[] { 400, 401, 403, 404, 413, 422 })
             Assert.Null(Classify(new ProviderHttpStatusException("x", status, null)));

@@ -380,8 +380,9 @@ public sealed class RunProviderPlacesTests
         Assert.True(outages.IsDown(provider.Id));
 
         Task<bool> AdmitAsync() => gate.TryAdmitAsync(provider, BackgroundProviderWorkload.MemoryCuration, Token);
+        // A full TensorFold queue answers 503 and says when to come back.
         Task<bool> RefusedAsync(TimeSpan? retryAfter) => gate.DeferForOutageAsync(provider, Guid.NewGuid(),
-            new ProviderHttpStatusException("Too many requests.", 429, retryAfter), Token);
+            new ProviderTransientCompletionException(retryAfter is null ? 429 : 503, retryAfter), Token);
         async Task HeldForAsync(TimeSpan wait, bool admitted = true)
         {
             Assert.False(await AdmitAsync());

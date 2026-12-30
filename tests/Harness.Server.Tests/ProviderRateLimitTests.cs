@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -33,6 +34,35 @@ public sealed class ProviderRateLimitTests
         Assert.InRange(provider.Requests, Useful, Useful + Runs);
     }
 
+    // TensorFold with a full request queue (--max-pending-requests) answers HTTP 503 and Retry-After: 1. It is up and serves others.
+    [PostgreSqlFact]
+    public async Task AFullQueueThatAsksForAShortWaitIsNoOutage()
+    {
+        var provider = await RunAsync(new LimitedChat(new FastClock(10)) { Concurrency = 3, Status = 503, RetryAfter = TimeSpan.FromSeconds(1) });
+        Assert.Empty(provider.Outages);
+        Assert.InRange(provider.Requests, Useful, Useful + Runs);
+    }
+
+    private static DatabaseApplicationFactory Factory(RunProviderPlacesTests.Scene scene, LimitedChat chat) =>
+        new(scene.Cs, scene.Owner, scene.Workspace, services =>
+        {
+            services.RemoveAll<TimeProvider>();
+            services.AddSingleton<TimeProvider>(chat.Clock);
+            services.RemoveAll<ProviderAdapterCatalog>();
+            services.AddSingleton(new ProviderAdapterCatalog([chat]));
+            services.RemoveAll<LlamaCppRequestSlotResolver>();
+            services.AddSingleton(new LlamaCppRequestSlotResolver(new OpenAiCompatibleContextService(new TensorFoldServerStatsTests.Handler(_ =>
+                chat.Slots is { } slots ? TensorFoldServerStatsTests.Json($$"""{"total_slots":{{slots}}}""") : new(System.Net.HttpStatusCode.NotFound)))));
+            services.AddHostedService<RunWorker>();
+        });
+
+    private static void Start(DatabaseApplicationFactory factory, LimitedChat chat)
+    {
+        factory.Services.GetRequiredService<ProviderOutageTracker>().AddListener(chat);
+        factory.Services.GetRequiredService<DatabaseInitializationReadiness>().MarkReady();
+        factory.Services.GetRequiredService<ServerRecoveryReadiness>().MarkJobsRecovered();
+    }
+
     // A person's (or the main agent's) run and its 23 subagents, all queued, on a provider entry that states 24 requests at once.
     private static async Task<LimitedChat> RunAsync(LimitedChat chat)
     {
@@ -46,19 +76,10 @@ public sealed class ProviderRateLimitTests
             state.Parameters.AddWithValue("id", scene.LlamaCpp);
             await state.ExecuteNonQueryAsync(token);
         }
-        await using var factory = new DatabaseApplicationFactory(scene.Cs, scene.Owner, scene.Workspace, services =>
-        {
-            services.RemoveAll<TimeProvider>();
-            services.AddSingleton<TimeProvider>(chat.Clock);
-            services.RemoveAll<ProviderAdapterCatalog>();
-            services.AddSingleton(new ProviderAdapterCatalog([chat]));
-            services.AddHostedService<RunWorker>();
-        });
+        await using var factory = Factory(scene, chat);
         for (var i = 0; i < Runs; i++) await scene.QueueAsync(scene.LlamaCpp, subagent: i > 0);
         var watch = Stopwatch.StartNew();
-        _ = factory.Services;
-        factory.Services.GetRequiredService<DatabaseInitializationReadiness>().MarkReady();
-        factory.Services.GetRequiredService<ServerRecoveryReadiness>().MarkJobsRecovered();
+        Start(factory, chat);
         while (await scene.CountAsync("succeeded") < Runs)
         {
             Assert.True(watch.Elapsed < TimeSpan.FromMinutes(4) && await scene.CountAsync("failed") == 0,
@@ -66,7 +87,7 @@ public sealed class ProviderRateLimitTests
             await Task.Delay(50, token);
         }
         TestContext.Current.TestOutputHelper!.WriteLine(
-            $"{Runs} runs of {RequestsPerRun} requests: {chat.Requests} requests sent, {chat.Refused} refused, done after {watch.Elapsed.TotalSeconds * chat.Clock.Factor:F0} s");
+            $"{Runs} runs of {RequestsPerRun} requests: {chat.Requests} requests sent, {chat.Refused} refused, {chat.Outages.Count} outages, done after {watch.Elapsed.TotalSeconds * chat.Clock.Factor:F0} s");
         return chat;
     }
 
@@ -83,17 +104,26 @@ public sealed class ProviderRateLimitTests
     }
 
     private sealed class LimitedChat(FastClock clock) : IProviderPlugin, IProviderChatCapability, IProviderTurnExecutor,
-        IProviderPromptMetricsCapability, IProviderModelCatalogCapability, IProviderDeferredToolExecutionCapability, IProviderHealthCapability
+        IProviderPromptMetricsCapability, IProviderModelCatalogCapability, IProviderDeferredToolExecutionCapability, IProviderHealthCapability,
+        IProviderOutageListener
     {
-        private static readonly TimeSpan Answer = TimeSpan.FromSeconds(2);
+        internal static readonly TimeSpan Answer = TimeSpan.FromSeconds(2);
         private readonly object _gate = new();
         private readonly Queue<DateTimeOffset> _minute = new();
         private int _active;
         internal FastClock Clock => clock;
         internal int Concurrency { get; init; } = int.MaxValue;
         internal int PerMinute { get; init; } = int.MaxValue;
+        internal int Status { get; init; } = 429;
+        internal TimeSpan? RetryAfter { get; init; }
+        // Requests wait for one of these in the order they came, instead of being refused.
+        internal int? Slots { get; init; }
         internal int Requests { get; private set; }
         internal int Refused { get; private set; }
+        internal int SubagentsAsked { get; private set; }
+        internal TimeSpan LongestWait { get; set; }
+        internal ConcurrentQueue<string> Outages { get; } = [];
+        private readonly SemaphoreSlim _slots = new(1);
 
         public string ProviderType => ProviderTypes.LlamaCpp;
         public IProviderTurnExecutor TurnExecutor => this;
@@ -106,25 +136,43 @@ public sealed class ProviderRateLimitTests
             lock (_gate)
             {
                 Requests++;
+                if (request.RequestLane == HarnessProviderRequestLane.BackgroundMaintenance) SubagentsAsked++;
                 var now = clock.GetUtcNow();
                 while (_minute.TryPeek(out var oldest) && now - oldest >= TimeSpan.FromMinutes(1)) _minute.Dequeue();
                 if (_active >= Concurrency || _minute.Count >= PerMinute)
                 {
                     Refused++;
-                    throw new ProviderHttpStatusException("The provider returned HTTP 429.", 429,
-                        _minute.Count >= PerMinute ? _minute.Peek() + TimeSpan.FromMinutes(1) - now : null);
+                    throw new ProviderHttpStatusException($"The provider returned HTTP {Status}.", Status,
+                        _minute.Count >= PerMinute ? _minute.Peek() + TimeSpan.FromMinutes(1) - now : RetryAfter);
                 }
                 _minute.Enqueue(now);
                 _active++;
             }
+            var asked = clock.GetTimestamp();
+            if (Slots is not null) await _slots.WaitAsync(cancellationToken);
+            lock (_gate)
+                if (request.RequestLane == HarnessProviderRequestLane.ForegroundConversation && clock.GetElapsedTime(asked) is var wait && wait > LongestWait)
+                    LongestWait = wait;
             try { await Task.Delay(Answer, clock, cancellationToken); }
-            finally { lock (_gate) _active--; }
+            finally
+            {
+                if (Slots is not null) _slots.Release();
+                lock (_gate) _active--;
+            }
             var usage = new HarnessTurnUsage(10, 1, null);
-            var asked = request.Messages.Count(message => message.Kind == HarnessMessageKind.ToolResult);
-            return asked < RequestsPerRun - 1
-                ? new(null, null, null, null, [new($"call-{asked}", "no_such_tool", $"{{\"step\":{asked}}}")], usage, HarnessFinishReason.ToolCalls)
+            var step = request.Messages.Count(message => message.Kind == HarnessMessageKind.ToolResult);
+            return step < RequestsPerRun - 1
+                ? new(null, null, null, null, [new($"call-{step}", "no_such_tool", $"{{\"step\":{step}}}")], usage, HarnessFinishReason.ToolCalls)
                 : new(null, null, "Done.", null, [], usage, HarnessFinishReason.Completed);
         }
+
+        Task IProviderOutageListener.OutageChangedAsync(ProviderOutageSnapshot outage, CancellationToken cancellationToken)
+        {
+            Outages.Enqueue(outage.Failure);
+            return Task.CompletedTask;
+        }
+        Task IProviderOutageListener.ProviderRecoveredAsync(Guid providerId, ProviderConfig live, CancellationToken cancellationToken) => Task.CompletedTask;
+        Task IProviderOutageListener.ProviderGoneAsync(Guid providerId, string reason, CancellationToken cancellationToken) => Task.CompletedTask;
 
         public Task<ProviderHealthStatus> GetHealthAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
             Task.FromResult(new ProviderHealthStatus(ProviderHealthState.Reachable));
