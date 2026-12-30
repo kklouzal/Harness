@@ -19,6 +19,8 @@ internal sealed partial class NodeRunSession
         // Aliases its start command and submitted lines defined, which later lines' uses run (device protections).
         internal IReadOnlyList<DeviceAlias> Aliases = [];
         internal long Offset;
+        // The last answer was full, so there can be output it did not hold.
+        internal bool HasMore;
         internal int Rows = ExecInteractiveTool.DefaultRows;
         internal int Columns = ExecInteractiveTool.DefaultColumns;
         internal DateTime StartedAt;
@@ -333,7 +335,7 @@ internal sealed partial class NodeRunSession
             await CallAsync(target, CompanionProtocol.Methods.ProcessCancel, new CompanionJobParams(open.JobId), request.ExecutionId, null, cancellationToken);
             // Cancelling signals the process and gives it its grace; the receipt reports how it ended.
             var closed = await ReadTerminalAsync(open, (int)CompanionProtocol.ShutdownDeadlineSeconds, book, cancellationToken, untilEnded: true);
-            _terminals.TryRemove(open.Id, out _);
+            if (!open.HasMore) _terminals.TryRemove(open.Id, out _);
             return closed;
         }
         if (interactive.Rows is not null || interactive.Columns is not null)
@@ -381,18 +383,21 @@ internal sealed partial class NodeRunSession
                 RunId: Claim.Id, Origin: _origin), cancellationToken);
             if (!inspected.IsOk) return NodeToolOutcome.Failed(ToReceipt(session.Target, inspected, book, "exec_interactive"));
             var state = inspected.ResultAs<CompanionInspectResult>() ?? throw new ProviderProtocolException("The device returned no job state.");
-            var chunk = Convert.FromBase64String(state.Stdout.DataB64);
+            var (chunk, next) = DeviceJobPoll.Read(state.Stdout, session.Offset);
             if (chunk.Length > 0) { output.Write(chunk); quiet = TimeSpan.Zero; }
-            session.Offset = state.Stdout.NextOffset;
+            session.Offset = next;
             var ended = state.State != "running";
-            var full = output.Length >= ExecInteractiveTool.MaxResultOutputBytes;
-            if ((ended && chunk.Length == 0) || full || Service.Time.GetUtcNow() >= deadline
+            // The next call reads the rest, also of a program that has ended.
+            session.HasMore = output.Length >= ExecInteractiveTool.MaxResultOutputBytes;
+            if (ended && chunk.Length > 0 && !session.HasMore) continue;
+            if (ended || session.HasMore || Service.Time.GetUtcNow() >= deadline
                 || (!untilEnded && output.Length > 0 && quiet >= ExecInteractiveTool.InputObservationQuietPeriod))
             {
-                if (ended) _terminals.TryRemove(session.Id, out _);
+                var finished = ended && !session.HasMore;
+                if (finished) _terminals.TryRemove(session.Id, out _);
                 var exit = state.ExitCode ?? (state.Signal is { } signal ? 128 + signal : null);
                 var payload = ExecInteractiveTool.ToProviderPayload(new InteractiveResult(session.Id, ended ? "exited" : "running", exit,
-                    session.Decode(output.ToArray(), ended), session.Offset - output.Length, session.Offset, session.Offset, full && !ended,
+                    session.Decode(output.ToArray(), finished), session.Offset - output.Length, session.Offset, session.Offset, session.HasMore,
                     session.Rows, session.Columns, session.StartedAt, ended ? Service.Time.GetUtcNow().UtcDateTime : null, state.Reason));
                 return NodeToolOutcome.Succeeded(WithNode(payload, session.Target.Label).ToJsonString(ModelInputJson.Options));
             }
@@ -467,19 +472,35 @@ internal sealed class DeviceJobPoll(ICompanionDeviceRouter router, Guid deviceId
             lostAt = null;
             var state = inspected.ResultAs<CompanionInspectResult>() ?? throw new ProviderProtocolException("The device returned no job state.");
             last = state;
-            var stdout = Convert.FromBase64String(state.Stdout.DataB64);
-            var stderr = Convert.FromBase64String(state.Stderr.DataB64);
+            var (stdout, stdoutNext) = Read(state.Stdout, StdoutOffset);
+            var (stderr, stderrNext) = Read(state.Stderr, StderrOffset);
             // A gap means retained output was discarded before it was read: report it, do not hide it.
             truncated |= state.Stdout.Truncated || state.Stderr.Truncated || state.Stdout.Offset > StdoutOffset || state.Stderr.Offset > StderrOffset;
             if (stdout.Length > 0) await onChunk(stdout, false, cancellationToken);
             if (stderr.Length > 0) await onChunk(stderr, true, cancellationToken);
-            StdoutOffset = state.Stdout.NextOffset;
-            StderrOffset = state.Stderr.NextOffset;
+            StdoutOffset = stdoutNext;
+            StderrOffset = stderrNext;
+            // The device ends a job at its own limit, which comes before this one: only a job it failed to end is cut off while it
+            // still writes. What it kept of an ended one is read to its end, however long that takes.
+            if (state.State == "running" && time.GetUtcNow() >= deadline) return new(DeviceJobEnd.TimedOut, state, truncated);
             if (stdout.Length > 0 || stderr.Length > 0) continue;
             if (state.State != "running") return new(DeviceJobEnd.Finished, state, truncated);
-            if (time.GetUtcNow() >= deadline) return new(DeviceJobEnd.TimedOut, state, truncated);
             await WaitAsync(events, cancellationToken);
         }
+    }
+
+    /// <summary>
+    /// A chunk's bytes and where the next one starts. A chunk starts where it was asked for, or later after a gap, and ends where
+    /// its bytes end. One that says otherwise is refused: a device that gave the same piece again and again would fill the
+    /// workspace without an end.
+    /// </summary>
+    internal static (byte[] Bytes, long Next) Read(CompanionStreamChunk chunk, long asked)
+    {
+        var bytes = Convert.FromBase64String(chunk.DataB64);
+        if (bytes.Length == 0) return (bytes, Math.Max(asked, chunk.NextOffset));
+        if (chunk.Offset < asked || chunk.NextOffset != chunk.Offset + bytes.Length)
+            throw new ProviderProtocolException("The device returned command output that does not continue from what was already read.");
+        return (bytes, chunk.NextOffset);
     }
 
     private async Task WaitAsync(CompanionEventSubscription events, CancellationToken cancellationToken)
