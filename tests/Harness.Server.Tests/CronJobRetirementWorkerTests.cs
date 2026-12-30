@@ -620,8 +620,17 @@ public sealed class CronJobRetirementWorkerTests
             return await StartAsync(worker);
         }
 
-        internal Task<BackgroundService> StartSchedulerAsync() => StartAsync(new CronJobWorker(store, CronWake, RunWake, Cancellations, broadcaster,
+        internal Task<BackgroundService> StartSchedulerAsync() => StartAsync(new CronJobWorker(store, Heartbeats(), CronWake, RunWake, Cancellations, broadcaster,
             readiness, Clock, NullLogger<CronJobWorker>.Instance));
+
+        private HeartbeatAdmission Heartbeats()
+        {
+            var http = new TensorFoldServerStatsTests.Handler(_ => new(System.Net.HttpStatusCode.ServiceUnavailable));
+            var stats = new TensorFoldServerStatsReader(http, NullLogger<TensorFoldServerStatsReader>.Instance);
+            return new(configuration, new ProviderRegistryStore(configuration),
+                new(configuration, stats, new(new OpenAiCompatibleContextService(http)), RunWake, NullLogger<RunProviderPlaces>.Instance),
+                new(stats, NullLogger<BackgroundProviderLoadGate>.Instance), NullLogger<HeartbeatAdmission>.Instance);
+        }
 
         internal Task<BackgroundService> StartDeliveryAsync() => StartAsync(new CronDeliveryWorker(new CronDelivery(configuration), CronWake,
             readiness, NullLogger<CronDeliveryWorker>.Instance));

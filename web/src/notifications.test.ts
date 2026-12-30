@@ -266,6 +266,13 @@ test('notification events are bounded and produce concise user-facing copy', () 
   assert.deepEqual(notificationText(approval), { title: 'Builder needs approval', body: 'Deploy' })
   assert.deepEqual(notificationText({ ...event, deviceConfirmationId: null }), { title: 'Builder needs input', body: 'Deploy' })
   assert.equal(isHarnessNotification({ ...event, deviceConfirmationId: 7 }), false)
+  // A heartbeat's own events say so; its question is like any other.
+  const heartbeat = { ...event, kind: 'turn_completed' as const, questionExecutionId: null, heartbeat: true }
+  assert.equal(isHarnessNotification(heartbeat), true)
+  assert.equal(notificationText(heartbeat).title, 'Heartbeat report from Builder')
+  assert.equal(notificationText({ ...heartbeat, kind: 'turn_failed' }).title, 'Builder’s heartbeat was switched off')
+  assert.equal(notificationText({ ...event, heartbeat: true }).title, 'Builder needs input')
+  assert.equal(isHarnessNotification({ ...heartbeat, heartbeat: 1 }), false)
   assert.equal(isHarnessNotification({ ...event, kind: 'unknown' }), false)
   assert.equal(isHarnessNotification({ ...event, id: -1 }), false)
 })

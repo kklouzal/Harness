@@ -52,7 +52,8 @@ function Agents() {
     },
   }), [])
   return h('div', { className: 'app-shell' }, h(AgentsWorkspace, { active: true, controls, agents, loadingAgents: false, agentMutations,
-    conversations: [], composerSession: { drafts: {}, queues: {}, conversations: {} }, pendingAttachmentWork: null }))
+    conversations: [], composerSession: { drafts: {}, queues: {}, conversations: {} }, pendingAttachmentWork: null,
+    providers: [], providerPlugins: [] }))
 }
 function Channels() {
   return h(ChannelSettings, { active: true, bindingsActive: true, agents: fixture.agents, providers: fixture.providers, providerPlugins: fixture.providerPlugins,

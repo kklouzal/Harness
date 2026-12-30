@@ -5,7 +5,7 @@ import fs from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
-import { defaultActiveMemoryView, noInstructionFiles } from './companion-test-fixture.mjs'
+import { defaultActiveMemoryView, noHeartbeat, noInstructionFiles } from './companion-test-fixture.mjs'
 import { sectionPool } from './smoke-pool-fixture.mjs'
 import { fixtureRoutes } from './session-test-fixture.mjs'
 
@@ -22,7 +22,40 @@ const initialAgents = [
   { id: agentA, ownerUserId: 'fixture-user', name: 'Alpha agent', systemPrompt: 'Original alpha instructions.', stepLimit: null, gender: null },
   { id: agentB, ownerUserId: 'fixture-user', name: 'Beta agent', systemPrompt: 'Original beta instructions.', stepLimit: null, gender: null },
 ]
-const agentWrite = pathname => pathname.startsWith('/api/agents') && !/\/(active-memory|instruction-files)$/.test(pathname)
+const agentWrite = pathname => pathname.startsWith('/api/agents') && !/\/(active-memory|instruction-files|heartbeat|heartbeat\/run|cron-delivery-channels)$/.test(pathname)
+const provider = (id, name, extra = {}) => ({ id, name, type: 'openai-compatible', enabled: true, useFor: null, isDefaultChat: false, model: 'gemma4', ...extra })
+const chatProviders = [provider('local', 'Local server', { isDefaultChat: true }), provider('hosted', 'Hosted models')]
+const chatPlugins = [{ type: 'openai-compatible', displayName: 'OpenAI-compatible', capabilities: 0, capabilityNames: [], supportedPurposes: ['chat'], configurationFields: [] }]
+const planning = '44444444-4444-4444-8444-444444444401'
+// The server's heartbeat of one agent: its row, one beat, and what the card asks for around it.
+function heartbeatServer() {
+  const state = { row: null, reads: 0, saves: [], runs: 0, stops: 0, reply: null, conflictNext: false }
+  const view = () => ({ ...noHeartbeat, conversations: [{ id: planning, title: 'Planning' }], heartbeat: state.row })
+  const save = body => {
+    state.saves.push(body)
+    if (state.conflictNext) { state.conflictNext = false; return { status: 409, json: { error: 'The heartbeat changed. Reload it and try again.' } } }
+    state.row = { jobId: '55555555-5555-4555-8555-555555555501', revision: (state.row?.revision ?? -1) + 1, enabled: body.enabled, pausedByFailures: false,
+      prompt: body.prompt, intervalSeconds: body.intervalSeconds, activeFrom: body.activeFrom, activeUntil: body.activeUntil, activeDays: body.activeDays,
+      providerId: body.providerId, providerName: chatProviders.find(item => item.id === body.providerId).name, model: body.model, reasoningEffort: body.reasoningEffort,
+      conversationId: body.conversationId, conversationTitle: body.conversationId ? 'Planning' : null, conversationMissing: false, deliveryBinding: null,
+      nextRunAt: body.enabled ? '2099-01-01T14:00:00Z' : null, waiting: null, lastRun: state.row?.lastRun ?? null, lastReply: state.row?.lastReply ?? null }
+    return { json: view() }
+  }
+  const beat = (status, reply, extra = {}) => Object.assign(state.row, { lastReply: reply, lastRun: { id: 'beat', status, createdAt: '2026-12-29T14:00:00Z',
+    scheduledFor: '2026-12-29T14:00:00Z', startedAt: '2026-12-29T14:00:00Z', completedAt: status === 'running' ? null : '2026-12-29T14:01:00Z',
+    cancellationRequestedAt: null, timedOutAt: null, error: null, delivery: status === 'running' ? null : reply === 'NO_REPLY' ? 'nothing' : 'delivered', ...extra } })
+  const answer = (method, pathname, body) => {
+    if (pathname.endsWith('/heartbeat')) { if (method === 'PUT') return save(body); state.reads++; return { json: view() } }
+    if (pathname.endsWith('/heartbeat/run')) { state.runs++; beat('running', null); return { status: 204, body: '' } }
+    if (/^\/api\/cron-jobs\/[^/]+\/cancel$/.test(pathname)) { state.stops++; beat('cancelled', null, { delivery: 'nothing' }); return { status: 204, body: '' } }
+    if (pathname.endsWith('/cron-delivery-channels')) return { json: { items: [{ id: '66666666-6666-4666-8666-666666666601', displayName: 'Ops room', channelName: 'ops', thread: false, unavailable: null, memoryLookupsBlocked: false }] } }
+    const models = /^\/api\/providers\/([^/]+)\/models$/.exec(pathname)
+    return models && { json: { providerId: models[1], providerType: 'openai-compatible', availability: 'available', error: null, media: null, models: models[1] === 'local'
+      ? [{ id: 'gemma4', name: null, displayName: 'Gemma 4', description: null, contextMaximum: 131072, isDefault: true, supportedReasoningEfforts: ['none', 'low'], defaultReasoningEffort: 'low', inputModalities: null }]
+      : [{ id: 'large', name: null, displayName: 'Large', description: null, contextMaximum: 200000, isDefault: false, supportedReasoningEfforts: null, defaultReasoningEffort: null, inputModalities: null }] } }
+  }
+  return { state, beat, answer }
+}
 const html = `<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/src/styles.css"></head><body>
 <div id="root"></div><script type="module">
 import { sessionTransport } from '/src/sessionTransport.ts'
@@ -69,7 +102,8 @@ function Fixture() {
     h('output', { id: 'fixture-recovery', hidden: true }, (editingTurn ?? editingQueuedTurn)?.conversationId ?? ''),
     h('output', { id: 'fixture-navigation', hidden: true }, navigation.join(' ')),
     h('main', { id: 'workspace' }, h(AgentsWorkspace, { active, controls, agents, loadingAgents: false, agentMutations,
-      conversations: [], composerSession: { drafts: {}, queues: {}, conversations: {} }, pendingAttachmentWork: null })))
+      conversations: [], composerSession: { drafts: {}, queues: {}, conversations: {} }, pendingAttachmentWork: null,
+      providers: window.chatProviders, providerPlugins: window.chatPlugins })))
 }
 createRoot(document.getElementById('root')).render(h(StrictMode, null, h(Fixture)))
 </script></body></html>`
@@ -100,12 +134,13 @@ async function runScenario(index, name, body, recover = null) {
   let agents = structuredClone(initialAgents), held = null, invalid = false, failed = false, gone = false, createdCount = 0
   // The Instruction files section's read: a body, or a status to fail with; `reads` counts them.
   const instructions = { reply: null, reads: 0 }
+  const heartbeat = heartbeatServer()
   const origin = `http://127.0.0.1:${server.httpServer.address().port}`
   page.on('pageerror', error => errors.push(error.message))
   page.on('console', message => {
     if (message.type() === 'error' && !/Failed to load resource/.test(message.text())) errors.push(message.text())
   })
-  await page.addInitScript(data => { window.initialAgents = data.agents; window.recover = data.recover }, { agents: initialAgents, recover })
+  await page.addInitScript(data => Object.assign(window, data), { initialAgents, recover, chatProviders, chatPlugins })
   await page.route(fixtureRoutes(origin), async route => {
     const request = route.request(), url = new URL(request.url())
     if (url.origin !== origin) { errors.push(`External request: ${url.origin}`); return route.abort() }
@@ -119,6 +154,10 @@ async function runScenario(index, name, body, recover = null) {
       return typeof instructions.reply === 'number'
         ? route.fulfill({ status: instructions.reply, json: { error: 'Controlled instruction files failure.' } })
         : route.fulfill({ json: instructions.reply ?? noInstructionFiles(instructionRead[1]) })
+    }
+    if (!agentWrite(url.pathname)) {
+      const answer = heartbeat.answer(request.method(), url.pathname, request.method() === 'PUT' ? request.postDataJSON() : null)
+      if (answer) return route.fulfill(answer)
     }
     const write = { path: url.pathname, method: request.method(), body: request.postDataJSON() }
     writes.push(write)
@@ -163,7 +202,7 @@ async function runScenario(index, name, body, recover = null) {
   try {
     await page.goto(`${origin}/${htmlName}`)
     await page.locator('#edit-agent-name').waitFor()
-    await body({ page, writes, select, holdNext, waitForWrite, releaseAndSettle, cache, instructions,
+    await body({ page, writes, select, holdNext, waitForWrite, releaseAndSettle, cache, instructions, heartbeat,
       invalidateNext: () => { invalid = true }, failNext: () => { failed = true }, goneNext: () => { gone = true } })
     assert.deepEqual(errors, [])
     results[index] = { check: name, passed: true }
@@ -558,6 +597,117 @@ try {
     assert.ok(instructions.reads >= 5, String(instructions.reads))
     assert.deepEqual(writes, [])
     assert.equal(await page.getByRole('button', { name: 'Save changes' }).isDisabled(), true)
+  })
+
+  const heartbeatCard = page => page.getByRole('region', { name: /^Heartbeat/ })
+  await scenario('the heartbeat is off until it is set up, and it and its agent are saved apart', async ({ page, writes, heartbeat, select }) => {
+    const card = heartbeatCard(page), save = card.getByRole('button', { name: 'Save heartbeat', exact: true })
+    const on = card.getByRole('checkbox', { name: /^Run the heartbeat/ }), prompt = card.getByLabel('Heartbeat prompt')
+    await on.waitFor()
+    assert.equal(await on.isChecked(), false)
+    // Off and never saved: only the switch.
+    assert.equal(await prompt.count(), 0)
+    await on.check()
+    await card.getByRole('combobox', { name: 'Model' }).locator('option', { hasText: 'Gemma 4' }).waitFor({ state: 'attached' })
+    // An empty prompt is refused at its field; nothing is sent.
+    await save.click()
+    await card.getByRole('alert').filter({ hasText: 'Write what the agent should check.' }).waitFor()
+    assert.equal(await prompt.evaluate(field => field === document.activeElement), true)
+    await prompt.fill('Look at the build server.\nTell me which build failed.')
+    await card.getByLabel('Run every').fill('30')
+    await card.getByLabel('Interval unit').selectOption('minutes')
+    await card.getByLabel('From').fill('08:00')
+    await save.click()
+    await card.getByRole('alert').filter({ hasText: 'Set both times' }).waitFor()
+    await card.getByLabel('Until').fill('22:00')
+    await card.getByRole('checkbox', { name: 'Saturday' }).press('Space')
+    await card.getByRole('checkbox', { name: 'Sunday' }).press('Space')
+    await card.getByLabel('Send reports to').selectOption({ label: 'Planning' })
+    assert.deepEqual(await card.getByLabel('Send reports to').locator('option').allTextContents(), ['Run history only', 'Planning', 'Ops room (#ops)'])
+    assert.equal(heartbeat.state.saves.length, 0)
+    // The agent's own draft is another one: saving either leaves the other as it is.
+    await page.locator('#edit-agent-prompt').fill('Agent draft.')
+    await card.getByLabel('Run every').press('Enter')
+    await card.getByText('Saved.', { exact: true }).waitFor()
+    assert.deepEqual(heartbeat.state.saves, [{ enabled: true, prompt: 'Look at the build server.\nTell me which build failed.', intervalSeconds: 1800, activeFrom: '08:00',
+      activeUntil: '22:00', activeDays: 31, providerId: 'local', model: 'gemma4', reasoningEffort: null, conversationId: planning, deliveryBindingId: null, expectedRevision: null }])
+    assert.deepEqual(writes, [])
+    assert.equal(await page.locator('#edit-agent-prompt').inputValue(), 'Agent draft.')
+    await card.getByText(/^Next beat /).waitFor()
+    assert.equal(await card.locator('.status-chip').textContent(), 'On')
+
+    await prompt.fill('Heartbeat draft.')
+    await page.getByRole('button', { name: 'Save changes', exact: true }).click()
+    await page.locator('.content-form .workspace-header').getByText('Saved.', { exact: true }).waitFor()
+    assert.deepEqual(writes.map(write => Object.keys(write.body).sort()), [['gender', 'name', 'stepLimit', 'systemPrompt']])
+    assert.equal(await prompt.inputValue(), 'Heartbeat draft.')
+    assert.equal(heartbeat.state.saves.length, 1)
+    // An unsaved heartbeat is asked about before another agent is opened.
+    await select('Beta agent')
+    await page.getByRole('dialog', { name: 'Discard unsaved changes?' }).getByRole('button', { name: 'Keep editing', exact: true }).click()
+    assert.equal(await prompt.inputValue(), 'Heartbeat draft.')
+    // Someone else saved meanwhile: the draft stays, the card says so, and the next save goes on top of it.
+    heartbeat.state.conflictNext = true
+    heartbeat.state.row.revision = 7
+    await save.click()
+    await card.getByRole('alert').filter({ hasText: 'The heartbeat changed.' }).waitFor()
+    await card.getByText('The heartbeat changed since you started editing.', { exact: false }).waitFor()
+    assert.equal(await prompt.inputValue(), 'Heartbeat draft.')
+    await save.click()
+    await card.getByText('Saved.', { exact: true }).waitFor()
+    assert.equal(heartbeat.state.saves.at(-1).expectedRevision, 7)
+  })
+
+  await scenario('a beat is run and stopped by hand, and the last one is shown with its report', async ({ page, heartbeat, writes }) => {
+    const card = heartbeatCard(page)
+    heartbeat.answer('PUT', '/api/agents/a/heartbeat', { enabled: false, prompt: 'Look at the build server.', intervalSeconds: 3600, activeFrom: null, activeUntil: null,
+      activeDays: null, providerId: 'local', model: 'gemma4', reasoningEffort: null, conversationId: null })
+    await page.reload()
+    const last = card.getByRole('group', { name: 'Last beat' })
+    await last.getByText('None yet').waitFor()
+    // Off, a beat can still be tried.
+    await card.getByRole('button', { name: 'Run now', exact: true }).click()
+    const stop = card.getByRole('button', { name: 'Stop', exact: true })
+    await stop.waitFor()
+    assert.equal(await card.locator('.status-chip').textContent(), 'Running')
+    assert.equal(await stop.evaluate(button => button === document.activeElement), true)
+    await stop.click()
+    await last.getByText('It was stopped.').waitFor()
+    assert.deepEqual([heartbeat.state.runs, heartbeat.state.stops], [1, 1])
+
+    heartbeat.beat('succeeded', 'NO_REPLY')
+    await page.reload()
+    await last.getByText('Nothing new to report.').waitFor()
+    heartbeat.beat('succeeded', '<img src=x onerror="window.injected=1"> Build 7 failed.')
+    await page.reload()
+    assert.equal(await last.getByLabel('Last report').textContent(), '<img src=x onerror="window.injected=1"> Build 7 failed.')
+    assert.equal(await page.evaluate(() => window.injected), undefined)
+    heartbeat.beat('failed', null, { error: 'The provider refused the key.' })
+    heartbeat.state.row.pausedByFailures = true
+    await page.reload()
+    await last.getByText('The provider refused the key.').waitFor()
+    assert.equal(await card.locator('.status-chip').textContent(), 'Paused after failures')
+    await card.getByText('It failed five times in a row', { exact: false }).waitFor()
+    assert.deepEqual(writes, [])
+  })
+
+  await scenario('the heartbeat card stays inside its section at phone width', async ({ page, heartbeat, select }) => {
+    heartbeat.answer('PUT', '/api/agents/a/heartbeat', { enabled: true, prompt: 'Look at the build server.', intervalSeconds: 1800, activeFrom: '08:00', activeUntil: '22:00',
+      activeDays: 31, providerId: 'local', model: 'gemma4', reasoningEffort: 'low', conversationId: planning })
+    heartbeat.beat('succeeded', 'Build 7 failed: ' + 'a-long-path/'.repeat(30))
+    for (const width of [390, 320]) {
+      await page.setViewportSize({ width, height: 844 })
+      await page.reload()
+      if (!await page.locator('#edit-agent-prompt').isVisible()) await select('Alpha agent')
+      const card = heartbeatCard(page)
+      await card.getByLabel('Last report').waitFor()
+      const inside = await card.evaluate(section => {
+        const box = section.getBoundingClientRect()
+        return { outside: [...section.querySelectorAll('*')].filter(node => { const r = node.getBoundingClientRect(); return r.width > 1 && (r.left < box.left - 1 || r.right > box.right + 1) }).map(node => node.className || node.tagName),
+          scroll: document.documentElement.scrollWidth <= window.innerWidth }
+      })
+      assert.deepEqual(inside, { outside: [], scroll: true }, 'at ' + width)
+    }
   })
   await scenarios.settle()
 } finally {
