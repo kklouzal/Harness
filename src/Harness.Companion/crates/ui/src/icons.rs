@@ -22,7 +22,7 @@ pub fn render_logo(size: u32) -> Vec<u8> {
     draw(size, [0x09, 0x10, 0x0f], [0x5d, 0xd7, 0xc1], |u, v| {
         let (u, v) = (u.abs(), v.abs());
         let inside = (u - 0.5625).max(0.0).hypot((v - 0.5625).max(0.0)) <= 0.4375;
-        inside.then(|| if u < 0.1875 { v <= 0.125 } else { u <= 0.4375 && v <= 0.53125 })
+        inside.then_some(if u < 0.1875 { v <= 0.125 } else { u <= 0.4375 && v <= 0.53125 })
     })
 }
 
