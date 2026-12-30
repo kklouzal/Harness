@@ -70,18 +70,11 @@ public sealed partial class ConversationEventsTests
                 Assert.Equal(HttpStatusCode.NotFound, foreignResult.StatusCode);
                 Assert.Equal(HttpStatusCode.NotFound, absentResult.StatusCode);
 
-                // The actual parameterized success predicate/order used by the
-                // handler must select its partial index, not scan10000 failed rows.
-                await using var plan = new NpgsqlCommand("""
-                    EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
-                    SELECT id FROM conversation_compactions candidate
-                    WHERE candidate.owner_user_id=@owner AND candidate.conversation_id=@conversation
-                        AND (NOT @succeeded_only OR candidate.status='succeeded')
-                    ORDER BY (NOT @history AND NOT @succeeded_only) DESC, candidate.created_at DESC,candidate.id DESC
-                    LIMIT @limit;
-                    """, connection);
-                plan.Parameters.AddWithValue("owner", owner.Id);
-                plan.Parameters.AddWithValue("conversation", conversation.Id);
+                // The handler's own page query must select its partial index, not scan10000 failed rows.
+                await using var plan = new NpgsqlCommand("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + FeatureEndpoints.CompactionPageSql, connection);
+                plan.Parameters.AddWithValue("owner_user_id", owner.Id);
+                plan.Parameters.AddWithValue("conversation_id", conversation.Id);
+                plan.Parameters.Add("before_id", NpgsqlTypes.NpgsqlDbType.Uuid).Value = DBNull.Value;
                 plan.Parameters.AddWithValue("succeeded_only", true);
                 plan.Parameters.AddWithValue("history", false);
                 plan.Parameters.AddWithValue("limit", 1);

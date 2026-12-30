@@ -5,7 +5,9 @@ import { COMPOSER_MAX_LENGTH } from './appState.ts'
 import type { ConversationCompaction, Message, ReasoningMessage, Run, ToolExecution } from './appTypes.ts'
 import { utf8ByteLength, type ContentLoader } from './contentLoader.ts'
 import type { ToolOutput } from './toolOutput.ts'
+import type { CompactionText } from './compactionText.ts'
 import { MessageBody } from './messageBody.ts'
+import { MessageSkills } from './MessageSkills.tsx'
 import { messageUsageLabel } from './messageUsage.ts'
 import { cronResultJobId, harnessNoticeLabel, hasTerminalRunError, isStepLimitedRun, terminalRunErrorTitle } from './transcript.ts'
 import { openCronHistory } from './cronHistoryLink.ts'
@@ -52,6 +54,8 @@ type ChatTranscriptProps = {
   reasoningContent: ContentLoader<string> | null
   /** Reads tool output when a row listed without it opens; stable for the conversation's lifetime. */
   toolOutput: ContentLoader<ToolOutput> | null
+  /** Reads a summary's text when its divider opens; stable for the conversation's lifetime. */
+  compactionText: ContentLoader<CompactionText> | null
   answerQuestion: (executionId: string, content: string) => boolean
   dismissQuestion: ((executionId: string) => Promise<void>) | undefined
   /** A one-step answer for one question (a coding conversation's Switch to Build); memoized by the owner. */
@@ -78,7 +82,7 @@ type ChatTranscriptProps = {
  */
 export const ChatTranscript = memo(function ChatTranscript({
   rows, runs, questionByTerminalMessageId, activeQuestionId, queuedQuestionIds, deferredQuestionIds,
-  presentedQuestionIds, expandReasoningBlocks, expandTools, reasoningContent, toolOutput, answerQuestion, dismissQuestion, questionAction, assistantName,
+  presentedQuestionIds, expandReasoningBlocks, expandTools, reasoningContent, toolOutput, compactionText, answerQuestion, dismissQuestion, questionAction, assistantName,
   editTurn, subagentLinks, mcpResourceLinks, injections = null, chatter = null, olderRowsHidden = false,
 }: ChatTranscriptProps) {
   const chatterView = useChannelChatter(chatter)
@@ -98,7 +102,7 @@ export const ChatTranscript = memo(function ChatTranscript({
   const elements = useMemo((): TranscriptElementCache => new Map(), [
     placement,
     runsById, questionByTerminalMessageId, activeQuestionId, queuedQuestionIds, deferredQuestionIds,
-    presentedQuestionIds, expandReasoningBlocks, expandTools, reasoningContent, toolOutput, answerQuestion, dismissQuestion, questionAction, assistantName,
+    presentedQuestionIds, expandReasoningBlocks, expandTools, reasoningContent, toolOutput, compactionText, answerQuestion, dismissQuestion, questionAction, assistantName,
     editTurn, subagentLinks, mcpResourceLinks, inlineClips,
   ])
   const rewoundRuns = useMemo(() => rewoundRunIds(rows), [rows])
@@ -167,7 +171,7 @@ export const ChatTranscript = memo(function ChatTranscript({
       </article>
     ),
     (compaction) => (
-      <ConversationCompactionBubble compaction={compaction} />
+      <ConversationCompactionBubble compaction={compaction} text={compactionText} />
     ),
     elements,
     (row) => isRewoundRow(row, rewoundRuns),
@@ -267,17 +271,7 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assi
       {cronJobId && <CronHistoryLink jobId={cronJobId} />}
       {subagentLinks && reports.length > 0 && <SubagentLink label={reports.length === 1 ? 'Open subagent' : 'Open reporting subagents'}
         links={subagentLinks} selector={{ subagentIds: reports }} />}
-      {message.role === 'user' && (message.skills?.length ?? 0) > 0 && (
-        <ul className="message-skills" aria-label="Attached skills">
-          {message.skills!.map((skill) => skill.attachable === false
-            ? <li className="message-skill-retired" key={skill.id} title="Retired in the Skill Library since it was attached; a later turn does not receive it">
-              Skill: {skill.title} (retired)
-            </li>
-            : <li key={skill.id} title={skill.origin === 'user' ? 'Your skill, delivered with this message' : 'A learned skill, delivered with this message'}>
-              Skill: {skill.title}
-            </li>)}
-        </ul>
-      )}
+      {message.role === 'user' && <MessageSkills skills={message.skills} />}
       {attachments.length > 0 && (
         <ul className="message-attachments" aria-label="Message files">
           {attachments.map((attachment) => (

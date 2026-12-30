@@ -349,6 +349,7 @@ public sealed class RunSteeringPostgreSqlTests
                 pending.GetProperty("requests").EnumerateArray().Select(request => request.GetProperty("requestId").GetString()!));
             Assert.Equal(["Also check the tests", "And update the docs", new string('x', RunSteeringStore.PendingPreviewCharacters)],
                 pending.GetProperty("requests").EnumerateArray().Select(request => request.GetProperty("preview").GetString()!));
+            Assert.Equal([false, false, true], pending.GetProperty("requests").EnumerateArray().Select(request => request.GetProperty("shortened").GetBoolean()));
             Assert.All(pending.GetProperty("requests").EnumerateArray(), request =>
             {
                 Assert.NotEqual(Guid.Empty, request.GetProperty("id").GetGuid());

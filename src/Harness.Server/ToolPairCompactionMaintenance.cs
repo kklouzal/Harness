@@ -408,7 +408,7 @@ internal sealed class ToolPairCompactionMaintenance(
                    {CompactedHistoryPayload.Column(omitCompactedPayloads, AttachmentSql.MessageContent)},
                    m.created_at, {HarnessReasoningReplaySql.MessageContent},
                    {CompactedHistoryPayload.Column(omitCompactedPayloads, HarnessReasoningReplaySql.MessageReference)},
-                   {CompactedHistoryPayload.Column(omitCompactedPayloads, "m.delivered_inputs::text")}{CompactedHistoryPayload.FlagColumn(omitCompactedPayloads)}
+                   {CompactedHistoryPayload.Column(omitCompactedPayloads, DeliveredInput.VisiblePartsSql)}{CompactedHistoryPayload.FlagColumn(omitCompactedPayloads)}
             FROM messages m
             {CompactedHistoryPayload.Join("m", omitCompactedPayloads ? ExecutionScopes.ContextSelectionSql : null, isMessage: true)}
             WHERE m.conversation_id = @conversation_id AND m.owner_user_id = @owner_user_id

@@ -29,7 +29,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             Worker = new(configuration, Workspace.AgentRoots(), _jobSignal, Cancellations, ready, _broadcaster, Owners,
                 NullLogger<ExecJobWorker>.Instance, new ConversationWakeStore(configuration, _wakeSignal), _wakeSignal, schedulingPolicy: policy);
             Commands = new(configuration, Owners, Worker, Cancellations, _broadcaster, new StaticRuntimeSettingsAccessor(4096),
-                NullLogger<ForegroundCommands>.Instance, policy);
+                NullLogger<ForegroundCommands>.Instance, policy, steering: Steering);
         }
 
         internal Fixture Fixture { get; }
@@ -40,6 +40,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         internal ExecJobCancellationCoordinator Cancellations { get; } = new();
         internal ExecJobWorker Worker { get; }
         internal ForegroundCommands Commands { get; }
+        internal RunSteeringCoordinator Steering { get; } = new();
 
         internal static async Task<MoveRig> StartAsync(Func<Func<ExecRootDescriptor, string>, MovableExecRuntime>? runtime = null,
             ExecJobSchedulingPolicy? policy = null, string? serverConnection = null)
@@ -233,6 +234,40 @@ public sealed partial class RunWorkerPostgreSqlTests
             rig.Go();
             await rig.SettledAsync(id);
             Assert.Equal("succeeded", await rig.JobStatusAsync(id));
+        }
+
+        // Steer: the message reaches the agent between its steps, so a command that would hold it back goes on in the background.
+        [PostgreSqlFact]
+        public async Task AMessageForTheWorkingAgentMovesACommandThatHasRunForAWhile()
+        {
+            await using var rig = await MoveRig.StartAsync();
+            Task MessageAsync(string id) => ExecuteAsync(rig.Fixture.ConnectionString, """
+                INSERT INTO run_steering_requests(id,owner_user_id,conversation_id,run_id,request_id,content,disposition,delivery_status)
+                SELECT gen_random_uuid(),owner_user_id,conversation_id,id,@value,'Change of plan','boundary','pending' FROM runs WHERE id=@id;
+                """, rig.Fixture.RunId, id);
+            // Given while the command is young: it still has its first seconds to end by itself.
+            var started = TimeProvider.System.GetTimestamp();
+            var (young, first) = await rig.RunAsync(MovedCommand);
+            await rig.StartedAsync();
+            await MessageAsync("early");
+            rig.Steering.NotifyMessageAccepted(rig.Fixture.RunId);
+            Assert.Contains("The user sent a message for this turn", (await first.WaitAsync(MoveDeadline)).Receipt, StringComparison.Ordinal);
+            Assert.True(TimeProvider.System.GetElapsedTime(started) >= ForegroundCommands.MakeWayAfter);
+
+            // Without a message a command keeps running in the foreground; one that is given later moves it at once.
+            await ExecuteAsync(rig.Fixture.ConnectionString, "UPDATE run_steering_requests SET delivery_status='delivered', delivered_at=clock_timestamp() WHERE run_id=@id", rig.Fixture.RunId);
+            var (old, second) = await rig.RunAsync(MovedCommand);
+            await Task.Delay(ForegroundCommands.MakeWayAfter + TimeSpan.FromMilliseconds(500));
+            rig.Steering.NotifyMessageAccepted(rig.Fixture.RunId);
+            await Task.Delay(200);
+            Assert.False(second.IsCompleted);
+            await MessageAsync("late");
+            rig.Steering.NotifyMessageAccepted(rig.Fixture.RunId);
+            Assert.NotNull((await second.WaitAsync(TimeSpan.FromSeconds(3))).Receipt);
+            rig.Go();
+            await rig.SettledAsync(young);
+            await rig.SettledAsync(old);
+            Assert.Equal((2, 2L), (rig.Runtime.Moves, await rig.JobsAsync()));
         }
 
         // The command ends by itself while the user clicks. Its result reaches the model once: as the call's own, or as the job's.

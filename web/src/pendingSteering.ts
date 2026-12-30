@@ -1,39 +1,51 @@
-import type { PendingSteering } from './appTypes.ts'
+import type { PendingSteering, SkillChip } from './appTypes.ts'
 
-// Steering that Harness accepted and has not delivered yet (POST /api/runs/{id}/steer answered `pending`): it reaches
-// the run after its current tool step, or becomes the next turn when the run ends first. The conversation's live
-// state lists it (`pendingSteering`), so the notice survives a reload and shows in every tab; the tab that sent a
-// request also remembers it locally, only until the next live state arrives.
+// Messages for the working agent that it has not got yet: steering that Harness accepted (POST /api/runs/{id}/steer
+// answered `pending`) and channel messages that wait behind the run. They reach the agent after its current step, or become
+// the next turn when the run ends first, and are messages of the transcript from then on. The conversation's live state
+// lists them (`pendingSteering`), so they survive a reload and show in every tab; the tab that sent one also remembers it
+// locally, only until the next live state arrives.
 
-export type LocalPendingSteering = { runId: string; preview: string }
+export type LocalPendingSteering = { runId: string; requestId: string; content: string; skills?: SkillChip[] }
 
-/** Shown length of the newest request's text; the server sends up to 200 characters. */
-export const PENDING_STEERING_PREVIEW_LENGTH = 80
-
-function shortPreview(text: string): string {
-  const line = text.replace(/\s+/g, ' ').trim()
-  return line.length <= PENDING_STEERING_PREVIEW_LENGTH ? line : `${line.slice(0, PENDING_STEERING_PREVIEW_LENGTH - 1)}…`
+export type WaitingMessage = {
+  requestId: string
+  content: string
+  /** Only the start of the text is here. */
+  shortened: boolean
+  /** The entry that Take back names; null for a channel's message and until the live state lists a message just sent. */
+  entryId: string | null
+  channel: boolean
+  sender: string | null
+  skills: SkillChip[]
 }
 
-/**
- * The notice above the composer for the active run, or null when nothing waits on it. The live state's list is
- * preferred (several requests: their count and the newest one's text); `local` bridges the moment between an accepted
- * request and the state that lists it.
- */
-export function pendingSteeringNotice(
-  server: PendingSteering | null, local: LocalPendingSteering | null, activeRunId: string | null, paused: boolean,
-): string | null {
-  if (activeRunId === null) return null
-  const when = paused ? 'at its next tool step after the provider answers again' : 'after its current tool step'
-  const tail = 'if the run finishes first,'
-  const newestRequest = server && server.runId === activeRunId && server.count > 0 ? server.requests.at(-1) : undefined
-  if (server && newestRequest) {
-    const newest = shortPreview(newestRequest.preview)
-    return server.count === 1
-      ? `Steering “${newest}” reaches this run ${when}; ${tail} it becomes the next turn.`
-      : `${server.count} steering messages (newest: “${newest}”) reach this run ${when}; ${tail} they become the next turn.`
-  }
-  return local && local.runId === activeRunId
-    ? `Steering “${shortPreview(local.preview)}” reaches this run ${when}; ${tail} it becomes the next turn.`
-    : null
+export type WaitingMessages = { items: WaitingMessage[]; /** Older ones that the live state only counts. */ unlisted: number }
+
+const NONE: WaitingMessages = { items: [], unlisted: 0 }
+
+/** What waits for the active run, oldest first. The live state's list is preferred; `local` bridges the moment between an
+ * accepted message and the state that lists it. */
+export function waitingMessages(server: PendingSteering | null, local: LocalPendingSteering | null, activeRunId: string | null): WaitingMessages {
+  if (activeRunId === null) return NONE
+  const listed = server?.runId === activeRunId ? server : null
+  const items = (listed?.requests ?? []).map((request): WaitingMessage => ({
+    requestId: request.requestId, content: request.preview, shortened: request.shortened, entryId: request.channel ? null : request.id,
+    channel: request.channel === true, sender: request.sender ?? null, skills: request.skills ?? [],
+  }))
+  if (local?.runId === activeRunId && !items.some((item) => item.requestId === local.requestId))
+    items.push({ requestId: local.requestId, content: local.content, shortened: false, entryId: null, channel: false, sender: null, skills: local.skills ?? [] })
+  return items.length === 0 ? NONE : { items, unlisted: Math.max(0, (listed?.count ?? 0) - (listed?.requests.length ?? 0)) }
 }
+
+/** The list without a message that was taken back. */
+export function withoutWaiting(pending: PendingSteering, entryId: string): PendingSteering | null {
+  const requests = pending.requests.filter((request) => request.id !== entryId)
+  return requests.length === pending.requests.length ? pending
+    : requests.length === 0 ? null : { ...pending, count: pending.count - 1, requests }
+}
+
+/** When the agent gets what waits. */
+export const waitingText = (paused: boolean): string => paused
+  ? 'Waiting. The agent gets this once its provider answers again.'
+  : 'Waiting. The agent gets this after its current step. If it finishes first, this starts the next turn.'

@@ -1282,7 +1282,7 @@ try {
         return before.compareDocumentPosition(bubble) & Node.DOCUMENT_POSITION_FOLLOWING
       }), 'a prefix renders before its message')
       await placed.locator('.context-injection', { hasText: 'Harness attachments' }).waitFor()
-      await placed.locator('.context-injection', { hasText: 'Added to this message by Harness' }).waitFor()
+      await placed.locator('.context-injection', { hasText: 'Harness’s message as the agent got it while it worked' }).waitFor()
       const outside = page.locator('.context-injection-outside')
       await outside.getByText('1 injection from earlier history or outside any loaded message').waitFor()
       await placed.locator('.context-injection summary').first().click()
@@ -5290,7 +5290,7 @@ try {
     const { context, page, state } = await open()
     await page.goto(origin)
     await page.waitForFunction((n) => document.querySelectorAll('[data-transcript-key]').length >= n, 6)
-    await check('the live state marks Harness\'s own turn, lists steering that waits, and the timer runs on the server\'s clock', async () => {
+    await check('the live state marks Harness\'s own turn, shows messages that wait for the agent until they are delivered or taken back, and the timer runs on the server\'s clock', async () => {
       const wake = { ...run(uuid(310), alpha, 'succeeded', 20), wake: true }, typed = run(uuid(311), alpha, 'succeeded', 30)
       const active = run(uuid(312), alpha, 'running', 40)
       const opening = (n, runId, s, content) => ({ id: uuid(n), conversationId: alpha, runId, runSequence: 0, role: 'user', content, createdAt: stamp(s) })
@@ -5301,8 +5301,9 @@ try {
         runs: [...settled.runs, active],
         messages: [...settled.messages, opening(322, active.id, 40, 'Keep working')],
         pendingSteering: { runId: active.id, count: 2, requests: [
-          { id: uuid(330), requestId: 'steer-a', preview: 'Also check the tests', acceptedAt: stamp(41) },
-          { id: uuid(331), requestId: 'steer-b', preview: 'And update the docs', acceptedAt: stamp(42) }] },
+          { id: uuid(330), requestId: 'steer-a', preview: 'Also check the tests', shortened: false, acceptedAt: stamp(41) },
+          { id: uuid(331), requestId: 'steer-b', preview: 'And update the docs', shortened: false, acceptedAt: stamp(42),
+            skills: [{ id: uuid(332), title: 'Writing docs', origin: 'user' }] }] },
       })
       await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha, data: settled })
       // The same words: Harness's turn is a notice without Edit, the person's is their message with Edit.
@@ -5348,17 +5349,48 @@ try {
       assert.equal(await box.inputValue(), 'Unsent draft')
       assert.equal(edits.length, 1)
       await box.fill('')
-      // Steering accepted in another tab (or before a reload) is shown from the state.
+      // Steering accepted in another tab (or before a reload) is shown from the state, below everything else.
       await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha, data: state1 })
-      await page.getByText('2 steering messages (newest: “And update the docs”) reach this run after its current tool step; if the run finishes first, they become the next turn.').waitFor()
+      const waiting = page.locator('article[data-waiting]')
+      await waiting.filter({ hasText: 'And update the docs' }).waitFor()
+      assert.equal(await waiting.count(), 2)
+      assert.match(await waiting.first().innerText(), /Also check the tests\s+Waiting\. The agent gets this after its current step/)
+      assert.equal(await waiting.last().locator('.message-skills').innerText(), 'Skill: Writing docs')
       // The page's clock is weeks ahead of the fixture's timestamps: against the server's clock the turn has run 65 s.
       const timer = page.locator('.turn-timer')
       assert.doesNotMatch(await timer.textContent(), /^0:01:/)
       await page.evaluate(({ alpha, now }) => window.__emit(alpha, 'server-time', { now }), { alpha, now: stamp(105) })
       await page.waitForFunction(() => /^0:01:0[5-9]$/.test(document.querySelector('.turn-timer')?.textContent ?? ''))
-      // Delivered: the next state lists nothing.
-      await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha, data: { ...state1, pendingSteering: undefined } })
-      await page.waitForFunction(() => !document.body.textContent.includes('steering messages'))
+      // Taken back: it waits in the queue again. Too late for the other one: it says so and the message stays.
+      const takenBack = []
+      await page.route(/\/steering\/[^/]+\/take-back$/, (route, request) => {
+        const id = new URL(request.url()).pathname.split('/').at(-2)
+        takenBack.push(id)
+        return id === uuid(330)
+          ? route.fulfill({ json: { id, queueVersion: 'b'.repeat(64), requestId: 'steer-a', runId: active.id, content: 'Also check the tests', attachments: [], createdAt: stamp(41) } })
+          : route.fulfill({ status: 409, json: { code: 'steering_delivered', error: 'The agent already has this message.' } })
+      })
+      await waiting.first().getByRole('button', { name: 'Take back' }).click()
+      await page.locator('.queued-turn-list li').filter({ hasText: 'Also check the tests' }).waitFor()
+      assert.equal(await waiting.count(), 1)
+      await waiting.getByRole('button', { name: 'Take back' }).click()
+      await page.getByText('The agent already has this message.').first().waitFor()
+      assert.deepEqual(takenBack, [uuid(330), uuid(331)])
+      // Delivered: the next state has it as a message of its own at the place where the agent got it, without Edit.
+      const delivered = { ...opening(331, active.id, 45, 'And update the docs'), runSequence: 2, delivered: { origin: 'user_steering', offset: 20 },
+        skills: [{ id: uuid(332), title: 'Writing docs', origin: 'user' }] }
+      await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha,
+        data: { ...state1, pendingSteering: undefined, messages: [...state1.messages, delivered,
+          { ...opening(323, active.id, 44, 'Working on it.'), runSequence: 1, role: 'assistant' },
+          { ...opening(324, active.id, 46, 'The docs are next.'), runSequence: 3, role: 'assistant' }] } })
+      const steered = page.locator(`[data-transcript-key="message:${uuid(331)}"]`)
+      await steered.waitFor()
+      assert.equal(await waiting.count(), 0)
+      const order = await page.locator('[data-transcript-key^="message:"]').evaluateAll((rows) => rows.slice(-4).map((row) => row.dataset.transcriptKey.slice(-4)))
+      assert.deepEqual(order, [322, 323, 331, 324].map((n) => uuid(n).slice(-4)))
+      assert.equal(await steered.locator('article').getAttribute('data-role'), 'user')
+      assert.equal(await steered.locator('.message-edit').count(), 0)
+      assert.equal(await steered.locator('.message-skills').innerText(), 'Skill: Writing docs')
       assert.deepEqual(state.errors, [])
     })
     await context.close()

@@ -193,7 +193,7 @@ internal sealed class ConversationContextService(
                    {CompactedHistoryPayload.Column(payloadOmit, AttachmentSql.MessageContent)},
                    m.created_at, {HarnessReasoningReplaySql.MessageContent},
                    {CompactedHistoryPayload.Column(payloadOmit, HarnessReasoningReplaySql.MessageReference)},
-                   {CompactedHistoryPayload.Column(payloadOmit, "m.delivered_inputs::text")}{CompactedHistoryPayload.FlagColumn(payloadOmit)}
+                   {CompactedHistoryPayload.Column(payloadOmit, DeliveredInput.VisiblePartsSql)}{CompactedHistoryPayload.FlagColumn(payloadOmit)}
             FROM messages m
             INNER JOIN conversations c ON c.id = m.conversation_id
             {CompactedHistoryPayload.Join("m", payloadScope, isMessage: true)}

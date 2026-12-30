@@ -10,6 +10,7 @@ public static class SchemaSixtyThreeRestore
 
         """
         + DeviceTeamSchemaRollback.Steps
+        + SchemaSixtyThreeTranscriptUndo.Sql
         + """
 
             UPDATE harness_schema_version SET version=63;

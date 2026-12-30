@@ -342,6 +342,9 @@ export type Message = {
   rewound?: boolean
   /** Skills the person attached to this user message; absent when none. */
   skills?: SkillChip[]
+  /** Set on what reached the agent while it worked on the run: it stands after the work done until then. `user_steering`
+   * is a person's message, anything else Harness's own; `offset` orders what the run was given. */
+  delivered?: { origin: string; offset: number }
 }
 
 /** A skill attached to a message (or staged in the composer): its id, title and whether it is the person's own. */
@@ -392,12 +395,20 @@ export type Run = {
   wake?: boolean
 }
 
-/** Steering accepted for the active run and not delivered yet, as the conversation's live state lists it: how many
- * requests wait and the newest of them (at most eight, in acceptance order), each with the start of its text. */
+/** Messages for the active run that it has not got yet, as the conversation's live state lists them: how many wait and the
+ * newest of them (at most eight, in acceptance order), each with the start of its text. */
 export type PendingSteering = {
   runId: string
   count: number
-  requests: { id: string; requestId: string; preview: string; acceptedAt: string }[]
+  requests: {
+    id: string; requestId: string; preview: string; acceptedAt: string
+    /** The text is longer than the preview. */
+    shortened: boolean
+    /** It came through a channel, from `sender` when that is known: it cannot be taken back here. */
+    channel?: true
+    sender?: string
+    skills?: SkillChip[]
+  }[]
 }
 
 /** A run paused for its provider: the outage's schedule and the reply received before the disconnect. */
@@ -573,7 +584,8 @@ export type ConversationCompaction = {
   parentCompactionId: string | null
   triggerRunId: string | null
   status: 'pending' | 'succeeded' | 'failed'
-  cutoffKind: 'ordinary_turn' | 'run' | 'provider_turn'
+  /** `tool_results`: single tool results were summarized, not the conversation; its usage is their size. */
+  cutoffKind: 'ordinary_turn' | 'run' | 'provider_turn' | 'tool_results'
   cutoffSourceId: string
   sourceUnitCount: number
   sourceUsage: number
@@ -582,11 +594,12 @@ export type ConversationCompaction = {
   contextUsageAfter: number | null
   contextUsageMaximum: number | null
   contextUsageUnit: 'tokens' | 'utf8_bytes'
-  archiveContent: string | null
-  recentContent: string | null
+  /** Size of the summary, whose text is read when it is opened (compactionText.ts); null without one, 0 when it was cleared. */
+  summaryBytes: number | null
   error: string | null
   createdAt: string
   completedAt: string | null
+  /** Empty for `tool_results`. */
   providerName: string
   providerModel: string
   active: boolean

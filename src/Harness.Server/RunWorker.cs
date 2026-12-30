@@ -63,6 +63,7 @@ internal sealed class RunWorker(
     internal const int ProviderStreamBytesPerCompletionToken = 512;
     private const int MaxErrorLength = 1_000;
     private static readonly TimeSpan IdlePollInterval = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan SteeringRereadAfter = TimeSpan.FromSeconds(1);
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
     private readonly int _maxConcurrency = ReadMaxConcurrency(configuration);
@@ -1467,6 +1468,8 @@ internal sealed class RunWorker(
             }
         }
 
+        // When pending steering was last looked for: at the start of the loop, the run was only just claimed or prepared.
+        var steeringRead = 0L;
         while (true)
         {
             if (await toolCatalog.RefreshAsync(cancellationToken)) preparedMaxCompletionTokens = null;
@@ -1529,6 +1532,18 @@ internal sealed class RunWorker(
                 }
             }
             newGuidance = false;
+            // What the user sent while this request was prepared (a compaction can take a while) joins it now, not after the next
+            // step. Not for a repeated or continued request, and not for the last one, which may call no tool.
+            if (final is null && transientRetries == 0 && retrySeed is null && pendingPartial is null
+                && (timeProvider ?? TimeProvider.System).GetElapsedTime(steeringRead) >= SteeringRereadAfter
+                && await DeliverSteeringAsync())
+            {
+                if (skillSession is not null)
+                    messages = await PrepareSkillsAsync(skillSession, messages, logger, claim.Id,
+                        cancellationToken, atBoundary: runSequence > 1, systemRole: guidanceSystemRole);
+                newGuidance = messages.Any(message => message.OptionalSkill);
+                continue;
+            }
             // A resumed run whose provider can continue the interrupted reply sends it back as the start of this
             // assistant turn (vLLM continue_final_message); any other interruption repeats the identical request and
             // the reply is regenerated. Either way the partial already shown stays on screen (ResumedTurnStream).
@@ -2154,9 +2169,12 @@ internal sealed class RunWorker(
             // User steering accepted for this run (RunSteeringStore) joins it here, after
             // the group's saved results and before the next provider call. Native
             // steering providers receive it through their own steering lane instead.
-            if ((providerCapabilities & ProviderCapabilities.RunSteering) == 0
-                && await RunSteeringStore.DeliverAtBoundaryAsync(connectionString, claim, cancellationToken) is { } steered)
+            await DeliverSteeringAsync();
+            async Task<bool> DeliverSteeringAsync()
             {
+                if ((providerCapabilities & ProviderCapabilities.RunSteering) != 0) return false;
+                steeringRead = (timeProvider ?? TimeProvider.System).GetTimestamp();
+                if (await RunSteeringStore.DeliverAtBoundaryAsync(connectionString, claim, cancellationToken) is not { } steered) return false;
                 // A follow-up is a new user input: active memory may note it, live before the follow-up and on replay
                 // where its append starts in the run's input message.
                 var steeredNote = activeMemory is null ? null
@@ -2168,6 +2186,7 @@ internal sealed class RunWorker(
                     foreach (var change in chatter)
                         notificationBroadcaster.NotifyChannelChatter(claim.OwnerUserId, change.ConversationId, change.EventId);
                 if (steered.ClearedPendingQuestion) notificationBroadcaster?.NotifyAttentionChanged(claim.OwnerUserId);
+                return true;
             }
             if (contextTools.Pending is null) contextTools.PreviousNoOp = null;
             if (contextTools.Pending is not null)
@@ -6162,7 +6181,7 @@ internal sealed class RunWorker(
                    {CompactedHistoryPayload.Column(payloadOmit, AttachmentSql.MessageContent)},
                    m.created_at, {HarnessReasoningReplaySql.MessageContent},
                    {CompactedHistoryPayload.Column(payloadOmit, HarnessReasoningReplaySql.MessageReference)},
-                   {CompactedHistoryPayload.Column(payloadOmit, "m.delivered_inputs::text")}{CompactedHistoryPayload.FlagColumn(payloadOmit)}
+                   {CompactedHistoryPayload.Column(payloadOmit, DeliveredInput.VisiblePartsSql)}{CompactedHistoryPayload.FlagColumn(payloadOmit)}
             FROM messages m
             INNER JOIN runs r ON r.conversation_id = m.conversation_id
             {CompactedHistoryPayload.Join("m", payloadScope, isMessage: true, keep: "m.run_id = @run_id")}

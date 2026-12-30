@@ -1,4 +1,4 @@
-import { memo } from 'react'
+import { memo, useState } from 'react'
 import type { ConversationCompaction, MaintenanceFailure, Run } from './appTypes.ts'
 import type { LiveToolCallStart } from './appState.ts'
 import { MaintenanceFailureNotices } from './MaintenanceFailureNotices.tsx'
@@ -7,6 +7,8 @@ import { ConversationCompactionBubble, ToolCallStartedGroupBubble, assistantInit
 import { McpUnhostedElicitations } from './McpElicitations.tsx'
 import { DeviceUnhostedConfirmations } from './DeviceConfirmations.tsx'
 import { ProviderWaitNotice } from './ProviderWaitNotice.tsx'
+import { MessageSkills } from './MessageSkills.tsx'
+import { waitingText, type WaitingMessage, type WaitingMessages } from './pendingSteering.ts'
 
 // Live-tail neighbours of the partial bubbles: their props change only with
 // durable snapshots, so streamed deltas skip them.
@@ -34,6 +36,10 @@ type ChatLiveTailProps = {
   assistantName: string | null
   /** The server's clock minus this page's (serverClock.ts), null while unknown: a paused run's times count against it. */
   serverClockOffset: number | null
+  /** Messages for the active run that the agent has not got yet. */
+  waitingSteering: WaitingMessages
+  /** Puts one of them back in the queue; null where that is not offered. */
+  takeBackSteering: ((entryId: string) => Promise<void>) | null
 }
 
 /** Live activity rendered after the durable transcript. Each streaming delta
@@ -42,7 +48,7 @@ type ChatLiveTailProps = {
 export const ChatLiveTail = memo(function ChatLiveTail({
   partialReasoning, partialAssistant, expandReasoningBlocks, expandTools, toolCallStarts, pendingCompaction,
   latestFailedCompaction, maintenanceFailures, conversationId, providerActivity, pausedRun, assistantName,
-  serverClockOffset,
+  serverClockOffset, waitingSteering, takeBackSteering,
 }: ChatLiveTailProps) {
   const workingName = assistantName ?? 'Assistant'
   return <>
@@ -68,7 +74,34 @@ export const ChatLiveTail = memo(function ChatLiveTail({
     {/* MCP requests and device approvals whose tool call the transcript does not show (read from the conversation's live store). */}
     <McpUnhostedElicitations />
     <DeviceUnhostedConfirmations />
+    {waitingSteering.unlisted > 0 && <p className="muted" role="status">{waitingSteering.unlisted} earlier {waitingSteering.unlisted === 1 ? 'message waits' : 'messages wait'} for the agent too.</p>}
+    {waitingSteering.items.map((message) => <WaitingSteering key={message.requestId} message={message} paused={pausedRun !== null} takeBack={takeBackSteering} />)}
   </>
+})
+
+/** A message for the working agent, at the end of the transcript until the agent has it. */
+const WaitingSteering = memo(function WaitingSteering({ message, paused, takeBack }: {
+  message: WaitingMessage
+  paused: boolean
+  takeBack: ((entryId: string) => Promise<void>) | null
+}) {
+  const [busy, setBusy] = useState(false)
+  const { entryId } = message
+  const author = message.sender ?? 'user'
+  return (
+    <article aria-label={`${author}, waiting for the agent`} data-role="user" data-waiting="">
+      <div className="message-header">
+        <div className="message-label"><h3><strong>{author}</strong></h3>{message.channel && <span>from a channel</span>}</div>
+        {takeBack && entryId && <button className="message-edit" disabled={busy} onClick={() => {
+          setBusy(true)
+          void takeBack(entryId).finally(() => setBusy(false))
+        }} title="Put this message back in the queue. The agent does not get it now." type="button">{busy ? 'Taking back…' : 'Take back'}</button>}
+      </div>
+      <MessageBody content={message.shortened ? `${message.content}…` : message.content} kind="plain" />
+      <MessageSkills skills={message.skills} />
+      <p className="waiting-note" role="status">{waitingText(paused)}</p>
+    </article>
+  )
 })
 
 const PartialReasoning = memo(function PartialReasoning({ content, expand }: { content: string; expand: boolean }) {

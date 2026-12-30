@@ -705,6 +705,40 @@ public sealed partial class RunWorkerPostgreSqlTests
             finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
         }
 
+        // Given while the run still prepares (its context is read, or summarized): the request that follows carries it.
+        [PostgreSqlFact]
+        public async Task SteeringBeforeTheFirstRequestIsPartOfIt()
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                var requests = new List<JsonElement>();
+                using var client = new HttpClient(new StubHandler(async request =>
+                {
+                    using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+                    requests.Add(body.RootElement.Clone());
+                    return Sse(HttpStatusCode.OK, TextStream("Checked the tests as well."));
+                }));
+                using var broadcaster = new AssistantDeltaBroadcaster();
+                using var notifications = new UserNotificationBroadcaster();
+                using var cancellation = new RunCancellationCoordinator();
+                var steering = SteeringService(fixture, client, broadcaster, notifications, cancellation);
+                var (executor, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
+                var claim = await ClaimForProviderAsync(fixture, ProviderTypes.LlamaCpp);
+                Assert.Equal(RunSteeringRequestStatus.Pending, (await steering.ApplyAsync(fixture.UserId, fixture.RunId, "steer-early",
+                    "Also run the tests.", TestContext.Current.CancellationToken)).Status);
+                await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), client, claim, providerTurnExecutor: executor,
+                    providerPromptMetrics: metrics, providerDisplayName: label);
+
+                var messages = RequestMessages(Assert.Single(requests));
+                Assert.Equal(["Second user", "[User steering follow-up]\nAlso run the tests."],
+                    messages.TakeLast(2).Select(message => message.GetProperty("content").GetString()));
+                Assert.Equal(0L, await ScalarAsync<long>(fixture.ConnectionString,
+                    "SELECT count(*) FROM runs WHERE conversation_id=@id AND status='queued'", fixture.ConversationId));
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
         // A notice that waited for the next turn joins its input before the first request. It is no later message of its own: a
         // new native thread takes the run's last user message as its request, which must hold what the user asked.
         [PostgreSqlFact]

@@ -80,8 +80,10 @@ export const historyHoldsRun = (floor: Exclude<HistoryFloor, null>, run: RunKey)
 const beforeFloorInRun = (floor: HistoryCursor, row: { runId: string; runSequence: number | null }) =>
   row.runId === floor.runId && floor.runSequence !== null && (row.runSequence ?? -1) < floor.runSequence
 
+// A message that reached the agent during its run (`delivered`) goes with the row it follows: it takes no part in where a
+// window is cut, and the server does not count it either.
 type RunRows = {
-  messages: readonly { runId: string | null; runSequence: number | null; role: 'user' | 'assistant' }[]
+  messages: readonly { runId: string | null; runSequence: number | null; role: 'user' | 'assistant'; delivered?: object }[]
   reasoningMessages: readonly { runId: string; runSequence: number }[]
   toolExecutions: readonly { runId: string; runSequence: number; providerTurnId?: string | null }[]
 }
@@ -161,7 +163,7 @@ const cutRank = (row: HistoryCutRow) => row.kind <= 1 ? 0 : row.kind - 1
 /** One run's held rows as the window cut sees them. */
 function cutRowsOfRun(rows: RunRows, runId: string): HistoryCutRow[] {
   const cut: HistoryCutRow[] = []
-  for (const row of rows.messages) if (row.runId === runId && row.runSequence !== null)
+  for (const row of rows.messages) if (row.runId === runId && row.runSequence !== null && !row.delivered)
     cut.push({ runSequence: row.runSequence, kind: row.role === 'user' ? 0 : 1, turn: null })
   for (const row of rows.toolExecutions) if (row.runId === runId)
     cut.push({ runSequence: row.runSequence, kind: 2, turn: row.providerTurnId ?? null })
@@ -203,7 +205,7 @@ export function releasedHistoryFloor(floor: HistoryFloor | undefined, rows: Held
   if (floor === undefined || rows.messages.length + rows.toolExecutions.length <= HISTORY_RELEASE_ITEMS) return undefined
   const items = new Map<string, number>()
   const count = (runId: string | null) => { if (runId !== null) items.set(runId, (items.get(runId) ?? 0) + 1) }
-  for (const row of rows.messages) count(row.runId)
+  for (const row of rows.messages) if (!row.delivered) count(row.runId)
   for (const row of rows.toolExecutions) count(row.runId)
   const start = floor === null ? null : { id: floor.runId, createdAt: floor.createdAt }
   // An older queued or running run is held but outside the window (withinHistoryWindow).
@@ -276,16 +278,4 @@ export function withinHistoryWindow<
     runs: rows.runs.filter((run) => inWindow(run) || run.status === 'queued' || run.status === 'running'),
     toolExecutions: rows.toolExecutions.filter(ofWindowRun),
   }
-}
-
-/** The rows hold where a summary boundary is shown (transcript.ts insertCompactionBoundaries): its cutoff turn, run or
- * provider turn. A window that starts inside a run may hold a boundary made during that run or not. */
-export function compactionAnchorHeld(boundary: { cutoffKind: 'ordinary_turn' | 'run' | 'provider_turn'; cutoffSourceId: string },
-  rows: { messages: readonly { id: string; runId: string | null }[]; reasoningMessages: readonly { runId: string }[];
-    toolExecutions: readonly { runId: string; providerTurnId?: string | null }[] }): boolean {
-  const source = boundary.cutoffSourceId
-  if (boundary.cutoffKind === 'ordinary_turn') return rows.messages.some((row) => row.id === source)
-  if (boundary.cutoffKind === 'provider_turn') return rows.toolExecutions.some((row) => row.providerTurnId === source)
-  return rows.messages.some((row) => row.runId === source) || rows.toolExecutions.some((row) => row.runId === source)
-    || rows.reasoningMessages.some((row) => row.runId === source)
 }

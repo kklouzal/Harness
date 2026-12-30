@@ -4,8 +4,8 @@
 internal static class AttachmentSql
 {
     // The containing SELECT aliases messages as m.
-    internal const string MessageContent = """
-        m.content || CASE WHEN m.role='user' AND EXISTS (
+    internal const string MessageContent = DeliveredInput.VisibleContentSql + """
+         || CASE WHEN m.role='user' AND EXISTS (
             SELECT 1 FROM message_attachments a WHERE a.message_id=m.id)
         THEN E'\n\n[Harness attachments]\n'
             || (SELECT string_agg(
