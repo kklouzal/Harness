@@ -39,6 +39,16 @@ impl Env {
         self.root.join("data/harness-companion")
     }
 
+    fn paths(&self) -> harness_companion::paths::Paths {
+        harness_companion::paths::Paths {
+            install_root: self.install_root(),
+            data: self.install_root().join("state"),
+            runtime: self.root.join("run/harness-companion"),
+            autostart: self.root.join("config/autostart"),
+            menu: self.root.join("data/applications"),
+        }
+    }
+
     fn setup_file(&self, name: &str, registration_json: &[u8]) -> PathBuf {
         let bytes = append_trailer(&std::fs::read(BIN).unwrap(), registration_json);
         let path = self.root.join("downloads").join(name);
@@ -376,17 +386,11 @@ async fn a48_uninstall_works_offline_and_preserves_user_files() {
 #[tokio::test]
 async fn a46_a_second_launch_opens_harness_in_the_running_instance() {
     let env = Env::new();
-    let paths = harness_companion::paths::Paths {
-        install_root: env.install_root(),
-        data: env.install_root().join("state"),
-        runtime: env.root.join("run/harness-companion"),
-        autostart: env.root.join("config/autostart"),
-        menu: env.root.join("data/applications"),
-    };
+    let paths = env.paths();
     let _instance = harness_companion::ipc::try_acquire(&paths).unwrap().expect("the instance lock");
     let (seen, verbs) = std::sync::mpsc::channel();
     let seen = std::sync::Mutex::new(seen);
-    harness_companion::ipc::serve(&paths, std::sync::Arc::new(move |verb| seen.lock().unwrap().send(verb).unwrap())).unwrap();
+    harness_companion::ipc::serve(&paths, std::sync::Arc::new(move |verb| seen.lock().unwrap().send(verb).is_ok())).unwrap();
     // This process's session is the instance's.
     let session = harness_companion::platform::session_id();
     let conversation = "0b9d6c1e-3f52-4a77-9f6b-5a5f0c2f8b11".to_string();
@@ -402,6 +406,44 @@ async fn a46_a_second_launch_opens_harness_in_the_running_instance() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(stderr(&output).contains("another session"), "{}", stderr(&output));
     assert!(verbs.recv_timeout(std::time::Duration::from_millis(200)).is_err());
+}
+
+/// A click on a notification can come just as an update starts. Its launcher must not start the version under test a second time,
+/// whose copy ends at once and looks like a version that cannot run.
+#[test]
+fn a_start_while_an_update_is_tried_waits_for_it_and_then_opens_harness() {
+    use harness_companion::update::UpdateRecord;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+    let env = Env::new();
+    let paths = env.paths();
+    harness_companion::paths::ensure_private_dir(&paths.data).unwrap();
+    let (slot, started) = (paths.slot("2.0.0"), env.root.join("started"));
+    std::fs::create_dir_all(slot.parent().unwrap()).unwrap();
+    // It takes a moment to become the instance and another to say that it is well, as a program an antivirus looks at first.
+    let app = format!(
+        "#!/bin/sh\ntouch {started}\nsleep 1\nexec 9>>{lock}\nflock -n 9 || exit 0\nprintf '{{\"version\":\"2.0.0\",\"pid\":%s,\"state\":\"connected\"}}' $$ > {report}.t && mv {report}.t {report}\nsleep 5\n",
+        started = started.display(),
+        lock = paths.instance_lock().display(),
+        report = paths.health_report().display()
+    );
+    std::fs::write(&slot, app).unwrap();
+    std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o755)).unwrap();
+    UpdateRecord { current: Some("1.0.0".into()), pending: Some("2.0.0".into()), ..Default::default() }.save(&paths).unwrap();
+    let (seen, verbs) = std::sync::mpsc::channel();
+    let seen = std::sync::Mutex::new(seen);
+    harness_companion::ipc::serve(&paths, std::sync::Arc::new(move |verb| seen.lock().unwrap().send(verb).is_ok())).unwrap();
+
+    let mut update = env.command(Path::new(BIN)).args(["launcher", "--handoff"]).spawn().unwrap();
+    while !started.exists() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let click = env.command(Path::new(BIN)).args(["launcher", "--open"]).env("XDG_SESSION_ID", harness_companion::platform::session_id()).output().unwrap();
+    assert!(click.status.success(), "{}", stderr(&click));
+    assert_eq!(verbs.recv_timeout(Duration::from_secs(5)).unwrap(), harness_companion::ipc::Verb::Open { conversation: None, token: None });
+    assert!(update.wait().unwrap().success());
+    let record = UpdateRecord::load(&paths).unwrap();
+    assert_eq!((record.current.as_deref(), record.pending, record.bad), (Some("2.0.0"), None, vec![]));
 }
 
 #[tokio::test]

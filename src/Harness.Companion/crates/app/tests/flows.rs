@@ -1559,7 +1559,6 @@ fn turn(event_id: i64, kind: &str) -> Frame {
         conversation_id: CONVERSATION.into(),
         conversation_title: "Fix the build".into(),
         agent_name: "Nova".into(),
-        created_at: "2026-12-30T10:00:00Z".into(),
         heartbeat: None,
         approval: None,
     })
@@ -1674,6 +1673,30 @@ async fn a42_an_offered_update_downloads_resumably_verifies_and_is_ready() {
     assert_eq!(harness_companion::update::UpdateRecord::load(&bed.paths).unwrap().ready, None);
     assert!(!app.settings_snapshot().update_state.contains("ready"));
     app.begin_exit();
+}
+
+/// An open window holds an update for up to a day. Refusing an agent's work for that long would bring the update no nearer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_opened_while_an_update_waits_for_work_lets_agents_work_again() {
+    use harness_companion::update::{ReadyVersion, UpdateRecord};
+    let harness = FakeHarness::start().await;
+    harness.script(|s| s.browser_url = Some("https://harness.example".into()));
+    let (bed, _fake, app, mut session) = connected(&harness).await;
+    settle_first_update_check(&harness).await;
+    start_long_job(&mut session).await;
+    let ready = ReadyVersion { version: "2.0.0".into(), ready_at: now() - 3 * 3600, replace_launcher: false };
+    UpdateRecord { current: Some("1.0.0".into()), ready: Some(ready), ..Default::default() }.save(&bed.paths).unwrap();
+    let state = |wanted: &'static str| move |frame: &wire::DeviceStateFrame| frame.update.as_ref().is_some_and(|update| update.state == wanted);
+    app.maintenance_pass().await;
+    session.device_state(state("draining")).await;
+    assert_eq!(session.call_err("process.start", sh("true"), None).await.error.unwrap().code, codes::DEVICE_UPDATING);
+
+    app.open_harness(None, None);
+    app.maintenance_pass().await;
+    session.device_state(state("ready")).await;
+    session.call_ok("process.start", sh("true"), None).await;
+    app.begin_exit();
+    wait_for("the end of the companion", || app.exit_finished()).await;
 }
 
 /// The real run's defect: an app started under test kept the record as it read it, then wrote it back

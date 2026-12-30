@@ -59,8 +59,12 @@ pub enum Reply {
     OtherSession,
 }
 
-/// Starts the endpoint on its own thread. `handler` must return quickly.
-pub fn serve(paths: &Paths, handler: Arc<dyn Fn(Verb) + Send + Sync>) -> std::io::Result<()> {
+/// What the instance does with a request. It returns quickly, and says whether the instance took it: one that is ending does not,
+/// and gives no answer.
+pub type Handler = Arc<dyn Fn(Verb) -> bool + Send + Sync>;
+
+/// Starts the endpoint on its own thread.
+pub fn serve(paths: &Paths, handler: Handler) -> std::io::Result<()> {
     platform::serve(paths, handler)
 }
 
@@ -71,25 +75,25 @@ pub fn send(paths: &Paths, verb: Verb) -> std::io::Result<Reply> {
     let mut reply = String::new();
     let mut limited = stream.take(MAX_MESSAGE as u64);
     limited.read_to_string(&mut reply)?;
-    // An instance dying as it was asked closes without an answer, and nothing was done.
+    // An instance that is ending closes without an answer, and nothing was done.
     if reply.trim().is_empty() {
         return Err(std::io::ErrorKind::UnexpectedEof.into());
     }
     Ok(if reply.trim() == "other-session" { Reply::OtherSession } else { Reply::Done })
 }
 
-fn answer(request: &[u8], handler: &Arc<dyn Fn(Verb) + Send + Sync>) -> &'static str {
+fn answer(request: &[u8], handler: &Handler) -> &'static str {
     let text = String::from_utf8_lossy(request);
     let mut words = text.trim_end_matches('\n').split(' ');
     let (verb, session) = (words.next().unwrap_or_default(), words.next().unwrap_or_default());
     let mut word = || words.next().filter(|word| *word != "-").map(str::to_owned);
-    match verb {
-        "exit" => handler(Verb::Exit),
+    let verb = match verb {
+        "exit" => Verb::Exit,
         "open" if session != crate::platform::session_id() => return "other-session",
-        "open" => handler(Verb::Open { conversation: word().filter(|id| harness_companion_chat::is_conversation(id)), token: clean_token(word()) }),
+        "open" => Verb::Open { conversation: word().filter(|id| harness_companion_chat::is_conversation(id)), token: clean_token(word()) },
         _ => return "refused",
-    }
-    "done"
+    };
+    if handler(verb) { "done" } else { "" }
 }
 
 #[cfg(unix)]
@@ -112,7 +116,7 @@ mod platform {
         Ok(stream)
     }
 
-    pub fn serve(paths: &Paths, handler: Arc<dyn Fn(Verb) + Send + Sync>) -> std::io::Result<()> {
+    pub fn serve(paths: &Paths, handler: Handler) -> std::io::Result<()> {
         ensure_private_dir(&paths.runtime).map_err(|e| std::io::Error::other(e.to_string()))?;
         let path = socket_path(paths);
         // The instance lock is held, so any socket here is a stale one of ours.
@@ -148,7 +152,7 @@ mod platform {
         status == 0 && credentials.uid == uid
     }
 
-    fn handle(mut stream: UnixStream, handler: &Arc<dyn Fn(Verb) + Send + Sync>) {
+    fn handle(mut stream: UnixStream, handler: &Handler) {
         let mut buffer = [0u8; MAX_MESSAGE];
         let mut used = 0;
         while used < buffer.len() {
@@ -302,7 +306,7 @@ mod platform {
         }
     }
 
-    pub fn serve(paths: &Paths, handler: Arc<dyn Fn(Verb) + Send + Sync>) -> std::io::Result<()> {
+    pub fn serve(paths: &Paths, handler: Handler) -> std::io::Result<()> {
         let name: Vec<u16> = std::ffi::OsStr::new(&pipe_name(paths)).encode_wide().chain(Some(0)).collect();
         let sddl: Vec<u16> = std::ffi::OsStr::new("D:P(A;;GA;;;OW)").encode_wide().chain(Some(0)).collect();
         let mut descriptor = std::ptr::null_mut();
@@ -391,7 +395,13 @@ mod tests {
         assert!(instance_running(&paths));
         let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
         let hears = heard.clone();
-        serve(&paths, Arc::new(move |verb| hears.lock().unwrap().push(verb))).unwrap();
+        serve(&paths, Arc::new(move |verb| {
+            // The first is taken, as each until the instance ends.
+            let mut heard = hears.lock().unwrap();
+            heard.push(verb);
+            heard.len() == 1
+        }))
+        .unwrap();
         let open = |conversation: Option<&str>, token: Option<&str>| Verb::Open { conversation: conversation.map(str::to_owned), token: token.map(str::to_owned) };
         let id = "0b9d6c1e-3f52-4a77-9f6b-5a5f0c2f8b11";
         let longest = "t".repeat(MAX_TOKEN);
@@ -406,6 +416,8 @@ mod tests {
             assert_eq!(send(&paths, sent).unwrap(), Reply::Done);
             assert_eq!(heard.lock().unwrap().pop(), Some(received));
         }
+        heard.lock().unwrap().push(Verb::Exit);
+        assert_eq!(send(&paths, open(None, None)).unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof, "an instance that is ending takes no more");
         drop(guard);
         // Another test's fork can briefly share the descriptor until its exec closes it.
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);

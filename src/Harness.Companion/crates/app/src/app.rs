@@ -68,7 +68,7 @@ const DRAIN_BEFORE_EXPIRY_SECONDS: i64 = 4200;
 /// …and reconnect regardless, cancelling what remains, this long before it (spec 8.6).
 const RECONNECT_BEFORE_EXPIRY_SECONDS: i64 = 600;
 const DIAGNOSTIC_EVENTS: usize = 256;
-const HANDOFF_WAIT: Duration = Duration::from_secs(10);
+pub const HANDOFF_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Connection {
@@ -1096,7 +1096,13 @@ impl App {
         let idle_for = self.activity.last_work().unwrap_or(self.started).elapsed();
         let since_ready = Duration::from_secs((now() - ready.ready_at).max(0) as u64);
         match plan_apply(busy, self.window.shown().is_some(), idle_for, since_ready) {
-            ApplyAction::Wait => {}
+            ApplyAction::Wait => {
+                // A window opened during draining holds the update again, and refusing work until it closes would help nobody.
+                if self.update_state.lock().expect("update lock").state == "draining" {
+                    self.gate.draining.store(false, Ordering::SeqCst);
+                    self.set_update_state(UpdateState { state: "ready".into(), version: Some(ready.version), error: None });
+                }
+            }
             ApplyAction::BeginDraining => {
                 if !self.gate.draining.swap(true, Ordering::SeqCst) {
                     self.set_update_state(UpdateState { state: "draining".into(), version: Some(ready.version.clone()), error: None });
@@ -1591,13 +1597,18 @@ impl App {
     }
 
     /// Shows Harness, at a conversation if one is named. A computer that was never set up has no address to show, so it gets Settings.
-    pub fn open_harness(&self, conversation: Option<String>, token: Option<String>) {
+    /// False when the companion is ending and opens nothing more.
+    pub fn open_harness(&self, conversation: Option<String>, token: Option<String>) -> bool {
+        if self.exiting() {
+            return false;
+        }
         let config = self.config.get();
         let site = check_origin(&config.harness_url, "https").ok().and_then(|origin| harness_companion_chat::Site::new(&format!("https://{}", origin.authority)));
         match site {
             Some(site) => self.window.open(Target { site, instance_id: config.instance_id, conversation, token }),
             None => self.request_show_settings(),
         }
+        true
     }
 
     /// Settings' request for the desktop's permission dialog, off the UI thread.

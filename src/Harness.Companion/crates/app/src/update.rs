@@ -355,6 +355,16 @@ fn spawn_detached(slot: &Path, opening: &Opening) -> std::io::Result<std::proces
     start(&mut command)
 }
 
+/// Held for as long as one launcher works; the next one waits here.
+pub fn launcher_turn(paths: &Paths) -> Result<std::fs::File, Failure> {
+    let open = || {
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(paths.data.join("launcher.lock"))?;
+        file.lock().map(|()| file)
+    };
+    ensure_private_dir(&paths.data)?;
+    open().map_err(|e| Failure::io("launcher lock", e))
+}
+
 /// The launcher's whole job (spec 18.1): start the current version, check a pending one, then exit.
 /// It never monitors the running app and never restarts it, so an intentional Exit stays stopped.
 pub fn run_launcher(paths: &Paths, health_deadline: Duration, opening: &Opening) -> Result<LauncherOutcome, Failure> {

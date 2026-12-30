@@ -13,6 +13,7 @@ use harness_companion_ui::{SetupEvent, SetupIntro, SetupOutcome};
 use harness_companion::{VERSION, keystore, platform};
 use harness_companion_trust::MachinePaths;
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 const TITLE: &str = "Harness Companion";
 
@@ -162,18 +163,13 @@ fn run_launcher(args: &[String]) -> Result<(), Failure> {
     platform::let_come_forward(platform::ANY_PROCESS);
     if handoff {
         app::wait_for_handoff(&paths);
-    } else if ipc::instance_running(&paths) {
-        match open_running(&paths, opening.clone().flatten()) {
-            Ok(()) => return Ok(()),
-            // An instance on its way out holds the lock a moment longer and answers nothing. Once it
-            // is gone this launch is the one that starts it.
-            Err(failure) => {
-                app::wait_for_handoff(&paths);
-                if ipc::instance_running(&paths) {
-                    return Err(failure);
-                }
-            }
-        }
+    } else if hand_over(&paths, &opening)? {
+        return Ok(());
+    }
+    // One launcher at a time: a second one would start a version under test again, and take the end of that copy for a failure.
+    let _turn = update::launcher_turn(&paths)?;
+    if handoff && opening.is_none() && ipc::instance_running(&paths) || hand_over(&paths, &opening)? {
+        return Ok(());
     }
     match update::run_launcher(&paths, update::default_health_deadline(), &opening)? {
         LauncherOutcome::NothingInstalled => Err(Failure::new(codes::SETUP_INVALID, "No version is installed. Run a setup file.")),
@@ -183,6 +179,20 @@ fn run_launcher(args: &[String]) -> Result<(), Failure> {
         }
         LauncherOutcome::Started(_) | LauncherOutcome::Promoted(_) => Ok(()),
     }
+}
+
+/// Leaves this start to the running instance. False when none is left: one on its way out holds the lock a moment longer and
+/// takes nothing more, and then this start is the next. One on its way in does not answer yet.
+fn hand_over(paths: &Paths, opening: &Opening) -> Result<bool, Failure> {
+    let until = Instant::now() + app::HANDOFF_WAIT;
+    while ipc::instance_running(paths) {
+        match open_running(paths, opening.clone().flatten()) {
+            Ok(()) => return Ok(true),
+            Err(failure) if Instant::now() >= until => return Err(failure),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    Ok(false)
 }
 
 /// What the desktop gave this process to prove that a person started it, on Wayland and on X11.
@@ -205,8 +215,13 @@ fn open_running(paths: &Paths, conversation: Option<String>) -> Result<(), Failu
 fn run_app(opening: &Opening) -> Result<(), Failure> {
     platform::name_process();
     let paths = Paths::for_user()?;
-    let Some(_instance) = ipc::try_acquire(&paths).map_err(|e| Failure::io("instance lock", e))? else {
-        return open_running(&paths, opening.clone().flatten());
+    let _instance = loop {
+        if let Some(instance) = ipc::try_acquire(&paths).map_err(|e| Failure::io("instance lock", e))? {
+            break instance;
+        }
+        if hand_over(&paths, opening)? {
+            return Ok(());
+        }
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -244,7 +259,10 @@ fn run_app(opening: &Opening) -> Result<(), Failure> {
         &paths,
         Arc::new(move |verb| match verb {
             Verb::Open { conversation, token } => ipc_app.open_harness(conversation, token),
-            Verb::Exit => ipc_app.begin_exit(),
+            Verb::Exit => {
+                ipc_app.begin_exit();
+                true
+            }
         }),
     )
     .map_err(|e| Failure::io("instance endpoint", e))?;
