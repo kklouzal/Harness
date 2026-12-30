@@ -11,6 +11,10 @@ internal sealed class MovableExecRuntime(Func<ExecRootDescriptor, string> workin
     internal bool EarlierRelease { get; init; }
     /// <summary>Runs once the Pod has answered a move and before the server has its answer; a failure loses that answer.</summary>
     internal Func<ExecFileMoveResult, Task>? AfterMove { get; set; }
+    /// <summary>What opens connections to SSH hosts for this Pod.</summary>
+    internal IExecRuntime? Relay { get; set; }
+    public Task<(Stream? Stream, TcpRelay.Failure? Failure)> OpenTcpRelayAsync(string host, int port, TimeSpan connectTimeout, CancellationToken cancellationToken) =>
+        Relay!.OpenTcpRelayAsync(host, port, connectTimeout, cancellationToken);
     internal int Moves => Volatile.Read(ref _moves);
     private int _moves;
 

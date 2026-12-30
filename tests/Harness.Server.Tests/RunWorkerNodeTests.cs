@@ -90,9 +90,9 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
     }
 
-    private static async Task<NodeRig> NodeRigAsync(string hostname = "dev-01", bool online = true, MediaMemoryGate? memory = null)
+    private static async Task<NodeRig> NodeRigAsync(string hostname = "dev-01", bool online = true, MediaMemoryGate? memory = null, Fixture? of = null)
     {
-        var fixture = await CreateFixture();
+        var fixture = of ?? await CreateFixture();
         await ConfigureCodexProvider(fixture);
         var device = await InsertDeviceAsync(fixture, hostname);
         var configuration = PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused");
@@ -108,7 +108,8 @@ public sealed partial class RunWorkerPostgreSqlTests
 
     // Runs one native turn that makes these tool calls in order, returning each result.
     private static async Task<IReadOnlyList<HarnessToolResult>> NodeTurnAsync(NodeRig rig, RunWorker.RunClaim claim, IEnumerable<(string Tool, object Arguments)> calls,
-        ToolCallPolicyChain? policy = null, Action<HarnessTurnRequest>? observe = null, IExecRuntime? runtime = null, ExecJobStore? jobs = null, bool images = true, bool videos = true, IRuntimeSettingsAccessor? settings = null)
+        ToolCallPolicyChain? policy = null, Action<HarnessTurnRequest>? observe = null, IExecRuntime? runtime = null, ExecJobStore? jobs = null, bool images = true, bool videos = true, IRuntimeSettingsAccessor? settings = null,
+        ForegroundCommands? commands = null)
     {
         var results = new List<HarnessToolResult>();
         var executor = new DelegateTurnExecutor(async (_, request, token) =>
@@ -122,7 +123,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         await ExecuteClaimedRunAsync(rig.Fixture.ConnectionString, null, rig.Workspaces, null, claim,
             providerTurnExecutor: executor, providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution,
             nodeTools: rig.Service, toolPolicy: policy, execRuntime: runtime ?? new RecordingExecRuntime(rig.Workspaces), execJobStore: jobs,
-            runtimeSettingsAccessor: settings ?? new StaticRuntimeSettingsAccessor(100));
+            runtimeSettingsAccessor: settings ?? new StaticRuntimeSettingsAccessor(100), foregroundCommands: commands);
         return results;
     }
 
