@@ -661,7 +661,7 @@ h3 { margin: 0; color: var(--color-heading); font-size: var(--text-sm); font-wei
 .help-navigation a { color: inherit; text-decoration: none; }
 .help-content { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: var(--space-3); scroll-behavior: smooth; }
 /* A section's text flows in columns inside its own card, so a wide window shows more of it and its lines stay short. */
-.help-content > section { columns: 34rem; column-gap: var(--space-8); }
+.help-content > section { columns: 34rem; column-gap: var(--space-6); }
 .help-content > section > .surface-header { column-span: all; }
 .help-content > section > :is(h4, p:has(+ :is(ol, ul, pre, dl))) { break-after: avoid; }
 .help-content > section :is(p, li, pre, dl > div) { break-inside: avoid; }
