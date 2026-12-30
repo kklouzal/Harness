@@ -1161,7 +1161,7 @@ try {
       await page.locator('[data-view="chat"] .workspace-rail').getByRole('button', { name: /Busy conversation/ }).click()
       await page.locator('#messages-title', { hasText: 'Busy conversation' }).waitFor()
       await emitState(busy, { running: true })
-      await page.locator('.provider-switch-note', { hasText: 'The provider, model, thinking level and node are locked while work is queued or running.' }).first().waitFor()
+      await page.locator('.provider-switch-note', { hasText: 'The provider, model and thinking level are locked while work is queued or running.' }).first().waitFor()
       assert.equal(await page.locator('#conversation-model').isDisabled(), true)
       await control.getByText('1 tool · ~1.3k tokens').waitFor()
       await control.click()

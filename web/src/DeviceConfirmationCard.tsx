@@ -82,6 +82,7 @@ export function DeviceConfirmationCard({ confirmation }: { confirmation: DeviceC
         {!retired && sending === null && <> · Declines by itself in <time dateTime={confirmation.expiresAt}>{countdownText(confirmation.expiresAt, now)}</time></>}</span>
     </div>
     <h3 className="device-confirmation-title" id={titleId}>{deviceActionKindLabels[headline]} on <strong>{confirmation.node}</strong></h3>
+    {confirmation.subagent && <p className="device-confirmation-subagent muted">Asked by the subagent <strong>{confirmation.subagent}</strong></p>}
     {reasons.length === 1
       ? <p className="device-confirmation-reason">{reasons[0]}</p>
       : <ul className="device-confirmation-reason">{reasons.map(reason => <li key={reason}>{reason}</li>)}</ul>}
