@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { reconcileToolExecutions, toolBubblePresentation, toolGroupPresentation } from './appState.ts'
 import type { ExecJob } from './appTypes.ts'
-import { backgroundMovePath, isMovedCommand, withMovedCommandJobs, type MovedCommand } from './backgroundCommand.ts'
+import { backgroundMovePath, isMovedCommand, mayMoveToBackground, withMovedCommandJobs, type MovedCommand } from './backgroundCommand.ts'
 
 const running: MovedCommand = { status: 'running', exitCode: null, completedAt: null }
 const failed: MovedCommand = { status: 'failed', exitCode: 2, completedAt: '2026-12-29T10:05:00.000Z' }
@@ -37,6 +37,15 @@ test('a call outside the live snapshot learns the end of its command from its jo
   assert.equal(withMovedCommandJobs(calls, [{ ...job, status: 'running', exitCode: null, completedAt: null }]), calls)
   const known = [{ id: 'call', background: failed }]
   assert.equal(withMovedCommandJobs(known, [job]), known)
+})
+
+test('the server is asked only about running calls of a kind that can move', () => {
+  for (const name of ['exec', 'ssh', 'github__search']) {
+    assert.equal(mayMoveToBackground({ providerToolName: name, status: 'running' }), true, name)
+    assert.equal(mayMoveToBackground({ providerToolName: name, status: 'succeeded' }), false, name)
+  }
+  for (const name of ['exec_interactive', 'playwright_page', 'image_generate', 'generate_audio', null])
+    assert.equal(mayMoveToBackground({ providerToolName: name, status: 'running' }), false, String(name))
 })
 
 test('the background state of a call is validated', () => {

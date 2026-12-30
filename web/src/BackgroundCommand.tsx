@@ -1,18 +1,18 @@
 import { useContext, useEffect, useRef, useState } from 'react'
 import { api } from './appApi.ts'
 import type { ToolExecution } from './appTypes.ts'
-import { BackgroundCommandContext, backgroundMovePath } from './backgroundCommand.ts'
+import { BackgroundCommandContext, backgroundMovePath, mayMoveToBackground } from './backgroundCommand.ts'
 import { isRecord } from './jsonValues.ts'
 
 // Most commands end before the first one, and are never asked about. A command whose environment still starts can move later.
 const ASK_AFTER_MS = [2_000, 8_000, 30_000] as const
 
-/** "Run in background" on a running command, and Cancel once it runs there. Outside the collapsible tool rows, so a collapsed
+/** "Run in background" on a running command or MCP call, and Cancel once it runs there. Outside the collapsible tool rows, so a collapsed
  * group still offers both. */
 export function BackgroundCommand({ tool }: { tool: ToolExecution }) {
   const actions = useContext(BackgroundCommandContext)
   const conversationId = actions?.conversationId ?? null
-  const running = tool.providerToolName === 'exec' && tool.status === 'running'
+  const running = mayMoveToBackground(tool)
   const inBackground = tool.background?.completedAt === null
   const [available, setAvailable] = useState(false)
   const [moving, setMoving] = useState(false)
@@ -23,7 +23,7 @@ export function BackgroundCommand({ tool }: { tool: ToolExecution }) {
     if (!running || conversationId === null) return
     const controller = new AbortController()
     let timer = 0
-    // Only the server knows whether the main agent runs this command on Harness. Without a yes there is no button.
+    // Only the server knows whether this call can move, and from when on. Without a yes there is no button.
     const ask = (attempt: number) => {
       timer = window.setTimeout(() => {
         api<unknown>(backgroundMovePath(conversationId, tool.id), { signal: controller.signal })
@@ -55,7 +55,7 @@ export function BackgroundCommand({ tool }: { tool: ToolExecution }) {
     }
   }
 
-  const command = tool.command ?? 'command'
+  const command = tool.command ?? tool.providerToolName ?? 'command'
   const notice = actions.notice?.jobId === tool.id ? actions.notice : null
   return <div className="background-command" ref={line} role="group" aria-label={`Command ${command}`} tabIndex={-1}>
     <span>{inBackground ? 'Running in the background' : 'Running'}</span>
@@ -64,7 +64,7 @@ export function BackgroundCommand({ tool }: { tool: ToolExecution }) {
       ? <button className="secondary-button" disabled={actions.cancellingJobId !== null} onClick={() => actions.cancel(tool.id)} type="button">
         {actions.cancellingJobId === tool.id ? 'Cancelling…' : 'Cancel'}</button>
       : <button className="secondary-button" disabled={moving} onClick={() => void move()} type="button"
-        title="The command keeps running. The agent goes on without waiting and gets the result when it ends.">
+        title="It keeps running. The agent goes on without waiting and gets the result when it ends.">
         {moving ? 'Moving…' : 'Run in background'}</button>}
     {error && <p role="alert">{error}</p>}
     {notice?.error && <p role="alert">{notice.error}</p>}

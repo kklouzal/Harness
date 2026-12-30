@@ -807,24 +807,31 @@ try {
   const buildCall = (id, sequence, command) => ({ id, ownerUserId: owner, agentId, conversationId, runId: buildRun.id, sequence, runSequence: sequence,
     providerCallId: 'call-' + sequence, providerTurnId: 'build-turn', providerToolName: 'exec', command, status: 'running', stdout: '', stderr: '',
     error: null, exitCode: null, requestedAt: buildRun.startedAt, startedAt: buildRun.startedAt, completedAt: null, question: null })
-  const building = buildCall('build-call', 1, 'make all'), onDevice = buildCall('device-call', 2, 'device command')
+  // A command on a device that has not started there yet, an MCP call, and a tool that never moves.
+  const building = buildCall('build-call', 1, 'make all'), onDevice = buildCall('device-call', 2, 'device command'),
+    exporting = { ...buildCall('mcp-call', 3, 'files__export'), providerToolName: 'files__export' },
+    browsing = { ...buildCall('browser-call', 4, 'playwright_page'), providerToolName: 'playwright_page' }
   const moves = [], offers = []
   await page.route(url => url.pathname.startsWith(`/api/conversations/${conversationId}/tool-executions/`), async route => {
     const id = new URL(route.request().url()).pathname.split('/').at(-2)
     if (route.request().method() === 'POST') { moves.push(route); return }
     offers.push(id)
-    return route.fulfill({ json: { available: id === building.id } })
+    return route.fulfill({ json: { available: id !== onDevice.id } })
   })
   messages = [...messages, { id: 'build-message', conversationId, runId: buildRun.id, runSequence: 0, role: 'user', content: 'Build it', createdAt: buildRun.createdAt }]
   fixtureRuns = [...fixtureRuns, buildRun]
-  fixtureTools = [building, onDevice]
+  fixtureTools = [building, onDevice, exporting, browsing]
   await emit('conversation-state', snapshot(true))
   const line = page.getByRole('group', { name: 'Command make all' })
   const moveButton = line.getByRole('button', { name: 'Run in background', exact: true })
   assert.equal(await moveButton.count(), 0, 'The button is offered before the command has run for a while')
   await moveButton.waitFor()
+  await page.getByRole('group', { name: 'Command files__export' }).getByRole('button', { name: 'Run in background', exact: true }).waitFor()
   await eventually(() => offers.includes(onDevice.id))
-  assert.equal(await page.getByRole('button', { name: 'Run in background', exact: true }).count(), 1, 'A command that cannot move was offered the button')
+  assert.equal(await page.getByRole('button', { name: 'Run in background', exact: true }).count(), 2, 'A call that cannot move was offered the button')
+  assert.equal(offers.includes(browsing.id), false, 'The page asked about a tool that never moves')
+  fixtureTools = [building, onDevice]
+  await emit('conversation-state', snapshot(true))
   await moveButton.click()
   await eventually(() => moves.length === 1)
   assert.equal(await line.getByRole('button', { name: 'Moving…' }).isDisabled(), true)

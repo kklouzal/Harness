@@ -514,12 +514,12 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
                   : <small id="edit-agent-step-limit-help">Leave blank for no limit.</small>}
               </section>
               <section className={`${workspaceClasses.surface} agent-limits-surface`} aria-labelledby="agent-background-title">
-                <WorkspaceSurfaceHeader description="Experimental. A command that runs longer than this moves to the background by itself: it keeps running, the agent goes on without waiting, and Harness gives it the result when the command ends. Subagents, Cron jobs and commands on a device are not affected." title="Long commands" titleId="agent-background-title" />
+                <WorkspaceSurfaceHeader description="Experimental. A command or MCP call that runs longer than this moves to the background by itself: it keeps running, the agent goes on without waiting, and Harness gives it the result when it ends. This also applies to this agent’s subagents and to commands on devices and SSH hosts, but not to Cron jobs." title="Long commands" titleId="agent-background-title" />
                 <label htmlFor="edit-agent-background-after">Move to the background after (seconds)</label>
                 <input aria-describedby={editBackgroundAfterError ? 'edit-agent-background-after-error' : 'edit-agent-background-after-help'} aria-invalid={editBackgroundAfterError !== null} autoComplete="off" id="edit-agent-background-after" inputMode="numeric" max={AGENT_BACKGROUND_AFTER_MAX} min={AGENT_BACKGROUND_AFTER_MIN} placeholder="Never" step={1} type="number" value={editBackgroundAfter} onChange={(e) => { editDraftGenerationRef.current += 1; setEditBackgroundAfter(e.target.value); setAgentEditStatus(null) }} />
                 {editBackgroundAfterError
                   ? <small id="edit-agent-background-after-error" role="alert">{editBackgroundAfterError}</small>
-                  : <small id="edit-agent-background-after-help">Leave blank for never. The Run in background button on a running command works either way.</small>}
+                  : <small id="edit-agent-background-after-help">Leave blank for never. The Run in background button works either way.</small>}
               </section>
               <AgentActiveMemory openMemoryStatus={controls.openMemoryStatus} agentId={editingAgent.id} agentName={editingAgent.name} key={editingAgent.id} override={memoryOverride} onOverride={changeOverride} />
               <section aria-label={`Delete ${editingAgent.name}`} className="agent-danger-zone">

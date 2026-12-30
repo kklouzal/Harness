@@ -467,6 +467,10 @@ async function route(state, request) {
   if (/^\/api\/agents\/[^/]+\/cron-delivery-channels$/.test(p) && method === 'GET') return json({ items: [] })
   // Run history's list of runs with what became of each result: none recorded here.
   if (/^\/api\/cron-jobs\/[^/]+\/runs$/.test(p) && method === 'GET') return json({ items: [] })
+  // A running call that can move to the background (state.movable), and the cancellation of one that did.
+  const mover = /^\/api\/conversations\/[^/]+\/tool-executions\/([^/]+)\/background$/.exec(p)
+  if (mover) return method === 'POST' ? json({ jobId: mover[1] }) : json({ available: state.movable?.includes(mover[1]) ?? false })
+  if (/^\/api\/conversations\/[^/]+\/exec-jobs\/[^/]+\/cancel$/.test(p) && state.movable) return json({ error: 'The fixture could not cancel it.' }, 503)
   if (/^\/api\/conversations\/[^/]+\/pending-question$/.test(p)) return json({ question: null })
   // The timer a conversation waits on after yield_until (Chat's "Paused until …" notice): none here.
   if (/^\/api\/conversations\/[^/]+\/pending-wake$/.test(p)) return json({ wake: null })
@@ -3211,6 +3215,33 @@ try {
         { conversationId: childConversations.running, runId: subagentIds.running, sequence: 0, text: 'Tracing the tokenizer…', reset: true, complete: false }])
       await transcript.locator('.partial-assistant', { hasText: 'Tracing the tokenizer…' }).waitFor()
       await shot('subagents-desktop-drilldown')
+    })
+    await check('subagents: a command of the shown child moves to the background and can be cancelled there', async () => {
+      const child = childConversations.running, before = state.transcripts[child].toolExecutions
+      const building = { ...before[0], id: uuid(644), sequence: 2, runSequence: 2, providerCallId: 'call-build', providerToolName: 'exec', command: 'make child',
+        status: 'running', stdout: '', exitCode: null, completedAt: null }
+      state.movable = [building.id]
+      state.transcripts[child].toolExecutions = [...before, building]
+      await emitState(child, agentA)
+      const command = page.getByRole('region', { name: 'Subagent transcript' }).getByRole('group', { name: 'Command make child' })
+      await command.getByRole('button', { name: 'Run in background', exact: true }).click()
+      const path = `/api/conversations/${child}/tool-executions/${building.id}/background`
+      for (const until = Date.now() + 10_000; !state.requests.some(item => item.method === 'POST' && item.path === path) && Date.now() < until;) await page.waitForTimeout(50)
+      assert.equal(state.requests.filter(item => item.method === 'POST' && item.path === path).length, 1)
+      const moved = { ...building, status: 'succeeded', exitCode: 0, completedAt: stamp(24), background: { status: 'running', exitCode: null, completedAt: null } }
+      state.transcripts[child].toolExecutions = [...before, moved]
+      await emitState(child, agentA)
+      await command.getByText('Running in the background', { exact: true }).waitFor()
+      await command.getByRole('button', { name: 'Cancel', exact: true }).click()
+      await command.getByRole('alert').filter({ hasText: 'The fixture could not cancel it.' }).waitFor()
+      assert.ok(state.requests.some(item => item.method === 'POST' && item.path === `/api/conversations/${child}/exec-jobs/${building.id}/cancel`))
+      await shot('subagents-moved-command')
+      state.transcripts[child].toolExecutions = [...before, { ...moved, background: { status: 'cancelled', exitCode: null, completedAt: stamp(25) } }]
+      await emitState(child, agentA)
+      await command.waitFor({ state: 'detached' })
+      state.transcripts[child].toolExecutions = before
+      state.movable = undefined
+      await emitState(child, agentA)
     })
     await check('subagents: Stop subagent cancels only the shown child’s run, reports a failure, and goes when the run ends', async () => {
       const banner = page.getByRole('region', { name: 'Subagent view' })
