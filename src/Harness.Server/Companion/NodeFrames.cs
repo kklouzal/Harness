@@ -105,13 +105,13 @@ internal static class NodeFrames
         RecordFrameAsync("node_frames", connectionString, claim, scopeId, windowKey, anchorMessageId, stateKey, content, cancellationToken);
 
     /// <summary>
-    /// One inventory frame row (node_frames or ssh_frames, which share a shape): recorded at the run's durable input
+    /// One frame row (node_frames, ssh_frames or subagent_number_frames, which share a shape): recorded at the run's durable input
     /// under execution authority, retiring the scope's frames of other windows.
     /// </summary>
     internal static async Task<bool> RecordFrameAsync(string table, string connectionString, RunWorker.RunClaim claim, Guid scopeId,
         string windowKey, Guid anchorMessageId, string stateKey, string content, CancellationToken cancellationToken)
     {
-        if (table is not ("node_frames" or "ssh_frames")) throw new ArgumentOutOfRangeException(nameof(table));
+        if (table is not ("node_frames" or "ssh_frames" or "subagent_number_frames")) throw new ArgumentOutOfRangeException(nameof(table));
         await using var scope = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken);
         var connection = scope.Connection;
         await using var command = new NpgsqlCommand($"""
