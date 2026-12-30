@@ -231,7 +231,8 @@ Harness relies on TensorFold for the following. The launcher lives with the serv
   and checks the advertised selections with its own render probes. Harness does not read, hash or
   classify the chat template: the template is TensorFold's concern, and changing it changes nothing
   in Harness unless the advertised facts change. Without these facts, explicit thinking requests
-  fail before generation (unless the provider configures a control) and reasoning is not replayed.
+  fail before generation (unless the provider configures a control) and reasoning is not
+  [replayed](#reasoning-of-earlier-turns).
 - **Clean replies.** Reasoning is separated however the model writes it, and `content` and
   `reasoning_content` carry no literal Gemma channel, turn or think tokens. Harness does not
   normalize TensorFold's output.
@@ -248,8 +249,8 @@ or invalid fact is unknown, never guessed:
 | `thinking_control` | `{keyword, on_value, off_value, top_level}` or `{supported: false}` | The request field that turns thinking on and off. `keyword` is `enable_thinking`, `thinking`, `enable_reasoning` or `reasoning_effort`; values are distinct JSON scalars; the required boolean `top_level` is `true` only for `reasoning_effort` with string values (sent as a request field), otherwise `false` (sent as a `chat_template_kwargs` entry). Gives the `off` and `on` choices. | No on/off control: explicit `off`/`on` requests fail. |
 | `reasoning_efforts` | array of `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | The canonical effort tiers, sent as top-level `reasoning_effort`. They replace `on` as choices (with `off` when `thinking_control` gives one). | No effort tiers. |
 | `reasoning_effort_aliases` | object, earlier spelling → canonical choice | Spellings the server still accepts (for persisted selections); they normalize to the canonical choice and are not menu choices. Keys are effort names that are not themselves choices; a key or target that does not fit voids the whole object. | Only `none` → `off`, when `off` exists. |
-| `reasoning_replay_field` | `reasoning_content` or `reasoning` | The assistant-message field that carries replayed reasoning. | Reasoning is not replayed. |
-| `preserve_reasoning` | boolean | `true`: replay reasoning from every turn; `false`: only within the current user turn. | Reasoning is not replayed. |
+| `reasoning_replay_field` | `reasoning_content` or `reasoning` | The assistant-message field that carries replayed reasoning. | Reasoning is not replayed, unless a render shows that the template keeps it; then it goes in `reasoning_content`. |
+| `preserve_reasoning` | boolean | `true`: replay reasoning from every turn; `false`: only within the current user turn, unless the template has [a switch](#reasoning-of-earlier-turns) that keeps it. | Reasoning is not replayed, unless a render shows that the template keeps it. |
 | `reasoning_with_tools` | boolean | `false`: a request with tools offers only the `off` choice. | Thinking is allowed with tools. |
 | `structured_output`, `vision`, `video`, `audio` | boolean | `false` refuses JSON-schema output or that input before generation. | Not refused. |
 
@@ -649,7 +650,26 @@ A model whose list has no `none` cannot stop thinking: it gets no `off` choice, 
 that asks for thinking off fails unless the overrides below say what to send. The list names no plain
 "on" either, so background work that asks for thinking on always needs the overrides. With them, the
 override's `on` and `off` are offered beside the listed efforts. An older server without the list, and
-vLLM, advertise no thinking controls, so their choices come only from the overrides. Neither server's reasoning is replayed.
+vLLM, advertise no thinking controls, so their choices come only from the overrides.
+
+### Reasoning of earlier turns
+
+A chat template decides whether the model sees the reasoning of earlier turns. Many drop it at each new user message. The
+prompt then differs from the cached one from the previous user message on, and the server reads everything after it again:
+after a Stop, a normal end, a wake or a steering message. Harness therefore sends the reasoning of all turns
+back wherever the server or its template keeps it, and sends the template's own switch when it has one:
+
+| Provider | How Harness knows | What it sends |
+|---|---|---|
+| llama.cpp | `/props` says `chat_template_caps.supports_preserve_reasoning: true` | `reasoning_content`, and `chat_template_kwargs.preserve_reasoning: true`, which the server passes on under its template's own name |
+| vLLM | `/tokenize` renders a short conversation whose earlier turn has reasoning, first as it is, then with the switches | `reasoning`, and when only the switches keep it `chat_template_kwargs` with `preserve_thinking: true` (Qwen 3.6, Gemma 4) and `clear_thinking: false` (GLM) |
+| TensorFold | `preserve_reasoning: true`, or the same render through `/v1/tokenize` (a server says nothing when its template keeps reasoning only in requests with tools, as DeepSeek V4's does) | `reasoning_content` or the declared field, and the same switches when needed |
+
+The check generates nothing and is part of the discovery above. A template that keeps reasoning only with a switch gets the
+switch with every request, so the prompt stays the same from one request to the next. The reasoning counts in the prompt
+size, the context limit and compaction like everything else that is sent. It makes the prompt longer, but the server has it
+cached. A template that drops earlier reasoning and has no switch still reads the turns after the previous user message
+again. That is the template's rule, and Harness does not work around it.
 
 A supported binary toggle advertises `off` and `on`. Graded models advertise only their
 verified canonical efforts, with `off` only when disabling reasoning is supported.
