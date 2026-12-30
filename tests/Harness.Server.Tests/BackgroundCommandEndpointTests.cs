@@ -21,7 +21,6 @@ public sealed class BackgroundCommandEndpointTests
         var root = Directory.CreateTempSubdirectory("harness-background-").FullName;
         var workspaces = TestWorkspaces.Create(root);
         await using var runtime = new MovableExecRuntime(descriptor => workspaces.EnsureAgentWorkspace(descriptor.OwnerUserId, descriptor.AgentId));
-        ExecJobWorker? worker = null;
         try
         {
             await using var app = new DatabaseApplicationFactory(cs, owner, root, services =>
@@ -31,7 +30,9 @@ public sealed class BackgroundCommandEndpointTests
             });
             using var client = app.CreateClient();
             app.Services.GetRequiredService<DatabaseInitializationReadiness>().MarkReady();
-            worker = app.Services.GetRequiredService<ExecJobWorker>();
+            // Stopped before the application is disposed, as a host does: a worker that still waits on a disposed signal never ends.
+            var worker = app.Services.GetRequiredService<ExecJobWorker>();
+            await using var stopping = new StoppedOnDispose(worker);
             var conversation = await PostgresTestSupport.CreateConversation(client);
             var directory = workspaces.EnsureAgentWorkspace(owner.Id, conversation.AgentId);
             Guid run;
@@ -122,7 +123,6 @@ public sealed class BackgroundCommandEndpointTests
         }
         finally
         {
-            if (worker is not null) await worker.StopAsync(CancellationToken.None);
             await PostgresTestSupport.DeleteUsers(cs, owner.Id);
             Directory.Delete(root, true);
         }
@@ -160,6 +160,11 @@ public sealed class BackgroundCommandEndpointTests
             Assert.Equal(JsonValueKind.Null, (await Body(cleared)).GetProperty("backgroundAfterSeconds").ValueKind);
         }
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    private sealed class StoppedOnDispose(ExecJobWorker worker) : IAsyncDisposable
+    {
+        public ValueTask DisposeAsync() => new(worker.StopAsync(CancellationToken.None));
     }
 
     private static async Task<JsonElement> Body(HttpResponseMessage response)
