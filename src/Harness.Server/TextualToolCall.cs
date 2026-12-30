@@ -23,11 +23,10 @@ using System.Text.Json;
 // A detected call is never executed. Assistant text can echo tool-call markup from
 // untrusted web or tool content, so executing it would add a second, unvalidated
 // instruction channel beside the provider's structured tool calls. The run worker
-// instead keeps the reply and returns a bounded correction (see Correction).
+// instead keeps the reply, returns a bounded correction (see Correction) and counts
+// it as a call that cannot run (BadToolCalls).
 internal static class TextualToolCall
 {
-    // Corrections per run; the next detection fails the run instead.
-    internal const int MaxCorrectionsPerRun = 2;
     internal const string RepeatedOpener = "a repeated <tool_call> opener";
     internal const string RepeatedCloser = "a repeated </tool_call> closer";
     internal const string MissingCloser = "a missing </tool_call> closer";
@@ -99,27 +98,33 @@ internal static class TextualToolCall
     // never echoes arguments, which may carry untrusted or bulky text. It follows the
     // reply (see RunWorker.PersistNonterminalReplyAsync).
     // Only a model that writes <tool_call> envelopes is told how many to write.
-    internal static string Correction(Detection detection)
+    // plainly: the model keeps doing it, so it is told in one sentence each what not to do and what to do. Neither text
+    // depends on how often it was sent.
+    internal static string Correction(Detection detection, IReadOnlyList<HarnessToolDefinition> advertised, bool plainly = false)
     {
         ArgumentNullException.ThrowIfNull(detection);
+        ArgumentNullException.ThrowIfNull(advertised);
+        var name = detection.ToolNames[0];
+        var example = advertised.FirstOrDefault(tool => tool.Name == name) is { } tool ? BadToolCalls.Example(tool) : null;
+        var correct = example is null ? "" : $"A correct call to `{name}` has arguments like {example}. ";
+        if (plainly)
+            return "[Harness runtime correction] Your last replies tried to call tools, and none of those calls ran. The last one was " +
+                   Calls(detection) + " written as plain text " + DefectClause(detection) +
+                   ". Do not write a tool call into your answer: no tags, no code block, no JSON. Make the call with the tool interface. " +
+                   correct + "If you cannot make the call, answer the user in plain words.";
         return "[Harness runtime correction] An assistant reply in this turn contained " + Calls(detection) +
                " written as plain text " + DefectClause(detection) +
                ". It was not delivered as a structured tool call, so Harness executed nothing from it. " +
                "To run a tool, call it again through the tool interface" +
                (detection.Dsml ? "" : " with exactly one <tool_call> envelope per call (one opener and one closer)") +
-               "; otherwise answer normally.";
+               ". " + correct + "If you need no tool, answer normally.";
     }
 
-    // The run failure after MaxCorrectionsPerRun corrections. User-facing and bounded.
-    internal static string ExhaustedMessage(string providerLabel, Detection detection)
+    // What the run's failure says after BadToolCalls.Limit replies.
+    internal static string Problem(Detection detection)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(providerLabel);
         ArgumentNullException.ThrowIfNull(detection);
-        var latest = detection.Defects.Count == 0 ? "" : $" (latest {DefectClause(detection)})";
-        return $"{providerLabel} returned {Calls(detection)} as plain text instead of a structured tool call " +
-               $"{MaxCorrectionsPerRun + 1} times in this run{latest}. Harness executed " +
-               "none of them and stopped after the correction limit. Check the provider's tool-call parser and " +
-               "chat template for this model, then continue the conversation.";
+        return $"{Calls(detection)} was written as plain text {DefectClause(detection)}.";
     }
 
     private static string Calls(Detection detection)

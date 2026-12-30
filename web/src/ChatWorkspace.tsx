@@ -24,14 +24,14 @@ import {
 } from './assistantDelta.ts'
 import { useChatHistory } from './useChatHistory.ts'
 import {
-  compactionAnchorHeld, historyFloorAfterRead, historyFloorOfSnapshot, historyHoldsRun, historyListPath, historyRelease, readHistoryWindowStart, releasedHistoryFloor, withinHistoryWindow,
+  historyFloorAfterRead, historyFloorOfSnapshot, historyHoldsRun, historyListPath, historyRelease, readHistoryWindowStart, releasedHistoryFloor, withinHistoryWindow,
   type HistoryFloor, type HistoryList,
 } from './historyWindow.ts'
-import { compareTimestamps } from './timestampOrder.ts'
 import { createContentLoader, type ContentLoader } from './contentLoader.ts'
 import { decodeReasoningContentRow, mergeReasoningMessages, reasoningContentPath } from './reasoningContent.ts'
 import { decodeToolOutputRow, toolOutputPath, type ToolOutput } from './toolOutput.ts'
-import { CompactionSnapshotProtocolError, compareCompactions, latestFailedCompaction as findLatestFailedCompaction, loadSuccessfulCompaction, loadRecentCompactions, mergeHistoricalCompactions, reconcileCompactionSnapshot } from './compactionHistory.ts'
+import { CompactionSnapshotProtocolError, createCompactionReader, latestFailedCompaction as findLatestFailedCompaction, mergeHistoricalCompactions, reconcileCompactionSnapshot } from './compactionHistory.ts'
+import { createCompactionTextLoader, type CompactionText } from './compactionText.ts'
 import { decodeExecJobsScheduling } from './execJobScheduling.ts'
 import { BackgroundCommandContext, withMovedCommandJobs, type BackgroundCommandActions } from './backgroundCommand.ts'
 import { createExecJobActions, execJobNoticeForSelection, type ExecJobAction, type ExecJobNotice } from './execJobActions.ts'
@@ -40,7 +40,6 @@ import { confirmedAttachmentPublicationId, decodeUploadedAttachment, decodeUploa
   uploadedAttachmentId, uploadFileLabel } from './attachmentUploads.ts'
 import {
   appendQueuedTurn,
-  queuedTurnPreview,
   removeLocalQueuedTurn,
   transitionQueuedTurn,
   updateQueuedTurn,
@@ -138,11 +137,11 @@ import {
   type ProviderSelectionRequestIdentity,
 } from './providerSelection.ts'
 import { AcknowledgedResponseError, ApiError, api, createRequestId, jsonRequest, mergeOrdered, type ApiResponseAcknowledgement } from './appApi.ts'
-import { JumpToLatest, QuestionWaitingForSelection, UserQuestionCard, WorkspaceContent, WorkspaceEmptyState, WorkspaceFrame, WorkspaceHeader } from './AppPrimitives.tsx'
+import { JumpToLatest, QuestionAgentName, QuestionWaitingForSelection, UserQuestionCard, WorkspaceContent, WorkspaceEmptyState, WorkspaceFrame, WorkspaceHeader } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
 import { McpConversationControl } from './McpConversationPanel.tsx'
 import type { McpResourceLinkActions } from './McpResourceLinks.tsx'
-import { isMcpToolProgress, mcpPaths, readMcpAttachResult, type McpConversationSelection, type McpElicitation } from './mcp.ts'
+import { isMcpToolProgress, mcpPaths, mcpServerInUse, readMcpAttachResult, type McpConversationSelection, type McpElicitation } from './mcp.ts'
 import type { DeviceConfirmation } from './deviceProtections.ts'
 import { McpLiveContext, createMcpLiveStore, hostedToolExecutionIds } from './mcpLiveActivity.ts'
 import { AnswerClock } from './answerDeadline.ts'
@@ -193,7 +192,7 @@ import {
 } from './appState.ts'
 import { TurnTimer } from './TurnTimer.tsx'
 import { decodeServerTime, nextServerClockOffset } from './serverClock.ts'
-import { pendingSteeringNotice, type LocalPendingSteering } from './pendingSteering.ts'
+import { waitingMessages, withoutWaiting, type LocalPendingSteering } from './pendingSteering.ts'
 import { QUEUE_ENTRY_GONE, applyQueueEdit, composeQueueList, sameServerQueue, serverQueuePath, serverQueuedAttachmentCount, withServerEntry, type QueueHold, type ServerQueuedTurn } from './serverQueue.ts'
 import { ChatComposer, TranscriptViewToggles } from './ChatComposer.tsx'
 import { ConversationFileDrop } from './ConversationFileDrop.tsx'
@@ -206,6 +205,7 @@ import { ConversationGoalBar } from './ConversationGoal.tsx'
 import type { ConversationGoal } from './goal.ts'
 import { liveOrKeptPartial } from './providerWait.ts'
 import { useEscapeStop } from './escapeStop.ts'
+import { useTypeToMessage } from './typeToMessage.ts'
 import { ChatTranscript } from './ChatTranscript.tsx'
 import { ChatSetupNotice, ConversationManageControls, ConversationRail } from './ConversationRail.tsx'
 import { NewConversationDialog } from './NewConversationDialog.tsx'
@@ -219,6 +219,7 @@ import { STORAGE_RECOVERY_POLL_MS, useCodingConversation, useCodingExecution, us
 import type { ProjectSettingsTab } from './CodingBar.tsx'
 import type { CodingInspectorTab } from './CodingInspector.tsx'
 import { LazyView } from './ViewLoading.tsx'
+import { ConversationSubagentsField, useConversationSubagentNumber } from './SubagentNumberControls.tsx'
 import { SubagentList, SubagentReadOnlyNote, SubagentTranscript } from './SubagentViews.tsx'
 import { PendingWakeNotice } from './PendingWakeNotice.tsx'
 import type { SubagentLinks } from './SubagentLink.tsx'
@@ -265,8 +266,10 @@ export type ChatWorkspaceHandle = {
   /** Coding conversations of these projects (null: maybe of any) were created, renamed or deleted elsewhere: the
    * projects are read again, and so is the conversation list of each that has one loaded. */
   projectsChangedElsewhere(projectIds: readonly string[] | null): void
-  /** A turn started in a conversation of the project. */
-  projectActivity(projectId: string, at: string): void
+  /** A turn started in a conversation of the project; `started` names it when that was just now. */
+  projectActivity(projectId: string, at: string, started: string | null): void
+  /** A turn of the conversation ended, or its question still waits: its project's row is read again. */
+  turnEnded(conversationId: string): void
   discardPendingAttachments(conversationId: string): void
   /** Asks which agent to chat with, that one (or the one used last) chosen; with one agent it is created at once. */
   newConversation(agentId?: string): void
@@ -370,7 +373,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     [conversations, directoryView.reachesBackTo, selectedConversationId])
   // Bindings are an Administrator's (the same role that gets openProjectRules); nobody else has channel conversations.
   const conversationListSignal = useMemo(() => shownChats.map((conversation) => conversation.id).sort().join(','), [shownChats])
-  const channelConversations = useChannelConversations(active && openProjectRules !== null, conversationListSignal, api)
+  const channelConversations = useChannelConversations(active && openProjectRules !== null && directoryView.status !== 'loading', conversationListSignal, api)
   const [switchingProvider, setSwitchingProvider] = useState(false)
   const [conversationProviderError, setConversationProviderError] = useState<string | null>(null)
   const [catalogRevision, setCatalogRevision] = useState(0)
@@ -419,6 +422,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   // conversation lifecycle (see the load effect).
   const [reasoningContent, setReasoningContent] = useState<ContentLoader<string> | null>(null)
   const [toolOutput, setToolOutput] = useState<ContentLoader<ToolOutput> | null>(null)
+  const [compactionText, setCompactionText] = useState<ContentLoader<CompactionText> | null>(null)
   const [runs, setRuns] = useState<Run[]>([])
   const [toolExecutions, setToolExecutions] = useState<ToolExecution[]>([])
   const conversationRowsRef = useRef({ messages, reasoningMessages, runs, toolExecutions })
@@ -463,6 +467,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const [showUsage, setShowUsage] = useViewSwitch(viewPreferences, 'chat.show-usage.v1')
   const [showHeaderControls, setShowHeaderControls] = useViewSwitch(viewPreferences, 'chat.show-header-controls.v1')
   const [showTaskLedger, setShowTaskLedger] = useViewSwitch(viewPreferences, 'chat.show-task-ledger.v1')
+  const [showSubagents, setShowSubagents] = useViewSwitch(viewPreferences, 'chat.show-subagents.v1')
   const [chatterSignals] = useState(createChatterSignals)
   const editingTurn = composerSession.sentEdit ?? null
   const [sendingTurnEdit, setSendingTurnEdit] = useState(false)
@@ -492,9 +497,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   } | null>(null)
   const [resumeRuns, setResumeRuns] = useState<Record<string, string>>({})
   const [steeringQueuedTurnId, setSteeringQueuedTurnId] = useState<string | null>(null)
-  // Steering Harness accepted for the active run's next tool step, shown only while that run is still the active
-  // one. The conversation's live state lists it (so a reload and other tabs show it too); the local copy only bridges
-  // from an accepted request to the next live state (pendingSteering.ts).
+  // Messages accepted for the active run's next step, shown at the end of the transcript only while that run is still the
+  // active one. The conversation's live state lists them (so a reload and other tabs show them too); the local copy only
+  // bridges from an accepted request to the next live state (pendingSteering.ts).
   const [pendingSteering, setPendingSteering] = useState<LocalPendingSteering | null>(null)
   const [listedPendingSteering, setListedPendingSteering] = useState<PendingSteering | null>(null)
   // The conversation's queue as the server holds it (serverQueue.ts): the live state lists it, and an accepted
@@ -580,7 +585,6 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const [loadingMessages, setLoadingMessages] = useState(false)
   /** Why the last context estimate failed (the server's reason), shown with "unavailable". */
   const [contextEstimateError, setContextEstimateError] = useState<string | null>(null)
-  const [compactionAttemptPage, setCompactionAttemptPage] = useState<{ beforeId: string | null; hasMore: boolean } | null>(null)
   // The conversation whose history read failed last: an empty transcript is then unknown, not "no messages".
   const [historyUnavailableFor, setHistoryUnavailableFor] = useState<string | null>(null)
   // The conversation whose live stream and history may load: one the chat view
@@ -594,8 +598,6 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const conversationReloadingRef = useRef(false)
   const conversationLifecycleRef = useRef(0)
   const conversationSelectionVersionRef = useRef(0)
-  const compactionPagingRef = useRef<{ conversationId: string; beforeId: string | null; coverage: 'unknown' | 'exhausted' } | null>(null)
-  const [hasEarlierCompactions, setHasEarlierCompactions] = useState(false)
   // The held history window (historyWindow.ts): its first run while older history exists, null when it is the whole
   // history, undefined until a read of this conversation succeeds. Older windows are read as the reader scrolls up.
   const historyFloorRef = useRef<HistoryFloor | undefined>(undefined)
@@ -635,9 +637,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   // The transcript's agent is the conversation's own: across an agent switch the old
   // transcript is still rendered once before the conversation state resets.
   const selectedChannelConversation = selectedConversation ? channelConversations.get(selectedConversation.id) ?? null : null
-  const conversationAgentName = selectedConversation
-    ? agents.find((agent) => agent.id === selectedConversation.agentId)?.name ?? null
-    : null
+  const conversationAgent = selectedConversation ? agents.find((agent) => agent.id === selectedConversation.agentId) ?? null : null
+  const conversationAgentName = conversationAgent?.name ?? null
   const selectedConversationModel = selectedConversation && conversationModelCatalog?.providerId === selectedConversation.providerId
     ? conversationModelCatalog.models.find((model) => model.id === selectedConversation.selectedModel) ?? null
     : null
@@ -675,20 +676,14 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const enabledProviders = providers.filter(provider => isEnabledChatProvider(provider, providerPlugins))
   const activeRun = runs.find((run) => run.status === 'queued' || run.status === 'running') ?? null
   const pendingCompaction = compactions.find((compaction) => compaction.status === 'pending') ?? null
-  const successfulCompactions = useMemo(() => {
-    // Only an explicit latest/previous-success lookup advances this floor.
-    // An old active SSE outlier must not skip unloaded successful boundaries.
-    const floor = hasEarlierCompactions
-      ? compactions.find((item) => item.id === compactionPagingRef.current?.beforeId) : undefined
-    return compactions.filter((item) => item.status === 'succeeded'
-      && (!floor || compareCompactions(item, floor) >= 0))
-  }, [compactions, hasEarlierCompactions])
+  const successfulCompactions = useMemo(() => compactions.filter((item) => item.status === 'succeeded'), [compactions])
   const latestRun = runs.at(-1) ?? null
   const timerRun = activeRun ?? latestRun
   const latestFailedCompaction = findLatestFailedCompaction(compactions, activeRun?.id ?? null, latestRun?.id ?? null)
   // A run paused for its provider keeps showing the reply received before the disconnect (liveOrKeptPartial).
   const pausedRun = activeRun?.providerWait ? activeRun : null
-  const steeringNotice = pendingSteeringNotice(listedPendingSteering, pendingSteering, activeRun?.id ?? null, pausedRun !== null)
+  const waitingSteering = useMemo(() => waitingMessages(listedPendingSteering, pendingSteering, activeRun?.id ?? null),
+    [activeRun?.id, listedPendingSteering, pendingSteering])
   const visiblePartialAssistant = liveOrKeptPartial(partialAssistant, visiblePartialText(partialAssistant, messages, runs),
     pausedRun?.id ?? null, pausedRun?.providerWait?.partialContent ?? null)
   const reasoningRunMessages = useMemo(
@@ -777,7 +772,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     const conversation = conversations.find(item => item.id === viewedSubagent.conversationId)
     return { conversationId: viewedSubagent.conversationId, status: details?.status ?? null, error: details?.error ?? null,
       branch: details?.branch ?? null, waiting: details ?? 'unknown' as const,
-      title: details?.title ?? (conversation ? subagentConversationTitle(conversation.title) : 'Subagent') }
+      name: details?.handle ?? null, title: details?.title ?? (conversation ? subagentConversationTitle(conversation.title) : 'Subagent') }
   }, [conversations, listedSubagents, selectedConversationId, viewedSubagent])
   // A shown child reads its own record (SubagentTranscript).
   const contextInjections = useContextInjections(selectedConversationId, showInjections && active && shownSubagent === null,
@@ -823,11 +818,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     storage: { report: reportCodingStorage, suspect: suspectCodingStorage },
     treeReadable: codingTreeWait === null,
   })
-  const { reloadUpstream: reloadCodingUpstream } = codingProjects
+  const { readUpstream: readCodingUpstream } = codingProjects
   const codingUpstreamKnown = codingUpstream !== undefined
   useEffect(() => {
-    if (selectedCodingProjectId && !codingUpstreamKnown) reloadCodingUpstream(selectedCodingProjectId)
-  }, [codingUpstreamKnown, reloadCodingUpstream, selectedCodingProjectId])
+    if (selectedCodingProjectId && !codingUpstreamKnown) readCodingUpstream(selectedCodingProjectId)
+  }, [codingUpstreamKnown, readCodingUpstream, selectedCodingProjectId])
   const codingStorageKnown = codingStorage !== null
   useEffect(() => {
     if (selectedCodingProjectId && codingStorageRemote && !codingStorageKnown) void checkStorage(selectedCodingProjectId)
@@ -926,15 +921,21 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const { questionByTerminalMessageId, deferredQuestionIds } = useMemo(
     () => questionCards(toolExecutions, terminalMessageIds), [terminalMessageIds, toolExecutions])
   const editedTurn = editingTurn?.conversationId === selectedConversationId ? editingTurn : null
-  // Provider, model, thinking, node and MCP choices apply to the next run, so they wait while messages are about to
+  // Provider, model, thinking and MCP choices apply to the next run, so they wait while messages are about to
   // be sent; a held queue (queueBlocksIdleActions) follows the person's next turn, which then uses the new choice.
   const selectionBusy = Boolean(activeRun) || queueBlocksIdleActions
   const switchingToBuild = codingSession.modeSwitch.status === 'pending' && codingSession.modeSwitch.target === 'build'
+  // The pickers' tooltips say why they are locked.
+  const lockedHint = selectionBusy ? `\n${conversationSelectionLockedNote}` : ''
   const conversationSelectionLocked = switchingProvider || selectionBusy || switchingToBuild || sendingTurnEdit
     || clearingContext || manualCompacting || Boolean(pendingCompaction) || Boolean(commandNotice?.pending)
+  // A turn keeps the node it started with, so the node can be changed while one runs.
+  const conversationNodeLocked = switchingProvider || switchingToBuild || sendingTurnEdit
   const conversationNode = useConversationNode({
-    conversationId: shownSubagent?.conversationId ?? selectedConversation?.id ?? null, active, locked: conversationSelectionLocked,
+    conversationId: shownSubagent?.conversationId ?? selectedConversation?.id ?? null, active, working: activeRun !== null,
+    locked: conversationNodeLocked,
   })
+  const conversationSubagents = useConversationSubagentNumber(selectedConversation?.id ?? null)
   const mediaLimits = useMemo(() => composerMediaLimits(conversationModelCatalog?.providerId === selectedConversation?.providerId ? conversationModelCatalog : null),
     [conversationModelCatalog, selectedConversation?.providerId])
   const mediaLimitsRef = useRef<ComposerMediaLimits>(mediaLimits)
@@ -1039,17 +1040,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   }, [editingQueuedTurn, queuedTurnsByConversation, setEditingQueuedTurn])
 
   const transcriptRows = useMemo(() => prepareTranscript(
-    messages, toolExecutions, reasoningMessages, runs.filter(hasRunDiagnostic), successfulCompactions,
-  ), [messages, toolExecutions, reasoningMessages, runs, successfulCompactions])
-  // An unanswered question owns an unsent answer inside its card. Keep its one
-  // carrier mounted even when background work advances the history window.
-  const retainedQuestionRowKey = useMemo(() => {
-    if (!latestQuestionExecutionId) return null
-    const messageId = terminalMessageIds.get(latestQuestionExecutionId)
-    if (messageId) return `message:${messageId}`
-    return transcriptRows.find((row) => row.kind === 'tool-group'
-      && row.tools.some((tool) => tool.id === latestQuestionExecutionId))?.key ?? null
-  }, [latestQuestionExecutionId, terminalMessageIds, transcriptRows])
+    messages, toolExecutions, reasoningMessages, runs.filter(hasRunDiagnostic), successfulCompactions, !hasOlderHistory,
+  ), [messages, toolExecutions, reasoningMessages, runs, successfulCompactions, hasOlderHistory])
   // While the reader follows the newest rows, older windows are let go again (historyWindow.ts), so a repair reads about
   // one window however long the conversation stays open. An unanswered question's run stays, with the answer in its card.
   const releaseCheckedRef = useRef<{ held: typeof conversationRowsRef.current; floor: HistoryFloor | undefined } | null>(null)
@@ -1079,36 +1071,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   [chatterFloor, chatterReady, chatterSignals, selectedConversationId])
   const chatHistory = useChatHistory(
     transcriptRows, `${selectedConversationId ?? 'none'}:${conversationReload}`,
-    hasEarlierCompactions || hasOlderHistory,
+    hasOlderHistory,
     async (signal) => {
-      const paging = compactionPagingRef.current
-      const floor = historyFloorRef.current
-      // The next older summary boundary may still lie inside the held window; otherwise the next older window comes
-      // first, and the boundaries in it are read as the reader reaches them. A window starting inside a run holds only
-      // the boundaries it anchors.
-      const oldestBoundary = paging?.coverage === 'unknown' && paging.beforeId && paging.conversationId === selectedConversationId
-        ? compactions.find((item) => item.id === paging.beforeId) : undefined
-      if (floor && !(oldestBoundary && compareTimestamps(oldestBoundary.createdAt, floor.createdAt) > 0
-        && (floor.runSequence === null || compactionAnchorHeld(oldestBoundary, conversationRowsRef.current)))) {
-        if (!olderHistoryRef.current) throw new Error('Older history is no longer available. Reload the conversation.')
-        await olderHistoryRef.current(signal)
-        return true
-      }
-      if (!paging || paging.coverage !== 'unknown' || !paging.beforeId || paging.conversationId !== selectedConversationId)
-        throw new Error('Older history is no longer available. Reload the conversation.')
-      const cursor = compactions.find((item) => item.id === paging.beforeId)
-      if (!cursor) throw new Error('The history boundary changed. Reload the conversation.')
-      const boundary = await loadSuccessfulCompaction(paging.conversationId, cursor, signal)
-      if (signal.aborted || compactionPagingRef.current !== paging
-        || selectedConversationIdRef.current !== paging.conversationId) return
-      compactionPagingRef.current = { conversationId: paging.conversationId,
-        beforeId: boundary?.id ?? paging.beforeId, coverage: boundary ? 'unknown' : 'exhausted' }
-      const snapshot = compactionSnapshotRef.current
-      setCompactions((current) => mergeHistoricalCompactions(current, boundary ? [boundary] : [], snapshot?.items ?? null, snapshot?.complete))
-      setHasEarlierCompactions(boundary !== null)
-      return false
+      if (!olderHistoryRef.current) throw new Error('Older history is no longer available. Reload the conversation.')
+      await olderHistoryRef.current(signal)
     },
-    retainedQuestionRowKey,
     releaseOlderHistory,
   )
   // A search hit opens its conversation at the message. The rail asks (openMessageHit); once the conversation is the
@@ -1162,7 +1129,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   }, [foundMessageRequests, selectedConversationId, loadingMessages, settledConversationId, transcriptRows])
   const shownPendingCards = pendingCards !== null && pendingCards.conversationId === selectedConversationId && shownSubagent === null
     ? pendingCards : EMPTY_PENDING_CARDS
-  const mcpHostedTools = useMemo(() => hostedToolExecutionIds(chatHistory.rows), [chatHistory.rows])
+  const mcpHostedTools = useMemo(() => hostedToolExecutionIds(transcriptRows), [transcriptRows])
   // One commit places each card beside its tool call or at the end of the live tail.
   useLayoutEffect(() => {
     mcpLive.setElicitations(selectedConversationId, shownPendingCards.elicitations, mcpHostedTools)
@@ -1284,8 +1251,6 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setRuns([])
     setToolExecutions([])
     setCompactions([])
-    compactionPagingRef.current = null
-    setCompactionAttemptPage(null)
     compactionSnapshotRef.current = null
     historyFloorRef.current = undefined
     setHasOlderHistory(false)
@@ -1298,7 +1263,6 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setGoal(null)
     setListedPendingSteering(null)
     setServerQueue(EMPTY_SERVER_QUEUE)
-    setHasEarlierCompactions(false)
     setToolCallStarts([])
     setProviderProgress(null)
     mcpLive.clearProgress()
@@ -1318,6 +1282,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setPartialReasoning(null)
     setReasoningContent(null)
     setToolOutput(null)
+    setCompactionText(null)
     setCodingSnapshot(null)
     setSubagentSnapshot(null)
   }
@@ -1343,8 +1308,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       read: (ids, signal) => api<unknown>(toolOutputPath(conversationId, ids), { signal }),
       decodeRow: decodeToolOutputRow,
     })
+    const compactionTextLoader = createCompactionTextLoader(conversationId)
+    const compactionReader = createCompactionReader(conversationId)
     setReasoningContent(reasoningContentLoader)
     setToolOutput(toolOutputLoader)
+    setCompactionText(compactionTextLoader)
     let stopEvents = () => {}
     let receivedSnapshot = false
     let receivedConnectionSnapshot = false
@@ -1420,6 +1388,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       setCompactions(nextCompactions)
       setMaintenanceFailures(snapshot.maintenanceFailures ?? [])
       setTaskLedger(snapshot.taskLedger)
+      conversationSubagents.observe({ conversationId, number: snapshot.subagentNumber ?? null })
       setGoal(snapshot.goal ?? null)
       setListedPendingSteering(snapshot.pendingSteering ?? null)
       setPendingSteering(null)
@@ -1705,12 +1674,15 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         ] as const
         reads.push(...requests)
         const [olderMessages, olderReasoning, olderRuns, olderTools] = await Promise.all(requests)
-        if (!isCurrentLifecycle() || historyFloorRef.current !== floor) return false
         const next = historyFloorAfterRead(from, [...olderRuns, { id: floor.runId, createdAt: floor.createdAt }])
+        const olderCompactions = await compactionReader.cover(next?.createdAt ?? null, readSignal)
+        if (!isCurrentLifecycle() || historyFloorRef.current !== floor) return false
         setMessages((current) => mergeOrdered(current, olderMessages))
         setReasoningMessages((current) => mergeReasoningMessages(current, olderReasoning))
         setRuns((current) => reconcileRuns(current, olderRuns))
         setToolExecutions((current) => reconcileToolExecutions(current, olderTools))
+        if (olderCompactions.length > 0) setCompactions((current) => mergeHistoricalCompactions(current, olderCompactions,
+          compactionSnapshotRef.current?.items ?? null, compactionSnapshotRef.current?.complete))
         historyFloorRef.current = next
         setHasOlderHistory(next !== null)
         return true
@@ -1764,17 +1736,18 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           api<unknown>(execJobsPath(conversationId), {
             signal: readSignal,
           }).then(decodeExecJobsScheduling),
-          loadRecentCompactions(conversationId, readSignal),
+          compactionReader.recent(readSignal),
           api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/attachments`, {
             signal: readSignal,
           }).then(decodeStagedAttachments),
           windowStart,
         ] as const
         readTasks = [...requests]
-        const [loadedMessages, loadedReasoning, loadedRuns, loadedTools, loadedExecJobs, loadedCompactions, loadedAttachments,
+        const [loadedMessages, loadedReasoning, loadedRuns, loadedTools, loadedExecJobs, recentCompactions, loadedAttachments,
           loadedWindowStart] = await Promise.all(requests)
+        const floor = historyFloorAfterRead(loadedWindowStart, loadedRuns)
+        const loadedCompactions = [...await compactionReader.cover(floor?.createdAt ?? null, readSignal), ...recentCompactions]
         if (isCurrentLifecycle()) {
-          const floor = historyFloorAfterRead(loadedWindowStart, loadedRuns)
           // A first read sets the window; a later one covered the held window, which an older window's read may have
           // extended meanwhile. A snapshot that set the window during a first read leaves this read's rows another
           // window's: the held one is read again instead.
@@ -1784,7 +1757,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             historyFloorRef.current = floor
             setHasOlderHistory(floor !== null)
           }
-          const checkedCompactions = reconcileCompactionSnapshot(compactionsRef.current, loadedCompactions.items, false)
+          const checkedCompactions = reconcileCompactionSnapshot(compactionsRef.current, loadedCompactions, false)
           const checkedById = new Map(checkedCompactions.map(row => [row.id, row]))
           const retainedCompactions = compactionsRef.current.map(row => {
             const incoming = checkedById.get(row.id)!
@@ -1794,7 +1767,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               return { ...incoming, active: row.active, activeKnown: row.activeKnown ?? true }
             return row
           })
-          const nextCompactions = mergeHistoricalCompactions(retainedCompactions, loadedCompactions.items,
+          const nextCompactions = mergeHistoricalCompactions(retainedCompactions, loadedCompactions,
             compactionSnapshotRef.current?.items ?? null, compactionSnapshotRef.current?.complete)
           const transition = transitionConversationLoad(loadState, { type: 'rest-succeeded' })
           loadState = transition.state
@@ -1805,12 +1778,6 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             setToolExecutions(current => reconcileReadMembership(reconcileToolExecutions(current, loadedTools), current, loadedTools, toolVersions))
           }
           setCompactions(nextCompactions)
-          if (!loadedRest) {
-            compactionPagingRef.current = { conversationId, beforeId: loadedCompactions.boundary?.id ?? null,
-              coverage: loadedCompactions.boundary ? 'unknown' : 'exhausted' }
-            setCompactionAttemptPage({ beforeId: loadedCompactions.attempts.beforeId, hasMore: loadedCompactions.attempts.hasMore })
-            setHasEarlierCompactions(loadedCompactions.boundary !== null)
-          }
           setExecJobs(current => reconcileExecJobs(current, loadedExecJobs))
           const queuedAttachmentIds = new Set(
             (composerSessionRef.current.queues[conversationId] ?? [])
@@ -1899,6 +1866,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       controller.abort()
       reasoningContentLoader.dispose()
       toolOutputLoader.dispose()
+      compactionTextLoader.dispose()
       stopEvents()
       if (olderHistoryRef.current === loadOlderHistory) olderHistoryRef.current = null
       if (conversationLifecycleRef.current === lifecycle) conversationLifecycleRef.current += 1
@@ -3238,6 +3206,23 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     void steerQueuedTurn(turn, run.id)
   }
 
+  // Takes back a message that the working agent has not got yet: it waits in the queue again, where it can be changed or removed.
+  const takeBackSteering = useStableCallback(async (entryId: string) => {
+    const conversationId = selectedConversationId
+    if (!conversationId) return
+    try {
+      const entry = decodeServerQueuedTurn(await api<unknown>(
+        `/api/conversations/${encodeURIComponent(conversationId)}/steering/${encodeURIComponent(entryId)}/take-back`, { method: 'POST' }))
+      setPendingSteering((current) => current?.requestId === entry.requestId ? null : current)
+      // Until the next live state: no longer waiting for the agent, but in the queue.
+      setListedPendingSteering((current) => current && withoutWaiting(current, entryId))
+      applyServerQueuedTurn(conversationId, entry)
+      setChannelError('mutation', null, { conversationId })
+    } catch (reason) {
+      setChannelError('mutation', reason instanceof Error ? reason.message : 'The message could not be taken back.', { conversationId })
+    }
+  })
+
   async function steerQueuedTurn(turn: QueuedTurn, runId: string) {
     const conversationId = selectedConversationId
     if (!conversationId || (queuedTurns[0]?.id !== turn.id && !turn.steerRunId)
@@ -3272,7 +3257,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       // promotion or explicitly return ownership to this tab.
       if (result.disposition !== 'restart' || result.queueRetained) {
         setPendingSteering(result.disposition === 'pending'
-          ? { runId, preview: queuedTurnPreview(turn.content, 80) } : null)
+          ? { runId, requestId: turn.id, content: turn.content, ...(turn.skills?.length ? { skills: turn.skills } : {}) } : null)
         if (!result.queueRetained) dropServerQueuedTurn(conversationId, (entry) => entry.requestId === turn.id)
         setQueuedTurnsByConversation((current) => ({
           ...current,
@@ -3564,6 +3549,17 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     }
     return null
   })
+  const stableProjectActivity = useStableCallback((projectId: string, at: string, started: string | null) => {
+    codingProjects.stampProject(projectId, at)
+    if (started) codingProjects.markWorking(projectId, started)
+  })
+  const stableTurnEnded = useStableCallback((conversationId: string) => {
+    // The selected conversation's row follows its live state (ProjectSection.tsx).
+    const projectId = conversationId === selectedConversationId ? null : stableListedCodingConversation(conversationId)?.projectId
+    if (!projectId) return
+    if (active) codingProjects.reloadConversations(projectId)
+    else stableProjectsChangedElsewhere([projectId])
+  })
   const stableConversationsDeletedElsewhere = useStableCallback((ids: readonly string[]) => {
     const shown = selectedConversationIdRef.current
     // The neighbour is chosen among the chats that remain; the list on screen still has the deleted ones.
@@ -3606,7 +3602,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     conversationsDeletedElsewhere: stableConversationsDeletedElsewhere,
     listedCodingConversation: stableListedCodingConversation,
     projectsChangedElsewhere: stableProjectsChangedElsewhere,
-    projectActivity: codingProjects.stampProject,
+    projectActivity: stableProjectActivity,
+    turnEnded: stableTurnEnded,
     discardPendingAttachments: stableDiscardPendingAttachments,
     setContextEstimate: (value: null) => setContextEstimate(value),
     showSubagent: (parentConversationId: string, conversationId: string) =>
@@ -3614,7 +3611,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     newConversation: stableNewConversation,
     newProject,
     channelChatterChanged: (change: ChatterChange) => chatterSignals.emit(change),
-  }), [chatterSignals, codingProjects.stampProject, newProject, stableNewConversation, stableReloadConversation, providerEdited, revealConversation, stableResetConversationState, stableConversationsDeletedElsewhere, stableListedCodingConversation, stableProjectsChangedElsewhere, stableDiscardPendingAttachments])
+  }), [chatterSignals, stableProjectActivity, newProject, stableNewConversation, stableReloadConversation, providerEdited, revealConversation, stableResetConversationState, stableConversationsDeletedElsewhere, stableListedCodingConversation, stableProjectsChangedElsewhere, stableTurnEnded, stableDiscardPendingAttachments])
 
   // Identity-stable handlers keep the memoized rail, transcript, composer and
   // inspector from re-rendering when only unrelated chat state changes.
@@ -3812,14 +3809,15 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         ? read(`toolExecutionId=${encodeURIComponent(selector.toolExecutionId)}`)
         : (await Promise.all(selector.subagentIds.map(id => read(`subagent=${encodeURIComponent(id)}`)))).flat(),
       open: (subagent) => { if (selectedConversationIdRef.current === parent) selectSubagent(subagent) },
-      // The team list carries the Team messages tab; without a listed member (all retired) the links offer it instead.
-      showTeam: teamListShown ? null : () => {
+      // The open team list carries the Team messages tab; without a listed member (all retired) or closed, the links offer it instead.
+      showTeam: teamListShown && showSubagents ? null : () => {
         if (selectedConversationIdRef.current !== parent) return
+        setShowSubagents(true)
         setTeamOpen(true)
         window.requestAnimationFrame(() => document.querySelector<HTMLElement>('.subagent-list-tabs [aria-selected="true"]')?.focus())
       },
     }
-  }, [selectSubagent, selectedConversationId, selectedConversationIdRef, setTeamOpen, teamListShown])
+  }, [selectSubagent, selectedConversationId, selectedConversationIdRef, setShowSubagents, setTeamOpen, showSubagents, teamListShown])
   // The task ledger is no team report: its handles open a subagent and offer nothing else.
   const taskLedgerLinks = useMemo((): SubagentLinks | null => subagentLinks && { ...subagentLinks, showTeam: null }, [subagentLinks])
   const currentMcpSelection = mcpSelection?.conversationId === selectedConversationId && !shownSubagent ? mcpSelection.selection : null
@@ -3830,7 +3828,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     const conversationId = selectedConversationId
     return {
       // A server that is off here, or known to offer no resources, would refuse every Attach: offer none.
-      serverId: name => currentMcpSelection.servers.find(server => server.name === name && server.enabled && server.capabilities?.resources !== false)?.serverId ?? null,
+      serverId: name => currentMcpSelection.servers.find(server => server.name === name && mcpServerInUse(server) && server.capabilities?.resources !== false)?.serverId ?? null,
       attach: async (serverId, uri) => {
         const attachments = readMcpAttachResult(await api<unknown>(mcpPaths.attachResource(conversationId), jsonRequest({ serverId, uri })))
         stableStageMcpAttachments(conversationId, attachments)
@@ -3872,12 +3870,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     }
   }
 
+  useTypeToMessage(active)
   const stopShownSubagent = useRef<(() => void) | null>(null)
-  useEscapeStop(active, () => ({
+  useEscapeStop(active, activeRun?.id ?? null, () => ({
     // A subagent's view hides the message box, and with it the edit.
     editingMessage: !shownSubagent && Boolean(editedTurn || editedQueuedTurn),
     subagent: shownSubagent ? stopShownSubagent.current ? 'running' : 'idle' : null,
-    running: activeRun !== null,
   }), (action) => {
     if (action === 'stop') void cancelRun()
     else if (action === 'stop-subagent') stopShownSubagent.current?.()
@@ -3904,6 +3902,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           else document.getElementById('workspace')?.focus()
         }} type="button">Reload models</button>}
     </p>}
+    {conversationSubagents.error && <p className="provider-switch-error" id="conversation-subagents-error" role="alert">{conversationSubagents.error}</p>}
     {switchingProvider && <p className="provider-switch-note" id="selection-pending" role="status">Changing conversation settings… Wait for the change to finish before sending.</p>}
     {selectedConversation && !switchingProvider && !conversationProviderError && conversationModelCatalogLoading && <p className="provider-switch-note" role="status">Loading model catalog…</p>}
     {selectedConversation && !conversationProviderError && conversationModelCatalog?.availability === 'available' && !selectedConversationModel && <p className="provider-switch-note" role="status">The saved model is not in the current provider catalog.</p>}
@@ -3950,7 +3949,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         showOlder={showOlderChats}
       />}
     >
-      <QuestionWaitingForSelection value={switchingProvider || switchingToBuild ? activeQuestionId : null}>
+      <QuestionWaitingForSelection value={switchingProvider || switchingToBuild ? activeQuestionId : null}><QuestionAgentName value={conversationAgentName}>
       <WorkspaceContent labelledBy="messages-title">
         <WorkspaceHeader
           eyebrow={openingConversation ? 'Opening…' : selectedCoding ? `Coding · ${selectedCoding.projectName}` : codingOpen ? 'Coding'
@@ -3961,17 +3960,18 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               && <TurnTimer key={timerRun.id} run={timerRun} serverClockOffset={serverClockOffset} />}
           </span>}
           titleId="messages-title"
-          disclosure={selectedConversation ? { name: 'Conversation controls', contents: 'the provider, model, thinking, node and MCP controls',
+          disclosure={selectedConversation ? { name: 'Conversation controls', contents: 'the provider, model, thinking, subagents, node and MCP controls',
             open: showHeaderControls, setOpen: setShowHeaderControls } : undefined}
           meta={selectedChannelConversation && <span className="channel-conversation-note">{channelConversationNote(selectedChannelConversation)}{' '}
             <button className="link-button" onClick={() => selectView('channel-bindings')} type="button">Channel Bindings</button></span>}
           actions={selectedConversation ? (<>
-            {/* Narrow screens: the four selection controls sit in a sheet behind this one button (styles.css); on wider
-                screens the button is hidden and the wrapper below lays its controls out in the toolbar as before. */}
+            {/* Where the header has no room for every selection control (styles.css), those left out are in a sheet
+                behind this one button; else the button is hidden and the wrapper below lays them all out in the toolbar. */}
             <button aria-controls="conversation-settings" aria-expanded={conversationSettingsOpen} aria-haspopup="dialog"
               className="conversation-settings-toggle" onClick={() => setConversationSettingsOpen(true)} ref={conversationSettingsToggleRef}
-              title="Provider, model, thinking and node of this conversation" type="button">
+              title="Provider, model, thinking, subagents and node of this conversation" type="button">
               <Icon name="sliders" /><span className="visually-hidden">Conversation settings · </span><span>{selectedConversationModel ? providerModelLabel(selectedConversationModel) : selectedConversation.selectedModel}</span>
+              {selectedReasoningEffort && <span className="conversation-settings-thinking">{selectedReasoningEffort}</span>}
             </button>
             {conversationSettingsOpen && <div aria-hidden="true" className="conversation-settings-backdrop" onClick={closeConversationSettings} />}
             <div aria-label="Conversation settings" className="conversation-settings" data-open={conversationSettingsOpen || undefined}
@@ -3981,7 +3981,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               ref={conversationSettingsRef} role={conversationSettingsOpen ? 'dialog' : 'group'}>
             <div className="conversation-settings-heading"><strong>Conversation settings</strong>
               <button onClick={closeConversationSettings} type="button">Done</button></div>
-            {conversationSettingsOpen && <p className="conversation-settings-title">{selectedConversation.title}</p>}
+            {conversationSettingsOpen && <p className="conversation-settings-title">{selectedConversation.title}{selectionBusy && <small>{conversationSelectionLockedNote}</small>}</p>}
             <label className="conversation-selection-field" htmlFor="conversation-provider">
               <span>Provider</span>
               <select
@@ -3990,7 +3990,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                 disabled={conversationSelectionLocked || enabledProviders.length === 0}
                 id="conversation-provider"
                 onChange={(event) => void switchConversationProvider(event.target.value)}
-                title={selectedConversation.providerName}
+                title={selectedConversation.providerName + lockedHint}
                 value={selectedConversation.providerId}
               >
                 {!enabledProviders.some((provider) => provider.id === selectedConversation.providerId) && <option value={selectedConversation.providerId}>{selectedConversation.providerName} (disabled)</option>}
@@ -4008,7 +4008,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                   || conversationModelCatalog.models.length === 0}
                 id="conversation-model"
                 onChange={(event) => switchConversationModel(event.target.value)}
-                title={selectedConversationModel ? providerModelLabel(selectedConversationModel) : selectedConversation.selectedModel}
+                title={(selectedConversationModel ? providerModelLabel(selectedConversationModel) : selectedConversation.selectedModel) + lockedHint}
                 value={selectedConversation.selectedModel}
               >
                 {!selectedConversationModel && (
@@ -4046,10 +4046,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                 {selectedReasoningEfforts?.map((effort) => <option key={effort} value={effort}>{effort}</option>)}
               </select>
             </label>
-            <ConversationNodeField locked={conversationSelectionLocked} state={conversationNode} />
+            {conversationAgent && <ConversationSubagentsField agentNumber={conversationAgent.subagentNumber} state={conversationSubagents} />}
+            <ConversationNodeField locked={conversationNodeLocked} state={conversationNode} />
             {conversationSettingsOpen && selectionFeedback}
             </div>
-            <McpConversationControl conversationId={shownSubagent?.conversationId ?? selectedConversation.id}
+            <McpConversationControl active={active} conversationId={shownSubagent?.conversationId ?? selectedConversation.id}
               contextTokens={contextEstimateIdentity?.conversationId === selectedConversationId ? contextEstimate?.currentPromptTokens ?? null : null}
               onSelection={reportMcpSelection} refreshKey={mcpRefreshKey} subagent={shownSubagent !== null} />
             {activeRun && <button className="run-button" disabled={cancellingRunId !== null} onClick={cancelRun} type="button"
@@ -4088,10 +4089,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         /></LazyView>}
         {!conversationSettingsOpen && selectionFeedback}
         {selectedConversation && <ConversationNodeNotes state={conversationNode} />}
-        {selectedConversation && !shownSubagent && goal && <ConversationGoalBar key={`goal:${selectedConversation.id}`} busy={Boolean(commandNotice?.pending)}
-          goal={goal} run={runGoalCommand} runActive={Boolean(activeRun)} />}
-        {selectedConversation && !shownSubagent && taskLedger && taskLedgerLinks && <TaskLedgerPanel key={selectedConversation.id}
-          ledger={taskLedger} links={taskLedgerLinks} open={showTaskLedger} setOpen={setShowTaskLedger} />}
+        {selectedConversation && !shownSubagent && (goal || taskLedger) && <div className="conversation-bars">
+          {goal && <ConversationGoalBar key={`goal:${selectedConversation.id}`} busy={Boolean(commandNotice?.pending)}
+            goal={goal} run={runGoalCommand} runActive={Boolean(activeRun)} />}
+          {taskLedger && taskLedgerLinks && <TaskLedgerPanel key={selectedConversation.id}
+            ledger={taskLedger} links={taskLedgerLinks} open={showTaskLedger} setOpen={setShowTaskLedger} />}
+        </div>}
         {selectedConversation && !shownSubagent && conciseLatestRunStatus && (
           <p
             className={`run-status ${latestRun?.status ?? ''}`}
@@ -4102,7 +4105,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         )}
         {selectedConversation && !shownSubagent && !activeRun && latestRun && <PendingWakeNotice
           key={`${selectedConversation.id}:${latestRun.id}:${latestRun.status}`} conversationId={selectedConversation.id} />}
-        {shownSubagent ? <SubagentTranscript active={active} assistantName={conversationAgentName} back={showMain}
+        {shownSubagent ? <SubagentTranscript active={active} assistantName={shownSubagent.name ?? shownSubagent.title} back={showMain}
           coding={selectedCoding !== null} conversationId={shownSubagent.conversationId} details={shownSubagent}
           expandReasoningBlocks={expandReasoningBlocks} expandTools={expandTools} key={shownSubagent.conversationId} showInjections={showInjections} stopRef={stopShownSubagent} />
         : <AnswerClock value={serverClockOffset}><McpLiveContext.Provider value={mcpLive}><BackgroundCommandContext.Provider value={backgroundCommands}><div
@@ -4110,16 +4113,13 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           ref={chatHistory.scrollerRef}
         >
           <div ref={chatHistory.contentRef}>
-            {selectedConversation && chatHistory.hasOlder && (
+            {selectedConversation && hasOlderHistory && (
               <div className="history-loader">
                 <button type="button" disabled={chatHistory.loadingOlder} onClick={chatHistory.loadOlder}>
                   {chatHistory.loadingOlder ? 'Loading older history…' : 'Load older history'}
                 </button>
                 {chatHistory.olderError && <p role="alert">{chatHistory.olderError}{' '}
                   {/reload the conversation/i.test(chatHistory.olderError) && <button onClick={stableReloadConversation} type="button">Reload conversation</button>}</p>}
-                {compactionAttemptPage?.hasMore && compactionAttemptPage.beforeId && <small>
-                  Earlier compaction attempts are outside the loaded window. Load older history shows the earlier summaries; the transcript itself is complete.
-                </small>}
               </div>
             )}
             {!selectedConversation && (openingConversation || loadingConversations || loadingAgents
@@ -4156,14 +4156,15 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               expandTools={expandTools}
               injections={showInjections ? contextInjections : null}
               chatter={chatterSource}
-              olderRowsHidden={chatHistory.hasOlder}
+              compactionText={compactionText}
+              olderRowsHidden={hasOlderHistory}
               mcpResourceLinks={mcpResourceLinks}
               presentedQuestionIds={presentedQuestionIds}
               questionAction={buildQuestionAction}
               questionByTerminalMessageId={questionByTerminalMessageId}
               queuedQuestionIds={queuedQuestionIds}
               reasoningContent={reasoningContent}
-              rows={chatHistory.rows}
+              rows={transcriptRows}
               runs={runs}
               subagentLinks={subagentLinks}
               toolOutput={toolOutput}
@@ -4181,7 +4182,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               pendingCompaction={pendingCompaction}
               providerActivity={providerActivity}
               serverClockOffset={serverClockOffset}
+              takeBackSteering={takeBackSteering}
               toolCallStarts={visibleToolCallStarts}
+              waitingSteering={waitingSteering}
             />
           </div>
         </div>
@@ -4193,7 +4196,6 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           Conversation contexts unavailable. {currentExecutionScopes ? 'Showing the last verified choices. ' : ''}{currentExecutionScopeRead.error}{' '}
           <button type="button" onClick={() => setExecutionScopeReload(revision => revision + 1)}>Retry contexts</button>
         </p>}
-        {selectedConversation && steeringNotice && <p className="provider-switch-note" role="status">{steeringNotice}</p>}
         {selectedConversation && earlierQuestion && <div className="earlier-question">
           <UserQuestionCard
             key={earlierQuestion.id}
@@ -4256,6 +4258,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           manualCompacting={manualCompacting}
           mcpSelection={currentMcpSelection}
           messageContent={messageContent}
+          draftTokens={exactEstimateReadyForCurrentDraft && normalizedCandidateMessage !== null ? contextEstimate?.candidateMessageTokens ?? null : null}
           messageLabel={messageLabel}
           pendingCompaction={Boolean(pendingCompaction)}
           postMessage={stablePostMessage}
@@ -4291,7 +4294,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           uploadingAttachments={uploadingAttachments}
         />}
         {selectedConversation && (listedSubagents || shownSubagent || teamViewOpen) && <SubagentList main={subagentMain}
-          select={selectSubagent} selectedConversationId={shownSubagent?.conversationId ?? null} subagents={listedSubagents?.items ?? EMPTY_SUBAGENTS}
+          open={showSubagents} setOpen={setShowSubagents} select={selectSubagent} selectedConversationId={shownSubagent?.conversationId ?? null} subagents={listedSubagents?.items ?? EMPTY_SUBAGENTS}
           setTeamOpen={setTeamOpen} teamConversationId={selectedConversation.id} teamOpen={teamViewOpen} teamRefreshKey={teamMessagesRefreshKey} teamTokens={listedSubagents?.teamTokens ?? null} truncated={listedSubagents?.truncated ?? false} />}
         {pendingUploadView && <section className="attachment-controls" aria-label="Pending file uploads" tabIndex={0}
           style={{ minWidth: 0, maxHeight: '45dvh', overflow: 'auto', flexShrink: 0 }}>
@@ -4343,7 +4346,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           : editedQueuedTurn || editedTurn ? 'Finish or cancel your edit before attaching files' : null}
           onFiles={stableUploadAttachments} onRefused={setAttachmentAdmissionError} />
       </WorkspaceContent>
-      </QuestionWaitingForSelection>
+      </QuestionAgentName></QuestionWaitingForSelection>
       {selectedCoding && selectedConversationId ? <LazyView label="Coding inspector" wrap={content =>
         <aside aria-label="Coding inspector" className="jobs-inspector coding-inspector collapsed">{content}</aside>}><CodingInspector
         key={selectedConversationId}

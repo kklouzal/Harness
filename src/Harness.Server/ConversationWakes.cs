@@ -1321,6 +1321,14 @@ internal sealed class ConversationWakeStore(
     private static string BoundaryAddition(string content) =>
         "\n\n[Harness event delivered between provider calls]\n" + content;
 
+    /// <summary>What was added to a run's input message (<see cref="DeliveredMessages"/>) without what set it apart there.</summary>
+    internal static string WithoutAddition(string addition)
+    {
+        var content = addition.TrimStart('\n');
+        return content.StartsWith("[Harness event delivered ", StringComparison.Ordinal) && content.IndexOf('\n') is >= 0 and var end
+            ? content[(end + 1)..] : content;
+    }
+
     private static string ExecCompletionContent(
         Guid jobId,
         Guid conversationId,

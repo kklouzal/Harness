@@ -625,10 +625,10 @@ public sealed class McpUnitTests
         Assert.Null(notice.Note);
         notice.NoRoomFor(["ref__big"]);
         notice.Switched([], ["ref__a"]);
-        Assert.Equal("The user changed this conversation's MCP tools. Switched off: ref__a; calls are refused. "
+        Assert.Equal("This conversation's MCP tools changed. Switched off: ref__a; calls are refused. "
             + "Switched on, but the context has no room for them now: ref__big; they come after the next context summary or with the next turn.", notice.Note);
         notice.Switched(["ref__big"], []);
-        Assert.Equal("MCP tools the user changed since your last turn: Now available: ref__big. Switched off: ref__a; calls are refused.", notice.StatusLine);
+        Assert.Equal("MCP tools changed since your last turn: Now available: ref__big. Switched off: ref__a; calls are refused.", notice.StatusLine);
         notice.Delivered();
         Assert.Null(notice.StatusLine);
 

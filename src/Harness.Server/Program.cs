@@ -157,7 +157,7 @@ builder.Services.AddSingleton<TensorFoldContextService>();
 builder.Services.AddSingleton<TensorFoldServerStatsReader>();
 builder.Services.AddSingleton(sp => new BackgroundProviderLoadGate(sp.GetRequiredService<TensorFoldServerStatsReader>(),
     sp.GetRequiredService<ILogger<BackgroundProviderLoadGate>>(), sp.GetRequiredService<TimeProvider>(),
-    sp.GetRequiredService<ProviderOutageTracker>()));
+    sp.GetRequiredService<ProviderOutageTracker>(), sp.GetRequiredService<RunProviderPlaces>()));
 // Pause on provider outage (ProviderOutage.cs): one tracker per provider, shared by runs and background work.
 builder.Services.AddSingleton<IProviderOutageStore, ProviderOutageStore>();
 builder.Services.AddSingleton<IProviderOutageProbe, ProviderOutageProbe>();

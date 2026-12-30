@@ -30,6 +30,7 @@ internal static class FeatureEndpoints
         app.MapGet("/api/conversations/{conversationId:guid}/reasoning-messages", ListReasoningMessagesAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/reasoning-messages/content", ListReasoningContentAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/compactions", ListCompactionsAsync);
+        app.MapGet("/api/conversations/{conversationId:guid}/compactions/{compactionId:guid}", GetCompactionAsync);
         app.MapConversationMaintenanceFailures();
         app.MapPost("/api/conversations/{conversationId:guid}/compactions", CompactOrdinaryConversationAsync);
         // Keyed by the caller's own id: another account's conversation reads as "nothing running, no outcome".
@@ -101,6 +102,7 @@ internal static class FeatureEndpoints
         app.MapGet("/api/providers/{providerId:guid}/capabilities", GetProviderCapabilitiesAsync);
         app.MapPut("/api/conversations/{conversationId:guid}/provider/{providerId:guid}", SwitchConversationProviderAsync);
         app.MapPut("/api/conversations/{conversationId:guid}/provider-selection", SelectConversationProviderAsync);
+        app.MapPut("/api/conversations/{conversationId:guid}/subagent-number", SubagentNumber.SaveAsync);
     }
 
     // The visible union, as every signed-in section consumes it (spec 8.2, 9.1): enabled shared services and the caller's
@@ -206,14 +208,30 @@ internal static class FeatureEndpoints
             if (owner is { } ownerId)
             {
                 var ownerDb = await OwnerDb.BeginAsync(connectionString, ownerId, cancellationToken);
-                await LockProviderRegistryAsync(ownerDb.Connection, ownerDb.Transaction, ownerId, cancellationToken);
-                return new(ownerDb.Connection, ownerDb.Transaction, owner, ownerDb);
+                try
+                {
+                    await LockProviderRegistryAsync(ownerDb.Connection, ownerDb.Transaction, ownerId, cancellationToken);
+                    return new(ownerDb.Connection, ownerDb.Transaction, owner, ownerDb);
+                }
+                catch
+                {
+                    await ownerDb.DisposeAsync();
+                    throw;
+                }
             }
             var connection = await SystemDb.OpenAsync(connectionString, cancellationToken);
-            var transaction = await connection.BeginTransactionAsync(cancellationToken);
-            await using (var instance = new NpgsqlCommand("SELECT 1 FROM harness_instance WHERE singleton FOR UPDATE", connection, transaction))
-                await instance.ExecuteScalarAsync(cancellationToken);
-            return new(connection, transaction, null, connection);
+            try
+            {
+                var transaction = await connection.BeginTransactionAsync(cancellationToken);
+                await using (var instance = new NpgsqlCommand("SELECT 1 FROM harness_instance WHERE singleton FOR UPDATE", connection, transaction))
+                    await instance.ExecuteScalarAsync(cancellationToken);
+                return new(connection, transaction, null, connection);
+            }
+            catch
+            {
+                await connection.DisposeAsync();
+                throw;
+            }
         }
 
         internal Task CommitAsync(CancellationToken cancellationToken) => Transaction.CommitAsync(cancellationToken);
@@ -1290,7 +1308,7 @@ internal static class FeatureEndpoints
         CancellationToken cancellationToken)
     {
         const string sql = """
-            SELECT id, owner_user_id, name, system_prompt, step_limit, gender, background_after_seconds
+            SELECT id, owner_user_id, name, system_prompt, step_limit, gender, background_after_seconds, subagent_number
             FROM agents
             WHERE owner_user_id = @owner_user_id
             ORDER BY name, id;
@@ -1330,13 +1348,15 @@ internal static class FeatureEndpoints
             return Invalid(StepLimitError);
         if (!ForegroundCommands.IsValidAfterSeconds(request.BackgroundAfterSeconds))
             return Invalid(BackgroundAfterError);
+        if (request.SubagentNumber is { } number && !SubagentNumber.IsValid(number))
+            return Invalid(SubagentNumber.Error);
         if (!AgentGender.TryRead(request.Gender, out _, out var gender))
             return Invalid(AgentGender.Error);
 
         const string sql = """
-            INSERT INTO agents (id, owner_user_id, name, system_prompt, step_limit, gender, background_after_seconds)
-            VALUES (@id, @owner_user_id, @name, @system_prompt, @step_limit, @gender, @background_after)
-            RETURNING id, owner_user_id, name, system_prompt, step_limit, gender, background_after_seconds;
+            INSERT INTO agents (id, owner_user_id, name, system_prompt, step_limit, gender, background_after_seconds, subagent_number)
+            VALUES (@id, @owner_user_id, @name, @system_prompt, @step_limit, @gender, @background_after, @subagent_number)
+            RETURNING id, owner_user_id, name, system_prompt, step_limit, gender, background_after_seconds, subagent_number;
             """;
 
         await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
@@ -1351,6 +1371,7 @@ internal static class FeatureEndpoints
         command.Parameters.Add("gender", NpgsqlTypes.NpgsqlDbType.Text).Value = (object?)gender ?? DBNull.Value;
         command.Parameters.Add("background_after", NpgsqlTypes.NpgsqlDbType.Integer).Value =
             (object?)request.BackgroundAfterSeconds ?? DBNull.Value;
+        command.Parameters.AddWithValue("subagent_number", (short)(request.SubagentNumber ?? SubagentNumber.Automatic));
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         await reader.ReadAsync(cancellationToken);
 
@@ -1379,30 +1400,38 @@ internal static class FeatureEndpoints
             return Invalid(StepLimitError);
         if (!ForegroundCommands.IsValidAfterSeconds(request.BackgroundAfterSeconds))
             return Invalid(BackgroundAfterError);
+        if (request.SubagentNumber is { } number && !SubagentNumber.IsValid(number))
+            return Invalid(SubagentNumber.Error);
         // An omitted gender stays as it is; null clears it.
         if (!AgentGender.TryRead(request.Gender, out var genderPresent, out var gender))
             return Invalid(AgentGender.Error);
 
         // The step limit is snapshotted onto each run at admission; changing it
         // affects later runs only and does not alter any provider continuation.
+        // A native provider's session is given up only for another prompt: any other setting would have it read the whole context
+        // again for nothing.
         const string sql = """
-            WITH updated AS (
+            WITH previous AS MATERIALIZED (
+                SELECT id AS agent, system_prompt AS prompt FROM agents WHERE id = @id AND owner_user_id = @owner_user_id FOR UPDATE
+            ), updated AS (
                 UPDATE agents
                 SET name = @name, system_prompt = @system_prompt, step_limit = @step_limit,
                     gender = CASE WHEN @gender_present THEN @gender ELSE gender END,
-                    background_after_seconds = @background_after
-                WHERE id = @id AND owner_user_id = @owner_user_id
-                RETURNING id, owner_user_id, name, system_prompt, step_limit, gender, background_after_seconds
+                    background_after_seconds = @background_after,
+                    subagent_number = COALESCE(@subagent_number, subagent_number)
+                FROM previous WHERE id = previous.agent
+                RETURNING id, owner_user_id, name, system_prompt, step_limit, gender, background_after_seconds, subagent_number,
+                    system_prompt IS DISTINCT FROM previous.prompt AS new_prompt
             ), reset_continuations AS (
                 UPDATE execution_scopes c
                 SET provider_continuation_id = NULL,
                     provider_continuation_fingerprint = NULL
                 WHERE c.conversation_id IN (SELECT id FROM conversations WHERE agent_id=@id)
                   AND c.owner_user_id = @owner_user_id
-                  AND EXISTS (SELECT 1 FROM updated)
+                  AND EXISTS (SELECT 1 FROM updated WHERE new_prompt)
                   AND c.provider_continuation_id IS NOT NULL
             )
-            SELECT id, owner_user_id, name, system_prompt, step_limit, gender, background_after_seconds FROM updated;
+            SELECT id, owner_user_id, name, system_prompt, step_limit, gender, background_after_seconds, subagent_number FROM updated;
             """;
 
         await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
@@ -1418,6 +1447,8 @@ internal static class FeatureEndpoints
         command.Parameters.Add("gender", NpgsqlTypes.NpgsqlDbType.Text).Value = (object?)gender ?? DBNull.Value;
         command.Parameters.Add("background_after", NpgsqlTypes.NpgsqlDbType.Integer).Value =
             (object?)request.BackgroundAfterSeconds ?? DBNull.Value;
+        // An omitted number stays as it is.
+        command.Parameters.Add("subagent_number", NpgsqlTypes.NpgsqlDbType.Smallint).Value = (object?)(short?)request.SubagentNumber ?? DBNull.Value;
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
         {
@@ -1682,13 +1713,16 @@ internal static class FeatureEndpoints
                 WHERE id = @conversation_id AND owner_user_id = @owner_user_id
             ){(narrowed ? HistoryWindow.CursorsExistSql : "")};
 
-            SELECT m.id, m.conversation_id, m.run_id, m.run_sequence, m.role, m.content, m.created_at, m.completion_tokens,
-                   NOT {TranscriptVisibility.MessageSql("m")}
+            SELECT m.id, m.conversation_id, m.run_id, m.run_sequence, m.role, {DeliveredMessages.OpeningContentSql("m")} AS content,
+                   m.created_at, m.completion_tokens, NOT {TranscriptVisibility.MessageSql("m")}, NULL::text, NULL::integer
             FROM messages m
             INNER JOIN conversations c ON c.id = m.conversation_id
             WHERE m.conversation_id = @conversation_id AND c.owner_user_id = @owner_user_id
             {(narrowed ? $"AND m.id IN ({HistoryWindow.MessageIdsSql})" : "")}
-            ORDER BY m.created_at, m.id;
+            UNION ALL
+            {DeliveredMessages.RowsSql}
+            {(narrowed ? $"AND part.id IN ({HistoryWindow.DeliveredIdsSql})" : "")}
+            ORDER BY created_at, id;
             """;
         var attachmentsSql = $"""
             SELECT attachment.message_id, attachment.id, attachment.original_file_name,
@@ -1702,8 +1736,11 @@ internal static class FeatureEndpoints
               {(narrowed ? "AND attachment.message_id = ANY(@page_ids)" : "")}
             ORDER BY attachment.message_id, attachment.ordinal;
 
-            {MessageSkillChips.MessagesSql(narrowed ? "a.message_id = ANY(@page_ids)"
-                : "a.message_id IN (SELECT id FROM messages WHERE conversation_id=@conversation_id AND owner_user_id=@owner_user_id)")}
+            {MessageSkillChips.MessagesSql(id => narrowed ? $"{id} = ANY(@page_ids)"
+                : $"""
+                  {id} IN (SELECT id FROM messages WHERE conversation_id=@conversation_id AND owner_user_id=@owner_user_id
+                      UNION ALL SELECT id FROM conversation_input_appends WHERE conversation_id=@conversation_id)
+                  """)}
             """;
 
         var messages = new List<MessageResponse>();
@@ -1835,6 +1872,19 @@ internal static class FeatureEndpoints
                         SELECT item.id FROM {table} item
                         WHERE item.run_id = window_run.id{predicate} AND {SequenceSql("window_run", "item")}
                         """))}) window_row
+                    WHERE window_run.conversation_id = @conversation_id AND window_run.owner_user_id = @owner_user_id
+                      AND {RowRunSql("window_run")}
+            """;
+
+        /// <summary>The window's delivered messages (<see cref="DeliveredMessages"/>), each at the sequence it followed.</summary>
+        internal static string DeliveredIdsSql => $"""
+            SELECT window_row.id FROM runs window_run
+                    CROSS JOIN LATERAL (
+                        SELECT item.id FROM (
+                            SELECT appended.id, appended.after_sequence AS run_sequence
+                            FROM messages input JOIN conversation_input_appends appended ON appended.message_id = input.id
+                            WHERE input.run_id = window_run.id AND input.role = 'user') item
+                        WHERE {SequenceSql("window_run", "item")}) window_row
                     WHERE window_run.conversation_id = @conversation_id AND window_run.owner_user_id = @owner_user_id
                       AND {RowRunSql("window_run")}
             """;
@@ -2150,6 +2200,28 @@ internal static class FeatureEndpoints
         return true;
     }
 
+    private const string CompactionCursorSql = """
+        SELECT created_at, id FROM conversation_compactions
+        WHERE id=@before_id AND conversation_id=@conversation_id AND owner_user_id=@owner_user_id
+        UNION ALL SELECT provider_pair_summarized_at, id FROM tool_executions
+        WHERE id=@before_id AND conversation_id=@conversation_id AND owner_user_id=@owner_user_id AND provider_pair_summarized_at IS NOT NULL
+        """;
+
+    private const string ActiveCompactionFirst = "NOT @history AND NOT @succeeded_only AND @before_id IS NULL";
+
+    internal static readonly string CompactionPageSql = $"""
+        SELECT cc.*
+        FROM (
+            SELECT compaction.* FROM ({ConversationCompactionResponse.RowsSql("@limit",
+                filter: $"(NOT @succeeded_only OR cc.status='succeeded') AND (@before_id IS NULL OR (cc.created_at, cc.id) < ({CompactionCursorSql}))",
+                order: $"({ActiveCompactionFirst} AND {ConversationCompactionResponse.ActiveSql}) DESC",
+                until: $"COALESCE((SELECT cursor.created_at FROM ({CompactionCursorSql}) cursor), 'infinity')")}) compaction
+            ORDER BY ({ActiveCompactionFirst} AND compaction.active) DESC, compaction.created_at DESC, compaction.id DESC
+            LIMIT @limit
+        ) cc
+        ORDER BY cc.created_at, cc.id;
+        """;
+
     private static async Task<IResult> ListCompactionsAsync(
         Guid conversationId,
         Guid? beforeId,
@@ -2161,45 +2233,13 @@ internal static class FeatureEndpoints
         CancellationToken cancellationToken)
     {
         if (limit is < 1 or > 50) return Invalid("Compaction page limit must be from 1 to 50.");
-        const string sql = """
+        var sql = $"""
             SELECT EXISTS (
                 SELECT 1 FROM conversations
                 WHERE id = @conversation_id AND owner_user_id = @owner_user_id
-            ) AND (@before_id IS NULL OR EXISTS (
-                SELECT 1 FROM conversation_compactions
-                WHERE id = @before_id AND conversation_id = @conversation_id
-                  AND owner_user_id = @owner_user_id
-            ));
+            ) AND (@before_id IS NULL OR EXISTS (SELECT 1 FROM ({CompactionCursorSql}) cursor));
 
-            SELECT cc.id, cc.conversation_id, cc.parent_compaction_id, cc.trigger_run_id,
-                   cc.status, cc.cutoff_kind, cc.cutoff_source_id,
-                   cc.source_unit_count, cc.source_rendered_tokens,
-                   cc.output_rendered_tokens, cc.context_tokens_before,
-                   cc.context_tokens_after, cc.context_maximum_tokens, cc.context_usage_unit,
-                   cc.content, cc.recent_content, cc.error, cc.created_at, cc.completed_at,
-                   cc.provider_name, cc.provider_model,
-                   EXISTS (SELECT 1 FROM execution_scopes s WHERE s.active_compaction_id=cc.id)
-            FROM (
-                SELECT candidate.*
-                FROM conversation_compactions candidate
-                INNER JOIN conversations selected
-                    ON selected.id = candidate.conversation_id
-                   AND selected.owner_user_id = candidate.owner_user_id
-                WHERE candidate.conversation_id = @conversation_id
-                  AND candidate.owner_user_id = @owner_user_id
-                  AND (NOT @succeeded_only OR candidate.status='succeeded')
-                  AND (@before_id IS NULL OR (candidate.created_at, candidate.id) < (
-                      SELECT cursor.created_at, cursor.id FROM conversation_compactions cursor
-                      WHERE cursor.id = @before_id AND cursor.conversation_id = @conversation_id
-                        AND cursor.owner_user_id = @owner_user_id))
-                ORDER BY (NOT @history AND NOT @succeeded_only AND @before_id IS NULL AND EXISTS (
-                             SELECT 1 FROM execution_scopes s WHERE s.active_compaction_id=candidate.id)) DESC,
-                         candidate.created_at DESC, candidate.id DESC
-                LIMIT @limit
-            ) cc
-            INNER JOIN conversations c
-                ON c.id = cc.conversation_id AND c.owner_user_id = @owner_user_id
-            ORDER BY cc.created_at, cc.id;
+            {CompactionPageSql}
             """;
         var compactions = new List<ConversationCompactionResponse>();
         await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
@@ -2218,6 +2258,35 @@ internal static class FeatureEndpoints
         while (await reader.ReadAsync(cancellationToken))
             compactions.Add(ConversationCompactionResponse.Read(reader));
         return Results.Ok(compactions);
+    }
+
+    /// <summary>The text of one summary that a compaction list names, as the agent works with it: the archive and recent summaries
+    /// of the conversation, or the summaries of the tool results that one maintenance pass shortened.</summary>
+    private static async Task<IResult> GetCompactionAsync(Guid conversationId, Guid compactionId, IConfiguration configuration,
+        CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT content, recent_content FROM conversation_compactions
+            WHERE id=@id AND conversation_id=@conversation_id AND owner_user_id=@owner_user_id AND status='succeeded';
+
+            SELECT tool.id, tool.provider_tool_name, tool.provider_pair_summary
+            FROM tool_executions tool JOIN tool_executions named ON named.id=@id AND named.conversation_id=tool.conversation_id
+                AND named.owner_user_id=tool.owner_user_id AND named.provider_pair_summarized_at=tool.provider_pair_summarized_at
+            WHERE tool.conversation_id=@conversation_id AND tool.owner_user_id=@owner_user_id AND tool.provider_pair_summarized_at IS NOT NULL
+            ORDER BY tool.requested_at, tool.id;
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("id", compactionId);
+        command.Parameters.AddWithValue("conversation_id", conversationId);
+        command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (await reader.ReadAsync(cancellationToken))
+            return Results.Ok(new CompactionTextResponse(compactionId, reader.GetString(0), reader.GetString(1), []));
+        await reader.NextResultAsync(cancellationToken);
+        var tools = new List<ToolResultSummary>();
+        while (await reader.ReadAsync(cancellationToken))
+            tools.Add(new(reader.GetGuid(0), reader.GetString(1), reader.GetString(2)));
+        return tools.Count == 0 ? ApiErrors.NotFound("compaction") : Results.Ok(new CompactionTextResponse(compactionId, "", "", tools));
     }
 
     private static async Task<IResult> CompactOrdinaryConversationAsync(
@@ -2938,7 +3007,7 @@ internal static class FeatureEndpoints
         var run = RunResponse.Read(reader, 7);
         await reader.DisposeAsync();
         message = message with { Attachments = await ReadMessageAttachmentsAsync(connection, ownerUserId, message.Id, cancellationToken) };
-        await using (var chips = new NpgsqlCommand(MessageSkillChips.MessagesSql("a.message_id=@message_id"), connection))
+        await using (var chips = new NpgsqlCommand(MessageSkillChips.MessagesSql(id => $"{id}=@message_id"), connection))
         {
             chips.Parameters.AddWithValue("owner_user_id", ownerUserId);
             chips.Parameters.AddWithValue("message_id", outcome.MessageId.Value);
@@ -3508,7 +3577,8 @@ internal static class FeatureEndpoints
 
     // Gender (AgentGender): "female", "male" or null; omitted on create is not set, omitted on update keeps it (an
     // element, so an omitted field and a JSON null differ).
-    internal sealed record CreateAgentRequest(string? Name, string? SystemPrompt, int? StepLimit = null, JsonElement Gender = default, int? BackgroundAfterSeconds = null);
+    internal sealed record CreateAgentRequest(string? Name, string? SystemPrompt, int? StepLimit = null, JsonElement Gender = default, int? BackgroundAfterSeconds = null,
+        int? SubagentNumber = null);
     internal sealed record CreateConversationRequest(string? Title);
     internal sealed record CreateMessageRequest(string? Content);
     internal sealed record CreateTurnRequest(
@@ -3660,7 +3730,7 @@ internal static class FeatureEndpoints
         internal static readonly ComposerMediaLimits Current = new(AttachmentLimits.MediaCeilingBytes, AttachmentLimits.MaxFileBytes, global::MediaLimits.DefaultBytes,
             AttachmentLimits.MaxFilesPerTurn, AttachmentLimits.MaxTurnBytes, global::MediaLimits.PreviewBytes, global::MediaLimits.ModelMediaTypes);
     }
-    private sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt, int? StepLimit, string? Gender, int? BackgroundAfterSeconds);
+    private sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt, int? StepLimit, string? Gender, int? BackgroundAfterSeconds, int SubagentNumber);
 
     private static readonly string BackgroundAfterError =
         $"The time after which commands move to the background must be omitted or null for never, or an integer from {ForegroundCommands.MinimumAfterSeconds} to {ForegroundCommands.MaximumAfterSeconds} seconds.";
@@ -3671,7 +3741,7 @@ internal static class FeatureEndpoints
     private static AgentResponse ReadAgentResponse(NpgsqlDataReader reader) => new(
         reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3),
         reader.IsDBNull(4) ? null : reader.GetInt32(4), reader.IsDBNull(5) ? null : reader.GetString(5),
-        reader.IsDBNull(6) ? null : reader.GetInt32(6));
+        reader.IsDBNull(6) ? null : reader.GetInt32(6), reader.GetInt16(7));
     /// <summary>
     /// A conversation as every conversation endpoint returns it. <paramref name="ProjectId"/> names the
     /// coding project of a coding conversation (its <c>coding_conversations</c> row, from its creation or since the

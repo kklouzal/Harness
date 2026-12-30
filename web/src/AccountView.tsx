@@ -165,6 +165,7 @@ function ProfilePanel({ setUnsaved, requestSignOut }: { setUnsaved: SetUnsaved; 
       ...(profile && { 'account-cloak-title': 'Cloak ID' }),
       'account-sign-out-title': 'Sign out',
     }} />
+    <div className="account-cards">
     <DisplayNameForm current={session.user.displayName} role={session.user.role} setUnsaved={setUnsaved} username={session.user.username} />
     <AppearanceSection />
     <ChangePasswordForm requestSignOut={requestSignOut} setUnsaved={setUnsaved} username={session.user.username} />
@@ -175,6 +176,7 @@ function ProfilePanel({ setUnsaved, requestSignOut }: { setUnsaved: SetUnsaved; 
       <WorkspaceSurfaceHeader description="This Harness has no email recovery. If you forget your password, the person who operates it can issue a one-time recovery link; an Administrator cannot reset it."
         title="Recovery" titleId="account-recovery-none-title" />
     </section>}
+    </div>
     <section className="danger-zone">
       <div><strong id="account-sign-out-title">Sign out of this browser</strong><p>Signs you out of every tab in this browser and removes unsent drafts. Work already running on the server continues.</p>
         {signOutError && <p className="error" role="alert">{signOutError}</p>}</div>

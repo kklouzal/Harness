@@ -23,7 +23,7 @@ public sealed class ToolSchemaParityTests
     {
         ["exec"] =
         [
-            """{"command":"printf ok","timeout_seconds":60,"parallel":true,"max_output_bytes":2048}""",
+            """{"command":"printf ok","timeout_seconds":60,"parallel":true,"max_output_bytes":2048,"max_output_tokens":512}""",
             """{"command":"sleep 1","background":true,"steer_on_complete":true,"timeout_seconds":-1}"""
         ],
         ["playwright_page"] =
@@ -74,7 +74,7 @@ public sealed class ToolSchemaParityTests
             $$"""{"action":"interact","session_id":"{{Id}}","input":"git chec","keys":["tab","enter"]}""",
             $$"""{"action":"close","session_id":"{{Id}}"}"""
         ],
-        ["exec_status"] = [$$"""{"job_id":"{{Id}}","wait_seconds":30,"wait_until":"started","tail_bytes":1024}"""],
+        ["exec_status"] = [$$"""{"job_id":"{{Id}}","wait_seconds":30,"wait_until":"started","tail_bytes":1024,"max_output_tokens":256}"""],
         ["exec_history"] = ["""{"limit":10,"since":"2026-10-01T00:00:00Z","status":"failed","contains":"npm","nonzero_exit":true}"""],
         ["exec_cancel"] = [$$"""{"job_id":"{{Id}}"}"""],
         ["context_status"] = ["{}"],
@@ -84,7 +84,7 @@ public sealed class ToolSchemaParityTests
         ["file_read"] =
         [
             """{"path":"a.txt","encoding":"utf8","start_line":1,"end_line":5,"line_numbers":true}""",
-            """{"path":"a.bin","encoding":"hex","start_byte":0,"max_bytes":256}""",
+            """{"path":"a.bin","encoding":"hex","start_byte":0,"max_bytes":256,"max_output_tokens":64}""",
             """{"path":"a.log","tail_lines":50}"""
         ],
         ["file_edit"] =

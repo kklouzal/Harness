@@ -209,7 +209,7 @@ internal sealed class DeviceJobSupervisor(
     {
         foreach (var owner in await AccountDirectory.AllOwnersAsync(_connectionString, token))
         {
-            var orphans = new List<(Guid Id, Guid Conversation)>();
+            var orphans = new List<(Guid Id, Guid Conversation, bool Moved)>();
             await using (var scope = await OwnerDb.ScopeAsync(_connectionString, owner, token))
             {
                 await using (var calls = new NpgsqlCommand(
@@ -220,15 +220,17 @@ internal sealed class DeviceJobSupervisor(
                     await calls.ExecuteNonQueryAsync(token);
                 }
                 await using var read = new NpgsqlCommand(
-                    "SELECT id, conversation_id FROM exec_jobs WHERE owner_user_id=@owner AND device_id IS NOT NULL AND status='running' AND device_job_id IS NULL;",
+                    "SELECT id, conversation_id, moved FROM exec_jobs WHERE owner_user_id=@owner AND device_id IS NOT NULL AND status='running' AND device_job_id IS NULL;",
                     scope.Connection, scope.Transaction);
                 read.Parameters.AddWithValue("owner", owner);
                 await using var reader = await read.ExecuteReaderAsync(token);
-                while (await reader.ReadAsync(token)) orphans.Add((reader.GetGuid(0), reader.GetGuid(1)));
+                while (await reader.ReadAsync(token)) orphans.Add((reader.GetGuid(0), reader.GetGuid(1), reader.GetBoolean(2)));
             }
-            foreach (var (id, conversation) in orphans)
-                await CompleteAsync(id, owner, conversation, "", "interrupted", null,
-                    "The server restarted while this command was being started; it may or may not have run. Inspect the device before repeating it. No command was replayed.", 0, 0, token);
+            foreach (var (id, conversation, moved) in orphans)
+                await CompleteAsync(id, owner, conversation, "", "interrupted", null, moved
+                    // Followed by the server alone after it moved to the background (ForegroundCommands), so it never has a handle here.
+                    ? "The server restarted while this command was running on the device, which ends it there. How far it got is unknown. No command was replayed."
+                    : "The server restarted while this command was being started; it may or may not have run. Inspect the device before repeating it. No command was replayed.", 0, 0, token);
         }
     }
 
@@ -425,7 +427,7 @@ internal sealed class DeviceJobSupervisor(
                 error=CASE WHEN status='cancelled' THEN error ELSE @error END,
                 stdout_bytes=@stdout_bytes, stderr_bytes=@stderr_bytes, output_drained=true
             WHERE id=@id AND owner_user_id=@owner AND device_id IS NOT NULL AND status IN ('running','cancelled')
-            RETURNING status, completed_at, exit_code, error, command, pty_rows IS NOT NULL;
+            RETURNING status, completed_at, exit_code, error, command, pty_rows IS NOT NULL, moved;
             """, connection, transaction);
         command.Parameters.AddWithValue("id", jobId);
         command.Parameters.AddWithValue("owner", ownerId);
@@ -440,6 +442,7 @@ internal sealed class DeviceJobSupervisor(
         string? finalError = null;
         string finalCommand = commandText;
         var interactive = false;
+        MovedCommandNotice? moved = null;
         await using (var reader = await command.ExecuteReaderAsync(token))
         {
             if (await reader.ReadAsync(token))
@@ -450,13 +453,14 @@ internal sealed class DeviceJobSupervisor(
                 finalError = reader.IsDBNull(3) ? null : reader.GetString(3);
                 finalCommand = reader.GetString(4);
                 interactive = reader.GetBoolean(5);
+                if (reader.GetBoolean(6)) moved = new();
             }
         }
         // ExecJobStore.CancelAsync already enqueued the wake for a cancelled job, and the unique key keeps a repeat harmless.
         // A session ends with its run or by the model's own action: only a lost device is news (17.4).
         if (finalStatus is not null && conversationWakeStore is not null && (!interactive || finalStatus == "interrupted"))
             await conversationWakeStore.EnqueueExecCompletionAsync(connection, transaction, jobId, ownerId, conversationId, finalCommand, finalStatus,
-                completedAt, finalExit, finalError, stdoutBytes, stderrBytes, token);
+                completedAt, finalExit, finalError, stdoutBytes, stderrBytes, token, moved);
         await work.CommitAsync(token);
         wakeSignal.SignalCompleted(jobId);
         conversationWakeSignal?.Signal();

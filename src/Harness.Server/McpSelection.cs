@@ -144,7 +144,7 @@ internal sealed class McpSelectionStore(McpStore store)
     /// <param name="OwnCredentialKind">On such a server: what an account enters, <c>sign_in</c> (oauth) or <c>credential</c> (a token or headers), so a page can name it; no more of the configuration than that.</param>
     internal sealed record ServerView(Guid ServerId, string Name, string Status, string? LastError, bool Enabled,
         IReadOnlyList<ToolView> Tools, int EnabledToolCount, int TokenEstimate, McpServerFeatures? Capabilities, bool OfferPrompts,
-        bool PerAccount = false, bool OwnCredential = false, string? OwnCredentialKind = null, bool OwnListingStale = false);
+        bool PerAccount = false, bool OwnCredential = false, string? OwnCredentialKind = null, bool OwnListingStale = false, bool Removed = false);
 
     /// <param name="ReachesRunningAgent">A tool switched on now reaches the conversation's running agent at its next model step
     /// (docs/mcp.md#changes-during-a-run); otherwise it comes with the next turn.</param>
@@ -239,7 +239,7 @@ internal sealed class McpSelectionStore(McpStore store)
                 if (!tool.Approved) continue;
                 // Removed tools disappear, except where this conversation still has them on.
                 if (tool.RemovedAt is not null && !enabled) continue;
-                var unavailable = !server.Config.Enabled && !server.Retired ? "An Administrator disabled this MCP server."
+                var unavailable = !server.Config.Enabled && !server.Retired ? "An Administrator switched this MCP server off."
                     : tool.RemovedAt is not null ? "The server no longer advertises this tool."
                     : tool.SchemaError;
                 // The server's own title and description, as an Administrator reviewed them.
@@ -256,7 +256,7 @@ internal sealed class McpSelectionStore(McpStore store)
                 advertised.Length, advertised.Sum(tool => tool.TokenEstimate), server.Capabilities, server.OfferPrompts,
                 server.Config.PerAccount, ownCredential,
                 !server.Config.PerAccount ? null : server.Config.AuthKind == McpAuthKinds.OAuth ? "sign_in" : "credential",
-                own is not null && server.Config.Enabled && (own.ListedAt is null || server.LastCheckedAt > own.ListedAt)));
+                own is not null && server.Config.Enabled && (own.ListedAt is null || server.LastCheckedAt > own.ListedAt), server.Retired));
         }
         return new(conversationId, effective == conversationId ? null : effective,
             effective != conversationId, await ReachesRunningAgentAsync(connection, transaction, owner, effective, token), views, views.Sum(view => view.EnabledToolCount),
@@ -307,7 +307,8 @@ internal sealed class McpSelectionStore(McpStore store)
         var before = await CountEnabledAsync(connection, transaction, conversationId, token);
         // One revision for the whole save, under the conversation's lock.
         long revision;
-        await using (var next = new NpgsqlCommand("SELECT harness_mcp_selection_revision(@conversation) + 1", connection, transaction))
+        await using (var next = new NpgsqlCommand("SELECT COALESCE(max(revision), 0) + 1 FROM mcp_conversation_servers WHERE conversation_id=@conversation",
+            connection, transaction))
         {
             next.Parameters.AddWithValue("conversation", conversationId);
             revision = (long)(await next.ExecuteScalarAsync(token))!;
@@ -324,7 +325,7 @@ internal sealed class McpSelectionStore(McpStore store)
                     case null:
                         throw McpException.InvalidField("servers", $"MCP server {change.ServerId} was not found.", "invalid_selection");
                     case false when change.Enabled == true || change.Tools?.Any(tool => tool.Enabled) == true:
-                        throw new McpException("server_disabled", "An Administrator disabled or removed this MCP server, so it cannot be switched on.");
+                        throw new McpException("server_disabled", "An Administrator switched this MCP server off or removed it, so nothing of it can be switched on here.");
                 }
             }
             await using (var upsert = new NpgsqlCommand("""

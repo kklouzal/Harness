@@ -44,7 +44,7 @@ internal static class FileTools
     // Ordered parser allow-lists; unsupported-property errors list them so a model can fix the
     // field name in one retry.
     private static readonly string[] ReadProperties =
-        ["path", "start_line", "end_line", "tail_lines", "max_bytes", "start_byte", "encoding", "line_numbers"];
+        ["path", "start_line", "end_line", "tail_lines", "max_bytes", OutputTokens.Property, "start_byte", "encoding", "line_numbers"];
     private static readonly string[] EditProperties =
         ["path", "old_text", "new_text", "replace_all", "edits", "expected_sha256", "require_sha256_match"];
     private static readonly string[] EditItemProperties = ["old_text", "new_text", "replace_all"];
@@ -62,7 +62,10 @@ internal static class FileTools
             // Common read/edit/write tool field name for the same single target file.
             ["file_path"] = "path",
             // The reference MCP file server's name for the same count of last lines.
-            ["tail"] = "tail_lines"
+            ["tail"] = "tail_lines",
+            // exec's name for the same limit, and the shorter name of the other one.
+            ["max_output_bytes"] = "max_bytes",
+            ["max_tokens"] = OutputTokens.Property
         };
     internal static readonly IReadOnlyDictionary<string, string> EditArgumentAliases =
         new Dictionary<string, string>(StringComparer.Ordinal)
@@ -242,6 +245,7 @@ internal static class FileTools
                     maximum = MaxReadContentBytes,
                     description = "Return at most this many bytes, in whole lines."
                 },
+                max_output_tokens = OutputTokens.Schema(MinReadContentBytes, MaxReadContentBytes),
                 start_byte = new
                 {
                     type = "integer",
@@ -453,7 +457,10 @@ internal static class FileTools
                 tailLines = count;
             }
             if (!TryOptionalBoundedInt(document.RootElement, ReadName, "max_bytes", MinReadContentBytes,
-                    MaxReadContentBytes, MaxReadContentBytes, out var maxBytes, out error))
+                    MaxReadContentBytes, MaxReadContentBytes, out var maxBytes, out error)
+                // Without max_bytes its default is the most there is, so the smaller one holds either way.
+                || !OutputTokens.TryLimit(document.RootElement, $"file_read argument '{OutputTokens.Property}'", true, MinReadContentBytes,
+                    MaxReadContentBytes, ref maxBytes, out error))
                 return false;
 
             if (!TryOptionalBool(document.RootElement, ReadName, "line_numbers", false, out var lineNumbers, out error))

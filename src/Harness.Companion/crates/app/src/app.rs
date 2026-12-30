@@ -217,6 +217,7 @@ impl App {
         });
         let desktop = Arc::new(DesktopManager::new(options.backend.as_ref().map(Arc::clone).map_err(Clone::clone), artifacts.clone(), lost));
         desktop.set_direct_control(config.get().direct_control);
+        desktop.set_glow(!config.get().glow_off);
         let services = Services { journal: journal.clone(), artifacts: artifacts.clone(), jobs: jobs.clone(), desktop: desktop.clone(), activity: activity.clone(), gate: gate.clone() };
         let record = UpdateRecord::load(&options.paths)?;
         let update_state = initial_update_state(&record, &options.version);
@@ -1198,6 +1199,7 @@ impl App {
                     break;
                 }
             }
+            this.desktop.wait_for_glow_to_go();
             // Step 5, after owned work: close the connection, without waiting on the network.
             this.shutdown.notify_one();
             this.wake.notify_one();
@@ -1321,7 +1323,7 @@ impl App {
             (Some(error), connection) if connection != Connection::Connected => format!("{base}: {}", error.message),
             _ => base.to_string(),
         };
-        TrayDetail { agent_stopped: self.gate.stopped.load(Ordering::SeqCst), direct_control: self.desktop.direct_control() == Some(true), reason }
+        TrayDetail { agent_stopped: self.gate.stopped.load(Ordering::SeqCst), direct_control: self.desktop.direct_control() == Some(true), glow_off: self.desktop.glow_off(), reason }
     }
 
     pub fn settings_snapshot(&self) -> SettingsSnapshot {
@@ -1353,6 +1355,7 @@ impl App {
             },
             desktop_permission_required: self.desktop.permission_required(),
             direct_control: self.desktop.direct_control(),
+            glow_off: self.desktop.glow_off(),
             version: self.options.version.clone(),
             update_state: {
                 // The state is a wire word such as `update_failed`; the Devices page shows it with spaces too.
@@ -1439,6 +1442,7 @@ impl App {
         line(&mut out, "desktop_backend", readiness.backend.unwrap_or_default());
         line(&mut out, "desktop_reason", readiness.reason.unwrap_or_default());
         line(&mut out, "direct_control", self.desktop.direct_control().map_or("not used by this desktop", |on| if on { "on" } else { "off" }).to_string());
+        line(&mut out, "screen_glow", if self.desktop.glow_off() { "off".into() } else { self.desktop.glow_problem().map_or("on".into(), |problem| format!("on, but the last one failed: {problem}")) });
         line(&mut out, "agent_stopped", self.gate.stopped.load(Ordering::SeqCst).to_string());
         let record = self.update_record();
         line(&mut out, "update_current", record.current.unwrap_or_default());
@@ -1512,6 +1516,14 @@ impl App {
         let result = if enabled { startup.enable(&self.options.paths.launcher()) } else { startup.disable() };
         if let Err(failure) = result.and_then(|()| self.config.update(|c| c.start_at_sign_in = enabled)) {
             self.record_error("startup", &failure);
+        }
+    }
+
+    /// The person's switch for the glow on a screen an agent uses, which counts at once even if it cannot be saved.
+    pub fn set_glow(&self, on: bool) {
+        self.desktop.set_glow(on);
+        if let Err(failure) = self.config.update(|c| c.glow_off = !on) {
+            self.record_error("screen glow", &failure);
         }
     }
 
@@ -1607,6 +1619,9 @@ impl UiHost for UiBridge {
     }
     fn set_direct_control(&self, on: bool) {
         self.0.set_direct_control(on);
+    }
+    fn set_glow(&self, on: bool) {
+        self.0.set_glow(on);
     }
 }
 

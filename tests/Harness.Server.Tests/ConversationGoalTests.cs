@@ -162,6 +162,17 @@ public sealed partial class SubagentStoreTests
         Assert.Equal(0L, await f.AutonomousWakes(f.Parent.ConversationId));
     });
 
+    // A development server runs until someone ends it, so a goal that waited for its end would stand still.
+    [PostgreSqlFact]
+    public Task AServerInTheBackgroundDoesNotHoldAGoalUp() => WithStore(async f =>
+    {
+        await SetGoal(f);
+        await InsertJobAsync(f, new Child(f.Parent.Id, f.Parent.ConversationId), "running", timeoutSeconds: -1);
+        Assert.False((await GoalView(f))!.Waiting);
+        Assert.Single(await Reply(f, "The server runs. The page is next."));
+        Assert.Contains(GoalText, await SendOn(f), StringComparison.Ordinal);
+    });
+
     // A goal that is set while a turn works starts when that turn ends. That turn was not given it, so it cannot end it.
     [PostgreSqlFact]
     public Task AGoalSetDuringATurnStartsAfterIt() => WithStore(async f =>

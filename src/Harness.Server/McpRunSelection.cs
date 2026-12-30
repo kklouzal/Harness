@@ -3,8 +3,8 @@ using Npgsql;
 using NpgsqlTypes;
 
 /// <summary>
-/// The user's changes of a conversation's MCP selection while one of its runs works (docs/mcp.md#changes-during-a-run).
-/// The run keeps its snapshot (<c>runs.mcp_tools</c>, <c>runs.mcp_instructions</c>) until a tool was switched on: only then does its
+/// Changes of a conversation's MCP selection while one of its runs works: the user's own, and an Administrator's switch of a
+/// server (docs/mcp.md#changes-during-a-run). The run keeps its snapshot (<c>runs.mcp_tools</c>, <c>runs.mcp_instructions</c>) until a tool was switched on: only then does its
 /// prompt change, tools and server instructions together, so a change costs at most one read of an uncached prompt. A new tool
 /// definition an Administrator approved is no change of the selection and waits for the next turn.
 /// </summary>
@@ -30,7 +30,7 @@ internal sealed class McpRunSelection(string connectionString, RunWorker.RunClai
         private static string[] Names(IEnumerable<McpSnapshotTool> tools) => [.. tools.Select(tool => tool.HarnessName)];
     }
 
-    /// <summary>The selection's revision when the user saved it after the run's snapshot, else null.</summary>
+    /// <summary>The selection's revision when it changed after the run's snapshot, else null.</summary>
     internal async Task<long?> NewRevisionAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken token)
     {
         await using var command = new NpgsqlCommand("""
@@ -39,6 +39,20 @@ internal sealed class McpRunSelection(string connectionString, RunWorker.RunClai
             """, connection, transaction);
         AddRun(command);
         return await command.ExecuteScalarAsync(token) as long?;
+    }
+
+    /// <summary><see cref="NewRevisionAsync(NpgsqlConnection, NpgsqlTransaction, CancellationToken)"/>, on a connection of its own.</summary>
+    internal async Task<long?> NewRevisionAsync(CancellationToken token)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, token);
+        return await NewRevisionAsync(ownerDb.Connection, ownerDb.Transaction, token);
+    }
+
+    /// <summary><see cref="SinceLastRunAsync(NpgsqlConnection, NpgsqlTransaction, RunWorker.RunClaim, CancellationToken)"/> for this run as it is now.</summary>
+    internal async Task<string?> SinceLastRunAsync(CancellationToken token)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, token);
+        return await SinceLastRunAsync(ownerDb.Connection, ownerDb.Transaction, claim, token);
     }
 
     /// <summary>What changed since the run's snapshot. With tools to add it waits until the saves stop, a few seconds at most.</summary>
@@ -62,8 +76,9 @@ internal sealed class McpRunSelection(string connectionString, RunWorker.RunClai
             SELECT harness_mcp_selection_revision(run.conversation_id), run.mcp_selection_revision, run.mcp_tools::text, run.mcp_instructions::text,
                 harness_mcp_run_tools(run.owner_user_id, run.conversation_id)::text,
                 harness_mcp_run_instructions(run.owner_user_id, run.conversation_id)::text,
-                EXTRACT(EPOCH FROM clock_timestamp()-(SELECT max(changed_at) FROM mcp_conversation_servers
-                    WHERE conversation_id=harness_mcp_selection_conversation(run.conversation_id)))::double precision
+                EXTRACT(EPOCH FROM clock_timestamp()-(SELECT max(GREATEST(cs.changed_at, s.updated_at))
+                    FROM mcp_conversation_servers cs JOIN mcp_servers s ON s.id=cs.server_id
+                    WHERE cs.conversation_id=harness_mcp_selection_conversation(run.conversation_id)))::double precision
             FROM runs run
             WHERE run.id=@run AND run.owner_user_id=@owner AND run.mcp_tools IS NOT NULL AND run.mcp_instructions IS NOT NULL
               AND run.mcp_selection_revision IS NOT NULL
@@ -115,7 +130,7 @@ internal sealed class McpRunSelection(string connectionString, RunWorker.RunClai
     }
 
     /// <summary>
-    /// The line of a run's status that says what the user switched since the context's run before it, or null. That run's
+    /// The line of a run's status that says what was switched since the context's run before it, or null. That run's
     /// snapshot counts as its agent knew it, so what it was told already is not repeated.
     /// </summary>
     internal static async Task<string?> SinceLastRunAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
@@ -149,7 +164,7 @@ internal sealed class McpRunSelection(string connectionString, RunWorker.RunClai
 }
 
 /// <summary>
-/// What the agent is still to be told of the user's changes: the net of every change since the last time, by the tools' names in
+/// What the agent is still to be told of these changes: the net of every change since the last time, by the tools' names in
 /// the prompt. A running agent reads it as a note on its latest tool result (<see cref="ToolResultNotes"/>), which, unlike a
 /// message, leaves all that was sent before as it was; a new run reads it in its status.
 /// </summary>
@@ -187,8 +202,11 @@ internal sealed class McpToolNotice
         _waiting.Clear();
     }
 
-    internal string? Note => Lists() is not { } lists ? null : "The user changed this conversation's MCP tools. " + lists;
-    internal string? StatusLine => Lists() is not { } lists ? null : "MCP tools the user changed since your last turn: " + lists;
+    internal string? Note => Lists() is not { } lists ? null : "This conversation's MCP tools changed. " + lists;
+    internal string? StatusLine => Lists() is not { } lists ? null : "MCP tools changed since your last turn: " + lists;
+
+    /// <summary>A <see cref="StatusLine"/> as a native agent reads it, with its input: it gets no status.</summary>
+    internal static string InputBlock(string statusLine) => $"[Harness MCP tools]\n{statusLine}\n[/Harness MCP tools]";
 
     private string? Lists()
     {

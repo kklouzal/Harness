@@ -1,3 +1,4 @@
+using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -1042,10 +1043,14 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 Assert.Equal("succeeded", item.GetProperty("status").GetString());
                 Assert.Equal("tokens", item.GetProperty("contextUsageUnit").GetString());
                 Assert.Equal(JsonValueKind.Number, item.GetProperty("contextUsageAfter").ValueKind);
-                Assert.Equal("", item.GetProperty("archiveContent").GetString());
-                Assert.Equal(ExactCompactionPlugin.Summary,
-                    item.GetProperty("recentContent").GetString());
                 Assert.True(item.GetProperty("active").GetBoolean());
+                // The list names the summary's size; its text has a read of its own.
+                Assert.Equal(System.Text.Encoding.UTF8.GetByteCount(ExactCompactionPlugin.Summary), item.GetProperty("summaryBytes").GetInt32());
+                var text = await client.GetFromJsonAsync<JsonElement>(
+                    $"/api/conversations/{conversationId}/compactions/{item.GetProperty("id").GetGuid()}");
+                Assert.Equal("", text.GetProperty("archiveContent").GetString());
+                Assert.Equal(ExactCompactionPlugin.Summary, text.GetProperty("recentContent").GetString());
+                Assert.Empty(text.GetProperty("toolResults").EnumerateArray());
             }
             finally
             {

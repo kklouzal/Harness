@@ -24,6 +24,8 @@ public sealed class SchemaVersionElevenPostgreSqlTests
             FOR f IN SELECT p.oid FROM pg_proc p WHERE p.pronamespace = current_schema()::regnamespace AND p.prosrc LIKE '%team_members%' LOOP
                 definition := pg_get_functiondef(f.oid);
                 definition := replace(definition, 'FROM team_members WHERE conversation_id', 'FROM subagent_tasks WHERE child_conversation_id');
+                -- The MCP selection reads the conversation a whole team works for; a schema-10 child has its parent alone.
+                definition := replace(definition, 'SELECT team_conversation_id FROM subagent_tasks', 'SELECT parent_conversation_id FROM subagent_tasks');
                 definition := replace(definition, 'FROM team_members task WHERE task.conversation_id', 'FROM subagent_tasks task WHERE task.child_conversation_id');
                 definition := regexp_replace(definition,
                     '\n\s*-- Live members retire after inactivity[^\n]*\n\s*OR account.id IN \(SELECT owner_user_id FROM team_members WHERE retired_at IS NULL\)', '');

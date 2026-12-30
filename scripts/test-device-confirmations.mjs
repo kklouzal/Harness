@@ -40,7 +40,7 @@ const finding = (overrides = {}) => ({ kind: 'delete_outside_folders', reason: '
 // The snapshot's view of a card (DeviceConfirmationService.View): what it offers is the server's decision.
 const confirmation = (id, overrides = {}) => ({ id, runId: runBusy, toolExecutionId: toolRunning, toolName: 'exec', deviceId: linuxDevice, node: 'dev-01',
   summary: 'rm /home/me/projects/site/build/old.log', findings: [finding()], onceOnly: false, decisions: ['once', 'conversation', 'folder', 'decline'],
-  folderChoices: choices, createdAt: stamp(3), expiresAt: later(), ...overrides })
+  folderChoices: choices, createdAt: stamp(3), expiresAt: later(), subagent: null, ...overrides })
 const onceOnly = (findings) => ({ findings, onceOnly: true, decisions: ['once', 'decline'], folderChoices: [] })
 const severe = (id, overrides = {}) => confirmation(id, { toolExecutionId: uuid(399), summary: 'sudo mkfs.ext4 /dev/sdb1',
   ...onceOnly([finding({ kind: 'catastrophic', reason: 'It formats a disk.', targets: ['/dev/sdb1'], folderChoices: [] }),
@@ -117,7 +117,7 @@ async function route(state, request) {
   if (p === '/api/health/live') return json({ status: 'live' })
   if (p === '/api/health/ready') return json({ status: 'ready', database: 'ready' })
   if (p === '/api/me') return json({ id: fixtureUserId, displayName: 'Fixture user' })
-  // A running call asks once whether it can go on in the background; one on a device cannot.
+  // A running call asks whether it can go on in the background; here it cannot.
   if (method === 'GET' && /\/tool-executions\/[^/]+\/background$/.test(p)) return json({ available: false })
   if (p === '/api/provider/status') return json({ provider: 'Fixture', model: 'fixture-model', status: 'reachable', contextMaximum: 262144,
     contextCapabilityStatus: 'available', compatibilityStatus: 'compatible', reservedCompletionTokens: 4096, exactPromptCountingStatus: 'not_probed' })
@@ -230,7 +230,8 @@ async function open({ viewport = { width: 1440, height: 900 }, navigation = chat
     return handle.fulfill({ status: 404, json: { error: 'Outside the fixture' } }).catch(() => {})
   })
   await installSessionRoutes(page, { auth: () => authState() })
-  await page.goto(origin + '/#/' + navigation.view)
+  // The first load compiles the whole app; on a busy machine that alone can take longer than any check may.
+  await page.goto(origin + '/#/' + navigation.view, { timeout: 60_000 })
   const shot = async (name) => { if (screenshots) await page.screenshot({ path: `${screenshots}/${name}.png`, fullPage: false }) }
   const overflow = () => page.evaluate(() => {
     const wide = [...document.querySelectorAll('body *')].filter((element) => {
@@ -352,13 +353,14 @@ try {
         .catch(async () => assert.fail('focus after the settled cards left: ' + await page.evaluate(() => document.activeElement?.tagName + '#' + document.activeElement?.id)))
     })
     await check('a protected-path card offers only Approve once and Deny; a card answered elsewhere reports the server’s refusal', async () => {
-      state.confirmations = [confirmation(protectedCard, { toolName: 'file_write', summary: '/home/me/.bashrc',
+      state.confirmations = [confirmation(protectedCard, { toolName: 'file_write', summary: '/home/me/.bashrc', subagent: 'Set up the shell',
         ...onceOnly([finding({ kind: 'protected_path', reason: 'It writes a shell profile, which runs code at every login.', targets: ['/home/me/.bashrc'], folderChoices: [] })]) }),
         confirmation(goneCard, { node: 'gone-box' })]
       state.stale.add(goneCard)
       await publish()
       const protectedWrite = card('Write to a protected file on dev-01')
       await protectedWrite.waitFor()
+      await protectedWrite.getByText('Asked by the subagent Set up the shell').waitFor()
       assert.deepEqual(await protectedWrite.locator('.device-confirmation-actions button').allTextContents(), ['Approve once', 'Deny'])
       assert.equal(await protectedWrite.locator('.device-confirmation-targets').count(), 0, 'a target equal to the summary is not repeated')
       const gone = card('Delete outside approved folders on gone-box')

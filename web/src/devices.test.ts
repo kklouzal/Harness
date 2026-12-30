@@ -127,6 +127,7 @@ test('Arch Linux steps name each desktop’s portal, and start the companion whe
   for (const [name, portal] of [['KDE Plasma', 'kde'], ['GNOME', 'gnome'], ['Hyprland', 'hyprland'], ['Sway', 'wlr']] as const)
     assert.match(steps[name]!.commands[0]!, new RegExp(`^sudo pacman -Syu --needed .* xdg-desktop-portal-${portal}\\b`))
   assert.equal(steps['GNOME']!.startup, null)
+  assert.deepEqual(steps['Hyprland']!.startup!.older!.lines, ['exec-once = $HOME/.local/share/harness-companion/harness-companion launcher'])
   assert.deepEqual(steps['Hyprland']!.startup!.lines, ['hl.on("hyprland.start", function () hl.exec_cmd("$HOME/.local/share/harness-companion/harness-companion launcher") end)'])
   assert.equal(steps['Sway']!.startup!.lines.at(-1), 'exec ~/.local/share/harness-companion/harness-companion launcher')
 })

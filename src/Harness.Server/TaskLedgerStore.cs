@@ -156,11 +156,12 @@ internal static class TaskLedgerStore
 
     /// <summary>
     /// Whether something continues the conversation without a follow-up: a waiting message of the user, a subagent that works or
-    /// has yet to report, a background job, a wait or an undelivered event. Requires @conversation and @owner.
+    /// has yet to report, a background job, a wait or an undelivered event. A job without a time limit is a server or a watcher:
+    /// its end may never come, so it continues nothing. Requires @conversation and @owner.
     /// </summary>
     internal static readonly string ResumedElsewhereSql = $"""
         (EXISTS (SELECT 1 FROM team_waits WHERE conversation_id=@conversation)
-         OR EXISTS (SELECT 1 FROM exec_jobs WHERE conversation_id=@conversation AND status IN ('queued','running'))
+         OR EXISTS (SELECT 1 FROM exec_jobs WHERE conversation_id=@conversation AND status IN ('queued','running') AND timeout_seconds<>-1)
          -- Becomes the next turn when this transaction commits (promote_pending_run_steering).
          OR EXISTS (SELECT 1 FROM run_steering_requests WHERE conversation_id=@conversation AND delivery_status='pending'
              AND disposition IN ('boundary','queued'))

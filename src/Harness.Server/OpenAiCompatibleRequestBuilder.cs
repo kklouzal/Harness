@@ -114,6 +114,7 @@ internal static class OpenAiCompatibleRequestBuilder
         AddForegroundTools(payload, tools ?? HarnessToolCatalog.All, toolChoice, providerType: providerType);
         if (thinkingProfile?.SupportsParallelToolCalls == false && payload.ContainsKey("tools")) payload["parallel_tool_calls"] = false;
         ThinkingControl.ApplyForGeneration(providerType ?? "", payload, thinkingControl, true);
+        thinkingProfile?.ApplyTemplate(payload, messages);
         AddThinkingTokenBudget(payload, thinkingTokenBudget, thinkingTokenBudgetFieldName);
         if (includePromptProgress) payload["return_progress"] = true;
         if (omitTokenIds) payload["return_tokens"] = false;
@@ -153,6 +154,7 @@ internal static class OpenAiCompatibleRequestBuilder
         if (model is not null) payload["model"] = model;
         AddForegroundTools(payload, tools ?? HarnessToolCatalog.All, toolChoice, useCachedDefault: true);
         thinkingControl?.Apply(payload, true);
+        thinkingProfile?.ApplyTemplate(payload, messages);
         return SerializeAndBound(payload, HarnessProviderLimits.MaxConversationRequestBytes,
             messages.Any(message => message.HasMediaInput), mediaBudget);
     }
@@ -181,6 +183,7 @@ internal static class OpenAiCompatibleRequestBuilder
         // consumes the definitions; forced choice constrains decoding separately.
         payload.Remove("tool_choice");
         ThinkingControl.ApplyForPrompt(ProviderTypes.Vllm, payload, thinkingControl, true);
+        thinkingProfile?.ApplyTemplate(payload, messages);
         return SerializeAndBound(payload, HarnessProviderLimits.MaxConversationRequestBytes,
             messages.Any(message => message.HasMediaInput), mediaBudget);
     }
@@ -233,6 +236,7 @@ internal static class OpenAiCompatibleRequestBuilder
             payload["priority"] = "background";
         ThinkingControl.ApplyForGeneration(providerType ?? "", payload,
             selectedControl, enableThinking);
+        thinkingProfile?.ApplyTemplate(payload, messages);
         AddThinkingTokenBudget(payload, thinkingTokenBudget, thinkingTokenBudgetFieldName);
         if (jsonSchema is not null)
         {

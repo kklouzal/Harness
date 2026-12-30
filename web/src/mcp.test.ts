@@ -21,6 +21,7 @@ import {
   mcpReceiptResourceLinks,
   mcpNeedsOwnCredential,
   mcpOwnCredentialNoun,
+  mcpServerInUse,
   mcpServerNeedsAttention,
   mcpSuggestionKey,
   readMcpAttachResult,
@@ -59,6 +60,7 @@ import {
   mcpServerDraftChanged,
   mcpServerErrorField,
   mcpServerFenced,
+  mcpServerFormUnaffected,
   mcpServerRequestBody,
   mcpServerTotals,
   mcpStatusLabel,
@@ -211,9 +213,9 @@ test('a finished test or refresh is announced as a success only when it listed t
   assert.deepEqual(mcpConnectionOutcome('test', result({ status: 'failed', lastError: 'refused' })), { notice: null, error: null })
   // A listing that failed on a session that stays connected is shown nowhere else.
   assert.deepEqual(mcpConnectionOutcome('refresh', result(connected, 'could not list its tools')), { notice: null, error: 'could not list its tools' })
-  // A disabled server can be tested: its error is the failed attempt's, or null.
+  // A server that is off can be tested: its error is the failed attempt's, or null.
   assert.deepEqual(mcpConnectionOutcome('test', result({ enabled: false, status: 'disabled', lastError: null })),
-    { notice: 'github: connected, 1 tool listed. It stays disabled for every account until you enable it.', error: null })
+    { notice: 'github: connected, 1 tool listed. It is still off.', error: null })
   assert.deepEqual(mcpConnectionOutcome('test', result({ enabled: false, status: 'disabled', lastError: 'refused' }, 'refused')), { notice: null, error: null })
 })
 
@@ -296,9 +298,18 @@ test('credential and URL checks are the server\'s, so a refusal never costs the 
   assert.match(validateMcpServerDraft(draft({ url: 'https://mcp.example.com/mcp#tools' }), null).url!, /fragment/)
 })
 
+test('a form goes on after the server was switched, and not after a change of what it edits', () => {
+  const base = readMcpServer(server())
+  assert.equal('enabled' in mcpServerRequestBody(mcpServerDraft(base), base), false)
+  assert.equal(mcpServerFormUnaffected(base, readMcpServer(server({ enabled: false, status: 'disabled', revision: 4 }))), true)
+  for (const change of [{ url: 'https://other.example/mcp' }, { callTimeoutSeconds: 60 }, { defaultEnabled: false },
+    { credential: { configured: false, headerNames: [] } }])
+    assert.equal(mcpServerFormUnaffected(base, readMcpServer(server({ ...change, revision: 4 }))), false, JSON.stringify(change))
+})
+
 test('a new server sends its credential only when it has one', () => {
   assert.deepEqual(mcpServerRequestBody(draft(), null), { name: 'github', url: 'https://mcp.example.com/mcp', transport: 'auto', authKind: 'none',
-    allowPrivateNetwork: false, trustAnnotations: false, defaultEnabled: false, enabled: true, offerPrompts: true, connectTimeoutSeconds: 30, callTimeoutSeconds: 120,
+    allowPrivateNetwork: false, trustAnnotations: false, defaultEnabled: false, offerPrompts: true, connectTimeoutSeconds: 30, callTimeoutSeconds: 120,
     resultModelBytes: 32768, credentialMode: 'shared' })
   assert.deepEqual(mcpServerRequestBody(draft({ authKind: 'bearer', token: 'secret' }), null).credential, { action: 'replace', token: 'secret' })
   assert.deepEqual(mcpServerRequestBody(draft({ authKind: 'headers', headers: [{ name: ' X-Api-Key ', value: 'k' }] }), null).credential,
@@ -342,7 +353,7 @@ test('server field refusals map to form fields', () => {
 test('status labels and tones cover every status', () => {
   assert.deepEqual(['connected', 'connecting', 'failed', 'sign_in_required', 'disabled', null].map(value =>
     [mcpStatusLabel(value as never), mcpStatusTone(value as never)]), [['Connected', 'reachable'], ['Connecting', 'checking'], ['Failed', 'unavailable'],
-    ['Sign-in required', 'checking'], ['Disabled', ''], ['Not checked', '']])
+    ['Sign-in required', 'checking'], ['Off', ''], ['Not checked', '']])
 })
 
 test('token estimates are shown approximately', () => {
@@ -374,6 +385,8 @@ test('a saved server is tested or led to its sign-in when its connection setting
   assert.equal(mcpSaveFollowUp(emptyMcpServerDraft(), null, signedOut), 'sign-in')
   // An edit: only when what the connection uses changed.
   assert.equal(mcpSaveFollowUp(draft, saved, saved), null)
+  // Harness does not contact a server that is off by itself.
+  assert.equal(mcpSaveFollowUp(draft, saved, { ...saved, url: 'https://other.example/mcp', enabled: false, status: 'disabled' }), null)
   assert.equal(mcpSaveFollowUp(draft, saved, { ...saved, defaultEnabled: !saved.defaultEnabled, callTimeoutSeconds: 300, revision: saved.revision + 1 }), null)
   for (const change of [{ url: 'https://other.example/mcp' }, { transport: 'sse' as const }, { allowPrivateNetwork: !saved.allowPrivateNetwork }])
     assert.equal(mcpSaveFollowUp(draft, saved, { ...saved, ...change }), 'test', JSON.stringify(change))
@@ -431,7 +444,7 @@ test('the selection draft toggles servers, tools and per-server all/none', () =>
   assert.deepEqual(mcpSelectionTotals(draft, view), { enabledTools: 3, tokenEstimate: 2500 })
   draft = withMcpToolEnabled(draft, github, github.tools[1]!, false)
   // The server switch is sent only where it changed: `enabled: true` is refused for a server an Administrator
-  // disabled, and unchecking one of its tools must still work.
+  // removed, and unchecking one of its tools must still work.
   assert.deepEqual(mcpSelectionChanges(view, draft), { servers: [
     { serverId: id(1), tools: [{ name: 'create_issue', enabled: false }] },
     { serverId: id(2), enabled: true, tools: [] },
@@ -458,9 +471,12 @@ test('the header summary describes the saved selection', () => {
   // A failing server needs attention only while it is on.
   assert.equal(mcpServerNeedsAttention(view.servers[1]!), false)
   assert.equal(mcpServerNeedsAttention({ ...view.servers[1]!, enabled: true }), true)
-  // A server an Administrator disabled or removed, where this conversation still has it on.
-  assert.equal(mcpServerNeedsAttention({ ...view.servers[1]!, enabled: true, status: 'disabled' }), true)
-  assert.equal(mcpServerNeedsAttention({ ...view.servers[1]!, enabled: false, status: 'disabled' }), false)
+  // One that an Administrator switched off is as intended; one that was removed, where this conversation still has it on, is not.
+  assert.equal(mcpServerNeedsAttention({ ...view.servers[1]!, enabled: true, status: 'disabled' }), false)
+  assert.equal(mcpServerNeedsAttention({ ...view.servers[1]!, enabled: true, status: 'disabled', removed: true }), true)
+  assert.equal(mcpServerNeedsAttention({ ...view.servers[1]!, enabled: false, status: 'disabled', removed: true }), false)
+  assert.deepEqual([{ enabled: true, status: 'connected' as const }, { enabled: false, status: 'connected' as const }, { enabled: true, status: 'disabled' as const }]
+    .map(state => mcpServerInUse({ ...view.servers[1]!, ...state })), [true, false, false])
 })
 
 test('servers carry prompt offering, capabilities and resource counts', () => {

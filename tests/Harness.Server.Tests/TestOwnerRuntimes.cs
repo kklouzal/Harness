@@ -15,6 +15,7 @@ internal sealed class TestOwnerRuntimes(IExecRuntime? runtime = null, IReadOnlyC
     internal System.Collections.Concurrent.ConcurrentQueue<(Guid Owner, OwnerRuntimePurpose Purpose)> Acquired { get; } = new();
     internal int LiveLeases => Volatile.Read(ref _leases);
     internal Action? AfterRelease { get; set; }
+    internal Action? AfterAcquire { get; set; }
     /// <summary>What an acquisition fails with, as when the Kubernetes API cannot be reached.</summary>
     internal Exception? AcquireFailure { get; set; }
     private int _leases;
@@ -33,6 +34,7 @@ internal sealed class TestOwnerRuntimes(IExecRuntime? runtime = null, IReadOnlyC
             throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.NoRuntime, "This test has no execution environment.");
         Acquired.Enqueue((owner, purpose));
         Interlocked.Increment(ref _leases);
+        AfterAcquire?.Invoke();
         return Task.FromResult(new OwnerRuntimeLease(owner, Generation, runtime!, _native, () =>
         {
             Interlocked.Decrement(ref _leases);

@@ -51,6 +51,8 @@ Add these to the `install` line if the usual choice does not suit you:
 | `-NetworkAdapter "Ethernet 2"` | the network adapter to share, if there are several |
 | `-Yes` | asks nothing |
 
+The disk and the network adapter are chosen once, when the virtual machine is made. With another choice later, `harness install` says that it has no effect. To change them, use *Hyper-V Manager*, or uninstall and install again with a [backup](#backups).
+
 ## Everyday commands
 
 After the install, open a new **Terminal (Admin)** and use `harness`:

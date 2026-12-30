@@ -19,7 +19,7 @@ export type ContextInjection = {
   createdAt: string
 }
 
-/** Harness-written text inside a user row, shown in the bubble as if the user typed it. */
+/** A user row's text as the agent has it: one Harness wrote, or one that reached the agent while it worked, with its label. */
 export type ContextInputSpan = { messageId: string; origin: string; content: string }
 
 type ContextInjectionPage = { injections: ContextInjection[]; inputSpans: ContextInputSpan[]; nextSequence: number | null; lastSequence: number }
@@ -74,8 +74,8 @@ export function injectionCarrierText(carrier: string): string { return CARRIERS[
 
 export function inputSpanLabel(origin: string): string {
   return origin === 'wake_turn' ? 'Harness wrote this whole message'
-    : origin === 'user_steering' ? 'Added to this message: your steering, with its Harness label'
-      : 'Added to this message by Harness'
+    : origin === 'user_steering' ? 'This message as the agent got it while it worked'
+      : 'Harness’s message as the agent got it while it worked'
 }
 
 type InjectionPlacement = {

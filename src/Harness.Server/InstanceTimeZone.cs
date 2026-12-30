@@ -49,6 +49,10 @@ internal static class InstanceTimeZone
         return true;
     }
 
+    /// <summary>The day it is in the zone at an instant (UTC).</summary>
+    internal static DateOnly Day(DateTime utc, Value zone) =>
+        DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(utc, DateTimeKind.Utc), zone.Zone));
+
     internal static Value Named(string id) => new(TimeZoneInfo.FindSystemTimeZoneById(id), id);
 
     internal static bool IsZoneName(string value) => value.Length <= 128 && value.Split('/').All(segment =>

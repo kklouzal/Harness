@@ -300,7 +300,7 @@ public sealed class ToolCallNormalizerTests
     [Fact]
     public void AliasRegistryContractRejectsCollisionsAndUnknownTargets()
     {
-        Assert.Empty(ToolArgumentAliases.Validate(HarnessToolCatalog.All, ToolArgumentAliases.ByTool));
+        Assert.Empty(ToolArgumentAliases.Validate(HarnessToolCatalog.KnownTools, ToolArgumentAliases.ByTool));
         var invalid = new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.Ordinal)
         {
             [ExecTool.Name] = new Dictionary<string, string>(StringComparer.Ordinal)
@@ -471,9 +471,13 @@ public sealed class ToolCallNormalizerTests
     [InlineData("file_read", "{\"file_path\":\"a.txt\"}", "file_path", "path")]
     [InlineData("file_read", "{\"path\":\"a.log\",\"tail\":20}", "tail", "tail_lines")]
     [InlineData("media_view", "{\"workspace_path\":\"shots/a.png\"}", "workspace_path", "path")]
+    [InlineData("file_read", "{\"path\":\"a.log\",\"max_output_bytes\":2000}", "max_output_bytes", "max_bytes")]
+    [InlineData("exec", "{\"command\":\"true\",\"max_tokens\":\"500\"}", "max_tokens", "max_output_tokens")]
+    [InlineData("exec_status", "{\"job_id\":\"" + JobId + "\",\"max_output_bytes\":2000}", "max_output_bytes", "tail_bytes")]
+    [InlineData("git_inspect", "{\"action\":\"diff\",\"max_tokens\":500}", "max_tokens", "max_output_tokens")]
     public void RegisteredToolAliasesExecuteUnderTheirCanonicalNameWithANote(string tool, string received, string alias, string canonical)
     {
-        var admission = Admit(tool, received);
+        var admission = RunWorker.AdmitToolCall(new HarnessToolCall("call_1", tool, received), Label, HarnessToolCatalog.KnownTools);
         Assert.Null(admission.Error);
         using var executed = System.Text.Json.JsonDocument.Parse(admission.ExecutedArgumentsJson);
         Assert.True(executed.RootElement.TryGetProperty(canonical, out _));

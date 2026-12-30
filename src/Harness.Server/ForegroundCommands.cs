@@ -1,11 +1,30 @@
 using System.Collections.Concurrent;
+using System.Text;
 using System.Text.Json;
 using Npgsql;
+using NpgsqlTypes;
+
+/// <summary>What a call that this server itself follows sees of its way to the background (<see cref="ForegroundCommands.HoldAsync"/>).</summary>
+internal interface IHeldCall
+{
+    /// <summary>The Stop of its run, and after a move the cancellation of its job.</summary>
+    CancellationToken Token { get; }
+    /// <summary>The execution environment, which stays the call's after a move; null when it uses none or none could start.</summary>
+    IExecRuntime? Environment { get; }
+    /// <summary>The call's command has started, writes here, and can move from now on.</summary>
+    void Begin(TimeSpan limit, ExecTool.BoundedUtf8Capture stdout, ExecTool.BoundedUtf8Capture stderr);
+    /// <summary>Its output is complete: no move after this, and one that was under way has finished.</summary>
+    Task EndAsync();
+    /// <summary>The call has its answer and moves no more. False when it already did.</summary>
+    Task<bool> AnsweredAsync();
+}
 
 /// <summary>
-/// The commands that runs of this server wait for, and their way to the background while they run
-/// (docs/execution.md#moving-a-running-command-to-the-background). The command itself is never started again. At every moment one
-/// party answers for it: the run through its open request, and from the committed receipt on the job.
+/// The commands and other long calls that runs of this server wait for, and their way to the background while they run
+/// (docs/execution.md#moving-a-running-command-to-the-background). The work itself is never started again. At every moment one
+/// party answers for it: the run through its open request, and from the committed receipt on the job. A command on Harness is
+/// followed by the owner's Pod (<see cref="ExecuteAsync"/>); one on a device or on SSH hosts and an MCP call are followed here
+/// (<see cref="HoldAsync"/>), so for those a move only changes who may end them and who gets the result.
 /// </summary>
 internal sealed class ForegroundCommands(
     IConfiguration configuration,
@@ -16,13 +35,17 @@ internal sealed class ForegroundCommands(
     IRuntimeSettingsAccessor settings,
     ILogger<ForegroundCommands> logger,
     ExecJobSchedulingPolicy? schedulingPolicy = null,
-    TimeProvider? timeProvider = null)
+    TimeProvider? timeProvider = null,
+    RunSteeringCoordinator? steering = null)
 {
     internal const string OldEnvironmentError =
         "This command stays in the foreground: its execution environment is from an earlier release, which cannot move a running command. It can once the environment has restarted.";
     /// <summary>The bounds of an agent's setting (agents.background_after_seconds). Null, the default, moves nothing by itself.</summary>
     internal const int MinimumAfterSeconds = 5;
     internal const int MaximumAfterSeconds = RuntimeSettingsDefaults.MaximumForegroundExecTimeoutSeconds;
+    /// <summary>How long a command runs before it makes way for a message that the user gave the working agent: a short one ends
+    /// by then, and the agent reads its result with the message.</summary>
+    internal static readonly TimeSpan MakeWayAfter = TimeSpan.FromSeconds(MinimumAfterSeconds);
     internal static bool IsValidAfterSeconds(int? seconds) => seconds is null or (>= MinimumAfterSeconds and <= MaximumAfterSeconds);
 
     internal const string SchemaSql = """
@@ -45,8 +68,9 @@ internal sealed class ForegroundCommands(
     private readonly ConcurrentDictionary<Guid, Running> _running = new();
 
     /// <param name="MoveAfter">The agent's setting: when the command moves by itself, or null.</param>
+    /// <param name="DeviceId">The device it runs on, or null.</param>
     internal sealed record Command(RunWorker.RunClaim Claim, Guid AgentId, ExecutionRoot Root, Guid ExecutionId, string Text,
-        TimeSpan Timeout, int MaximumOutputBytes, TimeSpan? MoveAfter = null);
+        TimeSpan Timeout, int MaximumOutputBytes, TimeSpan? MoveAfter = null, Guid? DeviceId = null);
 
     /// <summary>What the run's model is told: the command's own result, or the saved receipt of its move.</summary>
     internal readonly record struct Outcome(ExecTool.ExecResult? Result, string? Receipt);
@@ -56,19 +80,87 @@ internal sealed class ForegroundCommands(
     /// <param name="Settled">With <see cref="MoveState.Ended"/>: its processes are proved gone.</param>
     internal sealed record Move(MoveState State, string? Error = null, string? Receipt = null, bool Settled = true);
 
-    private sealed class Running(Command command, IExecRuntime runtime, ForegroundRequest request, Task<ExecTool.ExecResult> execution)
+    /// <param name="runtime">The run's hold on the owner's Pod, which a move takes over; null for a call that needs none.</param>
+    /// <param name="execution">Completes with the call.</param>
+    /// <param name="result">What its job records; asked for once, after a move.</param>
+    private sealed class Running(Command command, IExecRuntime? runtime, ForegroundRequest request, Task execution,
+        Func<Task<ExecTool.ExecResult>> result)
     {
+        // Set before it is offered, and read only once it is.
+        internal long Started;
         internal Lock Gate { get; } = new();
         internal Command Command { get; } = command;
-        internal IExecRuntime Runtime { get; } = runtime;
+        internal IExecRuntime? Runtime { get; } = runtime;
         internal ForegroundRequest Request { get; } = request;
-        internal Task<ExecTool.ExecResult> Execution { get; } = execution;
+        internal Task Execution { get; } = execution;
+        internal Func<Task<ExecTool.ExecResult>> Result { get; } = result;
+        // Null for a command that the Pod follows.
+        internal Held? Held;
         // Under the gate, and only the first of them can be set: a move, or the end the run takes its result from.
         internal Task<Move>? Move;
         internal bool Ended;
         // A move the Pod did not answer: there the command may no longer belong to its run, whose end then does not wait for it.
         internal ExecFileFence? Unanswered;
         internal TaskCompletionSource MoveBegan = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly List<ITimer> _timers = [];
+
+        internal void MoveAfter(TimeSpan after, Action move, TimeProvider time)
+        {
+            lock (Gate) if (!Ended) _timers.Add(time.CreateTimer(_ => move(), null, after, Timeout.InfiniteTimeSpan));
+        }
+
+        internal void StopWaiting()
+        {
+            lock (Gate)
+            {
+                Ended = true;
+                foreach (var timer in _timers) timer.Dispose();
+            }
+        }
+    }
+
+    /// <param name="output">With streams of its own, which a move continues in the job's logs. Otherwise its result is the output.</param>
+    private sealed class Held(ForegroundRequest request, IExecRuntime? environment, MovableExecution? output) : IHeldCall
+    {
+        internal Running Running = null!;
+        internal Action Started = null!;
+        public CancellationToken Token { get; } = request.Token;
+        public IExecRuntime? Environment { get; } = environment;
+
+        public void Begin(TimeSpan limit, ExecTool.BoundedUtf8Capture stdout, ExecTool.BoundedUtf8Capture stderr)
+        {
+            output!.Begin(limit, stdout, stderr);
+            Started();
+        }
+
+        public Task EndAsync() => output?.EndAsync() ?? Task.CompletedTask;
+
+        public async Task<bool> AnsweredAsync()
+        {
+            while (true)
+            {
+                Task<Move>? moving;
+                lock (Running.Gate)
+                {
+                    moving = Running.Move;
+                    if (moving is null)
+                    {
+                        Running.Ended = true;
+                        return true;
+                    }
+                }
+                // A move that fails late ends the call first, and waits for it.
+                if ((await moving.WaitAsync(Token)).State == MoveState.Moved) return false;
+            }
+        }
+
+        /// <summary>Hands the call to its job. Nothing has changed with any other outcome.</summary>
+        internal Task<(string Outcome, string? Error)> MoveAsync(string directory, CancellationToken job, CancellationToken token)
+        {
+            // Its own time limit goes on, whoever waits.
+            (string, string?) Hand() => (request.TryMoveTo(job, Timeout.InfiniteTimeSpan) ? ExecFileMoveResult.Moved : ExecFileMoveResult.NotRunning, null);
+            return output?.MoveAsync(directory, Hand, token) ?? Task.FromResult(Hand());
+        }
     }
 
     /// <summary>Runs a foreground command until it ends or moves to the background, whichever comes first.</summary>
@@ -77,10 +169,115 @@ internal sealed class ForegroundCommands(
         // A cold start spends neither the command's limit nor the time before it moves by itself.
         var environment = await runtime.ReadyAsync(runToken);
         var request = new ForegroundRequest(runToken, _time);
-        var running = new Running(command, runtime, request, RequestAsync());
-        _running[command.ExecutionId] = running;
-        await using var automatic = command.MoveAfter is { } after
-            ? _time.CreateTimer(_ => _ = MoveAutomaticallyAsync(running, after), null, after, Timeout.InfiniteTimeSpan) : null;
+        var execution = RequestAsync();
+        var running = new Running(command, runtime, request, execution, () => execution);
+        Offer(running);
+        if (await WaitAsync(running, runToken) is { } move)
+            return move.State == MoveState.Moved ? new(null, move.Receipt)
+                : new(new("execution_failed", "", "", null, move.Error, ProcessSettlementConfirmed: true), null);
+        try { return new(await execution, null); }
+        catch when (running.Unanswered is not null)
+        {
+            await SettleAsync(environment, running.Unanswered, command.ExecutionId);
+            throw;
+        }
+
+        async Task<ExecTool.ExecResult> RequestAsync()
+        {
+            using (request)
+                return await runtime.ExecuteAsync(command.Root.Descriptor, command.Claim.Id,
+                    ExecTool.WithConversationBrowserSession(command.Text, command.Claim.ConversationId),
+                    command.Timeout, command.ExecutionId, request, command.MaximumOutputBytes);
+        }
+    }
+
+    /// <summary>
+    /// Runs a call whose work this server follows itself, until it ends or moves to the background: a command on a device or on
+    /// SSH hosts, or an MCP call. The receipt is null when it ended as its run's.
+    /// </summary>
+    /// <param name="runtime">The run's Pod for a call that needs one, which the call then keeps (<see cref="IHeldCall.Environment"/>).</param>
+    /// <param name="streams">It can move from <see cref="IHeldCall.Begin"/> on, with the output it writes; otherwise at once.</param>
+    /// <param name="call">Ends with <see cref="IHeldCall.Token"/>, and with it all it started.</param>
+    /// <param name="describe">The result as its job records it. Without streams, its standard output is the whole result.</param>
+    internal async Task<(T? Result, string? Receipt)> HoldAsync<T>(Command command, IExecRuntime? runtime, bool streams,
+        Func<IHeldCall, Task<T>> call, Func<T, ExecTool.ExecResult> describe, CancellationToken runToken)
+    {
+        IExecRuntime? environment = null;
+        // As for a command on Harness. Without an environment the call says so itself, and cannot move.
+        if (runtime is not null)
+            try { environment = await runtime.ReadyAsync(runToken); }
+            catch (OwnerRuntimeUnavailableException) { }
+        var request = new ForegroundRequest(runToken, _time);
+        var output = streams ? new MovableExecution() : null;
+        var held = new Held(request, environment, output);
+        // Known here before it starts, as it may start to offer its move at once.
+        var start = new Task<Task<T>>(CallAsync);
+        var execution = start.Unwrap();
+        var running = held.Running = new(command, runtime, request, execution, streams ? async () => Settled(describe(await execution)) : RecordAsync) { Held = held };
+        held.Started = () => Offer(running);
+        start.RunSynchronously(TaskScheduler.Default);
+        if (!streams) held.Started();
+        if (await WaitAsync(running, runToken) is not { } move) return (await execution, null);
+        return move.State == MoveState.Moved ? (default, move.Receipt) : throw new InvalidOperationException(move.Error);
+
+        async Task<T> CallAsync()
+        {
+            using (request)
+            using (output)
+                try { return await call(held); }
+                finally { await held.EndAsync(); }
+        }
+
+        ExecTool.ExecResult Settled(ExecTool.ExecResult result)
+        {
+            // Its job was cancelled or the server stops, whatever the call could still say about it.
+            if (result.Status != "succeeded") held.Token.ThrowIfCancellationRequested();
+            return result with { ExecutionId = command.ExecutionId, Fence = null, ProcessSettlementConfirmed = true };
+        }
+
+        async Task<ExecTool.ExecResult> RecordAsync()
+        {
+            // The logs exist from the start, so exec_status shows a running job with no output yet.
+            var failure = await TryWriteAsync("");
+            var result = describe(await execution);
+            failure ??= await TryWriteAsync(result.Stdout);
+            return Settled(result) with { StdoutByteCount = Encoding.UTF8.GetByteCount(result.Stdout), StdoutSpillError = failure };
+        }
+
+        async Task<string?> TryWriteAsync(string output)
+        {
+            try
+            {
+                foreach (var (name, text) in new[] { ("stdout.log", output), ("stderr.log", "") })
+                {
+                    using var parent = WorkspaceFileSystem.OpenParent(command.Root.ServerPath,
+                        ExecJobStore.JobOutputPath(command.Claim.ConversationId, command.ExecutionId, name), createParents: true);
+                    await using var log = parent.OpenOrAppendFile(parent.FileName);
+                    await log.WriteAsync(Encoding.UTF8.GetBytes(text));
+                }
+                return null;
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                return TextBounds.BoundDiagnostic($"Its result could not be saved: {exception.Message}", 500);
+            }
+        }
+    }
+
+    // From here the user's button, the agent's setting and a message for its run reach it.
+    private void Offer(Running running)
+    {
+        running.Started = _time.GetTimestamp();
+        _running[running.Command.ExecutionId] = running;
+        if (running.Command.MoveAfter is { } after) running.MoveAfter(after, () => _ = MoveAutomaticallyAsync(running, after), _time);
+        // For a message that already waited when the call started, or came in its first seconds.
+        running.MoveAfter(MakeWayAfter, () => _ = MoveForMessageAsync(running), _time);
+    }
+
+    // Null once the call ended as its run's. Otherwise its move, or how a move that could not be saved ended it.
+    private async Task<Move?> WaitAsync(Running running, CancellationToken runToken)
+    {
+        if (steering is not null) steering.MessageAccepted += OnMessage;
         try
         {
             while (true)
@@ -92,34 +289,34 @@ internal sealed class ForegroundCommands(
                 lock (running.Gate)
                 {
                     moving = running.Move;
-                    if (moving is null) running.Ended = running.Execution.IsCompleted;
+                    if (moving is null) running.Ended |= running.Execution.IsCompleted;
                 }
                 if (moving is null)
                 {
-                    if (!running.Execution.IsCompleted) continue; // A move that changed nothing has already ended again.
-                    try { return new(await running.Execution, null); }
-                    catch when (running.Unanswered is not null)
-                    {
-                        await SettleAsync(environment, running.Unanswered, command.ExecutionId);
-                        throw;
-                    }
+                    if (running.Execution.IsCompleted) return null;
+                    continue; // A move that changed nothing has already ended again.
                 }
                 var move = await moving;
-                if (move.State == MoveState.Moved) return new(null, move.Receipt);
+                if (move.State == MoveState.Moved) return move;
                 if (move.State != MoveState.Ended) continue;
                 runToken.ThrowIfCancellationRequested();
                 if (!move.Settled) throw new ForegroundSettlementException(move.Error!);
-                return new(new("execution_failed", "", "", null, move.Error, ProcessSettlementConfirmed: true), null);
+                return move;
             }
         }
-        finally { _running.TryRemove(command.ExecutionId, out _); }
-
-        async Task<ExecTool.ExecResult> RequestAsync()
+        finally
         {
-            using (request)
-                return await runtime.ExecuteAsync(command.Root.Descriptor, command.Claim.Id,
-                    ExecTool.WithConversationBrowserSession(command.Text, command.Claim.ConversationId),
-                    command.Timeout, command.ExecutionId, request, command.MaximumOutputBytes);
+            if (steering is not null) steering.MessageAccepted -= OnMessage;
+            running.StopWaiting();
+            _running.TryRemove(running.Command.ExecutionId, out _);
+        }
+
+        // The user gave the agent a message for the turn it works on (Steer), which reaches it only between its steps. A call
+        // that already runs for a while would hold it back, so it goes on in the background and its result follows as usual.
+        void OnMessage(Guid run)
+        {
+            if (run == running.Command.Claim.Id && _running.ContainsKey(running.Command.ExecutionId)
+                && _time.GetElapsedTime(running.Started) >= MakeWayAfter) _ = MoveForMessageAsync(running);
         }
     }
 
@@ -152,7 +349,7 @@ internal sealed class ForegroundCommands(
         if (!await reader.ReadAsync(token)) return new(MoveState.NotFound);
         if (reader.GetBoolean(1)) return new(MoveState.Moved);
         return !ended && reader.GetString(0) is "pending" or "running"
-            ? new(MoveState.Refused, "Only a command that the main agent is running on Harness can move to the background.")
+            ? new(MoveState.Refused, "Only a running command, on Harness, a device or an SSH host, or a running MCP call can move to the background.")
             : new(MoveState.Finished, "This command has already finished.");
     }
 
@@ -162,6 +359,36 @@ internal sealed class ForegroundCommands(
         var move = await Begin(running, $"This command had run for {ExecTool.FormatTimeout(after)}, so Harness moved it to the background as this agent is set up.");
         if (move.State == MoveState.Refused && logger.IsEnabled(LogLevel.Information))
             logger.LogInformation("Command {ToolExecutionId} was not moved to the background automatically: {Reason}", running.Command.ExecutionId, move.Error);
+    }
+
+    // Moves the command when a message waits for its run: one for the run's next step, or one that a provider with steering of
+    // its own took while the command ran, which it reads after its tool call too.
+    private async Task MoveForMessageAsync(Running running)
+    {
+        var claim = running.Command.Claim;
+        try
+        {
+            await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, claim.OwnerUserId, CancellationToken.None))
+            {
+                await using var waits = new NpgsqlCommand("""
+                    SELECT EXISTS (SELECT 1 FROM run_steering_requests s JOIN tool_executions tool ON tool.id=@id
+                        WHERE s.run_id=@run AND (s.disposition='boundary' AND s.delivery_status='pending'
+                            OR s.disposition='steer' AND s.delivery_status='delivered' AND s.delivered_at>=tool.started_at));
+                    """, ownerDb.Connection);
+                waits.Parameters.AddWithValue("id", running.Command.ExecutionId);
+                waits.Parameters.AddWithValue("run", claim.Id);
+                if (await waits.ExecuteScalarAsync(CancellationToken.None) is not true) return;
+            }
+            var move = await Begin(running, "The user sent a message for this turn, so Harness moved this command to the background and the message reaches you now.");
+            if (move.State == MoveState.Refused && logger.IsEnabled(LogLevel.Information))
+                logger.LogInformation("Command {ToolExecutionId} did not make way for a message: {Reason}", running.Command.ExecutionId, move.Error);
+        }
+        catch (Exception exception)
+        {
+            // The message then waits for the command, as for any other step.
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(exception, "Command {ToolExecutionId} could not make way for a message", running.Command.ExecutionId);
+        }
     }
 
     private Task<Move> Begin(Running running, string reason)
@@ -191,7 +418,7 @@ internal sealed class ForegroundCommands(
         try { move = await TryAsync(); }
         catch (Exception exception)
         {
-            // Every step after the Pod's answers for its own failure, so nothing has changed hands here.
+            // Every step after the change of hands answers for its own failure, so nothing has changed here.
             if (logger.IsEnabled(LogLevel.Warning) && !host.IsCancellationRequested)
                 logger.LogWarning(exception, "Command {ToolExecutionId} could not be moved to the background", command.ExecutionId);
             move = new(MoveState.Refused, "The command stays in the foreground: " + TextBounds.BoundDiagnostic(exception.Message, 500));
@@ -200,7 +427,7 @@ internal sealed class ForegroundCommands(
         {
             decided.SetResult(move);
             broadcaster.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
-            using (job) await jobs.FollowMovedAsync(jobClaim!, dispatch, running.Execution, job!.Token, host);
+            using (job) await jobs.FollowMovedAsync(jobClaim!, dispatch, running.Result(), job!.Token, host);
             return;
         }
         if (job is not null)
@@ -220,36 +447,33 @@ internal sealed class ForegroundCommands(
         async Task<Move> TryAsync()
         {
             if (await RefusalAsync(claim.OwnerUserId, host) is { } refusal) return new(MoveState.Refused, refusal);
-            // The limit of a background command, and never less than this one already has.
-            var limitSeconds = Math.Max((await settings.GetAsync(host)).BackgroundExecTimeoutSeconds, (int)Math.Ceiling(command.Timeout.TotalSeconds));
-            // The job's own hold on the Pod, before the run can let go of its own.
-            dispatch.Lease = await owners.AcquireIfRunningAsync(claim.OwnerUserId, OwnerRuntimePurpose.Job, host);
-            if (running.Runtime.FileExecutionFence is not { } fence || dispatch.Lease.Runtime.FileExecutionFence != fence)
-                return new(MoveState.Refused, "The command stays in the foreground: its execution environment is being replaced.");
+            var limitSeconds = (int)Math.Ceiling(command.Timeout.TotalSeconds);
+            // The limit of a background command, and never less than this one already has. A held call keeps its own.
+            if (running.Held is null) limitSeconds = Math.Max((await settings.GetAsync(host)).BackgroundExecTimeoutSeconds, limitSeconds);
+            ExecFileFence? fence = null;
+            if (running.Runtime is { } runtime)
+            {
+                // The job's own hold on the Pod, before the run can let go of its own.
+                dispatch.Lease = await owners.AcquireIfRunningAsync(claim.OwnerUserId, OwnerRuntimePurpose.Job, host);
+                fence = runtime.FileExecutionFence;
+                if (fence is null || dispatch.Lease.Runtime.FileExecutionFence != fence)
+                    return new(MoveState.Refused, "The command stays in the foreground: its execution environment is being replaced.");
+            }
             job = cancellations.Register(command.ExecutionId, host);
-            ExecFileMoveResult? answer;
-            try
-            {
-                answer = await MoveInRuntimeAsync(running.Runtime,
-                    new(fence, command.ExecutionId, command.AgentId, claim.Id, claim.ConversationId, limitSeconds), host);
-            }
-            catch
-            {
-                running.Unanswered = fence;
-                throw;
-            }
-            if (answer is null) return new(MoveState.Refused, OldEnvironmentError);
-            if (answer.Outcome == ExecFileMoveResult.NotRunning) return new(MoveState.Finished);
-            if (answer.Outcome == ExecFileMoveResult.Refused)
-                return new(MoveState.Refused, "The command stays in the foreground. " + answer.Error);
+            var (outcome, error) = running.Held is { } held
+                ? await held.MoveAsync(ExecJobStore.JobOutputDirectory(claim.ConversationId, command.ExecutionId), job.Token, host)
+                : await MoveInPodAsync(running.Runtime!, fence!, limitSeconds);
+            if (outcome == ExecFileMoveResult.NotRunning) return new(MoveState.Finished);
+            if (outcome == ExecFileMoveResult.Refused)
+                return new(MoveState.Refused, error == OldEnvironmentError ? error : "The command stays in the foreground. " + error);
 
             // The end of its run no longer ends the command, so from here it becomes a job or is ended here.
-            dispatch.Fence = fence;
+            if (running.Held is null) dispatch.Fence = fence;
             jobClaim = new(command.ExecutionId, claim.OwnerUserId, command.AgentId, claim.ConversationId, command.Text, "default", limitSeconds, Moved: true);
             try
             {
-                if (running.Request.TryMoveTo(job.Token, ExecRuntimeClient.ReplyBudget(TimeSpan.FromSeconds(limitSeconds)))
-                    && await SaveAsync(jobClaim, dispatch, claim.Id, reason, host) is { } receipt)
+                if ((running.Held is not null || running.Request.TryMoveTo(job.Token, ExecRuntimeClient.ReplyBudget(TimeSpan.FromSeconds(limitSeconds))))
+                    && await SaveAsync(jobClaim, dispatch, command.DeviceId, claim.Id, reason, host) is { } receipt)
                     return new(MoveState.Moved, Receipt: receipt);
                 return await EndAsync("The command was stopped together with its run.");
             }
@@ -261,13 +485,29 @@ internal sealed class ForegroundCommands(
             }
         }
 
+        async Task<(string Outcome, string? Error)> MoveInPodAsync(IExecRuntime runtime, ExecFileFence fence, int limitSeconds)
+        {
+            ExecFileMoveResult? answer;
+            try
+            {
+                answer = await MoveInRuntimeAsync(runtime,
+                    new(fence, command.ExecutionId, command.AgentId, claim.Id, claim.ConversationId, limitSeconds), host);
+            }
+            catch
+            {
+                running.Unanswered = fence;
+                throw;
+            }
+            return answer is null ? (ExecFileMoveResult.Refused, OldEnvironmentError) : (answer.Outcome, answer.Error);
+        }
+
         async Task<Move> EndAsync(string error)
         {
             cancellations.Cancel(command.ExecutionId);
-            if (!await SettleAsync(dispatch.Lease!.Runtime, dispatch.Fence!, command.ExecutionId))
+            if (dispatch.Fence is { } fence && !await SettleAsync(dispatch.Lease!.Runtime, fence, command.ExecutionId))
                 return new(MoveState.Ended, error + " Harness could not confirm that its processes are gone.", Settled: false);
             // Its request was cancelled above; nothing is left to learn from how it ended.
-            await ((Task)running.Execution).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            await running.Execution.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             return new(MoveState.Ended, error);
         }
     }
@@ -292,10 +532,17 @@ internal sealed class ForegroundCommands(
     private async Task<string?> RefusalAsync(Guid ownerUserId, CancellationToken token)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, token);
-        var capacity = await _scheduling.ReadCapacityAsync(ownerDb.Connection, null, ownerUserId, token);
-        // It already runs, so a full lane does not hold it back; it is counted there from now on.
-        return capacity.OwnerOutstanding < _scheduling.MaxOutstandingPerOwner ? null
-            : $"The command stays in the foreground: you already have {capacity.OwnerOutstanding} background commands, and {_scheduling.MaxOutstandingPerOwner} is the most.";
+        // It already runs, so a full lane does not hold it back; a command on Harness is counted there from now on. The others
+        // take no lane, as they have no process in a Pod, and are counted here.
+        var outstanding = (await _scheduling.ReadCapacityAsync(ownerDb.Connection, null, ownerUserId, token)).OwnerOutstanding;
+        await using (var held = new NpgsqlCommand(
+            "SELECT count(*) FROM exec_jobs WHERE owner_user_id=@owner AND moved AND status='running' AND process_settled_at IS NOT NULL", ownerDb.Connection))
+        {
+            held.Parameters.AddWithValue("owner", ownerUserId);
+            outstanding += (long)(await held.ExecuteScalarAsync(token))!;
+        }
+        return outstanding < _scheduling.MaxOutstandingPerOwner ? null
+            : $"The command stays in the foreground: you already have {outstanding} background commands, and {_scheduling.MaxOutstandingPerOwner} is the most.";
     }
 
     // The answer can get lost after the move took place. Asking again changes nothing then and returns the same answer. Without
@@ -309,7 +556,9 @@ internal sealed class ForegroundCommands(
     }
 
     // The job and the tool's receipt together, and only while the run and the call are still running: a Stop that came first wins.
-    private async Task<string?> SaveAsync(ExecJobWorker.JobClaim job, ExecJobWorker.Dispatch dispatch, Guid run, string reason, CancellationToken token)
+    // Without a fence nothing of it runs in a Pod, so no lane is held for it and its row needs no proof of that.
+    private async Task<string?> SaveAsync(ExecJobWorker.JobClaim job, ExecJobWorker.Dispatch dispatch, Guid? device, Guid run, string reason,
+        CancellationToken token)
     {
         var receipt = Receipt(job, reason);
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, job.OwnerId, token);
@@ -330,9 +579,10 @@ internal sealed class ForegroundCommands(
             )
             INSERT INTO exec_jobs (id, owner_user_id, agent_id, conversation_id, originating_run_id, tool_execution_id, command,
                 timeout_policy, timeout_seconds, steer_on_complete, moved, status, created_at, started_at, stdout_path, stderr_path,
-                execution_runtime_instance_id, execution_runtime_generation, execution_lifecycle_generation)
+                execution_runtime_instance_id, execution_runtime_generation, execution_lifecycle_generation, device_id, process_settled_at)
             SELECT @id, @owner, @agent, @conversation, @run, @id, @command, @policy, @timeout, true, true, 'running',
-                started_at, started_at, @stdout, @stderr, @instance, @generation, @lifecycle
+                started_at, started_at, @stdout, @stderr, @instance, @generation, @lifecycle, @device,
+                CASE WHEN @instance IS NULL THEN started_at END
             FROM receipt;
             """, ownerDb.Connection, ownerDb.Transaction))
         {
@@ -346,9 +596,10 @@ internal sealed class ForegroundCommands(
             command.Parameters.AddWithValue("timeout", job.TimeoutSeconds);
             command.Parameters.AddWithValue("stdout", job.StdoutPath);
             command.Parameters.AddWithValue("stderr", job.StderrPath);
-            command.Parameters.AddWithValue("instance", dispatch.Fence!.RuntimeInstanceId);
-            command.Parameters.AddWithValue("generation", dispatch.Fence.Generation);
-            command.Parameters.AddWithValue("lifecycle", dispatch.Lease!.Generation);
+            command.Parameters.Add("instance", NpgsqlDbType.Uuid).Value = (object?)dispatch.Fence?.RuntimeInstanceId ?? DBNull.Value;
+            command.Parameters.Add("generation", NpgsqlDbType.Bigint).Value = (object?)dispatch.Fence?.Generation ?? DBNull.Value;
+            command.Parameters.Add("lifecycle", NpgsqlDbType.Uuid).Value = dispatch.Fence is null ? DBNull.Value : (object)dispatch.Lease!.Generation;
+            command.Parameters.Add("device", NpgsqlDbType.Uuid).Value = (object?)device ?? DBNull.Value;
             command.Parameters.AddWithValue("receipt", receipt);
             if (await command.ExecuteNonQueryAsync(token) != 1) return null;
         }

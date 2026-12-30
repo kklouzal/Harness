@@ -6,7 +6,8 @@ internal sealed record ActiveConversationCompaction(
     Guid CutoffSourceId,
     string ArchiveContent,
     string RecentContent = "",
-    ConversationCompactionReceipt? Receipt = null)
+    ConversationCompactionReceipt? Receipt = null,
+    DateTime? CompletedAt = null)
 {
     internal static ActiveConversationCompaction? Read(
         NpgsqlDataReader reader,
@@ -26,7 +27,7 @@ internal sealed record ActiveConversationCompaction(
         return new ActiveConversationCompaction(
             reader.GetGuid(offset), reader.GetString(offset + 1),
             reader.GetGuid(offset + 2), reader.GetString(offset + 3),
-            reader.GetString(offset + 4), receipt);
+            reader.GetString(offset + 4), receipt, reader.IsDBNull(offset + 10) ? null : reader.GetDateTime(offset + 10));
     }
 }
 

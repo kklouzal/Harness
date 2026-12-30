@@ -52,6 +52,7 @@ impl UiHost for Preview {
             update_state: "up to date".into(),
             desktop_permission_required: true,
             direct_control: Some(false),
+            glow_off: false,
         }
     }
     fn stop_agent(&self) {
@@ -79,6 +80,7 @@ impl UiHost for Preview {
     }
     fn request_desktop_permission(&self) {}
     fn set_direct_control(&self, _: bool) {}
+    fn set_glow(&self, _: bool) {}
 }
 
 fn main() {

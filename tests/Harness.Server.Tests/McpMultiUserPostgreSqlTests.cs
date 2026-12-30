@@ -291,9 +291,9 @@ public sealed class McpMultiUserPostgreSqlTests
                 'Private question', 'https://example.invalid/consent', clock_timestamp() - interval '1 minute');
             INSERT INTO companion_devices (id, owner_user_id, state, hostname, platform, public_key_spki, spki_sha256, registered_at)
             VALUES (@device, @owner, 'active', 'dev-01', 'linux', '\x00', decode(repeat('00', 32), 'hex'), clock_timestamp());
-            INSERT INTO device_action_confirmations (id, owner_user_id, conversation_id, run_id, tool_execution_id, device_id,
+            INSERT INTO device_action_confirmations (id, owner_user_id, conversation_id, run_conversation_id, run_id, tool_execution_id, device_id,
                 node, tool_name, summary, findings, once_only, expires_at)
-            VALUES (@confirmation, @owner, @conversation, @run, gen_random_uuid(), @device, 'dev-01', 'exec',
+            VALUES (@confirmation, @owner, @conversation, @conversation, @run, gen_random_uuid(), @device, 'dev-01', 'exec',
                 'Private operation', '[]', false, clock_timestamp() - interval '1 minute');
             """, ("run", run), ("owner", owner.Id), ("conversation", conversation.Id), ("server", Guid.NewGuid()),
             ("device", Guid.NewGuid()), ("elicitation", elicitation), ("confirmation", confirmation));
@@ -1029,12 +1029,15 @@ public sealed class McpMultiUserPostgreSqlTests
         async Task<string> RunToolsAsync() => await ScalarAsync<string>("SELECT harness_mcp_run_tools(@owner, @c)::text", ("owner", alice.Id), ("c", conversation.Id));
         Assert.Contains("shared__echo", await RunToolsAsync(), StringComparison.Ordinal);
 
-        // Disable: what was running ends as uncertain, and every owner is fenced with its selection intact.
+        // Off: what was running ends as it would have, and every owner is fenced with its selection intact.
         var inFlight = connections.CallAsync(config, alice.Id, "slow", Echo, null, null, Token);
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(10), Token);
         await JsonAsync(await adminClient.PutAsJsonAsync($"/api/mcp/servers/{id}", new { expectedRevision = config.Revision, enabled = false, credential = new { action = "keep" } }), HttpStatusCode.OK);
-        await Assert.ThrowsAsync<McpCallInterruptedException>(() => inFlight.WaitAsync(TimeSpan.FromSeconds(10), Token));
+        // Its session closes behind it: a call with the configuration of before starts nothing.
+        await Assert.ThrowsAsync<McpException>(async () => await connections.CallAsync((await store.GetConfigAsync(id, Token))!, alice.Id, "echo", Echo, null, null, Token));
+        Assert.False(inFlight.IsCompleted);
         release.TrySetResult();
+        Assert.False((await inFlight.WaitAsync(TimeSpan.FromSeconds(10), Token)).IsError);
         var called = reference.CalledTools.Count;
         Assert.Contains("nothing was sent", await ExecuteToolAsync(bob), StringComparison.Ordinal);
         Assert.Equal(called, reference.CalledTools.Count);
@@ -1042,18 +1045,20 @@ public sealed class McpMultiUserPostgreSqlTests
         var view = await SelectionAsync(aliceClient, conversation.Id);
         var shown = view.GetProperty("servers").EnumerateArray().Single();
         Assert.Equal(("disabled", true), (shown.GetProperty("status").GetString(), shown.GetProperty("enabled").GetBoolean()));
-        Assert.Contains("disabled", shown.GetProperty("tools").EnumerateArray().First(tool => tool.GetProperty("name").GetString() == "echo").GetProperty("unavailableReason").GetString(), StringComparison.Ordinal);
+        Assert.False(shown.GetProperty("removed").GetBoolean());
+        Assert.Contains("switched this MCP server off", shown.GetProperty("tools").EnumerateArray().First(tool => tool.GetProperty("name").GetString() == "echo").GetProperty("unavailableReason").GetString(), StringComparison.Ordinal);
         Assert.Equal(0, view.GetProperty("totals").GetProperty("enabledTools").GetInt32());
         McpWireContract.Conflict(await JsonAsync(await bobClient.PutAsJsonAsync($"/api/conversations/{bobConversation.Id}/mcp",
             new { servers = new[] { new { serverId = id, enabled = true } } }, Token), HttpStatusCode.Conflict), "server_disabled");
         // The Administrator's view of a server that is off: disabled, with no failure, because its last discovery connected.
         var offView = await JsonAsync(await adminClient.GetAsync($"/api/mcp/servers/{id}", Token), HttpStatusCode.OK);
         Assert.Equal(("disabled", JsonValueKind.Null), (offView.GetProperty("status").GetString(), offView.GetProperty("lastError").ValueKind));
-        // Switching off always works, and nothing new is materialized while it is off.
+        // Switching off always works. A conversation started meanwhile has the server by default, as any other, and nothing of it.
         Assert.Equal(HttpStatusCode.OK, (await bobClient.PutAsJsonAsync($"/api/conversations/{bobConversation.Id}/mcp",
             new { servers = new[] { new { serverId = id, enabled = false } } }, Token)).StatusCode);
         var created = await PostgresTestSupport.CreateConversation(bobClient);
-        Assert.Equal(0L, await ScalarAsync<long>("SELECT count(*) FROM mcp_conversation_servers WHERE conversation_id=@c", ("c", created.Id)));
+        Assert.Equal(1L, await ScalarAsync<long>("SELECT count(*) FROM mcp_conversation_servers WHERE conversation_id=@c", ("c", created.Id)));
+        Assert.Equal("[]", await ScalarAsync<string>("SELECT harness_mcp_run_tools(@owner, @c)::text", ("owner", bob.Id), ("c", created.Id)));
         Assert.Equal(HttpStatusCode.Conflict, (await aliceClient.GetAsync($"/api/conversations/{conversation.Id}/mcp/resources?serverId={id}", Token)).StatusCode);
         Assert.Equal(privateRows, await PrivateRowsAsync());
 
@@ -1077,7 +1082,8 @@ public sealed class McpMultiUserPostgreSqlTests
         Assert.Equal("[]", await RunToolsAsync());
         // A conversation that has it on says so; one that does not never hears of it.
         var stranded = (await SelectionAsync(aliceClient, conversation.Id)).GetProperty("servers").EnumerateArray().Single();
-        Assert.Equal(("shared", "disabled", true), (stranded.GetProperty("name").GetString(), stranded.GetProperty("status").GetString(), stranded.GetProperty("enabled").GetBoolean()));
+        Assert.Equal(("shared", "disabled", true, true), (stranded.GetProperty("name").GetString(), stranded.GetProperty("status").GetString(),
+            stranded.GetProperty("enabled").GetBoolean(), stranded.GetProperty("removed").GetBoolean()));
         Assert.Contains("removed", stranded.GetProperty("lastError").GetString(), StringComparison.Ordinal);
         Assert.Empty((await SelectionAsync(bobClient, bobConversation.Id)).GetProperty("servers").EnumerateArray());
         Assert.Equal(HttpStatusCode.Conflict, (await aliceClient.PutAsJsonAsync($"/api/conversations/{conversation.Id}/mcp",

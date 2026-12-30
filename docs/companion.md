@@ -109,6 +109,14 @@ exec /usr/lib/polkit-kde-authentication-agent-1
 exec ~/.local/share/harness-companion/harness-companion launcher
 ```
 
+Uninstalling the companion does not touch these files, so delete its line there afterwards.
+
+Distributions built on Arch, such as EndeavourOS, CachyOS and Manjaro, have the same packages and certificate tool. The same steps should work there, but none was tried. One that holds updates back can be too old: the companion needs glibc 2.43 or newer. Its Hyprland may also be older than 0.57 and still read `hyprland.conf`. Then do not create a `hyprland.lua`, because Hyprland would read only that file and drop your settings. Put this into `hyprland.conf` instead:
+
+```text
+exec-once = $HOME/.local/share/harness-companion/harness-companion launcher
+```
+
 ### Screen, mouse and keyboard
 
 The companion looks at what the desktop offers and takes the first that fits:
@@ -128,6 +136,33 @@ The companion looks at what the desktop offers and takes the first that fits:
 The choice is kept across sign-ins, updates and repairs, and is stored on that computer only. Registering the computer as a new device turns it off again, and so does uninstalling.
 
 A permission that was remembered lasts until it is revoked in the desktop's settings or the companion is uninstalled. Ending the sharing from the desktop's own panel stops an agent at once, but its next use starts the sharing again without asking. **Stop Agent** is what keeps agents out until somebody at the computer chooses **Resume Agent**.
+
+### The glow on a screen in use
+
+While an agent works on a screen, a soft light lies along that screen's edges. It comes and goes in 0.3 seconds.
+
+- **It starts** with the agent's first screenshot, mouse action, key or recording, on that screen only. Holding the desktop without using it shows nothing. Keys go to the window in front, so they light the screen the agent looked at last.
+- **It stays** for 30 seconds after the last use, so it does not flicker while the model decides what to do next. A recording counts as use for as long as it runs. An agent that thinks for longer, or does other work meanwhile, lets it fade, and its next use brings it back.
+- **It ends at once** when the agent's turn is over, on **Stop Agent**, when the connection to Harness is lost, when the screen can no longer be used, and when the companion quits. The check for a locked screen runs every two seconds. If the companion crashes, the desktop removes the glow together with the program.
+- **It never gets in the way.** It takes no clicks, no keys and no focus, and it is in no window list. Screen corners and edges react as always.
+- **It comes and goes without a fade** when animations are switched off in the desktop's settings.
+- **To turn it off**, choose **Turn Off Screen Glow** in the companion's menu, or clear the box in its **Settings**. It is on at first. The choice is kept on that computer.
+
+What an agent's screenshots and recordings show of it, and what else differs:
+
+| Desktop | In the agent's screenshots |
+|---|---|
+| Windows 10 2004 and later, Windows 11 | Nothing: Windows leaves it out |
+| Older Windows 10 | The faint light |
+| KDE Plasma 6.6 and later, on Wayland | Nothing: Plasma leaves it out |
+| Older Plasma, Hyprland, Sway | The faint light |
+| GNOME | The faint light. GNOME has no layer for such surfaces, so XWayland draws it, and hides it while the overview is open. Without XWayland there is no glow |
+| X11 with a compositing manager | The faint light |
+| X11 without one, where nothing can be translucent | A plain line, 3 pixels wide |
+
+The light covers at most half of what is under it, at the very edge, and less than a tenth 15 pixels further in, so what is there stays readable. An agent's first screenshot is taken before it appears.
+
+The glow is a few small still pictures. It is drawn again only while it fades, and while nothing shows it takes no memory, thread or connection.
 
 ### What differs between desktops
 
@@ -215,7 +250,7 @@ Limits to state plainly: a root change caused by a leaked root key is not protec
 
 ## Nodes
 
-Conversations, bindings and cron jobs select where tools run: see [Nodes](execution.md#nodes) for routing and policy, and [the API](api.md#nodes) for the routes. `NodeResolver` is a pure function of the call's argument, the run's snapshot and the device list. `NodeRunSession` holds what lasts for one run: desktop ownership, terminals and recordings. `DeviceCallRunner` is the only path for an effectful device call.
+Conversations, bindings and cron jobs select where tools run: see [Nodes](execution.md#nodes) for routing and policy, and [the API](api.md#nodes) for the routes. `NodeResolver` is a pure function of the call's argument, the run's snapshot and the device list. `NodeRunSession` holds what lasts for one run: desktop ownership, terminals and recordings. `DesktopTurns` lets an agent and its subagents take turns at a device's desktop. `DeviceCallRunner` is the only path for an effectful device call.
 
 ## Device protections
 
@@ -226,8 +261,8 @@ A device has no sandbox, so Harness asks the owner before a device call it judge
 - **What runs is what was classified.** The working directory, shell and destination path the policy saw are the ones the call is dispatched with, even when the conversation's directory changes while its card waits.
 - **What asks.** A delete outside the device's approved folders (`delete_outside_folders`, including targets it cannot resolve); a catastrophic command (`catastrophic`: critical-path deletes, disks and boot, elevation, recovery and keys, power, unreadable commands); and a write to a protected or system path (`protected_path`: system folders, shell profiles, `~/.ssh`, autostart and similar files that run code later; also a file tool's path the policy cannot place, such as `\\?\GLOBALROOT\…`). Shell writes are redirections, `tee`, `Set-Content`/`Add-Content`/`Clear-Content`/`Out-File`/`Tee-Object`, and the destinations of `cp`, `mv`, `install`, `ln`, `Copy-Item`, `Move-Item`, `New-Item`, `copy`, `xcopy`, `move` and `robocopy`. Everything else is dispatched as before. Other ways of deleting (programs, scripts, `mv`, `rsync --delete`, `robocopy /mir`, `git clean`), desktop control and reads are not checked.
 - **Approved folders.** A device's own list, edited in **Devices → (device) → Approved folders** ([API](api.md#devices)). Harness writes the defaults (`<home>/Harness` and the OS temp folders) once, when the device first reports its home and OS; the owner can remove them and they do not come back. At most 64. A root, the home folder or one above it, a system folder or anything in it, and a protected location can never be approved (`DeviceActionPolicy.IsApprovableFolder`), from the editor or a card. Each change advances the list's revision, and an edit names the revision it read, so a folder a card added meanwhile is never lost. Nothing is created on the device when the list is written. The first `node_copy`, `file_create` or `file_edit` into an approved folder that is missing creates it and the folders below it on the way to the file (`create_under` in `file.write` and `artifact.write_begin`): never its parent, never a folder outside it, also not through a link. A companion older than this answers `path_not_found`, and the receipt says to create the folder with `exec`.
-- **The card.** A call that asks becomes a pending `device_action_confirmations` row and a card in the transcript (the conversation snapshot's `deviceConfirmations`), one per call listing every finding (at most eight: past that, the eighth says how many more there are, so the card offers no scope that would cover them). The owner can approve it once; for this conversation (later deletes on the same device inside the deepest folder offered for each target run without asking until the conversation ends; the card names those folders, and always keeps the deepest); add one of the offered folders (each ancestor of the target below its root, never a root or the home itself) to the device's approved folders; or deny it. A card with a `catastrophic` or `protected_path` finding offers only once and deny. In a text channel the card is also presented where the run's message came from, and answered like an [MCP request for input](channels.md#device-confirmations); on a multi-user channel it is a notice that only the web UI can answer.
-- **Not run.** The call waits up to `Companion:ConfirmationTimeoutSeconds` (default 300, 30–900); the card counts down, and unanswered it declines by itself. A declined or expired card, a run nobody attends (a scheduled run or a subagent child, refused at once with no card), a ninth pending card in one conversation and a stopping server all end the call with a failed receipt, `status: "refused"`, `executed: false`, a `confirmation_declined`, `confirmation_expired`, `confirmation_unavailable` or `confirmation_limit` code, an error that says what the user can approve, and `confirmation: {status, finding_count, findings}` (`finding_count` counts every finding, also those the card did not list). Nothing was journaled or sent. Cancelling the run cancels the wait; cards a previous server left pending are closed at startup.
+- **The card.** A call that asks becomes a pending `device_action_confirmations` row and a card in the transcript (the conversation snapshot's `deviceConfirmations`), one per call listing every finding (at most eight: past that, the eighth says how many more there are, so the card offers no scope that would cover them). The owner can approve it once; for this conversation (later deletes on the same device inside the deepest folder offered for each target run without asking until the conversation ends; the card names those folders, and always keeps the deepest); add one of the offered folders (each ancestor of the target below its root, never a root or the home itself) to the device's approved folders; or deny it. A card with a `catastrophic` or `protected_path` finding offers only once and deny. A subagent's call, at any depth, is asked in the conversation of the main agent it works for, where the owner is: the card names the subagent, is in the subagent's own transcript too, and an approval for this conversation counts for the main agent and all its subagents. In a text channel the card is also presented where the run's message came from (for a subagent, the message its main agent answers), and answered like an [MCP request for input](channels.md#device-confirmations); on a multi-user channel it is a notice that only the web UI can answer.
+- **Not run.** The call waits up to `Companion:ConfirmationTimeoutSeconds` (default 300, 30–900); the card counts down, and unanswered it declines by itself. A declined or expired card, a run nobody attends (a scheduled run or a subagent of one, refused at once with no card), a ninth pending card in one conversation and a stopping server all end the call with a failed receipt, `status: "refused"`, `executed: false`, a `confirmation_declined`, `confirmation_expired`, `confirmation_unavailable` or `confirmation_limit` code, an error that says what the user can approve, and `confirmation: {status, finding_count, findings}` (`finding_count` counts every finding, also those the card did not list). Nothing was journaled or sent. Cancelling the run cancels the wait; cards a previous server left pending are closed at startup.
 - **Attention.** A waiting card sends the owner a `needs_input` notification (its in-page toast says the agent needs approval) and is counted in the attention state, as an `ask_user` question is ([Notifications](notifications.md)): the web UI counts it in the navigation badge and the tab title and lists its conversation under **Needs approval** in the conversation rail.
 - **The model** learns each device's approved folders and these rules from the [node notice](execution.md#nodes).
 

@@ -89,6 +89,9 @@ pub struct Config {
     /// Direct control (spec 11.3), which only a person at this device switches on.
     #[serde(default)]
     pub direct_control: bool,
+    /// The person at this device wants no glow on a screen an agent uses.
+    #[serde(default)]
+    pub glow_off: bool,
 }
 
 impl Config {

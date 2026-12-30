@@ -41,7 +41,7 @@ public sealed partial class RunWorkerPostgreSqlTests
     }
 
     private static async Task<IReadOnlyList<HarnessToolResult>> SshTurnAsync(Fixture fixture, RunWorker.RunClaim claim, SshService ssh, IExecRuntime runtime,
-        IEnumerable<(string Tool, object Arguments)> calls, ToolCallPolicyChain? policy = null, Action<HarnessTurnRequest>? observe = null)
+        IEnumerable<(string Tool, object Arguments)> calls, ToolCallPolicyChain? policy = null, Action<HarnessTurnRequest>? observe = null, ForegroundCommands? commands = null)
     {
         var results = new List<HarnessToolResult>();
         var executor = new DelegateTurnExecutor(async (_, request, token) =>
@@ -54,7 +54,8 @@ public sealed partial class RunWorkerPostgreSqlTests
         });
         await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), null, claim,
             providerTurnExecutor: executor, providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution,
-            toolPolicy: policy, execRuntime: runtime, runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(100), ssh: ssh);
+            toolPolicy: policy, execRuntime: runtime, runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(100), ssh: ssh,
+            foregroundCommands: commands);
         return results;
     }
 

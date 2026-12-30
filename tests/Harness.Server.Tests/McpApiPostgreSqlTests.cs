@@ -205,7 +205,7 @@ public sealed class McpApiPostgreSqlTests
             McpWireContract.ConnectionResult(offTested, downId);
             Assert.Equal("disabled", offTested.GetProperty("server").GetProperty("status").GetString());
             Assert.Equal(failed.GetProperty("server").GetProperty("lastError").GetString(), offTested.GetProperty("server").GetProperty("lastError").GetString());
-            Assert.DoesNotContain("An Administrator disabled", offTested.GetProperty("server").GetProperty("lastError").GetString(), StringComparison.Ordinal);
+            Assert.DoesNotContain("An Administrator switched", offTested.GetProperty("server").GetProperty("lastError").GetString(), StringComparison.Ordinal);
             Assert.False(string.IsNullOrEmpty(offTested.GetProperty("error").GetString()));
             // The failure was the old address's: another address starts without it.
             var moved = await JsonAsync(await client.PutAsJsonAsync($"/api/mcp/servers/{downId}",

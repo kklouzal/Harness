@@ -378,7 +378,8 @@ internal static class DeviceApprovedFolders
 
     /// <summary>
     /// The folders a call on <paramref name="device"/> treats as approved: the device's own and this conversation's grants
-    /// (answers "for this conversation"), which cover deletes in them exactly as an approved folder does.
+    /// (answers "for this conversation"), which cover deletes in them exactly as an approved folder does. For a subagent's call
+    /// <paramref name="conversation"/> is its main agent's, where the owner answers.
     /// </summary>
     internal static async Task<IReadOnlyList<string>> ForCallAsync(string connectionString, Guid owner, Guid conversation, Guid device,
         CancellationToken token)
@@ -426,8 +427,9 @@ internal static class DeviceApprovedFolders
 /// needs the owner becomes a pending <c>device_action_confirmations</c> row tied to its conversation, run, tool execution and
 /// device, shown as a card in the transcript (the conversation snapshot lists pending rows) and answered through
 /// <see cref="AnswerAsync"/>: once, for this conversation, by adding a folder, or declined. The wait is bounded
-/// (<c>Companion:ConfirmationTimeoutSeconds</c>, default 300) and then declined by itself; runs nobody attends (cron runs and subagent
-/// children) are refused at once. A pending confirmation lives in this process: after a restart its row is closed. It is a
+/// (<c>Companion:ConfirmationTimeoutSeconds</c>, default 300) and then declined by itself. A subagent's call is asked in the
+/// conversation of the main agent it works for, where the owner is, and an answer for this conversation counts for that agent and
+/// all its subagents; runs nobody attends (cron runs and their subagents) are refused at once. A pending confirmation lives in this process: after a restart its row is closed. It is a
 /// guardrail against accidents, not a sandbox.
 /// </summary>
 internal sealed class DeviceConfirmationService(IConfiguration configuration, AssistantDeltaBroadcaster broadcaster,
@@ -451,15 +453,18 @@ internal sealed class DeviceConfirmationService(IConfiguration configuration, As
             : throw new InvalidOperationException($"Configuration '{TimeoutSetting}' must be an integer from 30 to {MaxTimeoutSeconds} seconds.")
         : DefaultTimeoutSeconds);
 
-    /// <summary>The device call a confirmation belongs to.</summary>
+    /// <summary>The device call a confirmation belongs to, with the conversation and run that make it.</summary>
     internal sealed record CallContext(Guid OwnerUserId, Guid ConversationId, Guid RunId, Guid ToolExecutionId, Guid DeviceId, string Node,
         string ToolName);
 
-    /// <summary>A pending confirmation as created, for observers that present it elsewhere.</summary>
+    /// <summary>
+    /// A pending confirmation as created, for observers that present it elsewhere. <paramref name="AskedAt"/>: the conversation
+    /// it is asked in and that conversation's run, which are the call's own unless a subagent makes it.
+    /// </summary>
     internal sealed record Created(Guid Id, CallContext Context, string Summary, IReadOnlyList<DeviceConfirmationFinding> Findings, bool OnceOnly,
-        DateTimeOffset ExpiresAt);
+        DateTimeOffset ExpiresAt, (Guid Conversation, Guid Run) AskedAt);
 
-    /// <summary>A confirmation that is no longer pending, with its final status.</summary>
+    /// <summary>A confirmation that is no longer pending, with its final status and the conversation it was asked in.</summary>
     internal sealed record Resolved(Guid Id, Guid OwnerUserId, Guid ConversationId, string Status);
 
     /// <summary>Records an answer's other effects in the transaction that settles it, as <see cref="McpElicitationService.AnswerRecorder"/>.</summary>
@@ -491,30 +496,33 @@ internal sealed class DeviceConfirmationService(IConfiguration configuration, As
         var text = TextBounds.Ellipsize(TextBounds.Repair(summary.Trim() is { Length: > 0 } trimmed ? trimmed : context.ToolName), MaxSummaryLength);
         var id = Guid.NewGuid();
         var waiter = new Waiter(context.OwnerUserId);
+        (Guid Conversation, Guid Run) asked;
         // The connection is held only to record the confirmation, not while it waits for the owner.
         await using (var ownerDb = await OwnerDb.BeginAsync(ConnectionString, context.OwnerUserId, token))
         {
             var connection = ownerDb.Connection;
-            if (await RunAttendance.UnattendedAsync(connection, context.RunId, context.ConversationId, token)) return new("unattended");
+            if (await RunAttendance.AskedAtAsync(connection, context.RunId, context.ConversationId, token) is not { } attended) return new("unattended");
+            asked = attended;
             // Inserts of one conversation are serialized, so the limit holds under concurrent calls; a confirmation past its
             // expiry no longer counts (closing it is best effort).
             await using (var fence = new NpgsqlCommand(
                 "SELECT pg_advisory_xact_lock(hashtextextended('device-confirmation:' || @conversation::text, 0))", connection))
             {
-                fence.Parameters.AddWithValue("conversation", context.ConversationId);
+                fence.Parameters.AddWithValue("conversation", asked.Conversation);
                 await fence.ExecuteNonQueryAsync(token);
             }
             await using var insert = new NpgsqlCommand("""
-                INSERT INTO device_action_confirmations (id, owner_user_id, conversation_id, run_id, tool_execution_id, device_id, node,
-                    tool_name, summary, findings, once_only, expires_at)
-                SELECT @id, @owner, @conversation, @run, @execution, @device, @node, @tool, @summary, @findings, @once_only,
+                INSERT INTO device_action_confirmations (id, owner_user_id, conversation_id, run_conversation_id, run_id, tool_execution_id,
+                    device_id, node, tool_name, summary, findings, once_only, expires_at)
+                SELECT @id, @owner, @conversation, @run_conversation, @run, @execution, @device, @node, @tool, @summary, @findings, @once_only,
                     clock_timestamp() + @timeout
                 WHERE (SELECT count(*) FROM device_action_confirmations WHERE conversation_id=@conversation AND status='pending'
                     AND expires_at > clock_timestamp()) < @limit
                 """, connection);
             insert.Parameters.AddWithValue("id", id);
             insert.Parameters.AddWithValue("owner", context.OwnerUserId);
-            insert.Parameters.AddWithValue("conversation", context.ConversationId);
+            insert.Parameters.AddWithValue("conversation", asked.Conversation);
+            insert.Parameters.AddWithValue("run_conversation", context.ConversationId);
             insert.Parameters.AddWithValue("run", context.RunId);
             insert.Parameters.AddWithValue("execution", context.ToolExecutionId);
             insert.Parameters.AddWithValue("device", context.DeviceId);
@@ -535,7 +543,7 @@ internal sealed class DeviceConfirmationService(IConfiguration configuration, As
                 """, connection))
             {
                 notify.Parameters.AddWithValue("owner", context.OwnerUserId);
-                notify.Parameters.AddWithValue("conversation", context.ConversationId);
+                notify.Parameters.AddWithValue("conversation", asked.Conversation);
                 notify.Parameters.AddWithValue("execution", context.ToolExecutionId);
                 notify.Parameters.AddWithValue("id", id);
                 await notify.ExecuteNonQueryAsync(token);
@@ -549,8 +557,8 @@ internal sealed class DeviceConfirmationService(IConfiguration configuration, As
                 throw;
             }
         }
-        broadcaster.NotifyDurableStateChanged(context.OwnerUserId, context.ConversationId);
-        var created = new Created(id, context, text, findings, onceOnly, DateTimeOffset.UtcNow + Timeout);
+        ShowChanged();
+        var created = new Created(id, context, text, findings, onceOnly, DateTimeOffset.UtcNow + Timeout, asked);
         try
         {
             foreach (var observer in observers)
@@ -568,20 +576,27 @@ internal sealed class DeviceConfirmationService(IConfiguration configuration, As
         catch (TimeoutException)
         {
             // The row decides: an answer committed just before the timer fired is the one that counts.
-            if (!await CloseAsync(context.OwnerUserId, context.ConversationId, id, "expired", $"Not answered within {Timeout.TotalMinutes:0.#} minutes."))
+            if (!await CloseAsync(context.OwnerUserId, asked.Conversation, id, "expired", $"Not answered within {Timeout.TotalMinutes:0.#} minutes."))
                 try { return new(await waiter.Answer.Task.WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None)); }
                 catch (TimeoutException) { }
             return new("expired");
         }
         catch (OperationCanceledException)
         {
-            await CloseAsync(context.OwnerUserId, context.ConversationId, id, "cancelled", "The run ended before an answer.");
+            await CloseAsync(context.OwnerUserId, asked.Conversation, id, "cancelled", "The run ended before an answer.");
             throw;
         }
         finally
         {
             waiters.TryRemove(id, out _);
-            broadcaster.NotifyDurableStateChanged(context.OwnerUserId, context.ConversationId);
+            ShowChanged();
+        }
+
+        // A subagent's card is in its own transcript too, at the call.
+        void ShowChanged()
+        {
+            broadcaster.NotifyDurableStateChanged(context.OwnerUserId, asked.Conversation);
+            if (asked.Conversation != context.ConversationId) broadcaster.NotifyDurableStateChanged(context.OwnerUserId, context.ConversationId);
         }
     }
 
@@ -634,7 +649,7 @@ internal sealed class DeviceConfirmationService(IConfiguration configuration, As
         await using var scope = await OwnerDb.ScopeAsync(ConnectionString, owner, token);
         await using var command = new NpgsqlCommand("""
             SELECT status FROM device_action_confirmations
-            WHERE id=@id AND owner_user_id=@owner AND conversation_id=@conversation
+            WHERE id=@id AND owner_user_id=@owner AND @conversation IN (conversation_id, run_conversation_id)
             """, scope.Connection, scope.Transaction);
         command.Parameters.AddWithValue("id", id);
         command.Parameters.AddWithValue("owner", owner);
@@ -671,10 +686,12 @@ internal sealed class DeviceConfirmationService(IConfiguration configuration, As
         bool onceOnly;
         IReadOnlyList<DeviceConfirmationFinding> findings;
         string? os, home;
+        Guid asked;
         await using (var read = new NpgsqlCommand("""
-            SELECT c.device_id, c.once_only, c.findings::text, c.status, c.expires_at > clock_timestamp(), d.platform, d.capability_summary->>'home'
+            SELECT c.device_id, c.once_only, c.findings::text, c.status, c.expires_at > clock_timestamp(), d.platform, d.capability_summary->>'home',
+                c.conversation_id
             FROM device_action_confirmations c JOIN companion_devices d ON d.id=c.device_id AND d.owner_user_id=c.owner_user_id
-            WHERE c.id=@id AND c.owner_user_id=@owner AND c.conversation_id=@conversation
+            WHERE c.id=@id AND c.owner_user_id=@owner AND @conversation IN (c.conversation_id, c.run_conversation_id)
             """, connection))
         {
             read.Parameters.AddWithValue("id", id);
@@ -689,6 +706,7 @@ internal sealed class DeviceConfirmationService(IConfiguration configuration, As
             findings = JsonSerializer.Deserialize<DeviceConfirmationFinding[]>(reader.GetString(2), Json)!;
             os = reader.IsDBNull(5) ? null : reader.GetString(5);
             home = reader.IsDBNull(6) ? null : reader.GetString(6);
+            asked = reader.GetGuid(7);
         }
         var (conversation, folders) = DeviceConfirmationFinding.Scopes(findings, onceOnly);
         string[]? granted = null;
@@ -715,7 +733,7 @@ internal sealed class DeviceConfirmationService(IConfiguration configuration, As
         }
         if (!waiters.TryGetValue(id, out var waiter) || waiter.OwnerUserId != owner)
         {
-            await CloseAsync(owner, conversationId, id, "cancelled", "The call that asked is no longer running.");
+            await CloseAsync(owner, asked, id, "cancelled", "The call that asked is no longer running.");
             throw DeviceConfirmationException.Conflict("confirmation_closed",
                 "This confirmation is no longer active (its call ended or Harness restarted).");
         }
@@ -744,25 +762,29 @@ internal sealed class DeviceConfirmationService(IConfiguration configuration, As
         }
         await ownerDb.CommitAsync(token);
         waiter.Answer.TrySetResult(status);
-        await NotifyResolvedAsync(new(id, owner, conversationId, status));
+        await NotifyResolvedAsync(new(id, owner, asked, status));
         return status;
     }
 
     /// <summary>A pending confirmation as the conversation snapshot lists it (docs/api.md).</summary>
     /// <param name="Decisions">What the card offers, in order: once, conversation, folder, decline.</param>
     /// <param name="FolderChoices">The folders <c>folder</c> may add, shallowest first per finding.</param>
+    /// <param name="Subagent">The title of the subagent whose call it is; null for the conversation's own.</param>
     internal sealed record View(Guid Id, Guid RunId, Guid ToolExecutionId, string ToolName, Guid DeviceId, string Node, string Summary,
         IReadOnlyList<DeviceConfirmationFinding> Findings, bool OnceOnly, IReadOnlyList<string> Decisions, IReadOnlyList<string> FolderChoices,
-        DateTime CreatedAt, DateTime ExpiresAt);
+        DateTime CreatedAt, DateTime ExpiresAt, string? Subagent = null);
 
+    // The conversation's own and those of its subagents, at any depth; in a subagent's conversation, that subagent's.
     internal static async Task<IReadOnlyList<View>> ListPendingAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction,
         Guid owner, Guid conversationId, CancellationToken token)
     {
         await using var command = new NpgsqlCommand("""
-            SELECT id, run_id, tool_execution_id, tool_name, device_id, node, summary, findings::text, once_only, created_at, expires_at
-            FROM device_action_confirmations
-            WHERE conversation_id=@conversation AND owner_user_id=@owner AND status='pending' AND expires_at > clock_timestamp()
-            ORDER BY created_at, id LIMIT @limit
+            SELECT c.id, c.run_id, c.tool_execution_id, c.tool_name, c.device_id, c.node, c.summary, c.findings::text, c.once_only, c.created_at,
+                c.expires_at, m.title
+            FROM device_action_confirmations c LEFT JOIN team_members m ON m.conversation_id=c.run_conversation_id
+            WHERE @conversation IN (c.conversation_id, c.run_conversation_id) AND c.owner_user_id=@owner
+              AND c.status='pending' AND c.expires_at > clock_timestamp()
+            ORDER BY c.created_at, c.id LIMIT @limit
             """, connection, transaction);
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("owner", owner);
@@ -779,7 +801,8 @@ internal sealed class DeviceConfirmationService(IConfiguration configuration, As
             if (folders.Count > 0) decisions.Add("folder");
             decisions.Add("decline");
             views.Add(new(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetString(3), reader.GetGuid(4), reader.GetString(5),
-                reader.GetString(6), findings, onceOnly, decisions, folders, reader.GetDateTime(9), reader.GetDateTime(10)));
+                reader.GetString(6), findings, onceOnly, decisions, folders, reader.GetDateTime(9), reader.GetDateTime(10),
+                reader.IsDBNull(11) ? null : reader.GetString(11)));
         }
         return views;
     }

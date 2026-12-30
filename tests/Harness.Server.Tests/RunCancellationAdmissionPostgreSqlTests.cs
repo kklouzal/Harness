@@ -48,11 +48,21 @@ public sealed class RunCancellationAdmissionPostgreSqlTests
                 await RunWorker.EnsureClaimExecutionEligibleAsync(
                     connectionString, owner.Id, runId, registration.Token);
 
-            // The durable mutation and its signal both precede registration.
+            // The durable mutation and its signal both precede registration. A transaction that adds a row to the run, which
+            // key-shares it, does not hold the Stop up.
             await using (var connection = new NpgsqlConnection(connectionString))
+            await using (var adding = new NpgsqlConnection(connectionString))
             {
+                await adding.OpenAsync(token);
+                await using var addition = await adding.BeginTransactionAsync(token);
+                await using var share = new NpgsqlCommand("SELECT id FROM runs WHERE id=@run FOR KEY SHARE", adding, addition);
+                share.Parameters.AddWithValue("run", runId);
+                Assert.Equal(runId, await share.ExecuteScalarAsync(token));
+
                 await connection.OpenAsync(token);
                 await using var transaction = await connection.BeginTransactionAsync(token);
+                await using (var limit = new NpgsqlCommand("SET LOCAL lock_timeout='5s'", connection, transaction))
+                    await limit.ExecuteNonQueryAsync(token);
                 Assert.NotNull(await RunCancellationPersistence.CancelInTransactionAsync(
                     connection, transaction, owner.Id, runId, token));
                 await transaction.CommitAsync(token);

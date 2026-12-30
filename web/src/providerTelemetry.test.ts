@@ -27,7 +27,7 @@ test('provider-reported final metrics validate and format as latest-call telemet
   assert.equal(isProviderMetrics(value), true)
   assert.equal(
     providerMetricsLabel(value),
-    'queue 12 ms · generation 1.2 s · mean ITL 9 ms\noverall 103.2 tok/s',
+    'queue 12 ms · generation 1.2 s · mean ITL 9 ms · overall 103.2 tok/s',
   )
 })
 
@@ -114,7 +114,7 @@ test('latest-call label preserves counts and separates native, client, and deriv
     derivedInputTokensPerSecond: 200, derivedOutputTokensPerSecond: 20,
   }
   assert.equal(providerMetricsLabel(value),
-    'input 100 tokens · cached 20 tokens · output 40 tokens\nTTFT 25 ms · input 400 ms · generation 2 s\ninput 17 tok/s · output 19 tok/s · input phase average 200 tok/s · output phase average 20 tok/s')
+    'input 100 tokens · cached 20 tokens · output 40 tokens · TTFT 25 ms · input 400 ms · generation 2 s · input 17 tok/s · output 19 tok/s · input phase average 200 tok/s · output phase average 20 tok/s')
 })
 
 test('TensorFold stats v2 latency breakdown labels preparation before queue and input processing', () => {
@@ -137,7 +137,7 @@ test('zero telemetry is shown while null and absent optional telemetry is omitte
     clientTimeToFirstTokenMilliseconds: 0, derivedInputTokensPerSecond: 0, derivedOutputTokensPerSecond: 0,
   }
   assert.equal(providerMetricsLabel(value),
-    'input 0 tokens · cached 0 tokens · output 0 tokens\nTTFT 0 ms · input 1 ms · generation 1 ms\ninput phase average 0 tok/s · output phase average 0 tok/s')
+    'input 0 tokens · cached 0 tokens · output 0 tokens · TTFT 0 ms · input 1 ms · generation 1 ms · input phase average 0 tok/s · output phase average 0 tok/s')
   assert.equal(providerMetricsLabel({ ...empty, clientTimeToFirstTokenMilliseconds: null,
     derivedInputTokensPerSecond: null, derivedOutputTokensPerSecond: null }), '')
   assert.equal(providerMetricsLabel(empty), '')

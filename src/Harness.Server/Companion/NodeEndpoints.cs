@@ -101,18 +101,23 @@ internal static class NodeEndpoints
         return Results.Ok(new { nodes = new[] { NodeDirectory.Harness }.Concat(active).Concat(extra).ToArray(), hasActiveDevice = active.Length > 0 });
     }
 
-    private sealed record SelectionFacts(string Source, Guid? NodeId, string Scope, bool MultiUser);
+    private sealed record SelectionFacts(string Source, Guid? NodeId, string Scope, bool MultiUser)
+    {
+        /// <summary>The conversation holds its own choice, as a chat or a coding conversation; elsewhere another object decides.</summary>
+        internal bool Editable => Source is "web" or "coding";
+    }
 
-    // The first matching row of the resolution table (specification 17.2).
+    // Whose setting decides, in the order harness_node_selection takes it (specification 17.2). A coding conversation of a
+    // channel binding follows the binding.
     private static async Task<SelectionFacts?> ReadFactsAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid owner, Guid conversation, CancellationToken cancellationToken)
     {
         await using var command = new NpgsqlCommand($"""
             SELECT CASE
                      WHEN EXISTS (SELECT 1 FROM team_members t WHERE t.conversation_id=c.id) THEN 'subagent'
-                     WHEN EXISTS (SELECT 1 FROM coding_conversations cc WHERE cc.conversation_id=c.id) THEN 'coding'
                      WHEN EXISTS (SELECT 1 FROM channel_bindings b WHERE b.conversation_id=c.id AND b.owner_user_id=c.owner_user_id)
                        OR EXISTS (SELECT 1 FROM channel_binding_subconversations sc WHERE sc.conversation_id=c.id AND sc.owner_user_id=c.owner_user_id) THEN 'binding'
                      WHEN EXISTS (SELECT 1 FROM cron_jobs j WHERE j.conversation_id=c.id AND j.owner_user_id=c.owner_user_id) THEN 'cron'
+                     WHEN EXISTS (SELECT 1 FROM coding_conversations cc WHERE cc.conversation_id=c.id) THEN 'coding'
                      ELSE 'web' END,
                    selection.node_id, selection.scope, harness_multi_user_conversation(c.owner_user_id, c.id)
             FROM conversations c CROSS JOIN LATERAL harness_node_selection(c.owner_user_id, c.id) selection
@@ -138,12 +143,11 @@ internal static class NodeEndpoints
         {
             conversationId,
             source = facts.Source,
-            editable = facts.Source == "web",
+            editable = facts.Editable,
             reason = facts.Source switch
             {
                 "binding" => "This conversation follows its channel binding. Change it in that binding's settings.",
                 "cron" => "This conversation belongs to a scheduled job. Change it in that job's settings.",
-                "coding" => "Coding conversations stay on Harness in this release, because their worktree and git tools live there.",
                 "subagent" => "A subagent follows its parent conversation.",
                 _ => null
             },
@@ -175,21 +179,14 @@ internal static class NodeEndpoints
         var (connection, transaction) = (work.Connection, work.Transaction);
         var facts = await ReadFactsAsync(connection, transaction, identity.User.Id, conversationId, cancellationToken);
         if (facts is null) return ApiErrors.NotFound("conversation");
-        if (facts.Source != "web")
+        if (!facts.Editable)
             return Error(StatusCodes.Status409Conflict, "node_selection_fixed", "This conversation's node cannot be changed here.");
         var requested = request.NodeId.Id;
         if (requested != facts.NodeId)
         {
             if (await nodes.ValidateSelectionAsync(identity.User.Id, requested, facts.NodeId, cancellationToken) is { } invalid)
                 return Error(invalid.Code == NodeErrors.NodeUnknown ? StatusCodes.Status404NotFound : StatusCodes.Status409Conflict, invalid.Code, invalid.Message);
-            await using (var active = new NpgsqlCommand(
-                "SELECT EXISTS(SELECT 1 FROM runs WHERE conversation_id=@conversation AND owner_user_id=@owner AND status IN ('queued','running'));", connection, transaction))
-            {
-                active.Parameters.AddWithValue("conversation", conversationId);
-                active.Parameters.AddWithValue("owner", identity.User.Id);
-                if ((bool)(await active.ExecuteScalarAsync(cancellationToken))!)
-                    return Error(StatusCodes.Status409Conflict, "conversation_busy", "Conversation has queued or running work.");
-            }
+            // Also while the conversation works: a run took its node when it was claimed and keeps it, so this decides for the next.
             await using var update = new NpgsqlCommand("UPDATE conversations SET default_node_id=@node WHERE id=@conversation AND owner_user_id=@owner;", connection, transaction);
             update.Parameters.Add("node", NpgsqlTypes.NpgsqlDbType.Uuid).Value = (object?)requested ?? DBNull.Value;
             update.Parameters.AddWithValue("conversation", conversationId);

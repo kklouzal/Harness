@@ -43,8 +43,8 @@ test('where text went is worded, and an unknown carrier stays visible', () => {
   assert.equal(injectionCarrierText('user_prefix'), 'added before this message')
   assert.equal(injectionCarrierText('future_carrier'), 'future_carrier')
   assert.match(inputSpanLabel('wake_turn'), /whole message/)
-  assert.match(inputSpanLabel('user_steering'), /steering/)
-  assert.match(inputSpanLabel('internal_wake'), /by Harness/)
+  assert.match(inputSpanLabel('user_steering'), /while it worked/)
+  assert.match(inputSpanLabel('internal_wake'), /Harness’s message/)
 })
 
 test('a read follows the pages and takes the input spans from the last one, keeping held spans when it stops before it', async () => {

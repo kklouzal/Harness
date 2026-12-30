@@ -21,12 +21,12 @@ internal sealed class RuntimeContextStatusService(
     internal async Task<string> CreateAsync(
         Guid ownerUserId, int promptTokens, int contextMaximum,
         CancellationToken cancellationToken, IReadOnlyList<HarnessToolDefinition>? tools = null, bool multiUserChannel = false,
-        bool estimated = false)
+        bool estimated = false, DateOnly? promptDay = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         // Passive: reports what a running Pod says, and starting one for a status line would defeat idle stop.
         var runtime = ownerRuntimes?.TryRunning(ownerUserId);
-        if (runtime is null) return Create(promptTokens, contextMaximum, ExecutionResourceBudget.Unknown, tools, multiUserChannel, estimated);
+        if (runtime is null) return Create(promptTokens, contextMaximum, ExecutionResourceBudget.Unknown, tools, multiUserChannel, estimated, promptDay);
         Task<ExecutionResourceBudget> snapshot;
         lock (budgetGate)
         {
@@ -43,7 +43,7 @@ internal sealed class RuntimeContextStatusService(
         }
         // Cancellation of one run does not cancel a shared, independently bounded read.
         var budget = await snapshot.WaitAsync(cancellationToken);
-        return Create(promptTokens, contextMaximum, budget, tools, multiUserChannel, estimated);
+        return Create(promptTokens, contextMaximum, budget, tools, multiUserChannel, estimated, promptDay);
     }
 
     private async Task<ExecutionResourceBudget> ReadBudgetAsync(IExecRuntime execRuntime)
@@ -132,16 +132,22 @@ internal sealed class RuntimeContextStatusService(
         IReadOnlyList<HarnessToolDefinition>? tools = null,
         bool multiUserChannel = false,
         // promptTokens comes from the last count and the text added since, not from a count of this prompt.
-        bool estimated = false)
+        bool estimated = false,
+        // The date the provider's template writes at the start of the prompt, where it writes one.
+        DateOnly? promptDay = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(promptTokens);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(contextMaximum);
         var percentage = 100d * promptTokens / contextMaximum;
         var budget = executionBudget ?? ExecutionResourceBudget.Unknown;
+        var now = timeProvider.GetUtcNow();
+        var today = InstanceTimeZone.Day(now.UtcDateTime, timeZone);
         // Persisted with its run's input and replayed unchanged, so it states facts as of the run's start. The provider,
         // model and effort are not repeated here: they do not change what the model should do.
         return "[Harness context status]\n" +
-            $"Snapshot: {LocalSnapshot(timeProvider.GetUtcNow(), timeZone)}\n" +
+            $"Snapshot: {LocalSnapshot(now, timeZone)}\n" +
+            (promptDay is null || promptDay == today ? ""
+                : $"Today is {today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)}; the date at the start of the prompt is the day this context began.\n") +
             // No running Pod, or one whose limits could not be read: three unknowns tell the model nothing.
             (budget is { Cpu: "unknown", Memory: "unknown", Pids: "unknown" } ? ""
                 : $"Exec cgroup: {budget.Cpu} / {budget.Memory} / {budget.Pids} (visible shared limits, not free).\n") +

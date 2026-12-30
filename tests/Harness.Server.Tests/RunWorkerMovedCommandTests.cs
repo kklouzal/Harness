@@ -29,7 +29,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             Worker = new(configuration, Workspace.AgentRoots(), _jobSignal, Cancellations, ready, _broadcaster, Owners,
                 NullLogger<ExecJobWorker>.Instance, new ConversationWakeStore(configuration, _wakeSignal), _wakeSignal, schedulingPolicy: policy);
             Commands = new(configuration, Owners, Worker, Cancellations, _broadcaster, new StaticRuntimeSettingsAccessor(4096),
-                NullLogger<ForegroundCommands>.Instance, policy);
+                NullLogger<ForegroundCommands>.Instance, policy, steering: Steering);
         }
 
         internal Fixture Fixture { get; }
@@ -40,6 +40,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         internal ExecJobCancellationCoordinator Cancellations { get; } = new();
         internal ExecJobWorker Worker { get; }
         internal ForegroundCommands Commands { get; }
+        internal RunSteeringCoordinator Steering { get; } = new();
 
         internal static async Task<MoveRig> StartAsync(Func<Func<ExecRootDescriptor, string>, MovableExecRuntime>? runtime = null,
             ExecJobSchedulingPolicy? policy = null, string? serverConnection = null)
@@ -60,6 +61,21 @@ public sealed partial class RunWorkerPostgreSqlTests
         /// <summary>A command of the fixture's run, whose accepted call is already running as in RunWorker.</summary>
         internal async Task<(Guid Id, Task<ForegroundCommands.Outcome> Outcome)> RunAsync(string command, TimeSpan? moveAfter = null, CancellationToken run = default)
         {
+            var accepted = await AcceptAsync(command, moveAfter);
+            return (accepted.ExecutionId, Commands.ExecuteAsync(accepted, Runtime, run));
+        }
+
+        /// <summary>A call of the fixture's run that this server follows itself; <paramref name="call"/> is its work.</summary>
+        internal async Task<(Guid Id, Task<(string? Result, string? Receipt)> Outcome)> HoldAsync(Func<IHeldCall, Task<string>> call, TimeSpan? moveAfter = null,
+            CancellationToken run = default, bool succeeds = true, bool runtime = true)
+        {
+            var accepted = await AcceptAsync("a long call", moveAfter);
+            return (accepted.ExecutionId, Commands.HoldAsync(accepted, runtime ? Runtime : null, streams: false, call,
+                result => new(succeeds ? "succeeded" : "execution_failed", result, "", succeeds ? 0 : null, succeeds ? null : "It failed."), run));
+        }
+
+        private async Task<ForegroundCommands.Command> AcceptAsync(string command, TimeSpan? moveAfter)
+        {
             _claim ??= (await RunWorker.ClaimAsync(Fixture.ConnectionString))!;
             var id = Guid.NewGuid();
             await ExecuteAsync(Fixture.ConnectionString, """
@@ -71,8 +87,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 """, id, Fixture.RunId);
             var roots = Workspace.AgentRoots();
             var root = roots.Prepare(await roots.ResolveAsync(Fixture.UserId, Fixture.AgentId, Fixture.ConversationId, CancellationToken.None));
-            return (id, Commands.ExecuteAsync(new(_claim, Fixture.AgentId, root, id, command, TimeSpan.FromMinutes(1), ExecTool.MaxOutputBytes, moveAfter),
-                Runtime, run));
+            return new(_claim, Fixture.AgentId, root, id, command, TimeSpan.FromMinutes(1), ExecTool.MaxOutputBytes, moveAfter);
         }
 
         internal Task<ForegroundCommands.Move> MoveAsync(Guid id) =>
@@ -233,6 +248,40 @@ public sealed partial class RunWorkerPostgreSqlTests
             rig.Go();
             await rig.SettledAsync(id);
             Assert.Equal("succeeded", await rig.JobStatusAsync(id));
+        }
+
+        // Steer: the message reaches the agent between its steps, so a command that would hold it back goes on in the background.
+        [PostgreSqlFact]
+        public async Task AMessageForTheWorkingAgentMovesACommandThatHasRunForAWhile()
+        {
+            await using var rig = await MoveRig.StartAsync();
+            Task MessageAsync(string id) => ExecuteAsync(rig.Fixture.ConnectionString, """
+                INSERT INTO run_steering_requests(id,owner_user_id,conversation_id,run_id,request_id,content,disposition,delivery_status)
+                SELECT gen_random_uuid(),owner_user_id,conversation_id,id,@value,'Change of plan','boundary','pending' FROM runs WHERE id=@id;
+                """, rig.Fixture.RunId, id);
+            // Given while the command is young: it still has its first seconds to end by itself.
+            var started = TimeProvider.System.GetTimestamp();
+            var (young, first) = await rig.RunAsync(MovedCommand);
+            await rig.StartedAsync();
+            await MessageAsync("early");
+            rig.Steering.NotifyMessageAccepted(rig.Fixture.RunId);
+            Assert.Contains("The user sent a message for this turn", (await first.WaitAsync(MoveDeadline)).Receipt, StringComparison.Ordinal);
+            Assert.True(TimeProvider.System.GetElapsedTime(started) >= ForegroundCommands.MakeWayAfter);
+
+            // Without a message a command keeps running in the foreground; one that is given later moves it at once.
+            await ExecuteAsync(rig.Fixture.ConnectionString, "UPDATE run_steering_requests SET delivery_status='delivered', delivered_at=clock_timestamp() WHERE run_id=@id", rig.Fixture.RunId);
+            var (old, second) = await rig.RunAsync(MovedCommand);
+            await Task.Delay(ForegroundCommands.MakeWayAfter + TimeSpan.FromMilliseconds(500));
+            rig.Steering.NotifyMessageAccepted(rig.Fixture.RunId);
+            await Task.Delay(200);
+            Assert.False(second.IsCompleted);
+            await MessageAsync("late");
+            rig.Steering.NotifyMessageAccepted(rig.Fixture.RunId);
+            Assert.NotNull((await second.WaitAsync(TimeSpan.FromSeconds(3))).Receipt);
+            rig.Go();
+            await rig.SettledAsync(young);
+            await rig.SettledAsync(old);
+            Assert.Equal((2, 2L), (rig.Runtime.Moves, await rig.JobsAsync()));
         }
 
         // The command ends by itself while the user clicks. Its result reaches the model once: as the call's own, or as the job's.
@@ -458,8 +507,10 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
 
         // With an HTTP provider the calls of one response run in order. The later ones may count on the moved one's result.
-        [PostgreSqlFact]
-        public async Task LaterCallsOfTheStepAreNotStartedAndTheNextRequestOnlyAdds()
+        [PostgreSqlTheory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task LaterCallsOfTheStepAreNotStartedAndTheNextRequestOnlyAdds(bool subagent)
         {
             await using var rig = await MoveRig.StartAsync();
             var requests = new List<JsonElement>();
@@ -474,10 +525,16 @@ public sealed partial class RunWorkerPostgreSqlTests
                     _ => TextStream("The build runs. I will report its result.")
                 });
             }));
-            var (executor, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
+            var (executor, _, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
             var running = ExecuteClaimedRunAsync(rig.Fixture.ConnectionString, null, rig.Workspace, client,
-                await ClaimForProviderAsync(rig.Fixture, ProviderTypes.LlamaCpp), providerTurnExecutor: executor, providerPromptMetrics: metrics,
+                await ClaimForProviderAsync(rig.Fixture, ProviderTypes.LlamaCpp) with { ParentConversationId = subagent ? Guid.NewGuid() : null },
+                providerTurnExecutor: executor, providerPromptMetrics: new ToolCountingMetrics(),
                 providerDisplayName: label, execRuntime: rig.Runtime, foregroundCommands: rig.Commands);
+            if (await Task.WhenAny(running, rig.StartedAsync()) == running)
+            {
+                await running;
+                Assert.Fail("The run ended without its command: " + string.Join("\n", requests.Select(request => request.GetProperty("messages").EnumerateArray().Last().GetRawText())));
+            }
             await rig.StartedAsync();
             var id = await ScalarAsync<Guid>(rig.Fixture.ConnectionString, "SELECT id FROM tool_executions WHERE run_id=@id AND status='running'", rig.Fixture.RunId);
 
@@ -519,8 +576,10 @@ public sealed partial class RunWorkerPostgreSqlTests
                 foreach (var (callId, command, step) in new[] { ("long", MovedCommand, firstStep), ("next", "touch second", secondStep) })
                 {
                     await request.ToolCallStartedCallback!(new HarnessToolCallStart(callId, ExecTool.Name));
+                    // The second one never moves itself, however slow the machine is.
+                    var arguments = callId == "long" ? JsonSerializer.Serialize(new { command }) : JsonSerializer.Serialize(new { command, background = false });
                     results.Add(await request.OrderedToolCallback!(new HarnessToolInvocation(
-                        new HarnessToolCall(callId, ExecTool.Name, JsonSerializer.Serialize(new { command })), [], step), token));
+                        new HarnessToolCall(callId, ExecTool.Name, arguments), [], step), token));
                 }
                 return new HarnessTurnResult("thread", "turn", "Finished", null, [], new HarnessTurnUsage(null, null, null), HarnessFinishReason.Completed);
             });

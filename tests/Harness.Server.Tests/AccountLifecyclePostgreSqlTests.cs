@@ -1507,8 +1507,8 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
             UPDATE cron_jobs SET deliver_to_origin=TRUE WHERE id=@due;
             INSERT INTO cron_job_runs (cron_job_id, run_id, owner_user_id, agent_id, conversation_id, scheduled_for)
                 VALUES (@due, @bob_running, @bob, @bob_agent, @bob_conversation, clock_timestamp());
-            INSERT INTO device_action_confirmations (id, owner_user_id, conversation_id, run_id, tool_execution_id, device_id, node, tool_name, summary, findings, once_only, expires_at)
-                VALUES (gen_random_uuid(), @bob, @bob_conversation, @bob_running, @bob_tool, @device, 'pc', 'exec', 'Run it?', '[]', FALSE, clock_timestamp()+interval '1 hour');
+            INSERT INTO device_action_confirmations (id, owner_user_id, conversation_id, run_conversation_id, run_id, tool_execution_id, device_id, node, tool_name, summary, findings, once_only, expires_at)
+                VALUES (gen_random_uuid(), @bob, @bob_conversation, @bob_conversation, @bob_running, @bob_tool, @device, 'pc', 'exec', 'Run it?', '[]', FALSE, clock_timestamp()+interval '1 hour');
             """, ("alice", alice), ("alice_conversation", aliceWork.Conversation), ("alice_running", aliceWork.RunningRun), ("calendar", calendar), ("alice_agent", aliceWork.Agent),
             ("alice_queued", aliceWork.QueuedRun), ("due", due), ("bob_running", bobWork.RunningRun), ("bob", bob), ("bob_agent", bobWork.Agent), ("bob_conversation", bobWork.Conversation),
             ("bob_tool", bobWork.Tool), ("device", device));

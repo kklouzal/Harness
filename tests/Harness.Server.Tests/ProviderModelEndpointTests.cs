@@ -71,6 +71,7 @@ public sealed class ProviderModelEndpointTests
             var handler = new StubHandler(request =>
             {
                 var path = request.RequestUri!.AbsolutePath;
+                if (path == "/prefix/tokenize") return Json("{\"count\":1,\"token_strs\":null}");
                 Assert.Equal(HttpMethod.Get, request.Method);
                 if (path == "/prefix/v1/models")
                     return Json("{\"data\":[{\"id\":\"runtime-model\",\"max_model_len\":8192}]}");
@@ -93,7 +94,8 @@ public sealed class ProviderModelEndpointTests
                 model.GetProperty("supportedReasoningEfforts").EnumerateArray().Select(value => value.GetString()));
             if (configured) Assert.Equal("off", model.GetProperty("reasoningEffortAliases").GetProperty("none").GetString());
             else Assert.Equal(JsonValueKind.Null, model.GetProperty("reasoningEffortAliases").ValueKind);
-            Assert.Equal(new[] { "/prefix/v1/models", metadataPath }, handler.Paths);
+            Assert.Equal(providerType == ProviderTypes.Vllm ? ["/prefix/v1/models", metadataPath, "/prefix/tokenize"]
+                : new[] { "/prefix/v1/models", metadataPath }, handler.Paths);
         }
     }
 

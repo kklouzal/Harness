@@ -33,7 +33,11 @@ internal static class ExecTool
     private static readonly TimeSpan ReaderShutdownGrace = TimeSpan.FromSeconds(2);
 
     private static readonly string[] Properties =
-        ["command", "background", "parallel", "steer_on_complete", "timeout_seconds", "max_output_bytes"];
+        ["command", "background", "parallel", "steer_on_complete", "timeout_seconds", "max_output_bytes", OutputTokens.Property];
+
+    // Another tool's name for the same limit (file_read), and the shorter name that models know from their own requests.
+    internal static readonly IReadOnlyDictionary<string, string> ArgumentAliases =
+        new Dictionary<string, string>(StringComparer.Ordinal) { ["max_bytes"] = "max_output_bytes", ["max_tokens"] = OutputTokens.Property };
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
@@ -95,7 +99,8 @@ internal static class ExecTool
                     minimum = MinOutputBytes,
                     maximum = MaxOutputBytes,
                     description = "Foreground: return at most this much of stdout and of stderr, start and end; the full output is saved to a file."
-                }
+                },
+                max_output_tokens = OutputTokens.Schema(MinOutputBytes, MaxOutputBytes)
             },
             required = new[] { "command" },
             additionalProperties = false
@@ -138,6 +143,7 @@ internal static class ExecTool
             var seenParallel = false;
             var seenSteerOnComplete = false;
             var seenTimeout = false;
+            int? outputBytes = null, outputTokenBytes = null;
             foreach (var property in root.EnumerateObject())
             {
                 if (property.Name is "background" or "parallel" or "steer_on_complete")
@@ -189,18 +195,25 @@ internal static class ExecTool
                     continue;
                 }
 
-                if (property.Name == "max_output_bytes")
+                if (property.Name is "max_output_bytes" or OutputTokens.Property)
                 {
-                    if (maxOutputBytes is not null || property.Value.ValueKind != JsonValueKind.Number
-                        || !property.Value.TryGetInt32(out var bytes) || bytes is < MinOutputBytes or > MaxOutputBytes)
+                    var inTokens = property.Name == OutputTokens.Property;
+                    var bytes = 0;
+                    if ((inTokens ? outputTokenBytes : outputBytes) is not null)
+                        error = $"Exec arguments contain duplicate property '{property.Name}'.";
+                    else if (inTokens)
+                        error = OutputTokens.TryRead(property.Value, MinOutputBytes, MaxOutputBytes, out bytes) ? null
+                            : OutputTokens.RangeError($"Exec argument '{OutputTokens.Property}'", MinOutputBytes, MaxOutputBytes);
+                    else if (property.Value.ValueKind != JsonValueKind.Number
+                        || !property.Value.TryGetInt32(out bytes) || bytes is < MinOutputBytes or > MaxOutputBytes)
+                        error = $"Exec argument 'max_output_bytes' must be a whole number from {MinOutputBytes} to {MaxOutputBytes}.";
+                    if (error is not null)
                     {
                         command = null;
-                        error = maxOutputBytes is not null
-                            ? "Exec arguments contain duplicate property 'max_output_bytes'."
-                            : $"Exec argument 'max_output_bytes' must be a whole number from {MinOutputBytes} to {MaxOutputBytes}.";
                         return false;
                     }
-                    maxOutputBytes = bytes;
+                    if (inTokens) outputTokenBytes = bytes;
+                    else outputBytes = bytes;
                     continue;
                 }
 
@@ -264,10 +277,13 @@ internal static class ExecTool
                 return false;
             }
 
+            // Both given: the smaller one.
+            maxOutputBytes = outputBytes < outputTokenBytes ? outputBytes : outputTokenBytes ?? outputBytes;
             if (maxOutputBytes is not null && background)
             {
                 command = null;
-                error = "Exec argument 'max_output_bytes' is for foreground commands. A background job's output is read with exec_status, whose tail_bytes bounds it.";
+                maxOutputBytes = null;
+                error = $"Exec argument '{(outputBytes is null ? OutputTokens.Property : "max_output_bytes")}' is for foreground commands. A background job's output is read with exec_status, whose tail_bytes or max_output_tokens bounds it.";
                 return false;
             }
 

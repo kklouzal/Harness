@@ -33,7 +33,7 @@ public sealed class AttachmentSqlTests
         }
         await using var command = new NpgsqlCommand($"""
             SELECT {AttachmentSql.MessageContent}
-            FROM (VALUES (@id::uuid,@role::text,@body::text)) AS m(id,role,content);
+            FROM (VALUES (@id::uuid,@role::text,@body::text,NULL::uuid,NULL::jsonb)) AS m(id,role,content,run_id,delivered_inputs);
             """, connection, transaction);
         command.Parameters.AddWithValue("id", id);
         command.Parameters.AddWithValue("role", "user");

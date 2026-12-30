@@ -233,6 +233,7 @@ internal sealed class RunSteeringService(
                     requestId, content, "boundary", "pending", cancellationToken, skills);
             await transaction.CommitAsync(cancellationToken);
             broadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
+            steeringCoordinator.NotifyMessageAccepted(runId);
             return new(RunSteeringRequestStatus.Pending, conversationId);
         }
         if (!canSteer)
@@ -319,6 +320,7 @@ internal sealed class RunSteeringService(
             ownerUserId, conversationId, runId, requestId, content,
             pendingQuestionExecutionId, deliveryCommit.Token);
         broadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
+        steeringCoordinator.NotifyMessageAccepted(runId);
         if (clearedPendingQuestion)
             notificationBroadcaster.NotifyAttentionChanged(ownerUserId);
         new ContextInjectionRecorder(_connectionString, ownerUserId, conversationId, runId, null).CaptureWireText(

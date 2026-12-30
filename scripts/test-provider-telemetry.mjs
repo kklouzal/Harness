@@ -226,7 +226,7 @@ try {
     inputProcessingMilliseconds: 400, generationMilliseconds: 2000,
     inputTokensPerSecond: 17, outputTokensPerSecond: 19,
     derivedInputTokensPerSecond: 200, derivedOutputTokensPerSecond: 20 }
-  await reload('input 100 tokens · cached 20 tokens · output 40 tokens\nTTFT 25 ms · input 400 ms · generation 2 s\ninput 17 tok/s · output 19 tok/s · input phase average 200 tok/s · output phase average 20 tok/s')
+  await reload('input 100 tokens · cached 20 tokens · output 40 tokens · TTFT 25 ms · input 400 ms · generation 2 s · input 17 tok/s · output 19 tok/s · input phase average 200 tok/s · output phase average 20 tok/s')
   assert.doesNotMatch(await label.textContent(), /100,000|50,000|90,000/)
   assert.match(await label.getAttribute('title'), /request dispatch.*first meaningful text, reasoning, or tool-call output/)
   assert.match(await label.getAttribute('title'), /same call.*excludes cached tokens/)
@@ -235,13 +235,13 @@ try {
   metrics = { ...emptyMetrics, inputTokens: 100, cachedInputTokens: 20, outputTokens: 40,
     inputProcessingMilliseconds: 35.5, generationMilliseconds: 230.7,
     derivedInputTokensPerSecond: 80000 / 35.5, derivedOutputTokensPerSecond: 40000 / 230.7 }
-  await reload('input 100 tokens · cached 20 tokens · output 40 tokens\ninput 36 ms · generation 231 ms\ninput phase average 2,253.5 tok/s · output phase average 173.4 tok/s')
+  await reload('input 100 tokens · cached 20 tokens · output 40 tokens · input 36 ms · generation 231 ms · input phase average 2,253.5 tok/s · output phase average 173.4 tok/s')
   checks.push('Fractional phase durations and serialized double rates survive the actual App boundary and rendering')
 
   metrics = { ...emptyMetrics, inputTokens: 0, cachedInputTokens: 0, outputTokens: 0,
     clientTimeToFirstTokenMilliseconds: 0, inputProcessingMilliseconds: 1, generationMilliseconds: 1,
     derivedInputTokensPerSecond: 0, derivedOutputTokensPerSecond: 0 }
-  await reload('input 0 tokens · cached 0 tokens · output 0 tokens\nTTFT 0 ms · input 1 ms · generation 1 ms\ninput phase average 0 tok/s · output phase average 0 tok/s')
+  await reload('input 0 tokens · cached 0 tokens · output 0 tokens · TTFT 0 ms · input 1 ms · generation 1 ms · input phase average 0 tok/s · output phase average 0 tok/s')
   checks.push('Valid zero counts, client duration, and derived rates remain visible')
 
   metrics = { ...emptyMetrics, outputTokensPerSecond: 19, clientTimeToFirstTokenMilliseconds: null,
@@ -251,7 +251,7 @@ try {
 
   // Usage and the conversation controls can be put away for room to chat, each remembered on its own.
   metrics = { ...emptyMetrics, inputTokens: 100, cachedInputTokens: 20, outputTokens: 40, inputProcessingMilliseconds: 400, generationMilliseconds: 2000 }
-  const usageText = 'input 100 tokens · cached 20 tokens · output 40 tokens\ninput 400 ms · generation 2 s'
+  const usageText = 'input 100 tokens · cached 20 tokens · output 40 tokens · input 400 ms · generation 2 s'
   await reload(usageText)
   const usage = page.getByRole('button', { name: 'Usage', exact: true }).and(page.locator('.usage-toggle'))
   const cache = page.locator('.cache-status'), status = page.locator('.composer-status-text')
@@ -301,6 +301,7 @@ try {
     const open = await header.evaluate(element => element.offsetHeight)
     await controls.click()
     assert.deepEqual([await controls.getAttribute('aria-expanded'), await stop.isVisible()], ['false', true], size)
+    assert.ok(await header.locator('h2').evaluate(element => element.clientWidth) >= 32, `the title keeps room, put away at ${size}`)
     assert.equal(await page.locator('.conversation-selection-field, .conversation-settings-toggle, .conversation-mcp-button, .selection-locked').filter({ visible: true }).count(), 0, size)
     assert.deepEqual(await headerFits(), [], `put away at ${size}`)
     const height2 = await header.evaluate(element => element.offsetHeight)
@@ -339,8 +340,13 @@ try {
   await page.reload({ waitUntil: 'domcontentloaded' })
   await label.waitFor()
   assert.deepEqual([await controls.getAttribute('aria-expanded'), await page.locator('#conversation-model').isVisible(), await stop.isVisible()], ['false', false, true])
+  // Beside Stop the pickers stand in the header's one row where they fit; in a narrower pane one button opens them.
   await controls.click()
-  assert.equal(await page.locator('#conversation-model').isVisible(), true)
+  await page.locator('.conversation-settings-toggle').waitFor()
+  assert.equal(await page.locator('#conversation-model').isVisible(), false)
+  await page.setViewportSize({ width: 2560, height: 1000 })
+  await page.locator('#conversation-model').waitFor()
+  await page.setViewportSize({ width: 1400, height: 1000 })
   runStatus = 'succeeded'
   checks.push('The conversation controls go away and come back at every width without covering Stop, and stay as chosen after a reload')
 

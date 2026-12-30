@@ -318,18 +318,20 @@ internal static class McpSchema
         CREATE UNIQUE INDEX IF NOT EXISTS mcp_server_prompts_command_idx
             ON mcp_server_prompts(command_name) WHERE removed_at IS NULL AND command_error IS NULL;
 
-        -- The conversation whose selection applies: a subagent child uses its parent's.
+        -- The conversation whose selection applies: a subagent, at any depth, uses the conversation's it works for.
         CREATE OR REPLACE FUNCTION harness_mcp_selection_conversation(p_conversation uuid) RETURNS uuid
             LANGUAGE sql STABLE AS $body$
-            SELECT COALESCE((SELECT parent_conversation_id FROM team_members WHERE conversation_id=p_conversation),
+            SELECT COALESCE((SELECT team_conversation_id FROM team_members WHERE conversation_id=p_conversation),
                 p_conversation)
         $body$;
 
-        -- The revision of that selection: the last save's (McpSelectionStore.UpdateAsync), 0 before the first.
+        -- The revision of that selection: the last save's (McpSelectionStore.UpdateAsync) and those of its servers, so it
+        -- also grows when an Administrator switches one off or on or removes it. Rows only join, so it never falls.
         CREATE OR REPLACE FUNCTION harness_mcp_selection_revision(p_conversation uuid) RETURNS bigint
             LANGUAGE sql STABLE AS $body$
-            SELECT COALESCE(max(revision), 0) FROM mcp_conversation_servers
-            WHERE conversation_id=harness_mcp_selection_conversation(p_conversation)
+            SELECT (COALESCE(max(cs.revision), 0) + COALESCE(sum(s.revision), 0))::bigint
+            FROM mcp_conversation_servers cs JOIN mcp_servers s ON s.id=cs.server_id
+            WHERE cs.conversation_id=harness_mcp_selection_conversation(p_conversation)
         $body$;
 
         -- A run's effective MCP tools, recorded at claim (RunWorker.ClaimAsync) in harness_name order,
@@ -371,7 +373,8 @@ internal static class McpSchema
 
         -- Deferred to commit, when a subagent child's team_members row exists, so every creation
         -- path (web, project, channel routing and rotation, /new, cron) materializes the defaults and
-        -- children never do. Defaults changed later never touch existing conversations.
+        -- children never do. Defaults changed later never touch existing conversations. A server that is switched off is
+        -- chosen all the same: it offers nothing (harness_mcp_run_tools), and counts once it is on again.
         CREATE OR REPLACE FUNCTION harness_mcp_materialize_selection() RETURNS trigger LANGUAGE plpgsql AS $body$
         BEGIN
             IF NOT EXISTS(SELECT 1 FROM conversations WHERE id=NEW.id)
@@ -380,12 +383,12 @@ internal static class McpSchema
             END IF;
             INSERT INTO mcp_conversation_servers(conversation_id, owner_user_id, server_id, enabled)
                 SELECT NEW.id, NEW.owner_user_id, s.id, TRUE FROM mcp_servers s
-                WHERE s.default_enabled AND s.enabled AND s.retired_at IS NULL
+                WHERE s.default_enabled AND s.retired_at IS NULL
                 ON CONFLICT DO NOTHING;
             INSERT INTO mcp_conversation_tools(conversation_id, owner_user_id, server_id, tool_name, enabled)
                 SELECT NEW.id, NEW.owner_user_id, t.server_id, t.tool_name, TRUE
                 FROM mcp_server_tools t JOIN mcp_servers s ON s.id=t.server_id
-                WHERE s.default_enabled AND s.enabled AND s.retired_at IS NULL AND t.default_enabled AND t.removed_at IS NULL
+                WHERE s.default_enabled AND s.retired_at IS NULL AND t.default_enabled AND t.removed_at IS NULL
                   AND t.approved_at IS NOT NULL
                 ON CONFLICT DO NOTHING;
             RETURN NULL;

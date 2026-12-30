@@ -324,6 +324,10 @@ public sealed class CronJobEndpointPostgreSqlTests
             Assert.Equal((true, "Thread"), (saved.GetProperty("enabled").GetBoolean(), saved.GetProperty("conversationTitle").GetString()));
             Assert.Equal("thread-1", await ThreadAsync());
 
+            // The agent's own save ends its native threads only with another prompt: they were given the old one.
+            using (var agentSave = await client.PutAsJsonAsync($"/api/agents/{agent.Id}", new { name = "Watch", systemPrompt = "Work carefully.", stepLimit = 4, backgroundAfterSeconds = 60 }, token))
+                Assert.Equal(HttpStatusCode.OK, agentSave.StatusCode);
+            Assert.Equal("thread-1", await ThreadAsync());
             using (var agentSave = await client.PutAsJsonAsync($"/api/agents/{agent.Id}", new { name = "Watcher", systemPrompt = "Work very carefully.", stepLimit = 5 }, token))
                 Assert.Equal(HttpStatusCode.OK, agentSave.StatusCode);
             Assert.Null(await ThreadAsync());

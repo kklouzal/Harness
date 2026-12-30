@@ -2,6 +2,8 @@ type UsageMessage = {
   runId: string | null
   role: 'user' | 'assistant'
   completionTokens?: number | null
+  /** Set on a message that reached the agent during the run. */
+  delivered?: object
 }
 
 type UsageRun = {
@@ -25,6 +27,8 @@ export function messageUsageLabel(
   const runId = message.runId
   if (message.role === 'assistant')
     return message.completionTokens == null ? null : `${tokenCountFormat.format(message.completionTokens)} TOKENS OUT`
+  // The message that started the turn has its total.
+  if (message.delivered) return null
   // A turn's input is the sum over its provider calls, each of which sends the context again: most of a long tool
   // turn's count was read from the prompt cache, so the cached share is shown with it.
   const run = 'get' in runs ? runs.get(runId) : runs.find((candidate) => candidate.id === runId)

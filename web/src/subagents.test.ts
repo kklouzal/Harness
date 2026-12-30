@@ -4,7 +4,7 @@ import { isConversationState } from './appState.ts'
 import { providerActivityText, type ProviderProgress } from './providerTelemetry.ts'
 import {
   MAX_LISTED_SUBAGENTS, childRunStatus, decodeLinkedSubagents, isActiveSubagent, isLiveSubagent, isSubagentList, teamBudgetLabel, isSubagentTool, mainStatus,
-  subagentBranchLabel, subagentConversationTitle, subagentEndReason, subagentReportIds, subagentStatusDescription, subagentStatusLabel, subagentTree, tokenCountLabel, type Subagent,
+  subagentBranchLabel, subagentConversationTitle, subagentCounts, subagentEndReason, subagentReportIds, subagentStatusDescription, subagentStatusLabel, subagentTree, tokenCountLabel, type Subagent,
 } from './subagents.ts'
 import { decodeSubagentSettings, subagentSettingsError } from './subagentSettings.ts'
 import {
@@ -70,6 +70,7 @@ test('team members carry their parent, depth and what a waiting one waits for', 
   accepts([member(4, { parentHandle: 'member-3', depth: 4 })], 'an orphan whose parent is not listed, at the deepest level')
   accepts([member(1, { status: 'waiting', waitingFor: 'reply' })], 'waiting for a reply')
   accepts([member(1, { status: 'waiting', waitingFor: 'children' })], 'waiting for its subagents')
+  accepts([member(1, { status: 'waiting', waitingFor: 'command' })], 'waiting for its command')
   rejects([member(1, { depth: 0 })], 'depth below 1')
   rejects([member(1, { depth: 5, parentHandle: 'member-9' })], 'depth above 4')
   rejects([member(1, { depth: 1.5 })], 'fractional depth')
@@ -215,6 +216,14 @@ test('a waiting member is live (the server\'s active states), though Main does n
   for (const status of ['finished', 'failed', 'cancelled', 'retired', 'idle'] as const) assert.equal(isLiveSubagent(status), false, status)
 })
 
+test('the closed list counts the members that work, wait, are done or were stopped; a failure has its own button there', () => {
+  const texts = (...statuses: Subagent['status'][]) => subagentCounts(statuses.map(status => ({ status }))).map(({ text }) => text)
+  assert.deepEqual(texts('running', 'queued', 'waiting', 'finished', 'retired', 'cancelled', 'failed'), ['1 working', '2 waiting', '2 done', '1 stopped'])
+  assert.deepEqual(texts('finished'), ['1 done'], 'a state that nobody is in is left out')
+  assert.deepEqual(texts('failed'), [])
+  assert.deepEqual(texts(), [])
+})
+
 test('entries label status and explain waiting', () => {
   assert.equal(subagentStatusLabel('finished'), 'Finished')
   assert.equal(subagentStatusLabel('retired'), 'Retired')
@@ -226,7 +235,9 @@ test('entries label status and explain waiting', () => {
     'Asked parser-audit-1 a question and waits for its reply.')
   assert.equal(subagentStatusDescription('waiting', { parentHandle: 'parser-audit-1', waitingFor: 'children' }),
     'Waits for the reports of its own subagents.')
-  assert.match(subagentStatusDescription('waiting', 'unknown')!, /reply .* or for its own subagents/)
+  assert.equal(subagentStatusDescription('waiting', { parentHandle: 'parser-audit-1', waitingFor: 'command' }),
+    'Waits for a command that runs in the background.')
+  assert.match(subagentStatusDescription('waiting', 'unknown')!, /reply .* for its own subagents.* or for a command/)
   assert.equal(tokenCountLabel(950), '950')
   assert.equal(tokenCountLabel(12_340), '12.3k')
   assert.equal(tokenCountLabel(1_250_000), '1.25M')

@@ -159,19 +159,20 @@ public sealed partial class RunWorkerPostgreSqlTests
             {
                 await ConfigureCodexProvider(fixture);
                 var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
-                runLock = await blocker.BeginTransactionAsync();
-                await using (var command = new NpgsqlCommand("SELECT 1 FROM runs WHERE id=@run FOR UPDATE", blocker, runLock))
+                var executor = new DelegateTurnExecutor(async (_, request, token) =>
                 {
-                    command.Parameters.AddWithValue("run", fixture.RunId);
-                    await command.ExecuteScalarAsync();
-                }
-                var executor = new DelegateTurnExecutor((_, request, token) =>
-                {
+                    // From here on: the run itself is written once more right before its turn (NativeThreads.BeginAsync).
+                    runLock = await blocker.BeginTransactionAsync(token);
+                    await using (var command = new NpgsqlCommand("SELECT 1 FROM runs WHERE id=@run FOR UPDATE", blocker, runLock))
+                    {
+                        command.Parameters.AddWithValue("run", fixture.RunId);
+                        await command.ExecuteScalarAsync(token);
+                    }
                     callback = request.OutputCompletedCallback!([new(false, "Drained output")], token);
                     Assert.False(callback.IsCompleted);
                     providerReturned.TrySetResult();
-                    return Task.FromResult(new HarnessTurnResult("drain-thread", "drain-turn", "Drained output", null, [],
-                        new HarnessTurnUsage(null, null, null), HarnessFinishReason.Completed, []));
+                    return new HarnessTurnResult("drain-thread", "drain-turn", "Drained output", null, [],
+                        new HarnessTurnUsage(null, null, null), HarnessFinishReason.Completed, []);
                 });
                 execution = ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), null, claim,
                     providerTurnExecutor: executor,
@@ -179,7 +180,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await providerReturned.Task.WaitAsync(TimeSpan.FromSeconds(10));
                 Assert.False(callback!.IsCompleted);
                 Assert.False(execution.IsCompleted);
-                await runLock.RollbackAsync();
+                await runLock!.RollbackAsync();
                 await execution.WaitAsync(TimeSpan.FromSeconds(10));
                 Assert.True(callback.IsCompletedSuccessfully);
                 var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);

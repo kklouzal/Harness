@@ -22,6 +22,7 @@ import { decodeProviderModelCatalog, providerModelLabel, type ProviderModelCatal
 import type { ProviderRecord } from './providerRegistry.ts'
 import { PaneError, type ProjectSettingsTab } from './CodingBar.tsx'
 import { ConfirmButton, Dialog, SegmentedControl } from './AppPrimitives.tsx'
+import { SubagentNumberSelect } from './SubagentNumberControls.tsx'
 import { useDialogDraft } from './useDialogDraft.ts'
 import { compactByteCount } from './byteCount.ts'
 import { CLIENT_BOOTSTRAP_PATH, decodeClientBootstrap, type ClientBootstrap } from './clientBootstrap.ts'
@@ -515,9 +516,11 @@ export function CodingConversationDialog({ execution, project, agents, defaultAg
   const [title, setTitle] = useState('')
   const [initialAgent] = useState(project.defaultAgentId ?? defaultAgentId)
   const [agentId, setAgentId] = useState(initialAgent)
+  const [subagentNumber, setSubagentNumber] = useState<number | null>(null)
   const paused = !fork && (execution.checking || execution.unsupported)
-  const hasAgent = agents.some(agent => agent.id === agentId)
-  const { leave, dialog } = useDialogDraft(() => title !== '' || agentId !== initialAgent)
+  const agent = agents.find(item => item.id === agentId)
+  const hasAgent = agent !== undefined
+  const { leave, dialog } = useDialogDraft(() => title !== '' || agentId !== initialAgent || subagentNumber !== null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const formId = useId()
@@ -526,7 +529,7 @@ export function CodingConversationDialog({ execution, project, agents, defaultAg
     setError(null)
     let body: ReturnType<typeof codingConversationBody>
     if (paused || !hasAgent) return
-    try { body = codingConversationBody({ title, agentId, forkFromCheckpointId: fork?.checkpoint.id ?? null }) }
+    try { body = codingConversationBody({ title, agentId, forkFromCheckpointId: fork?.checkpoint.id ?? null, subagentNumber }) }
     catch (failure) { setError(failureText(failure, 'Check the conversation.')); return }
     if (busy) return
     setBusy(true)
@@ -573,6 +576,10 @@ export function CodingConversationDialog({ execution, project, agents, defaultAg
       {!hasAgent && <p className="muted" role="status">{agents.length === 0
         ? 'Create an agent in Agents before starting a coding conversation.'
         : 'Choose an available agent to create the conversation.'}</p>}
+      {/* A fork starts with the number of the original. */}
+      {agent && !fork && <><label>Subagents at work at the same time
+        <SubagentNumberSelect agentNumber={agent.subagentNumber} disabled={busy} onChange={setSubagentNumber} value={subagentNumber} /></label>
+      <small>You can change it in the conversation at any time.</small></>}
       <div className="dialog-facts">
         <p><Icon name="branch" /><span>{fork
           ? <>Starts at checkpoint #{fork.checkpoint.sequence} of “{fork.conversationTitle}”.</>

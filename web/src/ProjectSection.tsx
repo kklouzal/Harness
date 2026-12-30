@@ -44,7 +44,7 @@ export type ProjectSectionProps = {
 export function ProjectSection({
   agents, coding, execution, selectedConversationId, selected, openConversation, openSettings, newConversation, revealProjectId, expanded, setExpanded,
 }: ProjectSectionProps) {
-  const { projects, conversations, upstreams, storage, reloadProjects, reloadConversations, reloadUpstream, checkStorage } = coding
+  const { projects, conversations, upstreams, storage, reloadProjects, reloadConversations, readUpstream, checkStorage } = coding
   // "Show finished": merged and abandoned conversations can be hidden; the choice is this account's, in this browser.
   const { session } = useAccountSession()
   const preferences = useMemo(() => scopedStorage(() => window.localStorage, session.scope), [session.scope])
@@ -66,14 +66,14 @@ export function ProjectSection({
   useEffect(() => {
     for (const projectId of expanded) {
       if (!conversations[projectId]) reloadConversations(projectId)
-      if (!upstreams[projectId]) reloadUpstream(projectId)
+      if (!upstreams[projectId]) readUpstream(projectId)
       // A remote project's share state is read once when it is shown; refusals and polling keep it current.
       // Only a listed project's kind is known: a local project never gets a storage entry, so an
       // unlisted one (list loading or failed) would be read again on every re-run of this effect.
       const listed = items.find(project => project.id === projectId)
       if (!storage[projectId] && listed && listed.storageKind !== 'local') void checkStorage(projectId)
     }
-  }, [checkStorage, conversations, expanded, items, reloadConversations, reloadUpstream, storage, upstreams])
+  }, [checkStorage, conversations, expanded, items, readUpstream, reloadConversations, storage, upstreams])
   // The project's rows follow the selected conversation's snapshot: its mode, checkpoints and
   // rewinds, and the default branch commit (a fast-forward of main changes every row's counts);
   // and its turns and questions, so the list's working and needs-input state is current when

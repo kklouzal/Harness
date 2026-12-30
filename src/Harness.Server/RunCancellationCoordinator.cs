@@ -126,25 +126,32 @@ internal static class RunCancellationPersistence
         string? reason = null)
     {
         const string cancelRunSql = """
-            WITH cancelled AS (
+            WITH active AS (
+                SELECT id, CASE WHEN channel_origin_event_id IS NULL AND esphome_voice_device_id IS NULL AND transcript_hidden_by IS NULL
+                    THEN provider_wait_state::text END AS waiting
+                FROM runs WHERE id = @id AND owner_user_id = @owner_user_id AND status IN ('queued', 'running')
+                FOR NO KEY UPDATE
+            ), cancelled AS (
                 UPDATE runs
                 SET status = 'cancelled',
                     completed_at = GREATEST(
                         clock_timestamp(), COALESCE(started_at, created_at)),
                     error = @reason
-                WHERE id = @id AND owner_user_id = @owner_user_id
-                  AND status IN ('queued', 'running')
-                RETURNING id, owner_user_id, conversation_id, started_at, execution_scope_id
+                FROM active WHERE runs.id = active.id
+                RETURNING runs.id, owner_user_id, conversation_id, started_at, execution_scope_id, waiting,
+                          provider_continuation_id IS NOT NULL AND provider_native_turn_id IS NULL AS native_turn_open
             ), reset_continuation AS (
+                -- The native thread a turn is in may hold any part of it until the provider confirms the stop; then
+                -- NativeThreads.KeepAsync puts it back. A run that was only waiting left the thread as it was.
                 UPDATE execution_scopes c
-                SET provider_continuation_id = NULL,
-                    provider_continuation_fingerprint = NULL,
+                SET provider_continuation_id = CASE WHEN cancelled.native_turn_open THEN NULL ELSE c.provider_continuation_id END,
+                    provider_continuation_fingerprint = CASE WHEN cancelled.native_turn_open THEN NULL ELSE c.provider_continuation_fingerprint END,
                     autonomous_epoch = c.autonomous_epoch + CASE WHEN @suppress_wakes THEN 1 ELSE 0 END
                 FROM cancelled
                 WHERE c.id = cancelled.execution_scope_id
                   AND c.owner_user_id = cancelled.owner_user_id
             )
-            SELECT id, owner_user_id, conversation_id, started_at FROM cancelled;
+            SELECT id, owner_user_id, conversation_id, started_at, waiting FROM cancelled;
             """;
         const string cancelToolsSql = """
             UPDATE tool_executions
@@ -167,6 +174,7 @@ internal static class RunCancellationPersistence
             """;
 
         RunCancellationMutation? mutation = null;
+        string? waiting = null;
         await using (var cancelRun = new Npgsql.NpgsqlCommand(
             cancelRunSql, connection, transaction))
         {
@@ -177,10 +185,14 @@ internal static class RunCancellationPersistence
             cancelRun.Parameters.AddWithValue("owner_user_id", ownerUserId);
             await using var reader = await cancelRun.ExecuteReaderAsync(cancellationToken);
             if (await reader.ReadAsync(cancellationToken))
+            {
                 mutation = new(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
                     reader.IsDBNull(3) ? null : reader.GetDateTime(3));
+                waiting = reader.IsDBNull(4) ? null : reader.GetString(4);
+            }
         }
         if (mutation is null) return null;
+        if (waiting is not null) await SaveWaitingReplyAsync(connection, transaction, mutation, waiting, cancellationToken);
 
         await using var cancelTools = new Npgsql.NpgsqlCommand(
             cancelToolsSql, connection, transaction);
@@ -188,5 +200,32 @@ internal static class RunCancellationPersistence
         cancelTools.Parameters.AddWithValue("owner_user_id", ownerUserId);
         await cancelTools.ExecuteNonQueryAsync(cancellationToken);
         return mutation;
+    }
+
+    // A run that waits for its provider shows the reply its last call was cut in, and has no worker that could save it.
+    private static async Task SaveWaitingReplyAsync(Npgsql.NpgsqlConnection connection, Npgsql.NpgsqlTransaction transaction,
+        RunCancellationMutation run, string waiting, CancellationToken cancellationToken)
+    {
+        RunResumeState state;
+        // A record that cannot be read was not shown either, and must not keep the run from being stopped.
+        try { state = RunResumeState.Parse(waiting); }
+        catch (InvalidOperationException) { return; }
+        if (state.Partial is not { } partial) return;
+        var reasoning = !string.IsNullOrEmpty(partial.Reasoning);
+        await using var save = new Npgsql.NpgsqlCommand("""
+            INSERT INTO reasoning_messages (id, owner_user_id, conversation_id, run_id, run_sequence, content)
+            SELECT gen_random_uuid(), @owner, @conversation, @run, @sequence, @reasoning WHERE @reasoning IS NOT NULL;
+            INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
+            SELECT gen_random_uuid(), @owner, @conversation, @run, @sequence + @after, 'assistant', @content WHERE @content IS NOT NULL;
+            """, connection, transaction);
+        save.Parameters.AddWithValue("run", run.RunId);
+        save.Parameters.AddWithValue("owner", run.OwnerUserId);
+        save.Parameters.AddWithValue("conversation", run.ConversationId);
+        save.Parameters.AddWithValue("sequence", state.RunSequence);
+        save.Parameters.AddWithValue("after", reasoning ? 1 : 0);
+        save.Parameters.AddWithValue("reasoning", NpgsqlTypes.NpgsqlDbType.Text, reasoning ? partial.Reasoning! : (object)DBNull.Value);
+        save.Parameters.AddWithValue("content", NpgsqlTypes.NpgsqlDbType.Text,
+            string.IsNullOrWhiteSpace(partial.Content) ? (object)DBNull.Value : partial.Content);
+        await save.ExecuteNonQueryAsync(cancellationToken);
     }
 }

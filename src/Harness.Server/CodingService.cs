@@ -771,7 +771,7 @@ internal sealed partial class CodingService(
     // Conversations and worktrees --------------------------------------------------------------------
 
     internal async Task<CodingConversationCreated> CreateConversationAsync(Guid ownerUserId, CodingProject project, Guid? agentId,
-        string title, Guid? forkFromCheckpointId, CancellationToken cancellationToken)
+        string title, Guid? forkFromCheckpointId, CancellationToken cancellationToken, int? subagentNumber = null)
     {
         if (project.State != "ready") throw new CodingConflictException("The project is still being created.");
         var agent = agentId ?? project.DefaultAgentId
@@ -795,7 +795,7 @@ internal sealed partial class CodingService(
                     ?? throw new InvalidOperationException($"The project's {defaultBranch} branch is missing.");
         }
         var branch = await Store.InsertConversationAsync(ownerUserId, project, agent, title, start, forkFromCheckpointId,
-            cancellationToken);
+            cancellationToken, subagentNumber);
         return await WithWorktreeAsync(branch, cancellationToken);
     }
 

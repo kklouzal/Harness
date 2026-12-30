@@ -1,7 +1,9 @@
-import { createContext } from 'react'
+import { createContext, useState } from 'react'
+import { ApiError, api } from './appApi.ts'
 import type { ExecJob, ExecJobStatus, ToolExecution } from './appTypes.ts'
 import type { ExecJobNotice } from './execJobActions.ts'
 import { execJobStatuses } from './execJobScheduling.ts'
+import { requestExecJobCancellation } from './execJobs.ts'
 import { isRecord } from './jsonValues.ts'
 
 /** How a command stands that moved to the background while its call ran (MovedCommandResponse on the server). */
@@ -31,7 +33,12 @@ export function withMovedCommandJobs<T extends Pick<ToolExecution, 'id' | 'backg
   return changed ? updated : tools
 }
 
-/** What the selected conversation's transcript offers for its commands; null in any other transcript. */
+/** The calls that may be able to move to the background: commands, on SSH hosts too, and MCP calls (server__tool). The server knows
+ * for each one, so the page asks it. */
+export const mayMoveToBackground = (tool: Pick<ToolExecution, 'providerToolName' | 'status'>): boolean => tool.status === 'running'
+  && (tool.providerToolName === 'exec' || tool.providerToolName === 'ssh' || tool.providerToolName?.includes('__') === true)
+
+/** What a transcript offers for its commands; null in one without controls. */
 export type BackgroundCommandActions = {
   conversationId: string
   cancel: (jobId: string) => void
@@ -39,6 +46,24 @@ export type BackgroundCommandActions = {
   notice: ExecJobNotice | null
 }
 export const BackgroundCommandContext = createContext<BackgroundCommandActions | null>(null)
+
+/** The same for a subagent's transcript, which lists no jobs: the row of a cancelled command shows its end by itself. */
+export function useTranscriptBackgroundCommands(conversationId: string): BackgroundCommandActions {
+  const [cancellation, setCancellation] = useState<ExecJobNotice & { pending: boolean } | null>(null)
+  const current = cancellation?.conversationId === conversationId ? cancellation : null
+  const cancel = (jobId: string) => {
+    if (current?.pending) return
+    const action = { conversationId, jobId }
+    setCancellation({ ...action, pending: true })
+    requestExecJobCancellation<unknown>(api, conversationId, jobId).then(() => undefined, (reason: unknown) =>
+      // It ended first: nothing is left to cancel.
+      reason instanceof ApiError && reason.status === 409 ? undefined
+        : reason instanceof Error ? reason.message : 'Could not cancel the command.')
+      .then((error) => setCancellation((latest) => latest?.conversationId === conversationId && latest.jobId === jobId
+        ? { ...action, pending: false, ...(error && { error }) } : latest))
+  }
+  return { conversationId, cancel, cancellingJobId: current?.pending ? current.jobId : null, notice: current }
+}
 
 export const backgroundMovePath = (conversationId: string, executionId: string) =>
   `/api/conversations/${encodeURIComponent(conversationId)}/tool-executions/${encodeURIComponent(executionId)}/background`

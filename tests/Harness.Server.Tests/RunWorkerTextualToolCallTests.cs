@@ -109,7 +109,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             var fixture = await CreateFixture();
             try
             {
-                var correction = TextualToolCall.Correction(TextualToolCall.Detect(reply, HarnessToolCatalog.All)!);
+                var correction = TextualToolCall.Correction(TextualToolCall.Detect(reply, HarnessToolCatalog.All)!, HarnessToolCatalog.All);
                 var requests = new List<JsonElement>();
                 (string Status, TextualTurnRow[] Rows)? betweenTurns = null;
                 using var client = new HttpClient(new StubHandler(async request =>
@@ -201,58 +201,155 @@ public sealed partial class RunWorkerPostgreSqlTests
             finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
         }
 
+        private sealed record Script(List<JsonElement> Requests, RecordingExecRuntime Runtime, Exception? Failure);
+
+        /// <summary>Runs the claimed run against one reply after the other. Every request starts with the one before.</summary>
+        private static async Task<Script> RunAsync(Fixture fixture, string providerType, params string[] replies)
+        {
+            var requests = new List<JsonElement>();
+            using var client = new HttpClient(new StubHandler(async request =>
+            {
+                using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+                requests.Add(body.RootElement.Clone());
+                return Sse(HttpStatusCode.OK, replies[requests.Count - 1]);
+            }));
+            var (executor, metrics, label) = TextualCallProvider(providerType, client);
+            var workspace = Workspace(fixture);
+            var runtime = new RecordingExecRuntime(workspace);
+            var failure = await Record.ExceptionAsync(async () => await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, client,
+                await ClaimForProviderAsync(fixture, providerType),
+                providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label, execRuntime: runtime));
+            AssertEachStartsWithTheOneBefore([.. requests.Select(request => request.GetRawText())]);
+            return new(requests, runtime, failure);
+        }
+
+        // What the last message of a request says.
+        private static string Last(JsonElement request) => RequestMessages(request)[^1].GetProperty("content").GetString()!;
+
+        private static string Exec(string id, string arguments = "{\"command\":\"printf real\"}") => ToolStream(id, ExecTool.Name, arguments);
+
         [PostgreSqlTheory]
         [InlineData(false)]
         [InlineData(true)]
-        public async Task RepeatedTextualToolCallsFailTheRunAfterTwoCorrections(bool dsml)
+        public async Task CallsWrittenAsTextAreToldMorePlainlyFromTheThirdOnAndTheRunGoesOn(bool dsml)
         {
             var reply = dsml ? TextualToolCallTests.DsmlReply : TextualToolCallTests.ProductionReply;
             var fixture = await CreateFixture();
             try
             {
-                var requests = new List<JsonElement>();
-                using var client = new HttpClient(new StubHandler(async request =>
-                {
-                    using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
-                    requests.Add(body.RootElement.Clone());
-                    return Sse(HttpStatusCode.OK, TextStream(reply));
-                }));
-                var (executor, metrics, label) = TextualCallProvider(ProviderTypes.TensorFold, client);
-                var workspace = Workspace(fixture);
-                var runtime = new RecordingExecRuntime(workspace);
-                var claim = await ClaimForProviderAsync(fixture, ProviderTypes.TensorFold);
-                var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => ExecuteClaimedRunAsync(
-                    fixture.ConnectionString, null, workspace, client, claim,
-                    providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label,
-                    execRuntime: runtime));
-
+                var bad = TextStream(reply);
+                var script = await RunAsync(fixture, ProviderTypes.TensorFold, bad, bad, bad, bad, Exec("real"), bad, TextStream("Done."));
+                Assert.Null(script.Failure);
                 var detection = TextualToolCall.Detect(reply, HarnessToolCatalog.All)!;
-                Assert.Equal(TextualToolCall.ExhaustedMessage("TensorFold", detection), failure.Message);
-                Assert.Equal(failure.Message, RunWorker.FailureText(failure));
-                Assert.Equal(TextualToolCall.MaxCorrectionsPerRun + 1, requests.Count);
-                Assert.Equal(0, runtime.CallCount);
-                Assert.Empty(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
-                Assert.NotEqual("succeeded", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
+                var correction = TextualToolCall.Correction(detection, HarnessToolCatalog.All);
+                var plainly = TextualToolCall.Correction(detection, HarnessToolCatalog.All, plainly: true);
+                Assert.Equal([correction, correction, plainly, plainly], script.Requests[1..5].Select(Last));
+                // The call that ran started the count again.
+                Assert.Equal(correction, Last(script.Requests[6]));
+                Assert.Equal(1, script.Runtime.CallCount);
+                var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
+                Assert.Equal(("succeeded", "Done."), (state.Status, state.Messages[^1]));
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
 
-                // Every reply is kept as nonterminal output; exactly two corrections were given.
-                var correction = TextualToolCall.Correction(detection);
-                Assert.Equal(
-                    [
-                        new TextualTurnRow("user", 0, "Second user\n\n" + correction + "\n\n" + correction),
-                        new TextualTurnRow("assistant", 1, reply),
-                        new TextualTurnRow("assistant", 2, reply),
-                        new TextualTurnRow("assistant", 3, reply)
-                    ],
-                    await ReadRunOutputRowsAsync(fixture.ConnectionString, fixture.RunId));
-                Assert.Equal(2, (await ReadInputAppendsAsync(fixture.ConnectionString, fixture.RunId)).Length);
-                var last = RequestMessages(requests[2]);
-                Assert.Equal(new[] { "assistant", "user", "assistant", "user" },
-                    last[^4..].Select(message => message.GetProperty("role").GetString()));
+        [PostgreSqlTheory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task TenRepliesWithNothingButBadCallsEndTheRun(bool textual)
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                var script = await RunAsync(fixture, ProviderTypes.TensorFold, [.. Enumerable.Range(1, BadToolCalls.Limit).Select(index =>
+                    textual ? TextStream(TextualToolCallTests.ProductionReply) : Exec($"call-{index}", "{\"command\":5}"))]);
+                var failure = Assert.IsType<InvalidOperationException>(script.Failure);
+                Assert.StartsWith("TensorFold sent only tool calls that cannot run, 10 replies in a row. ", failure.Message, StringComparison.Ordinal);
+                Assert.Equal(failure.Message, RunWorker.FailureText(failure));
+                Assert.Equal(BadToolCalls.Limit, script.Requests.Count);
+                Assert.Equal(0, script.Runtime.CallCount);
+
+                // Every reply is kept, and what the model was told cost the same each time from the third on.
+                var rows = await ReadRunOutputRowsAsync(fixture.ConnectionString, fixture.RunId);
+                Assert.Equal(textual ? BadToolCalls.Limit : 0, rows.Count(row => row.Kind == "assistant"));
+                Assert.Equal(textual ? 0 : BadToolCalls.Limit, (await ReadToolExecutions(fixture.ConnectionString, fixture.RunId)).Length);
+                Assert.Single(script.Requests[3..].Select(Last).Distinct());
 
                 await RunWorker.MarkFailedAsync(fixture.ConnectionString, fixture.UserId, fixture.RunId, RunWorker.FailureText(failure),
                     TestContext.Current.CancellationToken);
-                Assert.Equal("failed", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
                 Assert.Equal(failure.Message, await ReadRunError(fixture.ConnectionString, fixture.RunId));
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        [PostgreSqlFact]
+        public async Task ACallWithBadArgumentsIsShownACorrectOneFromTheThirdReplyOn()
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                var script = await RunAsync(fixture, ProviderTypes.LlamaCpp, Exec("a", "{\"command\":5}"), Exec("b", "{\"command\":5}"), Exec("c", "{\"command\":5}"),
+                    ToolStream("d", "no_such_tool", "{}"), Exec("real"), Exec("e", "{\"command\":5}"), TextStream("Done."));
+                Assert.Null(script.Failure);
+                const string advice = "A correct call to exec has arguments like {\\\"command\\\":\\\"<command>\\\"}";
+                var told = script.Requests[1..].Select(Last).ToArray();
+                Assert.Equal(told[0], told[1]);
+                Assert.DoesNotContain(advice, told[0], StringComparison.Ordinal);
+                Assert.Contains(advice, told[2], StringComparison.Ordinal);
+                Assert.Contains("take one from your list of tools", told[3], StringComparison.Ordinal);
+                Assert.Equal(told[0], told[5]);
+                Assert.Equal(1, script.Runtime.CallCount);
+                Assert.Equal("succeeded", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        // Some servers number the calls of each reply from the start again. That used to end the run.
+        [PostgreSqlTheory]
+        [InlineData(ProviderTypes.LlamaCpp)]
+        [InlineData(ProviderTypes.Vllm)]
+        public async Task ACallWithARepeatedIdRunsUnderAnIdOfItsOwn(string providerType)
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                static object Call(int index, string? id, string name, string arguments) =>
+                    new { index, id, type = "function", function = new { name, arguments } };
+                var script = await RunAsync(fixture, providerType,
+                    ToolCallsStream([Call(0, "call_0", ExecTool.Name, "{\"command\":\"printf one\"}"), Call(1, "call_0", ExecTool.Name, "{\"command\":\"printf two\"}")]),
+                    ToolCallsStream([Call(0, "call_0", ExecTool.Name, "{\"command\":\"printf three\"}"), Call(1, null, "", "{}")]),
+                    TextStream("Done."));
+                Assert.Null(script.Failure);
+                Assert.Equal(3, script.Runtime.CallCount);
+                var tools = await ReadToolExecutions(fixture.ConnectionString, fixture.RunId);
+                Assert.Equal(["printf one", "printf two", "printf three"], tools.Where(tool => tool.Status == "succeeded").Select(tool => tool.Command));
+                Assert.Equal(4, tools.Select(tool => tool.ProviderCallId).Distinct().Count());
+                Assert.Equal("call_0", tools[0].ProviderCallId);
+                Assert.Contains("without a usable tool name", tools[3].Error, StringComparison.Ordinal);
+
+                // Every result answers the call before it.
+                var messages = RequestMessages(script.Requests[2]);
+                Assert.Equal(messages.Where(message => message.TryGetProperty("tool_calls", out var calls) && calls.ValueKind == JsonValueKind.Array)
+                        .SelectMany(message => message.GetProperty("tool_calls").EnumerateArray()).Select(call => call.GetProperty("id").GetString()),
+                    messages.Where(message => message.GetProperty("role").GetString() == "tool").Select(message => message.GetProperty("tool_call_id").GetString()));
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        [PostgreSqlFact]
+        public async Task CallsCutAtTheOutputLimitDoNotEndTheRun()
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                string Cut(string id) => LengthStream(null, id, FileTools.CreateName, "{\"path\":\"a.txt\",\"content\":\"abc");
+                var script = await RunAsync(fixture, ProviderTypes.LlamaCpp, Cut("a"), Cut("b"), Cut("c"), Cut("d"), Exec("real"), TextStream("Done."));
+                Assert.Null(script.Failure);
+                Assert.Equal(1, script.Runtime.CallCount);
+                Assert.DoesNotContain("Write much less", Last(script.Requests[2]), StringComparison.Ordinal);
+                Assert.Contains("Write much less in one call", Last(script.Requests[3]), StringComparison.Ordinal);
+                Assert.Equal(Last(script.Requests[3]), Last(script.Requests[4]));
+                Assert.Equal("succeeded", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
             }
             finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
         }

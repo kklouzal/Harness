@@ -334,14 +334,16 @@ internal sealed class NativeTurnSession : IAsyncDisposable
     private readonly TimeSpan _heartbeatInterval;
     private readonly List<Task> _steeringOutcomes = [];
     private readonly bool _steps;
+    private readonly bool _kept;
     private HarnessTurnUsage? _pendingUsage;
     private long _sequence;
     private int _dead;
 
-    internal NativeTurnSession(Stream output, CancellationToken aborted, TimeSpan? heartbeat = null, bool steps = false)
+    internal NativeTurnSession(Stream output, CancellationToken aborted, TimeSpan? heartbeat = null, bool steps = false, bool kept = false)
     {
         _output = output;
         _steps = steps;
+        _kept = kept;
         _abort = aborted;
         _cancel = CancellationTokenSource.CreateLinkedTokenSource(aborted);
         _heartbeatInterval = heartbeat ?? NativeBridgeLimits.Heartbeat;
@@ -524,6 +526,8 @@ internal sealed class NativeTurnSession : IAsyncDisposable
 
     private async Task<HarnessToolResult> OnToolAsync(HarnessToolInvocation invocation, CancellationToken token)
     {
+        if (invocation.Call.Refusal is { } refusal && !_kept)
+            throw new ProviderProtocolException($"Claude Code refused a tool call of the model: {refusal}");
         var reply = await RequestAsync(next => new(next, NativeFrameTypes.Tool,
             Call: NativeWireToolCall.From(invocation.Call), Output: invocation.PrecedingOutput, Step: _steps ? invocation.Step : null), token);
         return (reply.Tool ?? throw new ProviderProtocolException("The server answered a tool callback with no result.")).ToResult();
@@ -559,9 +563,15 @@ internal sealed class NativeTurnSession : IAsyncDisposable
         await _heartbeat;
         var terminal = (long next) => failure is null
             ? new NativeFrame(next, NativeFrameTypes.Terminal, Result: NativeWireResult.From(result!))
-            : new NativeFrame(next, NativeFrameTypes.Terminal, Failure: NativeFailure.From(failure));
+            : new NativeFrame(next, NativeFrameTypes.Terminal, Failure: Described(failure));
         try { await SendAsync(terminal); }
         catch (Exception exception) when (exception is IOException or OperationCanceledException) { /* The server already treats the outcome as unknown. */ }
+    }
+
+    private NativeFailure Described(Exception failure)
+    {
+        var described = NativeFailure.From(failure);
+        return _kept || described.Partial is not { Kept: not null } partial ? described : described with { Partial = partial with { Kept = null } };
     }
 
     public async ValueTask DisposeAsync()

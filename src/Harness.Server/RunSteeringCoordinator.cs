@@ -36,6 +36,11 @@ internal sealed class RunSteeringCoordinator
     private readonly HashSet<Guid> _completed = [];
     private readonly Queue<Guid> _completedOrder = [];
 
+    /// <summary>A person's message for this run was stored. What the run waits for may make way for it (ForegroundCommands).</summary>
+    internal event Action<Guid>? MessageAccepted;
+
+    internal void NotifyMessageAccepted(Guid runId) => MessageAccepted?.Invoke(runId);
+
     internal Registration Register(Guid runId)
     {
         lock (_gate)

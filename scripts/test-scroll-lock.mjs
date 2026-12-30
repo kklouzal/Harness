@@ -41,14 +41,14 @@ let props = initial(), api = null, follows = 0
 const pending = { resolve: null }
 function View(p) {
   const history = useChatHistory(p.rows, p.conversation, p.hasEarlier, () => new Promise((resolve) => { pending.resolve = resolve }),
-    null, () => { follows++ })
+    () => { follows++ })
   api = history
   const scroller = { className: 'messages', ref: history.scrollerRef, tabIndex: 0, style: p.hidden ? { display: 'none' } : undefined }
   return h('div', { className: 'column' },
     p.active ? h('div', scroller, h('div', { ref: history.contentRef },
-      history.hasOlder && h('div', { className: 'history-loader' }, h('button', { id: 'older', onClick: history.loadOlder }, 'Load older history')),
+      p.hasEarlier && h('div', { className: 'history-loader' }, h('button', { id: 'older', onClick: history.loadOlder }, 'Load older history')),
       h('div', { 'data-transcript-history': '' },
-        history.rows.map((row) => h('div', { key: row.key, className: 'row', 'data-transcript-key': row.key }, row.key)),
+        p.rows.map((row) => h('div', { key: row.key, className: 'row', 'data-transcript-key': row.key }, row.key)),
         p.durable.map((item) => h('div', { key: item.key, className: 'durable', 'data-transcript-key': item.key },
           h('details', null, h('summary', null, item.label), h('div', { style: { height: '300px' } }, 'Body'))))),
       p.reasoning && h('article', { className: 'reasoning-bubble partial-reasoning' }, h('details', { open: p.reasoning.open },
@@ -90,7 +90,7 @@ window.harness = {
     return { key: row.dataset.transcriptKey, offset: Math.round(row.getBoundingClientRect().top - top) }
   },
   load() { api.loadOlder() },
-  older(count) { props = { ...props, rows: [...rowsOf(-count, 0), ...props.rows], hasEarlier: false }; pending.resolve(true)
+  older(count) { props = { ...props, rows: [...rowsOf(-count, 0), ...props.rows], hasEarlier: false }; pending.resolve()
     flushSync(() => root.render(h(View, props))) },
   follows: () => follows,
   loading: () => api.loadingOlder,

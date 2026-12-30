@@ -188,7 +188,7 @@ test('a skill_unavailable refusal names every refused skill, a deleted one by it
   assert.equal(isSkillChip({ ...chip(1), attachable: 'no' }), false)
   for (const file of ['./ChatWorkspace.tsx', './queuedTurnDispatch.ts'])
     assert.match(readFileSync(new URL(file, import.meta.url), 'utf8'), /skillRefusalText\(reason, /)
-  assert.match(readFileSync(new URL('./ChatTranscript.tsx', import.meta.url), 'utf8'), /Skill: \{skill\.title\} \(retired\)/)
+  assert.match(readFileSync(new URL('./MessageSkills.tsx', import.meta.url), 'utf8'), /Skill: \{skill\.title\} \(retired\)/)
 })
 
 test('a skill write receipt distinguishes creation, unchanged edits and unreadable or mismatched replies', () => {

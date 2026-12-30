@@ -63,6 +63,25 @@ public sealed class ConversationCompactionProjectionTests
     }
 
     [Fact]
+    public void AContextWindowKeepsTheDayItBeganUntilItsNextCompaction()
+    {
+        var zone = InstanceTimeZone.Current;
+        var start = new DateTime(2026, 1, 1, 12, 0, 0, DateTimeKind.Utc);
+        var question = Message(null, null, "user", "first", start);
+        var answer = Message(null, null, "assistant", "first answer", start.AddSeconds(1));
+        var later = Message(null, null, "user", "second", start.AddDays(5));
+        DateOnly? Day(ActiveConversationCompaction? compaction, params HarnessDurableMessage[] messages) =>
+            HarnessTranscript.CreateConversation("policy", compaction, messages, [])[0].ContextDay;
+
+        Assert.Equal(InstanceTimeZone.Day(start, zone), Day(null, question, answer));
+        Assert.Equal(InstanceTimeZone.Day(start, zone), Day(null, question, answer, later));
+        var compaction = new ActiveConversationCompaction(Guid.NewGuid(), ConversationCompactionProjection.OrdinaryTurnKind, answer.Id,
+            "first summary", CompletedAt: start.AddDays(3));
+        Assert.Equal(InstanceTimeZone.Day(start.AddDays(3), zone), Day(compaction, question, answer, later));
+        Assert.Null(Day(null));
+    }
+
+    [Fact]
     public void ProjectionRejectsAStaleOrCorruptCutoff()
     {
         var message = Message(null, null, "user", "present", DateTime.UtcNow);

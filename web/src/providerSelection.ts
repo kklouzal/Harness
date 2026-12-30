@@ -247,4 +247,4 @@ export function providerModelLabel(model: ProviderModel): string {
 }
 
 /** Why the conversation header's selections cannot change now. Its MCP tools can, at any time (McpSelectionDialog). */
-export const conversationSelectionLockedNote = 'The provider, model, thinking level and node are locked while work is queued or running.'
+export const conversationSelectionLockedNote = 'The provider, model and thinking level are locked while work is queued or running.'

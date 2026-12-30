@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using Npgsql;
 
 // Durable steering for runs whose provider has no native steering but whose
@@ -32,28 +33,51 @@ internal static class RunSteeringStore
 {
     internal const string Addition = "\n\n[User steering follow-up]\n";
 
-    /// <summary>What the conversation snapshot shows of steering that was accepted and not yet delivered: the run it
-    /// waits on, how many requests wait, and the newest of them (at most <see cref="PendingShown"/>, in acceptance
-    /// order), each with the start of its text.</summary>
+    /// <summary>What was added to a run's input message (<see cref="DeliveredMessages"/>) without what set it apart there.</summary>
+    internal static string WithoutAddition(string addition) =>
+        addition.StartsWith(Addition, StringComparison.Ordinal) ? addition[Addition.Length..] : addition.TrimStart('\n');
+
+    /// <summary>What the conversation snapshot shows of messages for the working agent that it has not got yet: the run they
+    /// wait on, how many wait, and the newest of them (at most <see cref="PendingShown"/>, in acceptance order), each with
+    /// the start of its text.</summary>
     internal sealed record PendingSteering(Guid RunId, int Count, IReadOnlyList<PendingSteeringRequest> Requests);
 
-    internal sealed record PendingSteeringRequest(Guid Id, string RequestId, string Preview, DateTime AcceptedAt);
+    /// <param name="Shortened">Only the start of a longer text is here.</param>
+    /// <param name="Channel">It came through a channel, whose inbox still holds it; <c>Sender</c> names who wrote it there. Only a
+    /// message steered in Harness can be taken back.</param>
+    internal sealed record PendingSteeringRequest(Guid Id, string RequestId, string Preview, bool Shortened, DateTime AcceptedAt,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Channel = false,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Sender = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<MessageSkillChip>? Skills = null);
 
     internal const int PendingShown = 8;
-    internal const int PendingPreviewCharacters = 200;
+    internal const int PendingPreviewCharacters = 2_000;
 
-    /// <summary>The pending boundary requests of the conversation's active run; null when none waits. A request whose
-    /// run has ended is no longer pending here: that transition's commit made it the next turn.</summary>
+    /// <summary>What waits for the next step of the conversation's active run: accepted steering and the text-channel messages
+    /// that wait behind that run; null when nothing does. A request whose run has ended is no longer pending here: that
+    /// transition's commit made it the next turn.</summary>
     internal static async Task<PendingSteering?> ReadPendingAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
     {
         await using var command = new NpgsqlCommand($"""
-            SELECT s.id, s.run_id, s.request_id, left(s.content, {PendingPreviewCharacters}), s.created_at, count(*) OVER ()
-            FROM run_steering_requests s
-            JOIN runs r ON r.id=s.run_id AND r.status IN ('queued','running')
-            WHERE s.conversation_id=@conversation AND s.owner_user_id=@owner
-              AND s.disposition='boundary' AND s.delivery_status='pending'
-            ORDER BY s.created_at DESC, s.id DESC LIMIT {PendingShown};
+            WITH active AS (SELECT id FROM runs WHERE conversation_id=@conversation AND owner_user_id=@owner AND status IN ('queued','running'))
+            SELECT waiting.id, waiting.run_id, waiting.request_id, left(waiting.content, {PendingPreviewCharacters}),
+                   char_length(waiting.content)>{PendingPreviewCharacters}, waiting.created_at, waiting.channel, waiting.sender, count(*) OVER ()
+            FROM (
+                SELECT s.id, s.run_id, s.request_id, s.content, s.created_at, FALSE AS channel, NULL::text AS sender
+                FROM active JOIN run_steering_requests s ON s.run_id=active.id
+                WHERE s.disposition='boundary' AND s.delivery_status='pending'
+                UNION ALL
+                SELECT e.id, e.steering_run_id, 'channel:' || e.id::text, e.content, e.created_at, TRUE,
+                       COALESCE(e.sender_label, e.native_user_display_name, e.native_user_name)
+                FROM active JOIN channel_inbound_events e ON e.steering_run_id=active.id
+                WHERE e.owner_user_id=@owner AND e.status='received' AND e.disposition='waiting_for_steering_boundary'
+                  AND e.kind='message' AND e.content IS NOT NULL
+            ) waiting
+            ORDER BY waiting.created_at DESC, waiting.id DESC LIMIT {PendingShown};
+            {MessageSkillChips.QueuedSql("FROM run_steering_requests s", """
+                WHERE s.conversation_id=@conversation AND s.owner_user_id=@owner AND s.disposition='boundary' AND s.delivery_status='pending'
+                """)}
             """, connection, transaction);
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("owner", ownerUserId);
@@ -64,12 +88,15 @@ internal static class RunSteeringStore
         while (await reader.ReadAsync(cancellationToken))
         {
             run = reader.GetGuid(1);
-            count = checked((int)reader.GetInt64(5));
-            requests.Add(new(reader.GetGuid(0), reader.GetString(2), reader.GetString(3), reader.GetDateTime(4)));
+            count = checked((int)reader.GetInt64(8));
+            requests.Add(new(reader.GetGuid(0), reader.GetString(2), reader.GetString(3), reader.GetBoolean(4), reader.GetDateTime(5),
+                reader.GetBoolean(6), reader.IsDBNull(7) ? null : reader.GetString(7)));
         }
         if (requests.Count == 0) return null;
         requests.Reverse();
-        return new(run, count, requests);
+        await reader.NextResultAsync(cancellationToken);
+        var skills = await MessageSkillChips.ReadAsync(reader, cancellationToken);
+        return new(run, count, [.. requests.Select(request => request with { Skills = skills.GetValueOrDefault(request.Id) })]);
     }
 
     internal const string SchemaSql = """

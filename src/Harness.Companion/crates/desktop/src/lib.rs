@@ -3,6 +3,8 @@
 //! performs the operations and reports what actually happened.
 use std::time::Duration;
 
+#[cfg(any(target_os = "linux", windows))]
+mod glow;
 mod keys;
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -138,6 +140,15 @@ pub trait DesktopBackend: Send + Sync {
     /// The direct control switch (`InputAccess::Direct`). It starts off; only a person at this device may turn it on.
     /// Turning it off stops input at once and lets go of everything held.
     fn set_direct_control(&self, _on: bool) {}
+    /// Puts the glow on these displays, by their ids, and takes it off all others. Returns at once. It is a courtesy to
+    /// the person at the screen: no use of the desktop waits for it or fails with it.
+    fn show_glow(&self, _displays: &[String]) {}
+    /// Waits for a glow that is fading out, for a program about to end.
+    fn wait_for_glow_to_go(&self, _longest: Duration) {}
+    /// Why the last glow did not show, for a person who looks into it.
+    fn glow_problem(&self) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]

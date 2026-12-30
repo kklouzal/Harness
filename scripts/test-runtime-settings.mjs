@@ -272,7 +272,8 @@ try {
   assert.equal(skillMode, 'active')
   assert.deepEqual(skillPuts, [{ mode: 'active' }])
   assert.equal(skillGets, getsBeforeReopen, 'the reopened form does not read over the pending save')
-  assert.deepEqual(failedRequests, [])
+  // Chat ends its own reads when it is left; the save must go through.
+  assert.deepEqual(failedRequests.filter(request => request.includes('/api/skills/')), [])
   checks.push('Reopening Settings neither aborts a pending skill-mode save nor reads over it')
   assert.deepEqual(errors, [])
   const sources = Object.fromEntries(await Promise.all(['web/src/App.tsx', 'web/src/SettingsWorkspace.tsx', 'web/src/SettingsPanel.tsx', 'web/src/settingsActions.ts', 'web/src/appTypes.ts', 'web/src/SkillModeSettings.tsx', 'scripts/test-runtime-settings.mjs'].map(async source => [source, createHash('sha256').update(await fs.readFile(root + '/' + source)).digest('hex')])))

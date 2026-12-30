@@ -170,8 +170,8 @@ internal sealed class ConversationContextService(
                    cc.id, cc.cutoff_kind, cc.cutoff_source_id, cc.content, cc.recent_content,
                    cc.context_tokens_before, cc.context_tokens_after,
                    cc.context_maximum_tokens, cc.protected_suffix_rendered_tokens,
-                   cc.context_usage_unit,
-                   c.agent_id, c.reasoning_effort, cc.completed_at,
+                   cc.context_usage_unit, cc.completed_at,
+                   c.agent_id, c.reasoning_effort,
                    -- A member's delegates flag (its depth class); NULL for a conversation that is no member.
                    (SELECT task.delegates FROM team_members task
                        WHERE task.conversation_id=c.id AND task.owner_user_id=c.owner_user_id)
@@ -193,7 +193,7 @@ internal sealed class ConversationContextService(
                    {CompactedHistoryPayload.Column(payloadOmit, AttachmentSql.MessageContent)},
                    m.created_at, {HarnessReasoningReplaySql.MessageContent},
                    {CompactedHistoryPayload.Column(payloadOmit, HarnessReasoningReplaySql.MessageReference)},
-                   {CompactedHistoryPayload.Column(payloadOmit, "m.delivered_inputs::text")}{CompactedHistoryPayload.FlagColumn(payloadOmit)}
+                   {CompactedHistoryPayload.Column(payloadOmit, DeliveredInput.VisiblePartsSql)}{CompactedHistoryPayload.FlagColumn(payloadOmit)}
             FROM messages m
             INNER JOIN conversations c ON c.id = m.conversation_id
             {CompactedHistoryPayload.Join("m", payloadScope, isMessage: true)}
@@ -256,6 +256,7 @@ internal sealed class ConversationContextService(
         var multiUserChannel = await MultiUserChannel.LoadAsync(connection, transaction, ownerUserId, conversationId,
             resumeRunId, cancellationToken);
         var voiceBinding = await VoiceChannel.LoadAsync(connection, transaction, ownerUserId, conversationId, false, cancellationToken);
+        var subagents = await SubagentNumber.LoadAsync(connection, transaction, ownerUserId, conversationId, resumeRunId, cancellationToken);
         await using var command = new NpgsqlCommand(Sql(payloadOmit), connection, transaction);
         command.Parameters.AddWithValue("scope_id", scopeId);
         command.Parameters.AddWithValue("conversation_id", conversationId);
@@ -272,12 +273,11 @@ internal sealed class ConversationContextService(
         var isSubagent = !reader.IsDBNull(25);
         var delegates = isSubagent && reader.GetBoolean(25);
         var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(0), isSubagent, codingOverlay, mcpInstructions,
-            multiUserChannel, delegates, voiceBinding && !isSubagent);
+            multiUserChannel, delegates, voiceBinding && !isSubagent, subagents?.InPrompt ?? SubagentNumber.Automatic);
         var provider = ProviderConfig.Read(reader, 1);
         var compaction = ActiveConversationCompaction.Read(reader, 12);
-        var agentId = reader.GetGuid(22);
-        var reasoningEffort = reader.IsDBNull(23) ? null : reader.GetString(23);
-        var compactedAt = reader.IsDBNull(24) ? (DateTime?)null : reader.GetDateTime(24);
+        var agentId = reader.GetGuid(23);
+        var reasoningEffort = reader.IsDBNull(24) ? null : reader.GetString(24);
         var messages = new List<HarnessDurableMessage>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
@@ -289,7 +289,7 @@ internal sealed class ConversationContextService(
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            tools.Add(HarnessDurableToolExecution.Read(reader, compactedAt, payloadOmit ? 17 : null));
+            tools.Add(HarnessDurableToolExecution.Read(reader, compaction?.CompletedAt, payloadOmit ? 17 : null));
         }
 
         await reader.DisposeAsync();

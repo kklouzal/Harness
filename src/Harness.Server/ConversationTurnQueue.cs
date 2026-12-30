@@ -389,6 +389,22 @@ internal sealed class ConversationTurnQueueService(
         }, cancellationToken);
 
     /// <summary>
+    /// Takes back a message given with Steer that the agent has not got yet (RunSteeringStore): it is a queued message again, at
+    /// the place it was accepted at. Gone once it was delivered, or its run ended and it became the next turn.
+    /// </summary>
+    internal Task<TurnQueueOutcome> TakeBackAsync(Guid ownerUserId, Guid conversationId, Guid entryId, CancellationToken cancellationToken) =>
+        ChangeAsync(ownerUserId, conversationId, entryId, null, async (connection, transaction, runId) =>
+        {
+            await using var requeue = new NpgsqlCommand("UPDATE run_steering_requests SET disposition='queued' WHERE id=@id AND run_id=@run",
+                connection, transaction);
+            requeue.Parameters.AddWithValue("id", entryId);
+            requeue.Parameters.AddWithValue("run", runId);
+            await requeue.ExecuteNonQueryAsync(cancellationToken);
+            return new(TurnQueueStatus.Queued,
+                await ReadEntryAsync(connection, transaction, ownerUserId, conversationId, entryId, cancellationToken));
+        }, cancellationToken, waitingAs: "boundary");
+
+    /// <summary>
     /// For the deletion of a conversation that has messages waiting (DELETE /api/conversations/{id}?discardQueue=true):
     /// stops its active run and keeps everything pending behind it unsent, in one commit under the run's row lock
     /// (<see cref="RunSteeringStore.HoldSetting"/>), so that run's end sends nothing and the conversation is idle.
@@ -454,7 +470,8 @@ internal sealed class ConversationTurnQueueService(
     // held. The transaction that sends the entry or moves it to another run holds that lock (and the entry's) until
     // its commit: the change then finds it gone or looks again.
     private async Task<TurnQueueOutcome> ChangeAsync(Guid ownerUserId, Guid conversationId, Guid entryId, string? expectedQueueVersion,
-        Func<NpgsqlConnection, NpgsqlTransaction, Guid, Task<TurnQueueOutcome>> change, CancellationToken cancellationToken)
+        Func<NpgsqlConnection, NpgsqlTransaction, Guid, Task<TurnQueueOutcome>> change, CancellationToken cancellationToken,
+        string waitingAs = "queued")
     {
         for (var attempt = 0; attempt < Attempts; attempt++)
         {
@@ -465,9 +482,10 @@ internal sealed class ConversationTurnQueueService(
             await using (var find = new NpgsqlCommand("""
                 SELECT run_id FROM run_steering_requests
                 WHERE id=@id AND owner_user_id=@owner AND conversation_id=@conversation
-                  AND disposition='queued' AND delivery_status='pending';
+                  AND disposition=@waiting_as AND delivery_status='pending';
                 """, connection, transaction))
             {
+                find.Parameters.AddWithValue("waiting_as", waitingAs);
                 find.Parameters.AddWithValue("id", entryId);
                 find.Parameters.AddWithValue("owner", ownerUserId);
                 find.Parameters.AddWithValue("conversation", conversationId);
@@ -483,9 +501,10 @@ internal sealed class ConversationTurnQueueService(
             // another run): only a row still waiting on the locked run is changed.
             await using (var waiting = new NpgsqlCommand($"""
                 SELECT @version IS NULL OR {QueueVersionSql}=@version FROM run_steering_requests s
-                WHERE id=@id AND run_id=@run AND disposition='queued' AND delivery_status='pending' FOR UPDATE;
+                WHERE id=@id AND run_id=@run AND disposition=@waiting_as AND delivery_status='pending' FOR UPDATE;
                 """, connection, transaction))
             {
+                waiting.Parameters.AddWithValue("waiting_as", waitingAs);
                 waiting.Parameters.AddWithValue("id", entryId);
                 waiting.Parameters.AddWithValue("run", runId);
                 waiting.Parameters.Add("version", NpgsqlTypes.NpgsqlDbType.Text).Value = (object?)expectedQueueVersion ?? DBNull.Value;
@@ -644,6 +663,23 @@ internal static class ConversationTurnQueueEndpoints
         app.MapPost("/api/conversations/{conversationId:guid}/queue", EnqueueAsync);
         app.MapPut("/api/conversations/{conversationId:guid}/queue/{entryId:guid}", EditAsync);
         app.MapDelete("/api/conversations/{conversationId:guid}/queue/{entryId:guid}", DeleteAsync);
+        app.MapPost("/api/conversations/{conversationId:guid}/steering/{entryId:guid}/take-back", TakeBackAsync);
+    }
+
+    private static async Task<IResult> TakeBackAsync(Guid conversationId, Guid entryId, CurrentIdentity identity,
+        ConversationTurnQueueService queue, CancellationToken cancellationToken)
+    {
+        var outcome = await queue.TakeBackAsync(identity.User.Id, conversationId, entryId, cancellationToken);
+        return outcome.Status switch
+        {
+            TurnQueueStatus.Queued => Results.Ok(outcome.Entry),
+            TurnQueueStatus.Gone => Results.Conflict(new
+            {
+                error = "The agent already has this message, so it cannot be taken back.",
+                code = "steering_delivered"
+            }),
+            _ => Failure(outcome)
+        };
     }
 
     private static async Task<IResult> EnqueueAsync(Guid conversationId, EnqueueRequest request, IConfiguration configuration,

@@ -14,6 +14,8 @@ internal static class NativeBridgeLimits
     internal const string EnvelopeHeader = "X-Harness-Native-Envelope";
     // On a turn: the server reads NativeFrame.Step. A server without it refuses a tool frame that has one, so a worker sends none unasked.
     internal const string StepsHeader = "X-Harness-Native-Steps";
+    // On a turn: the server reads HarnessPartialTurn.Kept in a failure and HarnessToolCall.Refusal in a call. A server without it refuses such a frame.
+    internal const string KeptHeader = "X-Harness-Native-Kept";
     internal const int MaxEnvelopeHeaderBytes = 4 * 1024;
     // Terminal frames carry both output bounds twice (aggregate and ordered), JSON-escaped.
     internal const int MaxFrameBytes = HarnessProviderLimits.MaxConversationRequestBytes;
@@ -147,10 +149,10 @@ internal sealed record NativeBridgeError(string Code, string Message)
 
 // ---- Turn wire forms. HarnessMessage and HarnessToolResult cannot cross as they are: internal and ignored fields.
 
-internal sealed record NativeWireToolCall(string CallId, string Name, string ArgumentsJson, int? OversizedArgumentBytes = null)
+internal sealed record NativeWireToolCall(string CallId, string Name, string ArgumentsJson, int? OversizedArgumentBytes = null, string? Refusal = null)
 {
-    internal static NativeWireToolCall From(HarnessToolCall call) => new(call.CallId, call.Name, call.ArgumentsJson, call.OversizedArgumentBytes);
-    internal HarnessToolCall ToCall() => new(CallId, Name, ArgumentsJson) { OversizedArgumentBytes = OversizedArgumentBytes };
+    internal static NativeWireToolCall From(HarnessToolCall call) => new(call.CallId, call.Name, call.ArgumentsJson, call.OversizedArgumentBytes, call.Refusal);
+    internal HarnessToolCall ToCall() => new(CallId, Name, ArgumentsJson) { OversizedArgumentBytes = OversizedArgumentBytes, Refusal = Refusal };
 }
 
 internal sealed record NativeWireMessage(

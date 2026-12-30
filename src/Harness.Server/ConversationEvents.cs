@@ -568,9 +568,15 @@ internal static class ConversationEvents
                 SELECT candidate.*, count(*) OVER () AS window_count,
                        sum(octet_length(content)::bigint) OVER () AS window_bytes,
                        sum(octet_length(content)::bigint) OVER (ORDER BY created_at DESC, id DESC) AS input_bytes
-                FROM (SELECT id, conversation_id, run_id, run_sequence, role, content, created_at, completion_tokens,
-                        NOT {{TranscriptVisibility.MessageSql("messages")}} AS rewound
+                FROM (SELECT newest.* FROM (
+                    (SELECT id, conversation_id, run_id, run_sequence, role, {{DeliveredMessages.OpeningContentSql("messages")}} AS content,
+                        created_at, completion_tokens, NOT {{TranscriptVisibility.MessageSql("messages")}} AS rewound,
+                        NULL::text AS delivered_origin, NULL::integer AS delivered_offset
                     FROM messages WHERE conversation_id=@conversation_id AND owner_user_id=@owner_user_id
+                    ORDER BY created_at DESC, id DESC LIMIT {{(liveWindow ? MaxMessages + 1 : MaxMessages)}})
+                    UNION ALL
+                    ({{DeliveredMessages.RowsSql}}
+                    ORDER BY part.delivered_at DESC, part.id DESC LIMIT {{(liveWindow ? MaxMessages + 1 : MaxMessages)}})) newest
                     ORDER BY created_at DESC, id DESC LIMIT {{(liveWindow ? MaxMessages + 1 : MaxMessages)}}) candidate
             ) measured
             {{(liveWindow ? $"WHERE input_bytes <= {MaxWindowContentBytes}" : "")}}
@@ -580,7 +586,7 @@ internal static class ConversationEvents
             WHERE id = @conversation_id AND owner_user_id = @owner_user_id;
 
             SELECT id, conversation_id, run_id, run_sequence, role, content, created_at, completion_tokens, rewound,
-                   window_count, window_bytes FROM ({{messageWindowSql}}) recent_messages
+                   delivered_origin, delivered_offset, window_count, window_bytes FROM ({{messageWindowSql}}) recent_messages
             ORDER BY created_at, id;
 
             SELECT attachment.message_id, attachment.id, attachment.original_file_name,
@@ -593,7 +599,7 @@ internal static class ConversationEvents
               AND attachment.message_id IN (SELECT id FROM ({{messageWindowSql}}) selected_messages)
             ORDER BY attachment.message_id, attachment.ordinal;
 
-            {{MessageSkillChips.MessagesSql($"a.message_id IN (SELECT id FROM ({messageWindowSql}) selected_messages WHERE role='user')")}}
+            {{MessageSkillChips.MessagesSql(id => $"{id} IN (SELECT id FROM ({messageWindowSql}) selected_messages WHERE role='user')")}}
 
             SELECT id, conversation_id, run_id, run_sequence, {{(liveWindow ? "octet_length(content)" : "content")}}, created_at,
                    NOT {{TranscriptVisibility.ToolSql("recent_reasoning")}}
@@ -679,37 +685,12 @@ internal static class ConversationEvents
                 ORDER BY created_at DESC, id DESC LIMIT 20
             ) recent_jobs ORDER BY created_at, id;
 
-            SELECT cc.id, cc.conversation_id, cc.parent_compaction_id, cc.trigger_run_id,
-                   cc.status, cc.cutoff_kind, cc.cutoff_source_id,
-                   cc.source_unit_count, cc.source_rendered_tokens,
-                   cc.output_rendered_tokens, cc.context_tokens_before,
-                   cc.context_tokens_after, cc.context_maximum_tokens, cc.context_usage_unit,
-                   cc.content, cc.recent_content, cc.error, cc.created_at, cc.completed_at,
-                   cc.provider_name, cc.provider_model,
-                   EXISTS (SELECT 1 FROM execution_scopes s WHERE s.active_compaction_id=cc.id),
-                   cc.window_count, cc.window_bytes
+            SELECT cc.*, count(*) OVER ()
             FROM (
-              SELECT selected.*, count(*) OVER () AS window_count,
-                     sum(COALESCE(octet_length(content),0)::bigint+COALESCE(octet_length(recent_content),0)) OVER () AS window_bytes,
-                     sum(COALESCE(octet_length(content),0)::bigint+COALESCE(octet_length(recent_content),0)) OVER (
-                        ORDER BY EXISTS (SELECT 1 FROM execution_scopes s WHERE s.active_compaction_id=selected.id) DESC,
-                                 selected.created_at DESC, selected.id DESC) AS input_bytes
-              FROM (
-                SELECT candidate.*
-                FROM conversation_compactions candidate
-                INNER JOIN conversations selected
-                    ON selected.id = candidate.conversation_id
-                   AND selected.owner_user_id = candidate.owner_user_id
-                WHERE candidate.conversation_id = @conversation_id
-                  AND candidate.owner_user_id = @owner_user_id
-                ORDER BY EXISTS (SELECT 1 FROM execution_scopes s WHERE s.active_compaction_id=candidate.id) DESC,
-                         candidate.created_at DESC, candidate.id DESC
+                SELECT compaction.* FROM ({{ConversationCompactionResponse.RowsSql($"{MaxMessages + 1}")}}) compaction
+                ORDER BY compaction.active DESC, compaction.created_at DESC, compaction.id DESC
                 LIMIT {{(liveWindow ? MaxMessages + 1 : MaxMessages)}}
-              ) selected
             ) cc
-            INNER JOIN conversations c
-                ON c.id = cc.conversation_id AND c.owner_user_id = @owner_user_id
-            {{(liveWindow ? $"WHERE cc.input_bytes <= {MaxWindowContentBytes}" : "")}}
             ORDER BY cc.created_at, cc.id;
             """;
 
@@ -785,7 +766,7 @@ internal static class ConversationEvents
         while (await reader.ReadAsync(cancellationToken))
         {
             messages.Add(MessageResponse.Read(reader));
-            if (liveWindow) messagesComplete = reader.GetInt64(9) <= MaxMessages && reader.GetDecimal(10) <= MaxWindowContentBytes;
+            if (liveWindow) messagesComplete = reader.GetInt64(11) <= MaxMessages && reader.GetDecimal(12) <= MaxWindowContentBytes;
         }
 
         await reader.NextResultAsync(cancellationToken);
@@ -838,7 +819,7 @@ internal static class ConversationEvents
         while (await reader.ReadAsync(cancellationToken))
         {
             compactions.Add(ConversationCompactionResponse.Read(reader));
-            if (liveWindow) compactionsComplete = reader.GetInt64(22) <= MaxMessages && reader.GetDecimal(23) <= MaxWindowContentBytes;
+            if (liveWindow) compactionsComplete = reader.GetInt64(21) <= MaxMessages;
         }
 
         await reader.DisposeAsync();
@@ -846,6 +827,7 @@ internal static class ConversationEvents
             connection, transaction, ownerUserId, conversationId, null, cancellationToken);
         var coding = await CodingStateSnapshot.ReadAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
         var subagents = await SubagentStore.ReadListAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
+        var subagentNumber = await SubagentNumber.ReadOwnAsync(connection, transaction, conversationId, cancellationToken);
         var taskLedger = coding is null ? null
             : await TaskLedgerStore.ReadViewAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
         var goal = await ConversationGoals.ReadViewAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
@@ -885,6 +867,7 @@ internal static class ConversationEvents
             MaintenanceFailures: maintenanceFailures,
             Coding: coding,
             Subagents: subagents,
+            SubagentNumber: subagentNumber,
             TaskLedger: taskLedger,
             Goal: goal,
             McpElicitations: elicitations.Count == 0 ? null : elicitations,
@@ -954,6 +937,9 @@ internal static class ConversationEvents
         // The conversation's listed subagent children (SubagentStore.ReadListAsync); omitted when none is listed.
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         SubagentStore.SubagentList? Subagents,
+        // The conversation's own number of subagents (SubagentNumber); omitted while its agent's applies.
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        int? SubagentNumber,
         // The lead's task ledger (TaskLedgerStore.ReadViewAsync); null without one.
         TaskLedgerStore.View? TaskLedger,
         // The conversation's goal (ConversationGoals.ReadViewAsync); omitted without one.

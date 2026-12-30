@@ -45,14 +45,18 @@ internal static class NodeFrames
     {
         if (!hasNodeTools) return null;
         var builder = new StringBuilder(BlockOpen).Append('\n');
-        builder.Append(defaultLabel is null ? "Tools run on harness by default." : $"Tools run on {defaultLabel} by default.");
-        var isFixed = scope == NodeScopes.Fixed;
-        builder.Append(!defaultRemoved ? "\n"
-            : isFixed ? " That device was removed, so its tools fail until the owner changes the selection in the web UI. Nothing runs anywhere else.\n"
-            : " That device was removed, so a call without node fails until the owner changes the selection in the web UI.\n");
-        builder.Append(isFixed
-            ? "This conversation is fixed to that node, set in the web UI: tools cannot be sent anywhere else, and node_copy moves files only between it and harness.\n"
-            : "Pass node to run a call somewhere else. Nothing falls back between nodes: if you choose another node because the default is unavailable, tell the user.\n");
+        if (NodeScopes.InProject(scope)) AppendProject(builder, defaultLabel, defaultRemoved, scope);
+        else
+        {
+            builder.Append(defaultLabel is null ? "Tools run on harness by default." : $"Tools run on {defaultLabel} by default.");
+            var isFixed = scope == NodeScopes.Fixed;
+            builder.Append(!defaultRemoved ? "\n"
+                : isFixed ? " That device was removed, so its tools fail until the owner changes the selection in the web UI. Nothing runs anywhere else.\n"
+                : " That device was removed, so a call without node fails until the owner changes the selection in the web UI.\n");
+            builder.Append(isFixed
+                ? "This conversation is fixed to that node, set in the web UI: tools cannot be sent anywhere else, and node_copy moves files only between it and harness.\n"
+                : "Pass node to run a call somewhere else. Nothing falls back between nodes: if you choose another node because the default is unavailable, tell the user.\n");
+        }
         if (nodes.Count > 0) builder.Append("Nodes when this run started:\n");
         var listed = 0;
         foreach (var node in nodes.Take(MaximumNodes))
@@ -82,12 +86,28 @@ internal static class NodeFrames
             .Append("catastrophic command (disks, boot, elevation, power, critical paths), Harness asks the user and runs nothing until they ")
             .Append("approve; runs nobody attends are refused instead. This is a guardrail against accidents, not a sandbox: other ways of ")
             .Append("deleting (programs, scripts, mv, git clean) are not checked. ");
+        builder.Append("This conversation's agent and its subagents take turns at a device's desktop: a call waits while another of them uses it. ");
         if (!modelSeesImages)
             builder.Append("This model cannot see images: desktop_view only saves captures, so do not act on a screen you cannot see. ");
         else if (!modelSeesVideo)
             builder.Append("This model cannot see video: desktop_record recordings are saved but not shown to you. ");
         builder.Append("This list is from run start. Devices come and go: a call's result is the authority, and a refusal's available_nodes is live.\n");
         return builder.Append(BlockClose).ToString();
+    }
+
+    // A coding conversation: what runs where without node, what the user's chosen device is for, and how files get there.
+    private static void AppendProject(StringBuilder builder, string? device, bool removed, string scope)
+    {
+        builder.Append("This is a coding conversation: its worktree, git and checkpoints are on harness, and commands and file tools run there unless you pass node.\n");
+        builder.Append(device is null ? "The user chose no device. To use one, pass its name as node, to the desktop tools too.\n"
+            : removed ? $"The user chose {device}, but it was removed from Harness: desktop tools without node fail until the user chooses another device in the web UI.\n"
+            : $"The user chose {device} for everything that is not the project's own files: its screen, mouse and keyboard, the files on it, and running or " +
+                $"testing there. The desktop tools use it without node; for a command or a file there, pass node {device}.\n");
+        builder.Append(scope == NodeScopes.ProjectFixed
+            ? "Only that device and harness can be used here, set in the channel binding.\n"
+            : "Nothing falls back between nodes: if you use another device because the chosen one is unavailable, tell the user.\n");
+        builder.Append("A device does not see the worktree. node_copy moves one file; for several, pack them with tar, copy the archive and unpack it there in a " +
+            "folder of its own. What changes on a device is in the project only after you bring it back.\n");
     }
 
     // A folder is shown only as it is, so one the block could not carry verbatim (control or format characters, a
@@ -105,13 +125,13 @@ internal static class NodeFrames
         RecordFrameAsync("node_frames", connectionString, claim, scopeId, windowKey, anchorMessageId, stateKey, content, cancellationToken);
 
     /// <summary>
-    /// One inventory frame row (node_frames or ssh_frames, which share a shape): recorded at the run's durable input
+    /// One frame row (node_frames, ssh_frames or subagent_number_frames, which share a shape): recorded at the run's durable input
     /// under execution authority, retiring the scope's frames of other windows.
     /// </summary>
     internal static async Task<bool> RecordFrameAsync(string table, string connectionString, RunWorker.RunClaim claim, Guid scopeId,
         string windowKey, Guid anchorMessageId, string stateKey, string content, CancellationToken cancellationToken)
     {
-        if (table is not ("node_frames" or "ssh_frames")) throw new ArgumentOutOfRangeException(nameof(table));
+        if (table is not ("node_frames" or "ssh_frames" or "subagent_number_frames")) throw new ArgumentOutOfRangeException(nameof(table));
         await using var scope = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken);
         var connection = scope.Connection;
         await using var command = new NpgsqlCommand($"""

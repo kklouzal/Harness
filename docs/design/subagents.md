@@ -140,6 +140,20 @@ Design rules:
   Subagents list; unmerged work is the record the branch list uses.
 - **Not enforced.** Nothing refuses a lead that works alone: the size of a task is its judgement.
 
+### The user's number (schema 64)
+
+"All at once" made leads start as many subagents as they could find parts for. The user's [number](../execution.md#the-number-of-subagents)
+(`agents.subagent_number`, `conversations.subagent_number`; −1 is Automatic) limits that. Design rules:
+
+- **One place in the prefix, one line for a change.** The prompt has the number its context window began with
+  (`execution_scopes.prompt_subagent_number`, recorded by the run that sends the window's first prompt, cleared by a trigger when
+  the active compaction changes). A later number is a frame of its own (`subagent_number_frames`, like the frames for devices and SSH
+  hosts), appended at a turn's input. So a change costs its own few tokens and no re-read, and a native provider keeps its thread. The
+  status's turn rule, which is written anew at each input anyway, always has the current number.
+- **Checked where work starts.** Creation and the messages that wake a finished member count the team under the team lock. The scheduler does not:
+  what was accepted under an earlier number still starts and goes on.
+- **Windows from before the upgrade** count as Automatic, which is what their prompt says.
+
 ### The lead's task ledger (schema 59)
 
 A long task outlasts the history a model can keep. The lead therefore keeps the task's parts in a [ledger](../coding.md#the-task-ledger)

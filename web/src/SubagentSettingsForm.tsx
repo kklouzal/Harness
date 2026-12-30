@@ -54,7 +54,7 @@ export function SubagentSettingsForm() {
       <WorkspaceSurfaceHeader description="Limits for every agent's subagents. They apply to the next delegation, start or wait."
         meta="Delegation" title="Subagents" titleId="subagent-settings-title" />
       {busy && !draft && <p className="muted" role="status">Loading subagent settings…</p>}
-      {draft && subagentLimits.map(limit => <div key={limit.key} style={{ display: 'contents' }}>
+      {draft && subagentLimits.map(limit => <div className="settings-field" key={limit.key}>
         <label htmlFor={`subagent-${limit.key}`}>{limit.label}</label>
         <div className="settings-input-suffix"><input aria-describedby={`subagent-${limit.key}-help`} disabled={busy} id={`subagent-${limit.key}`}
           max={limit.maximum} min={limit.zero ? 0 : limit.minimum} step="1" type="number" value={draft[limit.key]}

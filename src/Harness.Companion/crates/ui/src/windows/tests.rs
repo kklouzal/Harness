@@ -72,6 +72,9 @@ impl UiHost for FakeHost {
     fn set_direct_control(&self, on: bool) {
         self.record(&format!("direct control {on}"));
     }
+    fn set_glow(&self, on: bool) {
+        self.record(&format!("glow {on}"));
+    }
 }
 
 fn screen() -> egui::RawInput {
@@ -155,12 +158,13 @@ fn settings_shows_every_field_the_specification_lists() {
         update_state: "idle".into(),
         desktop_permission_required: true,
         direct_control: Some(false),
+        glow_off: false,
     };
     let host: Arc<dyn UiHost> = Arc::new(FakeHost::default());
     let mut form = SettingsForm::default();
     let context = egui::Context::default();
     let (interactive, text) = inspect(&context, |ui| draw_settings(ui, &settings, &host, &mut form));
-    for expected in ["dev-01", "https://harness.example", "instance-uuid", "Registered", "Connected", "server_untrusted", "2027-01-01", "Trust generation 3", "permission needed", "1.2.3", "idle", "Retry connection", "Grant desktop access", "Start at sign-in", "Direct control", "Let agents use the mouse and keyboard", "Browse", "Import", "Copy", "Export"] {
+    for expected in ["dev-01", "https://harness.example", "instance-uuid", "Registered", "Connected", "server_untrusted", "2027-01-01", "Trust generation 3", "permission needed", "1.2.3", "idle", "Retry connection", "Grant desktop access", "Start at sign-in", "Show a glow at the edge of the screen while an agent uses it", "Direct control", "Let agents use the mouse and keyboard", "Browse", "Import", "Copy", "Export"] {
         assert!(text.contains(expected), "{expected:?} is missing from: {text}");
     }
     assert!(!interactive.is_empty());
@@ -173,17 +177,17 @@ fn settings_shows_every_field_the_specification_lists() {
 }
 
 #[test]
-fn the_fallback_window_offers_all_four_actions_and_the_status() {
-    for (stopped, action) in [(false, "Stop Agent"), (true, "Resume Agent")] {
+fn the_fallback_window_offers_all_five_actions_and_the_status() {
+    for (stopped, action, glow) in [(false, "Stop Agent", "Turn Off Screen Glow"), (true, "Resume Agent", "Turn On Screen Glow")] {
         let settings = SettingsSnapshot { connection: "Connected".into(), computer_name: "dev-01".into(), ..Default::default() };
-        let detail = TrayDetail { agent_stopped: stopped, ..Default::default() };
+        let detail = TrayDetail { agent_stopped: stopped, glow_off: stopped, ..Default::default() };
         let context = egui::Context::default();
         let state = if stopped { TrayState::Stopped } else { TrayState::Idle };
         let (interactive, text) = inspect(&context, |ui| {
             draw_fallback(ui, state, &detail, &settings);
         });
-        assert_eq!(interactive.len(), 4, "{text}");
-        for expected in ["Activity", "Settings", action, "Exit", "Connected", "dev-01", state_label(state)] {
+        assert_eq!(interactive.len(), 5, "{text}");
+        for expected in ["Activity", "Settings", action, glow, "Exit", "Connected", "dev-01", state_label(state)] {
             assert!(text.contains(expected), "{expected:?} is missing from: {text}");
         }
     }
@@ -196,7 +200,7 @@ fn direct_control_can_be_turned_off_wherever_it_is_on() {
     let (interactive, text) = inspect(&context, |ui| {
         draw_fallback(ui, TrayState::Idle, &detail, &SettingsSnapshot::default());
     });
-    assert_eq!(interactive.len(), 5, "{text}");
+    assert_eq!(interactive.len(), 6, "{text}");
     assert!(text.contains(DIRECT_CONTROL_OFF));
     let host = Arc::new(FakeHost::default());
     Shell::new(host.clone(), None).apply(TrayCommand::DirectControlOff);

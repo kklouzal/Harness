@@ -378,12 +378,14 @@ public sealed partial class SubagentStoreTests
     {
         await WithSettings("max_depth=2", async f =>
         {
-            var (_, leaf) = await TwoLevels(f);
+            var (lead, leaf) = await TwoLevels(f);
             // A Stop of the root advances its scope's epoch; the lead between them is idle, waiting for the leaf.
             await f.Execute("UPDATE execution_scopes SET autonomous_epoch=autonomous_epoch+1 WHERE id=(SELECT execution_scope_id FROM runs WHERE id=@run)");
             Assert.False((bool)(await f.Scalar("SELECT harness_activation_live(@r)", ("r", leaf.Id)))!);
             await f.Store.ReconcileAsync(f.Token);
             Assert.Equal("cancelled", (await RunAndReason(f, leaf.Id)).Status);
+            // No report can reach the lead any more, so it does not wait for one either.
+            Assert.Equal(("finished", null), await ListedStateAsync(f, lead));
         });
     }
 

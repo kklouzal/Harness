@@ -16,6 +16,7 @@ pub(crate) mod pipewire_thread;
 mod portal;
 
 use super::lock::LockWatch;
+use crate::glow::{self, Glow, Place};
 use crate::recording::{self, FrameSource};
 use crate::{CaptureRegion, DesktopBackend, DesktopError, DisplayInfo, Input, InputAccess, Layout, RawFrame, Readiness, RecordingRequest, RecordingSession, ScrollUnit};
 use harness_companion_protocol::errors;
@@ -113,6 +114,7 @@ pub(crate) struct Shared {
 
 pub struct WaylandBackend {
     shared: Arc<Shared>,
+    glow: Glow,
 }
 
 impl WaylandBackend {
@@ -140,7 +142,7 @@ impl WaylandBackend {
         } else if token_path.exists() {
             shared.request_session();
         }
-        Ok(Self { shared })
+        Ok(Self { shared, glow: Glow::default() })
     }
 
     /// Asks for the desktop now, showing the dialog if needed, regardless of the cooldown. The result
@@ -441,5 +443,28 @@ impl DesktopBackend for WaylandBackend {
         if !on {
             self.shared.end_direct_control();
         }
+    }
+
+    fn show_glow(&self, displays: &[String]) {
+        // Read without asking for a session: a sharing that ended has no screen left to light up.
+        let streams = match &self.shared.state.lock().unwrap().status {
+            Status::Granted(streams) => streams.clone(),
+            _ => Vec::new(),
+        };
+        // Hyprland's portal puts every screen at 0,0, so there only the name says which one it is.
+        let placed = !super::desktop_is("Hyprland");
+        let places = streams.iter().filter(|stream| displays.contains(&stream.id)).map(|stream| {
+            let display = self.shared.display_info(stream);
+            Place { name: stream.output.clone(), area: placed.then_some((display.x, display.y, display.width, display.height)) }
+        });
+        self.glow.show(places.collect(), glow::wayland::open);
+    }
+
+    fn wait_for_glow_to_go(&self, longest: Duration) {
+        self.glow.wait_gone(longest);
+    }
+
+    fn glow_problem(&self) -> Option<String> {
+        self.glow.problem()
     }
 }

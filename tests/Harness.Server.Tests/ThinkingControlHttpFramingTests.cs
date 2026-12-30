@@ -20,10 +20,10 @@ public sealed class ThinkingControlHttpFramingTests
 
         Assert.Equal("enable_thinking", control.Keyword);
         Assert.Equal("native-metadata", control.Source);
-        Assert.Equal(11, server.Requests.Count);
+        Assert.Equal(12, server.Requests.Count);
         Assert.All(server.Requests, AssertValidTokenizationRequest);
         Assert.Equal(control, await discovery.ResolveAsync(provider, TestContext.Current.CancellationToken));
-        Assert.Equal(11, server.Requests.Count);
+        Assert.Equal(12, server.Requests.Count);
     }
 
     [Fact]
@@ -36,7 +36,7 @@ public sealed class ThinkingControlHttpFramingTests
         var efforts = await discovery.ResolveReasoningEffortsAsync(provider, TestContext.Current.CancellationToken);
 
         Assert.Equal(["off", "low", "medium", "xhigh"], efforts);
-        Assert.Equal(11, server.Requests.Count);
+        Assert.Equal(12, server.Requests.Count);
         Assert.All(server.Requests, AssertValidTokenizationRequest);
         Assert.Equal(["low", "medium", "xhigh"], server.Requests
             .Where(request => request.Body.TryGetProperty("reasoning_effort", out _))
@@ -53,8 +53,9 @@ public sealed class ThinkingControlHttpFramingTests
         Assert.Equal(request.BodyBytes, request.ContentLength);
         Assert.InRange(request.BodyBytes, 1, 8192);
         Assert.StartsWith("application/json", request.ContentType);
-        Assert.True(request.Body.GetProperty("return_tokens").GetBoolean());
-        Assert.Equal("user", request.Body.GetProperty("messages")[0].GetProperty("role").GetString());
+        // Tokens, or the rendered text that shows whether the template keeps earlier reasoning.
+        Assert.True(request.Body.GetProperty(request.Body.TryGetProperty("return_prompt", out _) ? "return_prompt" : "return_tokens").GetBoolean());
+        Assert.Equal("user", request.Body.GetProperty("messages").EnumerateArray().Last().GetProperty("role").GetString());
         Assert.Equal("model", request.Body.GetProperty("model").GetString());
     }
 

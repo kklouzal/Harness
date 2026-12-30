@@ -5,6 +5,10 @@ internal static class ExecStatusTool
     internal const string Name = "exec_status";
     internal const int MaxWaitSeconds = 30;
 
+    // exec's names for the same limit; a call names what bounds the output it reads.
+    internal static readonly IReadOnlyDictionary<string, string> ArgumentAliases =
+        new Dictionary<string, string>(StringComparer.Ordinal) { ["max_output_bytes"] = "tail_bytes", ["max_tokens"] = OutputTokens.Property };
+
     internal static readonly JsonElement JobIdArgumentsSchema = JsonSerializer.SerializeToElement(new
     {
         type = "object",
@@ -43,7 +47,8 @@ internal static class ExecStatusTool
                 maximum = ExecJobStore.TailBytes,
                 @default = ExecJobStore.TailBytes,
                 description = "Bytes/tail; 0: metadata only."
-            }
+            },
+            max_output_tokens = OutputTokens.Schema(0, ExecJobStore.TailBytes)
         },
         required = new[] { "job_id" },
         additionalProperties = false
@@ -103,6 +108,7 @@ internal static class ExecStatusTool
             var foundJobId = false;
             var foundWait = false;
             var foundTailBytes = false;
+            int? tokenBytes = null;
             var foundWaitUntil = false;
             foreach (var property in root.EnumerateObject())
             {
@@ -129,6 +135,12 @@ internal static class ExecStatusTool
                     foundTailBytes = true;
                     continue;
                 }
+                if (allowStatusOptions && property.Name == OutputTokens.Property && tokenBytes is null
+                    && OutputTokens.TryRead(property.Value, 0, ExecJobStore.TailBytes, out var bytes))
+                {
+                    tokenBytes = bytes;
+                    continue;
+                }
                 if (allowStatusOptions && property.Name == "wait_until" && !foundWaitUntil
                     && property.Value.ValueKind == JsonValueKind.String
                     && property.Value.GetString() is "terminal" or "started")
@@ -138,13 +150,15 @@ internal static class ExecStatusTool
                     continue;
                 }
                 error = allowStatusOptions
-                    ? $"Exec {operation} accepts a UUID 'job_id', whole-number 'wait_seconds' from 0 to {MaxWaitSeconds}, 'wait_until' terminal or started, and whole-number 'tail_bytes' from 0 to {ExecJobStore.TailBytes}."
+                    ? $"Exec {operation} accepts a UUID 'job_id', whole-number 'wait_seconds' from 0 to {MaxWaitSeconds}, 'wait_until' terminal or started, whole-number 'tail_bytes' from 0 to {ExecJobStore.TailBytes}, and whole-number '{OutputTokens.Property}' from 0 to {ExecJobStore.TailBytes / OutputTokens.BytesPerToken}."
                     : $"Exec {operation} requires only a valid UUID 'job_id'.";
                 return false;
             }
+            // Both given: the smaller one. Without tail_bytes its default is the most there is.
+            if (tokenBytes is { } limit) tailBytes = Math.Min(tailBytes, limit);
             if (foundJobId) return true;
             error = allowStatusOptions
-                ? $"Exec {operation} requires a UUID 'job_id'; optional 'wait_seconds', 'wait_until', and 'tail_bytes' must match their documented bounds."
+                ? $"Exec {operation} requires a UUID 'job_id'; optional 'wait_seconds', 'wait_until', 'tail_bytes' and '{OutputTokens.Property}' must match their documented bounds."
                 : $"Exec {operation} requires only a valid UUID 'job_id'.";
             return false;
         }

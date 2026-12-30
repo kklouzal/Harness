@@ -33,7 +33,7 @@ const finding = (overrides: Partial<DeviceActionFinding> = {}): DeviceActionFind
 const card = (overrides: Record<string, unknown> = {}) => ({
   id: id(1), runId: id(2), toolExecutionId: id(3), toolName: 'exec', deviceId: id(4), node: 'dev-01',
   summary: 'rm /home/me/a/b/c/file.txt', findings: [finding()], onceOnly: false, decisions: ['once', 'conversation', 'folder', 'decline'],
-  folderChoices: ['/home/me/a', '/home/me/a/b', '/home/me/a/b/c'], createdAt: '2026-11-07T10:00:00Z', expiresAt: '2026-11-07T10:10:00Z', ...overrides,
+  folderChoices: ['/home/me/a', '/home/me/a/b', '/home/me/a/b/c'], createdAt: '2026-11-07T10:00:00Z', expiresAt: '2026-11-07T10:10:00Z', subagent: null, ...overrides,
 })
 const onceOnlyCard = (kind: 'catastrophic' | 'protected_path') =>
   card({ findings: [finding({ kind, folderChoices: [] })], onceOnly: true, decisions: ['once', 'decline'], folderChoices: [] })
@@ -44,6 +44,9 @@ test('a delete outside the folders offers the server’s scopes, the depth choic
   assert.deepEqual(scopes, { conversation: true, folderChoices: ['/home/me/a', '/home/me/a/b', '/home/me/a/b/c'] })
   assert.equal(defaultFolderChoice(scopes.folderChoices), '/home/me/a/b/c')
   assert.equal(defaultFolderChoice([]), null)
+  // Whose call it is: the conversation's own agent's, unless a subagent is named.
+  assert.equal(decoded!.subagent, null)
+  assert.equal(readDeviceConfirmations([card({ subagent: 'Clean up' })])[0]!.subagent, 'Clean up')
   // Approve for this conversation grants each finding's deepest choice, and the card says which.
   assert.deepEqual(conversationGrantFolders(decoded!), ['/home/me/a/b/c'])
 })
@@ -70,6 +73,7 @@ test('a card’s decisions are once and decline in order, never a scope on a onc
   refused({ folderChoices: [] })
   refused({ onceOnly: true })
   assert.throws(() => readDeviceConfirmations([card({ onceOnly: 'no' })]), /onceOnly/)
+  assert.throws(() => readDeviceConfirmations([card({ subagent: '' })]), /subagent/)
 })
 
 test('the headline names the most serious kind', () => {

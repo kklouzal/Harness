@@ -299,7 +299,7 @@ public sealed class DeviceConfirmationTests
 
     private static DeviceConfirmationService.Created Created(IReadOnlyList<DeviceConfirmationFinding> findings, bool onceOnly, string summary = "rm /srv/data/old.log") =>
         new(Guid.NewGuid(), new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "dev-01", "exec"),
-            summary, findings, onceOnly, DateTimeOffset.Parse("2026-11-07T12:30:00Z", System.Globalization.CultureInfo.InvariantCulture));
+            summary, findings, onceOnly, DateTimeOffset.Parse("2026-11-07T12:30:00Z", System.Globalization.CultureInfo.InvariantCulture), default);
 
     [Fact]
     public void AChannelQuestionOffersTheCardsChoicesAndMatchesTypedAndSelectedAnswers()

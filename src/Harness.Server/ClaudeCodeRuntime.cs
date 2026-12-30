@@ -211,11 +211,15 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
     private sealed class NativeDeadline : IDisposable
     {
         private readonly CancellationTokenSource _source;
+        private readonly CancellationToken _caller;
+        private readonly CancellationToken _shutdown;
         private readonly TimeSpan _timeout;
         private bool _paused;
         internal NativeDeadline(TimeSpan timeout, CancellationToken caller, CancellationToken shutdown)
-        { _timeout = timeout; _source = CancellationTokenSource.CreateLinkedTokenSource(caller, shutdown); Progress(); }
+        { _timeout = timeout; _caller = caller; _shutdown = shutdown; _source = CancellationTokenSource.CreateLinkedTokenSource(caller, shutdown); Progress(); }
         internal CancellationToken Token => _source.Token;
+        // The caller stopped the turn; a timeout or the runtime's own shutdown ended it otherwise.
+        internal bool Stopped => _caller.IsCancellationRequested && !_shutdown.IsCancellationRequested;
         internal void Progress() { if (!_paused) _source.CancelAfter(_timeout); }
         internal void Pause() { _paused = true; _source.CancelAfter(Timeout.InfiniteTimeSpan); }
         internal void Resume() { _paused = false; Progress(); }
@@ -246,7 +250,6 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
         private bool _started;
         private readonly Dictionary<string, JsonElement> _responses = new(StringComparer.Ordinal);
         private readonly Dictionary<string, (HarnessToolCall Call, string? Step)> _pendingCalls = new(StringComparer.Ordinal);
-        private readonly HashSet<string> _seenCalls = new(StringComparer.Ordinal);
         private readonly HashSet<string> _seenOutput = new(StringComparer.Ordinal);
         private readonly HashSet<string> _seenMcpRequests = new(StringComparer.Ordinal);
         private readonly List<HarnessOutputItem> _ordered = [];
@@ -255,7 +258,15 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
         private IReadOnlyList<HarnessToolDefinition> _tools = [];
         private HarnessTurnRequest? _request;
         private string? _selectedModel;
-        private bool _checkpoint;
+        private volatile bool _checkpoint;
+        // A stopped turn: Claude Code is told to interrupt it, and has this long to confirm before its process is killed.
+        private static readonly TimeSpan StopSettlement = TimeSpan.FromSeconds(5);
+        private volatile bool _inputSent;
+        private bool _inputStarted;
+        private readonly Lock _stopGate = new();
+        private CancellationTokenSource? _stopGrace;
+        private Task _stopInterrupt = Task.CompletedTask;
+        private int _answeredCalls;
         // What Claude Code said about an API error that ends the turn: its kind, and when the account's limit resets.
         private string? _apiError;
         private DateTimeOffset? _limitResets;
@@ -335,8 +346,27 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
             // Install physical pipe consumers before registration can invoke
             // cancellation synchronously or throw from its Kill callback.
             StartPipeConsumers();
-            _killOnCancellation = _deadline.Token.Register(Kill);
+            _killOnCancellation = _deadline.Token.Register(OnCancelled);
         }
+
+        // Claude Code writes an interrupted turn into its session, with the partial reply and every answered call, and the
+        // session goes on from there. A killed process leaves that unproven.
+        private void OnCancelled()
+        {
+            if (!_deadline.Stopped || !_inputSent || _checkpoint) { Kill(); return; }
+            lock (_stopGate)
+            {
+                // The turn's own await can see the cancellation before this registration runs; whichever is first sends it.
+                if (_stopGrace is not null) return;
+                var grace = new CancellationTokenSource(StopSettlement);
+                grace.Token.Register(Kill);
+                _stopInterrupt = Task.Run(() => WriteAsync(
+                    new { type = "control_request", request_id = StopInterruptId, request = new { subtype = "interrupt" } }, grace.Token));
+                _stopGrace = grace;
+            }
+        }
+
+        private const string StopInterruptId = "stop-interrupt";
 
         private void StartPipeConsumers()
         {
@@ -379,6 +409,7 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
             {
                 await InitializeAsync(request, token);
                 var input = Input(request);
+                _inputStarted = true;
                 await WriteAsync(new
                 {
                     type = "user",
@@ -388,31 +419,26 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
                     parent_tool_use_id = (string?)null,
                     message = new { role = "user", content = input }
                 }, token);
+                _inputSent = true;
                 while (true)
                 {
                     var frame = await NextAsync(token);
                     var type = ClaudeCodeProtocol.String(frame, "type", 100);
                     if (type == "result")
                     {
-                        if (ClaudeCodeProtocol.String(frame, "session_id", 100) != sessionId)
-                            throw ClaudeCodeProtocol.Failure("a foreign native session result");
-                        var subtype = ClaudeCodeProtocol.String(frame, "subtype", 100);
-                        if (!frame.TryGetProperty("is_error", out var failed) || failed.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
-                            throw ClaudeCodeProtocol.Failure("invalid native terminal status");
-                        if (!_checkpoint && (subtype != "success" || failed.GetBoolean()))
+                        if (!Succeeded(frame, sessionId) && !_checkpoint)
                         {
-                            // A failed turn still consumed and reports its billed usage. If
-                            // that usage is unreadable its billing stays unknown; the turn's
-                            // own failure is what this frame reports either way.
-                            HarnessTurnUsage? failedUsage = null;
-                            try
+                            ReportFailedUsage(frame, request);
+                            var failure = ApiFailure(frame) ?? new ClaudeCodeStreamException("Claude native turn failed.", Partial());
+                            // The session of a turn that a usage limit or an overload ended holds all that the turn finished.
+                            if (NativeRateLimitException.Find(failure) is not null && _pendingCalls.Count == 0
+                                && failure.PartialTurn is { Content: null, ReasoningContent: null })
                             {
-                                if (frame.TryGetProperty("usage", out var reported) && reported.ValueKind == JsonValueKind.Object)
-                                    failedUsage = ClaudeCodeProtocol.TurnUsage(reported);
+                                using var grace = new CancellationTokenSource(StopSettlement);
+                                if (await ExitedAsync(grace.Token))
+                                    failure = new(failure.Message, new(null, null, Kept(frame, sessionId)), failure.InnerException);
                             }
-                            catch (ProviderProtocolException) { }
-                            if (failedUsage is not null) request.UsageUpdatedCallback?.Invoke(failedUsage);
-                            throw ApiFailure(frame) ?? new ClaudeCodeStreamException("Claude native turn failed.", Partial());
+                            throw failure;
                         }
                         if (_pendingCalls.Count != 0 && !_checkpoint)
                             throw ClaudeCodeProtocol.Failure("a terminal result with unsettled tools");
@@ -429,9 +455,85 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
                 }
             }
             catch (OperationCanceledException error) when (token.IsCancellationRequested)
-            { throw new ClaudeCodeStreamCancellation("Claude native turn was cancelled.", Partial(), error, token); }
+            {
+                var kept = await KeepStoppedSessionAsync(request, sessionId);
+                throw new ClaudeCodeStreamCancellation("Claude native turn was cancelled.", Partial() with { Kept = kept }, error, token);
+            }
             catch (Exception error) when (error is not IHarnessProviderStreamFailure)
             { throw new ClaudeCodeStreamException("Claude native turn could not complete.", Partial(), error); }
+        }
+
+        private static bool Succeeded(JsonElement result, string sessionId)
+        {
+            if (ClaudeCodeProtocol.String(result, "session_id", 100) != sessionId)
+                throw ClaudeCodeProtocol.Failure("a foreign native session result");
+            var subtype = ClaudeCodeProtocol.String(result, "subtype", 100);
+            if (!result.TryGetProperty("is_error", out var failed) || failed.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                throw ClaudeCodeProtocol.Failure("invalid native terminal status");
+            return subtype == "success" && !failed.GetBoolean();
+        }
+
+        // A turn that ended early still consumed and reports its billed usage. If that usage is unreadable its billing
+        // stays unknown; how the turn ended is what the frame reports either way.
+        private static void ReportFailedUsage(JsonElement result, HarnessTurnRequest request)
+        {
+            HarnessTurnUsage? usage = null;
+            try
+            {
+                if (result.TryGetProperty("usage", out var reported) && reported.ValueKind == JsonValueKind.Object)
+                    usage = ClaudeCodeProtocol.TurnUsage(reported);
+            }
+            catch (ProviderProtocolException) { }
+            if (usage is not null) request.UsageUpdatedCallback?.Invoke(usage);
+        }
+
+        private NativeKeptTurn Kept(JsonElement result, string sessionId) =>
+            new(sessionId, ClaudeCodeProtocol.String(result, "uuid", 100), _answeredCalls);
+
+        // Reads on until Claude Code reports that the interrupted turn ended, then lets the process finish writing its session.
+        private async Task<NativeKeptTurn?> KeepStoppedSessionAsync(HarnessTurnRequest request, string sessionId)
+        {
+            // Nothing was sent: a resumed session is as it was.
+            if (!_inputStarted && _deadline.Stopped && request.ContinuationId is not null) return new(sessionId, null, 0);
+            OnCancelled();
+            if (_stopGrace is not { } grace) return null;
+            try
+            {
+                await _stopInterrupt;
+                // What still arrives is in the session, so it belongs to the partial reply; it is not streamed any more.
+                _request = request with { ContentDeltaCallback = null, ReasoningDeltaCallback = null, ToolCallStartedCallback = null, OutputCompletedCallback = null };
+                while (true)
+                {
+                    var frame = await NextAsync(grace.Token);
+                    if (ClaudeCodeProtocol.String(frame, "type", 100) != "result")
+                    {
+                        await HandleAsync(frame, grace.Token);
+                        continue;
+                    }
+                    var succeeded = Succeeded(frame, sessionId);
+                    ReportFailedUsage(frame, request);
+                    var interrupted = ClaudeCodeProtocol.OptionalString(frame, "terminal_reason", 100) is "aborted_streaming" or "aborted_tools";
+                    return (succeeded || interrupted) && await ExitedAsync(grace.Token) ? Kept(frame, sessionId) : null;
+                }
+            }
+            // The turn is stopped either way. What is lost is only the proof that its session can go on.
+            catch (Exception exception) when (exception is OperationCanceledException or IOException or ProviderProtocolException
+                or ProviderUnavailableException or JsonException or KeyNotFoundException or InvalidOperationException)
+            {
+                return null;
+            }
+        }
+
+        // The process writes its session before it exits.
+        private async Task<bool> ExitedAsync(CancellationToken token)
+        {
+            try
+            {
+                _process.StandardInput.Close();
+                await _process.WaitForExitAsync(token);
+                return true;
+            }
+            catch (Exception exception) when (exception is OperationCanceledException or IOException or InvalidOperationException) { return false; }
         }
 
         internal HarnessPartialTurn Partial()
@@ -459,6 +561,11 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
             var text = request.ContextCheckpointResume
                 ? ContextCheckpointResumeInput
                 : conversational[lastUser].Content!;
+            // A resumed session takes only what it does not have yet: messages that arrived without a turn of their own (a
+            // heartbeat's notice), then the new one.
+            var firstNew = request.ContinuationId is null ? 0 : Math.Max(0, lastUser);
+            while (firstNew > 0 && conversational[firstNew - 1].Kind == HarnessMessageKind.User) firstNew--;
+            var unseen = request.ContinuationId is null ? [] : conversational.Take(lastUser).Skip(firstNew).Where(message => !string.IsNullOrWhiteSpace(message.Content)).ToArray();
             var preceding = request.ContinuationId is null ? conversational.Where((_, index) => request.ContextCheckpointResume || index != lastUser).ToArray() : [];
             if (preceding.Length > 0)
             {
@@ -478,12 +585,13 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
             if (!TextBounds.IsPersistable(text) || Encoding.UTF8.GetByteCount(text) > HarnessProviderLimits.MaxProviderRequestBytes)
                 throw new ProviderUnavailableException("Claude native conversation input exceeded its transport bound.");
             var blocks = new List<object>();
-            foreach (var message in request.ContinuationId is null ? conversational : conversational.Skip(Math.Max(0, lastUser)))
+            foreach (var message in conversational.Skip(firstNew))
                 if (message.Image is { } image)
                 {
                     var mcp = JsonSerializer.SerializeToElement(ClaudeCodeProtocol.Image(image));
                     blocks.Add(new { type = "image", source = new { type = "base64", media_type = mcp.GetProperty("mimeType").GetString(), data = mcp.GetProperty("data").GetString() } });
                 }
+            blocks.AddRange(unseen.Select(message => new { type = "text", text = message.Content }));
             blocks.Add(new { type = "text", text });
             return blocks.ToArray();
         }
@@ -514,6 +622,12 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
                         throw new ProviderUnavailableException("Claude native context interrupt failed.");
                     return;
                 }
+                if (_stopGrace is not null && id == StopInterruptId)
+                {
+                    if (ClaudeCodeProtocol.String(response, "subtype", 100) != "success")
+                        throw new ProviderUnavailableException("Claude native interrupt failed.");
+                    return;
+                }
                 if (id != "harness-" + _controlSequence || _responses.ContainsKey(id)) throw ClaudeCodeProtocol.Failure("an unexpected control response");
                 if (ClaudeCodeProtocol.String(response, "subtype", 100) != "success")
                     throw new ProviderUnavailableException("Claude native control request failed.");
@@ -521,6 +635,7 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
             }
             else if (type == "control_request") await McpAsync(frame, token);
             else if (type == "assistant") await AssistantAsync(frame, token);
+            else if (type == "user") await RefusedAsync(frame, token);
             else if (type == "rate_limit_event")
             {
                 if (frame.TryGetProperty("rate_limit_info", out var limit) && limit.ValueKind == JsonValueKind.Object
@@ -651,25 +766,52 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
                 else if (kind == "tool_use")
                 {
                     var id = ClaudeCodeProtocol.String(block, "id", HarnessProviderLimits.MaxToolCallIdLength);
-                    var name = ToolName(ClaudeCodeProtocol.String(block, "name", 200));
-                    if (!_seenCalls.Add(id)) throw ClaudeCodeProtocol.Failure("duplicate native tool ID");
+                    var name = ToolName(block.GetProperty("name"));
                     var args = block.GetProperty("input").GetRawText();
                     var bytes = Encoding.UTF8.GetByteCount(args);
-                    _pendingCalls.Add(id, (bytes > HarnessProviderLimits.MaxToolArgumentsBytes
+                    if (!_pendingCalls.TryAdd(id, (bytes > HarnessProviderLimits.MaxToolArgumentsBytes
                         ? new(id, name, HarnessToolCall.OversizedArgumentsPlaceholder(bytes)) { OversizedArgumentBytes = bytes }
-                        : new(id, name, args), step));
+                        : new(id, name, args), step))) throw ClaudeCodeProtocol.Failure("two open calls with one native tool ID");
                     if (request.ToolCallStartedCallback is { } started) await started(new(id, name));
                 }
                 else if (kind != "redacted_thinking") throw ClaudeCodeProtocol.Failure("unsupported native assistant content");
             }
         }
 
-        private string ToolName(string name)
+        // The model can write any name. Claude Code itself refuses one that was not offered (RefusedAsync), so such a name is only recorded.
+        private static string ToolName(JsonElement value)
         {
-            if (!name.StartsWith(ClaudeCodeProtocol.ToolPrefix, StringComparison.Ordinal)) throw ClaudeCodeProtocol.Failure("an unadvertised native tool");
-            var canonical = name[ClaudeCodeProtocol.ToolPrefix.Length..];
-            if (!_tools.Any(tool => tool.Name == canonical)) throw ClaudeCodeProtocol.Failure("an unadvertised Harness tool");
-            return canonical;
+            if (!ConfigurationJson.TryReadString(value, out var name)) throw ClaudeCodeProtocol.Failure("invalid native tool name");
+            if (name.StartsWith(ClaudeCodeProtocol.ToolPrefix, StringComparison.Ordinal)) name = name[ClaudeCodeProtocol.ToolPrefix.Length..];
+            return ProviderResultContract.ValidText(name, HarnessProviderLimits.MaxToolNameLength) ? name : HarnessToolCall.Unnamed;
+        }
+
+        // Claude Code answered calls itself: a name it does not know, or arguments that are not JSON. The model reads its answer and
+        // goes on, so the call is recorded with that answer, like any other call that could not run.
+        private async Task RefusedAsync(JsonElement frame, CancellationToken token)
+        {
+            if (_request?.OrderedToolCallback is not { } record || !frame.TryGetProperty("message", out var message)
+                || !message.TryGetProperty("content", out var content) || content.ValueKind != JsonValueKind.Array) return;
+            foreach (var block in content.EnumerateArray())
+            {
+                if (block.ValueKind != JsonValueKind.Object || !block.TryGetProperty("tool_use_id", out var reference)
+                    || !ConfigurationJson.TryReadString(reference, out var id) || !block.TryGetProperty("content", out var answer)
+                    || !ConfigurationJson.TryReadString(answer, out var text) || !_pendingCalls.Remove(id, out var refused)) continue;
+                // A checkpoint or a Stop ends the turn; its open calls get their results from Core.
+                if (_checkpoint || _stopGrace is not null) continue;
+                var words = text.Replace("<tool_use_error>", "", StringComparison.Ordinal).Replace("</tool_use_error>", "", StringComparison.Ordinal).Trim();
+                _deadline.Pause();
+                try
+                {
+                    await record(new(refused.Call with
+                    {
+                        Refusal = words.Length == 0 ? "Claude Code refused this call." : TextBounds.Truncate(words, ExecTool.MaxErrorLength).TrimEnd()
+                    }, _ordered.ToArray(), refused.Step), token);
+                    _ordered.Clear();
+                }
+                finally { _deadline.Resume(); }
+                _answeredCalls++;
+            }
         }
 
         private async Task McpAsync(JsonElement frame, CancellationToken token)
@@ -698,6 +840,7 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
             else if (method.StartsWith("notifications/", StringComparison.Ordinal)) result = new { };
             else if (method == "tools/call")
             {
+                if (_stopGrace is not null) return; // The interrupt ends it unanswered.
                 if (_request is not { } run || _checkpoint) throw ClaudeCodeProtocol.Failure("tool execution outside an active turn");
                 var parameters = message.GetProperty("params");
                 var name = ClaudeCodeProtocol.String(parameters, "name", HarnessProviderLimits.MaxToolNameLength);
@@ -709,7 +852,9 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
                 if (call.OversizedArgumentBytes is null)
                 {
                     using var expected = JsonDocument.Parse(call.ArgumentsJson);
-                    if (!JsonElement.DeepEquals(expected.RootElement, args)) throw ClaudeCodeProtocol.Failure("changed native tool arguments");
+                    // Arguments that are no object arrive here as one. Core answers what the model wrote.
+                    if (expected.RootElement.ValueKind == JsonValueKind.Object && !JsonElement.DeepEquals(expected.RootElement, args))
+                        throw ClaudeCodeProtocol.Failure("changed native tool arguments");
                 }
                 var toolToken = _toolTokens.TryGetValue(id, out var owned) ? owned.Signal.Token : token;
                 HarnessToolResult output;
@@ -752,6 +897,7 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
                     response = new { mcp_response = rpc }
                 }
             }, token);
+            if (method == "tools/call") _answeredCalls++;
         }
 
         private async Task WriteAsync(object value, CancellationToken token)
@@ -802,8 +948,9 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
                             // result is tens of MiB). Harness never consumes those echoes, so they
                             // are validated without a document or a copy, not retained, and not
                             // charged to the stream bound, which covers only frames handed to the
-                            // turn (and so bounds what the channel holds).
-                            if (ClaudeCodeProtocol.IsUserEcho(line.GetBuffer().AsSpan(0, frameBytes)))
+                            // turn (and so bounds what the channel holds). Only its own refusal of a call is read.
+                            if (ClaudeCodeProtocol.IsUserEcho(line.GetBuffer().AsSpan(0, frameBytes))
+                                && !ClaudeCodeProtocol.IsRefusal(line.GetBuffer().AsSpan(0, frameBytes)))
                             {
                                 line.SetLength(0);
                                 offset = newline + 1;
@@ -814,8 +961,7 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
                             line.SetLength(0);
                             if (value.ValueKind != JsonValueKind.Object) throw ClaudeCodeProtocol.Failure("a nonobject native frame");
                             var type = ClaudeCodeProtocol.String(value, "type", 100);
-                            if (type == "user") { }
-                            else if (type == "control_cancel_request")
+                            if (type == "control_cancel_request")
                             {
                                 var id = ClaudeCodeProtocol.String(value, "request_id", 100);
                                 if (_toolTokens.TryGetValue(id, out var source)) Cancel(source.Signal);
@@ -957,6 +1103,7 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
             finally
             {
                 _killOnCancellation.Dispose();
+                _stopGrace?.Dispose();
                 if (settled)
                 {
                     // Process.Dispose leaves externally acquired redirected

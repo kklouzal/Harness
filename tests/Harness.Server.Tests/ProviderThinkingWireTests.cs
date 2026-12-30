@@ -290,7 +290,8 @@ public sealed class ProviderThinkingWireTests
         {
             Assert.EndsWith("/v1/tokenize", request.RequestUri!.AbsolutePath);
             using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
-            Assert.Equal("Reply briefly.", body.RootElement.GetProperty("messages")[0].GetProperty("content").GetString());
+            // Discovery's own two: the server's statement, and whether its template keeps earlier reasoning.
+            Assert.Equal(probes == 0 ? "Reply briefly." : "Go on.", body.RootElement.GetProperty("messages").EnumerateArray().Last().GetProperty("content").GetString());
             probes++;
             return Json("""
                 {"harness_tokenizer_version":1,"model":"model","context_length":8192,"count":3,
@@ -310,7 +311,7 @@ public sealed class ProviderThinkingWireTests
         await Assert.ThrowsAsync<ProviderUnavailableException>(() => adapter.CompleteNonStreamingAsync(provider,
             [HarnessMessage.User("Synthetic task")], 32, null, 4096, HarnessPromptCaching.NoReuse,
             options, TestContext.Current.CancellationToken));
-        Assert.Equal(1, probes);
+        Assert.Equal(2, probes);
     }
 
     [Fact]
