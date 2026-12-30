@@ -500,6 +500,8 @@ internal sealed class DeviceRules
             yield return (_model.Combine(_home, ".ssh"), "the SSH folder, whose keys and configuration control sign-ins");
             yield return (_model.Combine(_home, ".config", "autostart"), "the autostart folder, whose programs run at sign-in");
             yield return (_model.Combine(_home, ".config", "systemd", "user"), "the user's systemd folder, whose services run later");
+            yield return (_model.Combine(_home, ".config", "hypr"), "the Hyprland settings folder, whose programs run at sign-in");
+            yield return (_model.Combine(_home, ".config", "sway"), "the Sway settings folder, whose programs run at sign-in");
             yield return (_model.Combine(_home, ".local", "share", "harness-companion"), "the Harness companion's own folder");
             if (_model.IsMacOs)
                 yield return (_model.Combine(_home, "Library", "LaunchAgents"), "the LaunchAgents folder, whose programs run at sign-in");
