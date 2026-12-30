@@ -45,6 +45,7 @@ BeforeAll {
         if ($VMName -contains '*' -and $Pc.OtherVmOnSwitch) { [pscustomobject]@{ SwitchName = 'Harness'; IPAddresses = @() } }
     }
     function Start-VM { param([string[]]$Name) Add-Call 'Start-VM'; if ($Pc.Refuse -eq 'start') { throw 'Not enough memory.' }; $Pc.Vm.State = 'Running' }
+    function Resume-VM { param([string[]]$Name) Add-Call 'Resume-VM'; $Pc.Vm.State = 'Running' }
     function Stop-VM { param([string[]]$Name, [switch]$Force, [switch]$TurnOff) Add-Call "Stop-VM off=$TurnOff"; $Pc.Vm.State = 'Off' }
     function Remove-VM { param([string[]]$Name, [switch]$Force) Add-Call 'Remove-VM'; $Pc.Vm = $null }
     function Get-VMSwitch { [CmdletBinding()] param([string]$Name, [string[]]$SwitchType) $Pc.Switches | Where-Object { -not $Name -or $_.Name -eq $Name } }
@@ -70,7 +71,7 @@ BeforeAll {
     }
     function Get-Adapter([string]$Name, [int]$Index, [int]$Medium) { [pscustomobject]@{ Name = $Name; Status = 'Up'; ifIndex = $Index; InterfaceDescription = "NIC $Name"; NdisPhysicalMedium = $Medium } }
     function Get-Option([hashtable]$But = @{}) {
-        $option = @{ Name = ''; Admin = ''; MemoryGB = 0; DiskGB = 100; DiskFolder = ''; NetworkAdapter = '' }
+        $option = @{ Name = ''; Admin = ''; MemoryGB = 0; DiskGB = 100; DiskFolder = ''; NetworkAdapter = ''; Given = @($But.Keys) }
         foreach ($key in $But.Keys) { $option[$key] = $But[$key] }
         $option
     }
@@ -321,6 +322,12 @@ Describe 'the commands' {
             $Pc.Vm.MemoryStartup | Should -Be 12GB
             $Pc.Vm.ProcessorCount | Should -Be 3
         }
+        It 'says which choices come too late once the machine exists' {
+            Invoke-Test 'install' | Should -Be 0
+            $Said | Should -Not -Match 'no effect'
+            Invoke-Test 'install' @() @{ DiskGB = 200; NetworkAdapter = 'Wi-Fi'; Name = 'study' } | Should -Be 0
+            $Said | Should -Match 'warning: (-DiskGB, -NetworkAdapter|-NetworkAdapter, -DiskGB): no effect'
+        }
         It 'says so and can run again when the Linux installer fails' {
             $Pc.Refuse = 'install'
             Invoke-Test 'install' | Should -Be 1
@@ -391,11 +398,26 @@ Describe 'the commands' {
             $Pc.Calls | Should -BeNullOrEmpty
             Invoke-Test 'doctor' @('--fix') | Should -Be 0; $Pc.Vm.State | Should -Be 'Running'
         }
+        It 'says at once that the machine is off, for a command that needs it' {
+            $Pc.Vm.State = 'Off'
+            foreach ($command in 'upgrade', 'logs', 'backup', 'shell') {
+                $script:Said = ''
+                Invoke-Test $command | Should -Be 1
+                $Said | Should -Match 'not running \(it is off\)\. Start it with: harness start'
+            }
+            Should -Invoke Start-Sleep -Times 0 -Exactly
+            $Pc.Calls | Should -BeNullOrEmpty
+        }
         It 'waits after a start until Harness answers, and says so when it does not' {
             $Pc.Vm.State = 'Off'
             Invoke-Test 'start' | Should -Be 0; $Said | Should -Match 'Harness is running'; $Pc.Guest[-1] | Should -Match 'until curl .* /proc/uptime'
             $Pc.Refuse = 'answer'
             Invoke-Test 'start' | Should -Be 1; $Said | Should -Match 'harness doctor'
+        }
+        It 'resumes a machine that Hyper-V paused because its drive was full' {
+            $Pc.Vm.State = 'Paused'
+            Invoke-Test 'start' | Should -Be 0
+            $Pc.Calls | Should -Contain 'Resume-VM'; $Pc.Calls | Should -Not -Contain 'Start-VM'
         }
         It 'shuts the machine down rather than turning it off' { Invoke-Test 'stop' | Should -Be 0; $Pc.Calls | Should -Be 'Stop-VM off=False' }
 
