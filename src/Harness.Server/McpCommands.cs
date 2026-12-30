@@ -64,8 +64,9 @@ internal sealed class McpCommands(IServiceProvider services) : ICommandModule
             return CommandResult.Completed("mcp_servers", "No MCP servers are configured. An Administrator adds one in Settings → MCP servers.");
         var text = new StringBuilder("MCP servers in this conversation:\n");
         foreach (var server in view.Servers)
-            text.Append(server.Enabled ? "● " : "○ ").Append(server.Name).Append(" — ").Append(server.Enabled ? "on" : "off")
-                .Append(", ").Append(Label(server.Status)).Append(OwnerSignIn(surface, server) is null ? "" : " by this channel’s owner")
+            text.Append(server.Enabled && server.Status != McpStatus.Disabled ? "● " : "○ ").Append(server.Name).Append(" — ")
+                .Append(server.Status == McpStatus.Disabled ? Off(server) : $"{(server.Enabled ? "on" : "off")}, {Label(server.Status)}")
+                .Append(OwnerSignIn(surface, server) is null ? "" : " by this channel’s owner")
                 .Append($", {server.Tools.Count(tool => tool.Enabled)}/{server.Tools.Count} tools on")
                 .Append(server.Tools.Any(tool => tool.Pending) ? ", changes awaiting review in Settings" : "")
                 .Append(server.TokenEstimate > 0 ? $", {ApproximateTokens(server.TokenEstimate)}" : "").Append('\n');
@@ -78,7 +79,7 @@ internal sealed class McpCommands(IServiceProvider services) : ICommandModule
         if (server.Tools.Count == 0)
             // A consuming session lists nothing (ledger MM3), so a reconnect from here never would: only an Administrator's Test or Refresh does.
             return CommandResult.Completed("mcp_tools", $"MCP server '{server.Name}' has no approved tools yet. An Administrator lists them with Test or Refresh in Settings → MCP servers.");
-        var text = new StringBuilder($"Tools of {server.Name} ({(server.Enabled ? "server on" : "server off")}):\n");
+        var text = new StringBuilder($"Tools of {server.Name} (server {(server.Status == McpStatus.Disabled ? Off(server) : server.Enabled ? "on" : "off")}):\n");
         foreach (var tool in server.Tools.Take(MaximumListedTools))
             text.Append(tool.Enabled ? "● " : "○ ").Append(tool.Name).Append(tool.ReadOnly ? " (read-only)" : "")
                 .Append(tool.Pending ? " (changed, awaiting review)" : "")
@@ -171,11 +172,16 @@ internal sealed class McpCommands(IServiceProvider services) : ICommandModule
         return $"~{tenths / 10}{(tenths % 10 == 0 ? "" : $".{tenths % 10}")}k tokens";
     }
 
+    // Whatever the conversation chose, which is kept and counts again once the server is on.
+    private static string Off(McpSelectionStore.ServerView server) => server.Removed ? "removed by an Administrator"
+        : $"switched off by an Administrator for every account{(server.Enabled ? ", still chosen here" : "")}";
+
     // The API's status words (failed covers a retrying server), so /mcp and the panel agree.
     private static string Label(string status) => McpStatus.Wire(status) switch
     {
         null => "not checked",
         "sign_in_required" => "sign-in required",
+        "disabled" => "off",
         var wire => wire
     };
 

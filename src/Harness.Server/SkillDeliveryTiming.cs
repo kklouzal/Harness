@@ -12,6 +12,8 @@ internal sealed partial class SkillContextSession
     internal const int MaximumTriggeredSkills = 3;
 
     private IReadOnlyList<SkillCandidate> catalog = [];
+    private string? catalogVersion;
+    private DateTimeOffset catalogReadAt;
     private IReadOnlyList<StoredSkill> taskSelected = [];
     // Skills the task's words selected this run that wait for the calls to confirm them.
     private readonly HashSet<Guid> nominated = [];
@@ -66,26 +68,28 @@ internal sealed partial class SkillContextSession
     private enum TaskSelection { Nominate, Deliver, Skip }
 
     private TaskSelection Selection(StoredSkill skill) =>
-        catalog.FirstOrDefault(candidate => candidate.Skill.Id == skill.Id) is not { Signature: { } signature } candidate
+        catalog.FirstOrDefault(candidate => candidate.Id == skill.Id) is not { Signature: { } signature } candidate
             ? TaskSelection.Deliver
             : !signature.Empty ? TaskSelection.Nominate : candidate.Learned ? TaskSelection.Skip : TaskSelection.Deliver;
 
-    private void Trigger(IReadOnlyList<HarnessMessage> messages)
+    private async Task TriggerAsync(IReadOnlyList<HarnessMessage> messages, CancellationToken token)
     {
         var steps = RunSteps(messages, runSteps);
         // Only new calls can trigger: a boundary that adds none (a rebuild) changes nothing.
         if (steps.Count <= observedCalls) { observedCalls = steps.Count; return; }
-        observedCalls = steps.Count;
         foreach (var candidate in catalog)
         {
-            if (candidate.Signature is not { Empty: false } signature || triggered.Any(item => item.Skill.Id == candidate.Skill.Id)) continue;
-            var trigger = nominated.Contains(candidate.Skill.Id) ? SkillTrigger.Task : SkillTrigger.JustInTime;
+            if (candidate.Signature is not { Empty: false } signature || triggered.Any(item => item.Skill.Id == candidate.Id)) continue;
+            var trigger = nominated.Contains(candidate.Id) ? SkillTrigger.Task : SkillTrigger.JustInTime;
             if (triggered.Count(item => item.Trigger == trigger) >= MaximumTriggeredSkills) continue;
             var recent = SkillProcedure.Recent(signature, steps);
-            if (trigger == SkillTrigger.Task ? recent >= SkillProcedure.NominatedFloor
+            if ((trigger == SkillTrigger.Task ? recent >= SkillProcedure.NominatedFloor
                 : recent >= SkillProcedure.DeliveryFloor || SkillProcedure.PrefixStarted(signature, steps))
-                triggered.Add((candidate.Skill, trigger, steps.Count));
+                && await store.GetRevisionAsync(claim.OwnerUserId, agentId, candidate.Id, candidate.Revision, token) is { } skill)
+                triggered.Add((skill, trigger, steps.Count));
         }
+        // Last: a read that failed leaves these calls for the next boundary.
+        observedCalls = steps.Count;
     }
 
     private void Nominate(IReadOnlyList<StoredSkill> selection)

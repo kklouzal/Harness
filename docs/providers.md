@@ -498,9 +498,15 @@ The log says when a limit starts. An allowance is not stored: after a restart th
 again. Token counts and model lists sent before a turn are not held back, but a refusal of one
 counts.
 
+Background work (memory, skills, feedback) sends nothing while the server asks for a wait, and
+otherwise lets the runs go first ([Background admission](#background-admission)). A background
+request that is itself refused opens no outage and holds nobody else back, because the server may
+go on serving people: only background work then waits, for the `Retry-After`, or else 1 minute,
+doubled up to 15 for each further refusal.
+
 ### Background admission
 
-Autonomous background work checks its TensorFold provider's load just before it dispatches:
+Autonomous background work checks its provider's load just before it dispatches:
 skill learning (each stage job), memory curation
 (each claimed batch), memory maintenance (each Dreaming or consolidation quantum,
 including a consolidation's embedding refresh), and feedback curation (each model request of a
@@ -511,15 +517,17 @@ run, and manual compaction.
 TensorFold counts as busy when its statistics report any request in flight, running or waiting,
 or a request held for memory (so a server with every lane running is busy too). Its schema does
 not separate foreground from background requests, so every request counts, including Harness's
-own background work and other clients'. Any other provider type, a server without statistics,
-an unusable reading, or a reading without load fields admits the work, exactly as before.
+own background work and other clients'. A provider of any type counts as busy while its runs take
+turns within a [rate limit](#rate-limits), or have as many requests in progress as its Requests at
+once states. A server without statistics, an unusable reading, or a reading without load fields
+admits the work.
 
 A busy reading defers the job without consuming an attempt or recording an error: skill
 learning and memory curation return the job or batch to pending for 30 seconds, and a maintenance
-run is released for 30 seconds. Deferral is bounded per TensorFold server root and workload:
+run is released for 30 seconds. Deferral is bounded per server and workload:
 once a workload has been deferred continuously for 10 minutes, one job is admitted anyway and
 the window restarts, so each workload still dispatches at least one job per 10 minutes under
-sustained load. That job carries `priority: "background"`, so TensorFold still serves
+sustained load. On TensorFold that job carries `priority: "background"`, so it still serves
 foreground requests first. A gap of more than 2 minutes without a deferral ends the window.
 The log records when deferral of a workload starts, when it resumes (with the time deferred),
 and each bounded admission (a warning), not every recheck. The 10-minute bound is a policy

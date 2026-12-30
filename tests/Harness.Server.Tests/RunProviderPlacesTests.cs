@@ -345,6 +345,86 @@ public sealed class RunProviderPlacesTests
             (await Assert.ThrowsAsync<ProviderHeldException>(() => other.EnterAsync(Token).AsTask())).Failure!.RetryAfter);
     }
 
+    // The fault: a memory or skill job that was refused for the rate opened an outage, so every conversation on a server that
+    // served them stopped for half a minute, over and over.
+    [Fact]
+    public async Task ABackgroundRequestRefusedForTheRateHoldsBackOnlyBackgroundWork()
+    {
+        var clock = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
+        await using var outages = new ProviderOutageTracker(new ProviderOutageTests.ScriptedProbe(), new ProviderOutageTests.RecordingOutageStore(),
+            NullLogger<ProviderOutageTracker>.Instance, clock);
+        var (places, _) = new Servers().Places(clock, outages);
+        var gate = Gate(clock, outages, places);
+        var provider = Provider(ProviderTypes.Vllm, VllmUrl);
+        var person = places.Take(provider, subagent: false);
+        Assert.True(await AdmitAsync());
+        Assert.True(await RefusedAsync(null));
+        Assert.False(outages.IsDown(provider.Id));
+        await AcceptAsync(await EnterAsync(person));
+        // A minute, then two for a refusal soon after, side by side counted once; else for as long as the server says.
+        await HeldForAsync(RunProviderPlaces.NativeLimitDelay);
+        Assert.True(await RefusedAsync(null));
+        Assert.True(await RefusedAsync(null));
+        await HeldForAsync(2 * RunProviderPlaces.NativeLimitDelay);
+        Assert.True(await RefusedAsync(TimeSpan.FromMinutes(20)));
+        await AcceptAsync(await EnterAsync(person));
+        await HeldForAsync(TimeSpan.FromMinutes(20));
+        // Long after the last one it starts over.
+        clock.Advance(ProviderOutageSchedule.RecoveryGrace + TimeSpan.FromSeconds(1));
+        Assert.True(await RefusedAsync(null));
+        await HeldForAsync(RunProviderPlaces.NativeLimitDelay);
+        // What a person's request learned holds for background work too, and a server that fails is still down for all.
+        await RefuseAsync(await EnterAsync(person), TimeSpan.FromSeconds(50));
+        await HeldForAsync(TimeSpan.FromSeconds(50), admitted: false);
+        Assert.True(await gate.DeferForOutageAsync(provider, Guid.NewGuid(), new ProviderTransientCompletionException(503), Token));
+        Assert.True(outages.IsDown(provider.Id));
+
+        Task<bool> AdmitAsync() => gate.TryAdmitAsync(provider, BackgroundProviderWorkload.MemoryCuration, Token);
+        Task<bool> RefusedAsync(TimeSpan? retryAfter) => gate.DeferForOutageAsync(provider, Guid.NewGuid(),
+            new ProviderHttpStatusException("Too many requests.", 429, retryAfter), Token);
+        async Task HeldForAsync(TimeSpan wait, bool admitted = true)
+        {
+            Assert.False(await AdmitAsync());
+            clock.Advance(wait - TimeSpan.FromSeconds(1));
+            Assert.False(await AdmitAsync());
+            clock.Advance(TimeSpan.FromSeconds(1));
+            Assert.Equal(admitted, await AdmitAsync()); // After a person's refusal the runs take turns first.
+        }
+    }
+
+    // As with TensorFold's own load: background work waits, and one job goes after ten minutes.
+    [Fact]
+    public async Task BackgroundWorkLeavesAFullOrRateLimitedServerToItsRuns()
+    {
+        var clock = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
+        var (places, _) = new Servers().Places(clock);
+        var gate = Gate(clock, null, places);
+        var provider = Provider(ProviderTypes.Vllm, VllmUrl);
+        var runs = Take(places, provider, 2);
+        places.RoomFor(provider, Token, stated: 2);
+        var (first, second) = (await EnterAsync(runs[0]), await EnterAsync(runs[1]));
+        Assert.False(await AdmitAsync());
+        first.Dispose();
+        Assert.True(await AdmitAsync());
+        await RefuseAsync(second, ProviderTransientRetry.BaseDelay);
+        clock.Advance(ProviderTransientRetry.BaseDelay);
+        second = await EnterAsync(runs[1]);
+        var waited = TimeSpan.Zero;
+        for (; !await AdmitAsync(); waited += BackgroundProviderLoadGate.RecheckDelay) clock.Advance(BackgroundProviderLoadGate.RecheckDelay);
+        Assert.Equal(BackgroundProviderLoadGate.MaximumDeferral, waited);
+        Assert.False(await AdmitAsync());
+        second.Dispose();
+        foreach (var run in runs) run.Dispose();
+        clock.Advance(RunProviderPlaces.LimitLifetime + TimeSpan.FromSeconds(1));
+        Assert.True(await AdmitAsync());
+
+        Task<bool> AdmitAsync() => gate.TryAdmitAsync(provider, BackgroundProviderWorkload.SkillLearning, Token);
+    }
+
+    private static BackgroundProviderLoadGate Gate(TimeProvider clock, ProviderOutageTracker? outages, RunProviderPlaces places) =>
+        new(new TensorFoldServerStatsReader(new Servers().Http, NullLogger<TensorFoldServerStatsReader>.Instance, clock),
+            NullLogger<BackgroundProviderLoadGate>.Instance, clock, outages, places);
+
     // A native turn is one request to Harness and is not repeated, so it is never held back; its account's subagents are.
     [Fact]
     public async Task ANativeAccountsLimitStopsNewSubagentsUntilItResets()

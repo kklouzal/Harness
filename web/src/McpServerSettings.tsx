@@ -30,9 +30,11 @@ import {
   mcpServerDraft,
   mcpServerDraftChanged,
   mcpServerErrorField,
+  mcpServerFormUnaffected,
   mcpServerRequestBody,
   mcpStatusLabel,
   mcpStatusTone,
+  mcpSwitchedNotice,
   mcpTransportLabels,
   mcpTransports,
   MCP_MAX_CALL_TIMEOUT_SECONDS,
@@ -282,6 +284,15 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
     return result
   }
 
+  /** The server's one switch for every account. It is saved at once and leaves a changed form as it is. */
+  async function switchServer(server: McpServer, enabled: boolean) {
+    const result = await mutate(`switch:${server.id}`, async signal => readMcpServer(await request<unknown>(mcpPaths.server(server.id),
+      { ...jsonRequest({ expectedRevision: server.revision, enabled, credential: { action: 'keep' } }, 'PUT'), signal })), mcpSwitchedNotice,
+    failure => `${server.name}: ${failureText(failure, 'the switch was not saved.')} Reloading current servers.`)
+    if (result) adoptServer(result)
+    else void loadServers()
+  }
+
   async function deleteServer(server: McpServer) {
     const done = await mutate('delete', async signal => { await request<unknown>(mcpPaths.deleteServer(server), { method: 'DELETE', signal }); return true },
       () => `${server.name} deleted.`, failure => `${failureText(failure, 'The server could not be deleted.')} Reloading current servers.`)
@@ -407,13 +418,16 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
       {servers?.map(server => <article className={`provider-rail-card ${selectedId === server.id ? 'selected' : ''}`} key={server.id}>
         <button aria-current={selectedId === server.id ? 'true' : undefined} className="provider-card-select" disabled={changingRegistry} onClick={() => choose({ kind: 'server', id: server.id })} type="button">
           <span><strong>{server.name}</strong><small>{host(server.url)}</small></span>
-          <span className={`status-chip ${mcpStatusTone(server.status)}`}>{mcpStatusLabel(server.status)}</span>
+          {server.enabled && <span className={`status-chip ${mcpStatusTone(server.status)}`}>{mcpStatusLabel(server.status)}</span>}
         </button>
-        <div className="provider-badges">
-          <span>{mcpTransportLabels[server.transport]}</span>
-          {server.defaultEnabled && <span>On by default</span>}
-          {server.credentialMode === 'per_account' && <span>Per account</span>}
-          {server.allowPrivateNetwork && <span>Private network</span>}
+        <div className="mcp-rail-foot">
+          <div className="provider-badges">
+            <span>{mcpTransportLabels[server.transport]}</span>
+            {server.defaultEnabled && <span>On by default</span>}
+            {server.credentialMode === 'per_account' && <span>Per account</span>}
+            {server.allowPrivateNetwork && <span>Private network</span>}
+          </div>
+          <McpServerSwitch disabled={busy !== null} label={`Use ${server.name}`} onChange={enabled => void switchServer(server, enabled)} server={server} />
         </div>
       </article>)}
     </div>
@@ -429,7 +443,7 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
       onSave={saveServer} saved={null} />}
     {/* The editor, filter and tool list share one lifetime per server. */}
     {selected && <Fragment key={selected.id}>
-      <McpServerStatus busy={busy} onConnect={kind => void connect(selected, kind)} server={selected} />
+      <McpServerStatus busy={busy} onConnect={kind => void connect(selected, kind)} onSwitch={enabled => void switchServer(selected, enabled)} server={selected} />
       {selected.accountCredentials && <McpPerAccountSection accounts={selected.accountCredentials} server={selected} />}
       {selected.oauth && selected.credentialMode === 'shared' && <McpOAuthSection busy={busy} flow={flow} lead={leadToSignIn === selected.id} oauth={selected.oauth}
         onLed={() => setLeadToSignIn(null)} onPaste={() => setPasting(selected.id)}
@@ -481,8 +495,19 @@ function McpIntroduction({ servers, loading, onAdd, onReload }: {
   </section>
 }
 
-function McpServerStatus({ server, busy, onConnect }: {
-  server: McpServer; busy: string | null; onConnect: (kind: 'test' | 'refresh') => void
+/** Whether anyone's agents use the server at all. */
+function McpServerSwitch({ server, label, disabled, describedBy, onChange }: {
+  server: McpServer; label: string; disabled: boolean; describedBy?: string; onChange: (enabled: boolean) => void
+}) {
+  return <label className="checkbox-label mcp-server-switch">
+    <input aria-describedby={describedBy} aria-label={label} checked={server.enabled} disabled={disabled} role="switch" type="checkbox"
+      onChange={event => onChange(event.target.checked)} />
+    <span aria-hidden="true">{server.enabled ? 'On' : 'Off'}</span>
+  </label>
+}
+
+function McpServerStatus({ server, busy, onConnect, onSwitch }: {
+  server: McpServer; busy: string | null; onConnect: (kind: 'test' | 'refresh') => void; onSwitch: (enabled: boolean) => void
 }) {
   return <section aria-labelledby="mcp-status-title" className={workspaceClasses.surface} aria-busy={busy === 'test' || busy === 'refresh'}>
     <WorkspaceSurfaceHeader title="Connection" titleId="mcp-status-title"
@@ -497,6 +522,13 @@ function McpServerStatus({ server, busy, onConnect }: {
         <button type="button" disabled={busy !== null} onClick={() => onConnect('test')}>{busy === 'test' ? 'Testing…' : 'Test connection'}</button>
         <button type="button" disabled={busy !== null} onClick={() => onConnect('refresh')}>{busy === 'refresh' ? 'Refreshing…' : 'Refresh tools'}</button>
       </>} />
+    <div className="mcp-server-power" data-off={!server.enabled || undefined}>
+      <McpServerSwitch describedBy="mcp-server-power-help" disabled={busy !== null} label="Use this server" onChange={onSwitch} server={server} />
+      <p id="mcp-server-power-help">{server.enabled
+        ? 'Every account can use this server. Switched off, its tools and instructions leave every conversation and Harness no longer connects to it.'
+        : 'Off for every account: no agent gets its tools or instructions, and Harness does not connect to it. A test or refresh here connects once and closes again.'}
+        {' '}Its settings and what each conversation chose are kept. After a switch, each conversation that uses the server reads its context once more.</p>
+    </div>
     {(busy === 'test' || busy === 'refresh') && <p className="muted" role="status">{busy === 'test' ? 'Connecting and listing tools…' : 'Listing tools…'}</p>}
     {server.status === 'failed' && <p className="error">{server.lastError ?? 'The last connection attempt failed.'}</p>}
     {server.accountCredentials && <p className="muted mcp-own-credential-note">This server uses per-account credentials, so a test or refresh connects once with
@@ -507,11 +539,7 @@ function McpServerStatus({ server, busy, onConnect }: {
           : server.oauth?.unavailableReason ? 'See Sign-in below for the setup needed to connect.'
             : server.authKind === 'oauth' ? 'Connect this server in the Sign-in section below.' : 'Check the saved credential below.'}
       {(!server.oauth || server.accountCredentials) && server.lastError && <> {server.lastError}</>}</p>}
-    {server.status === 'disabled' && <>
-      <p className="storage-warning" role="note">Disabled for every account: no conversation can use this server. Turn on “Enabled for every account” in the
-        server settings below to allow it. You can still test the connection here.</p>
-      {server.lastError && <p className="error">The last connection attempt failed: {server.lastError}</p>}
-    </>}
+    {server.status === 'disabled' && server.lastError && <p className="error">The last connection attempt failed: {server.lastError}</p>}
     {server.status === null && <p className="muted">Not contacted yet. Test the connection to list its tools.</p>}
     <dl className="provider-detail-grid mcp-facts">
       <div><dt>Last checked</dt><dd>{server.lastCheckedAt ? when(server.lastCheckedAt) : 'Never'}</dd></div>
@@ -577,6 +605,7 @@ function McpOAuthSection({ server, oauth, flow, busy, lead, onLed, onSignIn, onS
   const pending = oauth.pendingFlow
   const chip = pending ? <span className="status-chip checking">Waiting for sign-in</span>
     : oauth.signedIn && server.status !== 'sign_in_required' ? <span className="status-chip reachable">Signed in</span>
+      : !server.enabled ? <span className="status-chip">Not signed in</span>
       : <span className="status-chip checking">Sign-in required</span>
   return <section aria-labelledby="mcp-oauth-title" className={`${workspaceClasses.surface} mcp-oauth`} aria-busy={busy === 'sign-in' || busy === 'sign-out'}>
     <WorkspaceSurfaceHeader title="Sign-in" titleId="mcp-oauth-title" meta={chip}
@@ -820,10 +849,10 @@ function McpServerForm({ saved, busy, onSave, onCancel, onReload }: {
   // with it (settingsDirty.ts). A new server's form counts once something was typed.
   const [blank] = useState(emptyMcpServerDraft)
   useReportUnsavedChanges('mcp-server', base === null ? JSON.stringify(draft) !== JSON.stringify(blank) : dirty)
-  // A newer saved server replaces an unchanged form; a changed form keeps its draft and reports the newer revision.
+  // A newer saved server replaces an unchanged form; a changed form keeps its draft and, when what it edits changed, reports the newer revision.
   if (saved !== null && saved !== base && !dirty) {
     setBase(saved); setDraft(mcpServerDraft(saved))
-  }
+  } else if (saved !== null && base !== null && saved.revision !== base.revision && mcpServerFormUnaffected(base, saved)) setBase(saved)
   const stale = saved !== null && base !== null && saved.revision !== base.revision
   const set = (change: Partial<McpServerDraft>) => {
     const next = { ...draft, ...change }
@@ -983,8 +1012,6 @@ function McpServerForm({ saved, busy, onSave, onCancel, onReload }: {
         <Check checked={draft.trustAnnotations} id={`${id}-trust`} label="Trust this server’s annotations" onChange={trustAnnotations => set({ trustAnnotations })}
           help={<>Pre-fills “Read-only” from the server’s own <code>readOnlyHint</code> for tools it lists. Annotations are claims by the server, not
             guarantees; leave this off unless you trust it.</>} />
-        <Check checked={draft.enabled} id={`${id}-enabled`} label="Enabled for every account" onChange={enabled => set({ enabled })}
-          help="Off stops every account’s use of this server at once. Conversations keep their selection and show the server as disabled." />
         <Check checked={draft.defaultEnabled} id={`${id}-default`} label="Server on by default in new conversations" onChange={defaultEnabled => set({ defaultEnabled })}
           help="New conversations start with this server on and its “On by default” tools checked. Existing conversations keep their own selection." />
         <Check checked={draft.offerPrompts} id={`${id}-offer-prompts`} label="Offer prompts as commands" onChange={offerPrompts => set({ offerPrompts })}

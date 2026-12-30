@@ -23,7 +23,7 @@ const noun = (server: McpAccountServer) => server.authKind === 'oauth' ? 'sign-i
 
 /** The state chip: this account's own connection once it has a credential, otherwise what is missing. */
 export function mcpAccountState(server: McpAccountServer): { label: string; tone: string } {
-  if (!server.enabled) return { label: 'Disabled', tone: 'unavailable' }
+  if (!server.enabled) return { label: 'Off', tone: '' }
   if (!server.credential.configured) return { label: server.authKind === 'oauth' ? 'Needs your sign-in' : 'Needs your credential', tone: 'checking' }
   if (server.status === null) return { label: server.authKind === 'oauth' ? 'Signed in' : 'Credential saved', tone: 'reachable' }
   return { label: mcpStatusLabel(server.status), tone: mcpStatusTone(server.status) }
@@ -217,7 +217,7 @@ function McpAccountServerRow({ server, request, onChanged, onReload }: {
       <strong id={`${id}-name`}>{server.name}</strong>
       <span className={`status-chip ${state.tone}`}>{state.label}</span>
     </div>
-    {!server.enabled && <p className="muted">An Administrator disabled this server for every account. What you entered is kept.</p>}
+    {!server.enabled && <p className="muted">An Administrator switched this server off for every account. What you entered is kept.</p>}
     {server.enabled && !configured && !pending && <p className="mcp-account-note">{server.authKind === 'oauth'
       ? 'Sign in with your own account at this service. Until then its tools are not offered to your agents.'
       : `Enter your own ${noun(server)} for this service. Until then its tools are not offered to your agents.`}</p>}

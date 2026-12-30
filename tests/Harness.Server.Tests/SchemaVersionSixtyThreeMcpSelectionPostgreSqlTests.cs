@@ -38,8 +38,8 @@ public sealed class SchemaVersionSixtyThreeMcpSelectionPostgreSqlTests
             Assert.Equal(DatabaseInitializer.SchemaVersion, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
             Assert.Equal(freshCatalog, await CatalogAsync(cs));
             Assert.Equal(before, await ScalarAsync<string>(cs, selection));
-            // An older selection counts as settled long ago: its next save is the first revision.
-            Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT harness_mcp_selection_revision(@conversation)", ("conversation", conversation.Id)));
+            // An older selection counts as settled long ago: its next save is the first revision. Its server's own is 1.
+            Assert.Equal(1L, await ScalarAsync<long>(cs, "SELECT harness_mcp_selection_revision(@conversation)", ("conversation", conversation.Id)));
         }
         await ExecuteAsync(cs, SchemaSixtyTwoRestore.Sql);
         Assert.Equal(before, await ScalarAsync<string>(cs, selection));

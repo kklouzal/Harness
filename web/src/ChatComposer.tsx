@@ -11,7 +11,7 @@ import { focusIfDropped } from './focusRestore.ts'
 import { AttachmentInlineMedia, ConfirmButton, Dialog, attachmentKindLabel } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
 import { Icon } from './icons.tsx'
-import type { McpConversationSelection } from './mcp.ts'
+import { mcpServerInUse, type McpConversationSelection } from './mcp.ts'
 import { useMcpArgumentMenu } from './McpCompletion.tsx'
 import { useSlashCommandMenu } from './SlashCommandMenu.tsx'
 import type { CommandCatalog } from './slashCommands.ts'
@@ -182,7 +182,7 @@ export const ChatComposer = memo(function ChatComposer({
   const attachmentInput = useRef<HTMLInputElement>(null)
   const [fileLimitsFor, setFileLimitsFor] = useState<string | null>(null)
   const [resourcePickerFor, setResourcePickerFor] = useState<string | null>(null)
-  const resourceServers = mcpSelection?.servers.filter((server) => server.enabled && server.capabilities?.resources === true) ?? []
+  const resourceServers = mcpSelection?.servers.filter((server) => mcpServerInUse(server) && server.capabilities?.resources === true) ?? []
   const waitingForContext = !executionScopes && !editedTurn && !editedQueuedTurn
   const lengthNote = composerLengthNote(messageContent.length)
   const attachDisabled = Boolean(editedQueuedTurn) || Boolean(editedTurn) || uploadingAttachments || stagedAttachments.length >= MAX_UPLOAD_FILES

@@ -227,8 +227,13 @@ internal sealed partial class SkillContextSession
             if (refresh && active)
             {
                 var selection = await store.LookupAsync(claim.OwnerUserId, agentId, query, selectionDeadline.Token);
-                // The signatures the boundary triggers match, read with the same freshness as the task's selection.
-                catalog = await store.SelectionCatalogAsync(claim.OwnerUserId, agentId, selectionDeadline.Token);
+                // The signatures the boundary triggers match: read again when the library changed, and each minute for newly derived
+                // ones, not for each step's own query.
+                if (catalogVersion != boundary.CatalogVersion || clock.GetUtcNow() - catalogReadAt >= TimeSpan.FromMinutes(1))
+                {
+                    catalog = await store.SelectionCatalogAsync(claim.OwnerUserId, agentId, selectionDeadline.Token);
+                    (catalogVersion, catalogReadAt) = (boundary.CatalogVersion, clock.GetUtcNow());
+                }
                 Nominate(selection);
                 lastQuery = query; lastCatalogVersion = boundary.CatalogVersion; lastMode = boundary.Mode;
                 lastTaskHash = boundary.TaskHash; lastSelectionAt = clock.GetUtcNow();
@@ -237,7 +242,7 @@ internal sealed partial class SkillContextSession
             {
                 taskSelected = []; nominated.Clear(); triggered.Clear(); lastQuery = null; lastMode = boundary.Mode;
             }
-            if (active && atBoundary) Trigger(messages);
+            if (active && atBoundary) await TriggerAsync(messages, selectionDeadline.Token);
             selected = SelectedWithTriggers();
             // Attached first: they take the window's room and slots before automatic choices.
             var wanted = attached.Concat(selected.Where(skill => !attachedIds.Contains(skill.Id))).ToArray();

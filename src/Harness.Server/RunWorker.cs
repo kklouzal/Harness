@@ -1290,6 +1290,20 @@ internal sealed class RunWorker(
                 throw await PauseRunAsync(pauses!, connectionString, claim, provider, outage, ResumeState(pendingPartial), logger, cancellationToken);
             }
         }
+        int? preparedMaxCompletionTokens = null;
+        // What the user switched among the MCP tools and the agent was not told yet.
+        var mcpNotice = new McpToolNotice();
+        // The selection whose new tools had no room, and the compaction then in place: they are tried again with another one.
+        (long Revision, Guid? Compaction)? mcpWithoutRoom = null;
+        // Saved after the run was claimed: taken in before its status is written, which names it. A later change is a note on
+        // a tool result, and this run may have none.
+        if (mcpSelection is not null && !context.StatusRecorded
+            && await mcpSelection.NewRevisionAsync(cancellationToken) is { } savedBeforeStart)
+        {
+            await ApplyMcpChangeAsync(mcpSelection, savedBeforeStart);
+            if (mcpWithoutRoom is null) mcpNotice.Delivered();
+            context = context with { McpChange = await mcpSelection.SinceLastRunAsync(cancellationToken) };
+        }
         var preparedPrompt = await OrPauseAsync(PreparePromptAsync(
             provider,
             messages,
@@ -1303,7 +1317,7 @@ internal sealed class RunWorker(
             contextTools.RecordMeasurement, replayPolicy: replayPolicy, prepareReasoning: PrepareReasoningAsync,
             statusSink: context.StatusSink(connectionString, claim), bounds: bounds));
         messages = preparedPrompt.Messages;
-        int? preparedMaxCompletionTokens = preparedPrompt.MaxCompletionTokens;
+        preparedMaxCompletionTokens = preparedPrompt.MaxCompletionTokens;
         // The last boundary offered new skill guidance, which the next request's admission may still drop.
         var newGuidance = false;
         var lastAutomaticAttemptSequence = -1;
@@ -1360,10 +1374,6 @@ internal sealed class RunWorker(
         var leadReminder = context.Lead ? new CodingLeadReminder(connectionString, claim, toolSequence) : null;
         // The latest tool result of a completed group whose next request has not been sent: the one that can still get a note.
         Guid? noteReceipt = null;
-        // What the user switched among the MCP tools and the agent was not told yet.
-        var mcpNotice = new McpToolNotice();
-        // The selection whose new tools had no room, and the compaction then in place: they are tried again with another one.
-        (long Revision, Guid? Compaction)? mcpWithoutRoom = null;
 
         // The user changed the MCP selection during this run (docs/mcp.md#changes-during-a-run). Only a tool that was switched on
         // changes the prompt, once, with the server instructions; the step's own admission then counts and compacts as ever.
@@ -2260,9 +2270,18 @@ internal sealed class RunWorker(
         }
         var contextInjections = new ContextInjectionRecorder(connectionString, claim.OwnerUserId, claim.ConversationId, claim.Id, logger);
         using var mediaLeases = new MediaMemoryLeases();
+        // Such an agent gets no runtime status, so what was switched among its MCP tools since its last turn goes with its input.
+        // Its tool list changed with it, so its thread starts anew either way: this changes nothing that was sent.
+        List<HarnessMessage> WithMcpChange(List<HarnessMessage> input)
+        {
+            if (context.McpChange is { } change && input.FindIndex(message => message.Kind == HarnessMessageKind.User
+                    && message.SourceMessageId == context.StatusAnchor) is >= 0 and var at)
+                input[at] = input[at].WithContent(McpToolNotice.InputBlock(change) + "\n\n" + input[at].Content);
+            return input;
+        }
         var messages = supportsNativeContinuation
-            ? SelectNativeTurnMessages(context.Messages,
-                RuntimeStatusFrames.ProjectInstructionsOnly(context.CurrentRunMessages, context.Frames), continuationId)
+            ? WithMcpChange(SelectNativeTurnMessages(context.Messages,
+                RuntimeStatusFrames.ProjectInstructionsOnly(context.CurrentRunMessages, context.Frames), continuationId))
             : context.Messages.ToList();
         if (skillStore is not null)
             skillSession = await SkillContextSession.CreateAsync(connectionString, skillStore, claim, provider,
@@ -2277,7 +2296,7 @@ internal sealed class RunWorker(
         // skills of that window.
         async Task PrepareFreshInputAsync()
         {
-            messages = context.Messages.ToList();
+            messages = WithMcpChange(context.Messages.ToList());
             if (skillStore is not null)
             {
                 skillSession = await SkillContextSession.CreateAsync(connectionString, skillStore, claim, provider,

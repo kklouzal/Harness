@@ -51,11 +51,12 @@ public sealed partial class SubagentStoreTests
                 Assert.Equal("subagent-ref__echo", JsonDocument.Parse(snapshot).RootElement[0].GetProperty("harness_name").GetString());
                 // The parent's selection can change while it and its child have work: the child's next call of the tool is refused.
                 Assert.True((await store.GetCallTargetAsync(owner, child.Conversation, id, "echo", f.Token))!.ServerOn);
+                var revision = (long)(await f.Scalar("SELECT harness_mcp_selection_revision(@child)", ("child", child.Conversation)))!;
                 Assert.NotNull(await selections.UpdateAsync(owner, f.Parent.ConversationId, [new(id, false, null)],
                     (_, _) => (McpStatus.Unknown, null), f.Token));
                 var target = (await store.GetCallTargetAsync(owner, child.Conversation, id, "echo", f.Token))!;
                 Assert.Equal((false, true), (target.ServerOn, target.ToolOn));
-                Assert.Equal(1L, await f.Scalar("SELECT harness_mcp_selection_revision(@child)", ("child", child.Conversation)));
+                Assert.Equal(revision + 1, await f.Scalar("SELECT harness_mcp_selection_revision(@child)", ("child", child.Conversation)));
             }
             finally
             {
