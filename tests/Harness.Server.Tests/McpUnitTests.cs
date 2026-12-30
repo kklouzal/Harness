@@ -614,6 +614,31 @@ public sealed class McpUnitTests
         }
     }
 
+    // What the running agent is told (docs/mcp.md#changes-during-a-run): the net of all changes since it was last told, within a note.
+    [Fact]
+    public void TheNoticeOfASelectionChangeIsTheNetOfItAndFitsANote()
+    {
+        var notice = new McpToolNotice();
+        Assert.Null(notice.Note);
+        notice.Switched(["ref__b"], ["ref__a"]);
+        notice.Switched(["ref__a"], ["ref__b"]);
+        Assert.Null(notice.Note);
+        notice.NoRoomFor(["ref__big"]);
+        notice.Switched([], ["ref__a"]);
+        Assert.Equal("The user changed this conversation's MCP tools. Switched off: ref__a; calls are refused. "
+            + "Switched on, but the context has no room for them now: ref__big; they come after the next context summary or with the next turn.", notice.Note);
+        notice.Switched(["ref__big"], []);
+        Assert.Equal("MCP tools the user changed since your last turn: Now available: ref__big. Switched off: ref__a; calls are refused.", notice.StatusLine);
+        notice.Delivered();
+        Assert.Null(notice.StatusLine);
+
+        string[] Longest(char kind) => [.. Enumerable.Range(0, McpSelectionStore.MaxEnabledTools).Select(index => $"{kind}{index:D3}".PadRight(McpToolNaming.MaxHarnessNameLength, 'x'))];
+        notice.Switched(Longest('a'), Longest('b'));
+        notice.NoRoomFor(Longest('c'));
+        Assert.InRange(notice.Note!.Length, 1, ToolResultNotes.MaximumContentLength);
+        Assert.Contains($"and {McpSelectionStore.MaxEnabledTools - 8} more", notice.Note, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void ACutListingKeepsTheLongestPrefixThatFitsWithItsOmittedCount()
     {
