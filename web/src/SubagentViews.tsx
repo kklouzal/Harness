@@ -29,7 +29,7 @@ import { openReconnectingEventSource } from './reconnectingEventSource.ts'
 import { sessionEventSource, streamRefusal } from './sessionEventStream.ts'
 import { reconcileRuns } from './runStatus.ts'
 import {
-  childRunStatus, isLiveSubagent, subagentBranchLabel, subagentEndReason, subagentStatusDescription, subagentStatusLabel, subagentTree, tokenCountLabel,
+  childRunStatus, isLiveSubagent, subagentBranchLabel, subagentCounts, subagentEndReason, subagentStatusDescription, subagentStatusLabel, subagentTree, tokenCountLabel,
   teamBudgetLabel, waitingForLabel, type MainStatus, type Subagent, type SubagentStatus, type TeamTokenUse,
 } from './subagents.ts'
 import { TeamMessages } from './TeamMessages.tsx'
@@ -38,6 +38,7 @@ import { hasRunDiagnostic } from './transcript.ts'
 import { prepareTranscript } from './transcriptView.ts'
 import { useChatHistory } from './useChatHistory.ts'
 import { JumpToLatest, QuestionAgentName } from './AppPrimitives.tsx'
+import { Icon } from './icons.tsx'
 import { useContextInjections } from './contextInjections.ts'
 import { isMcpToolProgress, type McpElicitation } from './mcp.ts'
 import { McpLiveContext, createMcpLiveStore, hostedToolExecutionIds } from './mcpLiveActivity.ts'
@@ -60,9 +61,12 @@ const TEAM_TABS = [{ value: 'members', label: 'Members' }, { value: 'messages', 
  * members indented under it, newest first at each level). A toolbar of buttons in the tree's flat order (a vertical list on
  * wide screens, a horizontal strip on phones): Tab enters it at the shown entry, either arrow axis, Home and End move between
  * entries, and the shown one carries aria-current. Finished children are dimmed and keep their final status. A tab beside
- * it shows the team's board and messages instead (TeamMessages.tsx).
+ * it shows the team's board and messages instead (TeamMessages.tsx). Its heading closes the list: one line is left, which
+ * says how many work, wait and are done, and keeps a button for what failed.
  */
-export const SubagentList = memo(function SubagentList({ main, subagents, truncated, selectedConversationId, select, teamConversationId, teamOpen, teamRefreshKey, setTeamOpen, teamTokens = null }: {
+export const SubagentList = memo(function SubagentList({ main, subagents, truncated, selectedConversationId, select, teamConversationId, teamOpen, teamRefreshKey, setTeamOpen, teamTokens = null, open, setOpen }: {
+  open: boolean
+  setOpen: (open: boolean) => void
   /** The team's token use against its budget this turn, when a budget is set. */
   teamTokens?: TeamTokenUse | null
   main: { status: MainStatus; rate: number | null }
@@ -99,6 +103,8 @@ export const SubagentList = memo(function SubagentList({ main, subagents, trunca
   const tabKey = entries.some(entry => entry.key === focusKey) ? focusKey : selectedKey ?? 'main'
   const toolbar = useRef<HTMLDivElement>(null)
   const active = subagents.filter(item => isLiveSubagent(item.status)).length
+  const counts = subagentCounts(subagents)
+  const failed = subagents.filter(item => item.status === 'failed')
   // The listed members' provider tokens together (retired members leave the list; subagent status has the whole team's).
   const listedTokens = subagents.reduce((sum, item) => ({ input: sum.input + item.promptTokens, output: sum.output + item.completionTokens }),
     { input: 0, output: 0 })
@@ -115,22 +121,29 @@ export const SubagentList = memo(function SubagentList({ main, subagents, trunca
     toolbar.current?.querySelector<HTMLButtonElement>(`[data-entry="${CSS.escape(key)}"]`)?.focus()
   }
   return (
-    <section aria-labelledby="subagent-list-title" className="subagent-list">
+    <section aria-labelledby="subagent-list-title" className="subagent-list" data-collapsed={!open || undefined}>
       <div className="subagent-list-header">
-        <h3 id="subagent-list-title">Subagents <span>{active > 0 ? `${active} active` : 'none active'}</span>
+        <h3 id="subagent-list-title"><button aria-controls={open ? `${tabsId}-panel` : undefined} aria-expanded={open} className="subagent-list-toggle"
+          onClick={() => setOpen(!open)} title={open ? 'Hide the list' : 'Show the list'} type="button"><Icon name="chevronRight" />Subagents{' '}
+          {open || subagents.length === 0 ? <span>{active > 0 ? `${active} active` : 'none active'}</span>
+            : <span className="subagent-counts">{counts.map(({ state, text }, index) => <span data-state={state} key={state}>
+              {index > 0 && <span className="visually-hidden">, </span>}{text}</span>)}</span>}
           {subagents.length > 0 && <span className="subagent-list-total" title="Provider tokens of the listed subagents together: input / output">
             {' · '}{tokenCountLabel(listedTokens.input)} / {tokenCountLabel(listedTokens.output)} tok</span>}
           {budget && <span className={`subagent-list-budget${budget.exhausted ? ' exhausted' : ''}`}
             title={budget.exhausted ? 'The team token budget for this turn is used up: running subagents are stopped and no new ones start until your next message.'
               : 'Input plus output tokens of all subagents in this turn of the main conversation, against the team token budget (Settings, Subagents).'}>
-            {' · '}{budget.text}{budget.exhausted && ' (used up)'}</span>}</h3>
-        <div aria-label="Team views" className="subagent-list-tabs" onKeyDown={moveTab} role="tablist">
+            {' · '}{budget.text}{budget.exhausted && ' (used up)'}</span>}</button></h3>
+        {!open && failed.length > 0 && <button className="subagent-failed" onClick={() => failed.length === 1 ? select(failed[0]!) : setOpen(true)}
+          title={failed.map(item => `${item.handle}: ${item.error ?? item.title}`).join('\n')} type="button">
+          {failed.length} failed<span>: {failed.map(item => item.handle).join(', ')}</span></button>}
+        {open && <div aria-label="Team views" className="subagent-list-tabs" onKeyDown={moveTab} role="tablist">
           {TEAM_TABS.map(item => <button aria-controls={`${tabsId}-panel`} aria-selected={tab === item.value} id={`${tabsId}-${item.value}`}
             key={item.value} onClick={() => setTeamOpen(item.value === 'messages')} role="tab" tabIndex={tab === item.value ? 0 : -1}
             type="button">{item.label}</button>)}
-        </div>
+        </div>}
       </div>
-      <div aria-labelledby={`${tabsId}-${tab}`} className="subagent-list-panel" id={`${tabsId}-panel`} role="tabpanel">
+      {open && <div aria-labelledby={`${tabsId}-${tab}`} className="subagent-list-panel" id={`${tabsId}-panel`} role="tabpanel">
       {tab === 'messages' ? <TeamMessages conversationId={teamConversationId} refreshKey={teamRefreshKey} />
         : <div aria-label="Main and subagents" className="subagent-entries" onKeyDown={move} ref={toolbar} role="toolbar">
         {entries.map(entry => {
@@ -171,8 +184,8 @@ export const SubagentList = memo(function SubagentList({ main, subagents, trunca
           </button>
         })}
       </div>}
-      </div>
-      {truncated && tab === 'members' && <p className="subagent-list-note">Only the newest {subagents.length} subagents are listed; active ones are always included.</p>}
+      </div>}
+      {open && truncated && tab === 'members' && <p className="subagent-list-note">Only the newest {subagents.length} subagents are listed; active ones are always included.</p>}
     </section>
   )
 })

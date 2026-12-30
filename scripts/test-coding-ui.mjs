@@ -3483,6 +3483,51 @@ try {
     await check('subagents: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
   })
+  // Closed, the subagent list is one line that still says how the team stands; the choice is kept in this browser.
+  sections.add(async () => {
+    const { context, page, state, emitState } = await open({ navigation: chat, setup: s => {
+      addSubagents(s, plain, agentA)
+      s.subagents[plain].items.push({ ...listed('finished', 'Schema notes', 'failed', 20, 12), id: uuid(618), conversationId: uuid(628), handle: 'schema-notes-7', error: 'provider_error' })
+    } })
+    await page.locator('#messages-title', { hasText: 'Plain chat' }).waitFor()
+    await emitState(plain, agentA)
+    const list = page.locator('.subagent-list'), toggle = list.getByRole('button', { name: /^Subagents/ })
+    const height = selector => page.locator(selector).evaluate(element => element.getBoundingClientRect().height)
+    await check('subagents: the list closes to one line that counts who works, waits and is done, and gives its height to the messages', async () => {
+      await list.locator('.subagent-entry').nth(4).waitFor()
+      const [messagesBefore, listBefore] = [await height('.messages'), await height('.subagent-list')]
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'true')
+      await toggle.click()
+      await list.locator('.subagent-entries').waitFor({ state: 'detached' })
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
+      assert.match(await toggle.textContent(), /^Subagents 1 working, 1 waiting, 1 done · /)
+      const listAfter = await height('.subagent-list')
+      assert.ok(listAfter <= 36, `one line: ${listAfter}`)
+      assert.ok(Math.abs(await height('.messages') - messagesBefore - (listBefore - listAfter)) <= 2)
+    })
+    await check('subagents: a failure stays in sight in the closed list and opens that subagent', async () => {
+      const failed = list.getByRole('button', { name: '1 failed: schema-notes-7' })
+      assert.match(await failed.getAttribute('title'), /schema-notes-7: provider_error/)
+      await failed.click()
+      await page.getByRole('region', { name: 'Subagent view' }).filter({ hasText: 'Schema notes' }).waitFor()
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
+      await page.getByRole('button', { name: 'Back to Main' }).click()
+      await page.locator('#message').waitFor()
+    })
+    await check('subagents: the closed list stays closed after a reload, until it is opened again', async () => {
+      await page.reload()
+      await page.locator('#messages-title', { hasText: 'Plain chat' }).waitFor()
+      await emitState(plain, agentA)
+      await toggle.waitFor()
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
+      assert.equal(await list.locator('.subagent-entries').count(), 0)
+      await toggle.focus()
+      await page.keyboard.press('Enter')
+      await list.locator('.subagent-entry').nth(4).waitFor()
+      assert.equal(await toggle.evaluate(element => element === document.activeElement), true)
+    })
+    await context.close()
+  })
   // The whole team as a tree (nested members under their parents, an orphan at the top) and its read-only Team messages view.
   sections.add(async () => {
     const { context, page, state, emitState, shot } = await open({ navigation: chat, setup: s => addTeam(s, plain, agentA) })
@@ -4585,6 +4630,25 @@ try {
     })
     await check(`${name}: no unexpected requests or page errors`, () => assert.deepEqual(state.errors, []))
     await context.close()
+  })
+  // The goal and the task ledger are one row above the messages, also on a phone; an opened one takes a row of its own.
+  sections.add(async () => {
+    for (const viewport of [{ width: 1366, height: 768 }, { width: 390, height: 844 }]) {
+      const { context, page, emitState } = await open({ viewport, navigation: coding, setup: s => { s.goals[c1] = goalOf(); s.taskLedgers[c1] = taskLedger() } })
+      await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
+      await emitState(c1, agentA)
+      await check(`the goal and the task ledger share one row above the messages at ${viewport.width} px`, async () => {
+        const goal = page.locator('.goal-bar'), ledger = page.locator('.task-ledger')
+        await goal.waitFor(); await ledger.waitFor()
+        const [goalBox, ledgerBox] = [await goal.boundingBox(), await ledger.boundingBox()]
+        assert.ok(Math.abs(goalBox.y - ledgerBox.y) <= 1 && goalBox.height <= 44 && ledgerBox.height <= 44, JSON.stringify([goalBox, ledgerBox]))
+        await ledger.getByRole('button', { name: /Task ledger/ }).click()
+        await page.locator('.task-ledger.open').waitFor()
+        const [closedGoal, openLedger] = [await goal.boundingBox(), await ledger.boundingBox()]
+        assert.ok(openLedger.y >= closedGoal.y + closedGoal.height - 1, JSON.stringify([closedGoal, openLedger]))
+      })
+      await context.close()
+    }
   })
   sections.add(async () => {
     const { context, page, state } = await open({ navigation: coding, setup: state => { state.projectSources = { entries: [] } } })

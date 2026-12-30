@@ -163,6 +163,13 @@ const statusLabels: Record<MainStatus, string> = {
 }
 export const subagentStatusLabel = (status: MainStatus): string => statusLabels[status]
 
+/** How the listed members stand, for the closed list: the states that occur. Failures are not among them, because they have a button there. */
+export function subagentCounts(subagents: readonly Pick<Subagent, 'status'>[]): { state: 'working' | 'waiting' | 'done' | 'stopped'; text: string }[] {
+  const count = (...statuses: SubagentStatus[]) => subagents.filter(item => statuses.includes(item.status)).length
+  return ([['working', count('running')], ['waiting', count('queued', 'waiting')], ['done', count('finished', 'retired')], ['stopped', count('cancelled')]] as const)
+    .filter(([, number]) => number > 0).map(([state, number]) => ({ state, text: `${number} ${state}` }))
+}
+
 /** A member's place in the team tree: its nesting level as shown (orphans at the top) and, for an orphan, its unlisted parent. */
 type SubagentTreeEntry = { subagent: Subagent; level: number; orphanOf: string | null }
 

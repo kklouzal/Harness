@@ -1,8 +1,11 @@
 import { useCallback, useState } from 'react'
 
-// What an account shows or hides in this browser: a convenience, shown unless turned off; the task ledger is one line until opened.
+// What an account shows or hides in this browser: a convenience, shown unless turned off; the task ledger is one line until
+// opened, and a phone has no room for the figures of the latest reply until they are asked for.
 export type ViewSwitch = 'chat.show-channel-chatter.v1' | 'chat.show-usage.v1' | 'chat.show-header-controls.v1' | 'chat.show-task-ledger.v1'
-const initiallyShown = (name: ViewSwitch): boolean => name !== 'chat.show-task-ledger.v1'
+  | 'chat.show-subagents.v1'
+const onPhone = () => typeof globalThis.matchMedia === 'function' && globalThis.matchMedia('(max-width: 720px)').matches
+const initiallyShown = (name: ViewSwitch): boolean => name !== 'chat.show-task-ledger.v1' && !(name === 'chat.show-usage.v1' && onPhone())
 
 export function readViewSwitch(storage: Pick<Storage, 'getItem'>, name: ViewSwitch): boolean {
   try {
