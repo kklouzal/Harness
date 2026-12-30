@@ -3,12 +3,12 @@ import { memo, useId, useRef, useState, type FormEvent } from 'react'
 import { goalFollowUpText, goalStatusText, isGoalText, MAXIMUM_GOAL_CHARACTERS, type ConversationGoal } from './goal.ts'
 import { Icon } from './icons.tsx'
 
-/** `run` sends /goal with these arguments. */
+/** `run` sends /goal with these arguments; true once the server accepted it. */
 export const ConversationGoalBar = memo(function ConversationGoalBar({ goal, runActive, busy, run }: {
   goal: ConversationGoal
   runActive: boolean
   busy: boolean
-  run: (argument: string) => void
+  run: (argument: string) => Promise<boolean>
 }) {
   const textId = useId(), edit = useRef<HTMLButtonElement>(null)
   const [open, setOpen] = useState(false)
@@ -18,11 +18,11 @@ export const ConversationGoalBar = memo(function ConversationGoalBar({ goal, run
     setDraft(null)
     edit.current?.focus()
   }
-  const save = (event: FormEvent) => {
+  const save = async (event: FormEvent) => {
     event.preventDefault()
     if (draft === null || !isGoalText(draft)) return
-    run(draft.trim())
-    close()
+    // A refused goal stays in the form, to be sent again.
+    if (await run(draft.trim())) close()
   }
   return (
     <section aria-label="Goal" className="goal-bar" data-status={goal.status}>
@@ -37,16 +37,16 @@ export const ConversationGoalBar = memo(function ConversationGoalBar({ goal, run
           {followUps && <small>{followUps}</small>}
           <button aria-expanded={draft !== null} disabled={busy && draft === null} onClick={() => draft === null ? setDraft(goal.text) : close()} ref={edit} type="button">Edit</button>
           {goal.status === 'active'
-            ? <button disabled={busy} onClick={() => run('pause')} title="This turn ends as usual, and the agent is not sent on (/goal pause)." type="button">Pause</button>
-            : goal.status !== 'met' && <button disabled={busy} onClick={() => run('resume')} title="The agent goes on with this goal (/goal resume)." type="button">Resume</button>}
-          <button disabled={busy} onClick={() => run('stop')} title="The conversation goes on without this goal (/goal stop)." type="button">
+            ? <button disabled={busy} onClick={() => void run('pause')} title="This turn ends as usual, and the agent is not sent on (/goal pause)." type="button">Pause</button>
+            : goal.status !== 'met' && <button disabled={busy} onClick={() => void run('resume')} title="The agent goes on with this goal (/goal resume)." type="button">Resume</button>}
+          <button disabled={busy} onClick={() => void run('stop')} title="The conversation goes on without this goal (/goal stop)." type="button">
             {goal.status === 'met' ? 'Dismiss' : 'Stop goal'}</button>
         </div>
       </div>
       <div hidden={!open} id={textId}><p className="goal-bar-text">{goal.text}</p></div>
       {goal.reason && <p className="goal-bar-reason">{goal.reason}</p>}
-      {draft !== null && <form className="goal-bar-form" onSubmit={save}>
-        <textarea aria-label="Goal" autoFocus maxLength={MAXIMUM_GOAL_CHARACTERS} onChange={(event) => setDraft(event.target.value)}
+      {draft !== null && <form className="goal-bar-form" onSubmit={(event) => void save(event)}>
+        <textarea aria-label="Goal" autoFocus maxLength={MAXIMUM_GOAL_CHARACTERS} onChange={(event) => setDraft(event.target.value)} readOnly={busy}
           onKeyDown={(event) => {
             if (event.key !== 'Escape' || event.nativeEvent.isComposing) return
             // Leaves the edit, and nothing else.
