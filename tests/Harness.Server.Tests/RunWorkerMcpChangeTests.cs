@@ -333,6 +333,20 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal(["more__search", "ref__echo", "ref__slow"], rig.McpTools(0));
             Assert.Empty(rig.PrefixChanges());
             Assert.Equal("succeeded", Assert.Single(await ReadReceiptsAsync(fixture)).Status);
+            // It has had these tools from its first request on: no change to tell.
+            Assert.All(rig.Bodies, body => Assert.DoesNotContain("MCP tools changed", body, StringComparison.Ordinal));
+
+            // An agent that knows other tools is told in its status, also when its run calls no tool, and once.
+            var next = await rig.NextRunAsync(ProviderTypes.LlamaCpp);
+            await rig.SaveAsync(rig.Ref, null, ("slow", false), ("search", true));
+            await rig.AgeSavesAsync();
+            await rig.RunAsync(next, _ => Task.FromResult(DoneReply()));
+            Assert.Equal(["more__search", "ref__echo", "ref__search"], rig.McpTools(2));
+            Assert.Contains("MCP tools changed since your last turn: Now available: ref__search. Switched off: ref__slow; calls are refused.",
+                rig.Bodies[2], StringComparison.Ordinal);
+            await rig.RunAsync(await rig.NextRunAsync(ProviderTypes.LlamaCpp), _ => Task.FromResult(DoneReply()));
+            Assert.Equal(2, rig.Bodies[3].Split("MCP tools changed").Length);
+            Assert.Equal([2], rig.PrefixChanges());
         }
 
         // The definitions would leave the reply no room: the run goes on with the prompt it has, and says so once. A later selection
@@ -423,11 +437,19 @@ public sealed partial class RunWorkerPostgreSqlTests
             var next = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
             Assert.Equal("more__search", await ScalarAsync<string>(fixture.ConnectionString,
                 "SELECT string_agg(tool->>'harness_name', ',') FROM runs, jsonb_array_elements(mcp_tools) tool WHERE id=@id", next.Id));
-            // Its status says so (a native agent has none: its new thread starts with the current tools).
-            if (native) return;
+            const string change = "MCP tools changed since your last turn: Now available: more__search. Switched off: ref__echo; calls are refused.";
             var context = await RunWorker.LoadContextAsync(fixture.ConnectionString, next, TestContext.Current.CancellationToken);
-            Assert.Equal("MCP tools changed since your last turn: Now available: more__search. Switched off: ref__echo; calls are refused.",
-                context.McpChange);
+            Assert.Equal(change, context.McpChange);
+            if (!native) return; // Its status says so.
+            // A native agent has no status: its input says so, before the person's own words.
+            string? input = null;
+            await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), null, next,
+                providerTurnExecutor: new DelegateTurnExecutor((_, request, _) =>
+                {
+                    input = request.Messages.Last(message => message.Kind == HarnessMessageKind.User).Content;
+                    return Task.FromResult(new HarnessTurnResult("mcp-thread-2", "mcp-turn-2", "Done.", null, [], new(null, null, null), HarnessFinishReason.Completed));
+                }), providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution, mcpTools: rig.Executor);
+            Assert.StartsWith($"[Harness MCP tools]\n{change}\n[/Harness MCP tools]\n\n", input, StringComparison.Ordinal);
         }
     }
 

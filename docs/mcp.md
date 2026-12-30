@@ -179,7 +179,7 @@ The user can change the selection, and an Administrator can switch a whole serve
 - **No room.** New tools are taken in only if the prompt with them still leaves room for the reply. Otherwise the run goes on with the prompt it has, and Harness tries again after a compaction or another save; the next turn starts with them, compacting first if it must.
 - **No change of the selection, no change of the prompt.** A new definition that an Administrator approved during the run waits for the next run, or for the next addition by the user.
 
-The agent of an HTTP provider is told once, in a `harness_mcp_tools` [note](execution.md#requests-start-with-what-was-sent) on its latest tool result: which tools are now available, which are switched off, and which have no room yet. A change between two turns, or one the running agent could not take in, is a line of the next run's [status](context.md#context_status). Native agents receive no such line: their next turn starts a new thread with the current tools. A change costs no model call; adding tools costs one token count.
+The agent of an HTTP provider is told once, in a `harness_mcp_tools` [note](execution.md#requests-start-with-what-was-sent) on its latest tool result: which tools are now available, which are switched off, and which have no room yet. A change between two turns, or one the running agent could not take in, is a line of the next run's [status](context.md#context_status). So is one that was saved just before the run's first request, which already has the new tools. A native agent gets that line in a `[Harness MCP tools]` block before its next input: it has no status, and its new thread starts with the current tools. A change costs no model call; adding tools costs one token count.
 
 ## Execution
 

@@ -41,6 +41,20 @@ internal sealed class McpRunSelection(string connectionString, RunWorker.RunClai
         return await command.ExecuteScalarAsync(token) as long?;
     }
 
+    /// <summary><see cref="NewRevisionAsync(NpgsqlConnection, NpgsqlTransaction, CancellationToken)"/>, on a connection of its own.</summary>
+    internal async Task<long?> NewRevisionAsync(CancellationToken token)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, token);
+        return await NewRevisionAsync(ownerDb.Connection, ownerDb.Transaction, token);
+    }
+
+    /// <summary><see cref="SinceLastRunAsync(NpgsqlConnection, NpgsqlTransaction, RunWorker.RunClaim, CancellationToken)"/> for this run as it is now.</summary>
+    internal async Task<string?> SinceLastRunAsync(CancellationToken token)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, token);
+        return await SinceLastRunAsync(ownerDb.Connection, ownerDb.Transaction, claim, token);
+    }
+
     /// <summary>What changed since the run's snapshot. With tools to add it waits until the saves stop, a few seconds at most.</summary>
     internal async Task<Change?> ReadAsync(CancellationToken token)
     {
@@ -190,6 +204,9 @@ internal sealed class McpToolNotice
 
     internal string? Note => Lists() is not { } lists ? null : "This conversation's MCP tools changed. " + lists;
     internal string? StatusLine => Lists() is not { } lists ? null : "MCP tools changed since your last turn: " + lists;
+
+    /// <summary>A <see cref="StatusLine"/> as a native agent reads it, with its input: it gets no status.</summary>
+    internal static string InputBlock(string statusLine) => $"[Harness MCP tools]\n{statusLine}\n[/Harness MCP tools]";
 
     private string? Lists()
     {
