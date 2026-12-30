@@ -1,4 +1,4 @@
-// Coding mode of the Chat page in isolated Chromium: the real App (vite dev server, StrictMode)
+// Projects and coding conversations of the Chat page in isolated Chromium: the real App (vite dev server, StrictMode)
 // against a stateful localhost-only HTTP/EventSource fixture of the coding API (projects,
 // conversations, coding state, mode, checkpoints, diffs, rewinds, files, storage, upstream and
 // pull requests, project problems). Never contacts a live service; every external request fails the run.
@@ -9,10 +9,13 @@ import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { companionFixtureBody } from './companion-test-fixture.mjs'
 import { attentionPage } from './attention-test-fixture.mjs'
+import { conversationList } from './conversation-list-fixture.mjs'
 import { authState, fixtureRoutes, clientBootstrap, fixtureStorageKey, installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
 
 const WORKSPACE_NAVIGATION_KEY = fixtureStorageKey(WORKSPACE_NAVIGATION_NAME)
 import { WORKSPACE_NAVIGATION_KEY as WORKSPACE_NAVIGATION_NAME } from '../web/src/workspaceNavigation.ts'
+const COMPOSER_SESSION_KEY = fixtureStorageKey(COMPOSER_SESSION_NAME)
+import { COMPOSER_SESSION_KEY as COMPOSER_SESSION_NAME, encodeComposerSession } from '../web/src/composerSession.ts'
 import { sectionPool } from './smoke-pool-fixture.mjs'
 import { dragFiles } from './file-drag-fixture.mjs'
 
@@ -45,7 +48,7 @@ const branch = (conversationId, projectId, agentId, title, slug, overrides = {})
 const checkpoint = (sequence, kind, runId, label, minutes, files = 1, insertions = 4, deletions = 1) => ({ id: uuid(100 + sequence),
   sequence, kind, runId, runSequence: runId ? sequence : null, label, commit: sha(String(sequence % 10)), filesChanged: files, insertions,
   deletions, omittedFiles: [], available: true, createdAt: stamp(minutes) })
-/** An agent-list conversation (GET /api/agents/{id}/conversations); a coding conversation names its project, a
+/** A conversation as the list and its ID read answer it (GET /api/conversations); a coding conversation names its project, a
  * subagent child its parent. */
 const conversation = (id, agentId, title, projectId = null, parentConversationId = null) => ({ id, ownerUserId: 'fixture-user', agentId, title,
   providerId: 'provider-a', providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, projectId, parentConversationId })
@@ -331,6 +334,10 @@ const longLedger = () => taskLedger({ continuations: 2, goal: 'Rewrite every mod
 const terminalView = (terminal) => ({ id: terminal.id, mode: terminal.mode, readOnly: terminal.mode === 'plan', state: 'open', createdAt: terminal.createdAt,
   cleanupError: null, session: { sessionId: terminal.sessionId, status: 'running', exitCode: null, outputBytes: 0, rows: terminal.rows,
     columns: terminal.columns, startedAt: terminal.createdAt, completedAt: null, error: null } })
+const openPullRequest = (conversationId, { projectId, branchName }) => ({ conversationId, projectId, remoteBranch: `harness/harness-web/${branchName.slice(8)}`, number: 12,
+  url: 'https://github.com/example/harness-web/pull/12', state: 'open', headCommit: sha('6'), mergeCommit: null, mergedAt: null, closedAt: null,
+  pushedCommit: sha('6'), pushedAt: stamp(31), forcedAt: null, pendingCommit: null, pushError: null, pollError: null, mergeSettled: false,
+  checks: { state: 'failure', total: 4, failed: 1, partial: true } })
 const terminalInput = (state, terminalId) => state.bodies.filter(item => item.path.endsWith(`/terminals/${terminalId}/input`))
   .map(item => Buffer.from(item.body.data, 'base64').toString('utf8')).join('')
 
@@ -397,12 +404,14 @@ async function route(state, request) {
   if (p === '/api/health/live') return json({ status: 'live' })
   if (p === '/api/health/ready') return json({ status: 'ready', database: 'ready' })
   if (p === '/api/me') return json({ id: 'fixture-user', displayName: 'Fixture user' })
-  // Stop subagent (SubagentViews.tsx): cancels one run; state.cancelFailure refuses it once.
+  // Stop and Stop subagent: cancels one run. state.cancelFailure refuses it once; with state.cancelEnds the run ends, as on
+  // the server, else it keeps running.
   const cancelled = /^\/api\/runs\/([0-9a-f-]{36})\/cancel$/.exec(p)
   if (cancelled && method === 'POST') {
     state.cancelledRuns = [...state.cancelledRuns ?? [], cancelled[1]]
     if (state.cancelFailure) { const failure = state.cancelFailure; state.cancelFailure = null; return json({ error: failure }, 503) }
-    return json({ id: cancelled[1], status: 'cancelled' })
+    const ended = state.cancelEnds ? Object.values(state.transcripts).flatMap(transcript => transcript.runs).find(run => run.id === cancelled[1]) : null
+    return json(Object.assign(ended ?? { id: cancelled[1] }, { status: 'cancelled', ...(ended ? { completedAt: stamp(59) } : {}) }))
   }
   if (p === '/api/provider/status') return json({ provider: 'Fixture', model: 'fixture-model', status: 'reachable', contextMaximum: 262144,
     contextCapabilityStatus: 'available', compatibilityStatus: 'compatible', reservedCompletionTokens: 4096, exactPromptCountingStatus: 'not_probed' })
@@ -440,13 +449,15 @@ async function route(state, request) {
   const sourcesOf = /^\/api\/conversations\/([^/]+)\/project-sources$/.exec(p)
   if (sourcesOf) return json({ conversationId: sourcesOf[1], agentId: agentA, title: 'Plain chat', refusal: null, entries: [], truncated: false,
     ...state.projectSources })
+  if (p === '/api/conversations') return json(conversationList(url, Object.values(state.agentConversations).flat()))
+  if (p === '/api/conversations/search' || p === '/api/conversations/message-search') return json([])
   const agentList = /^\/api\/agents\/([^/]+)\/conversations$/.exec(p)
   if (agentList && method === 'POST') {
-    const value = conversation(notes, agentList[1], body().title)
+    const value = { ...conversation(notes, agentList[1], body().title), lastActivityAt: stamp(50) }
     state.agentConversations[agentList[1]].push(value)
+    state.transcripts[value.id] = { messages: [], runs: [], toolExecutions: [] }
     return json(value, 201)
   }
-  if (agentList) return json(state.agentConversations[agentList[1]] ?? [])
   // An agent's scheduled jobs (CronJobsView); their conversations are never in the agent's conversation list.
   const cronList = /^\/api\/agents\/([^/]+)\/cron-jobs$/.exec(p)
   if (cronList && method === 'GET') return json(state.cronJobs?.[cronList[1]] ?? [])
@@ -823,10 +834,7 @@ async function route(state, request) {
       : json({ error: 'Not a coding conversation.', code: 'not_coding_conversation' }, 404)
     if (tail === 'pull-request' && method === 'POST') {
       body()
-      state.pullRequests[id] = { conversationId: id, projectId: entry.projectId, remoteBranch: `harness/harness-web/${entry.branchName.slice(8)}`, number: 12,
-        url: 'https://github.com/example/harness-web/pull/12', state: 'open', headCommit: sha('6'), mergeCommit: null, mergedAt: null, closedAt: null,
-        pushedCommit: sha('6'), pushedAt: stamp(31), forcedAt: null, pendingCommit: null, pushError: null, pollError: null, mergeSettled: false,
-        checks: { state: 'failure', total: 4, failed: 1, partial: true } }
+      state.pullRequests[id] = openPullRequest(id, entry)
       return json({ pullRequest: state.pullRequests[id], created: true, push: 'created' })
     }
     // Whole histories: every window reaches the first run.
@@ -880,7 +888,7 @@ async function check(name, action) {
   try { await action(); checks.push(name) } catch (error) { failures.push({ name, error: (error.stack ?? String(error)).split('\n').slice(0, 6).join(' | ') }) }
 }
 
-async function open({ viewport = { width: 1440, height: 900 }, navigation = null, colorScheme = 'dark', theme = null, forcedColors = 'none', setup = null, search = '', auth = undefined } = {}) {
+async function open({ viewport = { width: 1440, height: 900 }, navigation = null, colorScheme = 'dark', theme = null, forcedColors = 'none', setup = null, search = '', auth = undefined, composer = null } = {}) {
   const state = fixture()
   setup?.(state)
   const context = await browser.newContext({ viewport, locale: 'en-US', colorScheme, forcedColors, reducedMotion: 'reduce' })
@@ -894,6 +902,7 @@ async function open({ viewport = { width: 1440, height: 900 }, navigation = null
   await page.addInitScript(pageSetup)
   if (theme) await page.addInitScript(value => localStorage.setItem('harness:theme', value), theme)
   if (navigation) await page.addInitScript(([key, value]) => sessionStorage.setItem(key, value), [WORKSPACE_NAVIGATION_KEY, JSON.stringify(navigation)])
+  if (composer) await page.addInitScript(([key, value]) => sessionStorage.setItem(key, value), [COMPOSER_SESSION_KEY, encodeComposerSession(composer)])
   const origin = 'http://127.0.0.1:' + server.httpServer.address().port
   await page.route(fixtureRoutes(origin), async (handle) => {
     const request = handle.request(), url = new URL(request.url())
@@ -928,26 +937,24 @@ async function open({ viewport = { width: 1440, height: 900 }, navigation = null
   return { context, page, state, emitState, shot, overflow }
 }
 
-const coding = { view: 'chat', agentId: agentA, conversationId: c1, settingsSection: 'connections', settingsRegistry: 'providers', chatMode: 'coding' }
+const coding = { view: 'chat', agentId: agentA, conversationId: c1, settingsSection: 'connections', settingsRegistry: 'providers' }
 
 try {
   server = await createServer({ root: root + '/web', configFile: root + '/web/vite.config.ts', server: { host: '127.0.0.1', port: 0 }, logLevel: 'error' })
   await server.listen()
   browser = await chromium.launch({ headless: true, executablePath: process.env.HARNESS_TEST_CHROMIUM_EXECUTABLE || undefined })
 
-  // 1. Mode switch, project creation, conversation list and creation.
+  // 1. The one list, project creation, coding conversations and their creation.
   sections.add(async () => {
     const { context, page, state, emitState, shot } = await open()
     const rail = page.locator('[data-view="chat"] .workspace-rail')
-    await check('Chat mode is the default and the switch shows Coding', async () => {
-      await rail.getByRole('group', { name: 'Chat page mode' }).waitFor()
-      assert.equal(await rail.getByRole('button', { name: 'Chat', exact: true }).getAttribute('aria-pressed'), 'true')
+    await check('one list has a Projects section and a Chats section, and opens on a chat', async () => {
       await rail.getByRole('button', { name: 'Plain chat' }).waitFor()
-      await shot('desktop-conversation-mode')
-      await rail.getByRole('button', { name: 'Coding', exact: true }).click()
-      await rail.getByRole('heading', { name: 'Projects' }).waitFor()
-      assert.equal(await rail.getByRole('button', { name: 'Coding', exact: true }).getAttribute('aria-pressed'), 'true')
-      await page.waitForFunction((key) => JSON.parse(sessionStorage.getItem(key) ?? '{}').chatMode === 'coding', WORKSPACE_NAVIGATION_KEY)
+      assert.deepEqual(await rail.locator('.rail-section h3').allTextContents(), ['Projects', 'Chats'])
+      assert.deepEqual(await rail.locator('.rail-new-conversation').allTextContents(), ['New conversation', 'New project'])
+      assert.equal(await rail.getByRole('combobox').count(), 0, 'no agent choice in the list')
+      assert.equal(await page.locator('.coding-bar').count(), 0)
+      await shot('desktop-conversation-list')
     })
     await check('projects list and expand into branch rows with status, mode and ahead/behind', async () => {
       await rail.locator('.project-toggle', { hasText: 'Harness web' }).click()
@@ -997,7 +1004,7 @@ try {
       const posted = state.bodies.find(item => item.path === '/api/projects')
       assert.deepEqual(posted.body, { name: 'Site rebuild', defaultBranch: 'main', defaultAgentId: agentA, import: { agentId: agentA, path: 'projects/site' } })
       await rail.getByText(/Project “Site rebuild” created: copied 128 files/).waitFor()
-      await rail.getByText('No conversations yet.', { exact: false }).waitFor()
+      await rail.getByText('No conversations yet. Each one starts its own branch from main.').waitFor()
       await rail.getByText('1 large file left out of history').waitFor()
     })
     await check('a new coding conversation opens on its branch with the coding bar', async () => {
@@ -1040,181 +1047,124 @@ try {
     await context.close()
   })
 
-  // 1b. The two modes keep separate selections (the owner's report): a Conversation-mode selection never shows in
-  // Coding mode and a coding conversation never shows in, or is listed by, Chat mode; both survive a reload.
+  // 1b. The chosen conversation decides whether the page shows the coding controls. A coding conversation is listed under
+  // its project only, a chat under Chats only, and each keeps its own draft.
   sections.add(async () => {
     const { context, page, state, emitState } = await open()
     const rail = page.locator('[data-view="chat"] .workspace-rail')
     const title = page.locator('#messages-title')
-    const modeButton = (name) => rail.getByRole('group', { name: 'Chat page mode' }).getByRole('button', { name, exact: true })
-    const listed = () => rail.locator('.workspace-list .workspace-row strong').allTextContents()
-    const codingEmpty = page.locator('.workspace-content').getByRole('heading', { name: 'Select a coding conversation or create a project' })
+    const chats = () => rail.locator('.conversation-row strong').allTextContents()
+    const reads = (from = 0) => state.requests.slice(from).filter(r => r.path === '/api/conversations').map(r => r.search)
     const liveStreams = () => page.evaluate(() => window.__sources.filter(source => source.readyState !== 2 && /\/conversations\/[^/]+\/events/.test(source.url))
       .map(source => source.url.split('/')[3]))
+    const streamsOnly = id => page.waitForFunction(id => { const live = window.__sources.filter(source => source.readyState !== 2 && /\/conversations\/[^/]+\/events/.test(source.url)); return live.length === 1 && live[0].url.includes(id) }, id)
     const navigation = () => page.evaluate((key) => JSON.parse(sessionStorage.getItem(key) ?? 'null'), WORKSPACE_NAVIGATION_KEY)
-    await check('Chat mode lists only ordinary conversations', async () => {
+    await check('a coding conversation of another agent opens with the coding controls after one read of that conversation', async () => {
+      await title.filter({ hasText: 'Plain chat' }).waitFor()
+      assert.deepEqual(await chats(), ['Plain chat'], 'coding conversations are listed under their project')
+      await page.locator('#message').fill('A chat draft')
+      await rail.locator('.project-toggle', { hasText: 'Harness web' }).click()
+      const from = state.requests.length
+      await rail.locator('.coding-row', { hasText: 'Explore the parser' }).click()
+      await title.filter({ hasText: 'Explore the parser' }).waitFor()
+      await emitState(c2, agentB)
+      await page.locator('.coding-bar').getByText('harness/explore-the-parser-1000').waitFor()
+      await rail.locator('.coding-row[aria-current="true"]', { hasText: 'Explore the parser' }).waitFor()
+      assert.deepEqual(reads(from), [`?ids=${c2}`])
+      assert.deepEqual(await chats(), ['Plain chat'])
+      assert.equal(await page.locator('#message').inputValue(), '')
+      await streamsOnly(c2)
+      await page.locator('#message').fill('A coding draft')
+    })
+    await check('a chat brings the plain page back, with its own draft and no read of the list', async () => {
+      const from = state.requests.length
       await rail.getByRole('button', { name: 'Plain chat' }).click()
       await title.filter({ hasText: 'Plain chat' }).waitFor()
-      assert.deepEqual(await listed(), ['Plain chat'], 'the coding conversations of the agent are listed under their project')
-      assert.equal(await rail.locator('.workspace-header .count-badge [aria-hidden="true"]').textContent(), '1')
-    })
-    await check('switching to Coding shows the Coding empty state, not the ordinary conversation', async () => {
-      await modeButton('Coding').click()
-      await codingEmpty.waitFor()
-      await title.filter({ hasText: 'No coding conversation selected' }).waitFor()
-      assert.equal(await page.locator('#message').count(), 0, 'no composer without a conversation')
       assert.equal(await page.locator('.coding-bar').count(), 0)
-      await page.waitForFunction(() => !window.__sources.some(source => source.readyState !== 2 && /\/conversations\/[^/]+\/events/.test(source.url)))
+      assert.equal(await page.locator('#message').inputValue(), 'A chat draft')
+      assert.equal(await rail.locator('[aria-current="true"]').count(), 1)
+      await streamsOnly(plain)
+      await rail.locator('.coding-row', { hasText: 'Explore the parser' }).click()
+      await title.filter({ hasText: 'Explore the parser' }).waitFor()
+      assert.equal(await page.locator('#message').inputValue(), 'A coding draft')
+      assert.deepEqual(reads(from), [])
     })
-    await check('creating a project keeps the Coding empty state', async () => {
-      await rail.getByRole('button', { name: /New project/ }).click()
-      const dialog = page.getByRole('dialog', { name: 'New project' })
-      await dialog.getByLabel('Name').fill('Owner project')
-      await dialog.getByRole('button', { name: 'Create project' }).click()
-      await dialog.waitFor({ state: 'detached' })
-      await rail.locator('.project-toggle', { hasText: 'Owner project' }).waitFor()
-      await codingEmpty.waitFor()
-      await title.filter({ hasText: 'No coding conversation selected' }).waitFor()
-      assert.deepEqual(await liveStreams(), [])
-    })
-    await check('a coding conversation created from the empty state is shown', async () => {
-      await page.locator('.workspace-content').getByRole('button', { name: 'New conversation in Owner project' }).click()
-      const dialog = page.getByRole('dialog', { name: 'New coding conversation' })
-      await dialog.getByLabel('Title').fill('Fix the build')
-      await page.keyboard.press('Escape')
-      const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
-      await discard.getByRole('button', { name: 'Keep editing' }).click()
-      assert.equal(await dialog.getByLabel('Title').inputValue(), 'Fix the build')
-      await dialog.getByRole('button', { name: 'Create conversation' }).click()
-      await dialog.waitFor({ state: 'detached' })
-      await title.filter({ hasText: 'Fix the build' }).waitFor()
-      await emitState(created, agentA)
-      await page.locator('.coding-bar').getByText('harness/fix-the-build-1000').waitFor()
-      await rail.locator('.coding-row[aria-current="true"]', { hasText: 'Fix the build' }).waitFor()
-      assert.deepEqual(await liveStreams(), [created])
-    })
-    await check('switching back to Chat shows the original conversation and does not list the coding one', async () => {
-      await modeButton('Chat').click()
-      await title.filter({ hasText: 'Plain chat' }).waitFor()
-      assert.deepEqual(await listed(), ['Plain chat'])
-      assert.equal(await rail.getByText('Fix the build').count(), 0)
-      assert.equal(await page.locator('.coding-bar').count(), 0)
-      await page.waitForFunction((id) => window.__sources.some(source => source.readyState !== 2 && source.url.includes(`/conversations/${id}/events`)), plain)
-      assert.deepEqual(await liveStreams(), [plain], 'the stream follows the shown conversation')
-    })
-    await check('switching to Coding again restores the coding conversation', async () => {
-      await modeButton('Coding').click()
-      await title.filter({ hasText: 'Fix the build' }).waitFor()
-      await rail.locator('.coding-row[aria-current="true"]', { hasText: 'Fix the build' }).waitFor()
-      await emitState(created, agentA)
-      await page.locator('.coding-bar').getByText('harness/fix-the-build-1000').waitFor()
-      await page.waitForFunction((key) => JSON.parse(sessionStorage.getItem(key) ?? '{}').conversationId !== undefined, WORKSPACE_NAVIGATION_KEY)
+    await check('a reload restores the coding conversation, and the chats are still listed', async () => {
       const saved = await navigation()
-      assert.deepEqual([saved.chatMode, saved.agentId, saved.conversationId, saved.otherModeSelection],
-        ['coding', agentA, created, { agentId: agentA, conversationId: plain }])
-    })
-    await check('a reload restores the mode and both selections', async () => {
+      assert.deepEqual([saved.agentId, saved.conversationId, 'chatMode' in saved, 'otherModeSelection' in saved], [agentB, c2, false, false])
       await page.reload()
-      await title.filter({ hasText: 'Fix the build' }).waitFor()
-      assert.equal(await modeButton('Coding').getAttribute('aria-pressed'), 'true')
-      await modeButton('Chat').click()
-      await title.filter({ hasText: 'Plain chat' }).waitFor()
-      assert.deepEqual(await listed(), ['Plain chat'])
-    })
-    await check('a coding conversation of another agent is restored across the agent switch, and Chat keeps its agent', async () => {
-      await modeButton('Coding').click()
-      await title.filter({ hasText: 'Fix the build' }).waitFor()
-      const harness = rail.locator('.project-group', { hasText: 'Harness web' })
-      if (await harness.locator('.coding-row').count() === 0) await rail.locator('.project-toggle', { hasText: 'Harness web' }).click()
-      await harness.locator('.coding-row', { hasText: 'Explore the parser' }).click()
-      await title.filter({ hasText: 'Explore the parser' }).waitFor()
-      await modeButton('Chat').click()
-      await title.filter({ hasText: 'Plain chat' }).waitFor()
-      assert.equal(await rail.getByLabel('Agent', { exact: true }).inputValue(), agentA)
-      assert.deepEqual(await listed(), ['Plain chat'])
-      await modeButton('Coding').click()
-      await title.filter({ hasText: 'Explore the parser' }).waitFor()
-      // The project rail is mounted afresh; the conversation's snapshot opens its project.
-      await emitState(c2, agentB)
-      await rail.locator('.coding-row[aria-current="true"]', { hasText: 'Explore the parser' }).waitFor()
-    })
-    await check('Go to restores each mode’s conversation even when the agents differ', async () => {
-      const palette = page.getByRole('dialog', { name: 'Go to' })
-      const chooseMode = async name => {
-        await page.keyboard.press('Control+k')
-        await palette.getByRole('group', { name: 'Views' }).getByRole('option', { name, exact: true }).click()
-        await palette.waitFor({ state: 'detached' })
-      }
-      await chooseMode('Chat')
-      await title.filter({ hasText: 'Plain chat' }).waitFor()
-      await emitState(plain, agentA)
-      assert.deepEqual(await liveStreams(), [plain])
-      await chooseMode('Coding')
       await title.filter({ hasText: 'Explore the parser' }).waitFor()
       await emitState(c2, agentB)
-      assert.deepEqual(await liveStreams(), [c2])
       await rail.locator('.coding-row[aria-current="true"]', { hasText: 'Explore the parser' }).waitFor()
+      assert.deepEqual(await chats(), ['Plain chat'])
     })
-    await check('a conversation created in Chat mode leaves the Coding selection alone', async () => {
-      await modeButton('Chat').click()
-      await title.filter({ hasText: 'Plain chat' }).waitFor()
-      await rail.locator('summary[aria-label="New conversation options"]').click()
-      await rail.locator('.create-form').getByLabel('Title').fill('Notes')
-      await rail.locator('.create-form').getByRole('button', { name: 'Create conversation' }).click()
-      await title.filter({ hasText: 'Notes' }).waitFor()
-      assert.deepEqual(await listed(), ['Plain chat', 'Notes'])
-      await modeButton('Coding').click()
-      await title.filter({ hasText: 'Explore the parser' }).waitFor()
-      await modeButton('Chat').click()
-      await title.filter({ hasText: 'Notes' }).waitFor()
+    await check('New conversation asks for the agent, the one used last chosen, and works by keyboard alone', async () => {
+      const from = state.bodies.length
+      const start = rail.getByRole('button', { name: 'New conversation', exact: true }).first()
+      const dialog = page.getByRole('dialog', { name: 'New conversation' })
+      await start.focus()
+      await page.keyboard.press('Enter')
+      await dialog.waitFor()
+      const chosen = () => dialog.getByRole('radio', { checked: true }).evaluate(radio => [radio.closest('label').textContent, radio === document.activeElement])
+      assert.deepEqual(await chosen(), ['Reviewerlast used', true])
+      await page.keyboard.press('Escape')
+      await dialog.waitFor({ state: 'detached' })
+      assert.equal(await start.evaluate(button => button === document.activeElement), true, 'focus returns to the button')
+      await page.keyboard.press('Enter')
+      await page.keyboard.press('ArrowUp')
+      assert.deepEqual(await chosen(), ['Coder', true])
+      await page.keyboard.press('Enter')
+      await dialog.waitFor({ state: 'detached' })
+      await title.filter({ hasText: 'New conversation' }).waitFor()
+      assert.deepEqual(state.bodies.slice(from).map(item => item.path), [`/api/agents/${agentA}/conversations`])
+      assert.deepEqual(await chats(), ['New conversation', 'Plain chat'])
+      assert.equal(await page.evaluate(() => document.activeElement?.id), 'message')
+      assert.equal(await page.locator('.coding-bar').count(), 0)
     })
-    await check('an agent with only coding conversations opens no conversation in Chat mode', async () => {
-      await rail.getByLabel('Agent', { exact: true }).selectOption(agentB)
-      await rail.getByText('No conversations yet.').waitFor()
-      await title.filter({ hasText: 'No conversation selected' }).waitFor()
-      assert.deepEqual(await listed(), [])
-      // Chat mode has no conversation of this agent: the content says so and offers the first one.
-      await page.locator('.workspace-content').getByRole('button', { name: 'Start a conversation', exact: true }).waitFor()
-      // Coding mode's selection is on this agent: it is shown without a reload of the list.
-      await modeButton('Coding').click()
-      await title.filter({ hasText: 'Explore the parser' }).waitFor()
-      await modeButton('Chat').click()
-      await title.filter({ hasText: 'No conversation selected' }).waitFor()
-      assert.equal(await rail.getByLabel('Agent', { exact: true }).inputValue(), agentB)
+    await check('a title typed in the dialog is not lost without a question, and names the conversation', async () => {
+      const dialog = page.getByRole('dialog', { name: 'New conversation' })
+      await rail.getByRole('button', { name: 'New conversation', exact: true }).first().click()
+      await dialog.getByLabel('Title').fill('Notes')
+      await page.keyboard.press('Escape')
+      await page.getByRole('dialog', { name: 'Discard unsaved changes?' }).getByRole('button', { name: 'Keep editing' }).click()
+      state.agentConversations[agentA] = state.agentConversations[agentA].filter(item => item.id !== notes)
+      await dialog.getByRole('button', { name: 'Start chat' }).click()
+      await dialog.waitFor({ state: 'detached' })
+      await title.filter({ hasText: 'Notes' }).waitFor()
+      assert.equal(state.bodies.at(-1).body.title, 'Notes')
     })
-    await check('flipping the Chat agent returns to that agent\'s last chat, and Coding keeps its conversation', async () => {
-      assert.deepEqual(await rail.getByLabel('Agent', { exact: true }).inputValue(), agentB)
-      await rail.getByLabel('Agent', { exact: true }).selectOption(agentA)
-      await title.filter({ hasText: 'Notes' }).waitFor()
-      assert.deepEqual(await listed(), ['Plain chat', 'Notes'])
-      await rail.getByLabel('Agent', { exact: true }).selectOption(agentB)
-      await title.filter({ hasText: 'No conversation selected' }).waitFor()
-      await rail.getByLabel('Agent', { exact: true }).selectOption(agentA)
-      await title.filter({ hasText: 'Notes' }).waitFor()
-      await modeButton('Coding').click()
-      await title.filter({ hasText: 'Explore the parser' }).waitFor()
-      await modeButton('Chat').click()
-      await title.filter({ hasText: 'Notes' }).waitFor()
-    })
-    await check('separate selections: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await check('one list: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
   })
-
-  // 1c. Opening a coding conversation from Chat mode (Needs input) carries the UI into Coding mode,
-  // and Chat mode keeps its own selection.
+  // What an earlier version saved still opens: its mode is no longer a choice, its conversation is.
   sections.add(async () => {
-    const { context, page, state } = await open({ setup: (value) => planQuestion(value, c2, agentB) })
+    for (const [saved, shown] of [
+      [{ ...coding, chatMode: 'coding', otherModeSelection: { agentId: agentA, conversationId: plain } }, 'Add the coding UI'],
+      [{ ...coding, conversationId: plain, chatMode: 'conversation', otherModeSelection: { agentId: agentB, conversationId: c2 } }, 'Plain chat'],
+      // Coding mode without a conversation, but one in the other mode.
+      [{ ...coding, conversationId: null, chatMode: 'coding', otherModeSelection: { agentId: agentA, conversationId: plain } }, 'Plain chat'],
+    ]) {
+      const { context, page, state } = await open({ navigation: saved })
+      await check(`navigation saved by an earlier version opens ${shown} (${saved.chatMode}, ${saved.conversationId ? 'chosen' : 'none chosen'})`, async () => {
+        await page.locator('#messages-title', { hasText: shown }).waitFor()
+        assert.deepEqual(state.errors, [])
+      })
+      await context.close()
+    }
+  })
+
+  // 1c. A coding conversation opened from Needs input shows the coding controls and stays under its project.
+  sections.add(async () => {
+    const { context, page, state, emitState } = await open({ setup: (value) => planQuestion(value, c2, agentB) })
     const rail = page.locator('[data-view="chat"] .workspace-rail')
-    const title = page.locator('#messages-title')
-    const modeButton = (name) => rail.getByRole('group', { name: 'Chat page mode' }).getByRole('button', { name, exact: true })
-    await check('a Needs input entry for a coding conversation switches to Coding mode', async () => {
-      await title.filter({ hasText: 'Plain chat' }).waitFor()
+    await check('a Needs input entry for a coding conversation opens it with the coding controls', async () => {
+      await page.locator('#messages-title', { hasText: 'Plain chat' }).waitFor()
       await rail.locator('.conversation-needs-input', { hasText: 'Explore the parser' }).click()
-      await title.filter({ hasText: 'Explore the parser' }).waitFor()
-      assert.equal(await modeButton('Coding').getAttribute('aria-pressed'), 'true')
-      await modeButton('Chat').click()
-      await title.filter({ hasText: 'Plain chat' }).waitFor()
-      assert.equal(await rail.getByLabel('Agent', { exact: true }).inputValue(), agentA)
+      await page.locator('#messages-title', { hasText: 'Explore the parser' }).waitFor()
+      await emitState(c2, agentB)
+      await page.locator('.coding-bar').getByText('harness/explore-the-parser-1000').waitFor()
+      await rail.locator('.coding-row[aria-current="true"]', { hasText: 'Explore the parser' }).waitFor()
+      assert.deepEqual(await rail.locator('.conversation-row strong').allTextContents(), ['Plain chat'])
     })
     await check('needs input: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
@@ -1378,6 +1328,7 @@ try {
           scheduledFor: stamp(5), cancellationRequestedAt: null, timedOutAt: null } }] }
       value.pendingQuestions = [{ conversationId: cronConversation, agentId: agentA, runId: uuid(952), executionId: uuid(953), conversationTitle: 'Scheduled job',
         agentName: 'Coder', createdAt: stamp(6), reminderDueAt: stamp(21) }]
+      value.agentConversations[agentA].push({ ...conversation(cronConversation, agentA, 'Scheduled job'), cronJobId: cronJob })
     } })
     await check('a Needs input entry for a scheduled job opens Cron on that job\'s run history', async () => {
       const rail = page.locator('[data-view="chat"] .workspace-rail')
@@ -1591,7 +1542,7 @@ try {
     })
     await check('a different conversation never inherits the previous milestone name', async () => {
       assert.equal(await name.inputValue(), 'Keep this name on the current branch only')
-      await page.locator('.project-rail .coding-row', { hasText: 'Explore the parser' }).click()
+      await page.locator('.conversation-rail .coding-row', { hasText: 'Explore the parser' }).click()
       await page.locator('#messages-title', { hasText: 'Explore the parser' }).waitFor()
       await emitState(c2, agentB)
       await inspector.getByRole('tab', { name: /Checkpoints/ }).click()
@@ -1830,10 +1781,10 @@ try {
       await bar.locator('.pr-popover').waitFor({ state: 'detached' })
       assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('pr-chip')), true, 'focus returns to the chip')
       assert.equal(await page.getByRole('button', { name: /^merge/i }).count() + await page.getByRole('link', { name: /^merge/i }).count(), 0)
-      await page.locator('.project-rail .coding-row[aria-current="true"]').getByText('PR #12 open').waitFor()
+      await page.locator('.conversation-rail .coding-row[aria-current="true"]').getByText('PR #12 open').waitFor()
     })
     await check('project dialog: a drag out of a field keeps it open; with no saved token a repository connects without one', async () => {
-      await page.locator('.project-rail').getByRole('button', { name: 'Settings for Scratch' }).click()
+      await page.locator('.conversation-rail').getByRole('button', { name: 'Settings for Scratch' }).click()
       const dialog = page.getByRole('dialog', { name: 'Project settings' })
       const name = dialog.getByLabel('Name')
       await name.fill('Scratch draft')
@@ -1928,7 +1879,7 @@ try {
     const { context, page, state } = await open({ navigation: coding,
       auth: () => authState({ user: { ...authState().user, role: 'User' } }) })
     await check('for a User, project settings lead to Account → Rules, where the account’s project rules are', async () => {
-      await page.locator('.project-rail').getByRole('button', { name: 'Settings for Harness web' }).click()
+      await page.locator('.conversation-rail').getByRole('button', { name: 'Settings for Harness web' }).click()
       const dialog = page.getByRole('dialog', { name: 'Project settings' })
       await dialog.getByLabel('Name').waitFor()
       assert.equal(await dialog.getByRole('button', { name: 'Open in Settings → Rules' }).count(), 0)
@@ -2150,7 +2101,7 @@ try {
       state.commandGate = gate.promise
       state.commandRefusal = 'The side question could not be asked.'
       const composer = page.locator('#message')
-      const row = title => page.locator('.project-rail .coding-row', { hasText: title })
+      const row = title => page.locator('.conversation-rail .coding-row', { hasText: title })
       await composer.fill('/btw is this lost?')
       await page.keyboard.press('Enter')
       await page.locator('.slash-command-notice').getByText('Running /btw…').waitFor()
@@ -2168,7 +2119,7 @@ try {
       state.commandGate = gate.promise
       state.commandRefusal = null
       const composer = page.locator('#message')
-      const row = title => page.locator('.project-rail .coding-row', { hasText: title })
+      const row = title => page.locator('.conversation-rail .coding-row', { hasText: title })
       const status = page.locator('#message-queue-status .composer-status-text')
       await composer.fill('/think high')
       await page.keyboard.press('Enter')
@@ -2201,7 +2152,8 @@ try {
       await rail.getByRole('alert').getByRole('button', { name: 'Retry' }).click()
       await rail.locator('.project-toggle', { hasText: 'Harness web' }).waitFor()
       assert.deepEqual(await roles(), state.projects.map(() => 'listitem'))
-      assert.equal(await page.evaluate(() => document.activeElement?.id), 'projects-title', 'the banner went with its Retry button: focus stays in the rail')
+      // The banner went with its Retry button: focus stays in the rail, a frame after the rows.
+      await page.waitForFunction(() => document.activeElement?.id === 'projects-title')
     })
     await check('a project created while the list could not be read does not stand for the whole list', async () => {
       state.projectsUnavailable = true
@@ -2640,7 +2592,6 @@ try {
   sections.add(async () => {
     const { context, page, state, shot } = await open()
     const rail = page.locator('[data-view="chat"] .workspace-rail')
-    await rail.getByRole('button', { name: 'Coding', exact: true }).click()
     await rail.getByRole('heading', { name: 'Projects' }).waitFor()
     const creations = () => state.bodies.filter(item => item.method === 'POST' && item.path === '/api/projects')
     await check('a share choice without an approved root says an Administrator must assign one', async () => {
@@ -2818,7 +2769,7 @@ try {
     const { context, page, state, emitState, shot } = await open({ navigation: { ...coding, conversationId: c4 }, setup: addRemoteProject })
     const bar = page.locator('.coding-bar')
     const inspector = page.locator('.coding-inspector')
-    const rail = page.locator('.project-rail')
+    const rail = page.locator('.conversation-rail')
     await page.locator('#messages-title', { hasText: 'Tune the build' }).waitFor()
     await emitState(c4, agentA)
     const plainReads = () => state.requests.filter(r => r.path === `/api/projects/${p4}/storage` && r.search === '')
@@ -2895,8 +2846,8 @@ try {
   // A POST is not canceled by leaving the view. It still updates its project, never a later selection or dialog.
   for (const leave of [false, true]) sections.add(async () => {
     const { context, page, state, emitState } = await open({ navigation: coding })
-    await check(leave ? 'late creation respects leaving Coding and a newer dialog' : 'an unreadable creation receipt refreshes the project without reoffering a duplicate', async () => {
-      const group = page.locator('.project-rail .project-group', { hasText: 'Harness web' })
+    await check(leave ? 'late creation respects leaving Chat and a newer dialog' : 'an unreadable creation receipt refreshes the project without reoffering a duplicate', async () => {
+      const group = page.locator('.conversation-rail .project-group', { hasText: 'Harness web' })
       const create = group.getByRole('button', { name: 'New conversation' })
       const dialog = page.getByRole('dialog', { name: 'New coding conversation' })
       const url = `/api/projects/${p1}/conversations`
@@ -2937,38 +2888,237 @@ try {
   // 6. Phone layouts and the forced-colors palette.
   sections.add(async () => {
     const { context, page, state, overflow } = await open({ viewport: { width: 390, height: 844 } })
-    await check('phone: switching to a mode without a selection keeps the rail shown, and its content is the empty state', async () => {
-      await page.locator('#messages-title', { hasText: 'Plain chat' }).waitFor()
-      await page.getByRole('button', { name: 'Conversations' }).click()
-      await page.locator('[data-view="chat"] .workspace-rail').getByRole('button', { name: 'Coding', exact: true }).click()
-      await page.locator('.project-rail').getByRole('button', { name: /New project/ }).waitFor()
-      assert.equal(await page.locator('[data-view="chat"]').getAttribute('data-pane'), 'rail')
-      await page.getByRole('button', { name: 'Hide Projects' }).click()
-      await page.getByRole('heading', { name: 'Select a coding conversation or create a project' }).waitFor()
-      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
-    })
-    await check('phone: direct Chat and Coding buttons preserve both selections without reopening the rail', async () => {
-      const frame = page.locator('[data-view="chat"]')
-      const actions = frame.locator('.workspace-pane-actions')
-      await frame.getByRole('button', { name: 'Projects', exact: true }).click()
+    await check('phone: a row of either section opens its conversation as the content pane', async () => {
+      const frame = page.locator('[data-view="chat"]'), title = page.locator('#messages-title')
+      await title.filter({ hasText: 'Plain chat' }).waitFor()
+      const list = page.getByRole('button', { name: 'Conversations', exact: true })
+      await list.click()
       await frame.locator('.project-toggle', { hasText: 'Harness web' }).click()
-      await frame.locator('.coding-row', { hasText: 'Add the coding UI' }).click()
-      const title = page.locator('#messages-title')
-      await title.filter({ hasText: 'Add the coding UI' }).waitFor()
-      for (const mode of ['Chat', 'Coding', 'Chat']) {
-        await actions.getByRole('button', { name: mode, exact: true }).click()
-        await title.filter({ hasText: mode === 'Chat' ? 'Plain chat' : 'Add the coding UI' }).waitFor()
+      assert.equal(await frame.getAttribute('data-pane'), 'rail')
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      for (const [row, name] of [['.coding-row', 'Add the coding UI'], ['.conversation-row', 'Plain chat'], ['.coding-row', 'Add the coding UI']]) {
+        if (await frame.getAttribute('data-pane') !== 'rail') await list.click()
+        await frame.locator(row, { hasText: name }).click()
+        await title.filter({ hasText: name }).waitFor()
         assert.equal(await frame.getAttribute('data-pane'), 'content')
         assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
       }
       assert.equal(state.bodies.some(item => item.method === 'POST' && item.path.endsWith('/conversations')), false)
     })
-    await check('phone mode switch: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await check('phone list: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  })
+  // The list, both dialogs and the phone layout with a realistic number of rows, in both themes.
+  for (const theme of ['dark', 'light']) for (const [size, viewport] of [['desktop', { width: 1440, height: 900 }], ['tablet', { width: 820, height: 1100 }],
+    ['phone', { width: 390, height: 844 }], ['narrow', { width: 320, height: 640 }]]) sections.add(async () => {
+    const { context, page, state, emitState, shot, overflow } = await open({ viewport, theme, setup: s => {
+      s.projects = s.projects.map((item, index) => ({ ...item, conversationCount: index === 0 ? 3 : 0, lastActivityAt: stamp(40 - index) }))
+      for (const [index, name] of ['Home automation', 'Recipe site', 'Budget sheets', 'Photo archive', 'Old experiments'].entries())
+        s.projects.push(project(uuid(1500 + index), name, { conversationCount: index + 1, lastActivityAt: stamp(30 - index) }))
+      const titles = ['Compare the two backup plans', 'Summary of the parser review', 'Dinner ideas for the week', 'A very long title about moving the photo archive to the new drive',
+        'Travel checklist', 'Letter to the landlord', 'Which standing desk?', 'Notes from the call', 'Translate the manual', 'Birthday present', 'Garden plan', 'Router settings']
+      for (const [index, name] of titles.entries())
+        s.agentConversations[index % 3 ? agentA : agentB].push({ ...conversation(uuid(1600 + index), index % 3 ? agentA : agentB, name), lastActivityAt: stamp(50 - index) })
+      s.pendingQuestions = [{ conversationId: uuid(1601), agentId: agentA, runId: runQ, executionId: questionTool, conversationTitle: titles[1],
+        agentName: 'Coder', createdAt: stamp(12), reminderDueAt: stamp(27) }]
+    } })
+    const rail = page.locator('[data-view="chat"] .workspace-rail'), narrow = viewport.width < 721
+    const showList = async () => { if (narrow && !await rail.isVisible()) await page.getByRole('button', { name: 'Conversations', exact: true }).click() }
+    await check(`one list ${size} ${theme}: rows, sections and buttons fit`, async () => {
+      await page.locator('#messages-title', { hasText: 'Compare the two backup plans' }).waitFor()
+      await showList()
+      await rail.getByRole('button', { name: 'All projects (' + state.projects.length + ')' }).waitFor()
+      assert.equal(await rail.locator('.project-toggle').count(), 5)
+      const [chat, create] = await rail.locator('.rail-new-conversation').evaluateAll(buttons => buttons.map(button => { const { left, right, top } = button.getBoundingClientRect(); return { left, right, top } }))
+      if (size !== 'tablet') assert.ok(chat.top === create.top && chat.right < create.left, 'both ways to start are side by side')
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      await shot(`list-${size}-${theme}`)
+      await rail.locator('.project-toggle', { hasText: 'Harness web' }).click()
+      await rail.locator('.coding-row').first().waitFor()
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      await shot(`list-project-${size}-${theme}`)
+    })
+    await check(`one list ${size} ${theme}: a coding conversation shows its controls`, async () => {
+      await rail.locator('.coding-row', { hasText: 'Add the coding UI' }).click()
+      await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
+      await emitState(c1, agentA)
+      await page.locator('.coding-bar').getByText('harness/add-the-coding-ui-1000').waitFor()
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      await shot(`list-coding-${size}-${theme}`)
+      await showList()
+      if (narrow) await shot(`list-coding-rail-${size}-${theme}`)
+    })
+    await check(`both dialogs ${size} ${theme}: fit and name what they create`, async () => {
+      await rail.locator('.rail-new-conversation').first().click()
+      const chat = page.getByRole('dialog', { name: 'New conversation' })
+      await chat.getByRole('radio', { checked: true }).waitFor()
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      await shot(`new-conversation-${size}-${theme}`)
+      await page.keyboard.press('Escape')
+      await chat.waitFor({ state: 'detached' })
+      await showList()
+      await rail.locator('.rail-new-conversation').nth(1).click()
+      const create = page.getByRole('dialog', { name: 'New project' })
+      await create.getByLabel('Name').waitFor()
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      await shot(`new-project-${size}-${theme}`)
+    })
+    await check(`one list ${size} ${theme}: no unexpected requests or page errors`, () => assert.deepEqual(state.errors, []))
+    await context.close()
+  })
+  // Escape stops the shown response, and only when nothing else can have been meant (web/src/escapeStop.ts has the rules
+  // and their unit tests; here each open thing of the real page is tried while the main agent runs).
+  sections.add(async () => {
+    const gone = uuid(990), mainRun = uuid(631)
+    const { context, page, state, emitState } = await open({ navigation: coding,
+      composer: { drafts: { [gone]: 'A draft whose conversation is gone' }, queues: {}, conversations: { [gone]: { agentId: agentA, title: 'Gone chat' } } },
+      setup: s => {
+        addSubagents(s, c1, agentA)
+        s.cancelEnds = true
+        s.pullRequests[c1] = openPullRequest(c1, { projectId: p1, branchName: 'harness/add-the-coding-ui-1000' })
+      } })
+    const rail = page.locator('[data-view="chat"] .workspace-rail'), message = page.locator('#message')
+    const inspector = page.locator('.coding-inspector'), bar = page.locator('.coding-bar')
+    await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
+    await emitState(c1, agentA)
+    const stop = page.locator('.run-button')
+    const stopped = () => state.cancelledRuns ?? []
+    // Longer than both waiting rules: 600 ms after something closed, 1 s after a Stop.
+    const wait = () => page.waitForTimeout(1_150)
+    const press = async () => { await page.keyboard.press('Escape'); await page.waitForTimeout(200) }
+    const heading = page.locator('#messages-title')
+    const onPage = () => page.evaluate(() => document.activeElement?.blur())
+    const running = async (n) => {
+      state.transcripts[c1].runs.push(runOf(uuid(n), c1, 'running', 30 + n % 10))
+      await emitState(c1, agentA)
+      await stop.waitFor()
+      return uuid(n)
+    }
+    const opened = {
+      'the New conversation dialog': { open: () => rail.locator('.rail-new-conversation').first().click(),
+        shown: () => page.getByRole('dialog', { name: 'New conversation' }) },
+      'the New project dialog': { open: () => rail.getByRole('button', { name: 'New project', exact: true }).click(),
+        shown: () => page.getByRole('dialog', { name: 'New project' }) },
+      'Go to': { open: () => page.keyboard.press('Control+K'), shown: () => page.getByRole('listbox', { name: 'Destinations' }) },
+      // Focused anew: a message box that got its focus back from a closed dialog does not open the list (React hears no such focus).
+      'the command list': { open: async () => { await message.blur(); await message.fill('/') }, shown: () => page.getByRole('listbox', { name: 'Slash commands' }) },
+      'search results': { open: () => rail.getByRole('searchbox').fill('parser'), shown: () => rail.getByRole('group', { name: 'Search results' }) },
+      'an armed Confirm': { open: () => page.getByRole('button', { name: 'Remove orphaned unsent work for Gone chat' }).click(),
+        shown: () => page.getByRole('button', { name: 'Confirm remove', exact: true }) },
+      'the system status': { open: () => page.locator('.system-status summary').click(), shown: () => page.locator('.system-status[open]') },
+      'the pull request details': { open: () => bar.getByRole('button', { name: 'PR #12 Open' }).click(), shown: () => bar.locator('.pr-popover') },
+    }
+    for (const [name, item] of Object.entries(opened)) await check(`Escape with ${name} open stops nothing, nor does a second press right after`, async () => {
+      await stop.waitFor()
+      await item.open()
+      await item.shown().waitFor()
+      await page.keyboard.press('Escape')
+      await page.keyboard.press('Escape')
+      await page.waitForTimeout(200)
+      assert.deepEqual(stopped(), [])
+      // Whatever a press left open (it closes what has the focus) is put away before the next one.
+      if (await item.shown().isVisible()) assert.fail(`${name} stayed open`)
+      await message.fill('')
+      await wait()
+    })
+    await check('Escape leaves the agent alone while something is open without the focus', async () => {
+      // The system status closes itself when the focus leaves it; these two stay.
+      for (const name of ['the pull request details', 'search results']) {
+        await opened[name].open()
+        await opened[name].shown().waitFor()
+        await message.focus()
+        await wait()
+        await press()
+        assert.deepEqual(stopped(), [], name)
+        if (name === 'search results') await rail.getByRole('searchbox').fill('')
+        else await opened[name].open()
+        await opened[name].shown().waitFor({ state: 'detached' })
+      }
+      await wait()
+    })
+    await check('Escape in any field but the message box stops nothing', async () => {
+      await rail.getByRole('searchbox').focus()
+      await press()
+      await rail.getByText('Manage selected').click()
+      await rail.getByRole('textbox', { name: 'Title' }).focus()
+      await press()
+      assert.deepEqual(stopped(), [])
+      await rail.getByText('Manage selected').click()
+      await wait()
+    })
+    await check('Escape in a terminal goes to its program', async () => {
+      await inspector.getByRole('tab', { name: /^Terminal/ }).click()
+      await inspector.getByRole('button', { name: 'New terminal' }).click()
+      await inspector.getByRole('tab', { name: /Terminal 1/ }).waitFor()
+      const terminal = state.terminals[c1][0]
+      await emitState(c1, agentA)
+      await page.waitForFunction((id) => window.__sources.some(source => source.readyState !== 2 && source.url.endsWith(`/terminals/${id}/events?offset=0`)), terminal.id)
+      await page.evaluate(([match, data]) => window.__emit(match, 'terminal-output', data), [`/terminals/${terminal.id}/events`,
+        { sessionId: terminal.sessionId, status: 'running', exitCode: null, output: '. $ ', startOffset: 0, nextOffset: 4, outputBytes: 4, hasMore: false,
+          rows: 30, columns: 120, startedAt: stamp(40), completedAt: null, error: null }])
+      await inspector.locator('.interactive-terminal-scroll.interactive').click()
+      await press()
+      await wait()
+      await press()
+      for (let attempt = 0; attempt < 50 && terminalInput(state, terminal.id) !== '\x1b\x1b'; attempt++) await page.waitForTimeout(100)
+      assert.equal(terminalInput(state, terminal.id), '\x1b\x1b')
+      assert.deepEqual(stopped(), [])
+      await onPage()
+      await wait()
+    })
+    await check('Escape in a subagent view stops only that subagent, and never the main agent behind it', async () => {
+      const banner = page.getByRole('region', { name: 'Subagent view' })
+      const member = (name) => page.locator('.subagent-entries').getByRole('button', { name: new RegExp(`^(?:[a-z0-9-]+)?${name}`) })
+      await member('Lexer tests').click()
+      await banner.getByText('Lexer tests').waitFor()
+      await emitState(childConversations.finished, agentA)
+      await press()
+      assert.deepEqual(stopped(), [], 'a finished subagent has nothing to stop')
+      await member('Parser audit').click()
+      await banner.getByText('Parser audit').waitFor()
+      await emitState(childConversations.running, agentA)
+      await banner.getByRole('button', { name: 'Stop subagent', exact: true }).waitFor()
+      await press()
+      assert.deepEqual(stopped(), [subagentIds.running])
+      await member('Main').click()
+      await message.waitFor()
+      await wait()
+    })
+    await check('Escape from the message box stops the response once, however long it is held, and keeps the text', async () => {
+      assert.equal(await stop.getAttribute('aria-keyshortcuts'), 'Escape')
+      await message.fill('Half a sentence')
+      for (let repeat = 0; repeat < 5; repeat++) await page.keyboard.down('Escape')
+      await page.keyboard.up('Escape')
+      await stop.waitFor({ state: 'detached' })
+      assert.deepEqual(stopped().slice(1), [mainRun])
+      assert.equal(await message.inputValue(), 'Half a sentence')
+      assert.equal(await page.evaluate(() => document.activeElement?.id), 'message')
+    })
+    await check('a double press does not stop the queued message that follows; a later press does, from the page too', async () => {
+      await wait()
+      const second = await running(641)
+      await press()
+      const third = await running(642)
+      await page.keyboard.press('Escape')
+      await page.keyboard.press('Escape')
+      await page.waitForTimeout(200)
+      assert.deepEqual(stopped().slice(2), [second])
+      await wait()
+      await heading.click()
+      await onPage()
+      await press()
+      assert.deepEqual(stopped().slice(2), [second, third])
+      await stop.waitFor({ state: 'detached' })
+      await wait()
+      await press()
+      assert.equal(stopped().length, 4, 'nothing runs: Escape does nothing')
+    })
+    await check('Escape: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
   })
   // Subagents under the composer: Main first, live rates, drill-down into a child's live transcript, Back to Main,
   // finished children cleared at the parent's next turn, the coding variant, phones and forced colors.
-  const chat = { view: 'chat', agentId: agentA, conversationId: plain, settingsSection: 'connections', settingsRegistry: 'providers', chatMode: 'conversation' }
+  const chat = { view: 'chat', agentId: agentA, conversationId: plain, settingsSection: 'connections', settingsRegistry: 'providers' }
   const subagentEvents = (page, conversationId) => page.waitForFunction((match) => window.__sources.some(source => source.readyState !== 2 && source.url.includes(match)),
     `/conversations/${conversationId}/events`)
   const streamOpen = (page, conversationId) => page.evaluate((match) => window.__sources.some(source => source.readyState !== 2 && source.url.includes(match)),
@@ -2980,7 +3130,7 @@ try {
     await page.locator('#messages-title', { hasText: 'Plain chat' }).waitFor()
     await emitState(plain, agentA)
     const list = page.locator('.subagent-list')
-    await check('subagents: child conversations are not rows of the Chat rail', async () => {
+    await check('subagents: child conversations are not rows of the list', async () => {
       const rail = page.locator('[data-view="chat"] .workspace-rail')
       await rail.getByRole('button', { name: /Plain chat/ }).waitFor()
       assert.equal(await rail.getByText(/\[Subagent\]|Parser audit|Lexer tests|Docs sweep/).count(), 0)
@@ -3430,8 +3580,8 @@ try {
     await check('subagents (coding): no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
   })
-  // The bottom lock in Coding mode and in a subagent's transcript (test-scroll-lock.mjs covers Chat mode): each opens at its
-  // bottom, follows growth there, and switching conversations or modes, or coming Back to Main, keeps it.
+  // The bottom lock in a coding conversation and in a subagent's transcript (test-scroll-lock.mjs covers chats): each opens at
+  // its bottom, follows growth there, and switching conversations, or coming Back to Main, keeps it.
   sections.add(async () => {
     const paragraph = 'The step records what changed, why, and the checks that verified it before the next one started.'
     const filler = (conversationId, title, base) => Array.from({ length: 36 }, (_, i) => ({ id: uuid(base + i), conversationId, runId: null,
@@ -3488,21 +3638,21 @@ try {
       await grow(c2, agentB, 'Parser reply 1')
       await atBottom('grew after the switch')
     })
-    await check('scroll lock (coding): switching back, and to Chat mode and back, opens at the bottom', async () => {
+    await check('scroll lock (coding): switching back, and to a chat and back, opens at the bottom', async () => {
       await row('Add the coding UI')
       await title.filter({ hasText: 'Add the coding UI' }).waitFor()
       await emitState(c1, agentA)
       await transcript.getByText('Coding reply 1').waitFor()
       await settle()
       await atBottom('switched back')
-      await rail.getByRole('button', { name: 'Chat', exact: true }).click()
-      await title.filter({ hasNotText: 'Add the coding UI' }).waitFor()
-      await rail.getByRole('button', { name: 'Coding', exact: true }).click()
+      await rail.locator('.conversation-row', { hasText: 'Plain chat' }).click()
+      await title.filter({ hasText: 'Plain chat' }).waitFor()
+      await row('Add the coding UI')
       await title.filter({ hasText: 'Add the coding UI' }).waitFor()
       await emitState(c1, agentA)
       await transcript.getByText('Coding reply 1').waitFor()
       await settle()
-      await atBottom('back in Coding mode')
+      await atBottom('back from the chat')
     })
     await check('scroll lock (coding): a subagent transcript opens at its bottom and follows growth; Back to Main returns to the bottom', async () => {
       await entry(page, 'Parser audit').click()
@@ -3525,11 +3675,11 @@ try {
   sections.add(async () => {
     const { context, page, state, emitState } = await open({ search: `?agent=${agentA}&conversation=${childConversations.running}`,
       setup: s => addSubagents(s, plain, agentA) })
-    await check('subagents: a link to a child opens its parent with the child shown, in the parent’s mode', async () => {
+    await check('subagents: a link to a child opens its parent with the child shown', async () => {
       await page.locator('#messages-title', { hasText: 'Plain chat' }).waitFor()
       const banner = page.getByRole('region', { name: 'Subagent view' })
       await banner.getByText('Parser audit').waitFor()
-      assert.equal(await page.locator('.chat-mode-switch').getByRole('button', { name: 'Chat', exact: true }).getAttribute('aria-pressed'), 'true')
+      await page.locator('.conversation-row[aria-current="true"]', { hasText: 'Plain chat' }).waitFor()
       await subagentEvents(page, childConversations.running)
       await emitState(childConversations.running, agentA)
       await banner.getByText('Running').waitFor()
@@ -3546,16 +3696,14 @@ try {
   sections.add(async () => {
     const { context, page, state, emitState } = await open({ navigation: { ...coding, conversationId: childConversations.finished },
       setup: s => addSubagents(s, c1, agentA) })
-    await check('subagents (coding): a restored child opens inside its coding parent; neither rail lists children', async () => {
+    await check('subagents (coding): a restored child opens inside its coding parent; the list has no children', async () => {
       await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
       await page.getByRole('region', { name: 'Subagent view' }).getByText('Lexer tests').waitFor()
       await emitState(c1, agentA)
       await page.locator('.coding-bar').getByText('harness/add-the-coding-ui-1000').waitFor()
       const rail = page.locator('[data-view="chat"] .workspace-rail')
-      assert.equal(await rail.getByText(/\[Subagent\]/).count(), 0, 'Projects rail')
-      await rail.getByRole('group', { name: 'Chat page mode' }).getByRole('button', { name: 'Chat', exact: true }).click()
       await rail.getByRole('button', { name: /Plain chat/ }).waitFor()
-      assert.equal(await rail.getByText(/\[Subagent\]|Parser audit|Lexer tests|Docs sweep/).count(), 0, 'Chat rail')
+      assert.equal(await rail.getByText(/\[Subagent\]|Parser audit|Lexer tests|Docs sweep/).count(), 0)
     })
     await check('subagents (restored): no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
@@ -3648,11 +3796,11 @@ try {
       await page.locator('.coding-bar').getByText('harness/add-the-coding-ui-1000').waitFor()
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
       await shot(`phone-${width}-conversation`)
-      await page.getByRole('button', { name: 'Projects' }).click()
-      await page.locator('.project-rail').getByRole('group', { name: 'Chat page mode' }).waitFor()
+      await page.getByRole('button', { name: 'Conversations', exact: true }).click()
+      await page.locator('.conversation-rail .conversation-row', { hasText: 'Plain chat' }).waitFor()
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
       await shot(`phone-${width}-rail`)
-      await page.locator('.project-rail .coding-row', { hasText: 'Add the coding UI' }).click()
+      await page.locator('.conversation-rail .coding-row', { hasText: 'Add the coding UI' }).click()
       await page.locator('.coding-bar').waitFor()
       await page.getByRole('button', { name: /open the coding inspector/ }).click()
       const inspector = page.locator('.coding-inspector.open')
@@ -3702,8 +3850,8 @@ try {
       await page.keyboard.press('Escape')
     })
     if (width === 390) await check('phone: a conversation created from the rail opens as the content pane', async () => {
-      await page.getByRole('button', { name: 'Projects' }).click()
-      await page.locator('.project-rail .project-group', { hasText: 'Harness web' }).getByRole('button', { name: 'New conversation' }).click()
+      await page.getByRole('button', { name: 'Conversations', exact: true }).click()
+      await page.locator('.conversation-rail .project-group', { hasText: 'Harness web' }).getByRole('button', { name: 'New conversation' }).click()
       const dialog = page.getByRole('dialog', { name: 'New coding conversation' })
       await dialog.getByLabel('Title').fill('Fix the build')
       await page.keyboard.press('Escape')
@@ -3714,7 +3862,7 @@ try {
       await dialog.waitFor({ state: 'detached' })
       await page.locator('#messages-title', { hasText: 'Fix the build' }).waitFor()
       assert.equal(await page.locator('[data-view="chat"]').getAttribute('data-pane'), 'content')
-      assert.equal(await page.locator('.project-rail').isVisible(), false)
+      assert.equal(await page.locator('.conversation-rail').isVisible(), false)
     })
     await check(`phone ${width}px: no unexpected requests or page errors`, () => assert.deepEqual(state.errors, []))
     await context.close()
@@ -3739,11 +3887,11 @@ try {
         await page.locator('.coding-inspector.open .storage-offline').waitFor()
         assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
         await page.getByRole('button', { name: 'Back to the conversation' }).click()
-        await page.getByRole('button', { name: 'Projects' }).click()
-        await page.locator('.project-rail .project-storage-badge', { hasText: 'Offline' }).waitFor()
+        await page.getByRole('button', { name: 'Conversations', exact: true }).click()
+        await page.locator('.conversation-rail .project-storage-badge', { hasText: 'Offline' }).waitFor()
         assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
         await shot(`phone-${width}-storage-rail`)
-        await page.locator('.project-rail').getByRole('button', { name: /New project/ }).click()
+        await page.locator('.conversation-rail').getByRole('button', { name: /New project/ }).click()
         const dialog = page.getByRole('dialog', { name: 'New project' })
         await dialog.getByRole('group', { name: 'Storage' }).getByRole('button', { name: 'SMB share' }).click()
         await dialog.getByText('Mount options').click()
@@ -3802,27 +3950,28 @@ try {
     })
     const rail = page.locator('[data-view="chat"] .workspace-rail')
     const checksOfOwner = () => state.requests.filter(r => r.path === '/api/account/execution')
-    const create = page.getByRole('button', { name: /New project/ })
+    const create = page.locator('.project-new-conversation')
     await check('a regular account sees the execution requirement before any new project form or credential field', async () => {
       await rail.getByRole('button', { name: 'Plain chat' }).waitFor()
-      assert.equal(checksOfOwner().length, 0, 'ordinary Chat does no extra work')
-      await rail.getByRole('button', { name: 'Coding', exact: true }).click()
-      try {
-        await page.getByText('Checking project availability…', { exact: true }).waitFor()
-        assert.equal(await create.count(), 0)
-      } finally { hold.resolve() }
-      await page.getByRole('heading', { name: 'Project creation is unavailable here' }).waitFor()
-      assert.ok(checksOfOwner().length > 0 && checksOfOwner().every(r => r.method === 'GET'))
-      assert.equal(await create.count(), 0)
-      assert.equal(await page.locator('.project-new-conversation').count(), 0)
       const project = rail.locator('.project-toggle', { hasText: 'Harness web' })
-      if (await project.getAttribute('aria-expanded') !== 'true') await project.click()
+      await project.click()
       await rail.locator('.coding-row', { hasText: 'Add the coding UI' }).waitFor()
-      assert.equal(await rail.locator('.project-new-conversation').count(), 0)
+      assert.equal(await create.count(), 0, 'nothing to create while the check runs')
+      await rail.getByRole('button', { name: 'New project', exact: true }).click()
+      const checking = page.getByRole('dialog', { name: 'New project' }), refused = page.getByRole('dialog', { name: 'Project creation is unavailable here' })
+      try {
+        await checking.getByText('Checking project availability…', { exact: true }).waitFor()
+        assert.equal(await checking.locator('input').count(), 0)
+      } finally { hold.resolve() }
+      await refused.getByText(/Creating projects requires a Kubernetes installation/).waitFor()
+      assert.equal(await page.getByRole('dialog').locator('input').count(), 0)
+      assert.ok(checksOfOwner().length > 0 && checksOfOwner().every(r => r.method === 'GET'))
       await shot('desktop-no-execution')
+      await refused.getByRole('button', { name: 'Close', exact: true }).last().click()
+      await refused.waitFor({ state: 'detached' })
+      await rail.getByText('Open a project below to read its conversations. Creating a new branch requires Kubernetes.').waitFor()
+      assert.equal(await create.count(), 0)
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
-      await page.getByRole('button', { name: 'Switch to Chat' }).click()
-      await rail.getByRole('button', { name: 'Plain chat' }).waitFor()
       assert.equal(state.bodies.filter(r => r.path === '/api/projects').length, 0)
       assert.deepEqual(state.errors, [])
     })
@@ -3839,22 +3988,20 @@ try {
         value.environment = { state: 'stopped', reason: 'execution_unsupported', operator_action_required: false }
       },
     })
-    await check('the unsupported phone rail explains why creation is unavailable and keeps Chat reachable', async () => {
-      const rail = page.locator('.project-rail')
-      await page.getByRole('heading', { name: 'Project creation is unavailable here' }).waitFor()
-      await page.getByRole('button', { name: 'Switch to Chat' }).waitFor()
-      assert.equal(await page.locator('.workspace-pane-actions').getByRole('button', { name: 'Chat', exact: true }).count(), 0)
-      assert.equal(await page.locator('.jobs-inspector').count(), 0, 'no runtime panel for an absent conversation')
+    await check('without projects nothing is checked until New project, which explains why creation is unavailable', async () => {
+      const rail = page.locator('.conversation-rail')
+      await page.locator('#messages-title', { hasText: 'Plain chat' }).waitFor()
+      await page.getByRole('button', { name: 'Conversations', exact: true }).click()
+      await rail.getByRole('button', { name: 'Plain chat' }).waitFor()
+      assert.deepEqual(await rail.locator('.rail-section h3').allTextContents(), ['Chats'], 'no Projects section without a project')
+      assert.equal(state.requests.filter(r => r.path === '/api/account/execution').length, 0, 'a chat does no extra work')
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
-      await shot('phone-320-no-execution-content')
-      await page.getByRole('button', { name: 'Projects', exact: true }).click()
-      await rail.getByText(/Creating projects requires a Kubernetes installation/).waitFor()
-      assert.equal(await rail.getByRole('button', { name: /New project/ }).count(), 0)
-      assert.equal(await rail.getByRole('checkbox', { name: 'Show finished' }).count(), 0)
+      await rail.getByRole('button', { name: 'New project', exact: true }).click()
+      await page.getByRole('dialog', { name: 'Project creation is unavailable here' }).getByText(/Creating projects requires a Kubernetes installation/).waitFor()
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
       await shot('phone-320-no-execution')
-      await rail.getByRole('button', { name: 'Chat', exact: true }).click()
-      await page.locator('.rail-new-conversation').waitFor()
+      await page.keyboard.press('Escape')
+      await rail.getByRole('button', { name: 'New conversation', exact: true }).waitFor()
       assert.deepEqual(state.errors, [])
     })
     await context.close()
@@ -3873,7 +4020,7 @@ try {
       state.environment = { state: 'stopped', reason: null, operator_action_required: false }
       await retry.click()
       await retry.waitFor({ state: 'detached' })
-      await page.locator('.project-rail').getByRole('button', { name: /New project/ }).click()
+      await page.locator('.conversation-rail').getByRole('button', { name: /New project/ }).click()
       const dialog = page.getByRole('dialog', { name: 'New project' })
       const create = dialog.getByRole('button', { name: 'Create project' })
       const name = dialog.getByLabel('Name')
@@ -3908,7 +4055,7 @@ try {
     await check('Terminal and Runtime explain this user’s environment without requesting administrator diagnostics', async () => {
       await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
       await emitState(c1, agentA)
-      await page.locator('.project-rail').getByRole('button', { name: /New project/ }).waitFor()
+      await page.locator('.conversation-rail .project-new-conversation').waitFor()
       const inspector = page.locator('.coding-inspector')
       const terminal = inspector.getByRole('tab', { name: /^Terminal/ })
       const runtime = inspector.getByRole('tab', { name: /^Runtime/ })
@@ -3937,21 +4084,21 @@ try {
         value.holdEnvironment = hold.promise
       },
     })
-    await check('returning to Coding ignores the previous visit’s late status', async () => {
+    await check('returning to Chat ignores the previous visit’s late status', async () => {
       const rail = page.locator('[data-view="chat"] .workspace-rail')
-      const mode = name => rail.getByRole('button', { name, exact: true })
-      const firstRead = page.waitForRequest('**/api/account/execution')
-      await mode('Coding').click()
-      await firstRead
-      await mode('Chat').click()
-      await rail.getByRole('button', { name: 'Plain chat' }).waitFor()
+      const view = name => page.getByRole('banner').getByRole('button', { name, exact: true }).click()
+      const read = page.waitForRequest('**/api/account/execution')
+      await read
+      await rail.locator('.project-toggle', { hasText: 'Harness web' }).click()
+      await view('Help')
+      await page.locator('#help-content-title').waitFor()
       state.environment = { state: 'stopped', reason: null, operator_action_required: false }
       delete state.holdEnvironment
       try {
-        await mode('Coding').click()
-        await rail.getByRole('button', { name: /New project/ }).waitFor()
+        await view('Chat')
+        await rail.locator('.project-new-conversation').waitFor()
       } finally { hold.resolve() }
-      await rail.getByRole('button', { name: /New project/ }).click()
+      await rail.getByRole('button', { name: 'New project', exact: true }).click()
       await page.getByRole('dialog', { name: 'New project' }).waitFor()
       assert.equal(await page.getByRole('button', { name: 'Create project' }).isEnabled(), true)
       assert.deepEqual(state.errors, [])
@@ -3961,7 +4108,7 @@ try {
   })
   for (const receipt of ['truncated', 'contradictory']) sections.add(async () => {
     const { context, page, state } = await open({ navigation: coding, setup: value => { value.createReceipt = receipt } })
-    const rail = page.locator('.project-rail')
+    const rail = page.locator('.conversation-rail')
     await check(`a ${receipt} 201 after a clone retires submitted credentials and refreshes Projects without replay`, async () => {
       await rail.getByRole('button', { name: /New project/ }).click()
       const create = page.getByRole('dialog', { name: 'New project' })
@@ -4133,8 +4280,8 @@ try {
         { path: 'projects', kind: 'directory', changedFiles: 0, mentioned: false, otherConversations: 3, suggested: false },
         { path: 'notes.md', kind: 'file', changedFiles: 0, mentioned: false, otherConversations: 1, suggested: false }] }
     } })
-    if (width) await page.getByRole('button', { name: 'Projects' }).click()
-    const rail = page.locator('.project-rail'), dialog = page.getByRole('dialog', { name: 'New project' })
+    if (width) await page.getByRole('button', { name: 'Conversations', exact: true }).click()
+    const rail = page.locator('.conversation-rail'), dialog = page.getByRole('dialog', { name: 'New project' })
     const file = path => dialog.locator('.workspace-files li').getByRole('checkbox', { name: path })
     const root = dialog.getByRole('checkbox', { name: /the project’s root folder/ })
     const create = dialog.getByRole('button', { name: 'Create project and move conversation' })
@@ -4165,7 +4312,7 @@ try {
       await dialog.locator('.app-dialog-footer, .app-dialog-body').getByText('This conversation is still working').first().waitFor()
       assert.equal(state.bodies.some(item => item.path === '/api/projects'), false, 'nothing is created while it works')
       state.projectSources.refusal = null
-      const lists = () => state.requests.filter(item => item.path === `/api/agents/${agentA}/conversations`).length, listed = lists()
+      const lists = () => state.requests.filter(item => item.path === '/api/conversations').length, listed = lists()
       // The refused press gives its focus back a frame later (focusRestore.ts); the next one starts after that.
       await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0))))
       await dialog.getByRole('button', { name: 'Check again' }).press('Enter')
@@ -4219,7 +4366,7 @@ try {
       await page.locator('#messages-title', { hasText: 'Plain chat' }).waitFor()
       await emitState(plain, agentA)
       await page.locator('.coding-bar').getByText('harness/plain-chat-1000').waitFor()
-      if (width) await page.getByRole('button', { name: 'Projects' }).click()
+      if (width) await page.getByRole('button', { name: 'Conversations', exact: true }).click()
       await rail.getByText(/Project “Plain chat” created: moved “Plain chat”, copied 128 files/).waitFor()
       await rail.locator('.coding-row[aria-current="true"]', { hasText: 'Plain chat' }).waitFor()
     })
@@ -4229,7 +4376,7 @@ try {
   sections.add(async () => {
     const { context, page, state } = await open({ navigation: coding, setup: state => { state.projectSources = { entries: [] } } })
     await check('a chat that became a project after the user went elsewhere does not take the page back', async () => {
-      const rail = page.locator('.project-rail'), dialog = page.getByRole('dialog', { name: 'New project' }), response = Promise.withResolvers()
+      const rail = page.locator('.conversation-rail'), dialog = page.getByRole('dialog', { name: 'New project' }), response = Promise.withResolvers()
       await page.route('**/api/projects', async route => { if (route.request().method() === 'POST') await response.promise; return route.fallback() })
       await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
       await rail.getByRole('button', { name: /New project/ }).click()

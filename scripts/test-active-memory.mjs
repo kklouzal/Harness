@@ -38,9 +38,9 @@ function Agents() {
   const [agentMutations, setAgentMutations] = useState(new Set())
   const agentMutationsRef = useRef(new Set())
   const controls = useMemo(() => ({
-    selectedAgentIdRef: { current: fixture.agents[0].id }, conversationsRef: { current: [] },
+    selectedAgentIdRef: { current: fixture.agents[0].id }, directory: { held: () => [], remove() {} },
     composerSessionRef: { current: { drafts: {}, queues: {}, conversations: {} } }, agentMutationsRef, setAgents,
-    setConversations() {}, setSelectedConversationId() {}, setComposerDrafts() {}, setQueuedTurnsByConversation() {},
+    setSelectedConversationId() {}, setComposerDrafts() {}, setQueuedTurnsByConversation() {},
     setEditingQueuedTurn() {}, setEditingTurn() {},
     setComposerConversations() {}, setComposerSkills() {}, resetConversationState() {}, setPendingAttachmentWork() {}, acknowledgeContextControlChange() {},
     tryAcquireAgentMutation(id) {

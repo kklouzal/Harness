@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { companionFixtureBody } from './companion-test-fixture.mjs'
 import { attentionPage } from './attention-test-fixture.mjs'
+import { conversationList } from './conversation-list-fixture.mjs'
 import { installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
 import { isConversationState } from '../web/src/appState.ts'
 import { webAppBuild } from './web-build-fixture.mjs'
@@ -139,7 +140,8 @@ try {
       agent = { ...agent, ...request.postDataJSON() }; storedCount = 500
       return route.fulfill({ json: agent })
     }
-    if (pathname === `/api/agents/${agentId}/conversations`) return route.fulfill({ json: [conversation] })
+    if (pathname === '/api/projects') return route.fulfill({ json: [] })
+    if (pathname === '/api/conversations') return route.fulfill({ json: conversationList(url, [conversation]) })
     // Whole histories: every window reaches the first run.
     if (pathname === `/api/conversations/${conversationId}/history-window`) return route.fulfill({ json: { fromRunId: null } })
     if (pathname === `/api/conversations/${conversationId}/messages`) return route.fulfill({ json: messages })

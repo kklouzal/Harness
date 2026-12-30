@@ -5,6 +5,7 @@ import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { isConversationState } from '../src/appState.ts'
+import { conversationList } from '../../scripts/conversation-list-fixture.mjs'
 import { installFetchEventStreams, installSessionRoutes } from '../../scripts/session-test-fixture.mjs'
 import { webAppBuild } from '../../scripts/web-build-fixture.mjs'
 
@@ -79,7 +80,8 @@ try {
     if (url.origin !== origin) { errors.push('Unexpected external request'); return route.abort() }
     if (!pathname.startsWith('/api/')) return route.continue()
     if (pathname === '/api/agents') return route.fulfill({ json: [agent] })
-    if (pathname === `/api/agents/${agentId}/conversations`) return route.fulfill({ json: [conversation] })
+    if (pathname === '/api/projects') return route.fulfill({ json: [] })
+    if (pathname === '/api/conversations') return route.fulfill({ json: conversationList(url, [conversation]) })
     if (pathname.endsWith('/history-window')) return route.fulfill({ json: { fromRunId: null } })
     if (pathname === `/api/conversations/${conversationId}/messages`) return route.fulfill({ json: messages })
     if (pathname === `/api/conversations/${conversationId}/runs`) return route.fulfill({ json: fixtureRuns })

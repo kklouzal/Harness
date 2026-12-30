@@ -10,6 +10,7 @@ import { createRequire } from 'node:module'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { attentionPage } from '../../scripts/attention-test-fixture.mjs'
 import { bindingToolCatalog } from '../../scripts/companion-test-fixture.mjs'
+import { conversationList } from '../../scripts/conversation-list-fixture.mjs'
 import { authState, clientBootstrap, fixtureSessionContext, installSessionRoutes, installFetchEventStreams } from '../../scripts/session-test-fixture.mjs'
 import { webAppBuild } from '../../scripts/web-build-fixture.mjs'
 import { sectionPool } from '../../scripts/smoke-pool-fixture.mjs'
@@ -245,7 +246,7 @@ async function open(browser, origin, width, height, s) {
       return json(s.https)
     }
     if (pathname === '/api/agents') return json([{ id: agentId, ownerUserId: owner, name: 'Fixture agent', systemPrompt: 'Prompt', stepLimit: null, gender: null }])
-    if (pathname === `/api/agents/${agentId}/conversations`) return json([{ id: conversationId, ownerUserId: owner, agentId, title: 'Fixture conversation', providerId, providerName: 'Fixture provider', selectedModel: s.selectedModel, reasoningEffort: null, projectId: null, parentConversationId: null }])
+    if (pathname === '/api/conversations') return json(conversationList(url, [{ id: conversationId, ownerUserId: owner, agentId, title: 'Fixture conversation', providerId, providerName: 'Fixture provider', selectedModel: s.selectedModel, reasoningEffort: null, projectId: null, parentConversationId: null }]))
     if (pathname === `/api/conversations/${conversationId}/provider-selection`) {
       s.selectedModel = request.postDataJSON().model
       return json({ id: conversationId, ownerUserId: owner, agentId, title: 'Fixture conversation', providerId, providerName: 'Fixture provider', selectedModel: s.selectedModel, reasoningEffort: null, projectId: null, parentConversationId: null })

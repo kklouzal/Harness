@@ -13,6 +13,7 @@ import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { companionFixtureBody } from './companion-test-fixture.mjs'
 import { attentionPage } from './attention-test-fixture.mjs'
+import { conversationList } from './conversation-list-fixture.mjs'
 import { WORKSPACE_NAVIGATION_KEY as WORKSPACE_NAVIGATION_NAME } from '../web/src/workspaceNavigation.ts'
 import { fixtureRoutes, authState, fixtureStorageKey, fixtureUserId, installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
 import { sectionPool } from './smoke-pool-fixture.mjs'
@@ -303,7 +304,8 @@ async function route(state, request) {
   if (p === '/api/push/configuration') return json({ available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true })
   if (p === '/api/storage') return json({ error: 'Outside this fixture.' }, 503)
   if (p === '/api/https') return json({ supported: false, configured: false, state: 'unavailable', hostname: null })
-  if (p === `/api/agents/${agentA}/conversations`) return json([conversation(chat, 'Triage parser issues'), conversation(busy, 'Busy conversation')])
+  if (p === '/api/projects') return json([])
+  if (p === '/api/conversations') return json(conversationList(url, [conversation(chat, 'Triage parser issues'), conversation(busy, 'Busy conversation')]))
   if (p === '/api/commands') return json({ commands: [
     { name: 'mcp', description: 'List MCP servers, or turn servers and tools on or off for this conversation.', argumentHint: '[on|off|tools|tool|reconnect] [server] [tool]',
       source: 'builtin', kind: 'control', aliases: [], path: null, mcp: null },
@@ -589,8 +591,8 @@ async function check(name, action) {
 const credentialMode = (form, label) => form.getByRole('group', { name: 'Credential' }).getByRole('button', { name: label })
 const pressed = async (button) => await button.getAttribute('aria-pressed') === 'true'
 const SHARED = 'Shared (one for everyone)', PER_ACCOUNT = 'Per account (each person signs in)'
-const settingsNavigation = { view: 'settings', agentId: agentA, conversationId: chat, settingsSection: 'mcp', settingsRegistry: 'mcp', chatMode: 'conversation' }
-const chatNavigation = { view: 'chat', agentId: agentA, conversationId: chat, settingsSection: 'connections', settingsRegistry: 'providers', chatMode: 'conversation' }
+const settingsNavigation = { view: 'settings', agentId: agentA, conversationId: chat, settingsSection: 'mcp', settingsRegistry: 'mcp' }
+const chatNavigation = { view: 'chat', agentId: agentA, conversationId: chat, settingsSection: 'connections', settingsRegistry: 'providers' }
 
 async function open({ viewport = { width: 1440, height: 900 }, navigation, forcedColors = 'none', setup = null, role = 'Administrator' } = {}) {
   const state = fixture()
