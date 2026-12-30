@@ -117,7 +117,7 @@ async function route(state, request) {
   if (p === '/api/health/live') return json({ status: 'live' })
   if (p === '/api/health/ready') return json({ status: 'ready', database: 'ready' })
   if (p === '/api/me') return json({ id: fixtureUserId, displayName: 'Fixture user' })
-  // A running call asks once whether it can go on in the background; one on a device cannot.
+  // A running call asks whether it can go on in the background; here it cannot.
   if (method === 'GET' && /\/tool-executions\/[^/]+\/background$/.test(p)) return json({ available: false })
   if (p === '/api/provider/status') return json({ provider: 'Fixture', model: 'fixture-model', status: 'reachable', contextMaximum: 262144,
     contextCapabilityStatus: 'available', compatibilityStatus: 'compatible', reservedCompletionTokens: 4096, exactPromptCountingStatus: 'not_probed' })

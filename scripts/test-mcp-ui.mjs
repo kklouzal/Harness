@@ -573,6 +573,8 @@ async function route(state, request) {
     if (tail === 'history-window') return json({ fromRunId: null })
     if (tail === 'messages') return json(snapshot(id).messages)
     if (['runs', 'tool-executions', 'compactions', 'exec-jobs', 'attachments', 'reasoning-messages'].includes(tail)) return json([])
+    // A running MCP call asks whether it can go on in the background; here it cannot.
+    if (/^tool-executions\/[^/]+\/background$/.test(tail)) return json({ available: false })
     if (tail === 'subagents') return json({ items: [] })
     if (tail === 'pending-wake') return json({ wake: null })
     if (tail === 'execution-scopes') return json({ selectionRequired: false, scopes: [] })
