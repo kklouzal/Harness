@@ -18,6 +18,12 @@ use std::time::{Duration, Instant};
 /// A staged payload larger than this is not an update Harness could carry.
 const MAX_PAYLOAD_BYTES: u64 = 1024 * 1024 * 1024;
 const RUNNABLE_CHECK: Duration = Duration::from_secs(30);
+/// Longest a program is tried again while its file is still open for writing.
+const BUSY_WAIT: Duration = Duration::from_secs(5);
+#[cfg(windows)]
+const CANNOT_RUN_HINT: &str = "Antivirus or Smart App Control may have blocked it.";
+#[cfg(not(windows))]
+const CANNOT_RUN_HINT: &str = "This computer's system libraries may be too old for it: update the system, then run a new setup file.";
 pub const LAUNCHER_CONTRACT: i64 = 1;
 
 /// Frozen permanently with its routes (spec 18.1).
@@ -198,7 +204,7 @@ pub fn install_slot(paths: &Paths, version: &str, staged: &Path) -> Result<(), F
     std::fs::rename(&temp, &slot).map_err(|e| Failure::io("update slot", e))?;
     if !proves_version(&slot, version) {
         let _ = std::fs::remove_dir_all(parent);
-        return Err(Failure::new(codes::UPDATE_BLOCKED, format!("Version {version} cannot run on this computer. The current version stays. Antivirus or Smart App Control may have blocked it.")));
+        return Err(Failure::new(codes::UPDATE_BLOCKED, format!("Version {version} cannot run on this computer. The current version stays. {CANNOT_RUN_HINT}")));
     }
     let _ = std::fs::remove_file(staged);
     Ok(())
@@ -240,10 +246,23 @@ impl Drop for NoSystemDialogs {
     }
 }
 
+/// Starts a version. Linux runs no file that is open for writing, and a program being started elsewhere in this process,
+/// such as an agent's command, holds every file this one had open until it runs. That is over in moments, and a version
+/// must not be marked bad for it.
+fn start(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    let until = Instant::now() + BUSY_WAIT;
+    loop {
+        match command.spawn() {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy && Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
+            started => return started,
+        }
+    }
+}
+
 fn proves_version(slot: &Path, version: &str) -> bool {
     #[cfg(windows)]
     let _no_dialogs = NoSystemDialogs::new();
-    let Ok(mut child) = std::process::Command::new(slot).arg("print-version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return false };
+    let Ok(mut child) = start(std::process::Command::new(slot).arg("print-version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())) else { return false };
     let deadline = Instant::now() + RUNNABLE_CHECK;
     loop {
         match child.try_wait() {
@@ -309,7 +328,7 @@ fn spawn_detached(slot: &Path) -> std::io::Result<std::process::Child> {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    command.spawn()
+    start(&mut command)
 }
 
 /// The launcher's whole job (spec 18.1): start the current version, check a pending one, then exit.
@@ -628,6 +647,24 @@ mod tests {
         let started = Instant::now();
         assert_eq!(run_launcher(&paths, Duration::from_secs(60)).unwrap(), LauncherOutcome::Started("1.0.0".into()));
         assert!(started.elapsed() < Duration::from_secs(2), "the launcher does not wait on the running app");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// What a program started at the same moment does to a slot that was just written.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_slot_still_open_for_writing_is_tried_again_not_marked_bad() {
+        let (paths, root) = paths();
+        install_script(&paths, "2.0.0", "exit 0");
+        let writing = std::fs::OpenOptions::new().append(true).open(paths.slot("2.0.0")).unwrap();
+        let busy = std::process::Command::new(paths.slot("2.0.0")).spawn().unwrap_err();
+        assert_eq!(busy.kind(), std::io::ErrorKind::ExecutableFileBusy);
+        let closes = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(writing);
+        });
+        assert!(proves_version(&paths.slot("2.0.0"), "2.0.0"));
+        closes.join().unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 
