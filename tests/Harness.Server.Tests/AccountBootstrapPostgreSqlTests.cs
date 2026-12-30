@@ -70,6 +70,20 @@ public sealed class AccountBootstrapPostgreSqlTests(PrivatePostgresSchema schema
         Assert.Equal("no_chat_provider", refusal.GetProperty("code").GetString());
         // The first Administrator is told where the missing step is, not to ask an Administrator.
         Assert.Contains("Settings → Connections", refusal.GetProperty("error").GetString(), StringComparison.Ordinal);
+        // A coding conversation gives the same answer, before a branch or anything else is made for it.
+        var project = Guid.NewGuid();
+        await using (var connection = new NpgsqlConnection(schema.ConnectionString))
+        {
+            await connection.OpenAsync(Token);
+            await using var insert = new NpgsqlCommand("INSERT INTO projects(id,owner_user_id,name,default_branch,state,main_commit) VALUES(@id,@owner,'First','main','ready',repeat('a',40))", connection);
+            insert.Parameters.AddWithValue("id", project);
+            insert.Parameters.AddWithValue("owner", owner!.Value);
+            await insert.ExecuteNonQueryAsync(Token);
+        }
+        using var coding = await browser.SendAsync(HttpMethod.Post, $"/api/projects/{project}/conversations", new { agentId = agent, title = "first" });
+        Assert.Equal(HttpStatusCode.Conflict, coding.StatusCode);
+        Assert.Equal(refusal.ToString(), (await coding.Content.ReadFromJsonAsync<JsonElement>(Token)).ToString());
+        Assert.Equal(0L, await ScalarAsync<long>("SELECT (SELECT count(*) FROM conversations WHERE owner_user_id=@id)+(SELECT count(*) FROM project_branches WHERE owner_user_id=@id)", owner.Value));
         // The status read says the same state by code, so the web shows a setup hint instead of an outage.
         using var status = await browser.SendAsync(HttpMethod.Get, "/api/provider/status");
         Assert.Equal(HttpStatusCode.ServiceUnavailable, status.StatusCode);
