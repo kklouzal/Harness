@@ -223,6 +223,7 @@ internal sealed class NativeWorkerClient : INativeWorkerClient, IDisposable
     {
         using var message = Message(HttpMethod.Post, "v1/turns", call, JsonBytes(start));
         message.Headers.Add(NativeBridgeLimits.StepsHeader, "1");
+        message.Headers.Add(NativeBridgeLimits.KeptHeader, "1");
         var response = await _client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         try
         {
@@ -263,7 +264,6 @@ internal sealed class NativeTurnPump
     private readonly CancellationTokenSource _lifetime = new();
     private readonly HashSet<string> _advertised;
     private readonly HashSet<string> _seenStarts = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _seenCalls = new(StringComparer.Ordinal);
     private readonly Dictionary<long, CancellationTokenSource> _running = [];
     private readonly Dictionary<Guid, GuidanceOffer> _offers = [];
     private readonly Dictionary<Guid, RunSteeringInstruction> _steered = [];
@@ -273,6 +273,7 @@ internal sealed class NativeTurnPump
     private readonly StringBuilder _partialContent = new();
     private readonly StringBuilder _partialReasoning = new();
     private readonly CancellationTokenSource _steeringStop = new();
+    private readonly Lock _cancelGate = new();
     private Task _cancelRequest = Task.CompletedTask;
     private Exception? _callbackFailure;
     private Exception? _bridgeFailure;
@@ -325,7 +326,7 @@ internal sealed class NativeTurnPump
     internal async Task<HarnessTurnResult> RunAsync()
     {
         var start = EncodeStart();
-        using var callerLink = _caller.Register(BeginCancel);
+        using var callerLink = _caller.Register(() => BeginCancel());
         Task? steering = null;
         HttpResponseMessage? response = null;
         try
@@ -413,12 +414,18 @@ internal sealed class NativeTurnPump
         }
     }
 
-    private void BeginCancel()
+    // The request that tells the worker, for a caller that must not overtake it.
+    private Task BeginCancel()
     {
-        if (Interlocked.Exchange(ref _cancelRequested, 1) != 0) return;
-        _cancelRequest = RequestCancelAsync();
+        lock (_cancelGate)
+        {
+            if (Volatile.Read(ref _cancelRequested) != 0) return _cancelRequest;
+            Volatile.Write(ref _cancelRequested, 1);
+            _cancelRequest = RequestCancelAsync();
+        }
         try { _lifetime.CancelAfter(NativeBridgeLimits.CancelSettlement); }
         catch (ObjectDisposedException) { /* The turn already finished. */ }
+        return _cancelRequest;
     }
 
     private async Task RequestCancelAsync()
@@ -626,8 +633,8 @@ internal sealed class NativeTurnPump
         // The server's own bounds apply to what a worker says the model asked for. The worker cannot name anything but a tool.
         try { ProviderResultContract.ValidateToolCall(call); }
         catch (ProviderProtocolException) { throw Violation("A native worker sent an invalid tool call."); }
-        if (!_advertised.Contains(call.Name)) throw Violation("A native worker invoked a tool this turn did not advertise.");
-        if (!_seenCalls.Add(call.CallId)) throw Violation("A native worker repeated a tool call.");
+        if (call.Refusal is { } refusal ? !ProviderResultContract.ValidText(refusal, ExecTool.MaxErrorLength) : !_advertised.Contains(call.Name))
+            throw Violation("A native worker invoked a tool this turn did not advertise.");
         if (wire.OversizedArgumentBytes is <= HarnessProviderLimits.MaxToolArgumentsBytes) throw Violation("A native worker misreported an oversized tool call.");
         var preceding = ProviderResultContract.ValidateOrderedOutput(frame.Output ?? []);
         // That output is held until answered as well, so it counts against the stream's bound like any other output.
@@ -680,6 +687,8 @@ internal sealed class NativeTurnPump
                 lock (_running) _running.Remove(seq);
                 token.Dispose();
             }
+            // A stop that ended the callback goes first, so the worker ends its turn as stopped and not on a failed tool.
+            if (reply.Error == NativeTurnReply.ErrorCancelled && _caller.IsCancellationRequested) await BeginCancel();
             // The result is recorded on this side already. Failing to tell the worker cannot change that, and never causes a rerun.
             try { await _worker.PostTurnAsync(_call, "reply", reply, CancellationToken.None); }
             catch (NativeBridgeConflictException) { /* The native side cancelled this callback, or the turn ended first. */ }

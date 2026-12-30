@@ -135,35 +135,76 @@ public sealed class TextualToolCallTests
     public void CorrectionNamesTheToolAndDefectWithoutEchoingArguments()
     {
         var detection = Detect(ProductionReply)!;
-        var correction = TextualToolCall.Correction(detection);
+        var correction = TextualToolCall.Correction(detection, HarnessToolCatalog.All);
         Assert.Equal(
             "[Harness runtime correction] An assistant reply in this turn contained a call to the `exec` tool written as plain text " +
             "with a repeated <tool_call> opener. It was not delivered as a structured tool call, so Harness executed nothing from it. " +
             "To run a tool, call it again through the tool interface with exactly one <tool_call> envelope per call " +
-            "(one opener and one closer); otherwise answer normally.",
+            "(one opener and one closer). A correct call to `exec` has arguments like {\"command\":\"<command>\"}. If you need no tool, answer normally.",
             correction);
+        var plainly = TextualToolCall.Correction(detection, HarnessToolCatalog.All, plainly: true);
+        Assert.Equal(
+            "[Harness runtime correction] Your last replies tried to call tools, and none of those calls ran. The last one was " +
+            "a call to the `exec` tool written as plain text with a repeated <tool_call> opener. Do not write a tool call into your answer: " +
+            "no tags, no code block, no JSON. Make the call with the tool interface. A correct call to `exec` has arguments like " +
+            "{\"command\":\"<command>\"}. If you cannot make the call, answer the user in plain words.",
+            plainly);
         Assert.DoesNotContain("grep", correction, StringComparison.Ordinal);
         Assert.DoesNotContain("/workspaces", correction, StringComparison.Ordinal);
 
         var several = TextualToolCall.Correction(new(3, [ExecTool.Name, FileTools.ReadName],
-            [TextualToolCall.RepeatedOpener, TextualToolCall.RepeatedCloser, TextualToolCall.MissingCloser]));
+            [TextualToolCall.RepeatedOpener, TextualToolCall.RepeatedCloser, TextualToolCall.MissingCloser]), HarnessToolCatalog.All);
         Assert.Contains("contained 3 tool calls (`exec`, `file_read`) written as plain text with a repeated <tool_call> opener, " +
             "a repeated </tool_call> closer and a missing </tool_call> closer.", several, StringComparison.Ordinal);
         Assert.Contains("written as plain text that the provider did not parse.",
-            TextualToolCall.Correction(new(1, [ExecTool.Name], [])), StringComparison.Ordinal);
+            TextualToolCall.Correction(new(1, [ExecTool.Name], []), HarnessToolCatalog.All), StringComparison.Ordinal);
     }
 
     [Fact]
-    public void ExhaustedFailureIsActionableBoundedAndArgumentFree()
+    public void TheFailureAfterTheLimitSaysWhatHappenedAndWhatToDo()
     {
-        var message = TextualToolCall.ExhaustedMessage("TensorFold", Detect(ProductionReply)!);
+        var message = BadToolCalls.LimitMessage("TensorFold", TextualToolCall.Problem(Detect(ProductionReply)!));
         Assert.Equal(
-            "TensorFold returned a call to the `exec` tool as plain text instead of a structured tool call 3 times in this run " +
-            "(latest with a repeated <tool_call> opener). Harness executed none of them and stopped after the correction limit. " +
-            "Check the provider's tool-call parser and chat template for this model, then continue the conversation.",
+            "TensorFold sent only tool calls that cannot run, 10 replies in a row. Harness ran none of them, told the model each time what was wrong, " +
+            "and stopped. The last problem: a call to the `exec` tool was written as plain text with a repeated <tool_call> opener. " +
+            "Send a message to go on. If it happens again, check this model's chat template and its server's tool-call parser.",
             message);
-        Assert.True(message.Length < 1_000);
-        Assert.Equal(2, TextualToolCall.MaxCorrectionsPerRun);
+        Assert.True(BadToolCalls.LimitMessage("TensorFold", new string('x', 5_000)).Length < 1_000);
+    }
+
+    [Fact]
+    public void AReplyCountsOnceAndAValidCallStartsTheCountAgain()
+    {
+        var streak = new BadToolCallStreak(1);
+        streak.Observe("2", valid: false);
+        streak.Observe("2", valid: false);
+        Assert.Equal((2, false), (streak.Count, streak.Plain));
+        streak.Observe(null, valid: false);
+        Assert.Equal((3, true, false), (streak.Count, streak.Plain, streak.Exhausted));
+        // A valid call makes the whole reply good, whichever comes first.
+        streak.Observe("4", valid: false);
+        streak.Observe("4", valid: true);
+        streak.Observe("4", valid: false);
+        Assert.Equal(0, streak.Count);
+        for (var reply = 5; reply < 15; reply++) streak.Observe(reply.ToString(System.Globalization.CultureInfo.InvariantCulture), valid: false);
+        Assert.True(streak.Exhausted);
+    }
+
+    [Fact]
+    public void EveryToolHasAShortExampleWithItsRequiredProperties()
+    {
+        foreach (var tool in HarnessToolCatalog.KnownTools)
+        {
+            var example = Assert.IsType<string>(BadToolCalls.Example(tool));
+            Assert.InRange(example.Length, 2, 600);
+            using var json = System.Text.Json.JsonDocument.Parse(example);
+            Assert.Equal(ToolCallNormalizer.ForegroundSchema(tool.Name).Required.Order(StringComparer.Ordinal),
+                json.RootElement.EnumerateObject().Select(property => property.Name).Order(StringComparer.Ordinal));
+        }
+        var admission = BadToolCalls.Plainly(new string('e', 2_000), new HarnessToolCall("c", ExecTool.Name, "{"),
+            HarnessToolCatalog.All.Single(tool => tool.Name == ExecTool.Name));
+        Assert.Equal(ExecTool.MaxErrorLength, admission.Length);
+        Assert.EndsWith("If you cannot make the call, say so in your answer.", admission, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -319,19 +360,14 @@ public sealed class TextualToolCallTests
         Assert.Equal(
             "[Harness runtime correction] An assistant reply in this turn contained a call to the `exec` tool written as plain text " +
             "that the provider did not parse. It was not delivered as a structured tool call, so Harness executed nothing from it. " +
-            "To run a tool, call it again through the tool interface; otherwise answer normally.",
-            TextualToolCall.Correction(detection));
-        Assert.Equal(
-            "TensorFold returned a call to the `exec` tool as plain text instead of a structured tool call 3 times in this run. " +
-            "Harness executed none of them and stopped after the correction limit. " +
-            "Check the provider's tool-call parser and chat template for this model, then continue the conversation.",
-            TextualToolCall.ExhaustedMessage("TensorFold", detection));
+            "To run a tool, call it again through the tool interface. A correct call to `exec` has arguments like {\"command\":\"<command>\"}. " +
+            "If you need no tool, answer normally.",
+            TextualToolCall.Correction(detection, HarnessToolCatalog.All));
+        Assert.Equal("a call to the `exec` tool was written as plain text that the provider did not parse.", TextualToolCall.Problem(detection));
 
         var unclosed = Detect(DsmlRead[..^DsmlClose.Length])!;
         Assert.Contains("written as plain text with a missing closing DSML calls tag. ",
-            TextualToolCall.Correction(unclosed), StringComparison.Ordinal);
-        Assert.Contains("in this run (latest with a missing closing DSML calls tag). ",
-            TextualToolCall.ExhaustedMessage("TensorFold", unclosed), StringComparison.Ordinal);
+            TextualToolCall.Correction(unclosed, HarnessToolCatalog.All), StringComparison.Ordinal);
     }
 
     [Fact]

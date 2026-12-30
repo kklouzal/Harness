@@ -217,7 +217,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 };
                 var bodies = new List<string>();
                 var compared = new List<(string[] Rebuilt, string[] Sent)>();
-                var (steps, failures, calls, corrections) = (0, 0, 0, 0);
+                var (steps, failures, calls) = (0, 0, 0);
                 using var client = new HttpClient(new StubHandler(async request =>
                 {
                     bodies.Add(await request.Content!.ReadAsStringAsync());
@@ -236,7 +236,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     switch (random.Next(5))
                     {
                         case 0: return Sse(HttpStatusCode.OK, LengthStream("Cut " + Text()));
-                        case 1 when ++corrections <= TextualToolCall.MaxCorrectionsPerRun:
+                        case 1:
                             return Sse(HttpStatusCode.OK, TextStream(TextualToolCallTests.DsmlReply));
                         case 2:
                             return Sse(HttpStatusCode.OK, ToolStream($"call-{++calls}", ExecTool.Name, "{\"command\":\"printf one\"}",
@@ -262,7 +262,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                         await QueueToolReplayContinuationAsync(fixture);
                     if (random.Next(2) == 0) await ExecuteAsync(fixture.ConnectionString, "UPDATE runs SET step_limit=@value WHERE conversation_id=@id AND status='queued'",
                         fixture.ConversationId, random.Next(1, 5));
-                    (steps, corrections) = (random.Next(2, 9), 0);
+                    steps = random.Next(2, 9);
                     (stored, var claim) = await ClaimStoredAsync(fixture.ConnectionString, providerType);
                     // Notices that waited for the next turn are part of its input.
                     for (var count = random.Next(0, 3); count > 0; count--) await WakeAsync();

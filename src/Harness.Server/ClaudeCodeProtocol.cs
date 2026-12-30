@@ -132,6 +132,11 @@ internal static class ClaudeCodeProtocol
         catch (JsonException) { return false; }
     }
 
+    private const int MaxRefusalBytes = 64 * 1024;
+
+    /// <summary>Whether a user frame carries Claude Code's own answer to a call it did not run.</summary>
+    internal static bool IsRefusal(ReadOnlySpan<byte> frame) => frame.Length <= MaxRefusalBytes && frame.IndexOf("<tool_use_error>"u8) >= 0;
+
     internal static string String(JsonElement value, string name, int maximum) =>
         value.ValueKind == JsonValueKind.Object && value.TryGetProperty(name, out var item)
             ? ScalarString(item, maximum) : throw Failure("missing native field");

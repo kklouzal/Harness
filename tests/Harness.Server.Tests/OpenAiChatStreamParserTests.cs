@@ -509,7 +509,6 @@ public sealed class OpenAiChatStreamParserTests
         var exception = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderCompletionLimitException>(() =>
             Parse(stream));
 
-        Assert.False(exception.CutToolCallIdentityMissing);
         Assert.Equal("Writing the file.", exception.PartialTurn.Content);
         // Every call in the stopped response is reported, even one whose JSON looks complete.
         Assert.Equal(
@@ -521,8 +520,9 @@ public sealed class OpenAiChatStreamParserTests
         Assert.Equal(["c1", "c2"], cut.Select(call => call.CallId));
     }
 
+    // The call is kept under a stand-in, so that the model is told it was cut and the run goes on.
     [Fact]
-    public async Task LengthBeforeAToolCallHasAnIdentityLeavesNoAnswerableCall()
+    public async Task LengthBeforeAToolCallHasAnIdentityLeavesACallThatCanBeAnswered()
     {
         var stream = Chunk("{\"tool_calls\":[{\"index\":0,\"type\":\"function\",\"function\":{\"arguments\":\"{\"}}]}")
             + Chunk("{}", "length") + Done;
@@ -530,9 +530,38 @@ public sealed class OpenAiChatStreamParserTests
         var exception = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderCompletionLimitException>(() =>
             Parse(stream));
 
-        Assert.True(exception.CutToolCallIdentityMissing);
-        Assert.Empty(exception.CutToolCalls);
-        Assert.False(OutputLimitContinuation.CanRecover(exception));
+        var cut = Assert.Single(exception.CutToolCalls);
+        Assert.Equal((HarnessToolCall.Unnamed, "{"), (cut.Name, cut.ArgumentsJson));
+        Assert.Matches("^[0-9a-f]{9}$", cut.Id);
+        Assert.True(OutputLimitContinuation.CanRecover(exception, 0));
+    }
+
+    // Any of these is something a model can write, so none of them ends the run.
+    [Theory]
+    [InlineData("\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"\",\"arguments\":\"{}\"}", "a", HarnessToolCall.Unnamed)]
+    [InlineData("\"id\":\"a\",\"type\":\"function\",\"function\":{\"arguments\":\"{}\"}", "a", HarnessToolCall.Unnamed)]
+    [InlineData("\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\" exec\\n\",\"arguments\":\"{}\"}", "a", "exec")]
+    [InlineData("\"id\":\"\",\"type\":\"function\",\"function\":{\"name\":\"exec\",\"arguments\":\"{}\"}", null, "exec")]
+    [InlineData("\"type\":\"function\",\"function\":{\"name\":\"exec\",\"arguments\":\"{}\"}", null, "exec")]
+    public async Task ACallWithoutAUsableIdOrNameIsKept(string call, string? id, string name)
+    {
+        var turn = await Parse(Chunk("{\"tool_calls\":[{\"index\":0," + call + "}]}", "tool_calls") + Done);
+        var received = Assert.Single(turn.ToolCalls);
+        Assert.Equal((name, "{}"), (received.Name, received.ArgumentsJson));
+        if (id is null) Assert.Matches("^[0-9a-f]{9}$", received.Id);
+        else Assert.Equal(id, received.Id);
+    }
+
+    [Fact]
+    public async Task CallsWithOneIdAreBothKeptAndAnnouncedOnce()
+    {
+        var starts = new List<string>();
+        var stream = Chunk("{\"tool_calls\":[{\"index\":0,\"id\":\"same\",\"type\":\"function\",\"function\":{\"name\":\"exec\",\"arguments\":\"{}\"}},"
+            + "{\"index\":1,\"id\":\"same\",\"type\":\"function\",\"function\":{\"name\":\"file_read\",\"arguments\":\"{}\"}}]}", "tool_calls") + Done;
+        var turn = await OpenAiChatStreamParser.ParseAsync(new MemoryStream(Encoding.UTF8.GetBytes(stream)),
+            onToolCallStarted: (call, _) => { starts.Add(call.Name); return ValueTask.CompletedTask; });
+        Assert.Equal(["exec", "file_read"], turn.ToolCalls.Select(call => call.Name));
+        Assert.Equal(["exec"], starts);
     }
 
     [Fact]
@@ -707,14 +736,6 @@ public sealed class OpenAiChatStreamParserTests
             + Chunk("{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"other\"}}]}", "tool_calls") + Done, "changed");
         await Reject(Chunk("{\"tool_calls\":[{\"index\":1}]}", "tool_calls") + Done, "out-of-order");
         await Reject(Chunk("{\"content\":\"x\"}", "tool_calls") + Done, "finish reason");
-        await Reject(
-            Chunk("{\"tool_calls\":[{\"index\":0,\"id\":\" padded \"}]}", "tool_calls") + Done,
-            "tool-call ID");
-        await Reject(
-            Chunk("{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\""
-                  + new string('n', HarnessProviderLimits.MaxToolNameLength + 1)
-                  + "\",\"arguments\":\"{}\"}}]}", "tool_calls") + Done,
-            "tool name");
     }
 
     [Fact]

@@ -72,7 +72,7 @@ internal sealed record ThinkingControl(string? Keyword, JsonElement? OnValue = n
             kwargs["enable_thinking"] = JsonSerializer.SerializeToElement(effort.GetString() != "none");
     }
 
-    private static Dictionary<string, object?> TemplateArguments(Dictionary<string, object?> payload)
+    internal static Dictionary<string, object?> TemplateArguments(Dictionary<string, object?> payload)
     {
         if (!payload.TryGetValue("chat_template_kwargs", out var existing))
             payload["chat_template_kwargs"] = existing = new Dictionary<string, object?>();
@@ -313,7 +313,8 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
                 entry.Timestamp = clock.GetTimestamp();
                 // A configured override keeps its choices while the server gives no answer (it timed out, say); what the
                 // server would have added (its levels, its media support) is asked for again as soon as any unknown result.
-                entry.Lifetime = discovered is null || profile.Selections.Count == 0 ? TimeSpan.FromMinutes(1) : TimeSpan.FromMinutes(10);
+                entry.Lifetime = discovered is null || profile is { Selections.Count: 0, ReplayPolicy: ProviderReasoningReplayPolicy.Unknown }
+                    ? TimeSpan.FromMinutes(1) : TimeSpan.FromMinutes(10);
                 entry.Initialized = true;
                 if (logger?.IsEnabled(LogLevel.Information) == true)
                     logger.LogInformation("Thinking profile for provider {ProviderId}, model {Model}: {Source}, {Selections}",
@@ -348,12 +349,15 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
         using var metadata = provider.Type == ProviderTypes.TensorFold
             ? await SendAsync(provider, "v1/tokenize", ProbePayload(provider), cancellationToken)
             : await SendAsync(provider, provider.Type == ProviderTypes.Vllm ? "tokenizer_info" : "props", null, cancellationToken);
-        if (metadata is null || provider.Type == ProviderTypes.TensorFold
+        // vLLM serves its tokenizer's metadata only when it is started to, and renders prompts without it.
+        if (metadata is null && provider.Type != ProviderTypes.Vllm || metadata is not null && provider.Type == ProviderTypes.TensorFold
             && !ValidTensorFoldEnvelope(provider, metadata.RootElement)) return ProviderThinkingProfile.Unknown;
-        var profile = ProviderThinkingProfiles.FromMetadata(provider.Type, metadata.RootElement);
+        var profile = metadata is null ? ProviderThinkingProfile.Unknown
+            : ProviderThinkingProfiles.FromMetadata(provider.Type, metadata.RootElement);
+        profile = await DiscoverReplayAsync(provider, profile, cancellationToken);
         if (provider.Type == ProviderTypes.LlamaCpp && (profile.SupportsImages == true || profile.SupportsVideos == true)
             // A sleeping server answers /props but must load its model again to count; reading a catalog must not wake it.
-            && !(metadata.RootElement.TryGetProperty("is_sleeping", out var sleeping) && sleeping.ValueKind == JsonValueKind.True)
+            && !(metadata!.RootElement.TryGetProperty("is_sleeping", out var sleeping) && sleeping.ValueKind == JsonValueKind.True)
             && !await CountsChatInputAsync(provider, cancellationToken))
             profile = profile with { SupportsImages = false, SupportsVideos = false };
         // llama.cpp already rendered each level it lists, so only TensorFold's declarations need the render probes.
@@ -390,6 +394,76 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
         // not refute an authoritative generation control or collapse its tiers.
         return profile.WithValidatedSelections(stable.ToDictionary(pair => pair.Key,
             pair => pair.Value.Control, StringComparer.Ordinal), toggle);
+    }
+
+    // The two switches the templates in use have for the reasoning of earlier turns: Qwen's and Gemma's, and GLM's. A template
+    // ignores the one it does not know, so one render tries both.
+    private static readonly string[] ReplaySwitches = ["preserve_thinking", "clear_thinking"];
+    private const string ReplayedStep = "KEPTSTEP";
+    private const string ReplayedReply = "KEPTREPLY";
+
+    // Whether a template renders the reasoning of an earlier turn, by itself or with its own switch: the server renders a short
+    // conversation whose first turn has reasoning in it, and the rendered text shows it. Nothing is generated. llama.cpp states
+    // it among its template's capabilities, and TensorFold states whether the template keeps it by itself.
+    private async Task<ProviderThinkingProfile> DiscoverReplayAsync(ProviderConfig provider, ProviderThinkingProfile profile,
+        CancellationToken cancellationToken)
+    {
+        if (profile.ReplayPolicy == ProviderReasoningReplayPolicy.Preserve) return profile;
+        var field = provider.Type switch
+        {
+            // A server states the field only when its template treats requests with and without tools alike (DeepSeek V4 does
+            // not); the render below, with tools as in a run, answers for the rest.
+            ProviderTypes.TensorFold => profile.ReasoningReplayField ?? "reasoning_content",
+            ProviderTypes.Vllm => "reasoning",
+            _ => null
+        };
+        if (field is null) return profile;
+        if (profile.ReplayPolicy == ProviderReasoningReplayPolicy.Unknown)
+        {
+            var kept = await RendersEarlierReasoningAsync(profile.KeepingReasoning(field));
+            // A server that renders no conversation at all does not with a switch either.
+            if (kept != false) return kept is null ? profile : profile.KeepingReasoning(field);
+        }
+        var switched = profile.KeepingReasoning(field, ReplaySwitches);
+        return await RendersEarlierReasoningAsync(switched) == true ? switched : profile;
+
+        // Null when the server gave no rendered text.
+        async Task<bool?> RendersEarlierReasoningAsync(ProviderThinkingProfile candidate)
+        {
+            var payload = ProbePayload(provider);
+            payload["messages"] = OpenAiChatMessageTranslator.Translate(
+            [
+                HarnessMessage.User("Look at the file."),
+                HarnessMessage.Assistant(null, [new HarnessToolCall("call_1", "read_file", "{\"path\":\"notes.txt\"}")], ReplayedStep),
+                HarnessMessage.ToolResult("call_1", "One line."),
+                HarnessMessage.Assistant("It has one line.", [], ReplayedReply),
+                HarnessMessage.User("Go on.")
+            ], candidate, serverOwnsMarkup: provider.Type == ProviderTypes.TensorFold);
+            payload["tools"] = new[]
+            {
+                new
+                {
+                    type = "function",
+                    function = new
+                    {
+                        name = "read_file",
+                        description = "Reads a file.",
+                        parameters = new { type = "object", properties = new { path = new { type = "string" } }, required = new[] { "path" } }
+                    }
+                }
+            };
+            candidate.ApplyReplay(payload);
+            var tensorFold = provider.Type == ProviderTypes.TensorFold;
+            payload.Remove("return_tokens");
+            payload[tensorFold ? "return_prompt" : "return_token_strs"] = true;
+            using var response = await SendAsync(provider, tensorFold ? "v1/tokenize" : "tokenize", payload, cancellationToken);
+            if (response is null || response.RootElement.ValueKind != JsonValueKind.Object) return null;
+            var rendered = tensorFold
+                ? response.RootElement.TryGetProperty("prompt", out var prompt) && ConfigurationJson.TryReadString(prompt, out var text) ? text : null
+                : response.RootElement.TryGetProperty("token_strs", out var tokens) && tokens.ValueKind == JsonValueKind.Array
+                    ? string.Concat(tokens.EnumerateArray().Select(token => ConfigurationJson.TryReadString(token, out var part) ? part : " ")) : null;
+            return rendered is null ? null : rendered.Contains(ReplayedStep, StringComparison.Ordinal) && rendered.Contains(ReplayedReply, StringComparison.Ordinal);
+        }
     }
 
     // Media is admitted only where it can be counted: a llama.cpp server older than its chat token counter

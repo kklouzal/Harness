@@ -324,8 +324,9 @@ public sealed class InterruptedRunRecoveryTests
                 WHERE conversation_id=@conversation AND kind='ordinary';
                 INSERT INTO execution_scopes(id,owner_user_id,conversation_id,kind,root_run_id)
                 SELECT @run,@owner,@conversation,'isolated',@run WHERE @isolated;
-                INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at,execution_scope_id)
-                VALUES(@run,@owner,@conversation,'running',clock_timestamp(),CASE WHEN @isolated THEN @run ELSE NULL END);
+                -- Interrupted in its native turn: the thread may hold any part of it.
+                INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at,execution_scope_id,provider_continuation_id)
+                VALUES(@run,@owner,@conversation,'running',clock_timestamp(),CASE WHEN @isolated THEN @run ELSE NULL END,'old-continuation');
                 INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content)
                 VALUES(gen_random_uuid(),@owner,@conversation,@run,0,'user','Continue the implementation.');
                 INSERT INTO channel_accounts(id,state_namespace,name,type,configuration,authentication_state,enabled)

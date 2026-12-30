@@ -1241,7 +1241,7 @@ internal sealed class RunWorker(
             : await ReadRunProviderCallIdsAsync(connectionString, claim, cancellationToken);
         var toolSequence = resume?.ToolSequence ?? 0;
         var runSequence = resume?.RunSequence ?? 1;
-        var textualToolCallCorrections = resume?.TextualCorrections ?? 0;
+        var badCalls = new BadToolCallStreak(resume?.BadToolCalls ?? 0);
         // Accepted provider responses, for the optional per-run step limit.
         var providerSteps = resume?.ProviderSteps ?? 0;
         var contextInjections = new ContextInjectionRecorder(connectionString, claim.OwnerUserId, claim.ConversationId, claim.Id, logger);
@@ -1262,7 +1262,7 @@ internal sealed class RunWorker(
             RunSequence = runSequence,
             ToolSequence = toolSequence,
             ProviderSteps = providerSteps,
-            TextualCorrections = textualToolCallCorrections,
+            BadToolCalls = badCalls.Count,
             OutputLimitRecoveries = outputLimitRecoveries,
             StepLimitNoticeSent = stepLimitNoticeSent,
             RetrySeed = retrySeed,
@@ -1703,8 +1703,7 @@ internal sealed class RunWorker(
             // A cut at the output limit is recovered below (OutputLimitContinuation).
             catch (Exception exception) when (
                 exception is IHarnessCompletionLimitFailure limit && final is null
-                && outputLimitRecoveries < OutputLimitContinuation.MaxRecoveriesPerRun
-                && OutputLimitContinuation.CanRecover(limit))
+                && OutputLimitContinuation.CanRecover(limit, outputLimitRecoveries))
             {
                 // The provider consumed this input and answered; only its output was cut.
                 outputLimitCut = limit;
@@ -1784,6 +1783,15 @@ internal sealed class RunWorker(
                 NotifySubagentParent(deltaBroadcaster, claim);
                 throw;
             }
+            // The user pressed Stop. What they read of the reply stays in the conversation.
+            catch (OperationCanceledException exception) when (
+                cancellationToken.IsCancellationRequested && exception is IHarnessProviderStreamFailure stopped)
+            {
+                await SaveStoppedOutputAsync(connectionString, claim, runSequence,
+                    resumedStream?.Saved(stopped.PartialTurn) ?? stopped.PartialTurn, logger);
+                deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
+                throw;
+            }
             catch (OperationCanceledException exception) when (
                 providerTimeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
             {
@@ -1833,7 +1841,7 @@ internal sealed class RunWorker(
             {
                 // The cut response enters the ordinary paths: its text is continued, its
                 // calls (all marked CutByOutputLimit) receive failed receipts.
-                outputLimitRecoveries++;
+                if (outputLimitCut.CutToolCalls.Count == 0) outputLimitRecoveries++;
                 LogOutputLimitRecovery(logger, claim, runSequence, outputLimitCut, outputLimitRecoveries);
                 attemptTurn = new HarnessTurnResult(null, null,
                     string.IsNullOrEmpty(outputLimitCut.PartialTurn.Content) ? null : outputLimitCut.PartialTurn.Content,
@@ -1918,8 +1926,9 @@ internal sealed class RunWorker(
                 if (TextualToolCall.Detect(turn.AssistantContent,
                         toolCatalog.Tools) is { } textualCall)
                 {
-                    var exhausted = final is not null || ++textualToolCallCorrections > TextualToolCall.MaxCorrectionsPerRun;
-                    LogTextualToolCall(logger, claim, textualCall, textualToolCallCorrections, exhausted);
+                    badCalls.Observe(reply: null, valid: false);
+                    var exhausted = final is not null || badCalls.Exhausted;
+                    LogTextualToolCall(logger, claim, textualCall, badCalls.Count, exhausted);
                     if (exhausted)
                     {
                         await PersistPartialProviderTurnAsync(
@@ -1932,9 +1941,9 @@ internal sealed class RunWorker(
                         throw final is not null
                             ? await FinalReplyFailureAsync(connectionString, claim, final,
                                 final.TextualToolCallFailure(providerLabel), cancellationToken)
-                            : new InvalidOperationException(TextualToolCall.ExhaustedMessage(providerLabel, textualCall));
+                            : new InvalidOperationException(BadToolCalls.LimitMessage(providerLabel, TextualToolCall.Problem(textualCall)));
                     }
-                    nonterminalNotice = TextualToolCall.Correction(textualCall);
+                    nonterminalNotice = TextualToolCall.Correction(textualCall, toolCatalog.Tools, badCalls.Plain);
                     nonterminalReceipt = messageId => $"textual_tool_call_correction:{messageId:D}";
                     nonterminalCapacityFailure =
                         "The provider returned a tool call as plain text, and Harness could not record its correction " +
@@ -1983,21 +1992,17 @@ internal sealed class RunWorker(
                 return;
             }
 
-            foreach (var toolCall in turn.ToolCalls)
+            var receivedCalls = turn.ToolCalls.Select(call => WithOwnCallId(call, seenProviderCallIds)).ToArray();
+            var acceptedCalls = receivedCalls.Select(call =>
+                ParseProviderToolCall(call, providerLabel, toolCatalog.Tools) with { ExecutionId = Guid.NewGuid() }).ToArray();
+            if (final is null)
             {
-                if (!seenProviderCallIds.Add(toolCall.CallId))
-                {
-                    throw new InvalidOperationException(
-                        $"{providerLabel} reused duplicate tool-call ID '{Bound(toolCall.CallId, 200)}'.");
-                }
+                foreach (var call in acceptedCalls)
+                    badCalls.Observe(providerSteps.ToString(CultureInfo.InvariantCulture), valid: call.ArgumentError is null);
+                if (badCalls.Plain)
+                    for (var index = 0; index < acceptedCalls.Length; index++)
+                        acceptedCalls[index] = Plainly(acceptedCalls[index], receivedCalls[index], toolCatalog.Tools);
             }
-
-            var parsedCalls = turn.ToolCalls
-                .Select(toolCall => ParseProviderToolCall(toolCall, providerLabel,
-                    toolCatalog.Tools))
-                .ToList();
-            var acceptedCalls = parsedCalls.Select(parsedCall =>
-                parsedCall with { ExecutionId = Guid.NewGuid() }).ToArray();
             RejectNonTerminalCalls(acceptedCalls);
             if (final is not null)
             {
@@ -2044,6 +2049,8 @@ internal sealed class RunWorker(
             if (final is not null)
                 throw await FinalReplyFailureAsync(connectionString, claim, final, final.ToolCallsFailure(
                     providerLabel, acceptedCalls.Select(call => call.Call.Name)), cancellationToken);
+            if (badCalls.Exhausted)
+                throw new InvalidOperationException(BadToolCalls.LimitMessage(providerLabel, acceptedCalls[^1].ArgumentError!));
 
             var replays = acceptedCalls.Select(call => ToolCallReplay.Create(ProviderCall(call))).ToArray();
             messages.Add(HarnessMessage.Assistant(
@@ -2287,6 +2294,13 @@ internal sealed class RunWorker(
                 connectionString, claim, continuationId, cancellationToken);
             continuationId = null;
         }
+        var unseen = continuationId is null ? null
+            : await NativeThreads.UnseenAsync(connectionString, claim, context, continuationId, cancellationToken);
+        if (continuationId is not null && unseen is null)
+        {
+            await ClearProviderContinuationAsync(connectionString, claim, continuationId, cancellationToken);
+            continuationId = null;
+        }
         var contextInjections = new ContextInjectionRecorder(connectionString, claim.OwnerUserId, claim.ConversationId, claim.Id, logger);
         using var mediaLeases = new MediaMemoryLeases();
         // Such an agent gets no runtime status, so what was switched among its MCP tools since its last turn goes with its input.
@@ -2300,7 +2314,7 @@ internal sealed class RunWorker(
         }
         var messages = supportsNativeContinuation
             ? WithMcpChange(SelectNativeTurnMessages(context.Messages,
-                RuntimeStatusFrames.ProjectInstructionsOnly(context.CurrentRunMessages, context.Frames), continuationId))
+                [.. unseen?.Messages ?? [], .. RuntimeStatusFrames.ProjectInstructionsOnly(context.CurrentRunMessages, context.Frames)], continuationId))
             : context.Messages.ToList();
         if (skillStore is not null)
             skillSession = await SkillContextSession.CreateAsync(connectionString, skillStore, claim, provider,
@@ -2500,9 +2514,31 @@ internal sealed class RunWorker(
             var outputPersistenceFailed = false;
             string? completedAssistantContent = null;
             string? movedStep = null; // The step (HarnessToolInvocation.Step) whose command moved to the background.
+            // The native turn's calls that wait for a result, and how many got one: a thread is kept only if it has them all.
+            NativeThreads.Fence? nativeTurn = null;
+            var openCalls = new HashSet<string>(StringComparer.Ordinal);
+            var returnedCalls = 0;
+            var seenCalls = new HashSet<string>(StringComparer.Ordinal);
+            var badCalls = new BadToolCallStreak();
             Task<HarnessToolResult> AdmitToolAsync(
                 HarnessToolInvocation invocation, CancellationToken token) =>
-                AdmitCallback(() => HandleToolAsync(invocation, token));
+                AdmitCallback(async () =>
+                {
+                    ArgumentNullException.ThrowIfNull(invocation);
+                    ProviderResultContract.ValidateToolCall(invocation.Call);
+                    lock (openCalls)
+                    {
+                        invocation = invocation with { Call = WithOwnCallId(invocation.Call, seenCalls) };
+                        openCalls.Add(invocation.Call.CallId);
+                    }
+                    var result = await HandleToolAsync(invocation, token);
+                    lock (openCalls)
+                    {
+                        openCalls.Remove(invocation.Call.CallId);
+                        returnedCalls++;
+                    }
+                    return result;
+                });
 
             Task<T> AdmitCallback<T>(Func<Task<T>> start)
             {
@@ -2563,8 +2599,6 @@ internal sealed class RunWorker(
                 HarnessToolInvocation invocation,
                 CancellationToken callbackCancellationToken)
             {
-                ArgumentNullException.ThrowIfNull(invocation);
-                ProviderResultContract.ValidateToolCall(invocation.Call);
                 ProviderResultContract.ValidateOrderedOutput(invocation.PrecedingOutput);
                 ParsedToolCall parsedCall;
                 await callbackGate.WaitAsync(callbackCancellationToken);
@@ -2578,6 +2612,10 @@ internal sealed class RunWorker(
                     {
                         ExecutionId = Guid.NewGuid()
                     };
+                    badCalls.Observe(invocation.Step, valid: parsedCall.ArgumentError is null);
+                    // The provider's own words to the model stay as they are: the record says what the model was told.
+                    if (badCalls.Plain && invocation.Call.Refusal is null)
+                        parsedCall = Plainly(parsedCall, invocation.Call, toolCatalog.Tools);
                     if (pendingTerminalContent is not null || contextTools.Pending is not null)
                     {
                         parsedCall = RejectAfterParsing(parsedCall,
@@ -2635,6 +2673,8 @@ internal sealed class RunWorker(
 
                     if (parsedCall.ArgumentError is not null)
                     {
+                        if (badCalls.Exhausted)
+                            throw new InvalidOperationException(BadToolCalls.LimitMessage(providerDisplayName, parsedCall.ArgumentError));
                         return new HarnessToolResult(
                             MalformedToolResultContent(parsedCall.ArgumentError),
                             Success: false);
@@ -2715,6 +2755,8 @@ internal sealed class RunWorker(
                     if (skillSession is not null)
                         messages = await skillSession.SubmitAsync(messages, cancellationToken);
                     await EnsureClaimExecutionEligibleAsync(connectionString, claim.OwnerUserId, claim.Id, cancellationToken);
+                    if (supportsNativeContinuation)
+                        nativeTurn = await NativeThreads.BeginAsync(connectionString, claim, continuationId, cancellationToken);
                     contextInjections.CaptureRequest(messages, toolCatalog.Tools, mediaEvidenceLabels: false,
                         wireTexts: NativeWireTexts(provider.Type, resumeContextCheckpoint, continuationId, messages));
                     using var foregroundActivity = skillActivity?.BeginForeground(provider);
@@ -2858,13 +2900,23 @@ internal sealed class RunWorker(
                         LogSecondaryCallbackFailure(logger, claim, exception, usageFailure);
                     }
                 }
-                if (exception is IHarnessProviderStreamFailure failure
-                    && (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested))
+                if (exception is IHarnessProviderStreamFailure failure)
                 {
                     if (!outputPersistenceFailed)
-                        await PersistPartialProviderTurnAsync(
-                            connectionString, claim, runSequence,
-                            failure.PartialTurn, cancellationToken);
+                    {
+                        if (exception is OperationCanceledException && cancellationToken.IsCancellationRequested)
+                            await SaveStoppedOutputAsync(connectionString, claim, runSequence, failure.PartialTurn, logger);
+                        else
+                            await PersistPartialProviderTurnAsync(
+                                connectionString, claim, runSequence,
+                                failure.PartialTurn, cancellationToken);
+                    }
+                    if (failure.PartialTurn.Kept is { } kept && nativeTurn is not null && kept.AnsweredCalls == returnedCalls
+                        && (continuationId is null || continuationId == kept.ContinuationId)
+                        && await NativeThreads.KeepAsync(connectionString, claim, kept, nativeTurn, continuationFingerprint!, openCalls,
+                            unseen?.Runs ?? [], logger)
+                        && kept.NativeTurnId is not null && skillSession is not null)
+                        await AcceptSkillsAsync(skillSession, logger, claim.Id, CancellationToken.None);
                     deltaBroadcaster?.NotifyDurableStateChanged(
                         claim.OwnerUserId, claim.ConversationId);
                 }
@@ -2984,10 +3036,24 @@ internal sealed class RunWorker(
                 pendingTerminalContent is null ? result.OrderedOutput : null,
                 continuationFingerprint, agentSystemPrompt,
                 pendingQuestionExecutionId,
-                cancellationToken, voiceOutboxWakeSignal, finalReply: pendingTerminalContent is null);
+                cancellationToken, voiceOutboxWakeSignal, finalReply: pendingTerminalContent is null, unseen?.Runs ?? []);
             return;
         }
     }
+
+    // A call ID pairs a call with its result and is used once in a run. Some servers number the calls of every reply from the
+    // start again, and a model that writes its own IDs repeats them. The call is a new one either way, so it gets an ID of its own.
+    private static HarnessToolCall WithOwnCallId(HarnessToolCall call, HashSet<string> seen)
+    {
+        while (!seen.Add(call.CallId)) call = call with { CallId = HarnessToolCall.NewCallId() };
+        return call;
+    }
+
+    private static ParsedToolCall Plainly(ParsedToolCall call, HarnessToolCall received, IReadOnlyList<HarnessToolDefinition> advertised) =>
+        call.ArgumentError is not { } error ? call : call with
+        {
+            ArgumentError = BadToolCalls.Plainly(error, received, ToolCallNormalizer.ResolveName(received.Name, advertised).Tool)
+        };
 
     // Central admission: resolve the advertised tool, normalize arguments against
     // its schema (ToolCallNormalizer), then run the tool's own parser on the
@@ -3001,6 +3067,10 @@ internal sealed class RunWorker(
         IReadOnlyList<HarnessToolDefinition> advertised)
     {
         var received = new ToolCall(call.CallId, call.Name, call.ArgumentsJson);
+        if (call.Refusal is { } refusal)
+            return new(received, null, null, null, null, null, null, ArgumentError: refusal);
+        if (call.Name == HarnessToolCall.Unnamed && !call.CutByOutputLimit)
+            return new(received, null, null, null, null, null, null, ArgumentError: ToolCallNormalizer.UnnamedToolError(providerLabel));
         var resolution = ToolCallNormalizer.ResolveName(call.Name, advertised);
         if (call.CutByOutputLimit)
             return new(received, null, null, null, null, null, null,
@@ -3448,7 +3518,7 @@ internal sealed class RunWorker(
     {
         if (logger is null || !logger.IsEnabled(LogLevel.Warning)) return;
         logger.LogWarning(
-            "Run {RunId} provider reply at run sequence {RunSequence} stopped at its output limit after {ContentBytes} content bytes{CutCalls}; recovery {Recovery} of at most {RecoveryLimit}",
+            "Run {RunId} provider reply at run sequence {RunSequence} stopped at its output limit after {ContentBytes} content bytes{CutCalls}; continued replies so far: {Recovery} of at most {RecoveryLimit}",
             claim.Id, runSequence, Encoding.UTF8.GetByteCount(cut.PartialTurn.Content ?? ""),
             cut.CutToolCalls.Count == 0 ? "" : $" while writing {string.Join(",", cut.CutToolCalls.Select(call => call.Name))} (not run)",
             recovery, OutputLimitContinuation.MaxRecoveriesPerRun);
@@ -3562,10 +3632,10 @@ internal sealed class RunWorker(
     {
         if (logger is null || !logger.IsEnabled(LogLevel.Warning)) return;
         logger.LogWarning(
-            "Run {RunId} provider returned tool-call markup for {ToolNames} as plain text ({Defects}); occurrence {Occurrence} of at most {CorrectionLimit} corrections, nothing executed{Outcome}",
+            "Run {RunId} provider returned tool-call markup for {ToolNames} as plain text ({Defects}); reply {Occurrence} in a row without a valid call (limit {Limit}), nothing executed{Outcome}",
             claim.Id, string.Join(",", detection.ToolNames),
             detection.Defects.Count == 0 ? "no structural defect recognized" : string.Join("; ", detection.Defects),
-            occurrence, TextualToolCall.MaxCorrectionsPerRun,
+            occurrence, BadToolCalls.Limit,
             exhausted ? "; failing the run" : "; returning a correction");
     }
 
@@ -5345,7 +5415,7 @@ internal sealed class RunWorker(
 
     private static string RequireNativeProviderId(string? value, string label)
     {
-        if (string.IsNullOrWhiteSpace(value) || value != value.Trim() || value.Length > 500)
+        if (string.IsNullOrWhiteSpace(value) || value != value.Trim() || value.Length > HarnessProviderLimits.MaxNativeIdLength)
             throw new InvalidOperationException($"Provider returned an invalid native {label} ID.");
         return value;
     }
@@ -5392,7 +5462,8 @@ internal sealed class RunWorker(
         Guid? pendingQuestionExecutionId,
         CancellationToken cancellationToken,
         ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal,
-        bool finalReply)
+        bool finalReply,
+        Guid[] unseenRuns)
     {
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, claim.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
@@ -5447,6 +5518,11 @@ internal sealed class RunWorker(
               AND (c.provider_continuation_id IS NULL
                    OR c.provider_continuation_id = @thread_id);
 
+            -- The runs whose messages this turn brought into the thread (NativeThreads.UnseenAsync).
+            WITH brought AS (
+                UPDATE runs SET provider_continuation_id = @thread_id, provider_native_turn_id = @turn_id
+                WHERE owner_user_id = @owner_user_id AND conversation_id = @conversation_id AND id = ANY(@unseen_runs)
+            )
             UPDATE runs
             SET provider_continuation_id = @thread_id,
                 provider_native_turn_id = @turn_id
@@ -5455,6 +5531,7 @@ internal sealed class RunWorker(
               ;
             """, connection, transaction);
             AddActiveRunParameters(command, claim);
+            command.Parameters.AddWithValue("unseen_runs", unseenRuns);
             command.Parameters.AddWithValue("thread_id", continuationId);
             command.Parameters.AddWithValue("turn_id", nativeTurnId);
             command.Parameters.AddWithValue("continuation_fingerprint",
@@ -5542,8 +5619,8 @@ internal sealed class RunWorker(
             throw new InvalidOperationException("Assistant usage boundary could not be saved for the active run.");
     }
 
-    // One reasoning or assistant message of a running run; an assistant message takes the files the run's earlier tools
-    // prepared for it.
+    // One reasoning or assistant message of a running run (or of one that was just stopped); an assistant message takes the
+    // files the run's earlier tools prepared for it.
     internal static async Task<Guid> InsertNativeOutputAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
@@ -5552,7 +5629,8 @@ internal sealed class RunWorker(
         string content,
         bool reasoning,
         CancellationToken cancellationToken,
-        Guid? storedOutputId = null)
+        Guid? storedOutputId = null,
+        bool stopped = false)
     {
         var sql = reasoning
             ? """
@@ -5560,20 +5638,21 @@ internal sealed class RunWorker(
                   id, owner_user_id, conversation_id, run_id, run_sequence, content)
               SELECT @id, owner_user_id, conversation_id, id, @run_sequence, @content
               FROM runs WHERE id = @run_id AND owner_user_id = @owner_user_id
-                AND conversation_id = @conversation_id AND status = 'running';
+                AND conversation_id = @conversation_id AND status = @status;
               """
             : """
               INSERT INTO messages (
                   id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
               SELECT @id, owner_user_id, conversation_id, id, @run_sequence, 'assistant', @content
               FROM runs WHERE id = @run_id AND owner_user_id = @owner_user_id
-                AND conversation_id = @conversation_id AND status = 'running';
+                AND conversation_id = @conversation_id AND status = @status;
               """;
         var outputId = storedOutputId ?? Guid.NewGuid();
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("id", outputId);
         command.Parameters.AddWithValue("run_sequence", runSequence);
         command.Parameters.AddWithValue("content", content);
+        command.Parameters.AddWithValue("status", stopped ? "cancelled" : "running");
         AddActiveRunParameters(command, claim);
         if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
             throw new InvalidOperationException("Run was no longer active while saving provider output.");
@@ -6007,7 +6086,8 @@ internal sealed class RunWorker(
                 FROM disposition
                 WHERE id = @id AND owner_user_id = @owner AND status = 'running'
                 RETURNING id, owner_user_id, conversation_id, channel_origin_event_id, status,
-                          execution_scope_id, autonomous_epoch
+                          execution_scope_id, autonomous_epoch,
+                          provider_continuation_id IS NOT NULL AND provider_native_turn_id IS NULL AS native_turn_open
             ), recovery_chain (id, owner_user_id, conversation_id, execution_scope_id, autonomous_epoch) AS (
                 SELECT id, owner_user_id, conversation_id, execution_scope_id, autonomous_epoch
                 FROM failed WHERE @environment_loss AND status='failed'
@@ -6068,9 +6148,10 @@ internal sealed class RunWorker(
                   ))
                 ON CONFLICT (kind, source_id) DO NOTHING
             )
+            -- A native thread the run's turn did not go into, or whose end the provider confirmed, can go on (NativeThreads).
             UPDATE execution_scopes c
-            SET provider_continuation_id = NULL,
-                provider_continuation_fingerprint = NULL
+            SET provider_continuation_id = CASE WHEN failed.native_turn_open THEN NULL ELSE c.provider_continuation_id END,
+                provider_continuation_fingerprint = CASE WHEN failed.native_turn_open THEN NULL ELSE c.provider_continuation_fingerprint END
             FROM failed
             WHERE c.id = (SELECT execution_scope_id FROM runs WHERE id=failed.id)
               AND c.owner_user_id = failed.owner_user_id
@@ -7116,23 +7197,51 @@ internal sealed class RunWorker(
         RunClaim claim,
         int runSequence,
         HarnessPartialTurn partialTurn,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool stopped = false)
     {
         ProviderResultContract.ValidatePartialTurn(partialTurn);
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, claim.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         var nextSequence = runSequence;
+        if (stopped)
+        {
+            // Nobody read the unfinished reply on a channel or a voice device, and a saved message would be sent there.
+            await using var shown = new NpgsqlCommand("""
+                SELECT 1 FROM runs
+                WHERE id = @run_id AND owner_user_id = @owner_user_id AND conversation_id = @conversation_id AND status = 'cancelled'
+                  AND channel_origin_event_id IS NULL AND esphome_voice_device_id IS NULL AND transcript_hidden_by IS NULL
+                FOR NO KEY UPDATE;
+                """, connection, transaction);
+            AddActiveRunParameters(shown, claim);
+            if (await shown.ExecuteScalarAsync(cancellationToken) is null) return nextSequence;
+        }
 
         if (partialTurn.ReasoningContent is { Length: > 0 } reasoning)
             await InsertNativeOutputAsync(connection, transaction, claim, nextSequence++, reasoning,
-                reasoning: true, cancellationToken);
+                reasoning: true, cancellationToken, stopped: stopped);
         if (!string.IsNullOrWhiteSpace(partialTurn.Content))
             await InsertNativeOutputAsync(connection, transaction, claim, nextSequence++, partialTurn.Content,
-                reasoning: false, cancellationToken);
+                reasoning: false, cancellationToken, stopped: stopped);
 
         await transaction.CommitAsync(cancellationToken);
         return nextSequence;
+    }
+
+    // The Stop is already recorded and the run's own token cancelled, so this has its own short time limit; the Stop stays the
+    // run's outcome if saving fails.
+    private static async Task SaveStoppedOutputAsync(string connectionString, RunClaim claim, int runSequence,
+        HarnessPartialTurn partial, ILogger<RunWorker>? logger)
+    {
+        if (IsEmptyPartial(partial)) return;
+        using var bound = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        try { await PersistPartialProviderTurnAsync(connectionString, claim, runSequence, partial, bound.Token, stopped: true); }
+        catch (Exception exception) when (exception is NpgsqlException or TimeoutException or OperationCanceledException or InvalidOperationException)
+        {
+            if (logger?.IsEnabled(LogLevel.Warning) == true)
+                logger.LogWarning(exception, "Run {RunId}: the reply it was stopped in could not be saved", claim.Id);
+        }
     }
 
     private static async Task PersistSuccessAsync(
@@ -7430,14 +7539,7 @@ internal sealed class RunWorker(
             && Encoding.UTF8.GetByteCount(reasoningContent) > MaxReasoningContentBytes)
             throw new ProviderProtocolException(
                 $"{providerDisplayName} returned oversized turn output.");
-        var callIds = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var call in result.ToolCalls)
-        {
-            ProviderResultContract.ValidateToolCall(call);
-            if (!callIds.Add(call.CallId))
-                throw new ProviderProtocolException(
-                    $"{providerDisplayName} returned duplicate tool-call IDs.");
-        }
+        foreach (var call in result.ToolCalls) ProviderResultContract.ValidateToolCall(call);
         if (result.OrderedOutput is not null)
             ProviderResultContract.ValidateOrderedOutput(result.OrderedOutput);
         ProviderTelemetryContract.ValidateMetrics(result.ProviderMetrics);

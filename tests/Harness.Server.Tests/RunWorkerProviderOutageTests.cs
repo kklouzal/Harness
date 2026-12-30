@@ -880,6 +880,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Equal(("cancelled", false, (RunResumeState?)null), (row.Status, row.Paused, row.State));
                 Assert.Equal([fixture.RunId], settled);
                 Assert.Equal(0, harness.Pauses.PausedCount);
+                // The reply that was on the screen while the run waited stays in the conversation.
+                Assert.Equal(["Half a reply"], await RunAssistantMessagesAsync(fixture.ConnectionString, fixture.RunId));
                 await harness.RecoverAsync(Live(stored));
 
                 // Authority can end without leaving 'running' (a scheduled run's cancellation, an ended subagent parent, a

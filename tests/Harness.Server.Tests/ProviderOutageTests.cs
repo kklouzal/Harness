@@ -344,7 +344,7 @@ public sealed class ProviderOutageTests
             RunSequence = 7,
             ToolSequence = 3,
             ProviderSteps = 2,
-            TextualCorrections = 1,
+            BadToolCalls = 1,
             OutputLimitRecoveries = 1,
             StepLimitNoticeSent = true,
             RetrySeed = 42,

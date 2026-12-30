@@ -29,7 +29,10 @@ internal sealed record ProviderThinkingProfile(
     bool? SupportsImages = null,
     bool? SupportsVideos = null,
     bool? SupportsAudio = null,
-    VllmPromptPreparation PromptPreparation = VllmPromptPreparation.Unqualified)
+    VllmPromptPreparation PromptPreparation = VllmPromptPreparation.Unqualified,
+    // Template arguments that make the template keep the reasoning of earlier turns, sent with every request. A template
+    // that drops it at each new user message changes the prompt from that point on, and the provider reads it all again.
+    IReadOnlyDictionary<string, JsonElement>? ReplayArguments = null)
 {
     internal static readonly ProviderThinkingProfile Unknown = new(
         ThinkingControl.Unknown, FrozenDictionary<string, ThinkingControl>.Empty, "unknown");
@@ -70,6 +73,28 @@ internal sealed record ProviderThinkingProfile(
     internal ThinkingControl Select(string selection) =>
         Selections.TryGetValue(CanonicalSelection(selection), out var control) ? control
             : throw new ProviderUnavailableException("The selected thinking mode is not supported by the effective provider model.");
+
+    internal void ApplyReplay(Dictionary<string, object?> payload)
+    {
+        if (ReplayArguments is null) return;
+        var template = ThinkingControl.TemplateArguments(payload);
+        foreach (var (name, value) in ReplayArguments) template[name] = value;
+    }
+
+    // The template keeps the reasoning of earlier turns that is sent in this field, given these arguments (none: by itself).
+    internal ProviderThinkingProfile KeepingReasoning(string field, params ReadOnlySpan<string> arguments)
+    {
+        var switches = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        foreach (var argument in arguments)
+            // GLM's switch says what is cleared; the others say what is kept.
+            switches[argument] = JsonSerializer.SerializeToElement(argument != "clear_thinking");
+        return this with
+        {
+            ReasoningReplayField = field,
+            ReplayPolicy = ProviderReasoningReplayPolicy.Preserve,
+            ReplayArguments = switches.Count == 0 ? null : switches.ToFrozenDictionary(StringComparer.Ordinal)
+        };
+    }
 
     internal ProviderThinkingProfile WithValidatedSelections(
         IReadOnlyDictionary<string, ThinkingControl> selections, ThinkingControl toggle) =>
@@ -148,7 +173,13 @@ internal static class ProviderThinkingProfiles
         }
         if (root.TryGetProperty("chat_template_caps", out var caps) && caps.ValueKind == JsonValueKind.Object)
         {
-            if (providerType == ProviderTypes.LlamaCpp) profile = ReadLlamaCppEfforts(caps);
+            if (providerType == ProviderTypes.LlamaCpp)
+            {
+                profile = ReadLlamaCppEfforts(caps);
+                // The server knows its template's own switch and sets it for this one name.
+                if (ReadBoolean(caps, "supports_preserve_reasoning") == true)
+                    profile = profile.KeepingReasoning("reasoning_content", "preserve_reasoning");
+            }
             profile = profile with
             {
                 SupportsTools = ReadBoolean(caps, "supports_tools"),

@@ -93,7 +93,7 @@ A server can end an accepted stream with an error event instead of a finish reas
 
 A well-formed terminal turn with neither an answer nor a tool call—for example a thinking model that stops inside, or directly after, its reasoning—is an empty terminal response. When that turn produced reasoning and the provider accepts an explicit sampling seed (the OpenAI-compatible TensorFold, vLLM and llama.cpp adapters send it as `seed`), Harness retries the turn once, pending media included, with a seed derived from the run and its position: TensorFold otherwise derives the seed from the prompt and would repeat the identical reply. The stopped attempt's usage is billed; its reasoning is not added to the transcript, and a server warning records the retry (run ID, position, reasoning size and seed; never the reasoning text). If the retry also stops empty, or the turn had no reasoning, or the provider takes no seed (Codex, Claude Code), the run fails: usage and any reasoning are saved first (`…after reasoning; partial output was saved.`). Harness does not continue or reprompt the turn.
 
-A terminal turn whose whole content is tool-call markup naming an advertised tool—an envelope the server's parser rejected and returned as text—is not an answer either. Harness executes nothing from it, keeps the reply, and continues with a bounded runtime correction (at most two per run; a third fails the run). See [tool calls returned as text](development.md#tool-calls-returned-as-text).
+A terminal turn whose whole content is tool-call markup naming an advertised tool—an envelope the server's parser rejected and returned as text—is not an answer either. Harness executes nothing from it, keeps the reply, and continues with a runtime correction. See [bad tool calls](#bad-tool-calls) and [tool calls returned as text](development.md#tool-calls-returned-as-text).
 
 ### Tool advertisements
 
@@ -122,18 +122,31 @@ Both request rules are pure functions of the stored message, applied in the sing
 
 ### Run-loop recovery and limits
 
-These apply to the deferred-tool loop that Harness runs for llama.cpp, vLLM and TensorFold. Native Codex and Claude Code run their own loops.
+These apply to the deferred-tool loop that Harness runs for llama.cpp, vLLM and TensorFold. Native Codex and Claude Code run their own loops; the rule for [bad tool calls](#bad-tool-calls) covers them too.
+
+<a id="bad-tool-calls"></a>**Bad tool calls.** A run does not end because the model wrote a tool call wrong ([`BadToolCalls.cs`](../src/Harness.Server/BadToolCalls.cs)). Nothing runs from such a call, the model is told what was wrong, and the run goes on:
+
+| What the model wrote | What it is told |
+|---|---|
+| An unknown tool, arguments that are not JSON or do not fit the tool's schema, a call without a name | A failed result for that call which names the problem |
+| A call as plain text | A `[Harness runtime correction]` message (above) |
+| A call cut at the output limit | The cut-off result (below) |
+| A call ID that an earlier call of the run already has, or none | Nothing: the call runs under an ID that Harness gives it, and its result carries that ID |
+
+Harness counts replies in a row in which no call could run. A reply counts once, however many calls it holds, and one valid call starts the count again. From the third such reply on, the message is plainer and shows a correct call built from the tool's own schema, for example `{"command":"<command>"}` for `exec`. Its length stays the same after that. Ten such replies in a row end the run with an error that names the last problem. Each message is added after what was sent, so the cached prompt stays valid.
+
+Claude Code and Codex answer some bad calls themselves, before Harness sees them: an unknown tool, or arguments that are not JSON. The model gets their words, not Harness's. Claude Code reports these calls, so they are in the transcript and count; Codex does not report them.
 
 **Transient failures.** A provider call that fails before any output is retried: a connection failure, an inactivity timeout before any output (progress frames do not count as output), HTTP 5xx and HTTP 429. "Before any output" means no content, reasoning or tool-call start from that attempt was published, so nothing of it was saved or executed and the identical request is sent again. Up to three retries follow the first attempt, with exponential backoff (2 s doubling, at most 30 s) and equal jitter derived from the run, its output position and the attempt, so delays are reproducible from the run record. A timeout is retried once, since it has already waited a full request timeout. A provider `Retry-After` (seconds or HTTP date) is honoured when it is at most 60 s; a longer one ends the retries instead of retrying earlier than asked. The wait is cancellation-aware. Every retry logs a warning with the run ID, output position, failure kind and status, attempt and delay (never request text). When the retries are spent (or the provider asked for a longer wait) the run [pauses until the provider answers](#provider-outages) instead of failing. Other 4xx responses, protocol and schema failures, context admission refusals, output-limit stops and the provider's own stream error events are not retried. A stream that disconnects after output pauses the run with that output; any other failure after output keeps its partial output and fails as before.
 
 **Provider outages.** See [provider outages](#provider-outages): a provider that stops answering pauses the run instead of failing it.
 
-**Output-limit cut.** A response that ends with `finish_reason` `length` is recovered at most twice per run (`OutputLimitContinuation`):
+**Output-limit cut.** A response that ends with `finish_reason` `length` is recovered (`OutputLimitContinuation`), cut text at most twice per run:
 
 - Cut in plain assistant text: the partial text is kept as a normal nonterminal assistant message, and a `[Harness output limit]` notice asks the model to continue from where it stopped. The notice is a Harness-authored input append (origin `internal_wake`, receipt `output_limit_continuation:<assistant message id>`), exactly like the [textual tool-call correction](development.md#tool-calls-returned-as-text). Text that is itself tool-call markup gets that correction instead.
-- Cut while writing tool calls: none of them runs, even one whose JSON looks complete. Each receives the central cut-off receipt (`… reached its output limit (finish_reason length) after N bytes of arguments … so the call was cut off and no tool ran. Resend it as one complete call, splitting long content across smaller calls.`) under its call ID, and the loop continues as after any tool group.
+- Cut while writing tool calls: none of them runs, even one whose JSON looks complete. Each receives the central cut-off receipt (`… reached its output limit (finish_reason length) after N bytes of arguments … so the call was cut off and no tool ran. Resend it as one complete call, splitting long content across smaller calls.`) under its call ID, and the loop continues as after any tool group. It counts as a [bad tool call](#bad-tool-calls), so it does not end the run by itself.
 
-A third cut, a cut inside reasoning only, a cut call without an ID and name, or a cut on the run's final step-limit call fails the run as before: `…exhausted its completion-token budget (finish_reason 'length'); partial output was saved.`
+A third cut of text, a cut inside reasoning only, or a cut on the run's final step-limit call fails the run: `…exhausted its completion-token budget (finish_reason 'length'); partial output was saved.`
 
 **Step limit.** An agent can set `stepLimit`, the maximum number of provider calls one run may make (1–10,000; empty is unlimited, the default). It is copied onto each run when the run is admitted (`runs.step_limit`), so editing the agent changes later runs only. A step is one accepted provider response; transport retries and the empty-reasoning reseed repeat the same step. Before the last allowed call Harness appends a `[Harness step limit]` notice (Harness-authored input append, receipt `step_limit:<run id>`) asking for a summary of what was done, the current status and the next steps. The request otherwise keeps the same tool definitions and tool choice, so the provider's cached prefix stays valid. Tool calls in that final response are answered with failed receipts and never run. The run then ends with `stopReason` `step_limit`: it succeeds with the summary as its answer, or fails with an explicit step-limit error when the final response asked for tools. A final call that fails for another reason (provider failure, output limit, cancellation) ends the run as that failure, without the stop reason. Native Codex and Claude Code ignore the setting.
 
@@ -231,7 +244,8 @@ Harness relies on TensorFold for the following. The launcher lives with the serv
   and checks the advertised selections with its own render probes. Harness does not read, hash or
   classify the chat template: the template is TensorFold's concern, and changing it changes nothing
   in Harness unless the advertised facts change. Without these facts, explicit thinking requests
-  fail before generation (unless the provider configures a control) and reasoning is not replayed.
+  fail before generation (unless the provider configures a control) and reasoning is not
+  [replayed](#reasoning-of-earlier-turns).
 - **Clean replies.** Reasoning is separated however the model writes it, and `content` and
   `reasoning_content` carry no literal Gemma channel, turn or think tokens. Harness does not
   normalize TensorFold's output.
@@ -248,8 +262,8 @@ or invalid fact is unknown, never guessed:
 | `thinking_control` | `{keyword, on_value, off_value, top_level}` or `{supported: false}` | The request field that turns thinking on and off. `keyword` is `enable_thinking`, `thinking`, `enable_reasoning` or `reasoning_effort`; values are distinct JSON scalars; the required boolean `top_level` is `true` only for `reasoning_effort` with string values (sent as a request field), otherwise `false` (sent as a `chat_template_kwargs` entry). Gives the `off` and `on` choices. | No on/off control: explicit `off`/`on` requests fail. |
 | `reasoning_efforts` | array of `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | The canonical effort tiers, sent as top-level `reasoning_effort`. They replace `on` as choices (with `off` when `thinking_control` gives one). | No effort tiers. |
 | `reasoning_effort_aliases` | object, earlier spelling → canonical choice | Spellings the server still accepts (for persisted selections); they normalize to the canonical choice and are not menu choices. Keys are effort names that are not themselves choices; a key or target that does not fit voids the whole object. | Only `none` → `off`, when `off` exists. |
-| `reasoning_replay_field` | `reasoning_content` or `reasoning` | The assistant-message field that carries replayed reasoning. | Reasoning is not replayed. |
-| `preserve_reasoning` | boolean | `true`: replay reasoning from every turn; `false`: only within the current user turn. | Reasoning is not replayed. |
+| `reasoning_replay_field` | `reasoning_content` or `reasoning` | The assistant-message field that carries replayed reasoning. | Reasoning is not replayed, unless a render shows that the template keeps it; then it goes in `reasoning_content`. |
+| `preserve_reasoning` | boolean | `true`: replay reasoning from every turn; `false`: only within the current user turn, unless the template has [a switch](#reasoning-of-earlier-turns) that keeps it. | Reasoning is not replayed, unless a render shows that the template keeps it. |
 | `reasoning_with_tools` | boolean | `false`: a request with tools offers only the `off` choice. | Thinking is allowed with tools. |
 | `structured_output`, `vision`, `video`, `audio` | boolean | `false` refuses JSON-schema output or that input before generation. | Not refused. |
 
@@ -615,7 +629,7 @@ and native video input is unsupported. Missing model metadata retains
 transport capability without claiming a model capability, while malformed or unavailable
 catalog metadata remains an explicit failure.
 
-Continuation fingerprints include the relevant account, model, instructions, tool definitions and configuration. Durable account identity permits continuation across normal restarts; unidentifiable credential scope stays conservative. A failed/cancelled turn invalidates its continuation without necessarily killing a healthy shared transport. Logout, process exit or actual transport corruption has separate lifecycle handling: a connection whose transport failed is retired once its leases drain and replaced on the next acquisition, never leased again.
+Continuation fingerprints include the relevant account, model, instructions, tool definitions and configuration. Durable account identity permits continuation across normal restarts; unidentifiable credential scope stays conservative. A failed turn, or a stopped one whose end the provider did not confirm, invalidates its continuation without necessarily killing a healthy shared transport ([after a Stop](execution.md#after-a-stop)). Logout, process exit or actual transport corruption has separate lifecycle handling: a connection whose transport failed is retired once its leases drain and replaced on the next acquisition, never leased again.
 
 Every native server request is answered. A request goes to the turn that owns its thread; one that no turn owns (unscoped, or for a finished turn), one still queued when its turn stops, and one a turn took but could not finish are answered with a JSON-RPC error (`-32600`, not executed), so native never waits on an abandoned request. More than 64 refusals waiting for stdin fail the connection. Logout arrives as an `account/updated` notification through a bounded observer queue; after any dropped observer message, the next authenticated acquisition reads the account again instead of trusting its cached state.
 
@@ -657,7 +671,26 @@ A model whose list has no `none` cannot stop thinking: it gets no `off` choice, 
 that asks for thinking off fails unless the overrides below say what to send. The list names no plain
 "on" either, so background work that asks for thinking on always needs the overrides. With them, the
 override's `on` and `off` are offered beside the listed efforts. An older server without the list, and
-vLLM, advertise no thinking controls, so their choices come only from the overrides. Neither server's reasoning is replayed.
+vLLM, advertise no thinking controls, so their choices come only from the overrides.
+
+### Reasoning of earlier turns
+
+A chat template decides whether the model sees the reasoning of earlier turns. Many drop it at each new user message. The
+prompt then differs from the cached one from the previous user message on, and the server reads everything after it again:
+after a Stop, a normal end, a wake or a steering message. Harness therefore sends the reasoning of all turns
+back wherever the server or its template keeps it, and sends the template's own switch when it has one:
+
+| Provider | How Harness knows | What it sends |
+|---|---|---|
+| llama.cpp | `/props` says `chat_template_caps.supports_preserve_reasoning: true` | `reasoning_content`, and `chat_template_kwargs.preserve_reasoning: true`, which the server passes on under its template's own name |
+| vLLM | `/tokenize` renders a short conversation whose earlier turn has reasoning, first as it is, then with the switches | `reasoning`, and when only the switches keep it `chat_template_kwargs` with `preserve_thinking: true` (Qwen 3.6, Gemma 4) and `clear_thinking: false` (GLM) |
+| TensorFold | `preserve_reasoning: true`, or the same render through `/v1/tokenize` (a server says nothing when its template keeps reasoning only in requests with tools, as DeepSeek V4's does) | `reasoning_content` or the declared field, and the same switches when needed |
+
+The check generates nothing and is part of the discovery above. A template that keeps reasoning only with a switch gets the
+switch with every request, so the prompt stays the same from one request to the next. The reasoning counts in the prompt
+size, the context limit and compaction like everything else that is sent. It makes the prompt longer, but the server has it
+cached. A template that drops earlier reasoning and has no switch still reads the turns after the previous user message
+again. That is the template's rule, and Harness does not work around it.
 
 A supported binary toggle advertises `off` and `on`. Graded models advertise only their
 verified canonical efforts, with `off` only when disabling reasoning is supported.
@@ -803,7 +836,8 @@ instruction discovery are disabled. Inputs are marked client-composed so native
 slash-command and file-mention expansion cannot reinterpret Harness messages. Tool
 calls preserve the native tool-use ID and execute through Harness's authorized
 callback, including supported image results. Native session UUIDs provide continuation;
-failed or cancelled turns cannot publish successful continuation. Native error results
+a failed turn publishes none, and a stopped one only when the
+CLI confirms the interrupt and what its session holds ([after a Stop](execution.md#after-a-stop)). Native error results
 must pass both result subtype and `is_error` validation; their reported usage is still
 recorded. A context checkpoint sends its interrupt once. Tool-result echoes (`user`
 frames under `--verbose`) are not retained and do not count against the native stream

@@ -165,6 +165,10 @@ internal static class ToolCallNormalizer
         return builder.ToString();
     }
 
+    internal static string UnnamedToolError(string providerLabel) =>
+        $"{providerLabel} sent a tool call without a usable tool name, so no tool ran. Send it again with the exact name of one tool " +
+        "from your list of tools and its arguments as one JSON object.";
+
     internal static string NearMissRejectedError(string providerLabel, string name, string canonical, string argumentError) =>
         $"{providerLabel} requested unknown tool '{TextBounds.BoundDiagnostic(name, 100)}'. The closest advertised tool is " +
         $"'{canonical}'; call it by that exact name. '{canonical}' was not run because the arguments were invalid for it: {argumentError}";

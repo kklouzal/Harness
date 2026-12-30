@@ -2454,12 +2454,15 @@ public sealed partial class CodexAppServerClientTests
         });
         var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
 
-        var error = await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => runtime.ExecuteAsync(
+        var error = await Assert.ThrowsAnyAsync<CodexAppServerProtocolException>(() => runtime.ExecuteAsync(
             CodexAppServerLaunchOptions.Default, ClientInfo,
             new CodexAppServerExecution("hello", "thread-existing"), timeout: TimeSpan.FromSeconds(5)));
 
         Assert.Equal("model failed", error.Message);
         Assert.Equal(limited, NativeRateLimitException.Find(error) is not null);
+        // Codex keeps the thread of a turn that a limit ended, so the next turn goes on in it.
+        Assert.Equal(limited ? new NativeKeptTurn("thread-existing", "turn-failed", 0) : null,
+            (error as IHarnessProviderStreamFailure)?.PartialTurn.Kept);
     }
 
     [Fact]
@@ -3245,31 +3248,86 @@ public sealed partial class CodexAppServerClientTests
     [Fact]
     public async Task RuntimeCancellationInterruptsAndCleansUp()
     {
-        var turnStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var working = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var factory = RuntimeFactory(async process =>
         {
             using var start = await process.ReadClientMessageAsync();
             await ReplyAsync(process, start, new { thread = new { id = "thread-cancel" } });
             using var turn = await process.ReadClientMessageAsync();
             await ReplyAsync(process, turn, new { turn = new { id = "turn-cancel", status = "inProgress", items = Array.Empty<object>() } });
-            turnStarted.SetResult();
+            await process.WriteServerMessageAsync(new { method = "item/reasoning/textDelta", @params = new { threadId = "thread-cancel", turnId = "turn-cancel", itemId = "reasoning-1", delta = "think" } });
             using var interrupt = await process.ReadClientMessageAsync();
             Assert.Equal("turn/interrupt", interrupt.RootElement.GetProperty("method").GetString());
             Assert.Equal("turn-cancel", interrupt.RootElement.GetProperty("params").GetProperty("turnId").GetString());
             await ReplyAsync(process, interrupt, new { });
+            await process.WriteServerMessageAsync(new { method = "turn/completed", @params = new { threadId = "thread-cancel", turn = new { id = "turn-cancel", status = "interrupted", items = Array.Empty<object>() } } });
             await process.ServerLifetime;
         });
         var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
         using var cancellation = new CancellationTokenSource();
         var pending = runtime.ExecuteAsync(CodexAppServerLaunchOptions.Default, ClientInfo,
-            new CodexAppServerExecution("hello"), timeout: TimeSpan.FromSeconds(5), cancellationToken: cancellation.Token);
-        await turnStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            new CodexAppServerExecution("hello"), timeout: TimeSpan.FromSeconds(30), cancellationToken: cancellation.Token,
+            onReasoningDelta: _ => { working.TrySetResult(); return ValueTask.CompletedTask; });
+        await working.Task.WaitAsync(TimeSpan.FromSeconds(10));
         cancellation.Cancel();
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+        var stopped = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+        Assert.Equal(new NativeKeptTurn("thread-cancel", "turn-cancel", 0), Assert.IsAssignableFrom<IHarnessProviderStreamFailure>(stopped).PartialTurn.Kept);
         Assert.False(factory.Process!.Disposed);
         await runtime.DisposeAsync();
         Assert.True(factory.Process.Disposed);
+    }
+
+    // The person saw the reply that a Stop cut. Codex drops it, so its thread is given it once the turn has ended there.
+    // A turn whose end Codex does not confirm leaves no thread to go on in.
+    [Theory]
+    [InlineData("interrupted")]
+    [InlineData("finished")]
+    [InlineData("refused")]
+    public async Task AStoppedReplyStaysInItsThread(string end)
+    {
+        var writing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        string? injected = null;
+        var factory = RuntimeFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new { thread = new { id = "thread-stop" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new { turn = new { id = "turn-stop", status = "inProgress", items = Array.Empty<object>() } });
+            await process.WriteServerMessageAsync(new { method = "item/started", @params = new { threadId = "thread-stop", turnId = "turn-stop", item = new { id = "reply", type = "agentMessage", text = "" } } });
+            await process.WriteServerMessageAsync(new { method = "item/agentMessage/delta", @params = new { threadId = "thread-stop", turnId = "turn-stop", itemId = "reply", delta = "The first half" } });
+            using var interrupt = await process.ReadClientMessageAsync();
+            Assert.Equal("turn/interrupt", interrupt.RootElement.GetProperty("method").GetString());
+            if (end == "refused")
+                await process.WriteServerMessageAsync(new { id = interrupt.RootElement.GetProperty("id").GetInt64(), error = new { code = -32600, message = "no active turn" } });
+            else
+            {
+                await ReplyAsync(process, interrupt, new { });
+                if (end == "finished")
+                    await process.WriteServerMessageAsync(new { method = "item/completed", @params = new { threadId = "thread-stop", turnId = "turn-stop", item = new { id = "reply", type = "agentMessage", text = "The first half and the rest." } } });
+                await process.WriteServerMessageAsync(new { method = "turn/completed", @params = new { threadId = "thread-stop", turn = new { id = "turn-stop", status = end == "finished" ? "completed" : "interrupted", items = Array.Empty<object>() } } });
+                if (end == "interrupted")
+                {
+                    using var inject = await process.ReadClientMessageAsync();
+                    Assert.Equal("thread/inject_items", inject.RootElement.GetProperty("method").GetString());
+                    injected = Assert.Single(inject.RootElement.GetProperty("params").GetProperty("items").EnumerateArray()).GetRawText();
+                    await ReplyAsync(process, inject, new { });
+                }
+            }
+            await process.ServerLifetime;
+        });
+        await using var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+        using var cancellation = new CancellationTokenSource();
+        var pending = runtime.ExecuteAsync(CodexAppServerLaunchOptions.Default, ClientInfo, new CodexAppServerExecution("hello"),
+            onContentDelta: _ => { writing.TrySetResult(); return ValueTask.CompletedTask; }, timeout: TimeSpan.FromSeconds(30), cancellationToken: cancellation.Token);
+        await writing.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await cancellation.CancelAsync();
+
+        var partial = Assert.IsAssignableFrom<IHarnessProviderStreamFailure>(await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending)).PartialTurn;
+        Assert.Equal(end == "finished" ? "The first half and the rest." : "The first half", partial.Content);
+        Assert.Equal(end == "refused" ? null : new NativeKeptTurn("thread-stop", "turn-stop", 0), partial.Kept);
+        if (end == "interrupted") Assert.Contains("\"The first half\"", injected, StringComparison.Ordinal);
+        else Assert.Null(injected);
     }
 
     [Fact]
@@ -3492,13 +3550,15 @@ public sealed partial class CodexAppServerClientTests
                 }
             });
             toolRequested.SetResult();
-            // The cancelled turn answers the tool call it abandoned, then interrupts.
-            using var abandoned = await process.ReadClientMessageAsync();
-            Assert.Equal("request-timeout", abandoned.RootElement.GetProperty("id").GetString());
-            Assert.Equal(-32600, abandoned.RootElement.GetProperty("error").GetProperty("code").GetInt64());
+            // The stopped turn is interrupted before the call it abandoned is answered: an answer first would start one
+            // more model request.
             using var interrupt = await process.ReadClientMessageAsync();
             Assert.Equal("turn/interrupt", interrupt.RootElement.GetProperty("method").GetString());
             await ReplyAsync(process, interrupt, new { });
+            await process.WriteServerMessageAsync(new { method = "turn/completed", @params = new { threadId = "thread-tool-timeout", turn = new { id = "turn-tool-timeout", status = "interrupted", items = Array.Empty<object>() } } });
+            using var abandoned = await process.ReadClientMessageAsync();
+            Assert.Equal("request-timeout", abandoned.RootElement.GetProperty("id").GetString());
+            Assert.Equal(-32600, abandoned.RootElement.GetProperty("error").GetProperty("code").GetInt64());
             await process.ServerLifetime;
         });
         var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));

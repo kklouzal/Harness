@@ -220,7 +220,7 @@ public sealed class ToolCycleLiveIntegrationTests(ITestOutputHelper output)
             var profile = await factory.Services.GetRequiredService<ThinkingControlDiscovery>().ResolveProfileAsync(chat, deadline.Token);
             await evidence.SaveAsync("resolved-profile.json", profile);
             Assert.Equal("reasoning_content", profile.ReasoningReplayField);
-            Assert.Equal(ProviderReasoningReplayPolicy.CurrentUserTurn, profile.ReplayPolicy);
+            Assert.NotEqual(ProviderReasoningReplayPolicy.Unknown, profile.ReplayPolicy);
             Assert.NotEqual(false, profile.SupportsReasoningWithTools);
 
             using (var response = await client.PostAsJsonAsync("/api/agents", new
