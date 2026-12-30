@@ -1812,8 +1812,10 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 /* The key beside a Stop, for a page used with a keyboard and wide enough that the header's controls keep their room. */
 .stop-key { display: none; margin-left: 0.375rem; padding: 0.0625rem 0.3rem; border: 1px solid currentColor; border-radius: 0.25rem; font-size: var(--text-2xs); font-weight: 500; line-height: 1.3; opacity: 0.75; }
 @media (hover: hover) and (pointer: fine) and (min-width: 721px) { .stop-key { display: inline-block; } }
-.jump-to-latest { display: flex; flex: none; justify-content: center; padding-block: var(--space-1); }
-.jump-to-latest button { min-height: 2.25rem; padding-inline: var(--space-4); border-radius: var(--radius-pill); color: var(--color-accent-soft); background: var(--color-surface-selected); font-size: var(--text-xs); }
+/* A row of its own while older messages are read (AppPrimitives.tsx says why), as low as the pointer allows. */
+.jump-to-latest { display: flex; flex: none; justify-content: center; padding-block: 0.125rem; }
+.jump-to-latest button { min-height: 1.75rem; padding-inline: var(--space-4); border-radius: var(--radius-pill); color: var(--color-accent-soft); background: var(--color-surface-selected); font-size: var(--text-xs); }
+@media (max-width: 720px), (pointer: coarse) { .jump-to-latest button { min-height: 2.25rem; } }
 .messages:focus-visible { outline: var(--focus-ring); outline-offset: -2px; }
 .messages { min-height: 0; padding-block: var(--space-4) var(--space-5); overflow-y: auto; flex: 1 1 0; overscroll-behavior: contain; overflow-anchor: none; scroll-padding-block-end: var(--space-3); }
 .messages > div > .muted, .messages > .muted { margin: var(--space-6) 0; color: var(--color-muted); text-align: center; font-size: var(--text-sm); }
@@ -1823,6 +1825,8 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .history-loader small { max-width: 32rem; color: var(--color-muted); font-size: var(--text-2xs); }
 /* Every transcript row is an article; durable messages carry data-role. Assistant text reads as open
    prose; the user's turns are bubbles at the end of the column; other rows are compact cards. */
+/* The padding below the last message is room enough. */
+.messages > div > :is(article, [data-transcript-key]):last-child, .messages > div > [data-transcript-key]:last-child > article:last-child { margin-bottom: 0; }
 .messages article { margin: 0 0 var(--space-3); padding: var(--space-3) var(--space-4); border: 1px solid var(--color-border); border-radius: var(--radius-surface); background: var(--color-surface-raised); font-size: 0.9375rem; }
 .messages article[data-role] { margin-block: var(--space-2) var(--space-5); padding: 0; border: 0; border-radius: 0; background: transparent; }
 .messages article[data-role="user"] { width: fit-content; min-width: min(14rem, 100%); max-width: 80%; margin-left: auto; padding: 0.625rem var(--space-4) 0.75rem; border: 1px solid var(--color-border-strong); border-radius: 1.125rem 1.125rem 0.375rem 1.125rem; background: linear-gradient(180deg, var(--color-user-bubble-top), var(--color-user-bubble-bottom)); box-shadow: var(--highlight), var(--shadow-sm); }
@@ -1950,6 +1954,9 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .messages article.compaction-bubble.compaction-failed { border-color: var(--color-failure-border); background: var(--color-failure-bg); }
 .compaction-failed .message-header strong { color: var(--color-error-text); }
 .messages article.compaction-bubble.compaction-complete { border-radius: var(--radius-control); }
+/* Closed, a divider is one line, no higher than a group of tool requests. */
+.messages article.compaction-bubble:has(> details:not([open])) { margin-block: var(--space-2); padding-block: 0.4375rem; }
+.compaction-bubble details:not([open]) > summary span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .messages article.compaction-bubble.compaction-complete.active { border-color: var(--color-positive-border); background: var(--color-positive-bg); }
 .compaction-bubble.active .message-header strong { color: var(--color-positive-text); }
 .compaction-bubble p { margin: 0; color: var(--color-muted-strong); font-size: var(--text-sm); line-height: 1.5; overflow-wrap: anywhere; }
@@ -2650,7 +2657,7 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .mcp-panel-servers { display: grid; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
 .mcp-panel-server { min-width: 0; border: 1px solid var(--color-border); border-radius: var(--radius-surface); background: var(--color-frame); }
 .mcp-panel-server-heading { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2) var(--space-3); padding: var(--space-2) var(--space-3); }
-.mcp-server-switch { align-items: center; min-width: 0; flex: 0 1 auto; }
+.mcp-server-switch { align-items: center; min-width: 0; flex: 0 1 auto; margin: 0; }
 .mcp-server-switch input { position: relative; width: 1.875rem; height: 1.0625rem; min-height: 1.0625rem; margin: 0; appearance: none; border: 1px solid var(--color-border-strong); border-radius: var(--radius-pill); background: var(--color-inset); transition: background-color var(--duration) ease; }
 .mcp-server-switch input::before { position: absolute; top: 50%; left: 0.125rem; width: 0.6875rem; height: 0.6875rem; border-radius: 50%; background: var(--color-muted-strong); content: ""; transform: translateY(-50%); transition: transform var(--duration) ease; }
 .mcp-server-switch input:checked { border-color: var(--color-accent-border); background: var(--color-accent-tint); }
@@ -2658,7 +2665,7 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .mcp-server-switch input:disabled { cursor: not-allowed; opacity: 0.55; }
 .mcp-server-switch strong { overflow-wrap: anywhere; color: var(--color-text); font-family: var(--font-mono); font-size: var(--text-sm); }
 .mcp-panel-summary { min-width: 0; flex: 1 1 10rem; color: var(--color-muted-strong); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
-.mcp-expand { min-height: var(--control-height-sm); padding: 0 var(--space-3); font-size: var(--text-xs); }
+.mcp-expand { min-height: var(--control-height-sm); margin-left: auto; padding: 0 var(--space-3); font-size: var(--text-xs); }
 .mcp-panel-warning { margin: 0 var(--space-3) var(--space-2); padding: var(--space-1) var(--space-2); border: 1px solid var(--color-warning-border); border-radius: var(--radius-xs); color: var(--color-warning); background: var(--color-warning-bg); font-size: var(--text-xs); overflow-wrap: anywhere; }
 .mcp-panel-signin { display: grid; justify-items: start; gap: var(--space-2); margin: 0 var(--space-3) var(--space-2); }
 /* Per-account MCP credentials: Account → MCP servers, and the mode control in Settings. */
