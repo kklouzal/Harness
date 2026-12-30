@@ -179,17 +179,17 @@ pub fn pick_registration_file() -> Option<std::path::PathBuf> {
     (!trimmed.is_empty()).then(|| trimmed.into())
 }
 
-/// The tray's idle icon, for the menu entry. Drawn in code like the tray's, so nothing is shipped.
-fn menu_icon_png() -> Result<Vec<u8>, Failure> {
+/// Harness's logo, for the menu entry, the Harness window and its notifications: a state of the tray's icon beside them would be
+/// read as part of what they say.
+fn logo_png() -> Result<Vec<u8>, Failure> {
     const SIZE: u32 = 256;
-    let rgba = harness_companion_ui::render_icon(harness_companion_ui::TrayState::Idle, SIZE);
     let mut bytes = Vec::new();
     let mut encoder = png::Encoder::new(&mut bytes, SIZE, SIZE);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
     let failed = |e: png::EncodingError| Failure::io("menu icon", e);
     let mut writer = encoder.write_header().map_err(failed)?;
-    writer.write_image_data(&rgba).map_err(failed)?;
+    writer.write_image_data(&harness_companion_ui::render_logo(SIZE)).map_err(failed)?;
     writer.finish().map_err(failed)?;
     Ok(bytes)
 }
@@ -235,7 +235,7 @@ fn menu_entry(paths: &crate::paths::Paths) -> String {
 #[cfg(unix)]
 pub fn add_menu_entry(paths: &crate::paths::Paths) -> Result<(), Failure> {
     std::fs::create_dir_all(&paths.menu).map_err(|e| Failure::io("applications directory", e))?;
-    harness_companion_trust::write_atomic(&icon_file(paths), &menu_icon_png()?, 0o644).map_err(|e| Failure::io("menu icon", e))?;
+    harness_companion_trust::write_atomic(&icon_file(paths), &logo_png()?, 0o644).map_err(|e| Failure::io("menu icon", e))?;
     harness_companion_trust::write_atomic(&paths.menu.join(DESKTOP_FILE), menu_entry(paths).as_bytes(), 0o644).map_err(|e| Failure::io("menu entry", e))
 }
 
@@ -547,7 +547,7 @@ mod windows {
         result?;
         let picture = paths.install_root.join("harness-companion.png");
         if !picture.exists() {
-            harness_companion_trust::write_atomic(&picture, &menu_icon_png()?, 0o644).map_err(|e| Failure::io("notification icon", e))?;
+            harness_companion_trust::write_atomic(&picture, &logo_png()?, 0o644).map_err(|e| Failure::io("notification icon", e))?;
         }
         set_strings(IDENTITY_KEY, &[("DisplayName", "Harness"), ("IconUri", &picture.display().to_string())])?;
         set_strings(SCHEME_KEY, &[("", "URL:Harness"), ("URL Protocol", "")])?;
@@ -649,7 +649,7 @@ mod windows {
     pub fn add_menu_entry(paths: &crate::paths::Paths) -> Result<(), Failure> {
         let shortcut = programs_folder()?.join(SHORTCUT_FILE);
         let icon = icon_file(paths);
-        harness_companion_trust::write_atomic(&icon, &ico_from_png(&menu_icon_png()?), 0o644).map_err(|e| Failure::io("menu icon", e))?;
+        harness_companion_trust::write_atomic(&icon, &ico_from_png(&logo_png()?), 0o644).map_err(|e| Failure::io("menu icon", e))?;
         let (launcher, working) = (paths.launcher(), paths.install_root.clone());
         // Its own thread, because COM's apartment belongs to a thread and setup's other work is not to inherit one.
         std::thread::spawn(move || write_shortcut(&shortcut, &launcher, &icon, &working))

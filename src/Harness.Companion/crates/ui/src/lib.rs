@@ -9,7 +9,7 @@ mod toast;
 mod tray;
 mod windows;
 
-pub use icons::render_icon;
+pub use icons::{render_icon, render_logo};
 pub use setup::{SetupEvent, SetupIntro, SetupOutcome, SetupSummary, run_setup_wizard};
 pub use toast::{APP_ID, Notice, OPEN_SCHEME, Toaster, toaster};
 
