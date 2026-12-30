@@ -48,7 +48,7 @@ export const curationRoleRequests = []
 export { providerId }
 const settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4,
   archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000,
-  compactionEnableThinking: false, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
+  compactionEnableThinking: false, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, goalMaximumFollowUps: 50, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
 const storage = { minimumAgeDays: 120, eligibleBefore: stamp, databaseBytes: 1024, messageCount: 2, messageBytes: 20,
   attachedFileCount: 0, attachedFileBytes: 0, stagedFileCount: 0, stagedFileBytes: 0, eligibleStagedFileCount: 0, eligibleStagedFileBytes: 0,
   semanticIndexCount: 0, semanticIndexBytes: 0, eligibleSemanticIndexCount: 0, retiredSemanticIndexCount: 0,

@@ -17,6 +17,7 @@ import { isProviderMetrics } from './providerTelemetry.ts'
 import { isExecJobBase, isExecJobScheduling } from './execJobScheduling.ts'
 import { isMaintenanceFailures } from './maintenanceFailures.ts'
 import { isTaskLedger } from './taskLedger.ts'
+import { isConversationGoal } from './goal.ts'
 import { isCodingSnapshot } from './codingApi.ts'
 import { isSubagentList } from './subagents.ts'
 import { isDeviceConfirmationList } from './deviceProtections.ts'
@@ -374,6 +375,8 @@ type ValidConversationState = {
   interactiveSessions: SnapshotInteractiveSession[]
   compactions: SnapshotConversationCompaction[]
   taskLedger: import('./taskLedger.ts').TaskLedger | null
+  /** Absent when the conversation has no goal. */
+  goal?: import('./goal.ts').ConversationGoal
   maintenanceFailures?: import('./appTypes.ts').MaintenanceFailure[]
   coverage?: import('./appTypes.ts').ConversationLiveCoverage
   targetedHistoryInvalidation?: true
@@ -753,6 +756,7 @@ export function isConversationState(
       !Array.isArray(value.reasoningMessages) || !Array.isArray(value.toolExecutions) ||
       !Array.isArray(value.execJobs) || !Array.isArray(value.interactiveSessions) ||
       !Array.isArray(value.compactions) || !isTaskLedger(value.taskLedger) ||
+      ('goal' in value && !isConversationGoal(value.goal)) ||
       ('maintenanceFailures' in value && !isMaintenanceFailures(value.maintenanceFailures)) ||
       ('coverage' in value && !isConversationLiveCoverage(value.coverage)) ||
       ('targetedHistoryInvalidation' in value && (value.targetedHistoryInvalidation !== true || !('coverage' in value))) ||

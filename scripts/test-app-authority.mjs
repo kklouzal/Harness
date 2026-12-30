@@ -94,7 +94,7 @@ try {
   }
   const settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4,
     archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000,
-    compactionEnableThinking: false, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
+    compactionEnableThinking: false, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, goalMaximumFollowUps: 50, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
   const plugin = { type: 'tensorfold', displayName: 'TensorFold', capabilities: 1, capabilityNames: ['health', 'modelCatalog'], supportedPurposes: ['chat'], configurationFields: [
     { key: 'baseUrl', label: 'Base URL', kind: 'httpUrl', required: true, helpText: null, minimum: null, maximum: null, maximumLength: 2000, projectionName: 'baseUrl' },
   ] }

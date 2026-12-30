@@ -64,7 +64,7 @@ function fixture(editing: string | null = idA) {
     settingsForegroundExecSeconds: '900', settingsBackgroundExecSeconds: '3600', settingsInteractiveSessionLimit: '3',
     settingsArchiveSummaryCharacters: '4096', settingsRecentSummaryCharacters: '8192',
     settingsDeviceCaptureRetentionDays: '',
-    settingsTaskLedgerEnabled: true, settingsTaskLedgerContinuations: '3',
+    settingsTaskLedgerEnabled: true, settingsTaskLedgerContinuations: '3', settingsGoalFollowUps: '50',
     settingsCompactionEnableThinking: false, settingsCompactionPromptCaching: false,
     settingsMemoryPromptCaching: false, settingsSkillLearningPromptCaching: false,
     runtimeSettings: { revision: 1 }, providerRemovalReview: null,
@@ -313,7 +313,7 @@ const savedRuntime = (overrides: Record<string, unknown> = {}) => ({ revision: 2
   foregroundExecTimeoutSeconds: 900, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 3,
   archiveSummaryTargetCharacters: 4096, recentSummaryTargetCharacters: 8192, compactionEnableThinking: false,
   compactionPromptCaching: false, memoryPromptCaching: false, skillLearningPromptCaching: false,
-  taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, ...overrides })
+  taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, goalMaximumFollowUps: 50, ...overrides })
 
 test('accepted runtime revisions advance without replacing edits made while the write was pending', async () => {
   const f = fixture()
@@ -358,21 +358,21 @@ test('a saved write whose provider status read fails is reported as saved', asyn
   assert.match(f.state.settingsStatus, /^Settings saved\. Live provider status could not be refreshed/)
 })
 
-test('the task ledger settings are sent as entered and filled in again from the server', async () => {
+test('the task ledger and goal settings are sent as entered and filled in again from the server', async () => {
   const f = fixture()
-  Object.assign(f.state, { settingsTaskLedgerEnabled: false, settingsTaskLedgerContinuations: '0' })
+  Object.assign(f.state, { settingsTaskLedgerEnabled: false, settingsTaskLedgerContinuations: '0', settingsGoalFollowUps: '500' })
   const save = f.render().saveRuntimeSettings(event)
-  const { taskLedgerEnabled, taskLedgerMaximumContinuations } = JSON.parse(f.pending[0].init!.body as string)
-  assert.deepEqual([taskLedgerEnabled, taskLedgerMaximumContinuations], [false, 0])
-  f.pending[0].resolve(savedRuntime({ taskLedgerEnabled: false, taskLedgerMaximumContinuations: 0 }))
+  const { taskLedgerEnabled, taskLedgerMaximumContinuations, goalMaximumFollowUps } = JSON.parse(f.pending[0].init!.body as string)
+  assert.deepEqual([taskLedgerEnabled, taskLedgerMaximumContinuations, goalMaximumFollowUps], [false, 0, 500])
+  f.pending[0].resolve(savedRuntime({ taskLedgerEnabled: false, taskLedgerMaximumContinuations: 0, goalMaximumFollowUps: 500 }))
   await flush()
   f.pending[1].resolve({ available: true })
   await save
-  assert.deepEqual([f.state.settingsTaskLedgerEnabled, f.state.settingsTaskLedgerContinuations], [false, '0'])
+  assert.deepEqual([f.state.settingsTaskLedgerEnabled, f.state.settingsTaskLedgerContinuations, f.state.settingsGoalFollowUps], [false, '0', '500'])
   const load = f.render().loadRuntimeSettings()
-  f.pending[2].resolve(savedRuntime({ revision: 3, taskLedgerMaximumContinuations: 20 }))
+  f.pending[2].resolve(savedRuntime({ revision: 3, taskLedgerMaximumContinuations: 20, goalMaximumFollowUps: 1 }))
   await load
-  assert.deepEqual([f.state.settingsTaskLedgerEnabled, f.state.settingsTaskLedgerContinuations], [true, '20'])
+  assert.deepEqual([f.state.settingsTaskLedgerEnabled, f.state.settingsTaskLedgerContinuations, f.state.settingsGoalFollowUps], [true, '20', '1'])
 })
 
 test('rejected runtime write keeps existing configuration', async () => {

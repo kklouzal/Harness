@@ -207,12 +207,16 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
               <div><dt><code>/help</code></dt><dd>The commands available in this conversation, including its templates.</dd></div>
               <div><dt><code>/compact</code></dt><dd>Summarizes older history now, like the Compact button.</dd></div>
               <div><dt><code>/btw question</code></dt><dd>Answers a side question from the conversation as it stands, without adding the question or the answer to it. Not available with Codex or Claude Code.</dd></div>
+              <div><dt><code>/goal text</code></dt><dd>Gives the agent a goal and keeps it working until the goal is met. <code>/goal</code> alone shows it; <code>/goal pause</code>, <code>/goal resume</code> and <code>/goal stop</code> change it.</dd></div>
               <div><dt><code>/mcp …</code></dt><dd>Lists this conversation’s MCP servers and switches servers or single tools on and off.</dd></div>
               <div><dt><code>/init [focus]</code></dt><dd>Asks the agent to inspect the workspace and write or improve its <code>AGENTS.md</code>.</dd></div>
               <div><dt><code>/plan</code>, <code>/build</code></dt><dd>Coding conversations: Plan mode reads and proposes without changing files; Build mode makes the changes.</dd></div>
               <div><dt><code>/undo</code>, <code>/redo</code></dt><dd>Coding conversations: take back the newest turn’s file changes and messages, or restore them.</dd></div>
               <div><dt><code>/checkpoints</code>, <code>/diff</code></dt><dd>Coding conversations: the newest checkpoints, and a summary of the branch’s changes.</dd></div>
             </dl>
+            <h4>Work towards a goal</h4>
+            <p>Write <code>/goal</code> and what should be done at the end, for example <code>/goal All tests pass and the README explains the new option</code>. When the agent stops before that, Harness sends it on. The agent ends the goal itself with a last line that says what met it, or what it needs from you.</p>
+            <p>The goal is shown above the messages, where you can edit, pause, resume or stop it. <strong>Stop</strong> and a failed turn pause it. It also pauses when the agent was sent on 50 times. Each time uses tokens without a new message from you. Administrators change the number in Settings → Runtime → Goals.</p>
             <h4>Add a custom command</h4>
             <p>A command template is a Markdown file. Its text becomes the message, with <code>$ARGUMENTS</code>, <code>$1</code> and <code>$2</code> filled from what follows the command name.</p>
             <p>Administrators manage shared templates in Settings → Commands. Projects can store their own in <code>.harness/commands/</code>. Prompts from connected MCP servers appear in the same menu.</p>
@@ -394,7 +398,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <p>Use the search field in <strong>Settings</strong> to search by section, provider or model. Try “timeouts” for Runtime. At the foot of the list, switch between Providers, Channels and MCP servers.</p>
             <ul>
               <li><strong>Providers</strong> shows outages and the next connection attempt. Waiting conversations resume when the provider returns.</li>
-              <li><strong>Runtime</strong> sets limits for context, commands, terminals and subagents, and turns the task ledger on or off. <strong>Rules</strong> restricts tool calls and commands. <strong>Storage</strong> explains what Harness retains and for how long.</li>
+              <li><strong>Runtime</strong> sets limits for context, commands, terminals, subagents and goals, and turns the task ledger on or off. <strong>Rules</strong> restricts tool calls and commands. <strong>Storage</strong> explains what Harness retains and for how long.</li>
               <li><strong>MCP servers</strong> connects tools using either one shared credential or each person’s credentials from Account → MCP servers.
                 For a shared sign-in, reopen the waiting page to continue. Restart replaces the pending attempt. Cancel sign-in keeps existing access.
                 Sign out removes the shared tokens and closes every account’s connections to that server.</li>

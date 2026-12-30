@@ -1,5 +1,6 @@
 import type { RuntimeSettings } from './appTypes.ts'
 import { isRecord } from './jsonValues.ts'
+import { MAXIMUM_GOAL_FOLLOW_UPS } from './goal.ts'
 import { MAXIMUM_TASK_LEDGER_CONTINUATIONS } from './taskLedger.ts'
 
 const MIN_RESERVED_COMPLETION_TOKENS = 1
@@ -78,6 +79,13 @@ export function validateTaskLedgerContinuations(times: number): string | null {
   return null
 }
 
+export function validateGoalFollowUps(times: number): string | null {
+  if (!Number.isInteger(times) || times < 1 || times > MAXIMUM_GOAL_FOLLOW_UPS) {
+    return `Enter how many times to send the agent on until its goal pauses, from 1 to ${MAXIMUM_GOAL_FOLLOW_UPS}.`
+  }
+  return null
+}
+
 const integerIn = (value: unknown, minimum: number, maximum: number): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= minimum && value <= maximum
 
@@ -92,6 +100,7 @@ export function decodeRuntimeSettings(value: unknown): RuntimeSettings {
       || !integerIn(value.archiveSummaryTargetCharacters, MIN_SUMMARY_TARGET_CHARACTERS, MAX_SUMMARY_TARGET_CHARACTERS)
       || !integerIn(value.recentSummaryTargetCharacters, MIN_SUMMARY_TARGET_CHARACTERS, MAX_SUMMARY_TARGET_CHARACTERS)
       || !integerIn(value.taskLedgerMaximumContinuations, 0, MAXIMUM_TASK_LEDGER_CONTINUATIONS)
+      || !integerIn(value.goalMaximumFollowUps, 1, MAXIMUM_GOAL_FOLLOW_UPS)
       || !integerIn(value.revision, 0, Number.MAX_SAFE_INTEGER)
       || value.deviceCaptureRetentionDays !== undefined
         && !integerIn(value.deviceCaptureRetentionDays, MIN_DEVICE_CAPTURE_RETENTION_DAYS, MAX_DEVICE_CAPTURE_RETENTION_DAYS)
@@ -111,6 +120,7 @@ export function decodeRuntimeSettings(value: unknown): RuntimeSettings {
     ...(value.deviceCaptureRetentionDays === undefined ? {} : { deviceCaptureRetentionDays: value.deviceCaptureRetentionDays }),
     taskLedgerEnabled: value.taskLedgerEnabled as boolean,
     taskLedgerMaximumContinuations: value.taskLedgerMaximumContinuations,
+    goalMaximumFollowUps: value.goalMaximumFollowUps,
     revision: value.revision,
   }
 }

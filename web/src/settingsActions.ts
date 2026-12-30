@@ -566,6 +566,7 @@ export type RuntimeSettingsEnvironment = Pick<SettingsDom, 'window' | 'document'
   settingsDeviceCaptureRetentionDays: string
   settingsTaskLedgerEnabled: boolean
   settingsTaskLedgerContinuations: string
+  settingsGoalFollowUps: string
   settingsCompactionEnableThinking: boolean
   settingsCompactionPromptCaching: boolean
   settingsMemoryPromptCaching: boolean
@@ -595,6 +596,7 @@ export type RuntimeSettingsEnvironment = Pick<SettingsDom, 'window' | 'document'
   setSettingsDeviceCaptureRetentionDays: Setter<string>
   setSettingsTaskLedgerEnabled: Setter<boolean>
   setSettingsTaskLedgerContinuations: Setter<string>
+  setSettingsGoalFollowUps: Setter<string>
   setSettingsCompactionEnableThinking: Setter<boolean>
   setSettingsCompactionPromptCaching: Setter<boolean>
   setSettingsMemoryPromptCaching: Setter<boolean>
@@ -608,7 +610,7 @@ export function createRuntimeSettingsActions(environment: RuntimeSettingsEnviron
     runtimeSettings, providerStatus, settingsSaving, settingsValidation, settingsValidationTarget, settingsTokens,
     settingsForegroundExecSeconds, settingsBackgroundExecSeconds, settingsInteractiveSessionLimit,
     settingsArchiveSummaryCharacters, settingsRecentSummaryCharacters, settingsDeviceCaptureRetentionDays,
-    settingsTaskLedgerEnabled, settingsTaskLedgerContinuations,
+    settingsTaskLedgerEnabled, settingsTaskLedgerContinuations, settingsGoalFollowUps,
     settingsCompactionEnableThinking, settingsCompactionPromptCaching, settingsMemoryPromptCaching,
     settingsSkillLearningPromptCaching, settingsRequestGenerationRef, settingsWritePendingRef, settingsDraftGenerationRef,
     settingsDraftPopulatedGenerationRef, setRuntimeSettings,
@@ -616,7 +618,7 @@ export function createRuntimeSettingsActions(environment: RuntimeSettingsEnviron
     setSettingsStatus, setSettingsPercentage, setSettingsTokens, setSettingsForegroundExecSeconds,
     setSettingsBackgroundExecSeconds, setSettingsInteractiveSessionLimit, setSettingsArchiveSummaryCharacters,
     setSettingsRecentSummaryCharacters, setSettingsDeviceCaptureRetentionDays,
-    setSettingsTaskLedgerEnabled, setSettingsTaskLedgerContinuations,
+    setSettingsTaskLedgerEnabled, setSettingsTaskLedgerContinuations, setSettingsGoalFollowUps,
     setSettingsCompactionEnableThinking, setSettingsCompactionPromptCaching, setSettingsMemoryPromptCaching, setSettingsSkillLearningPromptCaching,
     acknowledgeContextControlChange, api, window, document,
   } = environment
@@ -646,6 +648,7 @@ export function createRuntimeSettingsActions(environment: RuntimeSettingsEnviron
       setSettingsDeviceCaptureRetentionDays(loaded.deviceCaptureRetentionDays === undefined ? '' : String(loaded.deviceCaptureRetentionDays))
       setSettingsTaskLedgerEnabled(loaded.taskLedgerEnabled)
       setSettingsTaskLedgerContinuations(String(loaded.taskLedgerMaximumContinuations))
+      setSettingsGoalFollowUps(String(loaded.goalMaximumFollowUps))
       setSettingsCompactionEnableThinking(loaded.compactionEnableThinking)
       setSettingsCompactionPromptCaching(loaded.compactionPromptCaching)
       setSettingsMemoryPromptCaching(loaded.memoryPromptCaching)
@@ -691,6 +694,7 @@ export function createRuntimeSettingsActions(environment: RuntimeSettingsEnviron
         ...(runtimeSettings.deviceCaptureRetentionDays === undefined ? {} : { deviceCaptureRetentionDays: Number(settingsDeviceCaptureRetentionDays) }),
         taskLedgerEnabled: settingsTaskLedgerEnabled,
         taskLedgerMaximumContinuations: Number(settingsTaskLedgerContinuations),
+        goalMaximumFollowUps: Number(settingsGoalFollowUps),
         compactionEnableThinking: settingsCompactionEnableThinking,
         compactionPromptCaching: settingsCompactionPromptCaching,
         memoryPromptCaching: settingsMemoryPromptCaching,
@@ -710,6 +714,7 @@ export function createRuntimeSettingsActions(environment: RuntimeSettingsEnviron
         setSettingsDeviceCaptureRetentionDays(saved.deviceCaptureRetentionDays === undefined ? '' : String(saved.deviceCaptureRetentionDays))
         setSettingsTaskLedgerEnabled(saved.taskLedgerEnabled)
         setSettingsTaskLedgerContinuations(String(saved.taskLedgerMaximumContinuations))
+        setSettingsGoalFollowUps(String(saved.goalMaximumFollowUps))
         setSettingsCompactionEnableThinking(saved.compactionEnableThinking)
         setSettingsCompactionPromptCaching(saved.compactionPromptCaching)
         setSettingsMemoryPromptCaching(saved.memoryPromptCaching)

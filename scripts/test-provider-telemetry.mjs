@@ -68,7 +68,7 @@ try {
     reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120,
     backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4,
     archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000,
-    compactionEnableThinking: false, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3,
+    compactionEnableThinking: false, taskLedgerEnabled: true, taskLedgerMaximumContinuations: 3, goalMaximumFollowUps: 50,
     compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true,
     revision: 7,
   }
