@@ -315,7 +315,7 @@ internal static class MemoryWikiProvenance
         {
             var rows = history.GetValueOrDefault(page.Id) ?? [];
             var sources = requests.Values.Where(request => request.UpdatedAt >= page.CreatedAt && request.Paths.Contains(page.Path)).ToArray();
-            var unrecorded = rows.Where(row => row.Cause is not ("curation" or "change_review")).ToArray();
+            var unrecorded = rows.Where(row => row.Cause is not ("curation" or "change_review" or "wording")).ToArray();
             var newest = sources.Select(source => source.Writer.At)
                 .Concat(rows.SelectMany(row => row.Requests).Select(id => requests.GetValueOrDefault(id)?.Writer.At).OfType<DateTime>())
                 .Concat(unrecorded.Select(row => row.ChangedAt))
@@ -344,6 +344,7 @@ internal static class MemoryWikiProvenance
                     => Combine((writers.Where(writer => writer.Paths.Contains(page.Path)).ToArray() is { Length: > 0 } named ? named : writers)
                         .Select(writer => writer.Writer).ToArray(), row.ChangedAt),
                 "restore" => new BlockSource(Restore, null, OwnerSubject, null, row.ChangedAt),
+                "wording" => marker,
                 _ => new BlockSource(Unknown, null, null, null, row.ChangedAt)
             });
             var carried = Carry(earlier.Concat(walked), page.Markdown, marker);

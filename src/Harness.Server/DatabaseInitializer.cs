@@ -3462,7 +3462,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 64;
+    internal const int SchemaVersion = 65;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3909,6 +3909,11 @@ internal sealed class DatabaseInitializer(
         // Schema 64: a subagent waits for its command that moved to the background (SubagentSchema.MovedCommandWaitSql), after schema 63's steps.
         await using (var movedCommandWait = new NpgsqlCommand(SubagentSchema.MovedCommandWaitSql, connection, transaction))
             await movedCommandWait.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 65: page text without request fields (MemoryWikiWording), after the page history and consolidation state it keeps.
+        await using (var wordingCause = new NpgsqlCommand(MemoryWikiHistory.WordingCauseSql, connection, transaction))
+            await wordingCause.ExecuteNonQueryAsync(cancellationToken);
+        if (installedVersion is > 0 and < 65)
+            await MemoryWikiWording.CleanStoredPagesAsync(connection, transaction, cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);

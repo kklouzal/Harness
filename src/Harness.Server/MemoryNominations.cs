@@ -167,7 +167,7 @@ internal sealed partial class MemoryEditQueue
     // The curated requests whose applied, updated or removed outcome named the page since it was created (design 7.2).
     // The newest source also counts what the page history still knows (30 days): the requests of every recorded write of
     // the page, and the time of each write no request made (consolidation merges, restores, unrecorded writers), whose
-    // content may come from newer evidence than any listed source.
+    // content may come from newer evidence than any listed source. A wording cleanup brings no content.
     internal async Task<PageSources> PageSourcesAsync(Guid owner, Guid agent, Guid pageId, string path, DateTime pageCreatedAt,
         string query, CancellationToken token)
     {
@@ -200,7 +200,7 @@ internal sealed partial class MemoryEditQueue
                  WHERE version.owner_user_id=@owner AND version.agent_id=@agent AND version.page_id=@page),
                 (SELECT max(version.changed_at) FROM agent_memory_wiki_page_history version
                  WHERE version.owner_user_id=@owner AND version.agent_id=@agent AND version.page_id=@page
-                   AND version.cause NOT IN ('curation', 'change_review')));
+                   AND version.cause NOT IN ('curation', 'change_review', 'wording')));
             """, ownerDb.Connection);
         command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("agent", agent);
         command.Parameters.AddWithValue("path", path); command.Parameters.AddWithValue("created_at", pageCreatedAt);
