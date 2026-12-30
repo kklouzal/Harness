@@ -163,7 +163,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
           </section>
 
           <section className={workspaceClasses.surface} id="help-chat">
-            <WorkspaceSurfaceHeader title="Chat" description="Each conversation keeps its own provider, model and thinking level." />
+            <WorkspaceSurfaceHeader title="Chat" description="Each conversation keeps its own provider, model, thinking level and number of subagents." />
             <h4>Start or find a conversation</h4>
             <p><strong>Conversations</strong> lists everything in one place. <strong>Projects</strong> holds your coding conversations, each under its project. <strong>Chats</strong> holds the chats with all your agents, the latest first, with the agent’s name under the title. Select a conversation to open it. <strong>Show older</strong> lists earlier chats.</p>
             <p><strong>New conversation</strong> asks which agent to talk with. The one you used last is already chosen, so <kbd>Enter</kbd> starts the chat. Your first message becomes the title unless you type one. On a phone, <strong>New chat</strong> above the messages does the same. Use <strong>Manage selected</strong> to rename or delete the open conversation.</p>
@@ -209,7 +209,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
           <section className={workspaceClasses.surface} id="help-commands">
             <WorkspaceSurfaceHeader title="Slash commands" description="Type / at the start of a message; a menu lists what this conversation offers. The same commands work from a Cloak channel." />
             <dl className="help-flag-list">
-              <div><dt><code>/new</code></dt><dd>Starts a new conversation with the same agent, provider, model and thinking level. The old one is kept.</dd></div>
+              <div><dt><code>/new</code></dt><dd>Starts a new conversation with the same agent, provider, model, thinking level and number of subagents. The old one is kept.</dd></div>
               <div><dt><code>/stop</code>, <code>/cancel</code></dt><dd>Cancels the queued or running response. With nothing running, stops pending follow-ups such as timers.</dd></div>
               <div><dt><code>/model [id]</code></dt><dd>Lists the provider’s models, or selects one by its exact ID.</dd></div>
               <div><dt><code>/think [level|default]</code></dt><dd>Lists or sets the thinking level of the current model.</dd></div>
