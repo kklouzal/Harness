@@ -194,10 +194,16 @@ public sealed partial class RunWorkerPostgreSqlTests
                 {
                     for (var round = 0; round < 3; round++)
                     {
-                        var view = await call(NodeTools.DesktopViewName, new { });
-                        Assert.True(view.Success, view.Content);
-                        var acted = await call(NodeTools.DesktopActName, new { frame_id = "frame-1", actions = new object[] { new { op = "click", x = 0, y = 0 } } });
-                        Assert.True(acted.Success, acted.Content);
+                        // On a busy machine the other one may get its turn between the look and the click: then it looks again, as told.
+                        for (var look = 0; ; look++)
+                        {
+                            var view = await call(NodeTools.DesktopViewName, new { });
+                            Assert.True(view.Success, view.Content);
+                            var acted = await call(NodeTools.DesktopActName, new { frame_id = "frame-1", actions = new object[] { new { op = "click", x = 0, y = 0 } } });
+                            if (acted.Success) break;
+                            Assert.Equal(CompanionProtocol.Errors.FrameUnknown, Code(acted));
+                            Assert.True(look < 20, "The desktop changed hands before every click.");
+                        }
                         // Its model thinks for longer than a turn is kept for it.
                         await Task.Delay(150, rig.Token);
                     }
