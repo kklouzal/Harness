@@ -257,8 +257,8 @@ RUN --mount=type=cache,id=harness-blender,target=/var/cache/harness-blender,shar
 
 # Native companion payloads (docs/companion.md#payloads), baked into the image so Harness serves its
 # own companions with no packaging host. The toolchain matches src/Harness.Companion/rust-toolchain.toml.
-# Windows is cross-compiled. Linux builds on the one distribution it supports, against that
-# distribution's PipeWire, with the same Rust copied in, so no separate download happens.
+# Windows is cross-compiled. Linux builds on the older of the distributions it supports, whose C library
+# and PipeWire the others can run, with the same Rust copied in, so no separate download happens.
 FROM rust:1.101.0-slim-bookworm@sha256:caa025454039d15b7ee1b7b546feda744fd691614fb9a9299c92b33459e0d7de AS companion-toolchain
 ARG COMPANION_RUST_VERSION=1.101.0
 ENV CARGO_HOME=/usr/local/cargo CARGO_NET_RETRY=5 RUSTUP_TOOLCHAIN=1.101.0

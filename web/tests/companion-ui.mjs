@@ -57,8 +57,8 @@ const devRow = (overrides = {}) => ({
   update: { state: 'idle', version: null, error: null }, ...overrides,
 })
 const pendingRow = (overrides = {}) => ({ enrollmentId, deviceId: pendingDeviceId, platform: 'windows', architecture: 'x86_64', delivery: 'installer', state: 'pending', createdAt: stamp, expiresAt: '2099-01-01T00:00:00Z', setupSha256: null, setupFileName: null, setupDownloadedAt: null, bound: false, ...overrides })
-const windowsTarget = { platform: 'windows', architecture: 'x86_64', format: 'executable', fileName: 'HarnessCompanionSetup-0.1.0-x64.exe', genericInstallerPath: '/api/devices/installers/windows/x86_64', genericInstallerFileName: 'HarnessCompanionSetup-0.1.0-x64-generic.exe', size: 31_000_000, sha256: 'c'.repeat(64), osMinimum: 'Windows 11', desktopBackends: ['windows'], browsers: ['Edge', 'Chrome'] }
-const linuxTarget = { platform: 'linux', architecture: 'x86_64', format: 'executable', fileName: 'harness-companion-setup-0.1.0-x86_64', genericInstallerPath: '/api/devices/installers/linux/x86_64', genericInstallerFileName: 'harness-companion-setup-0.1.0-x86_64-generic', size: 29_000_000, sha256: 'e'.repeat(64), osMinimum: 'Ubuntu 26.04', desktopBackends: ['KDE Plasma X11', 'KDE Plasma Wayland'], browsers: ['Chrome'] }
+const windowsTarget = { platform: 'windows', architecture: 'x86_64', format: 'executable', fileName: 'HarnessCompanionSetup-0.1.0-x64.exe', genericInstallerPath: '/api/devices/installers/windows/x86_64', genericInstallerFileName: 'HarnessCompanionSetup-0.1.0-x64-generic.exe', size: 31_000_000, sha256: 'c'.repeat(64), osMinimum: 'Windows 11', desktopBackends: ['windows-interactive'], browsers: ['edge', 'chrome'] }
+const linuxTarget = { platform: 'linux', architecture: 'x86_64', format: 'executable', fileName: 'harness-companion-setup-0.1.0-x86_64', genericInstallerPath: '/api/devices/installers/linux/x86_64', genericInstallerFileName: 'harness-companion-setup-0.1.0-x86_64-generic', size: 29_000_000, sha256: 'e'.repeat(64), osMinimum: 'Ubuntu 26.04 or an up-to-date Arch Linux', desktopBackends: ['kde-plasma-x11', 'kde-plasma-wayland', 'gnome-wayland', 'hyprland', 'sway'], browsers: ['chrome', 'chromium'] }
 const supportOk = { available: true, code: null, reason: null, https: true, httpsUrl: 'https://harness.example.internal/', companionUrl: 'https://harness-companion.example.internal', payloadProblem: null, version: '0.1.0+abc', unsigned: true, targets: [windowsTarget, linuxTarget], roots: [{ generation: 1, sha256: rootPrint }] }
 const companionStatus = { hostname: 'harness-companion.example.internal', previousHostname: null, url: 'https://harness-companion.example.internal', state: 'ready', message: null, externalAddress: '172.16.8.19', notAfter: '2029-01-01T00:00:00Z', deviceCaReady: true, deviceCaNotAfter: '2036-01-01T00:00:00Z', proxyCertificateStale: false }
 const trustStable = { generation: 1, phase: 'stable', transitionGeneration: null, transitionStartedAt: null, transitionCutoverAt: null, failure: null, rotatorFailure: null, rotatorLastRunAt: stamp, rootNotAfter: '2046-09-01T00:00:00Z', rootExpiryWarning: false, downloadableGenerations: [1] }
@@ -425,7 +425,7 @@ try {
       await openRail(page)
       await page.getByRole('button', { name: /Add device/ }).click()
       await page.getByRole('heading', { name: 'What adding a computer means' }).waitFor()
-      for (const text of ['Your Harness account can run commands on it', 'A command running on it can reach Harness', 'Its screen contents leave it', 'It will trust the Harness root', 'Keep it on your LAN', 'unsigned package', 'Windows 11', 'KDE Plasma X11', 'Edge, Chrome', rootPrint])
+      for (const text of ['Your Harness account can run commands on it', 'A command running on it can reach Harness', 'Its screen contents leave it', 'It will trust the Harness root', 'Keep it on your LAN', 'unsigned package', 'Windows 11', 'KDE Plasma on X11 (Ubuntu)', 'Sway (Arch)', 'Edge, Chrome', rootPrint])
         assert.ok(await page.getByText(text, { exact: false }).count() > 0, text)
       assert.equal(await page.locator('.devices-generic-installer').evaluate(element => element.scrollWidth <= element.clientWidth), true,
         'the installer name and checksum fit the setup panel')
@@ -493,6 +493,12 @@ try {
       await page.getByText(/no longer waiting/).waitFor({ timeout: AFTER_NEXT_POLL_MS })
       await page.getByRole('button', { name: 'Generate installer' }).click()
       await page.locator('.devices-commands').filter({ hasText: 'chmod +x' }).waitFor()
+      await page.getByText('On Arch Linux, do this first').click()
+      await page.getByText('hl.on("hyprland.start"', { exact: false }).waitFor()
+      const created = page.locator('.devices-created')
+      assert.match(await created.innerText(), /only after someone at that computer turns on Direct control/)
+      assert.equal(await created.evaluate(element => element.scrollWidth <= element.clientWidth), true, 'the commands scroll inside their own boxes')
+      await shot(page, `${label}-devices-arch-steps`)
       await context.close()
     })
 

@@ -1,5 +1,5 @@
 // Spec 3.1: registered companions, adding a computer, and removing one.
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
+import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
 import { api, ApiError, failureText, jsonRequest } from './appApi.ts'
 import { latestRequestGuard } from './appState.ts'
 import {
@@ -14,6 +14,7 @@ import {
   WorkspaceSurfaceHeader,
 } from './AppPrimitives.tsx'
 import {
+  ARCH_DESKTOPS,
   decodeCreatedSetup,
   decodeDeviceList,
   decodeDeviceSupport,
@@ -30,6 +31,7 @@ import {
   setupRunInstructions,
   setupStateLabel,
   targetKey,
+  targetNames,
   targetSizeLabel,
   updateLabel,
   type CompanionDevice,
@@ -639,8 +641,8 @@ function AddDevice({ support, list, listError, now, request, refresh, discardSet
               return <tr key={key}>
                 <td data-label="Platform"><label className="devices-target-choice"><input checked={target !== null && targetKey(target) === key} name="device-target" disabled={creating !== null} onChange={() => setTargetChoice(key)} type="radio" /><span>{platformLabel(item.platform, item.architecture)}</span></label></td>
                 <td data-label="Minimum OS">{item.osMinimum ?? 'Not stated'}</td>
-                <td data-label="Desktops">{item.desktopBackends.join(', ') || 'Not stated'}</td>
-                <td data-label="Browsers">{item.browsers.join(', ') || 'Not stated'}</td>
+                <td data-label="Desktops">{targetNames(item.desktopBackends)}</td>
+                <td data-label="Browsers">{targetNames(item.browsers)}</td>
                 <td data-label="Download">{targetSizeLabel(item)}</td>
               </tr>
             })}
@@ -684,6 +686,22 @@ function AddDevice({ support, list, listError, now, request, refresh, discardSet
   </>
 }
 
+function ArchLinuxSteps() {
+  return <details>
+    <summary>On Arch Linux, do this first</summary>
+    <p>Follow the steps for your desktop. Then sign out and in again before you run the installer.</p>
+    {ARCH_DESKTOPS.map((desktop) => <Fragment key={desktop.name}>
+      <h5>{desktop.name}</h5>
+      <pre className="devices-commands"><code>{desktop.commands.join('\n')}</code></pre>
+      {desktop.startup && <>
+        <p>{desktop.name} does not start the companion when you sign in. Add this to <code>{desktop.startup.file}</code>:</p>
+        <pre className="devices-commands"><code>{desktop.startup.lines.join('\n')}</code></pre>
+      </>}
+    </Fragment>)}
+    <p>On Hyprland and Sway, agents can see the screen you share. They can use the mouse and keyboard only after someone at that computer turns on <strong>Direct control</strong> in the companion’s Settings.</p>
+  </details>
+}
+
 function CreatedSetupPanel({ created, pending, now, support, discard }: {
   discard: React.ReactNode
   created: CreatedSetup
@@ -709,6 +727,7 @@ function CreatedSetupPanel({ created, pending, now, support, discard }: {
     {support.https && !usable && pending.state !== 'redeeming' && !pending.bound && <p className="muted">Generate a new one above.</p>}
     {pending.setupDownloadedAt && usable && <p className="muted">Each download carries a fresh secret and replaces the previous one, so only the newest file works, and its digest is the one below.</p>}
     {installer && <>
+      {created.platform === 'linux' && <ArchLinuxSteps />}
       <h4>Run it</h4>
       {created.platform === 'windows'
         ? <p>{setupRunInstructions(created.platform, fileName).join(' ')}</p>

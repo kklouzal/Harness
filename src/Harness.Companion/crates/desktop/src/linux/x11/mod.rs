@@ -63,7 +63,7 @@ impl X11Backend {
 
 impl Shared {
     fn check_unlocked(&self) -> Result<(), DesktopError> {
-        if self.lock.is_locked() {
+        if self.lock.refuses_use() {
             return Err(DesktopError::Failed { code: errors::NO_INTERACTIVE_DESKTOP, message: "the session is locked".into() });
         }
         Ok(())
@@ -96,7 +96,7 @@ impl DesktopBackend for X11Backend {
             return not_ready("the session is locked".into());
         }
         match self.shared.capture.lock().unwrap().layout(&self.shared.display) {
-            Ok(_) => Readiness { ready: true, backend: BACKEND, reason: None, code: None },
+            Ok(_) => Readiness { ready: true, backend: BACKEND, reason: self.shared.lock.note(), code: None },
             Err(DesktopError::Failed { message, .. }) => not_ready(message),
         }
     }

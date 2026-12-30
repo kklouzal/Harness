@@ -40,7 +40,8 @@ pub struct Layout {
 pub struct Readiness {
     pub ready: bool,
     pub backend: &'static str,
-    /// Why not ready, phrased for a person, for example a missing portal grant or a locked session.
+    /// Why not ready, phrased for a person, for example a missing portal grant or a locked session. With a ready
+    /// desktop, what it cannot do or tell.
     pub reason: Option<String>,
     /// `permission_required` or `no_interactive_desktop` when not ready.
     pub code: Option<&'static str>,
@@ -79,6 +80,17 @@ pub enum Button {
 pub enum ScrollUnit {
     Pixels,
     WheelTicks,
+}
+
+/// Whether the desktop takes mouse and keyboard input from this program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputAccess {
+    /// Wherever the desktop is ready.
+    Full,
+    /// The desktop has no permission for it, so a person at this device decides, with the direct control switch.
+    Direct { on: bool },
+    /// Not at all: only screenshots and recordings work.
+    None,
 }
 
 /// Low-level input. Coordinates are absolute, in OS input units of the virtual desktop; mapping from
@@ -120,6 +132,12 @@ pub trait DesktopBackend: Send + Sync {
     /// Asks the desktop for access now, for a person's explicit action in Settings. Only backends
     /// that have a permission dialog do anything; the answer arrives in `readiness`.
     fn request_permission(&self) {}
+    fn input_access(&self) -> InputAccess {
+        InputAccess::Full
+    }
+    /// The direct control switch (`InputAccess::Direct`). It starts off; only a person at this device may turn it on.
+    /// Turning it off stops input at once and lets go of everything held.
+    fn set_direct_control(&self, _on: bool) {}
 }
 
 #[derive(Debug, Clone)]

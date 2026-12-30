@@ -195,10 +195,14 @@ fn frames_arrive_through_a_real_daemon_without_a_session_manager() {
 
     stop.store(true, Ordering::SeqCst);
     producer.join().unwrap();
+    let stopped = Instant::now();
+    while !matches!(events.try_recv(), Ok(super::Command::SharingEnded)) {
+        assert!(stopped.elapsed() < Duration::from_secs(10), "no report that the source went away");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     drop(handle);
     assert!(frames.latest(node, Duration::ZERO).is_none(), "ending the session forgets its frames");
     daemon.stop();
-    drop(events);
 }
 
 #[test]

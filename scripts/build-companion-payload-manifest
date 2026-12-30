@@ -52,9 +52,9 @@ cat > "$directory/manifest.json" <<JSON
       "format": "executable",
       "sha256": "$(digest "$linux_file")",
       "size": $(size "$linux_file"),
-      "os_minimum": "Ubuntu 26.04",
-      "desktop_backends": ["kde-plasma-x11", "kde-plasma-wayland"],
-      "browsers": ["chrome"]
+      "os_minimum": "Ubuntu 26.04 or an up-to-date Arch Linux",
+      "desktop_backends": ["kde-plasma-x11", "kde-plasma-wayland", "gnome-wayland", "hyprland", "sway"],
+      "browsers": ["chrome", "chromium"]
     },
     {
       "platform": "windows",

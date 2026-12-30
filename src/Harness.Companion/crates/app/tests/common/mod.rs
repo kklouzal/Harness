@@ -725,6 +725,8 @@ pub struct FakeDesktopState {
     pub fail_input_after: Option<usize>,
     pub recordings: usize,
     pub recording_stopped: bool,
+    /// The direct control switch of a desktop that needs one.
+    pub direct_control: Option<bool>,
 }
 
 #[derive(Clone, Default)]
@@ -812,6 +814,13 @@ impl desktop::DesktopBackend for FakeDesktop {
     }
     fn input_at_rate(&self, _rate: u32) -> Result<Box<dyn desktop::Input>, desktop::DesktopError> {
         Ok(Box::new(FakeInput(self.0.clone())))
+    }
+    fn input_access(&self) -> desktop::InputAccess {
+        self.0.lock().unwrap().direct_control.map_or(desktop::InputAccess::Full, |on| desktop::InputAccess::Direct { on })
+    }
+    fn set_direct_control(&self, on: bool) {
+        let mut state = self.0.lock().unwrap();
+        state.direct_control = state.direct_control.map(|_| on);
     }
     fn key_names(&self) -> &'static [&'static str] {
         KEYS

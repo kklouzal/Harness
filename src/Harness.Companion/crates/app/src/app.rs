@@ -164,6 +164,8 @@ pub struct App {
     trust_turn: tokio::sync::Mutex<()>,
     /// Stop, Resume and a retried save each read and write both the stopped flag and its saved copy.
     stop_transition: Mutex<()>,
+    /// Whether switching direct control off still has to be saved. Held while either way is switched.
+    direct_control_unsaved: Mutex<bool>,
     renewal_check_at: Mutex<i64>,
     /// When a forced renewal may be tried again, and how many have failed in a row.
     forced_renewal_retry: Mutex<(i64, u32)>,
@@ -214,6 +216,7 @@ impl App {
             }
         });
         let desktop = Arc::new(DesktopManager::new(options.backend.as_ref().map(Arc::clone).map_err(Clone::clone), artifacts.clone(), lost));
+        desktop.set_direct_control(config.get().direct_control);
         let services = Services { journal: journal.clone(), artifacts: artifacts.clone(), jobs: jobs.clone(), desktop: desktop.clone(), activity: activity.clone(), gate: gate.clone() };
         let record = UpdateRecord::load(&options.paths)?;
         let update_state = initial_update_state(&record, &options.version);
@@ -246,6 +249,7 @@ impl App {
             trust_refresh_at: Mutex::new(0),
             trust_turn: tokio::sync::Mutex::new(()),
             stop_transition: Mutex::new(()),
+            direct_control_unsaved: Mutex::new(false),
             renewal_check_at: Mutex::new(0),
             forced_renewal_retry: Mutex::new((0, 0)),
             hostname: Mutex::new((platform::hostname(), 0)),
@@ -1216,6 +1220,7 @@ impl App {
             }
             if count % 8 == 1 {
                 self.retry_saving_stop();
+                self.retry_saving_direct_control();
             }
             if count.is_multiple_of(240) {
                 let time = now();
@@ -1242,6 +1247,37 @@ impl App {
         }
         if self.config.update(|c| c.agent_stopped = true).is_ok() {
             self.activity.note("The stopped state was saved", "ok");
+        }
+    }
+
+    /// The person's direct control switch (spec 11.3). Only the UI on this device calls it; nothing Harness sends does.
+    pub fn set_direct_control(&self, on: bool) {
+        if !on {
+            // At once, whatever the disk is doing.
+            self.desktop.set_direct_control(false);
+        }
+        let mut unsaved = self.direct_control_unsaved.lock().expect("direct control lock");
+        let saved = self.config.update(|c| c.direct_control = on);
+        // Off again too: switching on, finishing while this waited, has just undone it.
+        self.desktop.set_direct_control(on && saved.is_ok());
+        *unsaved = !on && saved.is_err();
+        match saved {
+            Ok(()) if on => self.activity.note("Direct control turned on by the user", "ok"),
+            Ok(()) => self.activity.note("Direct control turned off by the user", "ok"),
+            Err(failure) => {
+                self.record_error("direct control", &failure);
+                if !on {
+                    self.activity.note("Direct control turned off by the user, but this could not be saved yet, so a restart would turn it on again", "error");
+                }
+            }
+        }
+    }
+
+    fn retry_saving_direct_control(&self) {
+        let mut unsaved = self.direct_control_unsaved.lock().expect("direct control lock");
+        if *unsaved && self.config.update(|c| c.direct_control = false).is_ok() {
+            *unsaved = false;
+            self.activity.note("Direct control being off was saved", "ok");
         }
     }
 
@@ -1285,7 +1321,7 @@ impl App {
             (Some(error), connection) if connection != Connection::Connected => format!("{base}: {}", error.message),
             _ => base.to_string(),
         };
-        TrayDetail { agent_stopped: self.gate.stopped.load(Ordering::SeqCst), reason }
+        TrayDetail { agent_stopped: self.gate.stopped.load(Ordering::SeqCst), direct_control: self.desktop.direct_control() == Some(true), reason }
     }
 
     pub fn settings_snapshot(&self) -> SettingsSnapshot {
@@ -1309,10 +1345,14 @@ impl App {
             trust: self.trust_summary(&config.instance_id),
             start_at_sign_in: platform::startup_for(&self.options.paths).is_enabled(),
             desktop_readiness: match readiness {
-                DesktopReadiness { ready: true, backend, .. } => format!("Ready ({})", backend.unwrap_or_default()),
+                DesktopReadiness { ready: true, backend, reason } => {
+                    let ready = format!("Ready ({}).", backend.unwrap_or_default());
+                    reason.into_iter().fold(ready, |ready, note| format!("{ready} {note}"))
+                }
                 DesktopReadiness { reason, .. } => reason.unwrap_or_else(|| "Not ready".into()),
             },
             desktop_permission_required: self.desktop.permission_required(),
+            direct_control: self.desktop.direct_control(),
             version: self.options.version.clone(),
             update_state: {
                 // The state is a wire word such as `update_failed`; the Devices page shows it with spaces too.
@@ -1398,6 +1438,7 @@ impl App {
         line(&mut out, "desktop_ready", readiness.ready.to_string());
         line(&mut out, "desktop_backend", readiness.backend.unwrap_or_default());
         line(&mut out, "desktop_reason", readiness.reason.unwrap_or_default());
+        line(&mut out, "direct_control", self.desktop.direct_control().map_or("not used by this desktop", |on| if on { "on" } else { "off" }).to_string());
         line(&mut out, "agent_stopped", self.gate.stopped.load(Ordering::SeqCst).to_string());
         let record = self.update_record();
         line(&mut out, "update_current", record.current.unwrap_or_default());
@@ -1558,6 +1599,9 @@ impl UiHost for UiBridge {
     }
     fn request_desktop_permission(&self) {
         self.0.request_desktop_permission();
+    }
+    fn set_direct_control(&self, on: bool) {
+        self.0.set_direct_control(on);
     }
 }
 

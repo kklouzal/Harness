@@ -35,7 +35,7 @@ pub trait MachineStore {
 }
 
 #[cfg(unix)]
-pub use linux::SystemStore;
+pub use linux::{ARCH, DEBIAN, Layout, SystemStore};
 #[cfg(windows)]
 pub use windows::SystemStore;
 
@@ -69,39 +69,102 @@ mod linux {
     use base64::Engine;
     use std::path::{Path, PathBuf};
 
-    const CA_DIR: &str = "/usr/local/share/ca-certificates";
-    const CA_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
-    const UPDATE_TOOL: &str = "/usr/sbin/update-ca-certificates";
-    /// Selected on Dev-01 with Chrome 156: a machine-wide
-    /// `CACertificates` policy makes Chrome trust the root with no manual step.
-    const CHROME_POLICY_DIR: &str = "/etc/opt/chrome/policies/managed";
+    /// Where a family of systems keeps root's own CA files, and what applies them.
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct Layout {
+        pub ca_dir: &'static str,
+        /// Every trusted server root as PEM, written by the tool.
+        pub bundle: &'static str,
+        pub update_tool: &'static str,
+        /// What the tool needs after a removal.
+        removal_argument: Option<&'static str>,
+        /// Machine-wide browser policy. Selected on Dev-01 with Chrome 156: a `CACertificates` policy
+        /// makes Chrome trust the root with no manual step. Arch's own `chromium` reads its own folder.
+        pub policy_dirs: &'static [&'static str],
+        /// What the scheduled helper may write besides its own data (`apply::service_unit`).
+        pub writable: &'static str,
+    }
+
+    /// Debian and Ubuntu. Without `--fresh` their tool leaves dangling links in /etc/ssl/certs. The writable paths are
+    /// what it needs on Ubuntu 26.04, from an strace run.
+    pub const DEBIAN: Layout = Layout {
+        ca_dir: "/usr/local/share/ca-certificates",
+        bundle: "/etc/ssl/certs/ca-certificates.crt",
+        update_tool: "/usr/sbin/update-ca-certificates",
+        removal_argument: Some("--fresh"),
+        policy_dirs: &["/etc/opt/chrome/policies/managed"],
+        writable: "/usr/local/share/ca-certificates /etc/ssl/certs -/etc/ca-certificates -/etc/opt/chrome/policies/managed -/var/lib/ca-certificates-java",
+    };
+
+    /// Arch Linux and what derives from it: p11-kit's `trust` behind `update-ca-trust`, which rewrites everything each time.
+    pub const ARCH: Layout = Layout {
+        ca_dir: "/etc/ca-certificates/trust-source/anchors",
+        bundle: "/etc/ca-certificates/extracted/tls-ca-bundle.pem",
+        update_tool: "/usr/bin/update-ca-trust",
+        removal_argument: None,
+        policy_dirs: &["/etc/opt/chrome/policies/managed", "/etc/chromium/policies/managed"],
+        writable: "/etc/ca-certificates /etc/ssl/certs -/etc/opt/chrome/policies/managed -/etc/chromium/policies/managed",
+    };
+
+    impl Layout {
+        /// This machine's layout: the one whose tool and CA folder's parent exist, never the distribution's name. Other
+        /// systems have an `update-ca-trust` that reads another folder, so the tool alone does not decide.
+        pub fn detect() -> Result<&'static Self, String> {
+            Self::detect_in(Path::new("/"))
+        }
+
+        /// The same below another root directory, for tests.
+        pub fn detect_in(root: &Path) -> Result<&'static Self, String> {
+            let below = |path: &str| root.join(path.trim_start_matches('/'));
+            [&DEBIAN, &ARCH]
+                .into_iter()
+                .find(|layout| below(layout.update_tool).is_file() && below(layout.ca_dir).parent().is_some_and(Path::is_dir))
+                .ok_or_else(|| format!("This system has neither {} (Ubuntu, Debian) nor {} (Arch Linux), so its trusted roots cannot be changed.", DEBIAN.update_tool, ARCH.update_tool))
+        }
+    }
+
     const POLICY_FILE: &str = "harness-companion.json";
 
     pub struct SystemStore {
         ca_dir: PathBuf,
         bundle: PathBuf,
-        policy_dir: PathBuf,
-        update_tool: Option<PathBuf>,
+        policy_dirs: Vec<PathBuf>,
+        /// The tool and its argument after a removal.
+        update_tool: Option<(PathBuf, Option<&'static str>)>,
+        /// Why nothing can be added: this system has no layout known here.
+        unsupported: Option<String>,
         dirty: bool,
-        /// A removal needs `--fresh`; without it the tool leaves dangling links in /etc/ssl/certs.
         removed: bool,
     }
 
     impl SystemStore {
         pub fn new() -> Self {
+            let (layout, unsupported) = match Layout::detect() {
+                Ok(layout) => (layout, None),
+                Err(reason) => (&DEBIAN, Some(reason)),
+            };
             Self {
-                ca_dir: CA_DIR.into(),
-                bundle: CA_BUNDLE.into(),
-                policy_dir: CHROME_POLICY_DIR.into(),
-                update_tool: Some(UPDATE_TOOL.into()),
+                ca_dir: layout.ca_dir.into(),
+                bundle: layout.bundle.into(),
+                policy_dirs: layout.policy_dirs.iter().map(PathBuf::from).collect(),
+                update_tool: Some((layout.update_tool.into(), layout.removal_argument)),
+                unsupported,
                 dirty: false,
                 removed: false,
             }
         }
 
         /// A store rooted in test directories, with no update tool.
-        pub fn at(ca_dir: &Path, bundle: &Path, policy_dir: &Path) -> Self {
-            Self { ca_dir: ca_dir.into(), bundle: bundle.into(), policy_dir: policy_dir.into(), update_tool: None, dirty: false, removed: false }
+        pub fn at(ca_dir: &Path, bundle: &Path, policy_dirs: &[&Path]) -> Self {
+            Self {
+                ca_dir: ca_dir.into(),
+                bundle: bundle.into(),
+                policy_dirs: policy_dirs.iter().map(PathBuf::from).collect(),
+                update_tool: None,
+                unsupported: None,
+                dirty: false,
+                removed: false,
+            }
         }
 
         /// The file name is the mark: only machine rights write in this directory, and only this helper
@@ -111,11 +174,11 @@ mod linux {
         }
 
         fn run_update_tool(&self) -> Result<(), String> {
-            let Some(tool) = &self.update_tool else { return Ok(()) };
+            let Some((tool, removal_argument)) = &self.update_tool else { return Ok(()) };
             // Absolute path, clean environment, no shell of our own (spec 10.3).
             let mut command = std::process::Command::new(tool);
             if self.removed {
-                command.arg("--fresh");
+                command.args(removal_argument);
             }
             let output = command
                 .env_clear()
@@ -156,6 +219,9 @@ mod linux {
         }
 
         fn add(&mut self, der: &[u8], _fingerprint: &str) -> Result<String, String> {
+            if let Some(reason) = &self.unsupported {
+                return Err(reason.clone());
+            }
             std::fs::create_dir_all(&self.ca_dir).map_err(|e| format!("{}: {e}", self.ca_dir.display()))?;
             let path = self.entry_path(der);
             let b64 = base64::engine::general_purpose::STANDARD.encode(der);
@@ -204,21 +270,25 @@ mod linux {
                 self.dirty = false;
                 self.removed = false;
             }
-            let path = self.policy_dir.join(POLICY_FILE);
-            let conflicts = foreign_policy_files(&self.policy_dir, POLICY_FILE, "CACertificates");
-            if roots.is_empty() {
-                match std::fs::remove_file(&path) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(format!("{}: {e}", path.display())),
-                }
-                return Ok((Vec::new(), conflicts));
-            }
-            std::fs::create_dir_all(&self.policy_dir).map_err(|e| format!("{}: {e}", self.policy_dir.display()))?;
             let encoded: Vec<String> = roots.iter().map(|d| base64::engine::general_purpose::STANDARD.encode(d)).collect();
-            let body = serde_json::json!({ "CACertificates": encoded });
-            crate::write_atomic(&path, body.to_string().as_bytes(), 0o644).map_err(|e| format!("{}: {e}", path.display()))?;
-            Ok((vec![path.display().to_string()], conflicts))
+            let body = serde_json::json!({ "CACertificates": encoded }).to_string();
+            let (mut owned, mut conflicts) = (Vec::new(), Vec::new());
+            for dir in &self.policy_dirs {
+                let path = dir.join(POLICY_FILE);
+                conflicts.extend(foreign_policy_files(dir, POLICY_FILE, "CACertificates"));
+                if roots.is_empty() {
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(format!("{}: {e}", path.display())),
+                    }
+                    continue;
+                }
+                std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+                crate::write_atomic(&path, body.as_bytes(), 0o644).map_err(|e| format!("{}: {e}", path.display()))?;
+                owned.push(path.display().to_string());
+            }
+            Ok((owned, conflicts))
         }
     }
 }

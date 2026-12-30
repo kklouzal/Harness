@@ -68,6 +68,75 @@ cert-manager copies a CSR's subject, SANs and extensions into its template, so t
 
 [`CompanionEnrollmentService`](../src/Harness.Server/Companion/CompanionEnrollmentService.cs) binds the enrollment and operation in one transaction, then creates or reads the CertificateRequest named `harness-device-<operation>`. `AlreadyExists` means an earlier attempt got that far, so a crash anywhere resumes. It polls for up to 8 seconds, otherwise answering a retryable `issuance_pending`, and validates what came back before committing. The commit rechecks revocation under the device lock, so a device removed while cert-manager was signing cannot return. A bound operation may finish after the secret's deadline; another key, CSR or operation under that enrollment is `enrollment_conflict`. Issuance is limited to 12 new operations per device per day.
 
+## Linux desktops
+
+One Linux binary runs on Ubuntu 26.04 and on an up-to-date Arch Linux. Only what was tested is listed here and on **Devices → Add device**:
+
+| Desktop | Tested on | How |
+|---|---|---|
+| KDE Plasma on X11 | Ubuntu 26.04, Plasma 6.6 | The X11 test suite, on Xvfb and `xorgxrdp` |
+| KDE Plasma on Wayland | Ubuntu 26.04, Plasma 6.6 | The portal test suite against that KWin |
+| KDE Plasma on Wayland | Arch, Plasma 6.8 | The portal test suite against that KWin, and a full session in a virtual machine |
+| GNOME | Arch, GNOME 51 | A full session in a virtual machine |
+| Hyprland | Arch, Hyprland 0.57 | A full session in a virtual machine |
+| Sway | Arch, Sway 1.12 | A full session in a virtual machine |
+
+A full session means: setup with the password window, the root in the system store and the browser policies, starting at sign-in, the desktop's own permission window, screenshots, clicks, scrolling, typing, paste, a recording, locking and unlocking while an agent types, and an update. Each ran with one screen on a virtual graphics card, in December 2026. Arch on real hardware, and several screens there, have not been tried. Chromium was tried on Arch: the policy alone and the system store alone each made it trust Harness.
+
+### Before setup on Arch
+
+**Add device** shows these steps with a Linux installer. Install PipeWire, WirePlumber, polkit and the portal of the desktop, then sign in again:
+
+| Desktop | Packages besides `pipewire wireplumber polkit xdg-desktop-portal` | Also needed |
+|---|---|---|
+| KDE Plasma | `xdg-desktop-portal-kde` | |
+| GNOME | `xdg-desktop-portal-gnome` | |
+| Hyprland | `xdg-desktop-portal-hyprland hyprpolkitagent` | `systemctl --user enable --now hyprpolkitagent`, and the startup line below |
+| Sway | `xdg-desktop-portal-wlr slurp polkit-kde-agent` | Both startup lines below. A Sway configuration of your own must also set the session's environment, as Arch's `/etc/sway/config` does |
+
+Setup needs a program that shows the password window. Without one it does not wait: it installs everything but the root, and says how to finish. Hyprland and Sway do not start programs at sign-in by themselves, so the companion needs a line there.
+
+In `~/.config/hypr/hyprland.lua`:
+
+```lua
+hl.on("hyprland.start", function () hl.exec_cmd("$HOME/.local/share/harness-companion/harness-companion launcher") end)
+```
+
+In `~/.config/sway/config`:
+
+```text
+exec /usr/lib/polkit-kde-authentication-agent-1
+exec ~/.local/share/harness-companion/harness-companion launcher
+```
+
+### Screen, mouse and keyboard
+
+The companion looks at what the desktop offers and takes the first that fits:
+
+1. **The desktop asks for all of it** (KDE Plasma, GNOME): one permission window covers the screen, mouse, keyboard and clipboard.
+2. **The desktop asks only for the screen** (Hyprland, Sway): agents see the screen that was shared. Mouse and keyboard then need **Direct control**.
+3. **Neither**: screenshots and recordings only. An action answers `capability_missing` and says why.
+
+**Direct control** exists because Hyprland and Sway let every program of the signed-in person use the mouse and keyboard without asking. So the companion asks instead:
+
+- It is off until somebody at that computer turns it on in the companion's **Settings**. Harness and its agents cannot turn it on, and there is no request they could send for it. An agent is told that a person has to do it.
+- It works only while the screen is shared. When the sharing ends, control ends with it.
+- **Turn Off Direct Control** stands beside **Stop Agent**, and works at once, also in the middle of typing.
+- A locked screen, approved folders and confirmations apply as everywhere. A write to the configuration of Hyprland or Sway asks first, since a line there starts programs.
+
+The choice is kept across sign-ins and updates. It is stored on that computer only.
+
+A permission that was remembered lasts until it is revoked in the desktop's settings. Ending the sharing from the desktop's own panel stops an agent at once, but its next use starts the sharing again without asking. **Stop Agent** is what keeps agents out until somebody at the computer chooses **Resume Agent**.
+
+### What differs between desktops
+
+- **GNOME types only what the current keyboard layout has.** Other characters are refused before anything is typed, and the agent is told to paste. An input method such as IBus is refused in the same way.
+- **KDE Plasma asks twice in the beginning**: at the first use, and once more after the next sign-in, when it knows the companion by name.
+- **GNOME ends the sharing when the screen locks**, and gives it back without asking after unlocking. If the lock comes while an agent is typing, GNOME 51's own sharing program can crash. No program can share the screen then, and the companion says that the desktop portal is unavailable until you sign out and in again.
+- **GNOME and Sway show no tray menu.** There the companion's own small window stays open with the same actions. **Exit** there quits the companion.
+- **A lock is noticed** through the desktop's own signal, logind, Hyprland's lock signal, or a running `swaylock`, `hyprlock`, `gtklock` or `waylock`. When none of these can answer, the companion says that it does not know, never that the screen is unlocked. Another lock program on Sway goes unnoticed.
+- **Changing a screen's scale while sharing** can put the pointer in the wrong place until the screen is shared again, on every Wayland desktop. Sign in again after such a change.
+
 ## Renewal proof
 
 One protocol covers routine renewal and expired-certificate recovery, keeping the registered key. `Microsoft.IdentityModel.JsonWebTokens` verifies the compact JWS (ES256, `typ` `harness-device-renewal+jwt`): the key comes only from the device row, `jwk`, `jku`, `x5c`, `x5u`, `x5t`, `crit` and `b64` headers are refused before verification, and every claim is compared with the stored challenge after it. The digest of the submitted CSR bytes must equal both the stored and signed digests, the CSR must pass the exact profile, and its key must be the registered one. Consuming the challenge and creating the issuance row are one transaction that rechecks active registration. A fresh challenge for an existing operation retrieves its immutable result; a changed CSR under it is `renewal_conflict`. Lost keys require new enrollment.

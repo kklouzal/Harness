@@ -1,48 +1,49 @@
 //! The thread that talks to the portal. It owns the session and serializes every request, so input
 //! stays ordered. Requests that can wait on another application, such as clipboard transfers, run on
 //! their own short-lived threads and report back here.
+use super::clipboard::{self, PreviousClipboard};
 use super::pipewire_thread::PipewireHandle;
-use super::{PortalStream, SessionKind, Shared, Status};
+use super::{InputPath, PortalStream, SessionKind, Shared, Status, direct};
 use ashpd::desktop::clipboard::{Clipboard, SetSelectionOptions};
-use ashpd::desktop::remote_desktop::{Axis, DeviceType, KeyState, RemoteDesktop, SelectDevicesOptions};
-use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
-use ashpd::desktop::{PersistMode, Session};
+use ashpd::desktop::remote_desktop::{Axis, DeviceType, KeyState, RemoteDesktop, SelectDevicesOptions, StartOptions};
+use ashpd::desktop::screencast::{CursorMode, IsScreencastSession, Screencast, SelectSourcesOptions, SourceType, StartCastOptions, Stream};
+use ashpd::desktop::{PersistMode, Request, Session};
 use futures_util::StreamExt;
+use futures_util::future::Either;
 use futures_util::stream::{LocalBoxStream, select_all};
-use std::io::{Read, Write};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use std::collections::HashMap;
+use std::fmt::Debug;
+use std::io::Write;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
+use zbus::wire::serialized::Context;
+use zbus::wire::{LE, OwnedVariant, Type, to_bytes};
 
 /// How long a person may leave the dialog open before the request counts as unanswered.
 const DIALOG_TIMEOUT: Duration = Duration::from_secs(300);
-/// Previous clipboard contents larger than this are not kept.
-const MAX_RESTORE_BYTES: usize = 4 * 1024 * 1024;
-const CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_secs(1);
-const TEXT_MIME_TYPES: [&str; 3] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"];
-/// KDE's marker for text a clipboard manager must not keep. Offered only with pasted text, so a tool's
-/// text stays out of history, and history's newest entry stays the person's own.
-const SECRET_HINT_MIME_TYPE: &str = "x-kde-passwordManagerHint";
-const PASTE_MIME_TYPES: [&str; 4] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", SECRET_HINT_MIME_TYPE];
+/// How often a lock is looked for meanwhile.
+const LOCK_LOOK: Duration = Duration::from_millis(500);
+/// How long the portal may take to hand the clipboard over. Its owner's own time to write comes after that.
+const CLIPBOARD_ANSWER: Duration = Duration::from_secs(1);
 
 pub(crate) enum InputOp {
     Motion { node_id: u32, x: f64, y: f64 },
     Button { code: i32, down: bool },
     Wheel { dx: i32, dy: i32 },
-    Smooth { dx: f64, dy: f64 },
+    Smooth { dx: f64, dy: f64, finish: bool },
     Key { keysym: i32, down: bool },
-}
-
-/// What the clipboard held before a paste.
-pub(crate) enum PreviousClipboard {
-    Empty,
-    Text { text: Vec<u8>, lost_formats: Vec<String> },
-    Unrestorable(String),
+    /// A key by its place on the keyboard.
+    KeyCode { code: i32, down: bool },
 }
 
 pub(crate) enum Command {
+    /// Finds out what the portal offers, and restores a session a person granted earlier.
+    Prepare,
     StartSession,
     Input(InputOp, Sender<Result<(), String>>),
     ReadClipboard(Sender<PreviousClipboard>),
@@ -52,6 +53,8 @@ pub(crate) enum Command {
     RestoreClipboard(Option<Vec<u8>>, Sender<Result<(), String>>),
     /// The PipeWire side lost a stream, so the session is no use any more.
     StreamLost(String),
+    /// The desktop took away a stream it shared.
+    SharingEnded,
     /// A clipboard writer thread finished.
     TransferDone(u32, bool),
     HintDone(u32, bool),
@@ -62,7 +65,20 @@ pub(crate) enum Command {
     OwnerChanged { mime_types: Vec<String>, is_owner: bool },
 }
 
-struct Live {
+/// The session a person granted.
+enum Live {
+    Full(Box<FullSession>),
+    /// The screen alone.
+    Screen {
+        session: Arc<Session<Screencast>>,
+        /// Closing this ends the signal thread.
+        _signals: async_channel::Sender<()>,
+        pipewire: PipewireHandle,
+    },
+}
+
+/// Input and the clipboard, with the screen except in a test.
+struct FullSession {
     proxy: RemoteDesktop,
     clipboard: Arc<Clipboard>,
     session: Arc<Session<RemoteDesktop>>,
@@ -86,7 +102,23 @@ pub(crate) fn run(shared: &Arc<Shared>, commands: &async_channel::Receiver<Comma
 async fn actor(shared: &Arc<Shared>, commands: &async_channel::Receiver<Command>) {
     let mut live: Option<Live> = None;
     while let Ok(command) = commands.recv().await {
+        // The session its own commands need.
+        let full = match &mut live {
+            Some(Live::Full(session)) => Some(&mut **session),
+            _ => None,
+        };
         match command {
+            Command::Prepare => {
+                let token = match find_portal(shared).await {
+                    Ok(Portal::RemoteDesktop(_)) => shared.token_path.clone(),
+                    Ok(Portal::Screen) => shared.screen_token_path(),
+                    // The first use finds out again.
+                    Err(_) => continue,
+                };
+                if token.exists() {
+                    shared.request_session();
+                }
+            }
             Command::StartSession => {
                 if live.is_some() {
                     continue;
@@ -102,6 +134,12 @@ async fn actor(shared: &Arc<Shared>, commands: &async_channel::Receiver<Command>
                     end_session(shared, Status::Denied { at: Instant::now(), reason });
                 }
             }
+            Command::SharingEnded => {
+                if let Some(session) = live.take() {
+                    close(session).await;
+                    end_session(shared, Status::NotRequested);
+                }
+            }
             Command::Shutdown => {
                 if let Some(session) = live.take() {
                     close(session).await;
@@ -109,28 +147,27 @@ async fn actor(shared: &Arc<Shared>, commands: &async_channel::Receiver<Command>
                 return;
             }
             Command::SessionClosed => {
-                if let Some(session) = live.take() {
-                    drop(session.pipewire);
+                if live.take().is_some() {
                     end_session(shared, Status::NotRequested);
                 }
             }
             Command::Input(op, reply) => {
-                let result = match &live {
+                let result = match full {
                     Some(session) => send_input(session, op).await.map_err(|error| error.to_string()),
                     None => Err("no portal session".into()),
                 };
                 let _ = reply.send(result);
             }
-            Command::ReadClipboard(reply) => match &live {
+            Command::ReadClipboard(reply) => match full {
                 Some(session) => read_clipboard(session, reply).await,
                 None => {
                     let _ = reply.send(PreviousClipboard::Unrestorable("no portal session".into()));
                 }
             },
             Command::Offer(text, reply, done) => {
-                let result = match &mut live {
+                let result = match full {
                     Some(session) if session.clipboard_enabled => {
-                        let outcome = session.clipboard.set_selection(&*session.session, SetSelectionOptions::default().set_mime_types(&PASTE_MIME_TYPES)).await;
+                        let outcome = session.clipboard.set_selection(&*session.session, SetSelectionOptions::default().set_mime_types(clipboard::formats(true))).await;
                         if outcome.is_ok() {
                             session.offered = Some(text);
                             session.transfers_done = Some(done);
@@ -144,12 +181,12 @@ async fn actor(shared: &Arc<Shared>, commands: &async_channel::Receiver<Command>
                 let _ = reply.send(result);
             }
             Command::RestoreClipboard(data, reply) => {
-                let result = match &mut live {
+                let result = match full {
                     // Someone else copied during the paste, and that is what stays.
-                    Some(session) if !session.is_owner => Err("something else took the clipboard during the paste".into()),
+                    Some(session) if !session.is_owner => Err(clipboard::TAKEN.into()),
                     Some(session) => {
                         session.transfers_done = None;
-                        let mime_types: &[&str] = if data.is_some() { &TEXT_MIME_TYPES } else { &[] };
+                        let mime_types: &[&str] = if data.is_some() { clipboard::formats(false) } else { &[] };
                         session.is_owner = data.is_some();
                         session.offered = data;
                         session.clipboard.set_selection(&*session.session, SetSelectionOptions::default().set_mime_types(mime_types)).await.map_err(|error| error.to_string())
@@ -160,12 +197,12 @@ async fn actor(shared: &Arc<Shared>, commands: &async_channel::Receiver<Command>
             }
             // A clipboard manager reading the hint says nothing about the target having read the text.
             Command::HintDone(serial, success) => {
-                if let Some(session) = &live {
+                if let Some(session) = full {
                     let _ = session.clipboard.selection_write_done(&*session.session, serial, success).await;
                 }
             }
             Command::TransferDone(serial, success) => {
-                if let Some(session) = &live {
+                if let Some(session) = full {
                     let _ = session.clipboard.selection_write_done(&*session.session, serial, success).await;
                     if let Some(done) = &session.transfers_done {
                         let _ = done.send(());
@@ -173,14 +210,14 @@ async fn actor(shared: &Arc<Shared>, commands: &async_channel::Receiver<Command>
                 }
             }
             Command::Transfer(mime_type, serial) => {
-                if let Some(session) = &live {
+                if let Some(session) = full {
                     serve_transfer(shared, session, &mime_type, serial).await;
                 }
             }
             Command::OwnerChanged { mime_types, is_owner } => {
                 // KDE also signals an empty list around this session's own changes, which says nothing
                 // about another owner, so only a list with formats counts.
-                if let Some(session) = &mut live {
+                if let Some(session) = full {
                     if is_owner {
                         session.is_owner = true;
                     } else if !mime_types.is_empty() {
@@ -195,7 +232,7 @@ async fn actor(shared: &Arc<Shared>, commands: &async_channel::Receiver<Command>
 
 /// Forwards the session's signals to the actor from a thread that lives as long as the returned
 /// sender. The subscriptions exist before this returns, so no signal after that point is missed.
-fn forward_signals(session: Arc<Session<RemoteDesktop>>, clipboard: Arc<Clipboard>, commands: async_channel::Sender<Command>) -> async_channel::Sender<()> {
+fn forward_signals<T: IsScreencastSession + Send + Sync + 'static>(session: Arc<Session<T>>, clipboard: Option<Arc<Clipboard>>, commands: async_channel::Sender<Command>) -> async_channel::Sender<()> {
     let (stop, stopped) = async_channel::bounded::<()>(1);
     let (subscribed, wait_subscribed) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new().name("portal-signals".into()).spawn(move || {
@@ -207,11 +244,15 @@ fn forward_signals(session: Arc<Session<RemoteDesktop>>, clipboard: Arc<Clipboar
             if let Ok(closed) = session.receive_closed().await {
                 streams.push(closed.map(|_| Command::SessionClosed).boxed_local());
             }
-            if let Ok(transfers) = clipboard.receive_selection_transfer::<RemoteDesktop>().await {
+            if let Some(clipboard) = &clipboard
+                && let Ok(transfers) = clipboard.receive_selection_transfer::<RemoteDesktop>().await
+            {
                 let mine = &mine;
                 streams.push(transfers.filter_map(move |(from, mime_type, serial)| futures_util::future::ready(mine(&from).then_some(Command::Transfer(mime_type, serial)))).boxed_local());
             }
-            if let Ok(owners) = clipboard.receive_selection_owner_changed::<RemoteDesktop>().await {
+            if let Some(clipboard) = &clipboard
+                && let Ok(owners) = clipboard.receive_selection_owner_changed::<RemoteDesktop>().await
+            {
                 let mine = &mine;
                 streams.push(
                     owners
@@ -228,7 +269,7 @@ fn forward_signals(session: Arc<Session<RemoteDesktop>>, clipboard: Arc<Clipboar
                 let stop_waiting = stopped.recv();
                 futures_util::pin_mut!(next, stop_waiting);
                 match futures_util::future::select(next, stop_waiting).await {
-                    futures_util::future::Either::Left((Some(command), _)) => {
+                    Either::Left((Some(command), _)) => {
                         if commands.send(command).await.is_err() {
                             return;
                         }
@@ -247,20 +288,91 @@ fn forward_signals(session: Arc<Session<RemoteDesktop>>, clipboard: Arc<Clipboar
 fn end_session(shared: &Shared, status: Status) {
     let mut state = shared.state.lock().unwrap();
     state.status = status;
+    state.ended_at = Some(Instant::now());
     state.clipboard_enabled = false;
     state.generation += 1;
+    drop(state);
+    // It lasts only as long as the person shares the screen.
+    shared.end_direct_control();
 }
 
 async fn close(session: Live) {
-    drop(session.pipewire);
-    let _ = session.session.close().await;
+    match session {
+        Live::Full(session) => {
+            drop(session.pipewire);
+            let _ = session.session.close().await;
+        }
+        Live::Screen { session, pipewire, .. } => {
+            drop(pipewire);
+            let _ = session.close().await;
+        }
+    }
+}
+
+/// What the desktop's portal has for this program.
+enum Portal {
+    /// Screen, input and clipboard in one session.
+    RemoteDesktop(RemoteDesktop),
+    /// The screen alone.
+    Screen,
+}
+
+const INPUT_DEVICES: DeviceType = DeviceType::KEYBOARD.union(DeviceType::POINTER);
+
+/// KDE and GNOME have the full portal, so whatever goes wrong with it there is an error to report and never a reason to
+/// do without it.
+pub(super) fn always_takes_input(kind: SessionKind) -> bool {
+    kind == SessionKind::InputOnly || crate::linux::desktop_is("KDE") || crate::linux::desktop_is("GNOME")
+}
+
+/// Goes by what the portal answers, not by the desktop's name, and records how input works here.
+async fn find_portal(shared: &Shared) -> ashpd::Result<Portal> {
+    let always = always_takes_input(shared.kind);
+    let proxy = match RemoteDesktop::new().await {
+        Err(error) if !always && is_missing(&error) => None,
+        proxy => Some(proxy?),
+    };
+    let found = match proxy {
+        Some(proxy) if always || proxy.available_device_types().await?.contains(INPUT_DEVICES) => Portal::RemoteDesktop(proxy),
+        _ => Portal::Screen,
+    };
+    let input = match &found {
+        Portal::RemoteDesktop(_) => InputPath::Portal,
+        Portal::Screen if direct::offered() => InputPath::Compositor,
+        Portal::Screen => InputPath::None,
+    };
+    shared.state.lock().unwrap().input = input;
+    Ok(found)
+}
+
+/// Whether the portal has no such interface. `ashpd` means to say so itself, but `zbus` reads the properties while the
+/// proxy is built and so fails first, with the portal's own answer.
+fn is_missing(error: &ashpd::Error) -> bool {
+    use zbus::fdo::Error::{InvalidArgs, UnknownInterface};
+    match error {
+        ashpd::Error::PortalNotFound(_) => true,
+        ashpd::Error::Zbus(zbus::Error::FDO(answer)) => matches!(**answer, InvalidArgs(_) | UnknownInterface(_)),
+        _ => false,
+    }
+}
+
+fn unavailable(error: ashpd::Error) -> Status {
+    let hint = if crate::linux::desktop_is("GNOME") { ". If this stays so, sign out of the desktop and in again" } else { "" };
+    Status::Unavailable { at: Instant::now(), reason: format!("The desktop portal is unavailable: {error}{hint}") }
+}
+
+fn denied(reason: impl Into<String>) -> Status {
+    Status::Denied { at: Instant::now(), reason: reason.into() }
 }
 
 async fn start_session(shared: &Arc<Shared>) -> Result<Live, Status> {
-    let unavailable = |error: ashpd::Error| Status::Unavailable { at: Instant::now(), reason: format!("The desktop portal is unavailable: {error}") };
-    let denied = |reason: String| Status::Denied { at: Instant::now(), reason };
+    match find_portal(shared).await.map_err(unavailable)? {
+        Portal::RemoteDesktop(proxy) => start_full(shared, proxy).await.map(|session| Live::Full(Box::new(session))),
+        Portal::Screen => start_screen(shared).await,
+    }
+}
 
-    let proxy = RemoteDesktop::new().await.map_err(unavailable)?;
+async fn start_full(shared: &Arc<Shared>, proxy: RemoteDesktop) -> Result<FullSession, Status> {
     let screencast = Screencast::new().await.map_err(unavailable)?;
     let clipboard = Clipboard::new().await.map_err(unavailable)?;
     let session = proxy.create_session(Default::default()).await.map_err(unavailable)?;
@@ -270,68 +382,147 @@ async fn start_session(shared: &Arc<Shared>) -> Result<Live, Status> {
         .select_devices(
             &session,
             SelectDevicesOptions::default()
-                .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER)
+                .set_devices(INPUT_DEVICES)
                 .set_persist_mode(PersistMode::ExplicitlyRevoked)
                 .set_restore_token(token.as_deref()),
         )
         .await;
     if let Err(error) = selected_devices {
-        // A damaged token is refused outright. It is only ever a request, so it goes, and the person
-        // is asked again. Removing it first means this happens once.
-        if token.is_some() && token_refused(&error) && std::fs::remove_file(&shared.token_path).is_ok() {
-            let _ = session.close().await;
-            return Box::pin(start_session(shared)).await;
-        }
         let _ = session.close().await;
+        if forget_refused_token(&error, token.as_deref(), &shared.token_path) {
+            return Box::pin(start_full(shared, proxy)).await;
+        }
         return Err(unavailable(error));
     }
     if shared.kind == SessionKind::Full {
-        let sources = screencast
-            .select_sources(
-                &session,
-                SelectSourcesOptions::default().set_sources(SourceType::MONITOR).set_multiple(true).set_cursor_mode(CursorMode::EMBEDDED),
-            )
-            .await
-            .map_err(unavailable);
+        let sources = screencast.select_sources(&session, monitors()).await.map_err(unavailable);
         closed(&session, sources).await?;
     }
     // Optional: a desktop without the clipboard portal still has capture and input.
     let clipboard_requested = clipboard.request(&session, Default::default()).await.is_ok();
 
-    let request = proxy.start(&session, None, Default::default());
-    let timeout = async {
-        async_io::Timer::after(DIALOG_TIMEOUT).await;
+    let options = StartOptions::default();
+    let question = question(&proxy, &options);
+    let selected = closed(&session, answer(shared, question, proxy.start(&session, None, options)).await).await?;
+    let granted = selected.devices().contains(INPUT_DEVICES);
+    // Remembering a lesser grant would restore it without asking, so the person could never add to it.
+    keep_token(&shared.token_path, selected.restore_token().filter(|_| granted));
+    if !granted {
+        let _ = session.close().await;
+        let hint = if crate::linux::desktop_is("GNOME") { "; turn on \"Allow Remote Interaction\" in the permission dialog" } else { "" };
+        return Err(denied(format!("keyboard and pointer access were not both granted{hint}")));
+    }
+    let streams = portal_streams(selected.streams());
+    let pipewire = if shared.kind == SessionKind::Full {
+        let started = start_pipewire(shared, &screencast, &session, &streams).await;
+        Some(closed(&session, started).await?)
+    } else {
+        None
     };
-    let request = {
-        futures_util::pin_mut!(request);
-        futures_util::pin_mut!(timeout);
-        match futures_util::future::select(request, timeout).await {
-            futures_util::future::Either::Left((request, _)) => closed(&session, request.map_err(|error| denied(error.to_string()))).await?,
-            futures_util::future::Either::Right(_) => {
-                let _ = session.close().await;
-                return Err(denied("the permission dialog was not answered".into()));
+
+    let clipboard_enabled = clipboard_requested && selected.is_clipboard_enabled();
+    begin_session(shared, streams, clipboard_enabled);
+    let (session, clipboard) = (Arc::new(session), Arc::new(clipboard));
+    let signals = forward_signals(session.clone(), Some(clipboard.clone()), shared.commands.clone());
+    Ok(FullSession { proxy, clipboard, session, _signals: signals, clipboard_enabled, offered: None, transfers_done: None, owner_formats: None, is_owner: false, pipewire })
+}
+
+async fn start_screen(shared: &Arc<Shared>) -> Result<Live, Status> {
+    let screencast = Screencast::new().await.map_err(unavailable)?;
+    let session = screencast.create_session(Default::default()).await.map_err(unavailable)?;
+
+    let token_path = shared.screen_token_path();
+    let token = read_token(&token_path);
+    let options = monitors().set_persist_mode(PersistMode::ExplicitlyRevoked).set_restore_token(token.as_deref());
+    if let Err(error) = screencast.select_sources(&session, options).await {
+        let _ = session.close().await;
+        if forget_refused_token(&error, token.as_deref(), &token_path) {
+            return Box::pin(start_screen(shared)).await;
+        }
+        return Err(unavailable(error));
+    }
+    let options = StartCastOptions::default();
+    let question = question(&screencast, &options);
+    let selected = closed(&session, answer(shared, question, screencast.start(&session, None, options)).await).await?;
+    keep_token(&token_path, selected.restore_token());
+    let streams = portal_streams(selected.streams());
+    let started = start_pipewire(shared, &screencast, &session, &streams).await;
+    let pipewire = closed(&session, started).await?;
+
+    begin_session(shared, streams, false);
+    let session = Arc::new(session);
+    let signals = forward_signals(session.clone(), None, shared.commands.clone());
+    Ok(Live::Screen { session, _signals: signals, pipewire })
+}
+
+fn monitors() -> SelectSourcesOptions {
+    SelectSourcesOptions::default().set_sources(SourceType::MONITOR).set_multiple(true).set_cursor_mode(CursorMode::EMBEDDED)
+}
+
+/// A dialog on the screen. The library hands its request out only once it is answered, so taking it back needs the path
+/// that the portal's specification gives it.
+struct Question {
+    connection: zbus::Connection,
+    path: Option<String>,
+}
+
+fn question(proxy: &zbus::Proxy<'_>, options: &(impl Serialize + Type)) -> Question {
+    let connection = proxy.connection().clone();
+    let path = connection.unique_name().and_then(|sender| request_path(sender, options));
+    Question { connection, path }
+}
+
+fn request_path(sender: &str, options: &(impl Serialize + Type)) -> Option<String> {
+    let bytes = to_bytes(Context::new(LE, 0), options).ok()?;
+    let (mut fields, _): (HashMap<String, OwnedVariant>, _) = bytes.deserialize().ok()?;
+    let token: String = fields.remove("handle_token")?.try_into().ok()?;
+    Some(format!("/org/freedesktop/portal/desktop/request/{}/{token}", sender.trim_start_matches(':').replace('.', "_")))
+}
+
+impl Question {
+    async fn withdraw(self) {
+        if let Some(path) = self.path {
+            // The person may be answering at this very moment, and then there is nothing to close.
+            let _ = self.connection.call_method(Some("org.freedesktop.portal.Desktop"), path, Some("org.freedesktop.portal.Request"), "Close", &()).await;
+        }
+    }
+}
+
+/// Waits for the person's answer to the dialog that starting a session shows.
+///
+/// On GNOME the question does not outlive a lock, and is asked again after it: an answer to the old dialog crashes
+/// GNOME 51's part of the portal, and then no program can share the screen until the next sign-in.
+async fn answer<T: DeserializeOwned + Type + Debug>(shared: &Shared, question: Question, start: impl Future<Output = ashpd::Result<Request<T>>>) -> Result<T, Status> {
+    let given_up = async {
+        let asked = Instant::now();
+        loop {
+            async_io::Timer::after(LOCK_LOOK).await;
+            if asked.elapsed() >= DIALOG_TIMEOUT {
+                return denied("the permission dialog was not answered");
+            }
+            if crate::linux::desktop_is("GNOME") && shared.lock.is_locked() {
+                shared.state.lock().unwrap().ask_after_lock = true;
+                return Status::NotRequested;
             }
         }
     };
-    let selected = request.response().map_err(|error| match error {
-        ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled) => denied("the request was cancelled in the permission dialog".into()),
+    futures_util::pin_mut!(start);
+    futures_util::pin_mut!(given_up);
+    let request = match futures_util::future::select(start, given_up).await {
+        Either::Left((request, _)) => request.map_err(|error| denied(error.to_string()))?,
+        Either::Right((status, _)) => {
+            question.withdraw().await;
+            return Err(status);
+        }
+    };
+    request.response().map_err(|error| match error {
+        ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled) => denied("the request was cancelled in the permission dialog"),
         other => denied(other.to_string()),
-    });
-    let selected = closed(&session, selected).await?;
+    })
+}
 
-    // Every Start replaces the previous token; a stale one must not survive.
-    if let Some(token) = selected.restore_token() {
-        write_token(&shared.token_path, token);
-    } else {
-        let _ = std::fs::remove_file(&shared.token_path);
-    }
-    let required = DeviceType::KEYBOARD | DeviceType::POINTER;
-    if !selected.devices().contains(required) {
-        let _ = session.close().await;
-        return Err(denied("keyboard and pointer access were not both granted".into()));
-    }
-    let streams: Vec<PortalStream> = selected
-        .streams()
+fn portal_streams(streams: &[Stream]) -> Vec<PortalStream> {
+    streams
         .iter()
         .enumerate()
         .map(|(index, stream)| {
@@ -344,42 +535,51 @@ async fn start_session(shared: &Arc<Shared>) -> Result<Live, Status> {
                 x,
                 y,
                 logical: stream.size().and_then(|(width, height)| Some((u32::try_from(width).ok()?, u32::try_from(height).ok()?))),
+                output: stream.mapping_id().map(str::to_owned),
             }
         })
-        .collect();
-    let pipewire = if shared.kind == SessionKind::Full {
-        if streams.is_empty() {
-            let _ = session.close().await;
-            return Err(denied("no screen was selected".into()));
-        }
-        let fd = screencast.open_pipe_wire_remote(&session, Default::default()).await.map_err(unavailable);
-        let fd: OwnedFd = closed(&session, fd).await?;
-        let started = PipewireHandle::start(fd, None, streams.iter().map(|stream| stream.node_id).collect(), shared.frames.clone(), shared.commands.clone())
-            .map_err(|reason| Status::Unavailable { at: Instant::now(), reason: format!("PipeWire could not start: {reason}") });
-        Some(closed(&session, started).await?)
-    } else {
-        None
-    };
+        .collect()
+}
 
-    let clipboard_enabled = clipboard_requested && selected.is_clipboard_enabled();
-    {
-        let mut state = shared.state.lock().unwrap();
-        state.status = Status::Granted(streams);
-        state.clipboard_enabled = clipboard_enabled;
-        state.generation += 1;
+async fn start_pipewire<T: IsScreencastSession>(shared: &Shared, screencast: &Screencast, session: &Session<T>, streams: &[PortalStream]) -> Result<PipewireHandle, Status> {
+    if streams.is_empty() {
+        return Err(denied("no screen was selected"));
     }
-    let (session, clipboard) = (Arc::new(session), Arc::new(clipboard));
-    let signals = forward_signals(session.clone(), clipboard.clone(), shared.commands.clone());
-    Ok(Live { proxy, clipboard, session, _signals: signals, clipboard_enabled, offered: None, transfers_done: None, owner_formats: None, is_owner: false, pipewire })
+    let fd: OwnedFd = screencast.open_pipe_wire_remote(session, Default::default()).await.map_err(unavailable)?;
+    PipewireHandle::start(fd, None, streams.iter().map(|stream| stream.node_id).collect(), shared.frames.clone(), shared.commands.clone())
+        .map_err(|reason| Status::Unavailable { at: Instant::now(), reason: format!("PipeWire could not start: {reason}") })
+}
+
+fn begin_session(shared: &Shared, streams: Vec<PortalStream>, clipboard_enabled: bool) {
+    let mut state = shared.state.lock().unwrap();
+    state.status = Status::Granted(streams);
+    state.clipboard_enabled = clipboard_enabled;
+    state.generation += 1;
 }
 
 /// ashpd's `Session` has no `Drop`: one left behind by an early return stays on the shared bus connection, with
 /// whatever the person granted it, so every failure after `create_session` closes it.
-async fn closed<T>(session: &Session<RemoteDesktop>, result: Result<T, Status>) -> Result<T, Status> {
+async fn closed<S: IsScreencastSession, T>(session: &Session<S>, result: Result<T, Status>) -> Result<T, Status> {
     if result.is_err() {
         let _ = session.close().await;
     }
     result
+}
+
+/// A damaged token is refused outright. It is only ever a request, so it goes, and the person is asked again. True only
+/// once it is gone, so that this happens once.
+fn forget_refused_token(error: &ashpd::Error, token: Option<&str>, path: &Path) -> bool {
+    token.is_some() && token_refused(error) && std::fs::remove_file(path).is_ok()
+}
+
+/// Every Start replaces the previous token; a stale one must not survive.
+fn keep_token(path: &Path, token: Option<&str>) {
+    match token {
+        Some(token) => write_token(path, token),
+        None => {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// Whether the portal refused the token itself. Any other failure says nothing about it: at logout the
@@ -388,7 +588,7 @@ fn token_refused(error: &ashpd::Error) -> bool {
     matches!(error, ashpd::Error::Portal(ashpd::PortalError::InvalidArgument(_)))
 }
 
-async fn send_input(session: &Live, op: InputOp) -> ashpd::Result<()> {
+async fn send_input(session: &FullSession, op: InputOp) -> ashpd::Result<()> {
     let (proxy, handle) = (&session.proxy, &session.session);
     match op {
         InputOp::Motion { node_id, x, y } => proxy.notify_pointer_motion_absolute(handle, node_id, x, y, Default::default()).await,
@@ -402,8 +602,9 @@ async fn send_input(session: &Live, op: InputOp) -> ashpd::Result<()> {
             }
             Ok(())
         }
-        InputOp::Smooth { dx, dy } => proxy.notify_pointer_axis(handle, dx, dy, ashpd::desktop::remote_desktop::NotifyPointerAxisOptions::default().set_finish(true)).await,
+        InputOp::Smooth { dx, dy, finish } => proxy.notify_pointer_axis(handle, dx, dy, ashpd::desktop::remote_desktop::NotifyPointerAxisOptions::default().set_finish(finish)).await,
         InputOp::Key { keysym, down } => proxy.notify_keyboard_keysym(handle, keysym, key_state(down), Default::default()).await,
+        InputOp::KeyCode { code, down } => proxy.notify_keyboard_keycode(handle, code, key_state(down), Default::default()).await,
     }
 }
 
@@ -411,7 +612,7 @@ fn key_state(down: bool) -> KeyState {
     if down { KeyState::Pressed } else { KeyState::Released }
 }
 
-async fn read_clipboard(session: &Live, reply: Sender<PreviousClipboard>) {
+async fn read_clipboard(session: &FullSession, reply: Sender<PreviousClipboard>) {
     let formats = session.owner_formats.clone();
     if !session.clipboard_enabled {
         let _ = reply.send(PreviousClipboard::Unrestorable("the portal session has no clipboard access, so nothing was restored".into()));
@@ -426,90 +627,45 @@ async fn read_clipboard(session: &Live, reply: Sender<PreviousClipboard>) {
         return;
     }
     // Without an owner-change signal yet, the formats are unknown, so the standard text one is tried.
-    let chosen = match &formats {
-        Some(formats) if formats.is_empty() => {
-            let _ = reply.send(PreviousClipboard::Empty);
+    let chosen = formats.map_or(Ok((clipboard::USUAL_FORMAT, Vec::new())), |formats| clipboard::choose_format(&formats));
+    let (mime_type, lost_formats) = match chosen {
+        Ok(chosen) => chosen,
+        Err(previous) => {
+            let _ = reply.send(previous);
             return;
         }
-        Some(formats) => TEXT_MIME_TYPES.iter().find(|mime_type| formats.iter().any(|format| format == *mime_type)).copied(),
-        None => Some(TEXT_MIME_TYPES[0]),
     };
-    let Some(mime_type) = chosen else {
-        let _ = reply.send(PreviousClipboard::Unrestorable("the clipboard held no text, so its contents were not restored".into()));
-        return;
-    };
-    let lost_formats: Vec<String> = formats
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|format| !format.starts_with("text/plain") && !matches!(format.as_str(), "UTF8_STRING" | "STRING" | "TEXT" | "COMPOUND_TEXT" | "SAVE_TARGETS" | "TARGETS" | "TIMESTAMP" | "MULTIPLE"))
-        .collect();
-    match session.clipboard.selection_read(&*session.session, mime_type).await {
-        Err(_) => {
+    // xdg-desktop-portal-kde answers a format the clipboard lacks with nothing at all, so with an empty clipboard and no
+    // signal yet the wait would never end.
+    let read = session.clipboard.selection_read(&*session.session, mime_type);
+    let too_long = async_io::Timer::after(CLIPBOARD_ANSWER);
+    futures_util::pin_mut!(read);
+    match futures_util::future::select(read, too_long).await {
+        Either::Left((Err(_), _)) | Either::Right(_) => {
             // The signal may simply not have come yet; an empty read is the honest result.
             let _ = reply.send(PreviousClipboard::Empty);
         }
-        Ok(fd) => {
+        Either::Left((Ok(fd), _)) => {
             let thread = std::thread::Builder::new().name("portal-clipboard-read".into()).spawn(move || {
-                let _ = reply.send(read_bounded(fd.into(), lost_formats));
+                let _ = reply.send(clipboard::read_bounded(fd.into(), lost_formats));
             });
             drop(thread);
         }
     }
 }
 
-fn read_bounded(fd: OwnedFd, lost_formats: Vec<String>) -> PreviousClipboard {
-    use std::os::fd::AsRawFd;
-    let mut file = std::fs::File::from(fd);
-    let raw = file.as_raw_fd();
-    let deadline = Instant::now() + CLIPBOARD_READ_TIMEOUT;
-    let mut data = Vec::new();
-    let mut chunk = [0u8; 16 * 1024];
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let mut poll = libc::pollfd { fd: raw, events: libc::POLLIN, revents: 0 };
-        // SAFETY: `poll` is one valid pollfd for the duration of the call.
-        let ready = unsafe { libc::poll(&mut poll, 1, remaining.as_millis() as libc::c_int) };
-        if ready <= 0 {
-            return PreviousClipboard::Unrestorable("the clipboard's owner did not answer in time, so it was not restored".into());
-        }
-        match file.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(count) => {
-                data.extend_from_slice(&chunk[..count]);
-                if data.len() > MAX_RESTORE_BYTES {
-                    return PreviousClipboard::Unrestorable(format!("the clipboard held over {MAX_RESTORE_BYTES} bytes, so it was not restored"));
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error) => return PreviousClipboard::Unrestorable(format!("reading the clipboard failed: {error}")),
-        }
-    }
-    if data.is_empty() { PreviousClipboard::Empty } else { PreviousClipboard::Text { text: data, lost_formats } }
-}
-
-async fn serve_transfer(shared: &Arc<Shared>, session: &Live, mime_type: &str, serial: u32) {
-    let hint = mime_type == SECRET_HINT_MIME_TYPE;
-    let data = if hint { session.transfers_done.as_ref().map(|_| b"secret".to_vec()) } else { session.offered.clone().filter(|_| TEXT_MIME_TYPES.contains(&mime_type)) };
-    let Some(data) = data else {
-        let _ = session.clipboard.selection_write_done(&*session.session, serial, false).await;
+async fn serve_transfer(shared: &Arc<Shared>, session: &FullSession, mime_type: &str, serial: u32) {
+    let contents = session.offered.as_deref().and_then(|text| clipboard::contents_for(mime_type, text, session.transfers_done.is_some()));
+    if let Some(contents) = contents
+        && let Ok(fd) = session.clipboard.selection_write(&*session.session, serial).await
+    {
+        let commands = shared.commands.clone();
+        clipboard::write_in_background(fd.into(), contents.data, move |success| {
+            let _ = commands.try_send(if contents.is_text { Command::TransferDone(serial, success) } else { Command::HintDone(serial, success) });
+        });
         return;
-    };
-    match session.clipboard.selection_write(&*session.session, serial).await {
-        Ok(fd) => {
-            let commands = shared.commands.clone();
-            // A target that reads slowly stalls only this thread, and ends it by closing the pipe.
-            let spawned = std::thread::Builder::new().name("portal-clipboard-write".into()).spawn(move || {
-                let mut file = std::fs::File::from(OwnedFd::from(fd));
-                let success = file.write_all(&data).and_then(|()| file.flush()).is_ok();
-                drop(file);
-                let _ = commands.try_send(if hint { Command::HintDone(serial, success) } else { Command::TransferDone(serial, success) });
-            });
-            drop(spawned);
-        }
-        Err(_) => {
-            let _ = session.clipboard.selection_write_done(&*session.session, serial, false).await;
-        }
     }
+    let _ = session.clipboard.selection_write_done(&*session.session, serial, false).await;
 }
 
 fn read_token(path: &Path) -> Option<String> {
@@ -539,7 +695,26 @@ fn write_token(path: &Path, token: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::token_refused;
+    use super::{StartCastOptions, StartOptions, is_missing, request_path, token_refused};
+
+    /// The library keeps the token to itself, so an update of it must not lose it unseen.
+    #[test]
+    fn an_open_question_has_the_path_the_portal_gives_it() {
+        for path in [request_path(":1.42", &StartOptions::default()), request_path(":1.42", &StartCastOptions::default())] {
+            let path = path.expect("the token is in the options");
+            let token = path.strip_prefix("/org/freedesktop/portal/desktop/request/1_42/").expect(&path);
+            assert!(token.len() > 8 && token.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'), "{path}");
+        }
+    }
+
+    /// The first is how Hyprland's portal and `zbus` really answer.
+    #[test]
+    fn a_portal_without_remote_desktop_is_known_from_one_that_fails() {
+        let answer = |error: zbus::fdo::Error| ashpd::Error::from(error);
+        assert!(is_missing(&answer(zbus::fdo::Error::InvalidArgs("No such interface “org.freedesktop.portal.RemoteDesktop”".into()))));
+        assert!(!is_missing(&answer(zbus::fdo::Error::ServiceUnknown("the portal is not running".into()))));
+        assert!(!is_missing(&answer(zbus::fdo::Error::NoReply("it took too long".into()))));
+    }
 
     #[test]
     fn only_a_refusal_of_the_token_costs_the_grant() {

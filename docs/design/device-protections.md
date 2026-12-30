@@ -62,7 +62,7 @@ These apply to `file_write`, `file_edit`, `file_create`, a `node_copy` destinati
 - **Files that run code later:**
   - shell rc and profile files (`.bashrc`, `.bash_profile`, `.profile`, `.zshrc`, `.zprofile`, `config.fish`) and PowerShell profile files;
   - `.gitconfig`, `.npmrc`, `.pypirc`;
-  - `~/.ssh/**`, `~/.config/autostart/**` and `~/.config/systemd/user/**`;
+  - `~/.ssh/**`, `~/.config/autostart/**`, `~/.config/systemd/user/**`, `~/.config/hypr/**` and `~/.config/sway/**`;
   - `~/Library/LaunchAgents/**` and `/Library/LaunchDaemons/**`;
   - the Windows Startup folders, scheduled-task XML;
   - the companion's own installation and data folders.
