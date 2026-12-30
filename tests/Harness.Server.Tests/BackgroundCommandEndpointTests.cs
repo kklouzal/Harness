@@ -97,7 +97,7 @@ public sealed class BackgroundCommandEndpointTests
                 running.GetProperty("background").GetProperty("status").GetString()));
 
             // The context is not cleared away under a command that still reports to it.
-            await ExecuteAsync(cs, "UPDATE tool_executions SET status='execution_failed', completed_at=clock_timestamp() WHERE id=@id", other);
+            await ExecuteAsync(cs, "UPDATE tool_executions SET status='execution_failed', error='Stopped with its run.', completed_at=clock_timestamp() WHERE id=@id", other);
             await ExecuteAsync(cs, "UPDATE runs SET status='cancelled', completed_at=clock_timestamp() WHERE id=@id", run);
             using (var clear = await client.PostAsync($"/api/conversations/{conversation.Id}/context-reset", null, Token))
             {
