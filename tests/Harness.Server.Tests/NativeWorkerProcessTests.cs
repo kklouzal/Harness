@@ -25,7 +25,9 @@ public sealed class NativeWorkerProcessTests : IDisposable
         var directory = AppContext.BaseDirectory;
         while (!Directory.Exists(Path.Combine(directory, "src", "Harness.Server")))
             directory = Path.GetDirectoryName(directory) ?? throw new InvalidOperationException("Repository root not found.");
-        return Path.Combine(directory, "src", "Harness.Server", "bin", "Debug", "net10.0");
+        // The build these tests belong to: bin/<configuration>/<framework>.
+        var framework = new DirectoryInfo(Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory));
+        return Path.Combine(directory, "src", "Harness.Server", "bin", framework.Parent!.Name, framework.Name);
     }
 
     private ProcessStartInfo Start(bool pidOne, string? role = null, UnixFileMode? nativeMode = null)
