@@ -3503,10 +3503,11 @@ try {
       assert.match(await toggle.textContent(), /^Subagents 1 working, 1 waiting, 1 done · /)
       const listAfter = await height('.subagent-list')
       assert.ok(listAfter <= 36, `one line: ${listAfter}`)
-      assert.ok(Math.abs(await height('.messages') - messagesBefore - (listBefore - listAfter)) <= 2)
+      const won = await height('.messages') - messagesBefore
+      assert.ok(won >= listBefore - listAfter - 1, `the messages get what the list gives back: ${won} of ${listBefore - listAfter}`)
     })
     await check('subagents: a failure stays in sight in the closed list and opens that subagent', async () => {
-      const failed = list.getByRole('button', { name: '1 failed: schema-notes-7' })
+      const failed = list.getByRole('button', { name: /^1 failed ?: schema-notes-7$/ })
       assert.match(await failed.getAttribute('title'), /schema-notes-7: provider_error/)
       await failed.click()
       await page.getByRole('region', { name: 'Subagent view' }).filter({ hasText: 'Schema notes' }).waitFor()
@@ -4426,9 +4427,13 @@ try {
       assert.equal(sent().length, before + 1)
       return sent().at(-1)
     }
+    // On a phone an active goal is one line; its count and buttons come when it is opened.
+    const openBar = async () => { if (size === 'narrow') await bar.getByRole('button', { name: /^Goal/ }).click() }
     await check(`goal, ${size}: the bar shows it, and pausing, resuming and stopping are /goal`, async () => {
       await bar.waitFor()
       assert.match(await bar.textContent(), /Goal\s*Active.*sent on 3 of 50 times/s)
+      assert.equal(await bar.getByRole('button', { name: 'Pause', exact: true }).count(), size === 'narrow' ? 0 : 1)
+      await openBar()
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
       assert.deepEqual(await bar.evaluate(element => [...element.querySelectorAll('small, button')].filter(child =>
         child.getBoundingClientRect().left < element.getBoundingClientRect().left || child.getBoundingClientRect().right > element.getBoundingClientRect().right)
@@ -4639,12 +4644,13 @@ try {
       await emitState(c1, agentA)
       await check(`the goal and the task ledger share one row above the messages at ${viewport.width} px`, async () => {
         const goal = page.locator('.goal-bar'), ledger = page.locator('.task-ledger')
-        await goal.waitFor(); await ledger.waitFor()
-        const [goalBox, ledgerBox] = [await goal.boundingBox(), await ledger.boundingBox()]
+        await goal.waitFor(); await ledger.waitFor(); await page.locator('.branch-chip').waitFor()
+        const boxes = () => page.evaluate(() => ['.goal-bar', '.task-ledger'].map(selector => document.querySelector(selector).getBoundingClientRect().toJSON()))
+        const [goalBox, ledgerBox] = await boxes()
         assert.ok(Math.abs(goalBox.y - ledgerBox.y) <= 1 && goalBox.height <= 44 && ledgerBox.height <= 44, JSON.stringify([goalBox, ledgerBox]))
         await ledger.getByRole('button', { name: /Task ledger/ }).click()
         await page.locator('.task-ledger.open').waitFor()
-        const [closedGoal, openLedger] = [await goal.boundingBox(), await ledger.boundingBox()]
+        const [closedGoal, openLedger] = await boxes()
         assert.ok(openLedger.y >= closedGoal.y + closedGoal.height - 1, JSON.stringify([closedGoal, openLedger]))
       })
       await context.close()

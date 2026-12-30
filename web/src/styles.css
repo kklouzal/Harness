@@ -1847,7 +1847,7 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 @container chat-content (max-width: 30rem) {
   .conversation-bars { margin-inline: var(--space-2); }
   .conversation-bars:has(> .task-ledger.open) { min-height: 12rem; }
-  .conversation-bars > .task-ledger { flex-basis: 8rem; }
+  .conversation-bars > .task-ledger:not(.open) { flex-basis: 8rem; }
   .task-ledger-toggle, .task-ledger-toggle:hover:not(:disabled) { gap: var(--space-2); }
   .task-ledger-line { column-gap: var(--space-2); }
 }
@@ -1895,15 +1895,17 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .goal-bar-form { display: grid; gap: var(--space-2); padding: 0 var(--space-3) var(--space-3); }
 .goal-bar-form textarea { min-height: 3.5rem; max-height: 30dvh; resize: vertical; }
 .goal-bar-form > div { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
-/* Beside the ledger on a narrower pane an active goal is its state and first words; its count and buttons come when it is opened. */
+/* Beside the ledger on a narrower pane, and on a phone, an active goal is its state and first words; its count and buttons
+   come when it is opened. */
 @container chat-content (max-width: 75rem) {
-  .goal-bar:not(:has([aria-expanded="true"])) .goal-bar-actions > small { display: none; }
+  .conversation-bars > .goal-bar:not(:has([aria-expanded="true"]), :only-child) .goal-bar-actions > small { display: none; }
 }
 @container chat-content (max-width: 52rem) {
-  .goal-bar[data-status="active"]:not(:has([aria-expanded="true"])) .goal-bar-actions { display: none; }
+  .conversation-bars > .goal-bar[data-status="active"]:not(:has([aria-expanded="true"]), :only-child) .goal-bar-actions { display: none; }
 }
 @container chat-content (max-width: 30rem) {
   .goal-bar button:not(.goal-bar-toggle) { padding-inline: var(--space-2); }
+  .goal-bar[data-status="active"]:not(:has([aria-expanded="true"])) .goal-bar-actions { display: none; }
   .conversation-bars:has(> .task-ledger:not(.open)) > .goal-bar:not(:has([aria-expanded="true"], .goal-bar-reason)) { flex: 0 1 auto; }
   .conversation-bars > .goal-bar:not(:has([aria-expanded="true"]), :only-child) .goal-bar-summary { display: none; }
   /* What waits for the person comes before the count. */
@@ -2503,6 +2505,10 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 
 /* Coding bar under the chat header. */
 .coding-bar { display: grid; gap: var(--space-1); padding: var(--space-1) var(--space-4); flex: none; border-bottom: 1px solid var(--color-divider); background: linear-gradient(180deg, rgba(var(--rgb-accent), 0.03), transparent), var(--color-frame); }
+/* While its code loads the bar has the height it will have, so the messages do not move. */
+.coding-bar > .workspace-empty { display: flex; align-items: center; max-width: none; min-height: 2.375rem; margin: 0; padding: 0; text-align: left; }
+.coding-bar > .workspace-empty p { margin: 0; }
+.coding-bar > .workspace-empty[aria-busy="true"]::before { flex: none; width: 1rem; height: 1rem; margin: 0 var(--space-2) 0 0; }
 .coding-bar[data-mode="plan"] { background: linear-gradient(180deg, rgba(var(--rgb-info), 0.06), transparent), var(--color-frame); box-shadow: inset 2px 0 var(--color-info); }
 .coding-bar-main { display: flex; align-items: center; min-width: 0; gap: var(--space-2); }
 .coding-bar-actions { display: flex; align-items: center; flex: none; gap: var(--space-2); margin-left: auto; }
@@ -2524,7 +2530,7 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
   .mode-toggle button { min-width: 0; padding-inline: 0.625rem; }
 }
 @container chat-content (max-width: 22rem) {
-  .issue-word { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .issue-word, .workspace-content:has(> .coding-bar) > .workspace-header .eyebrow { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .coding-bar-main { gap: var(--space-1); }
 }
 .branch-chip { display: inline-flex; align-items: center; min-width: 6rem; flex: 0 1 auto; max-width: min(24rem, 100%); height: var(--control-height-sm); gap: 0.4375rem; padding: 0 0.625rem; border: 1px solid var(--color-border-strong); border-radius: var(--radius-pill); color: var(--color-muted-strong); background: var(--color-surface); }
@@ -3049,11 +3055,12 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .subagent-banner-copy .subagent-banner-error { color: var(--color-error-text); }
 .subagent-banner > button { flex: none; }
 .subagent-transcript-footer { display: flex; flex: none; align-items: center; gap: var(--space-2) var(--space-4); margin: 0 var(--chat-gutter) var(--space-2); }
-.subagent-transcript-footer .composer-view-toggles { display: flex; flex: none; justify-content: flex-end; gap: 0.25rem var(--space-3); }
+.subagent-transcript-footer .composer-view-toggles { display: flex; flex: none; justify-content: flex-end; gap: 0.25rem var(--space-4); }
+.subagent-transcript-footer .reasoning-expand-toggle { margin: 0; }
 .subagent-read-only { flex: 1 1 14rem; min-width: 0; margin: 0; padding: 0.375rem var(--space-3); border: 1px dashed var(--color-border-strong); border-radius: var(--radius-control); color: var(--color-text-soft); background: var(--color-surface); font-size: var(--text-xs); line-height: 1.5; }
 @container chat-content (max-width: 60rem) {
   .subagent-transcript-footer { flex-wrap: wrap; gap: var(--space-1) var(--space-4); }
-  .subagent-transcript-footer .composer-view-toggles { flex: 1 0 auto; }
+  .subagent-transcript-footer .composer-view-toggles { flex: 1 1 auto; flex-wrap: wrap; min-width: 0; }
 }
 .subagent-view-problem { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2) var(--space-3); margin-block: var(--space-2) 0; color: var(--color-warning); font-size: var(--text-xs); }
 .subagent-view-problem p { margin: 0; flex: 1 1 14rem; overflow-wrap: anywhere; }
@@ -3882,6 +3889,7 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
     scroll-margin-block-end: var(--space-2);
   }
   :root[data-viewport-short] .message-form[data-composing] { column-gap: var(--space-1); }
+  :root[data-viewport-short] .workspace-content:has(.message-form[data-composing]:not([data-composer-more])) > .conversation-bars:not(:has(.goal-bar, .task-ledger.open)) { margin-top: 0; }
   /* More restores secondary details while typing. A context read still
      describes Send. Its errors and an open task ledger stay visible. */
   :root[data-viewport-short] .workspace-content:has(.message-form[data-composing]:not([data-composer-more]))
@@ -3896,7 +3904,7 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   :root[data-viewport-short] .app-shell:has(.message-form[data-composing]:not([data-composer-more])) > .topbar { position: absolute; width: 1px; height: 1px; min-width: 0; min-height: 0; margin: 0; padding: 0; border: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   :root[data-viewport-short] .app-shell:has(.message-form[data-composing]:not([data-composer-more])) { padding-bottom: 0; }
   :root[data-viewport-short] .workspace-frame:has(.message-form[data-composing]:not([data-composer-more])) .workspace-content > .workspace-header { padding-block: 0; }
-  :root[data-viewport-short] .workspace-frame:has(.message-form[data-composing]:not([data-composer-more])) .workspace-content > .workspace-header > .workspace-toolbar > .run-button { height: 2rem; min-height: 0; }
+  :root[data-viewport-short] .workspace-frame:has(.message-form[data-composing]:not([data-composer-more])) .workspace-content > .workspace-header > .workspace-toolbar > :is(.run-button, .conversation-settings-toggle, .conversation-mcp-button) { height: 2rem; min-height: 0; }
   :root[data-viewport-short] .message-form[data-composing] { margin-bottom: 0.125rem; }
   :root[data-viewport-short] .message-form[data-composing] textarea { min-height: calc(3.2em + 2 * var(--space-1)); max-height: max(calc(3.2em + 2 * var(--space-1)), min(18rem, var(--visual-viewport-height, 100dvh) * 0.3)); }
   :root[data-viewport-short] .message-form[data-composing]:not([data-composer-more]) textarea { margin-top: var(--space-1); }
