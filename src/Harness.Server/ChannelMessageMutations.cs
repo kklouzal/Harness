@@ -306,6 +306,8 @@ internal sealed class ChannelMessageMutationService(
                 cancellationToken);
             if (cancelled is not null)
             {
+                await ConversationGoals.PauseAfterCancelledTurnAsync(connection, transaction, owner, cancelled.ConversationId,
+                    "The message of its last turn was deleted.", cancellationToken);
                 var deletedContent = await ProjectWithinBudgetAsync(connection, transaction,
                     deleteRunId, ProjectContent(source.ModelContent!, source), DeletedMarker, cancellationToken);
                 if (deletedContent is null)

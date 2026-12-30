@@ -154,6 +154,24 @@ internal static partial class ConversationGoals
     }
 
     /// <summary>
+    /// Pauses an active goal after its turn was cancelled without a Stop, in the same transaction: nothing would follow that turn, so
+    /// the goal says why. A turn that is already queued goes on with it.
+    /// </summary>
+    internal static async Task PauseAfterCancelledTurnAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid owner,
+        Guid conversation, string reason, CancellationToken token)
+    {
+        await using var command = new NpgsqlCommand("""
+            UPDATE conversation_goals SET status='paused', reason=@reason, updated_at=clock_timestamp()
+            WHERE conversation_id=@conversation AND owner_user_id=@owner AND status='active'
+              AND NOT EXISTS (SELECT 1 FROM runs WHERE runs.conversation_id=@conversation AND runs.status IN ('queued', 'running'));
+            """, connection, transaction);
+        command.Parameters.AddWithValue("conversation", conversation);
+        command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("reason", reason);
+        await command.ExecuteNonQueryAsync(token);
+    }
+
+    /// <summary>
     /// What follows a turn that ended with the agent's own final reply, in the transaction that completes it. With an active goal:
     /// the reply's last line ends it, or a limit pauses it, or one event sends the agent on, which also names the open parts of a
     /// coding conversation's task ledger. Nothing is recorded while something else continues the conversation (a waiting message

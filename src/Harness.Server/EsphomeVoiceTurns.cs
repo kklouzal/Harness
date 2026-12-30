@@ -197,6 +197,8 @@ internal sealed class EsphomeVoiceTurns(
             db.Connection, db.Transaction, owner, run, token,
             reason: "The voice device turn ended before its reply was delivered.");
         if (result is null) return;
+        await ConversationGoals.PauseAfterCancelledTurnAsync(db.Connection, db.Transaction, owner, result.ConversationId,
+            "The voice device ended its last turn.", token);
         await db.Transaction.CommitAsync(token);
         cancellation.Cancel(run);
         deltas.NotifyDurableStateChanged(owner, result.ConversationId);

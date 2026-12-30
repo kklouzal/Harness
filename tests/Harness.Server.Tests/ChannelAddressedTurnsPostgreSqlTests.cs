@@ -287,6 +287,18 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 await DeleteAsync("gamma");
                 Assert.Contains("gamma was said", await UserMessage(started.Id), StringComparison.Ordinal);
                 Assert.True(await IsNullAsync(connectionString, "SELECT content FROM channel_inbound_events WHERE id=@id", gamma.Id));
+
+                // Deleting the message of a running turn cancels the turn. An active goal then says why nothing follows.
+                await ExecuteAsync(connectionString, """
+                    INSERT INTO conversation_goals(conversation_id,owner_user_id,goal,status,set_run_id,set_at)
+                        SELECT conversation_id,owner_user_id,'All tests pass.','active',id,created_at FROM runs
+                        WHERE id=(SELECT run_id FROM channel_inbound_events WHERE id=@id)
+                    """, started.Id);
+                await DeleteAsync("again");
+                Assert.Equal("cancelled/paused/The message of its last turn was deleted.", await ScalarAsync<string>(connectionString, """
+                    SELECT concat_ws('/', run.status, goal.status, goal.reason) FROM channel_inbound_events event
+                    JOIN runs run ON run.id=event.run_id JOIN conversation_goals goal ON goal.conversation_id=run.conversation_id WHERE event.id=@id
+                    """, started.Id));
             }
             finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
         }
