@@ -51,7 +51,7 @@ internal static partial class MemoryCuratorChangeReview
         "When only an existingMemories record states what a direct nomination corrects or withdraws, return needs_change with empty pagePaths. " +
         "A request to forget or withdraw something that no supplied page or existingMemories record states is not_retained: never write the request or the withdrawal itself as a fact. " +
         "Otherwise decide whether it is new (append or create; applied), already stated (already_represented) or not worth keeping (not_retained). " +
-        "With authority speaker, observed or reported, never change existing knowledge: append it qualified and attributed, or not_retained. " +
+        "With authority speaker, observed or reported, never change existing knowledge: append it as a statement of its own (a speaker's under that person's name, a reported one marked '(unverified report)', an observed one with its limits), or not_retained. " +
         "A nomination of knowledge that laterWithdrawals withdrew or replaced is not_retained. ";
 
     // The change review's context and authority rules.
@@ -60,7 +60,7 @@ internal static partial class MemoryCuratorChangeReview
         "Its authority and evidence are Core provenance; excerpts quote its evidence messages; pageSources list the requests that established each conflict page, and newerThanSources says whether this request's evidence is newer than all of them; laterWithdrawals lists knowledge withdrawn or replaced later. " +
         "Every supplied page is given as blocks: each starts with its id and provenance in brackets, for example '[b3 · owner · 2026-11-15]', naming who established it and when; the bracket is not page text. " +
         "Authority limits: direct may update or remove any knowledge the statement addresses, delete a page and suppress recall. " +
-        "speaker may update or remove only blocks that same speaker established; what a speaker says about someone else is their claim, added attributed if at all. " +
+        "speaker may update or remove only blocks that same speaker established; what a speaker says about someone else is their claim, added under their name if at all. " +
         "observed may correct only blocks an assistant report established, never a person's decision, preference, identity or instruction; it never removes knowledge, deletes pages or suppresses recall. " +
         "Change a block only when this request's evidence is newer than the block's date. An older nomination never reverts a newer statement. Core rejects a change of any other block. " +
         "In-story statements change only persona or character pages, never facts about real people or work. " +
@@ -232,7 +232,7 @@ internal static partial class MemoryCuratorChangeReview
                     throw new WikiEditorialException([new("wiki_page_context", path,
                         $"operations[{firstIndex}] creates {path}, a supplied existing page; change it with replace, insert_after or append. No operation was applied.", true)]);
                 var title = first.GetProperty("title").GetString()!.Trim();
-                var markdown = WithoutLabels(first.GetProperty("markdown").GetString()!);
+                var markdown = PageText(first.GetProperty("markdown").GetString()!);
                 if (title.Length == 0 || title.EnumerateRunes().Count() > MemoryWikiValidation.MaxTitleLength)
                     throw new ProviderProtocolException($"operations[{firstIndex}] has an invalid title.");
                 RequireBody(markdown, firstIndex);
@@ -258,7 +258,7 @@ internal static partial class MemoryCuratorChangeReview
             {
                 if (action == "append")
                 {
-                    var markdown = WithoutLabels(operation.GetProperty("markdown").GetString()!);
+                    var markdown = PageText(operation.GetProperty("markdown").GetString()!);
                     RequireBody(markdown, operationIndex);
                     additions.Add(markdown);
                     diffs.Add(new(operationIndex, "append", path, null, null, markdown, null, null));
@@ -268,7 +268,7 @@ internal static partial class MemoryCuratorChangeReview
                 var window = original[Math.Max(0, firstUnit.Start - DiffContextChars)..Math.Min(original.Length, lastUnit.End + DiffContextChars)];
                 if (action == "insert_after")
                 {
-                    var markdown = WithoutLabels(operation.GetProperty("markdown").GetString()!);
+                    var markdown = PageText(operation.GetProperty("markdown").GetString()!);
                     RequireBody(markdown, operationIndex);
                     if (!inserts.TryGetValue(blocks[0].Index, out var after)) inserts[blocks[0].Index] = after = [];
                     after.Add(markdown);
@@ -278,7 +278,7 @@ internal static partial class MemoryCuratorChangeReview
                 if (blocks.FirstOrDefault(block => replacements.ContainsKey(block.Index)) is { } taken)
                     throw new WikiEditorialException([new("wiki_replace_overlap", path,
                         $"operations[{operationIndex}] and operations[{replacements[taken.Index].Index}] both replace block {taken.Id}; replace each block once. No operation was applied.", true)]);
-                var with = WithoutLabels(operation.GetProperty("with").GetString()!);
+                var with = PageText(operation.GetProperty("with").GetString()!);
                 // A list item keeps its marker when the new text leaves it out, so it stays an item of its list.
                 if (blocks.Count == 1 && firstUnit.Marker is { } marker && !string.IsNullOrWhiteSpace(with) && !MemoryWikiBlocks.StartsListItem(with))
                     with = marker + with.TrimStart();
@@ -352,6 +352,9 @@ internal static partial class MemoryCuratorChangeReview
         return output.Append(original[units[^1].End..]).ToString();
     }
 
+    // New text as the page stores it: without the block labels and request fields the model was shown (MemoryWikiWording).
+    private static string PageText(string text) => MemoryWikiWording.Clean(WithoutLabels(text));
+
     // The model copies the block labels it was shown ("[b10 · owner · 2026-11-12] ") into new text (round 38's
     // first GB10 replay); a label is never page text, so a line's leading label is removed.
     internal static string WithoutLabels(string text) => LabelPattern().Replace(text, "$1");
@@ -422,7 +425,7 @@ internal static partial class MemoryCuratorChangeReview
         return text.ToString();
     }
 
-    private static bool Reported(string text) =>
+    internal static bool Reported(string text) =>
         new[] { "unverified", "reported", "according to", "claimed", "claims", "notice said", "not verified" }
             .Any(word => text.Contains(word, StringComparison.OrdinalIgnoreCase));
 

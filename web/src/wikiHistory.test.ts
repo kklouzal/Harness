@@ -29,6 +29,7 @@ test('an article cannot offer restoration of another page from a mixed history r
 })
 
 test('the list and a change decode strictly', () => {
+  assert.equal(decodeWikiHistoryList({ entries: [entry({ cause: 'wording' })], nextCursor: null, retentionDays: 30, withdrawnRetentionDays: 7 }).entries[0]!.cause, 'wording')
   const list = decodeWikiHistoryList({ entries: [entry(), entry({ change: 'created', revision: null, bytes: null, cause: 'unrecorded' })],
     nextCursor: null, retentionDays: 30, withdrawnRetentionDays: 7 })
   assert.equal(list.entries.length, 2)

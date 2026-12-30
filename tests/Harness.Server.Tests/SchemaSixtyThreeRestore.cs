@@ -4,7 +4,7 @@ namespace Harness.Server.Tests;
 // no part leaves the database at version 63 while another part's changes are still in it.
 public static class SchemaSixtyThreeRestore
 {
-    internal const string Sql = """
+    internal const string Sql = SchemaSixtyFourRestore.Sql + """
         DO $restore63$ BEGIN
             IF (SELECT version FROM harness_schema_version) <> 64 THEN RETURN; END IF;
 

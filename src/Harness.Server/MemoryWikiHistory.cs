@@ -3,7 +3,7 @@ using Npgsql;
 using NpgsqlTypes;
 
 /// <summary>What wrote a Wiki page version: recorded on its history row (docs/memory.md "Page history").</summary>
-internal enum WikiWriteCause { Curation, ChangeReview, Consolidation, Restore }
+internal enum WikiWriteCause { Curation, ChangeReview, Consolidation, Restore, Wording }
 
 /// <summary>
 /// Schema 41: Wiki page history (docs/memory.md "Page history"). A trigger on <c>agent_memory_wiki_pages</c> records every
@@ -98,12 +98,25 @@ internal static class MemoryWikiHistory
             EXECUTE FUNCTION harness_record_wiki_page_history();
         """;
 
+    /// <summary>Schema 65: the cause of the one-time wording cleanup (<see cref="MemoryWikiWording.CleanStoredPagesAsync"/>).</summary>
+    internal const string WordingCauseSql = """
+        DO $wording_cause$ BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'agent_memory_wiki_page_history'::regclass
+                    AND conname = 'agent_memory_wiki_page_history_cause_check' AND pg_get_constraintdef(oid) LIKE '%wording%') THEN
+                ALTER TABLE agent_memory_wiki_page_history DROP CONSTRAINT IF EXISTS agent_memory_wiki_page_history_cause_check;
+                ALTER TABLE agent_memory_wiki_page_history ADD CONSTRAINT agent_memory_wiki_page_history_cause_check
+                    CHECK (cause IN ('curation', 'change_review', 'consolidation', 'restore', 'unrecorded', 'wording'));
+            END IF;
+        END $wording_cause$;
+        """;
+
     internal static string CauseValue(WikiWriteCause cause) => cause switch
     {
         WikiWriteCause.Curation => "curation",
         WikiWriteCause.ChangeReview => "change_review",
         WikiWriteCause.Consolidation => "consolidation",
         WikiWriteCause.Restore => "restore",
+        WikiWriteCause.Wording => "wording",
         _ => throw new ArgumentOutOfRangeException(nameof(cause)),
     };
 
