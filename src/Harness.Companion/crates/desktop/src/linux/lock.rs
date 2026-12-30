@@ -1,8 +1,9 @@
 //! Whether the session's screen is locked. Three are asked, because no desktop answers them all:
 //! `org.freedesktop.ScreenSaver`, which KDE's locker implements and GNOME refuses; the session's `LockedHint` in logind,
-//! which KDE and GNOME keep and most other lock screens never set; and the compositor, which only Hyprland answers. The
-//! answers follow signals on threads that sleep between them, so readiness and capture read atomics. What none of them
-//! answers is unknown, never unlocked.
+//! which KDE and GNOME keep and most other lock screens never set; and the compositor, which only Hyprland answers.
+//! Where the desktop has no lock screen of its own, a running lock program counts too. The answers follow signals on
+//! threads that sleep between them, so readiness and capture read atomics. What none of them answers is unknown, never
+//! unlocked.
 use futures_util::StreamExt;
 use std::future::Future;
 use std::os::unix::fs::MetadataExt;
@@ -12,7 +13,7 @@ use std::time::{Duration, Instant};
 
 const INITIAL_WAIT: Duration = Duration::from_millis(500);
 const CALL_TIMEOUT: Duration = Duration::from_secs(2);
-/// Lock screens of Wayland desktops that report nothing: while one runs, the screen is locked.
+/// Lock screens of Wayland desktops that have none of their own: while one runs, the screen is locked.
 const LOCK_PROGRAMS: [&str; 4] = ["swaylock", "hyprlock", "gtklock", "waylock"];
 /// How long one look at the running programs holds for what is shown.
 const PROGRAMS_VALID: Duration = Duration::from_millis(500);
@@ -94,10 +95,7 @@ impl LockWatch {
 
     fn state(&self, programs_valid: Duration) -> LockState {
         let Some(sources) = &self.0 else { return LockState::Unlocked };
-        match combine([sources.screensaver.get(), sources.logind.get(), sources.compositor.get()]) {
-            LockState::Unknown if sources.lock_program_runs(programs_valid) => LockState::Locked,
-            state => state,
-        }
+        settle([sources.screensaver.get(), sources.logind.get()], sources.compositor.get(), || sources.lock_program_runs(programs_valid))
     }
 
     /// For showing.
@@ -116,9 +114,18 @@ impl LockWatch {
     }
 }
 
-/// One that knows of a lock is enough, and one that reliably says otherwise settles the rest.
-fn combine(states: [LockState; 3]) -> LockState {
-    [LockState::Locked, LockState::Unlocked].into_iter().find(|state| states.contains(state)).unwrap_or(LockState::Unknown)
+/// One that knows of a lock is enough. A desktop that locks by itself settles it with its own "unlocked". Elsewhere a
+/// program locks, and it has the keyboard some milliseconds before the compositor's signal is here, so the running
+/// program counts even while the compositor still says "unlocked".
+fn settle(desktop: [LockState; 2], compositor: LockState, lock_program_runs: impl FnOnce() -> bool) -> LockState {
+    let states = [desktop[0], desktop[1], compositor];
+    if states.contains(&LockState::Locked) || (!desktop.contains(&LockState::Unlocked) && lock_program_runs()) {
+        LockState::Locked
+    } else if states.contains(&LockState::Unlocked) {
+        LockState::Unlocked
+    } else {
+        LockState::Unknown
+    }
 }
 
 impl Sources {
@@ -204,17 +211,20 @@ mod tests {
     #[test]
     fn an_unanswered_question_is_unknown_and_one_lock_is_enough() {
         use LockState::{Locked, Unknown, Unlocked};
-        for (states, expected) in [
-            ([Unknown, Unknown, Unknown], Unknown),
-            ([Unlocked, Unknown, Unknown], Unlocked),
-            ([Unknown, Unlocked, Unknown], Unlocked),
-            ([Unknown, Unknown, Unlocked], Unlocked),
-            ([Unlocked, Locked, Unknown], Locked),
-            ([Locked, Unlocked, Unknown], Locked),
-            ([Unlocked, Unknown, Locked], Locked),
+        for (desktop, compositor, program_runs, expected) in [
+            ([Unknown, Unknown], Unknown, false, Unknown),
+            ([Unlocked, Unknown], Unknown, false, Unlocked),
+            ([Unknown, Unlocked], Unknown, false, Unlocked),
+            ([Unknown, Unknown], Unlocked, false, Unlocked),
+            ([Unlocked, Locked], Unknown, false, Locked),
+            ([Locked, Unlocked], Unknown, false, Locked),
+            ([Unlocked, Unknown], Locked, false, Locked),
+            ([Unknown, Unknown], Unknown, true, Locked),
+            ([Unknown, Unknown], Unlocked, true, Locked),
         ] {
-            assert_eq!(combine(states), expected, "{states:?}");
+            assert_eq!(settle(desktop, compositor, || program_runs), expected, "{desktop:?}, {compositor:?}, {program_runs}");
         }
+        assert_eq!(settle([Unlocked, Unknown], Unknown, || panic!("a desktop that answers needs no look at the programs")), Unlocked);
         assert_eq!(LockWatch::default().state(PROGRAMS_VALID), Unlocked, "a display that is not watched");
         assert_eq!(Source::default().get(), Unknown);
     }
