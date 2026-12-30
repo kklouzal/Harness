@@ -562,7 +562,7 @@ try {
   hold = true
   await emit('conversation-history-invalidated', { conversationId })
   await eventually(() => held !== null)
-  await page.getByRole('button', { name: 'Other fixture', exact: true }).click()
+  await page.getByRole('button', { name: /^Other fixture/ }).click()
   await held.fulfill({ json: [{ ...messages[0], content: 'Stale navigation result' }] }).catch(() => {})
   held = null
   assert.equal(await page.getByText('Stale navigation result', { exact: true }).count(), 0)
@@ -576,7 +576,7 @@ try {
     createdAt: '2026-10-06T00:03:00.500Z', completedAt: '2026-10-06T00:03:00.600Z', active: true }
   const fallbackRun = { ...fixtureRuns[0], id: 'fallback-run', status: 'succeeded', completedAt: '2026-10-06T00:04:00Z' }
   fixtureCompactions = [fallbackSummary]; fixtureRuns = [fallbackRun]; fixtureSessions = []; fail = true
-  await page.getByRole('button', { name: 'Live fixture', exact: true }).click()
+  await page.getByRole('button', { name: /^Live fixture/ }).click()
   await page.getByRole('alert').filter({ hasText: 'Fixture history read failed' }).waitFor()
   await idle()
   await emit('conversation-state', snapshot(false))
@@ -769,9 +769,9 @@ try {
   await selectJob(actionJob)
   await cancelButton.click()
   await eventually(() => jobWrites.length === 1)
-  await page.getByRole('button', { name: 'Other fixture', exact: true }).click()
+  await page.getByRole('button', { name: /^Other fixture/ }).click()
   await page.locator('#messages-title').filter({ hasText: 'Other fixture' }).waitFor()
-  await page.getByRole('button', { name: 'Live fixture', exact: true }).click()
+  await page.getByRole('button', { name: /^Live fixture/ }).click()
   await selectJob(actionJob)
   await cancelButton.click()
   await eventually(() => jobWrites.length === 2)

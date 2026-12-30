@@ -8,6 +8,7 @@ import { createRequire } from 'node:module'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { attentionPage } from '../../scripts/attention-test-fixture.mjs'
 import { webAppBuild } from '../../scripts/web-build-fixture.mjs'
+import { conversationList } from '../../scripts/conversation-list-fixture.mjs'
 
 const root = fileURLToPath(new URL('../../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
@@ -170,9 +171,8 @@ async function handle(server, route, labels) {
     https: server.bootstrapHttps, devices: { registered: 2, onTransitionRoot: 1 },
   })
   if (pathname === '/api/agents') return reply([{ id: agentOf(server.account), ownerUserId: server.account.id, name: server.account.secret, systemPrompt: '' }])
-  if (pathname.endsWith('/conversations') && pathname.startsWith('/api/agents/')) {
-    if (!pathname.includes(agentOf(server.account))) return reply({ error: 'Not found.' }, 404)
-    return reply([{ id: conversationOf(server.account), ownerUserId: server.account.id, agentId: agentOf(server.account), title: `${server.account.secret} conversation`, providerId, providerName: 'Shared provider', selectedModel: 'small', reasoningEffort: null, projectId: null, parentConversationId: null }])
+  if (pathname === '/api/conversations') {
+    return reply(conversationList(url, [{ id: conversationOf(server.account), ownerUserId: server.account.id, agentId: agentOf(server.account), title: `${server.account.secret} conversation`, providerId, providerName: 'Shared provider', selectedModel: 'small', reasoningEffort: null, projectId: null, parentConversationId: null }]))
   }
   if (pathname.endsWith('/events') || pathname === '/api/notifications/events/v2') {
     entry.status = 200
@@ -583,8 +583,10 @@ try {
     await shown(second, accounts.bob).waitFor()
     for (const page of [first, second]) await assertNoLeak(page, accounts.alice.secret, 'ALICE-SECRET-DRAFT', accounts.alice.displayName)
     assert.notEqual(server.context, aliceContext)
-    const agentReads = server.log.filter((entry) => entry.pathname.includes(agentOf(accounts.alice)) && entry.account === 'bob')
-    assert.deepEqual(agentReads.map((entry) => entry.pathname), [], 'Bob’s session never asked for Alice’s resources')
+    // Conversations are read by ID in the query (GET /api/conversations?ids=…).
+    const aliceReads = server.log.filter((entry) => entry.account === 'bob'
+      && [agentOf(accounts.alice), conversationOf(accounts.alice)].some((id) => (entry.pathname + entry.search).includes(id)))
+    assert.deepEqual(aliceReads.map((entry) => entry.pathname + entry.search), [], 'Bob’s session never asked for Alice’s resources')
   })
 
   const beforeUserViews = server.log.length

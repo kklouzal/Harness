@@ -3628,6 +3628,13 @@ try {
         await page.keyboard.press('Enter')
         await palette.waitFor({ state: 'detached' })
       }
+      // An agent's own entry comes after its conversations, which its name finds too.
+      const chooseAgent = async (agent) => {
+        await page.keyboard.press('Control+k')
+        await search.fill(agent)
+        await palette.getByRole('group', { name: 'Agents' }).getByRole('option', { name: agent + ' New conversation' }).click()
+        await palette.waitFor({ state: 'detached' })
+      }
       const keptEditing = async (what) => {
         await discard.getByRole('button', { name: 'Keep editing', exact: true }).click()
         await discard.waitFor({ state: 'detached' })
@@ -3652,7 +3659,7 @@ try {
       await choose('alpha conv', 'Alpha conversationAlpha agent')
       await discard.waitFor()
       await keptEditing('a found conversation')
-      await choose('alpha agent', 'Alpha agentNew conversation')
+      await chooseAgent('Alpha agent')
       await discard.waitFor()
       await keptEditing('an agent')
       assert.equal(writes(), before, 'no chat is started behind the question')
@@ -3684,13 +3691,17 @@ try {
       await page.waitForFunction(() => window.location.hash === '#/settings/rules')
       await page.waitForFunction(() => document.activeElement?.id === 'workspace')
       assert.equal(writes(), before)
-      // And the action runs once: Discard creates the conversation the entry named.
+      // And the action runs once: Discard asks for the conversation with the agent the entry named.
       await page.getByRole('banner').getByRole('button', { name: 'Account', exact: true }).click()
       await name.fill('Unsaved again')
-      await choose('beta agent', 'Beta agentNew conversation')
+      await chooseAgent('Beta agent')
       const created = page.waitForRequest((request) => request.method() === 'POST' && /\/conversations$/.test(new URL(request.url()).pathname))
       await discard.getByRole('button', { name: 'Discard', exact: true }).click()
-      await created
+      const start = page.getByRole('dialog', { name: 'New conversation' })
+      await start.getByRole('radio', { name: 'Beta agent', checked: true }).waitFor()
+      assert.equal(writes(), before)
+      await start.getByRole('button', { name: 'Start chat', exact: true }).click()
+      assert.equal(new URL((await created).url()).pathname, `/api/agents/${agentB}/conversations`)
       await page.locator('[data-view="chat"]').waitFor()
       assert.equal(writes(), before + 1, 'the conversation is created once')
       assert.deepEqual(state.errors, [])

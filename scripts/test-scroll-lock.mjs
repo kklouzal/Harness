@@ -598,8 +598,10 @@ try {
     const other = history('33333333-3333-4333-8333-333333333333', 'bbbbbbb', 60)
     const short = history('55555555-5555-4555-8555-555555555555', 'ccccccc', 2)
     const all = [[live, 'Live conversation'], [other, 'Other conversation'], [short, 'Short conversation']]
-    const conversations = all.map(([data, title]) => ({ id: data.conversationId, ownerUserId: owner, agentId, title, providerId: 'provider-a',
-      providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, projectId: null, parentConversationId: null }))
+    // The live conversation is the newest, so the App opens it.
+    const conversations = all.map(([data, title], index) => ({ id: data.conversationId, ownerUserId: owner, agentId, title, providerId: 'provider-a',
+      providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, projectId: null, parentConversationId: null,
+      lastActivityAt: at(60 - index, 0) }))
     const context = await browser.newContext({ viewport: { width: 1400, height: 900 } })
     const page = await context.newPage()
     page.setDefaultTimeout(15_000)
@@ -655,7 +657,7 @@ try {
     }
     // Opens a conversation and waits until its contexts' loading line is gone.
     const open = async (title, last) => {
-      await rail.getByRole('button', { name: title, exact: true }).click()
+      await rail.getByRole('button', { name: new RegExp('^' + title) }).click()
       await transcript.getByText(last).first().waitFor()
       await page.getByText('Loading conversation contexts…').waitFor({ state: 'detached' })
       await settle()
