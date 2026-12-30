@@ -4,7 +4,7 @@ import { AgentActiveMemory, type MemoryOverrideDraft } from './AgentActiveMemory
 import { AgentHeartbeat, type HeartbeatEdits } from './AgentHeartbeat.tsx'
 import { AgentInstructionFiles } from './AgentInstructionFiles.tsx'
 import { setAgentEditorOpener } from './agentEditorLink.ts'
-import { AGENT_GENDER_OPTIONS, AGENT_STEP_LIMIT_MAX, AGENT_STEP_LIMIT_MIN, AGENT_SYSTEM_PROMPT_MAX_BYTES, agentDraftIsDirty, agentNameTaken, agentPromptPreview, agentSystemPromptBytes, isAgentGender, parseAgentStepLimit } from './agentView.ts'
+import { AGENT_BACKGROUND_AFTER_MAX, AGENT_BACKGROUND_AFTER_MIN, AGENT_GENDER_OPTIONS, AGENT_STEP_LIMIT_MAX, AGENT_STEP_LIMIT_MIN, AGENT_SYSTEM_PROMPT_MAX_BYTES, agentDraftIsDirty, agentNameTaken, agentPromptPreview, agentSystemPromptBytes, isAgentGender, parseAgentBackgroundAfter, parseAgentStepLimit } from './agentView.ts'
 import { ApiError, api, jsonRequest } from './appApi.ts'
 import type { RequestGuard } from './appState.ts'
 import type { Agent, Conversation } from './appTypes.ts'
@@ -107,6 +107,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
     setEditAgentName(agent?.name ?? '')
     setEditSystemPrompt(agent?.systemPrompt ?? '')
     setEditStepLimit(agent?.stepLimit?.toString() ?? '')
+    setEditBackgroundAfter(agent?.backgroundAfterSeconds?.toString() ?? '')
     setEditGender(agent?.gender ?? null)
     setAgentEditStatus(null)
     setAgentError(null)
@@ -129,6 +130,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
   const [editAgentName, setEditAgentName] = useState('')
   const [editSystemPrompt, setEditSystemPrompt] = useState('')
   const [editStepLimit, setEditStepLimit] = useState('')
+  const [editBackgroundAfter, setEditBackgroundAfter] = useState('')
   const [editGender, setEditGender] = useState<'female' | 'male' | null>(null)
   const [savingAgentId, setSavingAgentId] = useState<string | null>(null)
   const [deletingAgentId, setDeletingAgentId] = useState<string | null>(null)
@@ -142,12 +144,15 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
   const systemPromptLimitKiB = AGENT_SYSTEM_PROMPT_MAX_BYTES / 1024
   const parsedEditStepLimit = parseAgentStepLimit(editStepLimit)
   const editStepLimitError = 'error' in parsedEditStepLimit ? parsedEditStepLimit.error : null
+  const parsedEditBackgroundAfter = parseAgentBackgroundAfter(editBackgroundAfter)
+  const editBackgroundAfterError = 'error' in parsedEditBackgroundAfter ? parsedEditBackgroundAfter.error : null
   const newAgentNameTaken = agentNameTaken(agents, agentName, null)
   const editAgentNameTaken = agentNameTaken(agents, editAgentName, editingAgentId)
   const editingAgentDirty = editingAgent
-    ? editStepLimitError !== null || agentDraftIsDirty(editingAgent, {
+    ? editStepLimitError !== null || editBackgroundAfterError !== null || agentDraftIsDirty(editingAgent, {
       name: editAgentName, systemPrompt: editSystemPrompt,
       stepLimit: 'value' in parsedEditStepLimit ? parsedEditStepLimit.value : null,
+      backgroundAfterSeconds: 'value' in parsedEditBackgroundAfter ? parsedEditBackgroundAfter.value : null,
       gender: editGender,
     })
     : false
@@ -222,9 +227,10 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
 
   async function updateAgent(event: FormEvent) {
     event.preventDefault()
-    if (!editingAgentId || editSystemPromptTooLarge || !('value' in parsedEditStepLimit)
+    if (!editingAgentId || editSystemPromptTooLarge || !('value' in parsedEditStepLimit) || !('value' in parsedEditBackgroundAfter)
         || !tryAcquireAgentMutation(editingAgentId)) return
     const stepLimit = parsedEditStepLimit.value
+    const backgroundAfterSeconds = parsedEditBackgroundAfter.value
     const gender = editGender
     const agentId = editingAgentId
     const editorGeneration = editorGenerationRef.current
@@ -241,7 +247,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
     try {
       const response = await api<unknown>(
         `/api/agents/${encodeURIComponent(agentId)}`,
-        jsonRequest({ name: editAgentName, systemPrompt: editSystemPrompt, stepLimit, gender }, 'PUT'),
+        jsonRequest({ name: editAgentName, systemPrompt: editSystemPrompt, stepLimit, backgroundAfterSeconds, gender }, 'PUT'),
         () => {
           acknowledged = true
           if (chatAgentIdRef.current === agentId) acknowledgeContextControlChange()
@@ -264,6 +270,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
         setEditAgentName(updated.name)
         setEditSystemPrompt(updated.systemPrompt)
         setEditStepLimit(updated.stepLimit?.toString() ?? '')
+        setEditBackgroundAfter(updated.backgroundAfterSeconds?.toString() ?? '')
         setEditGender(updated.gender)
         setAgentEditStatus('Saved.')
       }
@@ -469,7 +476,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
               actions={<>
                 {/* Chat uses the agent as saved; an unsaved draft stays here (drafts survive switching views). */}
                 <button className="secondary-button" onClick={() => startConversation(editingAgent.id)} title={`Start a new conversation with ${editingAgent.name} in Chat`} type="button">New chat</button>
-                <button disabled={editingAgentMutating || !editingAgentDirty || editSystemPromptTooLarge || editStepLimitError !== null} type="submit">
+                <button disabled={editingAgentMutating || !editingAgentDirty || editSystemPromptTooLarge || editStepLimitError !== null || editBackgroundAfterError !== null} type="submit">
                   {savingAgentId === editingAgent.id ? 'Saving…' : 'Save changes'}
                 </button>
               </>}
@@ -504,6 +511,14 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
                 {editStepLimitError
                   ? <small id="edit-agent-step-limit-error" role="alert">{editStepLimitError}</small>
                   : <small id="edit-agent-step-limit-help">Leave blank for no limit.</small>}
+              </section>
+              <section className={`${workspaceClasses.surface} agent-limits-surface`} aria-labelledby="agent-background-title">
+                <WorkspaceSurfaceHeader description="Experimental. A command that runs longer than this moves to the background by itself: it keeps running, the agent goes on without waiting, and Harness gives it the result when the command ends. Subagents, Cron jobs and commands on a device are not affected." title="Long commands" titleId="agent-background-title" />
+                <label htmlFor="edit-agent-background-after">Move to the background after (seconds)</label>
+                <input aria-describedby={editBackgroundAfterError ? 'edit-agent-background-after-error' : 'edit-agent-background-after-help'} aria-invalid={editBackgroundAfterError !== null} autoComplete="off" id="edit-agent-background-after" inputMode="numeric" max={AGENT_BACKGROUND_AFTER_MAX} min={AGENT_BACKGROUND_AFTER_MIN} placeholder="Never" step={1} type="number" value={editBackgroundAfter} onChange={(e) => { editDraftGenerationRef.current += 1; setEditBackgroundAfter(e.target.value); setAgentEditStatus(null) }} />
+                {editBackgroundAfterError
+                  ? <small id="edit-agent-background-after-error" role="alert">{editBackgroundAfterError}</small>
+                  : <small id="edit-agent-background-after-help">Leave blank for never. The Run in background button on a running command works either way.</small>}
               </section>
               <AgentActiveMemory openMemoryStatus={controls.openMemoryStatus} agentId={editingAgent.id} agentName={editingAgent.name} key={editingAgent.id} override={memoryOverride} onOverride={changeOverride} />
               <section aria-label={`Delete ${editingAgent.name}`} className="agent-danger-zone">

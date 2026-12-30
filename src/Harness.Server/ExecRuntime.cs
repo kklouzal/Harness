@@ -62,6 +62,18 @@ internal interface IExecRuntime
         CancellationToken cancellationToken,
         int maximumOutputBytes = ExecTool.MaxOutputBytes);
 
+    /// <summary>
+    /// A command that can move to the background while it runs: <paramref name="request"/> ends it, first for its run and after
+    /// the move for the job. A runtime without the move only ever runs it in the foreground.
+    /// </summary>
+    Task<ExecTool.ExecResult> ExecuteAsync(ExecRootDescriptor root, Guid runId, string command, TimeSpan timeout, Guid executionId,
+        ForegroundRequest request, int maximumOutputBytes) =>
+        ExecuteAsync(root, runId, command, timeout, executionId, request.Token, maximumOutputBytes);
+
+    /// <summary>Null when the runtime cannot move a running command (an owner Pod of the previous release).</summary>
+    Task<ExecFileMoveResult?> MoveToBackgroundAsync(ExecFileMoveRequest move, CancellationToken token) =>
+        Task.FromResult<ExecFileMoveResult?>(null);
+
     // The root selects where a started command runs; the root's agent is the
     // session scope for every action (only "start" sends the descriptor).
     Task<InteractiveResult> ExecuteInteractiveAsync(
@@ -209,6 +221,25 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         return proof;
     }
 
+    // A move only opens two files. Its reply can also wait for a command that is still starting.
+    internal static readonly TimeSpan MoveResponseTimeout = TimeSpan.FromSeconds(15);
+
+    public async Task<ExecFileMoveResult?> MoveToBackgroundAsync(ExecFileMoveRequest move, CancellationToken token)
+    {
+        var result = await WithinDeadlineAsync(async deadline =>
+        {
+            await EnsureTokenAsync(deadline);
+            using var message = NumberedPost("v1/file-executions/move", move);
+            using var response = await _client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, deadline);
+            if (response.StatusCode == HttpStatusCode.NotFound) return null; // An owner Pod of the previous release.
+            return await ReadFileControlAsync<ExecFileMoveResult>(response, deadline);
+        }, MoveResponseTimeout, token);
+        if (result is not null && (result.Fence != move.Fence || result.ExecutionId != move.ExecutionId
+            || result.Outcome is not (ExecFileMoveResult.Moved or ExecFileMoveResult.NotRunning or ExecFileMoveResult.Refused)))
+            throw new JsonException("The reply to a move does not match its execution.");
+        return result;
+    }
+
     public async Task<ExecFileResult> ExecuteBackgroundAsync(ExecRootDescriptor root, Guid executionId, ExecFileFence fence,
         string command, string stdoutPath, string stderrPath, TimeSpan? timeout, CancellationToken token)
     {
@@ -271,6 +302,7 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         string[] required = typeof(T) == typeof(ExecFileRuntimeState)
             ? ["fence", "resetting", "occupied", "retained", "capacity"]
             : typeof(T) == typeof(ExecFileControlResult) ? ["fence", "settlementConfirmed"]
+            : typeof(T) == typeof(ExecFileMoveResult) ? ["fence", "executionId", "outcome"]
             : ["status", "stdoutBytes", "stderrBytes", "processSettlementConfirmed", "outputDrainConfirmed", "fence", "executionId"];
         foreach (var name in required) RequireFileControlProperty(document.RootElement, name);
         var fence = RequireFileControlProperty(document.RootElement, "fence");
@@ -432,15 +464,27 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         CancellationToken cancellationToken,
         int maximumOutputBytes = ExecTool.MaxOutputBytes)
     {
+        using var request = new ForegroundRequest(cancellationToken, _timeProvider);
+        return await ExecuteAsync(root, runId, command, timeout, executionId, request, maximumOutputBytes);
+    }
+
+    public async Task<ExecTool.ExecResult> ExecuteAsync(
+        ExecRootDescriptor root,
+        Guid runId,
+        string command,
+        TimeSpan timeout,
+        Guid executionId,
+        ForegroundRequest request,
+        int maximumOutputBytes)
+    {
         var fence = FileExecutionFence ?? throw new ForegroundSettlementException(
             "Foreground execution is unavailable until fenced runtime recovery completes; no command was sent.");
         try
         {
-            var result = await PostWithinDeadlineAsync<ExecTool.ExecResult>("v1/execute", new ExecRuntimeRequest(
+            request.StartDeadline(ReplyBudget(timeout));
+            var result = await PostJsonAsync<ExecTool.ExecResult>("v1/execute", new ExecRuntimeRequest(
                 root, command, checked((int)Math.Ceiling(timeout.TotalSeconds)),
-                executionId, null, null, fence, runId, maximumOutputBytes),
-                TimeSpan.FromSeconds(Math.Ceiling(timeout.TotalSeconds)) + RuntimeResponseGrace, cancellationToken,
-                foregroundCommand: true);
+                executionId, null, null, fence, runId, maximumOutputBytes), request.Token, foregroundCommand: true);
             if (result.Fence != fence || result.ExecutionId != executionId
                 || !result.ProcessSettlementConfirmed
                 || result.Status is not ("succeeded" or "failed" or "cancelled" or "timed_out" or "execution_failed")
@@ -454,16 +498,21 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
                 throw new JsonException("Foreground execution did not return a valid owned settlement receipt.");
             return result;
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (OperationCanceledException exception) when (request.OwnerStopped is { } stopped)
+        { throw new OperationCanceledException(exception.Message, exception, stopped); }
         catch (Exception exception) when (exception is HttpRequestException or IOException or JsonException
             or InvalidOperationException or OperationCanceledException or TimeoutException)
         {
             // The request may have reached the runtime. Stop this run; its finally
             // path closes/fences/joins the exact scope before releasing execution.
             throw new ForegroundSettlementException(
-                "Harness lost contact with the execution environment while a command was running, so the command's outcome is unknown. It was not run again.", exception);
+                "Harness lost contact with the execution environment while a command was running, so the command's outcome is unknown. It was not run again.",
+                exception is OperationCanceledException && request.DeadlinePassed ? ReplyLate(exception) : exception);
         }
     }
+
+    /// <summary>How long the reply to a command with this limit may take. After it the outcome is unknown.</summary>
+    internal static TimeSpan ReplyBudget(TimeSpan limit) => TimeSpan.FromSeconds(Math.Ceiling(limit.TotalSeconds)) + RuntimeResponseGrace;
 
     public Task<InteractiveResult> ExecuteInteractiveAsync(
         ExecRootDescriptor root,
@@ -698,9 +747,8 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
     }
 
     private Task<T> PostWithinDeadlineAsync<T>(string path, object request, TimeSpan budget,
-        CancellationToken caller, Func<string, Exception>? availabilityFailure = null, Action<JsonElement>? validateResponse = null,
-        bool foregroundCommand = false)
-        => WithinDeadlineAsync(token => PostJsonAsync<T>(path, request, token, availabilityFailure, validateResponse, foregroundCommand), budget, caller);
+        CancellationToken caller, Func<string, Exception>? availabilityFailure = null, Action<JsonElement>? validateResponse = null)
+        => WithinDeadlineAsync(token => PostJsonAsync<T>(path, request, token, availabilityFailure, validateResponse), budget, caller);
 
     private async Task<T> WithinDeadlineAsync<T>(Func<CancellationToken, Task<T>> operation, TimeSpan budget,
         CancellationToken caller)
@@ -714,9 +762,12 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         {
             // A POST may have reached its owner. Cancellation bounds transport
             // observation; it neither proves absence of effects nor replays them.
-            throw new TimeoutException("Execution runtime reply exceeded its operation/transport deadline. The request may have been received; no action was replayed or settlement inferred.", exception);
+            throw ReplyLate(exception);
         }
     }
+
+    private static TimeoutException ReplyLate(Exception exception) =>
+        new("Execution runtime reply exceeded its operation/transport deadline. The request may have been received; no action was replayed or settlement inferred.", exception);
 
     // Sent at once, never after a liveness poll: the generation proved its identity over this socket before it was
     // admitted, and nothing restarts its components, so a refused connection means it ended (OwnerRuntimeCoordinator).
@@ -909,6 +960,7 @@ internal static class ExecRuntimeHost
                 if (request.StdoutRelativePath is null)
                 {
                     ExecTool.ExecResult? foreground = null;
+                    using var movable = new MovableExecution();
                     var receipt = await fileExecutions.DispatchAsync(request.FileFence!, request.ExecutionId!.Value,
                         async (owner, token) =>
                         {
@@ -916,12 +968,12 @@ internal static class ExecRuntimeHost
                             foreground = await ExecTool.ExecuteAsync(request.Command, root.WorkingDirectory,
                                 TimeSpan.FromSeconds(request.TimeoutSeconds!.Value), token, request.ExecutionId,
                                 useTrustedLauncher: true, processOwner: owner, policy: root.Policy,
-                                maximumOutputBytes: request.MaximumOutputBytes ?? ExecTool.MaxOutputBytes);
+                                maximumOutputBytes: request.MaximumOutputBytes ?? ExecTool.MaxOutputBytes, movable: movable);
                             return new ExecFileResult(foreground.Status, foreground.ExitCode, foreground.Error,
                                 foreground.StdoutByteCount, foreground.StderrByteCount);
                         }, app.Lifetime.ApplicationStopping,
                         new ForegroundExecutionScope(request.Root.AgentId, request.RunId!.Value), context.RequestAborted,
-                        request: ExecRequestNumber.Read(context));
+                        request: ExecRequestNumber.Read(context), movable: movable);
                     foreground ??= new(receipt.Status, "", "", receipt.ExitCode, receipt.Error);
                     return Results.Ok(foreground with
                     {
@@ -1033,6 +1085,15 @@ internal static class ExecRuntimeHost
         {
             if (request.ExecutionId is not { } id || id == Guid.Empty) return Results.BadRequest();
             try { return Results.Ok(await fileExecutions.CancelAndJoinAsync(request.Fence, id, context.RequestAborted, ExecRequestNumber.Read(context))); }
+            catch (ArgumentException exception) { return Results.BadRequest(new { error = exception.Message }); }
+            catch (InvalidOperationException exception) { return Results.Conflict(new { error = exception.Message }); }
+        });
+        app.MapPost("/v1/file-executions/move", async (ExecFileMoveRequest request, HttpContext context) =>
+        {
+            if (request.Fence is null || request.ExecutionId == Guid.Empty || request.AgentId == Guid.Empty || request.RunId == Guid.Empty
+                || request.ConversationId == Guid.Empty || !RuntimeSettingsDefaults.IsValidBackgroundExecTimeoutSeconds(request.TimeoutSeconds))
+                return Results.BadRequest(new { error = "Moving a command needs its execution, run and conversation IDs, a current fence and a background limit." });
+            try { return Results.Ok(await fileExecutions.MoveToBackgroundAsync(request, context.RequestAborted, ExecRequestNumber.Read(context))); }
             catch (ArgumentException exception) { return Results.BadRequest(new { error = exception.Message }); }
             catch (InvalidOperationException exception) { return Results.Conflict(new { error = exception.Message }); }
         });
@@ -1434,7 +1495,7 @@ internal static class ExecFileExecution
             return Result(
                 "timed_out",
                 null,
-                $"Background command exceeded the configured {ExecTool.FormatTimeout(timeout!.Value)} timeout.",
+                ExecTool.BackgroundTimeoutMessage(timeout!.Value),
                 stdout,
                 stderr, owner, stdoutTask.IsCompletedSuccessfully && stderrTask.IsCompletedSuccessfully);
         }

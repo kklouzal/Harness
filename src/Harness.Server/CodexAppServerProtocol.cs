@@ -280,6 +280,8 @@ internal static class CodexAppServerProtocol
         // Arguments is an omission placeholder when the received document exceeded
         // the foreground bound; the shared tool path returns the failed receipt.
         [JsonIgnore] internal int? OversizedArgumentBytes { get; init; }
+        // Which of the turn's model responses asked for it (HarnessToolInvocation.Step).
+        [JsonIgnore] internal int Step { get; init; }
     }
 
     internal sealed record DynamicToolCallResponse(

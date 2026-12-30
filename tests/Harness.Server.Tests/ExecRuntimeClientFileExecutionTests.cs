@@ -827,6 +827,52 @@ public sealed partial class ExecRuntimeClientFileExecutionTests
             fixture.Handler.Requests.Where(request => request.Method == HttpMethod.Post).Select(request => request.Number));
     }
 
+    private static ExecFileMoveRequest MoveOf(ExecFileFence fence) => new(fence, Execution, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 3_600);
+
+    [Theory]
+    [InlineData(ExecFileMoveResult.Moved, null)]
+    [InlineData(ExecFileMoveResult.NotRunning, null)]
+    [InlineData(ExecFileMoveResult.Refused, "No room.")]
+    public async Task AMoveIsNumberedLikeEveryOtherRequestAndReturnsTheRuntimesAnswer(string outcome, string? error)
+    {
+        var current = Fence with { Generation = 8 };
+        using var fixture = new RuntimeFixture(request => JsonResponse(request.Path switch
+        {
+            "/v1/file-executions/state" => State(),
+            "/v1/file-executions/reset" => Proof(current),
+            "/v1/file-executions/move" => JsonSerializer.Serialize(new ExecFileMoveResult(current, Execution, outcome, error), JsonSerializerOptions.Web),
+            _ => throw new Xunit.Sdk.XunitException("Unexpected runtime route")
+        }));
+        await fixture.Client.RecoverFileExecutionsAsync(default);
+        var move = MoveOf(current);
+        Assert.Equal(new(current, Execution, outcome, error), await fixture.Client.MoveToBackgroundAsync(move, default));
+        var sent = Assert.Single(fixture.Handler.Requests, request => request.Path == "/v1/file-executions/move");
+        Assert.Equal((HttpMethod.Post, "8/1"), (sent.Method, sent.Number));
+        Assert.Equal(move, JsonSerializer.Deserialize<ExecFileMoveRequest>(sent.Body!, JsonSerializerOptions.Web));
+    }
+
+    [Fact]
+    public async Task ARuntimeOfThePreviousReleaseHasNoMoveAndIsAskedOnce()
+    {
+        using var fixture = new RuntimeFixture(_ => new HttpResponseMessage(HttpStatusCode.NotFound));
+        Assert.Null(await fixture.Client.MoveToBackgroundAsync(MoveOf(Fence), default));
+        Assert.Single(fixture.Handler.Requests);
+    }
+
+    [Theory]
+    [InlineData("generation")]
+    [InlineData("execution")]
+    [InlineData("outcome")]
+    [InlineData("empty")]
+    public async Task AMoveAcceptsOnlyAnAnswerAboutItsOwnExecution(string wrong)
+    {
+        var reply = wrong == "empty" ? "{}" : JsonSerializer.Serialize(new ExecFileMoveResult(
+            wrong == "generation" ? Fence with { Generation = 8 } : Fence, wrong == "execution" ? Guid.NewGuid() : Execution,
+            wrong == "outcome" ? "done" : ExecFileMoveResult.Moved), JsonSerializerOptions.Web);
+        using var fixture = new RuntimeFixture(_ => JsonResponse(reply));
+        await Assert.ThrowsAsync<JsonException>(() => fixture.Client.MoveToBackgroundAsync(MoveOf(Fence), default));
+    }
+
     [Fact]
     public async Task TheRegistryFillIsReadWithoutTouchingTheGeneration()
     {

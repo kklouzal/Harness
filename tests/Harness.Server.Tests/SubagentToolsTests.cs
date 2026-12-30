@@ -16,8 +16,8 @@ public sealed class SubagentToolsTests
             "board posts need message): ask your parent (to: parent) instead of guessing, then wait. Siblings work on other parts for " +
             "the same parent; your status and team board (without message) name them: send one still working what you change or find that its " +
             "part relies on, at once, and nothing else. Post findings for everyone on the board. No user access or ask_user.";
-        const string end = "\nfile_edit returns the diff; reread only text you have not seen.\nEnd each activation with a self-contained " +
-            "report for your parent (at most 8000 characters): the result first; what you did and verified, with evidence and tests actually " +
+        const string end = "\nfile_edit returns the diff; reread only text you have not seen.\nEnd each activation with a complete, focused and " +
+            "self-contained report for your parent, which gets all of it: the result first; what you did and verified, with evidence and tests actually " +
             "run; changed files and branch; what is uncertain or not done; decisions it must make. Never claim unperformed work. You may be " +
             "continued later.";
         Assert.Equal(start + " Do not delegate further." + end, SubagentTools.SystemPrompt);
@@ -64,7 +64,8 @@ public sealed class SubagentToolsTests
         Assert.Equal(new[] { "subagent", "team" }, SubagentTools.ToolDefinitions.Select(tool => tool.Name));
         Assert.All(SubagentTools.ToolDefinitions, tool => Assert.True(SubagentTools.IsKnown(tool.Name)));
         Assert.False(SubagentTools.IsKnown("subagent_create"));
-        Assert.Contains("8000", SubagentTools.SystemPrompt);
+        // Reports are not cut, so the prompt names no size (2026-12-29).
+        Assert.DoesNotContain("8000", SubagentTools.SystemPrompt);
         Assert.Contains("Do not delegate", SubagentTools.SystemPrompt);
         Assert.Contains("ask your parent (to: parent)", SubagentTools.SystemPrompt);
         // A channel conversation is a root: its tool switches offer subagent, not team, which only members have.
@@ -486,21 +487,11 @@ public sealed class SubagentToolsTests
     [Theory]
     [InlineData(null, "No final summary was produced.")]
     [InlineData(" \r\n", "No final summary was produced.")]
-    [InlineData("  indented code\r\n\t ", "  indented code")]
-    [InlineData("done😀\n", "done😀")]
-    public void ForwardedReportHasTrimStableEndWithoutDestroyingIndentation(string? input, string expected)
+    [InlineData("  indented code\r\n\t ", "  indented code\r\n\t ")]
+    [InlineData("done😀\n", "done😀\n")]
+    public void ForwardedReportIsTheReplyUnchanged(string? input, string expected)
     {
         Assert.Equal(expected, SubagentStore.ReportSummary(input));
-    }
-
-    [Fact]
-    public void ForwardedReportRemainsBoundedAtSupplementaryUnicodeCut()
-    {
-        var value = new string('x', SubagentStore.MaximumSummaryCharacters - 101) + "😀" + new string('y', 300);
-        var result = SubagentStore.ReportSummary(value);
-        Assert.True(result.Length <= SubagentStore.MaximumSummaryCharacters);
-        Assert.EndsWith("[Report truncated; full output remains in the child conversation.]", result);
-        _ = new System.Text.UTF8Encoding(false, true).GetBytes(result);
     }
 
 }

@@ -262,8 +262,8 @@ public sealed partial class SubagentStoreTests
             await f.Store.ReconcileAsync(f.Token);
             var content = (string)(await f.Scalar("SELECT content FROM conversation_wakes WHERE kind='subagent' AND source_id=@child", ("child", failed.Id)))!;
             Assert.Contains("Provider connection failed", content);
-            Assert.Contains("Report truncated", content);
-            Assert.True(content.Length <= ConversationWakeStore.MaximumSubagentContentCharacters);
+            // Reports are not cut (2026-12-29): the failed child's whole text follows the error.
+            Assert.EndsWith("\n\n" + new string('x', 9_000), content, StringComparison.Ordinal);
         });
     }
 

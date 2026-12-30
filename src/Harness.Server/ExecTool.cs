@@ -358,8 +358,11 @@ internal static class ExecTool
         bool useTrustedLauncher = false,
         FileProcessOwner? processOwner = null,
         ExecSandboxPolicy? policy = null,
-        int maximumOutputBytes = MaxOutputBytes)
+        int maximumOutputBytes = MaxOutputBytes,
+        MovableExecution? movable = null)
     {
+        using var unmoved = movable is null ? new MovableExecution() : null;
+        var execution = movable ?? unmoved!;
         var outputDirectory = $"{OutputRoot}/{(executionId ?? Guid.NewGuid()):N}";
         using var stdout = new BoundedUtf8Capture(
             maximumOutputBytes, workingDirectory, outputDirectory, "stdout.log");
@@ -382,10 +385,10 @@ internal static class ExecTool
             process.StartInfo = ExecSandbox.BuildStartInfo(workingDirectory, command, useTrustedLauncher, proofPath, policy);
             environment = ApplyEnvironment(process.StartInfo, workingDirectory, policy);
             using var readerShutdown = new CancellationTokenSource();
-            using var timeoutSource = new CancellationTokenSource(timeout ?? Timeout);
+            execution.Begin(timeout ?? Timeout, stdout, stderr);
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(
                 cancellationToken,
-                timeoutSource.Token);
+                execution.DeadlineToken);
 
             cancellationToken.ThrowIfCancellationRequested();
             if (!(processOwner?.Start() ?? process.Start()))
@@ -411,15 +414,15 @@ internal static class ExecTool
                     // Its detached child may still hold the output pipes open;
                     // do not wait until the whole command timeout to contain it.
                     await FinishReadersBestEffortAsync(process, readerShutdown, stdoutTask, stderrTask);
-                    return Result("execution_failed", null,
+                    return await ResultAsync("execution_failed", null,
                         "Trusted supervisor exited without protected process-settlement proof. Owned children remain unconfirmed; controlled isolated-runtime recovery is required. No command was replayed.",
-                        stdout, stderr, environment, processOwner);
+                        execution, stdout, stderr, environment, processOwner);
                 }
                 if (await TerminateRemainingProcessGroupAsync(processGroupId, useTrustedLauncher))
                 {
                     await FinishReadersBestEffortAsync(
                         process, readerShutdown, stdoutTask, stderrTask);
-                    return Result(
+                    return await ResultAsync(
                         "execution_failed", null,
                         Bound(
                             $"Command left background process(es) running in process group {processGroupId}; " +
@@ -428,21 +431,20 @@ internal static class ExecTool
                             "or run servers and other long-lived work with background: true, keeping the " +
                             "process in the foreground of that command.",
                             MaxErrorLength),
-                        stdout, stderr, environment, processOwner);
+                        execution, stdout, stderr, environment, processOwner);
                 }
                 await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(linked.Token);
             }
-            catch (OperationCanceledException) when (timeoutSource.IsCancellationRequested
+            catch (OperationCanceledException) when (execution.TimedOut
                                                      && !cancellationToken.IsCancellationRequested)
             {
                 await TerminateExecutionAsync(process, processGroupId, useTrustedLauncher);
                 await FinishReadersBestEffortAsync(
                     process, readerShutdown, stdoutTask, stderrTask);
-                var appliedTimeout = timeout ?? Timeout;
-                return Result(
+                return await ResultAsync(
                     "timed_out", null,
-                    ForegroundTimeoutMessage(appliedTimeout),
-                    stdout, stderr, environment, processOwner);
+                    execution.Moved ? BackgroundTimeoutMessage(execution.Limit) : ForegroundTimeoutMessage(execution.Limit),
+                    execution, stdout, stderr, environment, processOwner);
             }
             catch (OperationCanceledException)
             {
@@ -459,11 +461,11 @@ internal static class ExecTool
                 throw;
             }
 
-            return Result(
+            return await ResultAsync(
                 process.ExitCode == 0 ? "succeeded" : "failed",
                 process.ExitCode,
                 null,
-                stdout, stderr, environment, processOwner);
+                execution, stdout, stderr, environment, processOwner);
         }
         catch (OperationCanceledException)
         {
@@ -655,18 +657,23 @@ internal static class ExecTool
         $"{RuntimeSettingsDefaults.MaximumForegroundExecTimeoutSeconds}), split the work, or run it with " +
         "background: true and follow it with exec_status.";
 
+    internal static string BackgroundTimeoutMessage(TimeSpan timeout) =>
+        $"Background command exceeded the configured {FormatTimeout(timeout)} timeout.";
+
     internal static string FormatTimeout(TimeSpan timeout) =>
         $"{Math.Ceiling(timeout.TotalSeconds):0} second" + (Math.Ceiling(timeout.TotalSeconds) == 1 ? "" : "s");
 
-    private static ExecResult Result(
+    private static async Task<ExecResult> ResultAsync(
         string status,
         int? exitCode,
         string? error,
+        MovableExecution execution,
         BoundedUtf8Capture stdout,
         BoundedUtf8Capture stderr,
         ExecEnvironment environment,
         FileProcessOwner? processOwner = null)
     {
+        await execution.EndAsync(); // A move still under way decides first where the output is.
         var stdoutResult = stdout.GetResult();
         var stderrResult = stderr.GetResult();
         return new ExecResult(
@@ -964,8 +971,100 @@ internal static class ExecTool
         private long _byteCount;
         private string? _spillError;
         private bool _previewSpillAttempted;
+        private readonly SemaphoreSlim _writing = new(1, 1);
+        private string _directory = outputDirectory;
+        // A background job's output (RelocateAsync): complete in its file whatever its size, and readable while it grows.
+        private bool _relocated;
+        private bool _finished;
 
-        private string RelativePath => $"{outputDirectory}/{fileName}";
+        private string RelativePath => $"{_directory}/{fileName}";
+
+        /// <summary>
+        /// Moves the complete output so far to a new file in <paramref name="directory"/>, where the rest will follow. The
+        /// writer waits until the returned step ran: with true the new file stays, with false everything is as before.
+        /// </summary>
+        internal async Task<Func<bool, Task>> RelocateAsync(string directory)
+        {
+            await _writing.WaitAsync(CancellationToken.None);
+            FileStream? created = null;
+            var previous = RelativePath;
+            var target = $"{directory}/{fileName}";
+            var spilled = _byteCount > maxBytes;
+            try
+            {
+                // The file must hold every byte, and these are gone.
+                if (_spillError is not null) throw new IOException(_spillError);
+                using var parent = WorkspaceFileSystem.OpenParent(workspace, target, createParents: true);
+                if (spilled) Rename(previous, parent);
+                else
+                {
+                    created = parent.CreateNewFile(parent.FileName, bufferSize: 8_192);
+                    try
+                    {
+                        await created.WriteAsync(_bytes.GetBuffer().AsMemory(0, (int)_bytes.Length), CancellationToken.None);
+                        await created.FlushAsync(CancellationToken.None);
+                    }
+                    catch
+                    {
+                        await created.DisposeAsync();
+                        parent.TryDeleteFile(parent.FileName);
+                        throw;
+                    }
+                }
+            }
+            catch
+            {
+                _writing.Release();
+                throw;
+            }
+            return async keep =>
+            {
+                try
+                {
+                    if (keep) await KeepAsync();
+                    else await UndoAsync();
+                }
+                finally { _writing.Release(); }
+            };
+
+            async Task KeepAsync()
+            {
+                _directory = directory;
+                _relocated = true;
+                if (created is not null && _finished) await created.DisposeAsync();
+                else if (created is not null) _spill = created;
+                if (_spill is null) return;
+                try { await _spill.FlushAsync(CancellationToken.None); }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    // The command goes on, and its result says that the file is not complete.
+                    RecordSpillFailure("Full output preservation failed", exception, await CloseSpillAsync());
+                }
+            }
+
+            async Task UndoAsync()
+            {
+                if (created is not null) await created.DisposeAsync();
+                try
+                {
+                    using var parent = WorkspaceFileSystem.OpenParent(workspace, spilled ? previous : target, createParents: false);
+                    if (spilled) Rename(target, parent);
+                    else parent.TryDeleteFile(parent.FileName);
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    // Complete all the same, only in the other place.
+                    if (spilled) _directory = directory;
+                }
+            }
+
+            void Rename(string from, WorkspaceFileSystem.DirectoryHandle to)
+            {
+                using var source = WorkspaceFileSystem.OpenParent(workspace, from, createParents: false);
+                if (!source.TryMoveTo(to, "Could not move the command's output file"))
+                    throw new IOException("The command's output file is gone.");
+            }
+        }
 
         internal async Task CopyFromAsync(
             Stream source,
@@ -983,57 +1082,9 @@ internal static class ExecTool
                         return;
                     }
 
-                    _byteCount += read;
-                    _lineBreaks += buffer.AsSpan(0, read).Count((byte)'\n');
-                    var remaining = maxBytes - (int)_bytes.Length;
-                    if (remaining > 0)
-                    {
-                        _bytes.Write(buffer, 0, Math.Min(remaining, read));
-                    }
-
-                    if (_byteCount > maxBytes)
-                    {
-                        var headPart = Math.Clamp(remaining, 0, read);
-                        AppendTail(buffer.AsSpan(headPart, read - headPart));
-                    }
-
-                    if (_byteCount > maxBytes && _spill is null && _spillError is null)
-                    {
-                        try
-                        {
-                            using var parent = WorkspaceFileSystem.OpenParent(
-                                workspace, RelativePath, createParents: true);
-                            _spill = CreateSpill(parent);
-                            _bytes.Position = 0;
-                            await _bytes.CopyToAsync(_spill, CancellationToken.None);
-                            if (read > remaining)
-                            {
-                                await _spill.WriteAsync(
-                                    buffer.AsMemory(
-                                        Math.Max(remaining, 0),
-                                        read - Math.Max(remaining, 0)),
-                                    CancellationToken.None);
-                            }
-                        }
-                        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-                        {
-                            RecordSpillFailure("Full output could not be preserved", exception,
-                                await CloseSpillAsync());
-                        }
-                    }
-                    else if (_spill is not null)
-                    {
-                        try
-                        {
-                            await _spill.WriteAsync(
-                                buffer.AsMemory(0, read), CancellationToken.None);
-                        }
-                        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-                        {
-                            RecordSpillFailure("Full output preservation failed", exception,
-                                await CloseSpillAsync());
-                        }
-                    }
+                    await _writing.WaitAsync(CancellationToken.None);
+                    try { await CaptureAsync(buffer, read); }
+                    finally { _writing.Release(); }
                 }
             }
             catch (Exception exception)
@@ -1043,27 +1094,91 @@ internal static class ExecTool
             }
             finally
             {
-                if (_spill is not null)
+                await _writing.WaitAsync(CancellationToken.None);
+                try { await FinishAsync(copyFailure); }
+                finally { _writing.Release(); }
+            }
+        }
+
+        private async Task CaptureAsync(byte[] buffer, int read)
+        {
+            _byteCount += read;
+            _lineBreaks += buffer.AsSpan(0, read).Count((byte)'\n');
+            var remaining = maxBytes - (int)_bytes.Length;
+            if (remaining > 0)
+            {
+                _bytes.Write(buffer, 0, Math.Min(remaining, read));
+            }
+
+            if (_byteCount > maxBytes)
+            {
+                var headPart = Math.Clamp(remaining, 0, read);
+                AppendTail(buffer.AsSpan(headPart, read - headPart));
+            }
+
+            if (_byteCount > maxBytes && _spill is null && _spillError is null && !_relocated)
+            {
+                try
                 {
-                    Exception? flushFailure = null;
-                    try
+                    using var parent = WorkspaceFileSystem.OpenParent(
+                        workspace, RelativePath, createParents: true);
+                    _spill = CreateSpill(parent);
+                    _bytes.Position = 0;
+                    await _bytes.CopyToAsync(_spill, CancellationToken.None);
+                    if (read > remaining)
                     {
-                        await _spill.FlushAsync(CancellationToken.None);
+                        await _spill.WriteAsync(
+                            buffer.AsMemory(
+                                Math.Max(remaining, 0),
+                                read - Math.Max(remaining, 0)),
+                            CancellationToken.None);
                     }
-                    catch (Exception exception)
-                    {
-                        flushFailure = exception;
-                    }
-                    var closeFailure = await CloseSpillAsync();
-                    if (copyFailure is not null && (flushFailure is not null || closeFailure is not null))
-                    {
-                        var failures = new List<Exception> { copyFailure };
-                        if (flushFailure is not null) failures.Add(flushFailure);
-                        if (closeFailure is not null) failures.Add(closeFailure);
-                        throw new AggregateException("Output capture and spill finalization failed.", failures);
-                    }
-                    RecordSpillFailure("Full output finalization failed", flushFailure, closeFailure);
                 }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    RecordSpillFailure("Full output could not be preserved", exception,
+                        await CloseSpillAsync());
+                }
+            }
+            else if (_spill is not null)
+            {
+                try
+                {
+                    await _spill.WriteAsync(
+                        buffer.AsMemory(0, read), CancellationToken.None);
+                    if (_relocated) await _spill.FlushAsync(CancellationToken.None);
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    RecordSpillFailure("Full output preservation failed", exception,
+                        await CloseSpillAsync());
+                }
+            }
+        }
+
+        private async Task FinishAsync(Exception? copyFailure)
+        {
+            _finished = true;
+            if (_spill is not null)
+            {
+                Exception? flushFailure = null;
+                try
+                {
+                    await _spill.FlushAsync(CancellationToken.None);
+                }
+                catch (Exception exception)
+                {
+                    flushFailure = exception;
+                }
+                var closeFailure = await CloseSpillAsync();
+                if (copyFailure is not null && (flushFailure is not null || closeFailure is not null))
+                {
+                    var failures = new List<Exception> { copyFailure };
+                    if (flushFailure is not null) failures.Add(flushFailure);
+                    if (closeFailure is not null) failures.Add(closeFailure);
+                    throw new AggregateException("Output capture and spill finalization failed.", failures);
+                }
+                RecordSpillFailure("Full output finalization failed", flushFailure, closeFailure);
             }
         }
 
@@ -1074,12 +1189,12 @@ internal static class ExecTool
             {
                 var preview = DecodeUtf8Prefix(bytes, maxBytes, sourceComplete: true, out var consumed);
                 if (consumed == bytes.Length)
-                    return new StreamResult(preview, _byteCount, false, false, null, null);
+                    return new StreamResult(preview, _byteCount, false, false, null, _relocated ? _spillError : null);
 
                 // Invalid UTF-8 and NUL are displayed as U+FFFD. Their replacement
                 // encoding can exceed the inline TEXT budget before the raw-byte
                 // threshold is reached. Preserve those exact captured bytes too.
-                if (!_previewSpillAttempted)
+                if (!_previewSpillAttempted && !_relocated)
                 {
                     _previewSpillAttempted = true;
                     Exception? writeFailure = null;
@@ -1121,6 +1236,7 @@ internal static class ExecTool
             _spill?.Dispose();
             _spill = null;
             _bytes.Dispose();
+            _writing.Dispose();
         }
 
         private FileStream CreateSpill(WorkspaceFileSystem.DirectoryHandle parent) =>

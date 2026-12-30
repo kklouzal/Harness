@@ -183,7 +183,8 @@ sudo env HARNESS_TEST_EXEC_IMAGE=harness-exec-runtime:local-audit \
 ```
 
 It checks native owner-descriptor isolation, foreground timeout/disconnect/scope
-joins, detached background isolation, duplicate and delayed-request fencing,
+joins, detached background isolation, [moving a running command to the background](execution.md#moving-a-running-command-to-the-background),
+duplicate and delayed-request fencing,
 worktree build/plan policies (commands, background logs, a terminal, and user
 project terminals with window retention), the
 sandboxed git runner (project setup, worktree commit, plan-mode read-only history,

@@ -153,7 +153,7 @@ public sealed class ConversationReadModelsTests
         var id = Guid.NewGuid();
         WithRow([id, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 2, 5, "call-id", null,
             AskUserTool.Name, "{\"prompt\":\"Choose?\",\"choices\":[{\"label\":\"A\"},{\"label\":\"B\"}]}",
-            null, status, "stdout", "stderr", null, null, Created, null, null, false], reader =>
+            null, status, "stdout", "stderr", null, null, Created, null, null, false, null], reader =>
         {
             var result = global::ToolExecutionResponse.Read(reader);
             Assert.Equal(id, result.Id);
@@ -164,6 +164,19 @@ public sealed class ConversationReadModelsTests
             Fields(result, "id", "ownerUserId", "agentId", "conversationId", "runId", "sequence", "runSequence",
                 "providerCallId", "providerTurnId", "providerToolName", "command", "status", "stdout", "stderr", "error",
                 "exitCode", "requestedAt", "startedAt", "completedAt", "question");
+        });
+    }
+
+    [Fact]
+    public void ToolDecoderShowsHowACommandStandsThatMovedToTheBackground()
+    {
+        WithRow([Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 2, 5, "call-id", null,
+            ExecTool.Name, "{}", "make", "succeeded", "receipt", "", null, 0, Created, Created, Created, false,
+            """{"Status": "failed", "ExitCode": 2, "CompletedAt": "2026-12-29T23:00:01.5+00:00"}"""], reader =>
+        {
+            var result = global::ToolExecutionResponse.Read(reader);
+            Assert.Equal(("succeeded", "receipt"), (result.Status, result.Stdout));
+            Assert.Equal(new MovedCommandResponse("failed", 2, new DateTime(2026, 12, 29, 23, 0, 1, 500, DateTimeKind.Utc)), result.Background);
         });
     }
 

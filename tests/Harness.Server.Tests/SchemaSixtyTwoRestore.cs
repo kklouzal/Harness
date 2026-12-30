@@ -13,6 +13,8 @@ public static class SchemaSixtyTwoRestore
         + McpSelectionRevisionSchemaRollback.Steps
         + HeartbeatSchemaRollback.Steps
         + SubagentLimitsSchemaRollback.Steps
+        + MovedCommandSchemaRollback.Steps
+        + LongReportSchemaRollback.Steps
         + """
 
             UPDATE harness_schema_version SET version=62;

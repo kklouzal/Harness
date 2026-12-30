@@ -1064,7 +1064,7 @@ internal static class WorkspaceFileSystem
         // (ManagedAttachmentRetirements.CleanupCoreAsync; an intent is released for another attempt only when its move
         // provably did not happen, ManagedAttachmentRetirements.Capture). A hard link would not do: the original may be any entry,
         // a directory included, and unlinking its agent-writable name after a link could remove a replacement.
-        internal bool TryMoveTo(DirectoryHandle destination)
+        internal bool TryMoveTo(DirectoryHandle destination, string failure = "Could not capture managed attachment for retirement")
         {
             var error = Rename(_handle, FileName, destination._handle, destination.FileName, RenameNoReplace);
             if (error == ErrorInvalidArgument)
@@ -1072,7 +1072,7 @@ internal static class WorkspaceFileSystem
                     : Rename(_handle, FileName, destination._handle, destination.FileName, 0);
             if (error == 0) return true;
             if (error == ErrorNotFound) return false;
-            throw NativeIOException("Could not capture managed attachment for retirement", error);
+            throw NativeIOException(failure, error);
         }
 
         internal bool TryDeleteFile(string name)

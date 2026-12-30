@@ -107,5 +107,5 @@ export function createExecJobActions(environment: ExecJobActionEnvironment) {
     }
   }
 
-  return { cancelExecJob: (job: ExecJob) => run(job.id, 'cancel'), settleExecJob: (job: ExecJob) => run(job.id, 'settle') }
+  return { cancelExecJob: (job: Pick<ExecJob, 'id'>) => run(job.id, 'cancel'), settleExecJob: (job: ExecJob) => run(job.id, 'settle') }
 }

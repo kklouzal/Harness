@@ -1847,6 +1847,11 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .tool-progress progress { width: 100%; height: 0.375rem; accent-color: var(--color-tool-code); }
 .tool-progress small { color: var(--color-tool-text); font-size: var(--text-xs); overflow-wrap: anywhere; }
 .tool-progress-count { font-variant-numeric: tabular-nums; }
+.background-command { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); padding: var(--space-2) var(--space-3); border-top: 1px solid var(--color-tool-border); color: var(--color-tool-text); font-size: var(--text-xs); }
+.background-command code { flex: 1 1 8rem; min-width: 0; overflow: hidden; color: var(--color-tool-code); text-overflow: ellipsis; white-space: nowrap; }
+.background-command button { flex: none; min-height: var(--control-height-sm); padding-inline: var(--space-3); font-size: var(--text-xs); }
+.background-command p { flex-basis: 100%; margin: 0; overflow-wrap: anywhere; color: var(--color-error-text); }
+.background-command:focus-visible { outline: var(--focus-ring); outline-offset: -2px; }
 .tool-bubble pre { max-height: 14rem; margin: var(--space-2) 0 0; padding: var(--space-2) var(--space-3); overflow: auto; border: 1px solid rgba(var(--rgb-overlay), 0.04); border-radius: var(--radius-xs); white-space: pre-wrap; overflow-wrap: anywhere; color: var(--color-tool-output); background: var(--color-tool-output-bg); font-size: var(--text-2xs); line-height: 1.6; }
 .tool-bubble pre > strong { color: var(--color-muted); font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; }
 /* file_edit/file_create result diffs: the +/- marker stays in the text, so colour is not the only signal. */

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { AGENT_SYSTEM_PROMPT_MAX_BYTES, agentDraftIsDirty, agentNameTaken, agentPromptPreview, agentSystemPromptBytes, parseAgentStepLimit } from './agentView.ts'
+import { AGENT_SYSTEM_PROMPT_MAX_BYTES, agentDraftIsDirty, agentNameTaken, agentPromptPreview, agentSystemPromptBytes, parseAgentBackgroundAfter, parseAgentStepLimit } from './agentView.ts'
 
 test('agent prompt previews make empty and multiline prompts quick to scan', () => {
   assert.equal(agentPromptPreview('   \n  '), 'No system prompt')
@@ -14,12 +14,13 @@ test('agent prompt previews stay bounded without splitting the ellipsis budget',
 })
 
 test('agent draft dirtiness compares every persisted editable field exactly', () => {
-  const saved = { name: 'Researcher', systemPrompt: 'Verify every claim.', stepLimit: null, gender: 'female' as 'female' | 'male' | null }
+  const saved = { name: 'Researcher', systemPrompt: 'Verify every claim.', stepLimit: null, backgroundAfterSeconds: null, gender: 'female' as 'female' | 'male' | null }
   assert.equal(agentDraftIsDirty(saved, { ...saved }), false)
   assert.equal(agentDraftIsDirty(saved, { ...saved, name: 'Research lead' }), true)
   assert.equal(agentDraftIsDirty(saved, { ...saved, systemPrompt: 'Verify every claim.\n' }), true)
   assert.equal(agentDraftIsDirty(saved, { ...saved, stepLimit: 40 }), true)
   assert.equal(agentDraftIsDirty({ ...saved, stepLimit: 40 }, { ...saved, stepLimit: 40 }), false)
+  assert.equal(agentDraftIsDirty(saved, { ...saved, backgroundAfterSeconds: 60 }), true)
   assert.equal(agentDraftIsDirty(saved, { ...saved, gender: 'male' }), true)
   assert.equal(agentDraftIsDirty(saved, { ...saved, gender: null }), true)
 })
@@ -32,6 +33,14 @@ test('agent step limits are blank for unlimited or a whole number from 1 to 1000
   assert.deepEqual(parseAgentStepLimit('10000'), { value: 10000 })
   for (const invalid of ['0', '10001', '2.5', '-3', '1e3', 'ten', '0x10'])
     assert.ok('error' in parseAgentStepLimit(invalid), invalid)
+})
+
+test('the time before commands move to the background is blank for never or 5 to 86400 whole seconds', () => {
+  assert.deepEqual(parseAgentBackgroundAfter(' '), { value: null })
+  assert.deepEqual(parseAgentBackgroundAfter('5'), { value: 5 })
+  assert.deepEqual(parseAgentBackgroundAfter(' 86400 '), { value: 86400 })
+  for (const invalid of ['0', '4', '86401', '7.5', '-60', '1e3', 'soon'])
+    assert.ok('error' in parseAgentBackgroundAfter(invalid), invalid)
 })
 
 

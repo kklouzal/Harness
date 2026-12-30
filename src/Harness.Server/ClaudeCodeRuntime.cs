@@ -245,7 +245,7 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
         private bool _startAttempted;
         private bool _started;
         private readonly Dictionary<string, JsonElement> _responses = new(StringComparer.Ordinal);
-        private readonly Dictionary<string, HarnessToolCall> _pendingCalls = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, (HarnessToolCall Call, string? Step)> _pendingCalls = new(StringComparer.Ordinal);
         private readonly HashSet<string> _seenCalls = new(StringComparer.Ordinal);
         private readonly HashSet<string> _seenOutput = new(StringComparer.Ordinal);
         private readonly HashSet<string> _seenMcpRequests = new(StringComparer.Ordinal);
@@ -609,6 +609,9 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
                 throw ClaudeCodeProtocol.Failure("an unexpected model switch");
             var outputId = ClaudeCodeProtocol.String(frame, "uuid", 100);
             if (!_seenOutput.Add(outputId)) throw ClaudeCodeProtocol.Failure("duplicate assistant output");
+            // Claude reports each block of a response in a frame of its own; the message ID is the response's.
+            var step = message.TryGetProperty("id", out var messageId) && ConfigurationJson.TryReadString(messageId, out var response)
+                && response.Length is > 0 and <= HarnessProviderLimits.MaxToolCallIdLength && TextBounds.IsPersistable(response) ? response : null;
             var blocks = message.GetProperty("content");
             if (blocks.ValueKind != JsonValueKind.Array) throw ClaudeCodeProtocol.Failure("invalid assistant blocks");
             foreach (var block in blocks.EnumerateArray())
@@ -652,9 +655,9 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
                     if (!_seenCalls.Add(id)) throw ClaudeCodeProtocol.Failure("duplicate native tool ID");
                     var args = block.GetProperty("input").GetRawText();
                     var bytes = Encoding.UTF8.GetByteCount(args);
-                    _pendingCalls.Add(id, bytes > HarnessProviderLimits.MaxToolArgumentsBytes
+                    _pendingCalls.Add(id, (bytes > HarnessProviderLimits.MaxToolArgumentsBytes
                         ? new(id, name, HarnessToolCall.OversizedArgumentsPlaceholder(bytes)) { OversizedArgumentBytes = bytes }
-                        : new(id, name, args));
+                        : new(id, name, args), step));
                     if (request.ToolCallStartedCallback is { } started) await started(new(id, name));
                 }
                 else if (kind != "redacted_thinking") throw ClaudeCodeProtocol.Failure("unsupported native assistant content");
@@ -699,8 +702,9 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
                 var parameters = message.GetProperty("params");
                 var name = ClaudeCodeProtocol.String(parameters, "name", HarnessProviderLimits.MaxToolNameLength);
                 var nativeId = ClaudeCodeProtocol.String(parameters.GetProperty("_meta"), "claudecode/toolUseId", HarnessProviderLimits.MaxToolCallIdLength);
-                if (!_pendingCalls.Remove(nativeId, out var call) || name != call.Name)
+                if (!_pendingCalls.Remove(nativeId, out var pending) || name != pending.Call.Name)
                     throw ClaudeCodeProtocol.Failure("a mismatched native tool callback");
+                var call = pending.Call;
                 var args = parameters.GetProperty("arguments");
                 if (call.OversizedArgumentBytes is null)
                 {
@@ -712,7 +716,7 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
                 _deadline.Pause();
                 try
                 {
-                    output = await run.OrderedToolCallback!(new(call, _ordered.ToArray()), toolToken);
+                    output = await run.OrderedToolCallback!(new(call, _ordered.ToArray(), pending.Step), toolToken);
                     _ordered.Clear();
                 }
                 finally

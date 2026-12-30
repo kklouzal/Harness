@@ -52,7 +52,7 @@ try {
   const owner = 'fixture-user', agentId = '11111111-1111-4111-8111-111111111111'
   const conversationId = '22222222-2222-4222-8222-222222222222', otherId = '33333333-3333-4333-8333-333333333333'
   const stamp = '2026-10-06T00:00:00Z'
-  let fixtureRuns = [], fixtureSessions = [], fixtureCompactions = [], fixtureExecJobs = []
+  let fixtureRuns = [], fixtureSessions = [], fixtureCompactions = [], fixtureExecJobs = [], fixtureTools = []
   let compactionAttemptsOverride = null
   const compactionResponses = []
   const execJobResponses = []
@@ -77,7 +77,7 @@ try {
   const coverage = complete => ({ messagesComplete: complete, reasoningComplete: true, runsComplete: true,
     toolsComplete: true, compactionsComplete: true, historyComplete: complete })
   const snapshot = complete => ({ conversationId, agentId, messages: complete ? messages : messages.slice(-2), runs: fixtureRuns,
-    reasoningMessages: [], toolExecutions: [], execJobs: fixtureExecJobs, interactiveSessions: fixtureSessions, compactions: complete ? fixtureCompactions : fixtureCompactions.slice(-1), taskLedger: null,
+    reasoningMessages: [], toolExecutions: fixtureTools, execJobs: fixtureExecJobs, interactiveSessions: fixtureSessions, compactions: complete ? fixtureCompactions : fixtureCompactions.slice(-1), taskLedger: null,
     coverage: { ...coverage(complete), compactionsComplete: complete || fixtureCompactions.length <= 1 } })
   const emit = async (type, value) => {
     if (type === 'conversation-state') assert.equal(isConversationState(value, conversationId), true)
@@ -139,6 +139,7 @@ try {
       compactionResponses.push({ query: url.search, ids: rows.map(row => row.id), archives: rows.map(row => row.archiveContent) })
       return route.fulfill({ json: rows })
     }
+    if (pathname === `/api/conversations/${conversationId}/tool-executions`) return route.fulfill({ json: fixtureTools })
     if (pathname === `/api/conversations/${conversationId}/exec-jobs`) {
       execJobResponses.push(fixtureExecJobs.map(job => ({ id: job.id, status: job.status, settlement: job.scheduling?.settlement })))
       return route.fulfill({ json: fixtureExecJobs })
@@ -797,6 +798,60 @@ try {
   assert.deepEqual(jobWrites.map(route => new URL(route.request().url()).pathname.slice(actionRoot.length)),
     ['cancel-fixture/cancel', 'cancel-fixture/cancel', 'lease-fixture/settle'])
   checks.push('Returning to a conversation fences late cancellations, keeps failures with their jobs and retires settlement progress')
+  // A command the agent waits for moves to the background on the user's click; its own row then follows its job.
+  const buildRun = { id: 'build-run', ownerUserId: owner, conversationId, status: 'running', createdAt: '2026-10-06T00:05:00Z',
+    startedAt: '2026-10-06T00:05:00Z', completedAt: null, error: null, promptTokens: null, completionTokens: null,
+    totalTokens: null, cachedPromptTokens: null, cacheWritePromptTokens: null, providerMetrics: null,
+    providerId: 'provider-a', providerName: 'Fixture provider', providerModel: 'fixture-model', providerReasoningEffort: null }
+  const buildCall = (id, sequence, command) => ({ id, ownerUserId: owner, agentId, conversationId, runId: buildRun.id, sequence, runSequence: sequence,
+    providerCallId: 'call-' + sequence, providerTurnId: 'build-turn', providerToolName: 'exec', command, status: 'running', stdout: '', stderr: '',
+    error: null, exitCode: null, requestedAt: buildRun.startedAt, startedAt: buildRun.startedAt, completedAt: null, question: null })
+  const building = buildCall('build-call', 1, 'make all'), onDevice = buildCall('device-call', 2, 'device command')
+  const moves = [], offers = []
+  await page.route(url => url.pathname.startsWith(`/api/conversations/${conversationId}/tool-executions/`), async route => {
+    const id = new URL(route.request().url()).pathname.split('/').at(-2)
+    if (route.request().method() === 'POST') { moves.push(route); return }
+    offers.push(id)
+    return route.fulfill({ json: { available: id === building.id } })
+  })
+  messages = [...messages, { id: 'build-message', conversationId, runId: buildRun.id, runSequence: 0, role: 'user', content: 'Build it', createdAt: buildRun.createdAt }]
+  fixtureRuns = [...fixtureRuns, buildRun]
+  fixtureTools = [building, onDevice]
+  await emit('conversation-state', snapshot(true))
+  const line = page.getByRole('group', { name: 'Command make all' })
+  const moveButton = line.getByRole('button', { name: 'Run in background', exact: true })
+  assert.equal(await moveButton.count(), 0, 'The button is offered before the command has run for a while')
+  await moveButton.waitFor()
+  await eventually(() => offers.includes(onDevice.id))
+  assert.equal(await page.getByRole('button', { name: 'Run in background', exact: true }).count(), 1, 'A command that cannot move was offered the button')
+  await moveButton.click()
+  await eventually(() => moves.length === 1)
+  assert.equal(await line.getByRole('button', { name: 'Moving…' }).isDisabled(), true)
+  await moves[0].fulfill({ status: 409, json: { error: 'This command stays in the foreground: fixture reason.' } })
+  await line.getByRole('alert').filter({ hasText: 'fixture reason' }).waitFor()
+  await moveButton.click()
+  await eventually(() => moves.length === 2)
+  await moves[1].fulfill({ json: { jobId: building.id } })
+  const movedCall = { ...building, status: 'succeeded', stdout: '{"status":"running","background":true}', exitCode: 0, completedAt: '2026-10-06T00:05:09Z',
+    background: { status: 'running', exitCode: null, completedAt: null } }
+  const movedJob = { ...runningJob, id: building.id, command: building.command, createdAt: building.startedAt, startedAt: building.startedAt }
+  fixtureTools = [movedCall, onDevice]; fixtureExecJobs = [...fixtureExecJobs, movedJob]
+  await emit('conversation-state', snapshot(true))
+  await line.getByText('Running in the background', { exact: true }).waitFor()
+  assert.equal(await moveButton.count(), 0)
+  if (process.env.HARNESS_TEST_SCREENSHOT_DIR) await page.screenshot({ path: process.env.HARNESS_TEST_SCREENSHOT_DIR + '/moved-command.png' })
+  await line.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await eventually(() => jobWrites.length === 4)
+  assert.equal(new URL(jobWrites[3].request().url()).pathname, actionRoot + building.id + '/cancel')
+  await jobWrites[3].fulfill({ json: { jobId: building.id, status: 'cancelled' } })
+  // Its end reaches the row through the job, although the call itself ended long ago.
+  fixtureTools = [{ ...movedCall, background: { status: 'failed', exitCode: 2, completedAt: '2026-10-06T00:07:00Z' } }, onDevice]
+  fixtureExecJobs = fixtureExecJobs.map(job => job.id === building.id ? { ...terminalJob, id: building.id, command: building.command,
+    status: 'failed', exitCode: 2, startedAt: building.startedAt, completedAt: '2026-10-06T00:07:00Z' } : job)
+  await emit('conversation-state', snapshot(true))
+  await line.waitFor({ state: 'detached' })
+  assert.match(await page.locator('#messages, .messages, main').first().textContent(), /failed in the background/)
+  checks.push('A running command offers the background once it has run a while, says why it could not move, and its row follows its job')
   assert.deepEqual(errors, [])
   console.log(JSON.stringify({ checks, reads, browser: browser.version(), productionBuild: true }, null, 2))
 } catch (error) { failures.push(error) } finally {

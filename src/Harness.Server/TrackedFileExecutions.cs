@@ -41,6 +41,16 @@ internal sealed record ForegroundExecutionScope(Guid AgentId, Guid RunId)
 internal sealed record ExecFileControlRequest(ExecFileFence Fence, Guid? ExecutionId = null);
 internal sealed record ExecFileControlResult(ExecFileFence Fence, bool SettlementConfirmed, Guid? ExecutionId = null, string? Error = null,
     bool PendingLiveOwner = false);
+/// <summary>Turns a running foreground command into a background job. The IDs give its log directory; the limit counts from the command's start.</summary>
+internal sealed record ExecFileMoveRequest(ExecFileFence Fence, Guid ExecutionId, Guid AgentId, Guid RunId, Guid ConversationId, int TimeoutSeconds);
+internal sealed record ExecFileMoveResult(ExecFileFence Fence, Guid ExecutionId, string Outcome, string? Error = null)
+{
+    internal const string Moved = "moved";
+    /// <summary>It ended, timed out or was being stopped first; the original request brings its result.</summary>
+    internal const string NotRunning = "not_running";
+    /// <summary>The command goes on in the foreground.</summary>
+    internal const string Refused = "refused";
+}
 internal sealed class ForegroundScopePendingException() : InvalidOperationException(
     "Foreground work is still owned and pending; no settlement is being claimed.");
 
@@ -176,7 +186,8 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
         Func<FileProcessOwner, CancellationToken, Task<ExecFileResult>> execute,
         CancellationToken runtimeLifetime, ForegroundExecutionScope? scope = null,
         CancellationToken caller = default, Task? externalSettlement = null,
-        Func<bool>? externalPendingLive = null, Func<Task>? externalRetry = null, ExecRequestNumber? request = null)
+        Func<bool>? externalPendingLive = null, Func<Task>? externalRetry = null, ExecRequestNumber? request = null,
+        MovableExecution? movable = null)
     {
         Entry entry;
         lock (_gate)
@@ -198,7 +209,7 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
                 throw new InvalidOperationException(ForegroundExecutionScope.BusyCommandError);
             if (!HasRoomLocked() || scope is null && _occupied - _foregroundOccupied >= _activeCapacity)
                 throw new InvalidOperationException(ForegroundExecutionScope.ExhaustedCommandError);
-            entry = new(executionId, fence.Generation, number, runtimeLifetime, scope, caller);
+            entry = new(executionId, fence.Generation, number, runtimeLifetime, scope, caller) { Movable = movable };
             if (externalSettlement is not null)
                 entry.Process.BindExternalSettlement(externalSettlement, externalPendingLive, externalRetry);
             else if (externalPendingLive is not null || externalRetry is not null)
@@ -229,6 +240,7 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
         {
             result = new("execution_failed", null, TextBounds.BoundDiagnostic(exception.Message, 1000), 0, 0);
         }
+        if (entry.Movable is { } movable) await movable.EndAsync();
         var settled = entry.Process.ConfirmSettlement();
         lock (_gate)
         {
@@ -253,6 +265,44 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
             Fence = new(instanceId, entry.Generation),
             ExecutionId = entry.Id
         });
+    }
+
+    /// <summary>
+    /// Takes a running command out of its run's scope, so closing the run no longer ends it, and gives it a background job's
+    /// limit and log files. The caller of its dispatch keeps owning the request. Doing it again changes nothing.
+    /// </summary>
+    internal async Task<ExecFileMoveResult> MoveToBackgroundAsync(ExecFileMoveRequest move, CancellationToken token, ExecRequestNumber? request = null)
+    {
+        Entry? entry;
+        lock (_gate)
+        {
+            Validate(move.Fence);
+            _ = ObserveRequestLocked(request);
+            _entries.TryGetValue(move.ExecutionId, out entry);
+        }
+        if (entry?.Movable is not { } movable || entry.Scope is { } scope && scope != new ForegroundExecutionScope(move.AgentId, move.RunId))
+            return new(move.Fence, move.ExecutionId, ExecFileMoveResult.NotRunning);
+        var (outcome, error) = await movable.MoveAsync(ExecJobStore.JobOutputDirectory(move.ConversationId, move.ExecutionId),
+            () => CommitMove(entry, movable, TimeSpan.FromSeconds(move.TimeoutSeconds)), token);
+        return new(move.Fence, move.ExecutionId, outcome, error);
+    }
+
+    // The one point where the command changes hands: a close of its run comes either before it and wins, or after it and no
+    // longer finds the command in its scope.
+    private (string Outcome, string? Error) CommitMove(Entry entry, MovableExecution movable, TimeSpan limit)
+    {
+        lock (_gate)
+        {
+            if (_disposed || _resetting || entry.Settled || entry.Scope is not { } scope || _closedForegroundScopes.ContainsKey(scope)
+                || entry.Cancellation.Token.IsCancellationRequested)
+                return (ExecFileMoveResult.NotRunning, null);
+            if (_occupied - _foregroundOccupied >= _activeCapacity)
+                return (ExecFileMoveResult.Refused, "The execution environment is already running as many background commands as it can.");
+            if (!movable.TrySetLimit(limit)) return (ExecFileMoveResult.NotRunning, null);
+            entry.Scope = null;
+            _foregroundOccupied--;
+            return (ExecFileMoveResult.Moved, null);
+        }
     }
 
     internal async Task<ExecFileControlResult> CancelAndJoinAsync(ExecFileFence fence, Guid executionId, CancellationToken token,
@@ -473,7 +523,9 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
         internal readonly long Generation = generation;
         internal readonly long Request = request;
         internal readonly OwnedCancellationSignal Cancellation = new(lifetime, caller);
-        internal readonly ForegroundExecutionScope? Scope = scope;
+        // Under the registry's gate. A command moved to the background leaves its scope.
+        internal ForegroundExecutionScope? Scope = scope;
+        internal MovableExecution? Movable { get; init; }
         internal readonly TaskCompletionSource<ExecFileResult> Completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly FileProcessOwner Process = new();
         internal volatile bool Settled;

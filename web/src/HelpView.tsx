@@ -195,6 +195,9 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
               <li><strong>Expand Reasoning</strong> shows the model’s thinking.</li>
               <li><strong>Show Injections</strong> shows remembered facts, status and instructions Harness added to the prompt.</li>
             </ul>
+            <h4>Let a long command run in the background</h4>
+            <p>While the agent waits for a command such as a build, choose <strong>Run in background</strong> below it. The command keeps running and is not restarted. The agent goes on with other work or ends its turn, and gets the result when the command ends, which also wakes a conversation that is not working. <strong>Stop</strong> does not end a command in the background: choose <strong>Cancel</strong> on it. The context cannot be cleared until it has ended.</p>
+            <p>In <strong>Agents → Long commands</strong> you can have an agent’s commands move there by themselves after a number of seconds. This is experimental and off unless you enter a number.</p>
             <p>Open <strong>Runtime</strong> to inspect and stop commands and terminals. While the phone keyboard is up, <strong>More</strong> brings back navigation, the task ledger, display controls and Runtime. Leaving the message box also restores them.</p>
           </section>
 
@@ -253,7 +256,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
           <section className={workspaceClasses.surface} id="help-agents">
             <WorkspaceSurfaceHeader title="Agents and memory" description="An agent is a name, a system prompt and its own memory and workspace." />
             <h4>Configure an agent</h4>
-            <p>In <strong>Agents</strong>, edit the name, system prompt and step limit. Voice channels use the gender setting to distinguish speech about the agent from speech addressed to it. Choose <strong>New chat</strong> to start a conversation with this agent.</p>
+            <p>In <strong>Agents</strong>, edit the name, system prompt, step limit and when long commands move to the background. Voice channels use the gender setting to distinguish speech about the agent from speech addressed to it. Choose <strong>New chat</strong> to start a conversation with this agent.</p>
             <p><strong>Instruction files</strong> previews the workspace instructions for each run. Harness reads <code>AGENTS.md</code>, falling back to <code>CLAUDE.md</code>. Subagents use <code>SUBAGENTS.md</code> when present. Coding conversations use the project’s files.</p>
             <p>Deleting an agent removes its conversations, history, memory, cron jobs and channel bindings. Your skills stay in the Skill Library.</p>
             <h4>Let the agent check on something</h4>

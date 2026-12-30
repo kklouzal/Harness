@@ -552,6 +552,7 @@ internal sealed class CodexAppServerRuntime(
         var terminal = false;
         long terminalSequence = 0;
         HarnessTurnUsage? usage = null;
+        var step = 0;
         var contextCheckpoint = false;
         var guidanceBoundary = false;
         var guidanceStopped = false;
@@ -821,6 +822,8 @@ internal sealed class CodexAppServerRuntime(
                                         usage, BilledSince(previousTotal, total, latest), latest.TotalTokens,
                                         updated.TokenUsage.ModelContextWindow);
                                     previousTotal = total;
+                                    // Codex reports a response's tokens once all of its calls are answered, before its next request.
+                                    step++;
                                     onUsageUpdated?.Invoke(usage);
                                     break;
                                 }
@@ -985,7 +988,7 @@ internal sealed class CodexAppServerRuntime(
                     composingTools.Remove(toolCall.CallId);
                     var precedingOutput = OutputItems(pendingOutput);
                     pendingOutput.Clear();
-                    var handlerTask = orderedDynamicToolHandler(toolCall, precedingOutput, cancellationToken)
+                    var handlerTask = orderedDynamicToolHandler(toolCall with { Step = step }, precedingOutput, cancellationToken)
                         ?? throw new CodexAppServerProtocolException("Dynamic-tool callback returned no response.");
                     var response = await handlerTask.WaitAsync(cancellationToken)
                         ?? throw new CodexAppServerProtocolException("Dynamic-tool callback returned no response.");
