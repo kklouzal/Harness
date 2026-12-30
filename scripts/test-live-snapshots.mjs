@@ -453,18 +453,19 @@ try {
   await options.nth(3).click()
   await skillSearch.waitFor({ state: 'detached' })
   assert.equal(await pills.count(), 3)
-  // Three large skills exceed what a run receives at once: the box says which one would be held back.
-  const sizeWarning = 'Together these skills are 25 KiB, more than the 24 KiB an agent receives at once: “Review a migration” would be held back. Remove one to send them all.'
-  await page.locator('.message-form > .skill-size-warning').getByText(sizeWarning, { exact: true }).waitFor()
+  // Three large skills may not fit beside the conversation: the box says what the agent gets then.
+  const sizeNote = 'Together these skills are 25 KiB. If that does not fit the model’s context, the agent gets a short card for the largest and reads the text itself.'
+  const composerNote = page.locator('.message-form > .skill-size-note')
+  await composerNote.getByText(sizeNote, { exact: true }).waitFor()
   await skillButton.click()
   await page.getByText('A message can carry at most 3 skills. Remove one above the message box to attach another.', { exact: true }).waitFor()
   assert.equal(await options.nth(0).getAttribute('aria-disabled'), 'true')
   assert.match(await options.nth(0).locator('.skill-picker-unavailable').innerText(), /at most 3 skills/)
-  await page.locator('.skill-picker .skill-size-warning').getByText(sizeWarning, { exact: true }).waitFor()
+  await page.locator('.skill-picker').getByText(sizeNote, { exact: true }).waitFor()
   await skillSearch.press('Escape')
   await page.getByRole('button', { name: 'Remove skill Review a migration', exact: true }).click()
   assert.equal(await pills.count(), 2)
-  assert.equal(await page.locator('.skill-size-warning').count(), 0)
+  assert.equal(await composerNote.count(), 0)
   assert.equal(await skillButton.locator('.composer-skill-label').innerText(), 'Skills')
   assert.equal(await skillButton.locator('.count-badge').innerText(), '2')
   await page.locator('#message').fill('Accepted local acknowledgement')

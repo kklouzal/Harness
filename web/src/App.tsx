@@ -777,21 +777,21 @@ export function App({ session }: { session: AccountSession }) {
         || agents.some((agent) => agent.id === selectedAgentId)) return
     setSelectedAgentId(agents[0]?.id ?? null)
   }, [agents, agentsLoadFailed, loadingAgents, openConversationAgentId, selectedAgentId])
-  // An agent created elsewhere is first seen as the agent of a listed conversation: it is read once, and added alone.
-  const unknownAgentId = useMemo(() => {
-    const known = new Set(agents.map((agent) => agent.id))
-    return conversations.find((conversation) => !known.has(conversation.agentId))?.agentId ?? null
-  }, [agents, conversations])
+  // An agent created elsewhere is first seen as the agent of a listed conversation: it is read once, and added alone. After
+  // a failed read the next change of the list asks again.
   const readAgentsForRef = useRef(new Set<string>())
   useEffect(() => {
-    if (unknownAgentId === null || loadingAgents || agentsLoadFailed || readAgentsForRef.current.has(unknownAgentId)) return
+    if (loadingAgents || agentsLoadFailed) return
+    const known = new Set(agents.map((agent) => agent.id))
+    const unknownAgentId = conversations.find(({ agentId }) => !known.has(agentId) && !readAgentsForRef.current.has(agentId))?.agentId
+    if (unknownAgentId === undefined) return
     readAgentsForRef.current.add(unknownAgentId)
     api<unknown>('/api/agents').then((value) => {
       const added = decodeAgents(value).find((agent) => agent.id === unknownAgentId)
       if (added) setAgents((current) => current.some((agent) => agent.id === added.id) ? current
         : [...current, added].sort((left, right) => left.name.localeCompare(right.name)))
-    }).catch(() => { /* Its conversations stay listed without the agent's name. */ })
-  }, [agentsLoadFailed, loadingAgents, unknownAgentId])
+    }).catch(() => { readAgentsForRef.current.delete(unknownAgentId) }) // Until then its conversations are listed without its name.
+  }, [agents, agentsLoadFailed, conversations, loadingAgents])
 
   /** Every navigation the person makes: an earlier one still waiting for its conversation is dropped, with its message. */
   function beginNavigation() {
@@ -877,7 +877,8 @@ export function App({ session }: { session: AccountSession }) {
     // A saved subagent opens in its parent, which is read first, in the view the tab was left in.
     const child = startup.linked === null && restored?.parentConversationId ? restored.id : null
     if (first && child === null && !(linked && !linked.cronJobId)) selectConversation(first)
-    if (startup.linked !== null) void showConversation(startup.linked)
+    // Someone who went to another view meanwhile stays there.
+    if (startup.linked !== null) void showConversation(startup.linked, { view: activeViewRef.current })
     else if (child !== null) void showConversation(child, { view: activeViewRef.current })
   }, [agentsLoadFailed, directory, directoryView, loadingAgents])
 

@@ -11,7 +11,7 @@ const McpSelectionDialog = lazy(() => import('./McpSelectionDialog.tsx').then(mo
 
 
 /**
- * The conversation header's MCP control (Chat and Coding): a summary of the conversation's selected
+ * The conversation header's MCP control: a summary of the conversation's selected
  * MCP tools that opens the selection panel. The selection is read when the conversation is shown, when
  * the panel opens and whenever `refreshKey` changes (after an `/mcp` command); the conversation stream
  * does not carry it. A subagent child shows its parent's selection, read-only.
