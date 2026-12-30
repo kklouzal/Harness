@@ -616,6 +616,36 @@ public sealed class ProviderScopePostgreSqlTests
         Assert.Contains(await templates.ListAsync(Token), item => item.Id == template!.Id);
     }
 
+    // A caller who gives up while another change holds the lock must not cost the pool a connection.
+    [PostgreSqlFact]
+    public async Task AProviderChangeCancelledWhileItWaitsForTheLockReturnsItsConnection()
+    {
+        var (admin, _, _, _) = await AccountsAsync();
+        var application = $"provider-lock-{Guid.NewGuid():N}";
+        await using var factory = new DatabaseApplicationFactory(
+            new NpgsqlConnectionStringBuilder(Cs) { MaxPoolSize = 3, Timeout = 3, ApplicationName = application }.ConnectionString, admin);
+        using var client = ClientFor(factory);
+        await using (var holder = new NpgsqlConnection(Cs))
+        {
+            await holder.OpenAsync(Token);
+            await using var hold = await holder.BeginTransactionAsync(Token);
+            await using (var row = new NpgsqlCommand("SELECT 1 FROM harness_instance WHERE singleton FOR UPDATE", holder, hold))
+                await row.ExecuteScalarAsync(Token);
+            for (var attempt = 0; attempt < 4; attempt++)
+            {
+                using var gaveUp = CancellationTokenSource.CreateLinkedTokenSource(Token);
+                var change = client.PostAsJsonAsync("/api/providers", ProviderBody($"Shared {attempt}", "vllm", "http://127.0.0.1:9/"), gaveUp.Token);
+                while (await ScalarAsync<long>("SELECT count(*) FROM pg_stat_activity WHERE application_name=@name AND wait_event_type='Lock'", ("name", application)) == 0)
+                    await Task.Delay(20, Token);
+                await gaveUp.CancelAsync();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => change);
+                while (await ScalarAsync<long>("SELECT count(*) FROM pg_stat_activity WHERE application_name=@name AND wait_event_type='Lock'", ("name", application)) != 0)
+                    await Task.Delay(20, Token);
+            }
+        }
+        Assert.Equal(HttpStatusCode.OK, await StatusAsync(client, HttpMethod.Get, "/api/providers"));
+    }
+
     [PostgreSqlFact]
     public async Task TheUpgradeEntryIsPublicNetworkFetchedAndClearsCachesAndStorageOnly()
     {

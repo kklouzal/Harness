@@ -206,14 +206,30 @@ internal static class FeatureEndpoints
             if (owner is { } ownerId)
             {
                 var ownerDb = await OwnerDb.BeginAsync(connectionString, ownerId, cancellationToken);
-                await LockProviderRegistryAsync(ownerDb.Connection, ownerDb.Transaction, ownerId, cancellationToken);
-                return new(ownerDb.Connection, ownerDb.Transaction, owner, ownerDb);
+                try
+                {
+                    await LockProviderRegistryAsync(ownerDb.Connection, ownerDb.Transaction, ownerId, cancellationToken);
+                    return new(ownerDb.Connection, ownerDb.Transaction, owner, ownerDb);
+                }
+                catch
+                {
+                    await ownerDb.DisposeAsync();
+                    throw;
+                }
             }
             var connection = await SystemDb.OpenAsync(connectionString, cancellationToken);
-            var transaction = await connection.BeginTransactionAsync(cancellationToken);
-            await using (var instance = new NpgsqlCommand("SELECT 1 FROM harness_instance WHERE singleton FOR UPDATE", connection, transaction))
-                await instance.ExecuteScalarAsync(cancellationToken);
-            return new(connection, transaction, null, connection);
+            try
+            {
+                var transaction = await connection.BeginTransactionAsync(cancellationToken);
+                await using (var instance = new NpgsqlCommand("SELECT 1 FROM harness_instance WHERE singleton FOR UPDATE", connection, transaction))
+                    await instance.ExecuteScalarAsync(cancellationToken);
+                return new(connection, transaction, null, connection);
+            }
+            catch
+            {
+                await connection.DisposeAsync();
+                throw;
+            }
         }
 
         internal Task CommitAsync(CancellationToken cancellationToken) => Transaction.CommitAsync(cancellationToken);
