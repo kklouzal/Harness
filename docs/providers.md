@@ -474,6 +474,10 @@ one-slot server, one long coding task would keep every other conversation waitin
   agent's own turns, scheduled runs) waiting behind a whole team: up to
   `RunWorker:ConcurrencyPerProvider` of those (or Requests at once, when that is smaller) start
   whatever subagents hold. So a server can get that many runs more than its number.
+- llama.cpp serves the requests that wait for a slot in the order they came. So a subagent's
+  request waits in Harness while the runs' requests fill the slots (with exactly two slots, while
+  another subagent uses [theirs](#prompt-caching-and-accounting)), and a person's request is the
+  next one served. Waiting there does not use up the request timeout.
 - While TensorFold holds a request for memory, its lanes do not count: runs start as on a provider
   that does not report a number.
 - `RunWorker:MaxConcurrency` (default 64) bounds the whole installation. Its last places (an eighth,

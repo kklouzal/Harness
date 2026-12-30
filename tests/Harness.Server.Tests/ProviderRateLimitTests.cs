@@ -43,6 +43,30 @@ public sealed class ProviderRateLimitTests
         Assert.InRange(provider.Requests, Useful, Useful + Runs);
     }
 
+    // llama.cpp serves the requests that wait for a slot in the order they came. A team of four and one person on one slot.
+    [PostgreSqlFact]
+    public async Task APersonOnAOneSlotServerWaitsForOneAnswerNotForTheTeams()
+    {
+        var token = TestContext.Current.CancellationToken;
+        var chat = new LimitedChat(new FastClock(10)) { Slots = 1 };
+        await using var scene = await RunProviderPlacesTests.Scene.CreateAsync();
+        await using var factory = Factory(scene, chat);
+        await scene.QueueAsync(scene.LlamaCpp);
+        for (var i = 0; i < 4; i++) await scene.QueueAsync(scene.LlamaCpp, subagent: true);
+        Start(factory, chat);
+        while (chat.SubagentsAsked < 4) await Task.Delay(20, token);
+        chat.LongestWait = TimeSpan.Zero;
+        await scene.QueueAsync(scene.LlamaCpp);
+        while (await scene.CountAsync("succeeded") < 6)
+        {
+            Assert.Equal("", await scene.CountAsync("failed") == 0 ? "" : await scene.ErrorsAsync());
+            await Task.Delay(20, token);
+        }
+        TestContext.Current.TestOutputHelper!.WriteLine($"A person's request waited up to {chat.LongestWait.TotalSeconds:F1} s for an answer of {LimitedChat.Answer.TotalSeconds} s");
+        Assert.InRange(chat.LongestWait, TimeSpan.Zero, LimitedChat.Answer * 2);
+        Assert.Empty(chat.Outages);
+    }
+
     private static DatabaseApplicationFactory Factory(RunProviderPlacesTests.Scene scene, LimitedChat chat) =>
         new(scene.Cs, scene.Owner, scene.Workspace, services =>
         {
