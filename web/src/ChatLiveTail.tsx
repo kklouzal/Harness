@@ -26,7 +26,7 @@ type ChatLiveTailProps = {
   latestFailedCompaction: ConversationCompaction | null
   maintenanceFailures: MaintenanceFailure[]
   conversationId: string | null
-  /** Assistant-working status text, or null when the indicator is hidden. */
+  /** What the working agent is doing, or null when the indicator is hidden. */
   providerActivity: string | null
   /** The active run when it is paused for its provider (it carries `providerWait`); null otherwise. */
   pausedRun: Run | null
@@ -44,6 +44,7 @@ export const ChatLiveTail = memo(function ChatLiveTail({
   latestFailedCompaction, maintenanceFailures, conversationId, providerActivity, pausedRun, assistantName,
   serverClockOffset,
 }: ChatLiveTailProps) {
+  const workingName = assistantName ?? 'Assistant'
   return <>
     {partialReasoning !== null && <PartialReasoning content={partialReasoning} expand={expandReasoningBlocks} />}
     {partialAssistant !== null && <PartialAssistant assistantName={assistantName} content={partialAssistant} />}
@@ -59,8 +60,8 @@ export const ChatLiveTail = memo(function ChatLiveTail({
     <MaintenanceNotices conversationId={conversationId} failures={maintenanceFailures} />
     {pausedRun?.providerWait && <ProviderWaitNotice providerName={pausedRun.providerName} serverClockOffset={serverClockOffset} wait={pausedRun.providerWait} />}
     {providerActivity !== null && (
-      <article className="provider-activity" aria-label="Assistant working" role="status">
-        <div className="message-header"><strong>Assistant working…</strong></div>
+      <article className="provider-activity" aria-label={`${workingName} working`} role="status">
+        <div className="message-header"><strong>{workingName} working…</strong></div>
         <p>{providerActivity}</p>
       </article>
     )}
@@ -83,7 +84,7 @@ const PartialReasoning = memo(function PartialReasoning({ content, expand }: { c
 
 const PartialAssistant = memo(function PartialAssistant({ content, assistantName }: { content: string; assistantName: string | null }) {
   return (
-    <article className="partial-assistant" aria-label="Assistant response in progress">
+    <article className="partial-assistant" aria-label={`${assistantName ?? 'Assistant'} is responding`}>
       <div className="message-header">
         <h3 aria-label={assistantName ?? 'assistant'}><strong data-initial={assistantInitial(assistantName)}>{assistantName ?? 'assistant'}</strong></h3>
         <span>responding…</span>

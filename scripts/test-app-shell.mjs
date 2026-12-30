@@ -5415,7 +5415,7 @@ try {
     }
     await page.goto(origin)
     await check(`a held model selection blocks the ${earlier ? 'earlier' : 'transcript'} question without losing its draft`, async () => {
-      const card = page.getByRole('article', { name: 'Assistant question' })
+      const card = page.getByRole('article', { name: 'Question from Alpha agent' })
       const typed = card.getByRole('textbox', { name: 'Or enter a custom response' })
       const submit = card.getByRole('button', { name: 'Submit response' })
       const dismiss = card.getByRole('button', { name: 'Dismiss', exact: true })

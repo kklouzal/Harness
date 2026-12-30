@@ -831,6 +831,8 @@ type QuestionInteractionState = 'active' | 'queued' | 'closed'
 // A question can be rendered in a memoized tool group, a terminal message or
 // above the composer. Update the card without rebuilding the transcript cache.
 export const QuestionWaitingForSelection = createContext<string | null>(null)
+/** The agent or subagent whose questions are shown, named on their cards; null when it is not known. */
+export const QuestionAgentName = createContext<string | null>(null)
 
 /**
  * A one-step answer a surface offers for one question, beside its choices: a coding conversation's
@@ -866,6 +868,8 @@ export function UserQuestionCard({
   const promptId = useId()
   const state = submitted ? 'queued' : interaction
   const waitingForSelection = useContext(QuestionWaitingForSelection) === tool.id
+  const agentName = useContext(QuestionAgentName)
+  const heading = agentName ? `Question from ${agentName}` : 'Assistant question'
   const switchingMode = action?.questionId === tool.id && action.busy
   const busy = dismissing || waitingForSelection || switchingMode
   // Choosing an option replaces what would be sent, but does not erase a typed answer.
@@ -899,14 +903,14 @@ export function UserQuestionCard({
 
   return (
     <article
-      aria-label="Assistant question"
+      aria-label={heading}
       className={`ask-user-card ask-user-${state}`}
       ref={card}
       tabIndex={-1}
     >
       <form onSubmit={submit}>
         <div className="ask-user-header">
-          <strong>Assistant question</strong>
+          <strong>{heading}</strong>
           <span>
             <span role="status">{state === 'closed' ? 'Closed' : state === 'queued' ? 'Response queued'
               : dismissing ? 'Dismissing…' : switchingMode ? 'Switching to Build…'

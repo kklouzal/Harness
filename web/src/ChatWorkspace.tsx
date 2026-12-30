@@ -138,7 +138,7 @@ import {
   type ProviderSelectionRequestIdentity,
 } from './providerSelection.ts'
 import { AcknowledgedResponseError, ApiError, api, createRequestId, jsonRequest, mergeOrdered, type ApiResponseAcknowledgement } from './appApi.ts'
-import { JumpToLatest, QuestionWaitingForSelection, UserQuestionCard, WorkspaceContent, WorkspaceEmptyState, WorkspaceFrame, WorkspaceHeader } from './AppPrimitives.tsx'
+import { JumpToLatest, QuestionAgentName, QuestionWaitingForSelection, UserQuestionCard, WorkspaceContent, WorkspaceEmptyState, WorkspaceFrame, WorkspaceHeader } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
 import { McpConversationControl } from './McpConversationPanel.tsx'
 import type { McpResourceLinkActions } from './McpResourceLinks.tsx'
@@ -206,6 +206,7 @@ import { ConversationGoalBar } from './ConversationGoal.tsx'
 import type { ConversationGoal } from './goal.ts'
 import { liveOrKeptPartial } from './providerWait.ts'
 import { useEscapeStop } from './escapeStop.ts'
+import { useTypeToMessage } from './typeToMessage.ts'
 import { ChatTranscript } from './ChatTranscript.tsx'
 import { ChatSetupNotice, ConversationManageControls, ConversationRail } from './ConversationRail.tsx'
 import { NewConversationDialog } from './NewConversationDialog.tsx'
@@ -465,6 +466,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const [showUsage, setShowUsage] = useViewSwitch(viewPreferences, 'chat.show-usage.v1')
   const [showHeaderControls, setShowHeaderControls] = useViewSwitch(viewPreferences, 'chat.show-header-controls.v1')
   const [showTaskLedger, setShowTaskLedger] = useViewSwitch(viewPreferences, 'chat.show-task-ledger.v1')
+  const [showSubagents, setShowSubagents] = useViewSwitch(viewPreferences, 'chat.show-subagents.v1')
   const [chatterSignals] = useState(createChatterSignals)
   const editingTurn = composerSession.sentEdit ?? null
   const [sendingTurnEdit, setSendingTurnEdit] = useState(false)
@@ -779,7 +781,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     const conversation = conversations.find(item => item.id === viewedSubagent.conversationId)
     return { conversationId: viewedSubagent.conversationId, status: details?.status ?? null, error: details?.error ?? null,
       branch: details?.branch ?? null, waiting: details ?? 'unknown' as const,
-      title: details?.title ?? (conversation ? subagentConversationTitle(conversation.title) : 'Subagent') }
+      name: details?.handle ?? null, title: details?.title ?? (conversation ? subagentConversationTitle(conversation.title) : 'Subagent') }
   }, [conversations, listedSubagents, selectedConversationId, viewedSubagent])
   // A shown child reads its own record (SubagentTranscript).
   const contextInjections = useContextInjections(selectedConversationId, showInjections && active && shownSubagent === null,
@@ -932,6 +934,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   // be sent; a held queue (queueBlocksIdleActions) follows the person's next turn, which then uses the new choice.
   const selectionBusy = Boolean(activeRun) || queueBlocksIdleActions
   const switchingToBuild = codingSession.modeSwitch.status === 'pending' && codingSession.modeSwitch.target === 'build'
+  // The pickers' tooltips say why they are locked.
+  const lockedHint = selectionBusy ? `\n${conversationSelectionLockedNote}` : ''
   const conversationSelectionLocked = switchingProvider || selectionBusy || switchingToBuild || sendingTurnEdit
     || clearingContext || manualCompacting || Boolean(pendingCompaction) || Boolean(commandNotice?.pending)
   // A turn keeps the node it started with, so the node can be changed while one runs.
@@ -3829,14 +3833,15 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         ? read(`toolExecutionId=${encodeURIComponent(selector.toolExecutionId)}`)
         : (await Promise.all(selector.subagentIds.map(id => read(`subagent=${encodeURIComponent(id)}`)))).flat(),
       open: (subagent) => { if (selectedConversationIdRef.current === parent) selectSubagent(subagent) },
-      // The team list carries the Team messages tab; without a listed member (all retired) the links offer it instead.
-      showTeam: teamListShown ? null : () => {
+      // The open team list carries the Team messages tab; without a listed member (all retired) or closed, the links offer it instead.
+      showTeam: teamListShown && showSubagents ? null : () => {
         if (selectedConversationIdRef.current !== parent) return
+        setShowSubagents(true)
         setTeamOpen(true)
         window.requestAnimationFrame(() => document.querySelector<HTMLElement>('.subagent-list-tabs [aria-selected="true"]')?.focus())
       },
     }
-  }, [selectSubagent, selectedConversationId, selectedConversationIdRef, setTeamOpen, teamListShown])
+  }, [selectSubagent, selectedConversationId, selectedConversationIdRef, setShowSubagents, setTeamOpen, showSubagents, teamListShown])
   // The task ledger is no team report: its handles open a subagent and offer nothing else.
   const taskLedgerLinks = useMemo((): SubagentLinks | null => subagentLinks && { ...subagentLinks, showTeam: null }, [subagentLinks])
   const currentMcpSelection = mcpSelection?.conversationId === selectedConversationId && !shownSubagent ? mcpSelection.selection : null
@@ -3889,6 +3894,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     }
   }
 
+  useTypeToMessage(active)
   const stopShownSubagent = useRef<(() => void) | null>(null)
   useEscapeStop(active, () => ({
     // A subagent's view hides the message box, and with it the edit.
@@ -3967,7 +3973,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         showOlder={showOlderChats}
       />}
     >
-      <QuestionWaitingForSelection value={switchingProvider || switchingToBuild ? activeQuestionId : null}>
+      <QuestionWaitingForSelection value={switchingProvider || switchingToBuild ? activeQuestionId : null}><QuestionAgentName value={conversationAgentName}>
       <WorkspaceContent labelledBy="messages-title">
         <WorkspaceHeader
           eyebrow={openingConversation ? 'Opening…' : selectedCoding ? `Coding · ${selectedCoding.projectName}` : codingOpen ? 'Coding'
@@ -3998,7 +4004,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               ref={conversationSettingsRef} role={conversationSettingsOpen ? 'dialog' : 'group'}>
             <div className="conversation-settings-heading"><strong>Conversation settings</strong>
               <button onClick={closeConversationSettings} type="button">Done</button></div>
-            {conversationSettingsOpen && <p className="conversation-settings-title">{selectedConversation.title}</p>}
+            {conversationSettingsOpen && <p className="conversation-settings-title">{selectedConversation.title}{selectionBusy && <small>{conversationSelectionLockedNote}</small>}</p>}
             <label className="conversation-selection-field" htmlFor="conversation-provider">
               <span>Provider</span>
               <select
@@ -4007,7 +4013,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                 disabled={conversationSelectionLocked || enabledProviders.length === 0}
                 id="conversation-provider"
                 onChange={(event) => void switchConversationProvider(event.target.value)}
-                title={selectedConversation.providerName}
+                title={selectedConversation.providerName + lockedHint}
                 value={selectedConversation.providerId}
               >
                 {!enabledProviders.some((provider) => provider.id === selectedConversation.providerId) && <option value={selectedConversation.providerId}>{selectedConversation.providerName} (disabled)</option>}
@@ -4025,7 +4031,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                   || conversationModelCatalog.models.length === 0}
                 id="conversation-model"
                 onChange={(event) => switchConversationModel(event.target.value)}
-                title={selectedConversationModel ? providerModelLabel(selectedConversationModel) : selectedConversation.selectedModel}
+                title={(selectedConversationModel ? providerModelLabel(selectedConversationModel) : selectedConversation.selectedModel) + lockedHint}
                 value={selectedConversation.selectedModel}
               >
                 {!selectedConversationModel && (
@@ -4105,10 +4111,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         /></LazyView>}
         {!conversationSettingsOpen && selectionFeedback}
         {selectedConversation && <ConversationNodeNotes state={conversationNode} />}
-        {selectedConversation && !shownSubagent && goal && <ConversationGoalBar key={`goal:${selectedConversation.id}`} busy={Boolean(commandNotice?.pending)}
-          goal={goal} run={runGoalCommand} runActive={Boolean(activeRun)} />}
-        {selectedConversation && !shownSubagent && taskLedger && taskLedgerLinks && <TaskLedgerPanel key={selectedConversation.id}
-          ledger={taskLedger} links={taskLedgerLinks} open={showTaskLedger} setOpen={setShowTaskLedger} />}
+        {selectedConversation && !shownSubagent && (goal || taskLedger) && <div className="conversation-bars">
+          {goal && <ConversationGoalBar key={`goal:${selectedConversation.id}`} busy={Boolean(commandNotice?.pending)}
+            goal={goal} run={runGoalCommand} runActive={Boolean(activeRun)} />}
+          {taskLedger && taskLedgerLinks && <TaskLedgerPanel key={selectedConversation.id}
+            ledger={taskLedger} links={taskLedgerLinks} open={showTaskLedger} setOpen={setShowTaskLedger} />}
+        </div>}
         {selectedConversation && !shownSubagent && conciseLatestRunStatus && (
           <p
             className={`run-status ${latestRun?.status ?? ''}`}
@@ -4119,7 +4127,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         )}
         {selectedConversation && !shownSubagent && !activeRun && latestRun && <PendingWakeNotice
           key={`${selectedConversation.id}:${latestRun.id}:${latestRun.status}`} conversationId={selectedConversation.id} />}
-        {shownSubagent ? <SubagentTranscript active={active} assistantName={conversationAgentName} back={showMain}
+        {shownSubagent ? <SubagentTranscript active={active} assistantName={shownSubagent.name ?? shownSubagent.title} back={showMain}
           coding={selectedCoding !== null} conversationId={shownSubagent.conversationId} details={shownSubagent}
           expandReasoningBlocks={expandReasoningBlocks} expandTools={expandTools} key={shownSubagent.conversationId} showInjections={showInjections} stopRef={stopShownSubagent} />
         : <AnswerClock value={serverClockOffset}><McpLiveContext.Provider value={mcpLive}><BackgroundCommandContext.Provider value={backgroundCommands}><div
@@ -4273,6 +4281,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           manualCompacting={manualCompacting}
           mcpSelection={currentMcpSelection}
           messageContent={messageContent}
+          draftTokens={exactEstimateReadyForCurrentDraft && normalizedCandidateMessage !== null ? contextEstimate?.candidateMessageTokens ?? null : null}
           messageLabel={messageLabel}
           pendingCompaction={Boolean(pendingCompaction)}
           postMessage={stablePostMessage}
@@ -4308,7 +4317,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           uploadingAttachments={uploadingAttachments}
         />}
         {selectedConversation && (listedSubagents || shownSubagent || teamViewOpen) && <SubagentList main={subagentMain}
-          select={selectSubagent} selectedConversationId={shownSubagent?.conversationId ?? null} subagents={listedSubagents?.items ?? EMPTY_SUBAGENTS}
+          open={showSubagents} setOpen={setShowSubagents} select={selectSubagent} selectedConversationId={shownSubagent?.conversationId ?? null} subagents={listedSubagents?.items ?? EMPTY_SUBAGENTS}
           setTeamOpen={setTeamOpen} teamConversationId={selectedConversation.id} teamOpen={teamViewOpen} teamRefreshKey={teamMessagesRefreshKey} teamTokens={listedSubagents?.teamTokens ?? null} truncated={listedSubagents?.truncated ?? false} />}
         {pendingUploadView && <section className="attachment-controls" aria-label="Pending file uploads" tabIndex={0}
           style={{ minWidth: 0, maxHeight: '45dvh', overflow: 'auto', flexShrink: 0 }}>
@@ -4360,7 +4369,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           : editedQueuedTurn || editedTurn ? 'Finish or cancel your edit before attaching files' : null}
           onFiles={stableUploadAttachments} onRefused={setAttachmentAdmissionError} />
       </WorkspaceContent>
-      </QuestionWaitingForSelection>
+      </QuestionAgentName></QuestionWaitingForSelection>
       {selectedCoding && selectedConversationId ? <LazyView label="Coding inspector" wrap={content =>
         <aside aria-label="Coding inspector" className="jobs-inspector coding-inspector collapsed">{content}</aside>}><CodingInspector
         key={selectedConversationId}

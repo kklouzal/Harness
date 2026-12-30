@@ -1575,7 +1575,7 @@ try {
         await page.getByRole('region', { name: 'Run history' }).waitFor()
         await page.waitForFunction((snapshot) => window.__streams.emit('conversation-state', snapshot) === 1, cronQuestionSnapshot)
         const transcript = page.getByRole('region', { name: 'Scheduled job transcript' })
-        const card = transcript.getByRole('article', { name: 'Assistant question' })
+        const card = transcript.getByRole('article', { name: /^Question from / })
         const choice = card.getByRole('radio', { name: /Open an issue/ })
         await card.getByRole('status').filter({ hasText: 'Awaiting your response' }).waitFor()
         await shot('cron-desktop-question')

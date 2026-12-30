@@ -1958,11 +1958,14 @@ try {
       const { context, page, state, emitState, shot, overflow } = await open({ viewport, navigation: chatNavigation })
       await page.locator('#messages-title', { hasText: 'Triage parser issues' }).waitFor()
       await emitState(chat)
-      await check(`phone ${width}: the MCP control takes its own header row and the panel is a full-screen sheet`, async () => {
+      await check(`phone ${width}: the MCP control shares one row with the model button and the panel is a full-screen sheet`, async () => {
         const control = page.locator('.conversation-mcp-button')
         await control.getByText('2 tools · ~3.1k tokens').waitFor()
-        const [header, button] = await Promise.all([page.locator('[data-view="chat"] .workspace-content > .workspace-header .workspace-toolbar').boundingBox(), control.boundingBox()])
-        assert.ok(Math.abs(button.width - header.width) < 2, 'the control spans the toolbar row')
+        // The header keeps to two rows on a phone, so that the messages get the height: the title, and these controls.
+        const [toolbar, model, button] = await Promise.all(['.workspace-toolbar', '.conversation-settings-toggle', '.conversation-mcp-button']
+          .map(selector => page.locator(`[data-view="chat"] .workspace-content > .workspace-header ${selector}`).boundingBox()))
+        assert.ok(Math.abs(model.y - button.y) < 2 && toolbar.height <= 48, `one row: ${JSON.stringify({ toolbar, model, button })}`)
+        assert.ok(model.height >= 40 && button.height >= 40 && button.width >= 80, 'both stay easy to touch')
         assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
         await shot(`phone-${width}-chat-header`)
         await control.click()
