@@ -6,6 +6,9 @@ using Npgsql;
 /// the text channel binding chosen for it in the Cron view, as one message through the outbox to that binding's route.
 /// Every ended run of a delivering job gets exactly one decision (cron_job_runs.delivery): delivered, nothing (there was
 /// nothing to report) or unavailable (the destination cannot be reached), with one line saying where or why.
+/// It settles every beat of an agent's heartbeat the same way, also of one that keeps its reports in the history, and raises
+/// the notifications a heartbeat's runs do not raise themselves: one for each report, none for a quiet or failed beat, and one
+/// when failures switch the heartbeat off (<see cref="HeartbeatStore.PauseIfFailingAsync(string, Guid, Guid, CancellationToken)"/>).
 /// </summary>
 internal sealed class CronDelivery(
     IConfiguration configuration,
@@ -78,7 +81,7 @@ internal sealed class CronDelivery(
         string? error, reply;
         Guid? originConversation, originEvent, targetBinding;
         string? targetUnavailable, targetName;
-        bool asked, yielded, repeatedFailure, voice, reachable, originBusy, superseded, timedOut;
+        bool asked, yielded, repeatedFailure, voice, reachable, originBusy, superseded, timedOut, heartbeat, takesReports, delivers;
         int maxRunSeconds;
         DateTime endedAt;
         await using (var command = new NpgsqlCommand($"""
@@ -110,7 +113,8 @@ internal sealed class CronDelivery(
                     WHERE newer.cron_job_id=j.id AND newer.delivery='delivered'
                       AND (newer.created_at, newer.run_id) > (cr.created_at, cr.run_id)),
                 j.delivery_binding_id, {BindingUnavailableSql("target", "target_route", "j.agent_id")}, target.display_name,
-                cr.timed_out_at IS NOT NULL, j.max_run_duration_seconds
+                cr.timed_out_at IS NOT NULL, j.max_run_duration_seconds,
+                j.kind='heartbeat', {HeartbeatStore.TakesReportsSql("origin")}, {DeliversSql("j")}
             FROM cron_jobs j
             JOIN cron_job_runs cr ON cr.cron_job_id=j.id
             JOIN runs r ON r.id=cr.run_id AND r.owner_user_id=j.owner_user_id
@@ -119,7 +123,7 @@ internal sealed class CronDelivery(
             LEFT JOIN channel_bindings origin_binding ON origin_binding.id=origin_event.binding_id AND origin_binding.owner_user_id=j.owner_user_id
             LEFT JOIN channel_bindings target ON target.id=j.delivery_binding_id AND target.owner_user_id=j.owner_user_id
             LEFT JOIN channel_routes target_route ON target_route.binding_id=target.id AND target_route.owner_user_id=j.owner_user_id
-            WHERE j.owner_user_id=@owner AND {DeliversSql("j")} AND cr.delivery IS NULL
+            WHERE j.owner_user_id=@owner AND ({DeliversSql("j")} OR j.kind='heartbeat') AND cr.delivery IS NULL
               AND r.status IN ('succeeded','failed','cancelled')
             -- A run that must wait goes behind the others, so one long turn or one busy channel does not hold every job's results.
             -- A web origin takes its results in order; a channel's are decided newest first, so the newest is the one posted.
@@ -153,13 +157,20 @@ internal sealed class CronDelivery(
             targetName = reader.IsDBNull(18) ? null : reader.GetString(18);
             timedOut = reader.GetBoolean(19);
             maxRunSeconds = reader.GetInt32(20);
+            heartbeat = reader.GetBoolean(21);
+            takesReports = reader.GetBoolean(22);
+            delivers = reader.GetBoolean(23);
         }
 
         var preview = Preview(prompt);
+        var heading = heartbeat ? "[Heartbeat]" : $"[Scheduled: {preview}]";
+        var failedBeat = heartbeat && (status == "failed" || status == "cancelled" && timedOut);
         // What there is to say, before where to say it: a run with nothing to report is settled whatever its origin's state.
         string? body = null;
         string? nothing = status switch
         {
+            // One failure of a heartbeat is not news; a series switches it off with one notification.
+            _ when failedBeat => $"The beat failed. {AgentHeartbeat.FailuresBeforePause} failures in a row switch the heartbeat off.",
             // The scheduler's own cancellation at the job's maximum duration is a lost result, reported once like a failure.
             "cancelled" when timedOut && repeatedFailure => "The run ran out of time after a failure or timeout; the first of that series was reported.",
             "cancelled" when !timedOut => "The run was cancelled.",
@@ -196,7 +207,7 @@ internal sealed class CronDelivery(
                 FROM channel_routes route
                 JOIN channel_bindings b ON b.id=route.binding_id AND b.owner_user_id=route.owner_user_id
                 WHERE route.binding_id=@target AND route.owner_user_id=@owner AND route.enabled;
-                """, runId, chosen, ownerUserId, preview, body!, cancellationToken))
+                """, runId, chosen, ownerUserId, heading, body!, cancellationToken))
             {
                 (decision, detail) = ("delivered", $"Posted to the channel “{targetName}”.");
                 queuedChannelMessage = true;
@@ -204,7 +215,10 @@ internal sealed class CronDelivery(
             // The route went away since it was read: nothing guesses another address.
             else (decision, detail) = ("unavailable", "This channel binding has no enabled route.");
         }
-        else if (originConversation is null) (decision, detail) = ("unavailable", "The conversation that created this job no longer exists.");
+        else if (heartbeat && !delivers) (decision, detail) = ("delivered", "Kept in Run history.");
+        else if (originConversation is null) (decision, detail) = ("unavailable", heartbeat
+            ? "The conversation chosen for reports no longer exists." : "The conversation that created this job no longer exists.");
+        else if (heartbeat && !takesReports) (decision, detail) = ("unavailable", "The conversation chosen for reports now belongs to a channel.");
         else if (voice) (decision, detail) = ("unavailable", "The job was created in a voice conversation; results are never spoken and stay in Run history.");
         else if (!reachable) (decision, detail) = ("unavailable", "The channel that created this job is disabled, removed or bound elsewhere.");
         else if (originEvent is not null && superseded) (decision, detail) = ("nothing", SupersededDetail);
@@ -220,7 +234,7 @@ internal sealed class CronDelivery(
                        CASE WHEN e.conversation_kind='direct' THEN e.native_user_id END, e.native_group_id, @content
                 FROM channel_inbound_events e WHERE e.id=@target AND e.owner_user_id=@owner
                 ON CONFLICT DO NOTHING;
-                """, runId, channelEvent, ownerUserId, preview, body!, cancellationToken);
+                """, runId, channelEvent, ownerUserId, heading, body!, cancellationToken);
             (decision, detail) = ("delivered", "Posted to the channel that created this job.");
             queuedChannelMessage = true;
         }
@@ -229,7 +243,8 @@ internal sealed class CronDelivery(
             // A web conversation mid-turn (or a team's root holding a wait a new run would end, or one rewound and not yet
             // continued) takes the notice afterwards.
             if (originBusy) return Outcome.Deferred;
-            var notice = $"{NoticeHeader}\nJob ID: {jobId:D}\nPrompt: {preview}\nRan: {YieldUntilTool.FormatUtc(endedAt)}\n\n{body}";
+            var notice = (heartbeat ? AgentHeartbeat.NoticeHeader : $"{NoticeHeader}\nJob ID: {jobId:D}\nPrompt: {preview}")
+                + $"\nRan: {YieldUntilTool.FormatUtc(endedAt)}\n\n{body}";
             // A finished run that holds only the notice: the conversation shows it at once and its next turn reads it as
             // history, with no provider call now (the job's reply is already the answer; a model turn would only restate
             // it, per occurrence). Queued, then succeeded, so the usual turn-completed notification is raised.
@@ -250,7 +265,7 @@ internal sealed class CronDelivery(
             insert.Parameters.AddWithValue("request", NoticeRequestId(runId));
             insert.Parameters.AddWithValue("content", TextBounds.Truncate(notice, ConversationWakeStore.MaximumMessageBytes / 4));
             await insert.ExecuteNonQueryAsync(cancellationToken);
-            (decision, detail) = ("delivered", "Shown in the conversation that created this job.");
+            (decision, detail) = ("delivered", heartbeat ? "Shown in the chosen conversation." : "Shown in the conversation that created this job.");
             changedConversation = originConversation;
         }
 
@@ -263,7 +278,22 @@ internal sealed class CronDelivery(
             decide.Parameters.AddWithValue("run", runId);
             await decide.ExecuteNonQueryAsync(cancellationToken);
         }
+        // A heartbeat's report is the only thing it notifies of (the runs' trigger skips its turns). In a web conversation the
+        // notice's own turn does that.
+        if (heartbeat && nothing is null && changedConversation is null)
+        {
+            await using var notify = new NpgsqlCommand("""
+                INSERT INTO user_notification_events (owner_user_id, conversation_id, run_id, kind)
+                SELECT owner_user_id, conversation_id, id, 'turn_completed' FROM runs WHERE id=@run
+                ON CONFLICT (run_id, kind) WHERE run_id IS NOT NULL DO NOTHING;
+                """, connection, transaction);
+            notify.Parameters.AddWithValue("run", runId);
+            await notify.ExecuteNonQueryAsync(cancellationToken);
+        }
         await transaction.CommitAsync(cancellationToken);
+        // Apart from the decision, whose transaction holds the run: the schedule lock comes before it. Should this not happen, the
+        // scheduler does it before the next beat.
+        if (failedBeat) await HeartbeatStore.PauseIfFailingAsync(_connectionString, ownerUserId, jobId, cancellationToken);
         if (changedConversation is { } changed) broadcaster?.NotifyDurableStateChanged(ownerUserId, changed);
         if (queuedChannelMessage)
         {
@@ -279,16 +309,16 @@ internal sealed class CronDelivery(
     /// <summary>Whether a job (alias <paramref name="job"/>) delivers its results anywhere: to its origin or to a chosen binding.</summary>
     internal static string DeliversSql(string job) => $"({job}.deliver_to_origin OR {job}.delivery_binding_id IS NOT NULL)";
 
-    // One scheduled channel message, "[Scheduled: <prompt preview>]" then the result, written by the given INSERT (its
+    // One scheduled channel message, its heading ("[Scheduled: <prompt preview>]") then the result, written by the given INSERT (its
     // @target names the address source); whether a row was written.
     private static async Task<bool> QueueChannelMessageAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, string sql,
-        Guid runId, Guid target, Guid ownerUserId, string preview, string body, CancellationToken cancellationToken)
+        Guid runId, Guid target, Guid ownerUserId, string heading, string body, CancellationToken cancellationToken)
     {
         await using var insert = new NpgsqlCommand(sql, connection, transaction);
         insert.Parameters.AddWithValue("run", runId);
         insert.Parameters.AddWithValue("target", target);
         insert.Parameters.AddWithValue("owner", ownerUserId);
-        insert.Parameters.AddWithValue("content", TextBounds.Truncate($"[Scheduled: {preview}]\n{body}", MaximumChannelLength));
+        insert.Parameters.AddWithValue("content", TextBounds.Truncate($"{heading}\n{body}", MaximumChannelLength));
         return await insert.ExecuteNonQueryAsync(cancellationToken) == 1;
     }
 

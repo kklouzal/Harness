@@ -52,6 +52,40 @@ internal static class CronSchedule
         throw new InvalidOperationException("A calendar schedule has an occurrence within eight days.");
     }
 
+    /// <summary>
+    /// The first instant at or after <paramref name="utc"/> inside the active hours: that instant itself while they last,
+    /// otherwise the start of the next window. A window belongs to the day it starts on, also past midnight. Its two ends
+    /// are instants of the zone, so a daylight-saving change makes a window an hour shorter or longer and moves neither end
+    /// on the clock (a skipped time counts as the first one after the gap, a repeated one as its first occurrence).
+    /// </summary>
+    internal static DateTime FirstActive(DateTime utc, ActiveHours? hours, TimeZoneInfo zone)
+    {
+        utc = AsUtc(utc);
+        if (hours is null) return utc;
+        var days = hours.Days ?? EveryDay;
+        if (days is < 1 or > EveryDay || (hours.From is null) != (hours.Until is null) || (hours.From is not null && hours.From == hours.Until))
+            throw new ArgumentOutOfRangeException(nameof(hours));
+        var from = hours.From ?? TimeOnly.MinValue;
+        var until = hours.Until ?? TimeOnly.MinValue;
+        var today = DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(utc, zone));
+        // The window that started yesterday can still last. A chosen weekday comes within a week; two weeks also pass over a
+        // window that a daylight-saving gap swallows whole.
+        for (var offset = -1; offset <= 14; offset++)
+        {
+            var day = today.AddDays(offset);
+            if ((days & (1 << (((int)day.DayOfWeek + 6) % 7))) == 0) continue;
+            var start = LocalInstant(day, from, zone);
+            var end = LocalInstant(until > from ? day : day.AddDays(1), until, zone);
+            if (utc < end && start < end) return utc > start ? utc : start;
+        }
+        throw new InvalidOperationException("Active hours have a window within two weeks.");
+    }
+
+    /// <summary>A heartbeat's next beat after one was due: one interval on (missed beats are not made up), or the start of
+    /// the next active window when that falls outside the active hours.</summary>
+    internal static DateTime NextBeat(DateTime scheduledAt, DateTime utcNow, int intervalSeconds, ActiveHours? hours, TimeZoneInfo zone) =>
+        FirstActive(AdvanceAfter(scheduledAt, utcNow, intervalSeconds), hours, zone);
+
     private static DateTime LocalInstant(DateOnly date, TimeOnly time, TimeZoneInfo zone)
     {
         var local = date.ToDateTime(time, DateTimeKind.Unspecified);
@@ -107,6 +141,10 @@ internal static class CronSchedule
         _ => DateTime.SpecifyKind(value, DateTimeKind.Utc)
     };
 }
+
+/// <summary>When a heartbeat may run, in the instance's time zone: from a wall-clock time until another (both null: all day;
+/// an end not after the start is the next day's), on the chosen weekdays (bit 0 Monday .. bit 6 Sunday; null: every day).</summary>
+internal sealed record ActiveHours(TimeOnly? From, TimeOnly? Until, int? Days);
 
 internal sealed class CronJobWakeSignal : IDisposable
 {
