@@ -294,16 +294,16 @@ impl Duplication {
 }
 
 /// A 32-bit top-down DIB with a memory DC; cleans up in reverse order.
-struct DibCanvas {
-    dc: HDC,
+pub(crate) struct DibCanvas {
+    pub dc: HDC,
     bitmap: HBITMAP,
     previous: windows::Win32::Graphics::Gdi::HGDIOBJ,
-    bits: *mut u8,
+    pub bits: *mut u8,
     screen: HDC,
 }
 
 impl DibCanvas {
-    fn new(width: i32, height: i32) -> Option<Self> {
+    pub fn new(width: i32, height: i32) -> Option<Self> {
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -431,7 +431,7 @@ fn wide_to_string(wide: &[u16]) -> String {
     String::from_utf16_lossy(&wide[..length])
 }
 
-fn enumerate_displays() -> Result<Vec<DisplayInfo>, DesktopError> {
+pub(crate) fn enumerate_displays() -> Result<Vec<DisplayInfo>, DesktopError> {
     unsafe extern "system" fn collect(monitor: HMONITOR, _: HDC, _: *mut RECT, list: LPARAM) -> windows::core::BOOL {
         // SAFETY: `list` is the vector passed to EnumDisplayMonitors below, alive during the call.
         unsafe { (*(list.0 as *mut Vec<HMONITOR>)).push(monitor) };
