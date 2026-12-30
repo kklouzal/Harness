@@ -58,6 +58,8 @@ sudo harness backup          # back up the database and its keys
 sudo harness restore <dir>   # put a backup back
 ```
 
+**On Windows 11 Pro or Enterprise**, one PowerShell script does the same in a virtual machine: see [Installing on Windows](docs/install-windows.md).
+
 The [installation guide](docs/install.md) covers trusting the certificate on each device, every command, and troubleshooting. Already running a Kubernetes cluster? Harness's manifests are plain Kustomize: see [Deploying to a cluster](deploy/kubernetes/README.md).
 
 ## A tour
@@ -138,7 +140,7 @@ Harness is built for a network you control: your home, lab or office. Accounts a
 
 | Start here | Then |
 |---|---|
-| [Installing on one machine](docs/install.md) | [Providers](docs/providers.md) · [Configuration](docs/configuration.md) · [Accounts](docs/accounts.md) |
+| [Installing on one machine](docs/install.md) · [on Windows](docs/install-windows.md) | [Providers](docs/providers.md) · [Configuration](docs/configuration.md) · [Accounts](docs/accounts.md) |
 | [Architecture](docs/architecture.md) | [Execution and owner Pods](docs/execution.md) · [Context and compaction](docs/context.md) |
 | [Coding projects](docs/coding.md) | [GitHub upstream](docs/upstream.md) · [Remote storage](docs/remote-storage.md) · [Language packs](docs/language-packs.md) |
 | [Memory and Wiki](docs/memory.md) | [Skill Library](docs/skills.md) · [Usage](docs/usage.md) |

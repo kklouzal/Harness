@@ -116,8 +116,10 @@ reload() {
 mkdir -p "$output_dir"
 digest=$(input_digest)
 if ! render; then
-  # Bad inputs at start: come up rejecting handshakes rather than not at all.
-  log "the certificate inputs are unusable; rejecting TLS handshakes until they change"
+  # Come up rejecting handshakes rather than not at all, and check once more: while a machine starts, nginx -t
+  # often fails because cluster DNS does not know the upstream yet, with a good certificate.
+  log "the configuration did not pass; rejecting TLS handshakes until the next check"
+  digest=
   write_reject
   for file in $files; do rm -f "${output_dir:?}/${file:?}"; done
   mv -f "$next/tls-active.conf" "$active"

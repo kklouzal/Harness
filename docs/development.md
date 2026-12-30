@@ -127,6 +127,7 @@ node scripts/test-companion-proxy.mjs
 node scripts/generate-companion-protocol.mjs --check
 bash scripts/check-deploy-render
 bash scripts/test-harness-cli
+bash scripts/test-harness-windows
 (cd web && npm ci && npm test && npm run build)
 (cd src/Harness.CloakAdapter && npm ci && npm test)
 python3 -m unittest discover -s src/Harness.EsphomeAdapter -v
@@ -154,6 +155,8 @@ stack refuses to start without it.
 `scripts/test-admission-policy [OVERLAY]` checks the owner-Pod admission policy in `deploy/kubernetes/base/execution.yaml`, as the home site (or the given overlay) renders it, before a release applies it (it is `failurePolicy: Fail`, so a mistake stops every owner Pod). It needs Docker, kubectl, jq, OpenSSL and the .NET SDK, and starts disposable etcd, kube-apiserver and kube-controller-manager containers (default v1.36.8, `HARNESS_ADMISSION_KUBERNETES_VERSION`). The policy must type-check with no warnings, the server's real owner and sign-in templates (written by the opt-in `OwnerRuntimeBoundaryTests.WritesPodTemplatesForTheAdmissionCheck`, with the images, node and host roots the policy pins) must be admitted, and a fixed list of variants must be denied. Run it after any change to the policy or to `OwnerPodTemplate`. `scripts/check-deploy-render [OVERLAY...]` renders every site overlay (`deploy/kubernetes/sites/*`) and fails on an unreplaced `SITE-VALUE-REQUIRED` or, outside `sites/home`, on any home-cluster value; run it after any manifest or `site.env` change.
 
 `scripts/test-harness-cli` runs the backup, restore, upgrade, repair and naming steps of the single-machine command (`deploy/k3s/harness`) with the machine and the cluster replaced by shell functions: a failed step must not lose a backup, leave the server stopped or be reported as done. It needs only bash and coreutils, and installs nothing.
+
+`scripts/test-harness-windows` checks the Windows installer (`deploy/windows/harness.ps1`) in Microsoft's PowerShell container: PSScriptAnalyzer without findings, including the rules that hold it to Windows PowerShell 5.1, and Pester tests with Hyper-V replaced by functions. It needs Docker. It does not prove anything about Hyper-V itself.
 
 The server's companion stages build with `docker build --target companion-payloads -f src/Harness.Server/Dockerfile .`.
 

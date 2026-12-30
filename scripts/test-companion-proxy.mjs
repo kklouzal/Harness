@@ -7,7 +7,7 @@
 // the web configuration's browser TLS listener: no client certificates, and a truthful $scheme.
 // Uses only an ephemeral container, loopback ports and an owned temporary directory.
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import { once } from 'node:events';
 import { chmod, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -448,6 +448,21 @@ try {
   assert.equal(viaPlain.status, 200);
   assert.equal(seen.at(-1).headers['x-forwarded-proto'], 'http');
   check('$scheme is truthful: https on the TLS listener, http on port 80, whatever the client claims');
+
+  // While a machine starts, the upstream's name may not resolve yet, which fails nginx -t with a good certificate.
+  const late = path.join(temporary, 'late');
+  await mkdir(late);
+  await writeFile(path.join(late, 'nginx'), `#!/bin/sh\necho "$*" >> ${late}/calls\n[ "$(wc -l < ${late}/calls)" -gt 1 ]\n`, { mode: 0o755 });
+  const lateWatcher = spawn('sh', [path.join(repository, 'deploy/nginx-tls-watcher.sh')], { detached: true, stdio: 'ignore', env: { ...process.env,
+    HARNESS_TLS_SOURCE_DIR: browserSource, HARNESS_TLS_BUNDLE_DIR: bundleDir, HARNESS_TLS_OUTPUT_DIR: path.join(late, 'out'),
+    HARNESS_NGINX_COMMAND: path.join(late, 'nginx'), HARNESS_TLS_WATCH_SECONDS: '1' } });
+  try {
+    const calls = () => readFile(path.join(late, 'calls'), 'utf8').catch(() => '');
+    for (let attempt = 0; attempt < 100 && !(await calls()).includes('-s reload'); attempt++) await delay(100);
+    assert.match(await calls(), /-s reload/, 'a failed first check was never repeated');
+    assert.match(await readFile(path.join(late, 'out/tls-active.conf'), 'utf8'), /^ssl_certificate /);
+  } finally { process.kill(-lateWatcher.pid); }
+  check('a first check that failed for another reason is repeated, and the certificate then served');
   check('the client address the server limits by is the connection peer, whatever the client claims');
   for (const target of ['/', '/index.html', '/assets/app.js', '/settings?tab=accounts']) {
     const plain = await new Promise((resolve, reject) => http.get({ host: '127.0.0.1', port: webPlain, path: target, headers: { Host: hostname } },

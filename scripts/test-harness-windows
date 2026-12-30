@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Checks the Windows installer (deploy/windows/harness.ps1) in Microsoft's PowerShell container: PSScriptAnalyzer with no
+# findings, including the rules that hold it to Windows PowerShell 5.1, then its Pester tests. Hyper-V is replaced by
+# functions there, so this proves the script's own decisions, not Hyper-V. Needs Docker; the two modules are kept in artifacts/.
+set -Eeuo pipefail
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+readonly IMAGE=mcr.microsoft.com/powershell:7.5-ubuntu-24.04@sha256:042240d57ec9e47e511033b92625a8d95875ee5860af3015992c248b58a8be81
+modules=$root/artifacts/powershell
+
+fetch() { # name version bytes sha256
+  "$root/scripts/fetch-pinned-archive" "https://www.powershellgallery.com/api/v2/package/$1/$2" "$3" "$4" "$modules/$1.zip"
+}
+fetch Pester 6.3.0 490587 cb60972ace947c6f4ca37b4d32fef91b49bfc317bc3a66fddf74d4193fc2a3a2
+fetch PSScriptAnalyzer 1.25.0 14658674 14e634c828eb98efb9f40b2918ba90f139ed5eccdf663a2a747736d996995d60
+
+docker run --rm --network none --user "$(id -u):$(id -g)" --env HOME=/tmp \
+  --volume "$root/deploy/windows:/source:ro" --volume "$modules:/modules:ro" "$IMAGE" pwsh -NoProfile -Command '
+    $ErrorActionPreference = "Stop"; $ProgressPreference = "SilentlyContinue"
+    foreach ($name in "Pester", "PSScriptAnalyzer") { Expand-Archive "/modules/$name.zip" "/tmp/$name"; Import-Module "/tmp/$name/$name.psd1" }
+    $findings = @(Invoke-ScriptAnalyzer -Path /source/harness.ps1 -Settings /source/PSScriptAnalyzerSettings.psd1)
+    $findings | Format-Table RuleName, Line, Message -Wrap
+    if ($findings) { exit 1 }
+    "PSScriptAnalyzer: no findings"
+    Invoke-Pester -Path /source/harness.Tests.ps1 -Output Detailed -CI:$false -PassThru | ForEach-Object { exit [int]($_.Result -ne "Passed") }'
