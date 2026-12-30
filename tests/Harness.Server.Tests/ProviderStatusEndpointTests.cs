@@ -468,6 +468,24 @@ public sealed class ProviderStatusEndpointTests
         Assert.DoesNotContain("sensitive", text, StringComparison.Ordinal);
     }
 
+    // Ollama, LM Studio, or a proxy that passes only /v1: judged by the missing route alone, one outage would never end.
+    [Theory]
+    [InlineData(404, 200, null)]
+    [InlineData(405, 200, null)]
+    [InlineData(404, 502, "The server answered its model list (GET /v1/models) with HTTP 502. Check the server's own log.")]
+    [InlineData(404, 401, "The server answered its model list (GET /v1/models) with HTTP 401. It requires authentication: check the provider's credential in Settings → Providers.")]
+    [InlineData(503, 200, "The server answered its health check (GET /health) with HTTP 503. The server is up but not ready; its model may still be loading.")]
+    public async Task ProviderStatus_OfAServerWithoutAHealthRouteIsThatOfItsModelList(int health, int models, string? detail)
+    {
+        var handler = new StubHandler(request => new HttpResponseMessage((HttpStatusCode)(request.RequestUri!.AbsolutePath.EndsWith("/health", StringComparison.Ordinal) ? health : models)));
+        var provider = new ProviderConfig(Guid.NewGuid(), null, "Test", ProviderTypes.Vllm, new Uri("http://provider.invalid/prefix/"), "m", TimeSpan.FromSeconds(30), true, 0);
+
+        var status = await new ProviderStatusProbe(new StubHttpClientFactory(handler)).GetStatusAsync(provider, TestContext.Current.CancellationToken);
+
+        Assert.Equal((detail is null ? ProviderHealthState.Reachable : ProviderHealthState.Unavailable, detail), (status.State, status.Detail));
+        Assert.Equal(health == 503 ? ["/prefix/health"] : new[] { "/prefix/health", "/prefix/v1/models" }, handler.Requests.Select(item => item.Uri.AbsolutePath));
+    }
+
     [Fact]
     public async Task ProviderStatus_NamesTheTransportFailure_AndHasNoDetailWhenReachable()
     {
