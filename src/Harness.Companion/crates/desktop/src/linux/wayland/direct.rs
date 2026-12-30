@@ -42,6 +42,8 @@ const BTN_MIDDLE: u32 = 0x112;
 const WHEEL_CLICK: f64 = 15.0;
 /// `XKB_V1` in `wl_keyboard`.
 const KEYMAP_FORMAT: u32 = 1;
+/// Longest the compositor may take to answer a new connection.
+const START_WAIT: Duration = Duration::from_secs(5);
 const PRESSED: u32 = 1;
 const RELEASED: u32 = 0;
 
@@ -111,7 +113,27 @@ pub(super) struct DirectControl {
 
 impl DirectControl {
     pub fn start() -> Result<Self, DesktopError> {
-        let connection = Connection::connect_to_env().map_err(failed)?;
+        Self::start_within(Connection::connect_to_env().map_err(failed)?, START_WAIT)
+    }
+
+    /// The library waits for the compositor without a limit, and the caller holds the lock that turning direct control off
+    /// needs. So a thread of its own waits, and ends with the connection when the answer takes too long.
+    fn start_within(connection: Connection, limit: Duration) -> Result<Self, DesktopError> {
+        let socket = UnixStream::from(connection.backend().poll_fd().try_clone_to_owned().map_err(failed)?);
+        let (started, wait) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("direct-control-start".into())
+            .spawn(move || {
+                let _ = started.send(Self::start_on(connection));
+            })
+            .map_err(failed)?;
+        wait.recv_timeout(limit).unwrap_or_else(|_| {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+            Err(failed("the desktop's compositor does not answer"))
+        })
+    }
+
+    fn start_on(connection: Connection) -> Result<Self, DesktopError> {
         let (globals, mut queue) = registry_queue_init::<Events>(&connection).map_err(failed)?;
         let handle = queue.handle();
         let seat: WlSeat = globals.bind(&handle, 1..=1, ()).map_err(failed)?;
@@ -629,6 +651,15 @@ no_events! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_compositor_that_does_not_answer_is_given_up() {
+        let (ours, mut silent) = UnixStream::pair().unwrap();
+        assert!(DirectControl::start_within(Connection::from_socket(ours).unwrap(), Duration::from_millis(200)).is_err());
+        // The end of the connection is what lets the waiting thread go.
+        silent.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        std::io::Read::read_to_end(&mut silent, &mut Vec::new()).unwrap();
+    }
 
     #[test]
     fn a_shared_screen_is_matched_by_name_then_position_and_never_guessed() {
