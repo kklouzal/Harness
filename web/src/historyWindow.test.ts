@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  compactionAnchorHeld, compareRunOrder, historyCutLinked, historyFloorAfterRead, historyFloorOfSnapshot, historyHoldsRun, historyListPath, historyRelease,
+  compareRunOrder, historyCutLinked, historyFloorAfterRead, historyFloorOfSnapshot, historyHoldsRun, historyListPath, historyRelease,
   historyWindowCut, readHistoryWindowStart, releasedHistoryFloor, withinHistoryWindow, HISTORY_RELEASE_ITEMS, HISTORY_WINDOW_ITEMS,
   type HistoryCutRow,
 } from './historyWindow.ts'
@@ -263,13 +263,4 @@ test('a release keeps what a read of the new window returns, and rows of runs it
   assert.deepEqual([message('r3', undefined, 4), message('r3', undefined, 5), message(null, '2026-01-01T00:00:03Z')].map(inside.message),
     [false, true, true])
   assert.deepEqual(runs.map(inside.run), [false, true, true])
-})
-
-test('a summary boundary is held when the rows hold its cutoff', () => {
-  const rows = { messages: [{ id: 'm1', runId: 'r1' }], reasoningMessages: [{ runId: 'r2' }],
-    toolExecutions: [{ runId: 'r3', providerTurnId: 'p1' }] }
-  const boundary = (cutoffKind: 'ordinary_turn' | 'run' | 'provider_turn', cutoffSourceId: string) => ({ cutoffKind, cutoffSourceId })
-  assert.deepEqual([boundary('ordinary_turn', 'm1'), boundary('ordinary_turn', 'm2'), boundary('provider_turn', 'p1'),
-    boundary('provider_turn', 'p2'), boundary('run', 'r1'), boundary('run', 'r2'), boundary('run', 'r3'), boundary('run', 'r4')]
-    .map((item) => compactionAnchorHeld(item, rows)), [true, false, true, false, true, true, true, false])
 })

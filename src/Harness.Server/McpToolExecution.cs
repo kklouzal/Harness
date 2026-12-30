@@ -38,7 +38,7 @@ internal sealed class McpToolExecutor(McpStore store, McpConnectionManager conne
         if (target is null)
             return Failed(binding, "not_found", $"MCP server '{binding.ServerName}' was removed from Settings; nothing was sent.");
         if (!target.Server.Enabled)
-            return Failed(binding, "server_disabled", $"An Administrator disabled MCP server '{binding.ServerName}'; nothing was sent.");
+            return Failed(binding, "server_disabled", $"An Administrator switched MCP server '{binding.ServerName}' off; nothing was sent.");
         if (!target.Present)
             return Failed(binding, "not_found", $"MCP server '{binding.ServerName}' no longer advertises '{binding.ToolName}'; nothing was sent.");
         // The run may still advertise it: its prompt stays as it is (docs/mcp.md#changes-during-a-run).

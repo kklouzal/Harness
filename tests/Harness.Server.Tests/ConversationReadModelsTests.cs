@@ -107,7 +107,7 @@ public sealed class ConversationReadModelsTests
     public void MessageAndReasoningDecodersKeepCompletionUsageAndEmptyAttachmentList()
     {
         var id = Guid.NewGuid(); var conversation = Guid.NewGuid(); var run = Guid.NewGuid();
-        WithRow([id, conversation, null, null, "user", "text 😀", Created, null, false], reader =>
+        WithRow([id, conversation, null, null, "user", "text 😀", Created, null, false, null, null], reader =>
         {
             var result = global::MessageResponse.Read(reader);
             Assert.Equal(id, result.Id);
@@ -118,7 +118,7 @@ public sealed class ConversationReadModelsTests
             Assert.Empty(result.Attachments);
             Fields(result, "id", "conversationId", "runId", "runSequence", "role", "content", "createdAt", "attachments", "completionTokens");
         });
-        WithRow([id, conversation, run, 4, "assistant", "answer", Created, 17L, true], reader =>
+        WithRow([id, conversation, run, 4, "assistant", "answer", Created, 17L, true, null, null], reader =>
         {
             var result = global::MessageResponse.Read(reader);
             Assert.Equal(run, result.RunId);
@@ -185,7 +185,7 @@ public sealed class ConversationReadModelsTests
     {
         var id = Guid.NewGuid(); var conversation = Guid.NewGuid(); var cutoff = Guid.NewGuid();
         WithRow([id, conversation, null, null, "succeeded", "message", cutoff, 6L, 140L, 70L,
-            null, 80L, 1000L, "tokens", "archive", "recent", null, Created, Created, "Provider", "Model", true], reader =>
+            null, 80L, 1000L, "tokens", 13, null, Created, Created, "Provider", "Model", true], reader =>
         {
             var result = global::ConversationCompactionResponse.Read(reader);
             Assert.Equal(id, result.Id);
@@ -194,11 +194,11 @@ public sealed class ConversationReadModelsTests
             Assert.Equal(70, result.OutputUsage);
             Assert.Null(result.ContextUsageBefore);
             Assert.Equal("tokens", result.ContextUsageUnit);
-            Assert.Equal("archive", result.ArchiveContent);
+            Assert.Equal(13, result.SummaryBytes);
             Assert.True(result.Active);
             Fields(result, "id", "conversationId", "parentCompactionId", "triggerRunId", "status", "cutoffKind", "cutoffSourceId",
                 "sourceUnitCount", "sourceUsage", "outputUsage", "contextUsageBefore", "contextUsageAfter", "contextUsageMaximum",
-                "contextUsageUnit", "archiveContent", "recentContent", "error", "createdAt", "completedAt", "providerName", "providerModel", "active");
+                "contextUsageUnit", "summaryBytes", "error", "createdAt", "completedAt", "providerName", "providerModel", "active");
         });
     }
 

@@ -342,8 +342,11 @@ public sealed partial class ConversationEventsTests
                 await using var seed = new NpgsqlCommand($"""
                     INSERT INTO messages(id,owner_user_id,conversation_id,role,content,created_at)
                     VALUES(@message,@owner,@conversation,'user',repeat(chr(1),1048576),'2026-01-01');
-                    INSERT INTO runs(id,owner_user_id,conversation_id,status,completed_at)
-                    VALUES(@run,@owner,@conversation,'succeeded',statement_timestamp());
+                    INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at)
+                    VALUES(@run,@owner,@conversation,'running',statement_timestamp());
+                    -- With the message and the tool output more than one snapshot carries: summaries no longer bring their texts.
+                    INSERT INTO run_steering_requests(id,owner_user_id,conversation_id,run_id,request_id,content,disposition,delivery_status)
+                    SELECT gen_random_uuid(),@owner,@conversation,@run,'queued-'||n,repeat(chr(1),20000),'queued','pending' FROM generate_series(1,30) n;
                     INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,
                         sequence,run_sequence,provider_call_id,command,status,stdout,stderr,exit_code,
                         requested_at,started_at,completed_at)
@@ -377,6 +380,7 @@ public sealed partial class ConversationEventsTests
                 Assert.Equal(10, state.GetProperty("toolExecutions").GetArrayLength());
                 Assert.All(state.GetProperty("toolExecutions").EnumerateArray(), row => Assert.Equal(65536, row.GetProperty("stdout").GetString()!.Length));
                 Assert.Equal(3, state.GetProperty("compactions").GetArrayLength());
+                Assert.Equal(30, state.GetProperty("queuedTurns").GetArrayLength());
                 Assert.True(System.Text.Encoding.UTF8.GetByteCount(state.GetRawText()) <= ConversationEvents.MaxSnapshotBytes);
             }
             finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }

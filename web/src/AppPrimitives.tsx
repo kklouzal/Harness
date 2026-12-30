@@ -16,6 +16,7 @@ import { workspaceClasses, type WorkspaceViewId } from './viewArchitecture.ts'
 import { useStableCallback } from './workspaceControls.ts'
 import type { ContentLoader, ContentState } from './contentLoader.ts'
 import type { ToolOutput } from './toolOutput.ts'
+import type { CompactionText } from './compactionText.ts'
 import { sessionResourceUrl } from './sessionTransport.ts'
 import { FileDiffView, ToolCallDetails } from './ToolCallDetails.tsx'
 import { BackgroundCommand } from './BackgroundCommand.tsx'
@@ -91,30 +92,33 @@ function compactionUsage(
     : `${compactByteCount(usage)} of the ${compactByteCount(maximum)} transcript limit${percentage}`
 }
 
-const compactionDuration = (compaction: ConversationCompaction): string | null =>
-  compaction.completedAt ? compactElapsed(compaction.createdAt, compaction.completedAt) : null
+/** What a summary changed: the size before and after it. */
+function compactionReduction({ contextUsageBefore: before, contextUsageAfter: after, contextUsageMaximum: maximum, contextUsageUnit: unit }: ConversationCompaction): string | null {
+  if (before === null) return null
+  if (after === null) return compactionUsage(before, maximum, unit)
+  const share = maximum === null ? '' : ` (${(before / maximum * 100).toFixed(0)}% → ${(after / maximum * 100).toFixed(0)}%)`
+  return unit === 'tokens' ? `${compactTokenCount(before)} → ${compactTokenCount(after)} tokens${share}`
+    : `${compactByteCount(before)} → ${compactByteCount(after)}${share}`
+}
 
-export function ConversationCompactionBubble({ compaction }: { compaction: ConversationCompaction }) {
-  const duration = compactionDuration(compaction)
-  const before = compactionUsage(
-    compaction.contextUsageBefore,
-    compaction.contextUsageMaximum,
-    compaction.contextUsageUnit,
-  )
-  const after = compactionUsage(
-    compaction.contextUsageAfter,
-    compaction.contextUsageMaximum,
-    compaction.contextUsageUnit,
-  )
-  const usageSummary = compaction.contextUsageAfter === null
-    ? `${before} · current estimate refreshes after compaction`
-    : `${before} → ${after}`
-  const isContextReset = compaction.status === 'succeeded'
-    && compaction.sourceUsage === 0
-    && compaction.archiveContent === ''
-    && compaction.recentContent === ''
-  if (compaction.status === 'pending') {
-    return (
+/**
+ * One time that the agent's context was summarized or cleared. Finished ones are dividers of the transcript, at the place
+ * where it happened; the text of a summary is read when its divider is opened.
+ */
+export function ConversationCompactionBubble({ compaction, text = null }: {
+  compaction: ConversationCompaction
+  text?: ContentLoader<CompactionText> | null
+}) {
+  const [open, setOpen] = useState(false)
+  const wanted = open && (compaction.summaryBytes ?? 0) > 0 ? compaction.id : null
+  const state = useLoadedContent(text, wanted)
+  useEffect(() => {
+    if (wanted !== null) text?.request(wanted)
+  }, [text, wanted])
+  const duration = compaction.completedAt ? compactElapsed(compaction.createdAt, compaction.completedAt) : null
+  if (compaction.status !== 'succeeded') {
+    const before = compactionUsage(compaction.contextUsageBefore, compaction.contextUsageMaximum, compaction.contextUsageUnit)
+    if (compaction.status === 'pending') return (
       <article className="compaction-bubble compaction-pending" aria-label="Context summarization in progress">
         {/* Live-region roles are not permitted on article; they wrap its content. */}
         <div role="status">
@@ -123,8 +127,6 @@ export function ConversationCompactionBubble({ compaction }: { compaction: Conve
         </div>
       </article>
     )
-  }
-  if (compaction.status === 'failed') {
     return (
       <article className="compaction-bubble compaction-failed" aria-label="Context summarization failed">
         <div role="alert">
@@ -137,45 +139,49 @@ export function ConversationCompactionBubble({ compaction }: { compaction: Conve
       </article>
     )
   }
-  if (isContextReset) {
-    return (
-      <article className={`compaction-bubble compaction-complete${compaction.active && compaction.activeKnown !== false ? ' active' : ''}`} aria-label="Conversation context cleared">
-        <div role="status">
-          <div className="message-header">
-            <strong>Context cleared</strong>
-            <span>{duration ?? 'ready'}</span>
-          </div>
-          <p>The transcript remains available here. The next model turn starts with no earlier conversation context.</p>
-        </div>
-      </article>
-    )
-  }
+  const inUse = compaction.active && compaction.activeKnown !== false
+  const className = `compaction-bubble compaction-complete${inUse ? ' active' : ''}`
+  const time = <time dateTime={compaction.createdAt}>{formatDateTime(compaction.createdAt)}</time>
+  if (compaction.sourceUsage === 0 && compaction.summaryBytes === 0) return (
+    <article className={className} aria-label="Conversation context cleared">
+      <div className="message-header"><strong>Context cleared</strong><span>{time}</span></div>
+      <p>The agent starts here without the earlier conversation. You can still read it above.</p>
+    </article>
+  )
+  const results = compaction.cutoffKind === 'tool_results'
+  const count = compaction.sourceUnitCount
+  const reduction = compactionReduction(compaction)
+  const loaded = state?.status === 'loaded' ? state.value : null
   return (
-    <article className={`compaction-bubble compaction-complete${compaction.active && compaction.activeKnown !== false ? ' active' : ''}`} aria-label="Conversation context boundary">
-      <details>
+    <article className={className} aria-label={results ? 'Tool results summarized' : 'Context summarized'}>
+      <details onToggle={(event) => setOpen(event.currentTarget.open)}>
         <summary>
-          <strong>{compaction.activeKnown === false ? 'Context boundary (current status unavailable)'
-            : compaction.active ? 'Current context boundary' : 'Earlier context summarization'}</strong>
-          <span>{usageSummary}{duration ? ` · ${duration}` : ''}</span>
+          <strong>{results ? `${count} tool ${count === 1 ? 'result' : 'results'} summarized` : 'Context summarized'}</strong>
+          <span>{reduction ? `${reduction} · ` : ''}{time}</span>
         </summary>
-        <p className="compaction-explanation">
-          {compaction.activeKnown === false
-            ? 'This summary records the context condensed at this point. Its current use by an execution scope is unavailable.'
-            : compaction.active
-            ? 'Older model-context messages and tool interactions above this line are represented by the summary below. Newer context below remains verbatim.'
-            : 'At this point, older model-context messages and tool interactions above were replaced by this summary. This summary is no longer active; context below this marker was still verbatim at the time.'}
-        </p>
-        {compaction.archiveContent && <div className="compaction-summary">
-          <strong>Archive summary</strong>
-          <MessageBody content={compaction.archiveContent} kind="plain" />
-        </div>}
-        {compaction.recentContent && <div className="compaction-summary">
-          <strong>Recent summary</strong>
-          <MessageBody content={compaction.recentContent} kind="plain" />
-        </div>}
-        <p className="compaction-meta">
-          {compaction.sourceUnitCount} {compaction.sourceUnitCount === 1 ? 'segment' : 'segments'} condensed · {compaction.providerName} · {compaction.providerModel}
-        </p>
+        <p className="compaction-explanation">{results
+          ? 'To save space, the agent works with these short versions of older tool results. The full results stay in this history.'
+          : `Here the older part of the conversation was replaced by a summary for the agent. The full messages stay in this history.${
+            compaction.activeKnown === false ? '' : inUse ? ' The agent works with this summary now.' : ' A later summary or a cleared context has replaced it.'}`}</p>
+        {compaction.summaryBytes === 0 ? <p className="content-status">The text of this summary was removed.</p>
+          : open && !loaded && <LoadedContentStatus noun="summary" retry={() => text?.retry(compaction.id)} state={state} />}
+        {loaded && <>
+          {loaded.archiveContent && <div className="compaction-summary">
+            <strong>{loaded.recentContent ? 'Summary of the older part' : 'Summary'}</strong>
+            <MessageBody content={loaded.archiveContent} kind="plain" />
+          </div>}
+          {loaded.recentContent && <div className="compaction-summary">
+            <strong>{loaded.archiveContent ? 'Summary of the more recent part' : 'Summary'}</strong>
+            <MessageBody content={loaded.recentContent} kind="plain" />
+          </div>}
+          {loaded.toolResults.map((result) => <div className="compaction-summary" key={result.toolExecutionId}>
+            <strong>{result.toolName}</strong>
+            <MessageBody content={result.summary} kind="plain" />
+          </div>)}
+        </>}
+        {!results && <p className="compaction-meta">
+          {count} {count === 1 ? 'segment' : 'segments'} condensed{duration ? ` in ${duration}` : ''} · {compaction.providerName} · {compaction.providerModel}
+        </p>}
       </details>
     </article>
   )
@@ -792,7 +798,7 @@ function ToolBubble({ tool, groupOpen, outputLoader, mcpResourceLinks }: {
       <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
         <summary>{presentation.summary}</summary>
         {presentation.phaseNote && <p className="tool-phase-note">{presentation.phaseNote}</p>}
-        {groupOpen && open && <ToolMediaPreview tool={tool} expanded={true} />}
+        {groupOpen && open && <ToolMediaPreview tool={tool} expanded={true} receipt={output?.stdout} />}
         {diff && <FileDiffView diff={diff} />}
         {summary && <div className="tool-result-summary">
           <p>{summary.headline}</p>
@@ -831,6 +837,8 @@ type QuestionInteractionState = 'active' | 'queued' | 'closed'
 // A question can be rendered in a memoized tool group, a terminal message or
 // above the composer. Update the card without rebuilding the transcript cache.
 export const QuestionWaitingForSelection = createContext<string | null>(null)
+/** The agent or subagent whose questions are shown, named on their cards; null when it is not known. */
+export const QuestionAgentName = createContext<string | null>(null)
 
 /**
  * A one-step answer a surface offers for one question, beside its choices: a coding conversation's
@@ -866,6 +874,8 @@ export function UserQuestionCard({
   const promptId = useId()
   const state = submitted ? 'queued' : interaction
   const waitingForSelection = useContext(QuestionWaitingForSelection) === tool.id
+  const agentName = useContext(QuestionAgentName)
+  const heading = agentName ? `Question from ${agentName}` : 'Assistant question'
   const switchingMode = action?.questionId === tool.id && action.busy
   const busy = dismissing || waitingForSelection || switchingMode
   // Choosing an option replaces what would be sent, but does not erase a typed answer.
@@ -899,14 +909,14 @@ export function UserQuestionCard({
 
   return (
     <article
-      aria-label="Assistant question"
+      aria-label={heading}
       className={`ask-user-card ask-user-${state}`}
       ref={card}
       tabIndex={-1}
     >
       <form onSubmit={submit}>
         <div className="ask-user-header">
-          <strong>Assistant question</strong>
+          <strong>{heading}</strong>
           <span>
             <span role="status">{state === 'closed' ? 'Closed' : state === 'queued' ? 'Response queued'
               : dismissing ? 'Dismissing…' : switchingMode ? 'Switching to Build…'

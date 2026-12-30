@@ -79,7 +79,10 @@ export type McpConversationServer = {
   name: string
   status: McpServerStatus | null
   lastError: string | null
+  /** This conversation's choice, which stays while the server itself is off (status `disabled`). */
   enabled: boolean
+  /** Status `disabled` because an Administrator removed the server, not because it is switched off. */
+  removed: boolean
   capabilities: McpCapabilities | null
   offerPrompts: boolean
   credentialMode: McpCredentialMode
@@ -239,6 +242,8 @@ export function readMcpConversationSelection(value: unknown): McpConversationSel
       status: status(s.status, `${path}.status`),
       lastError: optionalText(s.lastError, MAX_MESSAGE, `${path}.lastError`),
       enabled: flag(s.enabled, `${path}.enabled`),
+      // A server older than the field sends none.
+      removed: s.removed === undefined ? false : flag(s.removed, `${path}.removed`),
       capabilities: capabilities(s.capabilities, `${path}.capabilities`),
       offerPrompts: flag(s.offerPrompts, `${path}.offerPrompts`),
       credentialMode,
@@ -396,13 +401,15 @@ export function mcpHeaderSummary(selection: McpConversationSelection): string {
   if (selection.totals.enabledTools === 0) return 'Off'
   return `${toolCount(selection.totals.enabledTools)} · ${approximateTokens(selection.totals.tokenEstimate)}`
 }
+/** On in this conversation and not switched off or removed by an Administrator. */
+export const mcpServerInUse = (server: McpConversationServer) => server.enabled && server.status !== 'disabled'
 /** A per-account server this account has not entered its own credential for: its tools are not offered to this account's runs. */
 export const mcpNeedsOwnCredential = (server: McpConversationServer) => server.credentialMode === 'per_account' && server.ownCredential === false
 /** What the account enters for a per-account server, in the words Account → MCP servers uses: "sign-in" or "credential". */
 export const mcpOwnCredentialNoun = (server: McpConversationServer) => server.ownCredentialKind === 'credential' ? 'credential' : 'sign-in'
-/** An enabled server that cannot serve its tools right now. */
+/** An enabled server that cannot serve its tools right now. One that an Administrator switched off is as intended. */
 export const mcpServerNeedsAttention = (server: McpConversationServer) =>
-  server.enabled && (server.status === 'failed' || server.status === 'sign_in_required' || server.status === 'disabled')
+  server.enabled && (server.status === 'failed' || server.status === 'sign_in_required' || server.removed)
 
 // ---- Completions (composer arguments and resource-template variables) ----
 

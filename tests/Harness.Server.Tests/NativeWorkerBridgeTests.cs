@@ -394,7 +394,7 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
 
     public static TheoryData<string> Violations => new()
     {
-        "unadvertised", "repeated", "out-of-order", "unknown-field", "after-terminal", "unadmitted", "oversized-frame", "negative-usage",
+        "unadvertised", "out-of-order", "unknown-field", "after-terminal", "unadmitted", "oversized-frame", "negative-usage",
         "padded-heartbeat", "padded-tool"
     };
 
@@ -410,11 +410,6 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
             {
                 case "unadvertised":
                     await turn.ToolAsync("call-1", "not_advertised");
-                    break;
-                case "repeated":
-                    await turn.ToolAsync("call-1", "exec");
-                    await turn.ReadReplyAsync();
-                    await turn.ToolAsync("call-1", "exec");
                     break;
                 case "out-of-order":
                     await turn.WriteAsync(new NativeFrame(7, NativeFrameTypes.Content, Text: "x"));
@@ -459,8 +454,7 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         }, "exec");
         await Assert.ThrowsAsync<CodexAppServerProtocolException>(() =>
             worker.Client.ExecuteTurnAsync(TurnCall(provider), provider, request, Token).WaitAsync(TimeSpan.FromSeconds(60), Token));
-        Assert.True(dispatched.Count <= 1);
-        if (violation != "repeated") Assert.Empty(dispatched);
+        Assert.Empty(dispatched);
     }
 
     [Fact]
@@ -731,6 +725,73 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
             return Task.FromResult(new HarnessToolResult("receipt", true));
         }, "exec"), Token).WaitAsync(TimeSpan.FromSeconds(60), Token);
         Assert.Equal(step, seen);
+    }
+
+    // A stopped turn that the native side kept says so to a server that reads it, and so does a call the provider refused itself.
+    [Fact]
+    public async Task AStoppedTurnsKeptThreadReachesTheServer()
+    {
+        var provider = Provider(ProviderTypes.ClaudeCode, Guid.NewGuid());
+        var kept = new NativeKeptTurn("session", "turn", 1);
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var worker = await ScriptedWorker.StartAsync(async turn =>
+        {
+            started.TrySetResult();
+            await turn.CancelRequested.WaitAsync(TimeSpan.FromSeconds(10));
+            await turn.WriteAsync(new NativeFrame(turn.NextSeq(), NativeFrameTypes.Terminal,
+                Failure: new(NativeFailure.Cancelled, "stopped", new HarnessPartialTurn("Half", null, kept))));
+        });
+        var stopped = worker.Client.ExecuteTurnAsync(TurnCall(provider), provider, new([HarnessMessage.User("Hello")], provider.Model), caller.Token);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10), Token);
+        await caller.CancelAsync();
+        var failure = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => stopped.WaitAsync(TimeSpan.FromSeconds(30), Token));
+        Assert.Equal(new HarnessPartialTurn("Half", null, kept), Assert.IsAssignableFrom<IHarnessProviderStreamFailure>(failure).PartialTurn);
+    }
+
+    [Fact]
+    public async Task ACallTheProviderRefusedAndARepeatedIdReachTheServer()
+    {
+        var provider = Provider(ProviderTypes.ClaudeCode, Guid.NewGuid());
+        await using var worker = await ScriptedWorker.StartAsync(async turn =>
+        {
+            foreach (var call in new NativeWireToolCall[] { new("call-1", "Bash", "{}", Refusal: "No such tool."), new("call-2", "exec", "{}"), new("call-2", "exec", "{}") })
+            {
+                await turn.WriteAsync(new NativeFrame(turn.NextSeq(), NativeFrameTypes.Tool, Call: call));
+                await turn.ReadReplyAsync();
+            }
+            await turn.TerminalAsync(Done);
+        });
+        var calls = new List<(string, string, string?)>();
+        await worker.Client.ExecuteTurnAsync(TurnCall(provider), provider, ToolRequest(provider, (invocation, _) =>
+        {
+            calls.Add((invocation.Call.CallId, invocation.Call.Name, invocation.Call.Refusal));
+            return Task.FromResult(new HarnessToolResult("receipt", true));
+        }, "exec"), Token).WaitAsync(TimeSpan.FromSeconds(60), Token);
+        Assert.Equal([("call-1", "Bash", "No such tool."), ("call-2", "exec", null), ("call-2", "exec", null)], calls);
+    }
+
+    // A server from before this release refuses a frame with a field it does not know, so its worker sends none.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ARefusedCallIsNamedOnlyToAServerThatAsked(bool asked)
+    {
+        var written = new MemoryStream();
+        var provider = Provider(ProviderTypes.ClaudeCode, Guid.NewGuid());
+        await using var session = new NativeTurnSession(written, Token, TimeSpan.FromHours(1), kept: asked);
+        var request = session.BuildRequest(MinimalStart(provider) with { Callbacks = new(true, false, false, false, false, false, false, false, false) }, "/managed");
+        var call = request.OrderedToolCallback!(new(new HarnessToolCall("call-1", "Bash", "{}") { Refusal = "No such tool." }, []), Token);
+        if (asked)
+        {
+            await TestWait.UntilAsync(() => written.Length > 0);
+            Assert.Contains("No such tool.", Encoding.UTF8.GetString(written.ToArray()), StringComparison.Ordinal);
+        }
+        else
+        {
+            await Assert.ThrowsAsync<ProviderProtocolException>(() => call);
+            Assert.Equal(0, written.Length);
+        }
     }
 
     private sealed class BlockingStream : MemoryStream

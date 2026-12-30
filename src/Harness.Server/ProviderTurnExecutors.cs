@@ -492,10 +492,12 @@ internal static class CodexMessageTranslator
 
         if (resumedThread)
         {
-            if (messages.Count != 1)
+            // Messages that arrived without a turn of their own in the thread (a heartbeat's notice) go before the new one.
+            if (messages.Any(message => message.Kind != HarnessMessageKind.User))
                 throw new InvalidOperationException(
-                    "A resumed Codex thread accepts only the new Harness user message.");
-            return new(messages[0].Content!, null, []);
+                    "A resumed Codex thread accepts only new Harness user messages.");
+            return new(messages[^1].Content!, null,
+                [.. messages.Take(messages.Count - 1).Select(message => TextMessage("user", "input_text", message.Content!))]);
         }
 
         var historyStart = 0;
@@ -541,6 +543,8 @@ internal static class CodexMessageTranslator
         return new(contextCheckpointResume ? ContextCheckpointResumeInput : messages[^1].Content!,
             developerInstructions, historyItems);
     }
+
+    internal static JsonElement AssistantText(string text) => TextMessage("assistant", "output_text", text);
 
     private static JsonElement TextMessage(string role, string contentType, string text) =>
         JsonSerializer.SerializeToElement(new

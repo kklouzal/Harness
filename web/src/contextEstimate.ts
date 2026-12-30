@@ -43,7 +43,7 @@ export function captureContextEstimateSource(input: {
     runs.map((run) => [run.id, run.status]),
     compactions.map((compaction) => [compaction.id, compaction.status, compaction.active, compaction.activeKnown ?? true,
       compaction.parentCompactionId, compaction.cutoffKind, compaction.cutoffSourceId,
-      compaction.archiveContent, compaction.recentContent, compaction.completedAt]),
+      compaction.summaryBytes, compaction.completedAt]),
   ]
 }
 

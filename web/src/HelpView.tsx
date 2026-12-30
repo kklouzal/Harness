@@ -93,7 +93,7 @@ const applePlatform = typeof navigator !== 'undefined' && isApplePlatform(naviga
 const viewPurposes: Record<WorkspaceViewId, string> = {
   chat: 'Talk with your agents, or work with one on a coding project.',
   cron: 'Prompts an agent runs on a schedule.',
-  agents: 'Each agent’s name, system prompt, step limit and active memory.',
+  agents: 'Each agent’s name, system prompt, step limit, number of subagents and active memory.',
   devices: 'Connect computers, SSH hosts and voice satellites.',
   'memory-wiki': 'The pages an agent has remembered, with their upkeep.',
   'skill-library': 'Procedures learned from past work or written by you, shared by all your agents.',
@@ -177,13 +177,13 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
               <li><strong>Edit</strong> puts a message back in the box. Sending the edit hides the original message and everything after it, then continues from there.</li>
             </ul>
             <p>Use the controls beside the title for the provider, model and thinking level. On a phone, tap the model name. If the list fails to load, choose <strong>Reload models</strong>. <strong>MCP</strong> selects the tool servers available to this conversation. You can filter by tool name inside a server. Clear the filter to select all tools or none.</p>
-            <p>You can change <strong>MCP</strong> at any time, also while the agent or its subagents work. A tool you switch off stops at once: a call already sent completes, and the next one is refused. A tool you switch on reaches the agent at its next step. With Codex and Claude Code it comes with the next turn, and a running subagent gets it with its next task.</p>
+            <p>You can change <strong>MCP</strong> at any time, also while the agent or its subagents work. A tool you switch off stops at once: a call already sent completes, and the next one is refused. A tool you switch on reaches the agent at its next step. With Codex and Claude Code it comes with the next turn, and a running subagent gets it with its next task. A server that an Administrator switched off is shown as off; what you chose for it is kept.</p>
             <h4>Send another message while the agent works</h4>
             <ul>
               <li><strong>Queue</strong> adds a separate turn. You can edit or delete a waiting message until it is sent.</li>
-              <li><strong>Steer</strong> gives the first waiting message to the running agent at its next pause. Messages with files always wait for their own turn.</li>
+              <li><strong>Steer</strong> gives the first waiting message to the running agent at its next step. A command that has run for 5 seconds moves to the background, so the agent does not make you wait for it. Until the agent has the message, it stands at the end of the chat as waiting, and <strong>Take back</strong> returns it to the queue. Afterwards it stays in the chat where the agent got it. Messages with files always wait for their own turn.</li>
               <li>With Claude Code, <strong>Interrupt</strong> stops the work and sends that message as the next turn.</li>
-              <li><strong>Stop</strong> or <kbd>Esc</kbd> ends the current run. The next queued message follows. When viewing a subagent, <kbd>Esc</kbd> and <strong>Stop subagent</strong> stop only that subagent. <strong>Stop main</strong> stops the parent run.</li>
+              <li><strong>Stop</strong> or <kbd>Esc</kbd> ends the current run. What the agent did and wrote so far stays in the conversation, and it goes on from there after your next message. The next queued message follows. When viewing a subagent, <kbd>Esc</kbd> and <strong>Stop subagent</strong> stop only that subagent. <strong>Stop main</strong> stops the parent run.</li>
             </ul>
             <p>Up to 20 messages per conversation wait on the server, in order, across tabs and devices. They still run if you close the page. Additional messages wait in this tab for room. If the agent has stopped to ask a question and all 20 slots are full, answer or delete a queued message before adding another.</p>
             <p>Editing a queued message keeps its place in line. If it changes in another tab, select <strong>Review the current message</strong> to compare it with your text. <strong>Use text as draft</strong> keeps your text without sending it or moving the queued files and skills. <strong>Cancel edit</strong> leaves the queue alone.</p>
@@ -192,8 +192,8 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <p>When the queue is on hold and no work is running, <strong>Clear context</strong> and <strong>Compact</strong> leave the queue intact. This can also happen if a deletion stops work and then fails. Editing an earlier message puts the edit first. Deleting the conversation discards the queue after showing how many messages will be lost.</p>
             <p>The title shows when work is running, waiting to start, paused for a provider or compacting. <strong>Paused until</strong> shows an agent’s timer and reason. Choose <strong>Cancel</strong> to prevent that timer from resuming the conversation.</p>
             <h4>Manage context and display options</h4>
-            <p>The line under the message box shows how much of the model’s context the conversation uses. Harness summarizes older history as context fills. <strong>Compact</strong> summarizes it now. <strong>Clear context</strong> starts with empty model context, ends the task ledger and keeps your messages on screen. On a phone, both actions are under <strong>Context</strong> beside Send.</p>
-            <p>To give the conversation more room, choose the arrow at the top right of the conversation: it puts the provider, model, thinking, node and MCP controls away and brings them back. <strong>Stop</strong> stays, and so does <strong>MCP</strong> while a server needs your attention. After a reply, <strong>Usage</strong> at the end of the line under the message box does the same for token counts and speeds. This browser remembers both choices.</p>
+            <p>The line at the message box shows how much of the model’s context the conversation uses. Harness summarizes older history as context fills. A divider stays in the chat where that happened; open it to read the summary the agent works with. <strong>Compact</strong> summarizes it now. <strong>Clear context</strong> starts with empty model context, ends the task ledger and keeps your messages on screen. On a phone, both actions are under <strong>Context</strong> beside Send.</p>
+            <p>To give the conversation more room, choose the arrow at the top right of the conversation: it puts the provider, model, thinking, subagents, node and MCP controls away and brings them back. <strong>Stop</strong> stays, and so does <strong>MCP</strong> while a server needs your attention. After a reply, <strong>Usage</strong> at the end of the line at the message box does the same for token counts and speeds; on a phone they are away until you ask for them. This browser remembers both choices.</p>
             <p>Open the gear beside <strong>Skills</strong> to change what you see.</p>
             <ul>
               <li><strong>Expand Tools</strong> opens tool groups, which start collapsed.</li>
@@ -238,6 +238,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <p>In Chat, select <strong>New project</strong>. Create an empty project, copy an agent’s workspace or clone a GitHub repository. Store it on the server or a network share. Open the project under <strong>Projects</strong> and select <strong>New conversation</strong> there. Each coding conversation has its own branch and working folder.</p>
             <p>Coding works on a one-machine installation (k3s) and on Kubernetes clusters. A server that runs with Docker Compose has no execution environments, so it offers Chat only.</p>
             <p>The bar above the messages shows the branch and its state. Use <strong>Plan</strong> to read and propose changes without editing files. Switch to <strong>Build</strong> to carry them out. Harness commits file changes to the conversation’s branch when a turn finishes.</p>
+            <p>The project’s files, commands and git stay on Harness. To let the agent use one of your computers as well, for its screen, its files or a test there, choose it under <strong>Device</strong> above the messages. In Plan mode the agent can only look at a device: it cannot run commands, change files or use the mouse and keyboard there.</p>
             <h4>Follow a long task</h4>
             <p>For a longer task, the main agent keeps a <strong>Task ledger</strong> above the messages: the goal, its parts, and which subagents work on them. Open it to read each part, or choose a subagent’s name to see its work. A part marked <strong>Needs you</strong> says what you must decide or provide. Answer in a message.</p>
             <p>When the agent stops with parts it could go on with and nobody is working, Harness sends it back to work, at most three times in a row without progress. This uses tokens without a new message from you. Administrators change the number or turn the ledger off in Settings → Runtime → Task ledger.</p>
@@ -258,14 +259,16 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <WorkspaceSurfaceHeader title="Subagents" description="An agent can hand parts of a task to a team of subagents it starts itself." />
             <p>In a coding conversation, the main agent leads. It splits larger work into parts, gives them to subagents, then checks and combines the results. It makes small changes itself. In a chat, the agent decides when a subagent helps.</p>
             <p>Each member’s row shows its state and token use. Open it to read the transcript, then choose <strong>Back to Main</strong> to return. Only the main conversation takes your messages. <strong>Team messages</strong> shows what members sent each other.</p>
+            <p>Choose <strong>Subagents</strong> above the rows to close the list and give the messages its room. One line stays: it says how many members work, wait and are done, and keeps a button for a member that failed. This browser remembers your choice.</p>
             <p><strong>Stop subagent</strong> stops that member’s current run. The main agent learns that you stopped it and may resume it later. An ended row shows who stopped it or which time or token limit it reached.</p>
+            <p><strong>You decide how many work at the same time.</strong> Set the number of subagents for an agent in <strong>Agents</strong>, or for one conversation in its <strong>Subagents</strong> field at the top. <strong>Automatic</strong> lets the agent decide. With <strong>None</strong> it does all the work itself. A number from 1 to 32 is the most that may be at work at once, counting subagents of subagents. You can change it while the agent works: subagents already at work go on, and the agent reads the new number with your next message.</p>
             <p>The <strong>turn budget</strong> covers the whole team. Once it runs out, all members stop and no others start. As many subagents work at once as the provider serves; the others wait for a place. Administrators set limits in Settings → Runtime → Subagents. Ended members retire after the configured inactivity period (one hour by default). Each row shows when, and Harness keeps the transcript.</p>
           </section>
 
           <section className={workspaceClasses.surface} id="help-agents">
             <WorkspaceSurfaceHeader title="Agents and memory" description="An agent is a name, a system prompt and its own memory and workspace." />
             <h4>Configure an agent</h4>
-            <p>In <strong>Agents</strong>, edit the name, system prompt, step limit and when long commands move to the background. Voice channels use the gender setting to distinguish speech about the agent from speech addressed to it. Choose <strong>New chat</strong> to start a conversation with this agent.</p>
+            <p>In <strong>Agents</strong>, edit the name, system prompt, step limit, number of subagents and when long commands move to the background. Voice channels use the gender setting to distinguish speech about the agent from speech addressed to it. Choose <strong>New chat</strong> to start a conversation with this agent.</p>
             <p><strong>Instruction files</strong> previews the workspace instructions for each run. Harness reads <code>AGENTS.md</code>, falling back to <code>CLAUDE.md</code>. Subagents use <code>SUBAGENTS.md</code> when present. Coding conversations use the project’s files.</p>
             <p>Deleting an agent removes its conversations, history, memory, cron jobs and channel bindings. Your skills stay in the Skill Library.</p>
             <h4>Let the agent check on something</h4>
@@ -337,9 +340,10 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
           <section className={workspaceClasses.surface} id="help-devices">
             <WorkspaceSurfaceHeader title="Devices and SSH" description="Places other than the Harness server where your agents can run commands." />
             <h4>Connect a computer</h4>
-            <p>Choose <strong>Add device</strong> and read the access notice before installing the Harness companion. A registered computer lets conversations run commands, read and write files and, where available, see and control its desktop. Choose where tools run with the node selector in Chat.</p>
+            <p>Choose <strong>Add device</strong> and read the access notice before installing the Harness companion. A registered computer lets conversations run commands, read and write files and, where available, see and control its desktop. Choose where tools run with the node selector in Chat, also while a reply is being written: the change counts from the next message. In a coding conversation the project stays on Harness, and <strong>Device</strong> chooses the computer the agent uses besides it.</p>
             <p>On Arch Linux, <strong>Add device</strong> lists what to install first. On Hyprland and Sway, agents can see the screen you share, but use the mouse and keyboard only after someone at that computer turns on <strong>Direct control</strong> in the companion’s Settings. It can be turned off there at any time.</p>
-            <p>A device asks before deleting outside <strong>approved folders</strong>, writing to protected or system files, or running commands that could damage the system. Review the card in Chat. These checks help prevent accidents. Commands still run with the installer’s permissions.</p>
+            <p>While an agent looks at a computer’s screen or uses its mouse or keyboard, a soft glow lights the edges of that screen. To turn it off, choose <strong>Turn Off Screen Glow</strong> in the companion’s menu.</p>
+            <p>A device asks before deleting outside <strong>approved folders</strong>, writing to protected or system files, or running commands that could damage the system. Review the card in Chat. A subagent’s request appears in the conversation you started. These checks help prevent accidents. Commands still run with the installer’s permissions.</p>
             <h4>Cancel setup or revoke access</h4>
             <p>Use <strong>Discard</strong> to cancel an unused setup. If registration has finished, open <strong>All devices</strong> and select the computer. Check <strong>Used by</strong> before choosing <strong>Remove registration</strong>. Conversations, bindings and cron jobs set to that computer will lose access.</p>
             <h4>Connect an SSH host</h4>
@@ -423,7 +427,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
             <ul>
               <li><strong>Providers</strong> shows outages and the next connection attempt. Waiting conversations resume when the provider returns.</li>
               <li><strong>Runtime</strong> sets limits for context, commands, terminals, subagents and goals, and turns the task ledger on or off. <strong>Rules</strong> restricts tool calls and commands. <strong>Storage</strong> explains what Harness retains and for how long.</li>
-              <li><strong>MCP servers</strong> connects tools using either one shared credential or each person’s credentials from Account → MCP servers.
+              <li><strong>MCP servers</strong> connects tools using either one shared credential or each person’s credentials from Account → MCP servers. The switch beside a server turns it off for every account without losing its settings or what each conversation chose.
                 For a shared sign-in, reopen the waiting page to continue. Restart replaces the pending attempt. Cancel sign-in keeps existing access.
                 Sign out removes the shared tokens and closes every account’s connections to that server.</li>
               <li><strong>Web Search</strong> and <strong>eBay</strong> hold the keys for web and listing searches.</li>
@@ -438,6 +442,7 @@ export function HelpView({ administrator, topic, revision, open }: HelpNavigatio
               <div><dt><kbd>{shortcut}</kbd></dt><dd>Open Go to from anywhere. In a terminal the key stays with the terminal.</dd></div>
               <div><dt><kbd>Enter</kbd> / <kbd>Shift</kbd>+<kbd>Enter</kbd></dt><dd>In the message box: send, or start a new line.</dd></div>
               <div><dt><kbd>/</kbd></dt><dd>At the start of a message: open the command menu. <kbd>↑</kbd> <kbd>↓</kbd> choose, <kbd>Tab</kbd> completes, <kbd>Enter</kbd> completes or, once the name is typed in full, runs the command; <kbd>Esc</kbd> closes.</dd></div>
+              <div><dt>Any letter</dt><dd>On a conversation, with the keyboard in no field: start writing. The character goes into the message box, and so does what you paste.</dd></div>
               <div><dt><kbd>Esc</kbd></dt><dd>Close the open dialog, menu or status panel, or take back an armed Confirm. While you edit a message, cancel the edit. With nothing open and the message box or the page in use, stop the running response. In a terminal the key stays with the terminal.</dd></div>
               <div><dt><kbd>Tab</kbd> from the top</dt><dd>The first stops are <strong>Skip to workspace</strong> and, in a conversation, <strong>Skip to message composer</strong>.</dd></div>
             </dl>

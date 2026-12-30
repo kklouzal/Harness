@@ -47,7 +47,9 @@ die() { printf '%serror:%s %s\n' "$red" "$plain" "$*" >&2; exit 1; }
 ok() { printf '  %s✓%s %s\n' "$green" "$plain" "$*"; }
 bad() { printf '  %s✗%s %s\n' "$red" "$plain" "$*"; }
 
-kc() { KUBECONFIG=$KUBECONFIG_PATH k3s kubectl "$@"; }
+# kubectl waits without end for an API server that accepts a connection and then says nothing: a caller that must not hang
+# sets $kubectl_limit, the seconds one call may take.
+kc() { KUBECONFIG=$KUBECONFIG_PATH ${kubectl_limit:+timeout --foreground -k 5 "$kubectl_limit"} k3s kubectl "$@"; }
 
 # k3s names its node after the host name, lower-cased; avahi announces <first label>.local.
 node_name() { hostname | tr '[:upper:]' '[:lower:]'; }
@@ -690,7 +692,7 @@ install_release() { # release
 
 cmd_status() {
   require_root status
-  local release; release=$(current_release)
+  local kubectl_limit=20 release; release=$(current_release)
   [[ -n $release ]] || die "Harness is not installed (sudo harness install)"
   echo "Release:  $release"
   echo "Open:     https://$(site_get HOSTNAME)/   (address $(site_get ADDRESS))"
@@ -700,7 +702,7 @@ cmd_status() {
 
 cmd_doctor() {
   require_root doctor
-  local fix=0 failures=0
+  local fix=0 failures=0 kubectl_limit=20 server_runs=0
   if [[ ${1:-} == --fix ]]; then fix=1; lock; fi # repairs apply and restart, like the other commands
   local release; release=$(current_release)
   check() { if "$@" >/dev/null 2>&1; then return 0; else return 1; fi; }
@@ -720,6 +722,7 @@ cmd_doctor() {
   local name
   for name in "${PARTS[@]}"; do
     if check kc -n harness rollout status "$name" --timeout=10s; then ok "$name is running"
+      if [[ $name == deploy/harness-server ]]; then server_runs=1; fi
     else bad "$name is not running"; failures=$((failures+1))
       if (( fix )); then kc -n harness rollout restart "$name" >/dev/null && info "restarted $name"; else info "see: sudo harness logs ${name##*/harness-}"; fi
     fi
@@ -742,8 +745,9 @@ cmd_doctor() {
     open) bad "network policies are NOT enforced: the server reached the web proxy"; failures=$((failures+1)); info "see: sudo cilium status" ;;
     *) bad "could not check network policies (is the server running?)"; failures=$((failures+1)) ;;
   esac
-  local execution='' execution_status=0
-  execution=$(execution_probe "$release") || execution_status=$?
+  # The server answers this one, and a container may take minutes to start.
+  local execution='' execution_status=1
+  if (( server_runs )); then execution_status=0; execution=$(kubectl_limit=600 execution_probe "$release") || execution_status=$?; fi
   case $execution_status in
     0) ok "coding and commands work: $execution" ;;
     3) warn "$execution" ;;
@@ -753,12 +757,12 @@ cmd_doctor() {
   esac
   # kubectl diff exits 0 for no difference, 1 for differences and above 1 when it could not compare.
   local difference='' diff_status=0
-  difference=$(kc diff --server-side --force-conflicts -f "$RELEASES/$release/rendered.yaml" 2>/dev/null) || diff_status=$?
+  difference=$(kubectl_limit=60 kc diff --server-side --force-conflicts -f "$RELEASES/$release/rendered.yaml" 2>/dev/null) || diff_status=$?
   if (( diff_status == 0 )); then ok "running configuration matches release $release"
   elif (( diff_status > 1 )); then bad "could not compare the running configuration with release $release"; failures=$((failures+1))
     info "see: sudo k3s kubectl diff --server-side -f $RELEASES/$release/rendered.yaml"
   else bad "running configuration differs from release $release ($(grep -c '^[-+] ' <<<"$difference") changed lines)"; failures=$((failures+1))
-    if (( fix )); then if apply_release "$release"; then info "reapplied release $release"; else info "release $release could not be reapplied (see above)"; fi; else info "fix: sudo harness doctor --fix"; fi; fi
+    if (( fix )); then if kubectl_limit=300 apply_release "$release"; then info "reapplied release $release"; else info "release $release could not be reapplied (see above)"; fi; else info "fix: sudo harness doctor --fix"; fi; fi
 
   step "Machine"
   # Not repaired here: a missing marker can mean the disk under /srv/harness is not mounted.
@@ -770,7 +774,7 @@ cmd_doctor() {
   if ip -o -4 addr show | awk '{ split($4, part, "/"); print part[1] }' | grep -qxF "$address"; then ok "address $address"
   else bad "this machine no longer has the address $address (it is now $(default_address))"; failures=$((failures+1))
     info "fix: reserve an address for it in your router, then: sudo harness install --address <that address>"; fi
-  local disk; disk=$(df -BG --output=avail "$DATA" | tail -n 1 | tr -dc 0-9)
+  local disk; disk=$(df -BG --output=avail "$DATA" 2>/dev/null | tail -n 1 | tr -dc 0-9) || disk=0 # no such folder
   if (( disk >= 10 )); then ok "free disk under $DATA: $disk GiB"; else bad "only $disk GiB free under $DATA"; failures=$((failures+1)); fi
   local latest; latest=$(list_backups | tail -n 1)
   if [[ -n $latest ]] && (( $(date +%s) - $(stat -c %Y "$latest") < 8 * 86400 )); then ok "latest backup: $(basename "$latest")"

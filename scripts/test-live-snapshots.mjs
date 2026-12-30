@@ -53,7 +53,6 @@ try {
   const conversationId = '22222222-2222-4222-8222-222222222222', otherId = '33333333-3333-4333-8333-333333333333'
   const stamp = '2026-10-06T00:00:00Z'
   let fixtureRuns = [], fixtureSessions = [], fixtureCompactions = [], fixtureExecJobs = [], fixtureTools = []
-  let compactionAttemptsOverride = null
   const compactionResponses = []
   const execJobResponses = []
   let failRuns = false
@@ -79,7 +78,11 @@ try {
   const snapshot = complete => ({ conversationId, agentId, messages: complete ? messages : messages.slice(-2), runs: fixtureRuns,
     reasoningMessages: [], toolExecutions: fixtureTools, execJobs: fixtureExecJobs, interactiveSessions: fixtureSessions, compactions: complete ? fixtureCompactions : fixtureCompactions.slice(-1), taskLedger: null,
     coverage: { ...coverage(complete), compactionsComplete: complete || fixtureCompactions.length <= 1 } })
+  // Fixture rows hold a summary's text; the lists and the live state name its size, and a read of its own returns it.
+  const listed = ({ archiveContent, recentContent, ...row }) => ({ ...row,
+    summaryBytes: archiveContent === null ? null : archiveContent.length + recentContent.length })
   const emit = async (type, value) => {
+    if (type === 'conversation-state') value = { ...value, compactions: value.compactions.map(listed) }
     if (type === 'conversation-state') assert.equal(isConversationState(value, conversationId), true)
     assert.ok(await page.evaluate(([type, value]) => window.__liveFixture.emit(type, value), [type, value]) > 0)
   }
@@ -125,19 +128,15 @@ try {
     }
     if (pathname === `/api/conversations/${conversationId}/compactions`) {
       if (url.searchParams.get('succeededOnly') === 'true') {
-        const before = url.searchParams.get('beforeId')
-        const index = before === null ? fixtureCompactions.length : fixtureCompactions.findIndex(row => row.id === before)
-        assert.ok(index >= 0)
-        // The real semantic-boundary endpoint excludes failed attempts, including
-        // when a contradictory attempt is the newest row in this fault fixture.
-        const boundary = fixtureCompactions.slice(0, index).filter(row => row.status === 'succeeded').at(-1)
-        const rows = boundary ? [boundary] : []
-        compactionResponses.push({ query: url.search, ids: rows.map(row => row.id), archives: rows.map(row => row.archiveContent) })
-        return route.fulfill({ json: rows })
+        throw new Error('Nothing precedes a first list of fewer than 50 rows')
       }
-      const rows = compactionAttemptsOverride ?? fixtureCompactions.slice(-1)
+      const rows = fixtureCompactions
       compactionResponses.push({ query: url.search, ids: rows.map(row => row.id), archives: rows.map(row => row.archiveContent) })
-      return route.fulfill({ json: rows })
+      return route.fulfill({ json: rows.map(listed) })
+    }
+    if (pathname.startsWith(`/api/conversations/${conversationId}/compactions/`)) {
+      const { id, archiveContent, recentContent } = fixtureCompactions.find(row => row.id === pathname.split('/').at(-1))
+      return route.fulfill({ json: { id, archiveContent, recentContent, toolResults: [] } })
     }
     if (pathname === `/api/conversations/${conversationId}/tool-executions`) return route.fulfill({ json: fixtureTools })
     if (pathname === `/api/conversations/${conversationId}/exec-jobs`) {
@@ -500,18 +499,14 @@ try {
   await emit('conversation-interactive-sessions', {})
   await page.getByRole('button', { name: 'Reload conversation', exact: true }).click()
   await page.locator('[data-transcript-key="message:accepted-local-message"]').waitFor()
-  await page.locator('[data-transcript-key="compaction:summary-2"]').waitFor()
-  checks.push('Same-conversation Reload loads canonical history while the new SSE baseline is delayed')
-  await page.getByRole('button', { name: 'Load older history', exact: true }).click()
-  await page.locator('[data-transcript-key="compaction:summary-1"]').waitFor()
-  await page.getByRole('button', { name: 'Load older history', exact: true }).click()
-  await page.locator('[data-transcript-key="compaction:summary-0"]').waitFor()
+  for (const ordinal of [0, 1, 2]) await page.locator(`[data-transcript-key="compaction:summary-${ordinal}"]`).waitFor()
+  checks.push('Same-conversation Reload loads canonical history, every summary included, while the new SSE baseline is delayed')
   await emit('conversation-state', snapshot(false))
   await emit('conversation-history-invalidated', { conversationId })
   await idle()
   await page.locator('[data-transcript-key="compaction:summary-0"]').waitFor()
   await page.locator('[data-transcript-key="compaction:summary-1"]').waitFor()
-  checks.push('Background reconciliation preserves revealed summary pages and their paging authority')
+  checks.push('Background reconciliation keeps earlier summaries that the live state leaves out')
   const retainedSummary = fixtureCompactions[0]
   fixtureCompactions = []
   await emit('conversation-state', snapshot(true)); await idle()
@@ -600,7 +595,7 @@ try {
   // The live frame queued one follow-up; its current failure supersedes the
   // held read's transient diagnosis while preserving the bounded receipt.
   await page.getByRole('alert').filter({ hasText: 'Fixture history read failed' }).waitFor()
-  assert.match(await fallbackRow.textContent(), /Fallback known summary/)
+  assert.match(await fallbackRow.textContent(), /Context summarized/)
   assert.equal(await page.getByRole('button', { name: 'Stop', exact: true }).count(), 0)
   checks.push('Failed-bootstrap repair keeps live updates visible and preserves known terminal receipts after another failure')
 
@@ -616,7 +611,7 @@ try {
   await held.fulfill({ status: 503, json: { error: 'Discarded failure after fatal receipt' } }).catch(() => {}); held = null
   await idle()
   assert.equal(reads, fallbackFatalReads)
-  assert.match(await fallbackRow.textContent(), /Fallback known summary/)
+  assert.match(await fallbackRow.textContent(), /Context summarized/)
   assert.equal((await page.evaluate(() => window.__liveFixture.urls())).filter(url => url.includes('liveWindow=true')).length, 0)
   await page.getByRole('alert').filter({ hasText: 'conflicting terminal outcomes' }).waitFor()
   checks.push('Conflicting live receipt after failed bootstrap stops and joins repair without replacing known bounded state')
@@ -634,7 +629,7 @@ try {
   await emit('conversation-history-invalidated', { conversationId })
   await page.getByRole('alert').filter({ hasText: 'conflicting terminal outcomes' }).waitFor()
   await idle()
-  assert.match(await fallbackRow.textContent(), /Fallback known summary/)
+  assert.match(await fallbackRow.textContent(), /Context summarized/)
   assert.equal((await page.evaluate(() => window.__liveFixture.urls())).filter(url => url.includes('liveWindow=true')).length, 0)
   checks.push('First successful history repair rejects conflicting terminal receipts already known from bounded live state')
 
@@ -648,30 +643,28 @@ try {
   const newerSummary = { ...fallbackSummary, id: 'newer-summary', parentCompactionId: prunableSummary.id,
     cutoffSourceId: messages.at(-1).id, createdAt: '2026-10-06T00:04:02.500Z', completedAt: '2026-10-06T00:04:02.600Z' }
   fixtureRuns = []; fixtureSessions = []; fixtureCompactions = [prunableSummary, newerSummary]
-  compactionAttemptsOverride = fixtureCompactions
   await page.getByRole('button', { name: 'Reload conversation', exact: true }).click()
   await page.locator('[data-transcript-key="compaction:newer-summary"]').waitFor()
   await idle()
-  await page.getByRole('button', { name: 'Load older history', exact: true }).click()
   const prunableRow = page.locator('[data-transcript-key="compaction:prunable-summary"]')
-  await prunableRow.waitFor()
-  assert.match(await prunableRow.textContent(), /Original archive before privacy pruning/)
+  await prunableRow.locator('summary').click()
+  await prunableRow.getByText('Original archive before privacy pruning', { exact: true }).waitFor()
   await emit('conversation-state', snapshot(false)) // This frame contains only newer-summary.
   await idle()
   const prunedSummary = { ...prunableSummary, archiveContent: '', recentContent: '' }
-  fixtureCompactions = [prunedSummary, newerSummary]; compactionAttemptsOverride = fixtureCompactions
+  fixtureCompactions = [prunedSummary, newerSummary]
   await emit('conversation-history-invalidated', { conversationId })
   await idle()
   assert.doesNotMatch(await prunableRow.textContent(), /Original (archive|recent)/)
-  assert.equal(await prunableRow.count(), 1, 'the pruned historical boundary remains revealed')
+  assert.match(await prunableRow.textContent(), /The text of this summary was removed/, 'the pruned summary keeps its divider')
 
   const staleSummary = { ...prunableSummary, archiveContent: 'Stale payload from captured REST', recentContent: 'Stale recent payload' }
-  fixtureCompactions = [staleSummary, newerSummary]; compactionAttemptsOverride = fixtureCompactions
+  fixtureCompactions = [staleSummary, newerSummary]
   await page.evaluate(() => {
     window.__staleCompactionObserved = false
     window.__compactionWatcher = new MutationObserver(() => {
       const row = document.querySelector('[data-transcript-key="compaction:prunable-summary"]')
-      if (row?.textContent?.includes('Stale payload from captured REST')) window.__staleCompactionObserved = true
+      if (!row?.textContent?.includes('The text of this summary was removed')) window.__staleCompactionObserved = true
     })
     window.__compactionWatcher.observe(document.body, { childList: true, characterData: true, subtree: true })
   })
@@ -682,7 +675,7 @@ try {
     .some(response => response.archives.includes('Stale payload from captured REST')))
   await emit('conversation-state', { ...snapshot(false), compactions: [prunedSummary, newerSummary],
     coverage: { ...coverage(false), compactionsComplete: false } })
-  fixtureCompactions = [prunedSummary, newerSummary]; compactionAttemptsOverride = fixtureCompactions
+  fixtureCompactions = [prunedSummary, newerSummary]
   await held.fulfill({ json: messages }); held = null
   await idle()
   assert.equal(await page.evaluate(() => {
@@ -695,11 +688,11 @@ try {
   // All non-compaction collections are identical across this complete frame.
   // Initial REST captured empty compaction feeds before a new receipt appeared;
   // the missing new ID alone must trigger one canonical follow-up.
-  fixtureCompactions = []; compactionAttemptsOverride = null
+  fixtureCompactions = []
   const beforeBootstrapReads = reads, beforeCompactionResponses = compactionResponses.length
   hold = true
   await page.reload()
-  await eventually(() => held !== null && compactionResponses.length >= beforeCompactionResponses + 2)
+  await eventually(() => held !== null && compactionResponses.length > beforeCompactionResponses)
   assert.ok(compactionResponses.slice(beforeCompactionResponses).every(response => response.ids.length === 0))
   const newBootstrapSummary = { ...newerSummary, id: 'new-bootstrap-summary', parentCompactionId: null,
     archiveContent: 'New compaction after captured bootstrap REST', recentContent: 'New bootstrap recent summary',
@@ -710,7 +703,8 @@ try {
   await page.locator('[data-transcript-key="compaction:new-bootstrap-summary"]').waitFor()
   await idle()
   assert.equal(reads, beforeBootstrapReads + 2, 'the new explicit-complete compaction ID requires one follow-up')
-  assert.match(await page.locator('[data-transcript-key="compaction:new-bootstrap-summary"]').textContent(), /New compaction after captured bootstrap REST/)
+  await page.locator('[data-transcript-key="compaction:new-bootstrap-summary"] summary').click()
+  await page.getByText('New compaction after captured bootstrap REST', { exact: true }).waitFor()
   checks.push('Buffered complete frame with only a new terminal compaction ID repairs an older empty initial REST view')
 
   // Runtime receipts share their monotonic merge at both read boundaries. A

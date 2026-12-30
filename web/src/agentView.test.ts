@@ -14,13 +14,14 @@ test('agent prompt previews stay bounded without splitting the ellipsis budget',
 })
 
 test('agent draft dirtiness compares every persisted editable field exactly', () => {
-  const saved = { name: 'Researcher', systemPrompt: 'Verify every claim.', stepLimit: null, backgroundAfterSeconds: null, gender: 'female' as 'female' | 'male' | null }
+  const saved = { name: 'Researcher', systemPrompt: 'Verify every claim.', stepLimit: null, backgroundAfterSeconds: null, subagentNumber: -1, gender: 'female' as 'female' | 'male' | null }
   assert.equal(agentDraftIsDirty(saved, { ...saved }), false)
   assert.equal(agentDraftIsDirty(saved, { ...saved, name: 'Research lead' }), true)
   assert.equal(agentDraftIsDirty(saved, { ...saved, systemPrompt: 'Verify every claim.\n' }), true)
   assert.equal(agentDraftIsDirty(saved, { ...saved, stepLimit: 40 }), true)
   assert.equal(agentDraftIsDirty({ ...saved, stepLimit: 40 }, { ...saved, stepLimit: 40 }), false)
   assert.equal(agentDraftIsDirty(saved, { ...saved, backgroundAfterSeconds: 60 }), true)
+  assert.equal(agentDraftIsDirty(saved, { ...saved, subagentNumber: 0 }), true)
   assert.equal(agentDraftIsDirty(saved, { ...saved, gender: 'male' }), true)
   assert.equal(agentDraftIsDirty(saved, { ...saved, gender: null }), true)
 })

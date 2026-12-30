@@ -2,14 +2,9 @@ import { api } from './appApi.ts'
 import { isConversationCompaction } from './appState.ts'
 import type { ConversationCompaction } from './appTypes.ts'
 import { compareTimestamps } from './timestampOrder.ts'
-import { createLinkedReadCancellation } from './readCancellation.ts'
 
-export type CompactionPage = { items: ConversationCompaction[]; beforeId: string | null; hasMore: boolean }
-export type InitialCompactions = {
-  items: ConversationCompaction[]
-  attempts: CompactionPage
-  boundary: ConversationCompaction | null
-}
+/** The most rows one compaction list returns. */
+const COMPACTION_PAGE = 50
 
 export class CompactionSnapshotProtocolError extends Error {
   constructor() {
@@ -26,7 +21,7 @@ export const compareCompactions = (left: ConversationCompaction, right: Conversa
 export function latestFailedCompaction(
   compactions: readonly ConversationCompaction[], activeRunId: string | null, latestRunId: string | null,
 ): ConversationCompaction | null {
-  const latest = compactions.at(-1) ?? null
+  const latest = compactions.filter((item) => item.cutoffKind !== 'tool_results').at(-1) ?? null
   return latest?.status === 'failed'
     && (latest.triggerRunId === null || latest.triggerRunId === (activeRunId ?? latestRunId)) ? latest : null
 }
@@ -80,85 +75,41 @@ export function mergeHistoricalCompactions(
   return [...merged.values()].sort(compareCompactions)
 }
 
-/** History pages are chronological, unlike the active-summary-prioritized snapshot. */
-export async function loadCompactionPage(
-  conversationId: string,
-  beforeId: string | null,
-  signal: AbortSignal,
-): Promise<CompactionPage> {
-  const query = beforeId === null ? 'history=true' : `beforeId=${encodeURIComponent(beforeId)}`
-  const items = await api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/compactions?${query}`, { signal })
-  if (!Array.isArray(items) || items.length > 50) throw new Error('Invalid compaction history page.')
-  const seen = new Set<string>()
-  const validated: ConversationCompaction[] = []
-  for (const item of items) {
-    if (!isConversationCompaction(item, conversationId) || seen.has(item.id) || item.id === beforeId)
-      throw new Error('Invalid or nonadvancing compaction history page.')
-    const previous = validated[validated.length - 1]
-    if (previous && compareCompactions(previous, item) >= 0) throw new Error('Compaction history is not chronological.')
-    seen.add(item.id)
-    validated.push({ ...item, activeKnown: true })
-  }
-  return { items: validated, beforeId: validated[0]?.id ?? null, hasMore: validated.length === 50 }
-}
-
-/** One indexed latest/previous successful boundary, independent of failed-tail
- * length. A returned row does not prove another older boundary exists; only an
- * empty lookup establishes exhaustion at this read's snapshot.
+/**
+ * What precedes the lists that a view reads and the live state carries: both hold the newest 50 rows (plus summaries in
+ * use), so a conversation with more has summaries that only a further read finds. `recent` is that first list;
+ * `cover(from)` reads the summaries from the time `from` on (null: all of them), in pages, each at most once, and returns
+ * all it has read, so a caller that had to drop an answer gets those rows with the next one. A view calls it with the
+ * start of the history that it holds, whose dividers are then complete.
  */
-export async function loadSuccessfulCompaction(
-  conversationId: string,
-  before: ConversationCompaction | null,
-  signal: AbortSignal,
-): Promise<ConversationCompaction | null> {
-  signal.throwIfAborted()
-  const query = new URLSearchParams({ succeededOnly: 'true', limit: '1' })
-  if (before) query.set('beforeId', before.id)
-  const items = await api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/compactions?${query}`, { signal })
-  signal.throwIfAborted()
-  if (!Array.isArray(items) || items.length > 1) throw new Error('Invalid successful compaction lookup.')
-  const item: unknown = items[0]
-  if (item === undefined) return null
-  if (!isConversationCompaction(item, conversationId) || item.status !== 'succeeded'
-      || before && compareCompactions(item, before) >= 0)
-    throw new Error('Invalid or nonadvancing successful compaction boundary.')
-  return { ...item, activeKnown: true }
-}
-
-/** The attempt window and semantic boundary have separate cursors/coverage.
- * Initial loading is two bounded reads, never a scan through failed attempts.
- */
-export async function loadRecentCompactions(
-  conversationId: string,
-  signal: AbortSignal,
-): Promise<InitialCompactions> {
-  signal.throwIfAborted()
-  const cancellation = createLinkedReadCancellation(signal)
-  const controller = cancellation.controller
-  const readSignal = controller.signal
-  const reads = [loadCompactionPage(conversationId, null, readSignal),
-    loadSuccessfulCompaction(conversationId, null, readSignal)] as const
-  let attempts: CompactionPage
-  let boundary: ConversationCompaction | null
-  try { [attempts, boundary] = await Promise.all(reads) }
-  catch (reason) {
-    controller.abort()
-    await Promise.allSettled(reads)
-    throw reason
-  } finally { cancellation.dispose() }
-  signal.throwIfAborted()
-  const items = attempts.items.slice()
-  if (boundary) {
-    const index = items.findIndex((item) => item.id === boundary.id)
-    if (index < 0) items.push(boundary)
-    else {
-      const attempt = items[index]!
-      if (attempt.status === 'failed') throw new CompactionSnapshotProtocolError()
-      // A pending attempt can finish between the two snapshot reads. The
-      // successful lookup is a terminal receipt, never replaced by old pending
-      // fields; pointer membership can still be unknown across those snapshots.
-      items[index] = { ...boundary, activeKnown: attempt.active === boundary.active }
+export function createCompactionReader(conversationId: string) {
+  // The oldest row read so far; undefined before the first read, null once nothing older exists.
+  let covered: ConversationCompaction | null | undefined
+  const older = new Map<string, ConversationCompaction>()
+  const page = async (succeededOnly: boolean, signal: AbortSignal): Promise<ConversationCompaction[]> => {
+    const before = covered ?? null
+    const query = new URLSearchParams(succeededOnly ? { succeededOnly: 'true' } : { history: 'true' })
+    if (before) query.set('beforeId', before.id)
+    const items = await api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/compactions?${query}`, { signal })
+    signal.throwIfAborted()
+    if (!Array.isArray(items) || items.length > COMPACTION_PAGE) throw new Error('Invalid compaction history page.')
+    const read: ConversationCompaction[] = []
+    for (const item of items as unknown[]) {
+      if (!isConversationCompaction(item, conversationId) || succeededOnly && item.status !== 'succeeded'
+        || before && compareCompactions(item, before) >= 0) throw new Error('Invalid or nonadvancing compaction history page.')
+      const previous = read[read.length - 1]
+      if (previous && compareCompactions(previous, item) >= 0) throw new Error('Compaction history is not chronological.')
+      read.push({ ...item, activeKnown: true })
     }
+    covered = read.length < COMPACTION_PAGE ? null : read[0]!
+    return read
   }
-  return { items: items.sort(compareCompactions), attempts, boundary }
+  return {
+    recent: (signal: AbortSignal) => { covered = undefined; return page(false, signal) },
+    async cover(from: string | null, signal: AbortSignal): Promise<ConversationCompaction[]> {
+      while (covered !== null && (covered === undefined || from === null || compareTimestamps(covered.createdAt, from) >= 0))
+        for (const item of await page(true, signal)) older.set(item.id, item)
+      return [...older.values()]
+    },
+  }
 }

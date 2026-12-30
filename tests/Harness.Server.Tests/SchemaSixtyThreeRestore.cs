@@ -9,6 +9,9 @@ public static class SchemaSixtyThreeRestore
             IF (SELECT version FROM harness_schema_version) <> 64 THEN RETURN; END IF;
 
         """
+        + DeviceTeamSchemaRollback.Steps
+        + SchemaSixtyThreeTranscriptUndo.Sql
+        + SubagentNumberSchemaRollback.Steps
         + MovedCommandWaitSchemaRollback.Steps
         + """
 

@@ -119,6 +119,50 @@ internal sealed class RunProviderPlaces : IProviderOutageListener
         }
     }
 
+    /// <summary>
+    /// A background job's request (memory, skills, feedback: not a run's) was refused for the rate. Only such jobs wait then, for
+    /// the server's Retry-After, else 1 minute, doubled for each further refusal up to 15: it may well go on serving people's
+    /// requests, and says so to them itself when it does not.
+    /// </summary>
+    internal void BackgroundRefused(ProviderConfig provider, TimeSpan? retryAfter)
+    {
+        var key = ServerKey(provider);
+        TimeSpan delay;
+        lock (_gate)
+        {
+            if (!_servers.TryGetValue(key, out var server)) _servers.Add(key, server = new());
+            var now = _clock.GetUtcNow();
+            if (now - server.BackgroundUntil > ProviderOutageSchedule.RecoveryGrace) server.BackgroundRefusals = 0;
+            // Jobs refused side by side are one refusal.
+            else if (now < server.BackgroundUntil && retryAfter is null) return;
+            delay = LimitDelay(NativeLimitDelay, MaximumNativeLimitDelay, server.BackgroundRefusals++, retryAfter);
+            if (now + delay > server.BackgroundUntil) server.BackgroundUntil = now + delay;
+        }
+        if (_logger.IsEnabled(LogLevel.Information))
+            _logger.LogInformation("Provider {Provider} refused a background request for its rate; the next one in {DelaySeconds:F0} s",
+                provider.Name, delay.TotalSeconds);
+    }
+
+    /// <summary>The server asked for a wait, or refused a background request not long ago: background work waits.</summary>
+    internal bool HoldsBackground(ProviderConfig provider)
+    {
+        lock (_gate)
+            return _servers.TryGetValue(ServerKey(provider), out var server)
+                && (BlockedLocked(server) > TimeSpan.Zero || _clock.GetUtcNow() < server.BackgroundUntil);
+    }
+
+    /// <summary>Why background work leaves the server to its runs for now: they take turns within its rate limit, or use all of its Requests at once.</summary>
+    internal string? BackgroundBusyReason(ProviderConfig provider)
+    {
+        lock (_gate)
+        {
+            if (!_servers.TryGetValue(ServerKey(provider), out var server)) return null;
+            ExpireLimitLocked(server);
+            return server.Allowance is { } allowance ? $"a rate limit of {allowance} requests at once"
+                : server.Stated is { } stated && server.Calls >= stated ? $"{server.Calls} of its {stated} requests at once in use" : null;
+        }
+    }
+
     /// <summary>Joins the readings still in progress, once the lifetime they were started for has ended.</summary>
     internal Task SettleAsync()
     {
@@ -157,7 +201,8 @@ internal sealed class RunProviderPlaces : IProviderOutageListener
     private void ForgetLocked(string key, Server server)
     {
         ExpireLimitLocked(server);
-        if (server.Running == 0 && server.Reading is null && server.Allowance is null && BlockedLocked(server) == TimeSpan.Zero) _servers.Remove(key);
+        if (server.Running == 0 && server.Reading is null && server.Allowance is null && BlockedLocked(server) == TimeSpan.Zero
+            && _clock.GetUtcNow() - server.BackgroundUntil > ProviderOutageSchedule.RecoveryGrace) _servers.Remove(key);
     }
 
     // What the server serves at once as far as Harness knows, before a rate limit.
@@ -273,14 +318,18 @@ internal sealed class RunProviderPlaces : IProviderOutageListener
         }
         var (first, most) = ProviderScope.IsNative(provider.Type) ? (NativeLimitDelay, MaximumNativeLimitDelay)
             : (ProviderTransientRetry.BaseDelay, ProviderTransientRetry.MaxBackoff);
-        var delay = retryAfter is { } asked && asked > TimeSpan.Zero
-            ? asked < ProviderOutageSchedule.MaximumRetryAfter ? asked : ProviderOutageSchedule.MaximumRetryAfter
-            : TimeSpan.FromTicks(Math.Min(first.Ticks << Math.Min(server.Refusals - 1, 8), most.Ticks));
+        var delay = LimitDelay(first, most, server.Refusals - 1, retryAfter);
         if (now + delay > server.BlockedUntil) server.BlockedUntil = now + delay;
         if (lowered && _logger.IsEnabled(LogLevel.Warning))
             _logger.LogWarning("Provider {Provider} limits its rate; at most {Allowance} requests at once, the next in {DelaySeconds:F0} s, until it accepts more",
                 provider.Name, server.Allowance, delay.TotalSeconds);
     }
+
+    // The server's Retry-After, else the first wait, doubled for each refusal before this one.
+    private static TimeSpan LimitDelay(TimeSpan first, TimeSpan most, int refusals, TimeSpan? retryAfter) =>
+        retryAfter is { } asked && asked > TimeSpan.Zero
+            ? asked < ProviderOutageSchedule.MaximumRetryAfter ? asked : ProviderOutageSchedule.MaximumRetryAfter
+            : TimeSpan.FromTicks(Math.Min(first.Ticks << Math.Min(refusals, 8), most.Ticks));
 
     // One more request at once for each round trip that succeeds, but past what a rate limit let through only after a while.
     private void AcceptLocked(Server server, ProviderConfig provider, int epoch)
@@ -325,6 +374,9 @@ internal sealed class RunProviderPlaces : IProviderOutageListener
         internal long Successes;
         internal DateTimeOffset LimitedAt;
         internal DateTimeOffset BlockedUntil;
+        // Refusals of background jobs, which hold back only those.
+        internal int BackgroundRefusals;
+        internal DateTimeOffset BackgroundUntil;
     }
 
     /// <summary>One run's place on its server, which also orders the run's requests while the server limits its rate.</summary>

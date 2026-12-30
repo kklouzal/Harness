@@ -32,7 +32,7 @@ internal sealed partial class NodeRunSession
         if (await ProtectedActionAsync(target, route, request, presence, cancellationToken) is not { } action) return (null, route, request);
         if (action.Requests.Count > 0 || action.Unreadable is { Count: > 0 })
         {
-            var folders = await DeviceApprovedFolders.ForCallAsync(Service.ConnectionString, Claim.OwnerUserId, Claim.ConversationId, device, cancellationToken);
+            var folders = await DeviceApprovedFolders.ForCallAsync(Service.ConnectionString, Claim.OwnerUserId, TeamConversation, device, cancellationToken);
             var decision = DeviceActionDecision.Combine([
                 .. action.Requests.Select(item => DeviceActionPolicy.Classify(item with { ApprovedFolders = folders })),
                 .. action.Unreadable ?? []]);
@@ -239,7 +239,7 @@ internal static class DeviceProtectionReceipts
             "declined" => (NodeErrors.ConfirmationDeclined, "The user declined it, so nothing was run. Do not repeat it unchanged: ask the user, or choose another approach."),
             "expired" => (NodeErrors.ConfirmationExpired, $"The user did not answer {(waited is { } time ? $"within {time.TotalSeconds:0} seconds" : "in time")}, so it was treated as declined and nothing was run. "
                 + $"Do not repeat it unchanged. {approve} Ask them when they are present, or choose another approach."),
-            "unattended" => (NodeErrors.ConfirmationUnavailable, "Nobody can answer in this run (a scheduled run or a subagent), so nothing was run. Tell the user what needs approval: "
+            "unattended" => (NodeErrors.ConfirmationUnavailable, "Nobody can answer in this run (a scheduled run, or a subagent of one), so nothing was run. Tell the user what needs approval: "
                 + (decision.OnceOnly || shown is null
                     ? "it can run only from a conversation where they approve it."
                     : $"they can run it from a conversation and approve it there, or add a folder ({shown}) to the device's approved folders in Devices.")),

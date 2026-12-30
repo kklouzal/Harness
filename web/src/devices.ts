@@ -281,7 +281,7 @@ const TARGET_NAMES: Record<string, string> = {
 export const targetNames = (names: string[]): string => names.map((name) => TARGET_NAMES[name] ?? name).join(', ') || 'Not stated'
 
 /** What an Arch Linux desktop needs before the installer runs, and the lines that start the companion where the desktop does not. */
-export const ARCH_DESKTOPS: Array<{ name: string; commands: string[]; startup: { file: string; lines: string[] } | null }> = (() => {
+export const ARCH_DESKTOPS: Array<{ name: string; commands: string[]; startup: { file: string; lines: string[]; older?: { file: string; lines: string[] } } | null }> = (() => {
   const install = (...packages: string[]) => `sudo pacman -Syu --needed pipewire wireplumber polkit xdg-desktop-portal ${packages.join(' ')}`
   const launcher = '.local/share/harness-companion/harness-companion launcher'
   return [
@@ -290,7 +290,9 @@ export const ARCH_DESKTOPS: Array<{ name: string; commands: string[]; startup: {
     {
       name: 'Hyprland',
       commands: [install('xdg-desktop-portal-hyprland', 'hyprpolkitagent'), 'systemctl --user enable --now hyprpolkitagent'],
-      startup: { file: '~/.config/hypr/hyprland.lua', lines: [`hl.on("hyprland.start", function () hl.exec_cmd("$HOME/${launcher}") end)`] },
+      startup: { file: '~/.config/hypr/hyprland.lua', lines: [`hl.on("hyprland.start", function () hl.exec_cmd("$HOME/${launcher}") end)`],
+        // Before 0.57. There a hyprland.lua, even one made for this line alone, replaces the whole hyprland.conf.
+        older: { file: '~/.config/hypr/hyprland.conf', lines: [`exec-once = $HOME/${launcher}`] } },
     },
     {
       name: 'Sway',

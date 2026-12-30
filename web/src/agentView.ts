@@ -53,7 +53,7 @@ export function isAgentGender(value: unknown): value is AgentGender {
   return value === 'female' || value === 'male'
 }
 
-type AgentEditableFields = { name: string; systemPrompt: string; stepLimit: number | null; backgroundAfterSeconds: number | null; gender: AgentGender | null }
+type AgentEditableFields = { name: string; systemPrompt: string; stepLimit: number | null; backgroundAfterSeconds: number | null; subagentNumber: number; gender: AgentGender | null }
 
 export function agentPromptPreview(prompt: string, maximum = DEFAULT_AGENT_PROMPT_PREVIEW): string {
   const normalized = prompt.trim().replace(/\s+/g, ' ')
@@ -71,6 +71,7 @@ export function agentDraftIsDirty(
   return saved.name !== draft.name || saved.systemPrompt !== draft.systemPrompt
     || saved.stepLimit !== draft.stepLimit
     || saved.backgroundAfterSeconds !== draft.backgroundAfterSeconds
+    || saved.subagentNumber !== draft.subagentNumber
     || saved.gender !== draft.gender
 }
 

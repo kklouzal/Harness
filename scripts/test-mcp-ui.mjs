@@ -194,22 +194,23 @@ const receiptRows = () => ({
     receiptTool(862, 'wiki', [['wiki://pages/parser', 'Parser page']])],
 })
 
-const conversationTool = (state, serverId, tool, enabled) => ({ name: tool.name, kind: tool.kind, harnessName: tool.harnessName, title: tool.title,
+const conversationTool = (item, tool, enabled) => ({ name: tool.name, kind: tool.kind, harnessName: tool.harnessName, title: tool.title,
   description: tool.description, enabled, readOnly: tool.readOnly, tokenEstimate: tool.tokenEstimate, pending: tool.pendingDefinition !== null,
-  unavailableReason: tool.schemaError ? `Not offered: ${tool.schemaError}` : null })
+  unavailableReason: item.status === 'disabled' ? `An Administrator ${item.removed ? 'removed' : 'switched'} this MCP server${item.removed ? '' : ' off'}.`
+    : tool.schemaError ? `Not offered: ${tool.schemaError}` : null })
 function selectionView(state, conversationId) {
   const selected = state.selections[conversationId] ?? {}
   const servers = state.servers.map(item => {
     const row = selected[item.id] ?? { enabled: false, tools: {} }
     const perAccount = item.credentialMode === 'per_account', own = state.own[item.id] !== undefined
-    return { serverId: item.id, name: item.name, enabled: row.enabled,
+    return { serverId: item.id, name: item.name, enabled: row.enabled, removed: item.removed === true,
       status: perAccount ? (own ? null : 'sign_in_required') : item.status,
       lastError: perAccount ? (own ? null : `MCP server '${item.name}' needs your own ${item.authKind === 'oauth' ? 'sign-in' : 'credential'} (Account → MCP servers).`) : item.lastError,
       credentialMode: item.credentialMode, ownCredential: perAccount ? own : null,
       ownCredentialKind: perAccount ? (item.authKind === 'oauth' ? 'sign_in' : 'credential') : null,
       capabilities: item.capabilities, offerPrompts: item.offerPrompts,
       // A per-account server's tools are shown only to an account whose own credential lists them.
-      tools: perAccount && !own ? [] : (state.tools[item.id] ?? []).filter(tool => tool.removedAt === null).map(tool => conversationTool(state, item.id, tool, row.tools[tool.name] ?? false)) }
+      tools: perAccount && !own ? [] : (state.tools[item.id] ?? []).filter(tool => tool.removedAt === null).map(tool => conversationTool(item, tool, row.tools[tool.name] ?? false)) }
   })
   const effective = servers.filter(item => item.enabled && item.ownCredential !== false).flatMap(item => item.tools.filter(tool => tool.enabled && tool.unavailableReason === null))
   return { readOnly: false, newToolsAt: conversationId === busy ? 'next_step' : 'next_turn', servers, totals: { enabledTools: effective.length, tokenEstimate: effective.reduce((sum, tool) => sum + tool.tokenEstimate, 0) } }
@@ -332,7 +333,7 @@ async function route(state, request) {
     const value = mcpServer(created, request.name, { url: request.url, transport: request.transport, authKind: request.authKind,
       oauth: request.authKind === 'oauth' ? signedOut() : null, status: request.authKind === 'oauth' ? 'sign_in_required' : null,
       credential: credentialView(request) ?? { configured: false, headerNames: [] }, allowPrivateNetwork: request.allowPrivateNetwork,
-      trustAnnotations: request.trustAnnotations, defaultEnabled: request.defaultEnabled, enabled: request.enabled, offerPrompts: request.offerPrompts,
+      trustAnnotations: request.trustAnnotations, defaultEnabled: request.defaultEnabled, enabled: request.enabled ?? true, offerPrompts: request.offerPrompts,
       credentialMode: request.credentialMode, accountCredentials: request.credentialMode === 'per_account' ? { count: 0, own: false } : null,
       connectTimeoutSeconds: request.connectTimeoutSeconds, callTimeoutSeconds: request.callTimeoutSeconds, resultModelBytes: request.resultModelBytes })
     state.servers.push(value)
@@ -394,6 +395,11 @@ async function route(state, request) {
     if (!tail && method === 'PUT') {
       const request = body()
       if (request.expectedRevision !== current.revision) return json({ error: 'The server changed since it was read.', code: 'revision_conflict' }, 409)
+      // The switch alone: everything else stays.
+      if (request.url === undefined) {
+        Object.assign(current, { enabled: request.enabled, status: request.enabled ? null : 'disabled', lastError: null, revision: current.revision + 1, updatedAt: stamp(30) })
+        return json(current)
+      }
       if (request.credential.action === 'replace') state.secrets[id] = request.credential
       // A per-account server takes no shared static credential; changing the mode deletes the other mode's credentials.
       if (request.credentialMode === 'per_account' && request.authKind !== 'oauth' && request.credential.action !== 'keep')
@@ -404,7 +410,7 @@ async function route(state, request) {
       const oauth = request.authKind !== 'oauth' ? null : current.oauth === null || request.credential.action !== 'keep' ? signedOut() : current.oauth
       if (oauth?.signedIn === false) Object.assign(current, { status: 'sign_in_required' })
       Object.assign(current, { oauth, url: request.url, transport: request.transport, authKind: request.authKind,
-        allowPrivateNetwork: request.allowPrivateNetwork, trustAnnotations: request.trustAnnotations, defaultEnabled: request.defaultEnabled, enabled: request.enabled,
+        allowPrivateNetwork: request.allowPrivateNetwork, trustAnnotations: request.trustAnnotations, defaultEnabled: request.defaultEnabled,
         offerPrompts: request.offerPrompts, connectTimeoutSeconds: request.connectTimeoutSeconds, callTimeoutSeconds: request.callTimeoutSeconds, resultModelBytes: request.resultModelBytes,
         credential: request.credential.action === 'remove' || (request.credentialMode === 'per_account' && request.authKind !== 'oauth')
           ? { configured: false, headerNames: [] } : credentialView(request) ?? current.credential,
@@ -414,7 +420,6 @@ async function route(state, request) {
       if (modeChanged) Object.assign(current, { status: null, lastError: null })
       // A server that is off reads `disabled`; its error is the last discovery failure, or null.
       if (!current.enabled) Object.assign(current, { status: 'disabled', lastError: null })
-      else if (current.status === 'disabled') Object.assign(current, { status: null, lastError: null })
       return json(current)
     }
     if (!tail && method === 'DELETE') {
@@ -496,10 +501,10 @@ async function route(state, request) {
       const request = body()
       if (state.refuseSelection) return json({ error: 'The database is not available.' }, 503)
       const selected = state.selections[id] ??= {}
-      // Nothing of a server an Administrator disabled or removed can be switched on; switching off always works.
+      // Nothing of a server an Administrator switched off or removed can be switched on; switching off always works.
       if (request.servers.some(change => state.servers.find(item => item.id === change.serverId)?.status === 'disabled'
         && (change.enabled === true || change.tools.some(tool => tool.enabled))))
-        return json({ error: 'An Administrator disabled or removed this MCP server, so it cannot be switched on.', code: 'server_disabled' }, 409)
+        return json({ error: 'An Administrator switched this MCP server off or removed it, so nothing of it can be switched on here.', code: 'server_disabled' }, 409)
       for (const change of request.servers) {
         const row = selected[change.serverId] ??= { enabled: false, tools: {} }
         if (typeof change.enabled === 'boolean') row.enabled = change.enabled
@@ -772,7 +777,10 @@ try {
       await rail.getByRole('button', { name: /docs/ }).click()
       const status = content.getByRole('region', { name: 'Connection', exact: true })
       await status.getByText('Connection refused (docs.mcp.example.com:443).').waitFor()
+      // The server is shown as failed before the test too: wait for the answer itself.
+      const answered = page.waitForResponse(response => new URL(response.url()).pathname === `/api/mcp/servers/${docs}/test`)
       await status.getByRole('button', { name: 'Test connection' }).click()
+      await answered
       await status.locator('.status-chip', { hasText: 'Failed' }).waitFor()
       assert.deepEqual(state.bodies.filter(item => item.path.endsWith('/test')).map(item => [item.path, item.body]),
         [[`/api/mcp/servers/${docs}/test`, { expectedRevision: 1 }]])
@@ -866,7 +874,7 @@ try {
       secretFree(state)
     })
     await check('a stale revision is refused, the current server is loaded and the form offers to take it', async () => {
-      state.servers.find(item => item.id === github).revision += 1
+      Object.assign(state.servers.find(item => item.id === github), { revision: state.servers.find(item => item.id === github).revision + 1, resultModelBytes: 16384 })
       const form = content.getByRole('region', { name: 'Server settings' })
       await form.getByLabel('Call timeout').fill('240')
       await form.getByRole('button', { name: 'Save changes' }).click()
@@ -880,24 +888,43 @@ try {
       await form.getByRole('button', { name: 'Save changes' }).click()
       await content.getByText('github: settings saved.').waitFor()
     })
-    await check('a disabled server says how to enable it and can still be tested', async () => {
+    await check('one switch in the list and in the editor turns a server off and on, saved at once beside a changed form', async () => {
       const form = content.getByRole('region', { name: 'Server settings' })
-      await form.getByLabel('Enabled for every account').uncheck()
-      await form.getByRole('button', { name: 'Save changes' }).click()
-      await content.getByText('github: settings saved.').waitFor()
+      const card = rail.locator('.provider-rail-card', { hasText: 'github' })
+      const inList = card.getByRole('switch', { name: 'Use github' })
+      const inEditor = content.getByRole('switch', { name: 'Use this server' })
+      assert.deepEqual([await inList.isChecked(), await inEditor.isChecked()], [true, true])
+      await form.getByLabel('Call timeout').fill('200')
+      const revision = state.servers.find(item => item.id === github).revision
+      const tests = state.bodies.filter(item => item.path === `/api/mcp/servers/${github}/test`).length
+      // A click, not uncheck(): the switch changes when the save returns.
+      await inList.click()
+      await content.getByText('github is off for every account. Its settings and what each conversation chose are kept.').waitFor()
+      // The switch and nothing else, and no connection for a server that is off.
+      assert.deepEqual(state.bodies.filter(item => item.method === 'PUT' && item.path === `/api/mcp/servers/${github}`).at(-1).body, { expectedRevision: revision, enabled: false, credential: { action: 'keep' } })
+      assert.equal(state.bodies.filter(item => item.path === `/api/mcp/servers/${github}/test`).length, tests)
+      assert.deepEqual([await inList.isChecked(), await inEditor.isChecked()], [false, false])
+      // The rail says it once, at the switch.
+      assert.equal(await card.getByText('Off', { exact: true }).count(), 1)
       const status = content.getByRole('region', { name: 'Connection', exact: true })
-      await status.locator('.status-chip', { hasText: 'Disabled' }).waitFor()
-      await status.getByText(/Disabled for every account: no conversation can use this server\. Turn on “Enabled for every account”/).waitFor()
-      assert.equal(await status.getByText(/Test the connection to reconnect it/).count(), 0)
-      // The rail says it once (the status chip), not twice.
-      assert.equal(await rail.locator('.provider-rail-card', { hasText: 'github' }).getByText('Disabled', { exact: true }).count(), 1)
-      await status.getByRole('button', { name: 'Test connection' }).click()
-      await content.getByText('github: connected, 3 tools listed. It stays disabled for every account until you enable it.').waitFor()
-      await status.scrollIntoViewIfNeeded()
-      await shot('desktop-settings-disabled')
-      await form.getByLabel('Enabled for every account').check()
+      await status.locator('.status-chip', { hasText: 'Off' }).waitFor()
+      await status.getByText(/Off for every account: no agent gets its tools or instructions, and Harness does not connect to it\./).waitFor()
+      // What was typed is still there and can be saved.
+      assert.equal(await form.getByLabel('Call timeout').inputValue(), '200')
+      assert.equal(await form.getByText(/This server changed after you started editing/).count(), 0)
       await form.getByRole('button', { name: 'Save changes' }).click()
       await content.getByText('github: settings saved.').waitFor()
+      assert.equal(state.servers.find(item => item.id === github).enabled, false, 'saving the form leaves the switch')
+      await status.getByRole('button', { name: 'Test connection' }).click()
+      await content.getByText('github: connected, 3 tools listed. It is still off.').waitFor()
+      await status.scrollIntoViewIfNeeded()
+      await shot('desktop-settings-off')
+      await inEditor.focus()
+      await page.keyboard.press('Space')
+      await content.getByText('github is on.', { exact: true }).waitFor()
+      assert.equal(await inList.isChecked(), true)
+      // The switch is disabled while it saves; the keyboard is back on it afterwards.
+      await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Use this server', null, { timeout: 5000 })
       await status.getByRole('button', { name: 'Test connection' }).click()
       await content.getByText('github: connected, 3 tools listed.', { exact: true }).waitFor()
     })
@@ -939,9 +966,10 @@ try {
       const tests = state.bodies.filter(item => item.path.endsWith('/test')).length
       await form.getByRole('button', { name: 'Add server' }).click()
       await content.getByText('lan-wiki added. Connection test: connected, 1 tool listed.', { exact: true }).waitFor()
+      // The form does not carry the server's switch, so saving it never switches a server on or off.
       const posted = state.bodies.filter(item => item.path === '/api/mcp/servers').at(-1).body
       assert.deepEqual(posted, { name: 'lan-wiki', url: 'http://10.0.0.8:8080/mcp', transport: 'sse', authKind: 'headers', allowPrivateNetwork: true,
-        trustAnnotations: false, defaultEnabled: false, enabled: true, offerPrompts: true, connectTimeoutSeconds: 30, callTimeoutSeconds: 120, resultModelBytes: 32768,
+        trustAnnotations: false, defaultEnabled: false, offerPrompts: true, connectTimeoutSeconds: 30, callTimeoutSeconds: 120, resultModelBytes: 32768,
         credentialMode: 'shared', credential: { action: 'replace', headers: { 'X-Api-Key': HEADER_SECRET } } })
       await content.getByRole('heading', { name: 'lan-wiki', level: 2 }).waitFor()
       await content.getByText('Stored headers: X-Api-Key.').waitFor()
@@ -1161,7 +1189,7 @@ try {
       await page.locator('[data-view="chat"] .workspace-rail').getByRole('button', { name: /Busy conversation/ }).click()
       await page.locator('#messages-title', { hasText: 'Busy conversation' }).waitFor()
       await emitState(busy, { running: true })
-      await page.locator('.provider-switch-note', { hasText: 'The provider, model, thinking level and node are locked while work is queued or running.' }).first().waitFor()
+      await page.locator('.provider-switch-note', { hasText: 'The provider, model and thinking level are locked while work is queued or running.' }).first().waitFor()
       assert.equal(await page.locator('#conversation-model').isDisabled(), true)
       await control.getByText('1 tool · ~1.3k tokens').waitFor()
       await control.click()
@@ -1391,7 +1419,7 @@ try {
   sections.add(async () => {
     const { context, page, state, emitState } = await open({ navigation: chatNavigation, role: 'User', setup: (fixture) => {
       withOAuthServers(fixture)
-      Object.assign(fixture.servers.find(item => item.name === 'github'), { status: 'disabled', lastError: 'An Administrator disabled MCP server \'github\'.' })
+      Object.assign(fixture.servers.find(item => item.name === 'github'), { status: 'disabled', lastError: 'An Administrator switched MCP server \'github\' off for every account.' })
       Object.assign(fixture.servers.find(item => item.name === 'docs'), { status: 'failed', lastError: 'no response within 30 s.' })
       fixture.selections[chat][docs] = { enabled: true, tools: {} }
     } })
@@ -1403,17 +1431,33 @@ try {
       await loaded(dialog)
       await dialog.getByText('Its tools cannot be called until an Administrator signs this server in; your selection here is kept.').first().waitFor()
       assert.equal(await dialog.getByRole('button', { name: /^Sign in/ }).count(), 0)
-      await dialog.getByText(/An Administrator disabled MCP server 'github'\. Its tools cannot be called and nothing of it can be switched on; what is on here is kept\./).waitFor()
+      await dialog.getByText(/An Administrator switched MCP server 'github' off for every account\. What this conversation chose is kept and counts again when the server is switched on\./).waitFor()
       await dialog.locator('.mcp-panel-warning', { hasText: 'no response within 30 s.' }).locator('code', { hasText: '/mcp reconnect docs' }).waitFor()
     })
-    await check('a disabled server’s tools can be switched off but nothing of it switched on', async () => {
+    await check('a server that is off is shown as off, with what the conversation chose kept as it is', async () => {
+      const githubSwitch = dialog.getByRole('switch', { name: 'github' })
+      assert.deepEqual([await githubSwitch.isChecked(), await githubSwitch.isDisabled()], [false, true])
+      await dialog.getByText('On here once it is on again · 2 of 3 tools checked').waitFor()
+      await dialog.getByRole('button', { name: 'Show github tools' }).click()
+      const checked = dialog.getByRole('list', { name: 'github tools' }).getByRole('checkbox', { name: /search_issues/ })
+      assert.deepEqual([await checked.isChecked(), await checked.isDisabled()], [true, true])
+      assert.equal(await dialog.getByRole('button', { name: 'Select every github tool' }).isDisabled(), true)
+      if (screenshots) await page.screenshot({ path: `${screenshots}/desktop-chat-panel-server-off.png` })
+      await page.keyboard.press('Escape')
+      await dialog.waitFor({ state: 'detached' })
+    })
+    await check('a removed server’s tools can be switched off but nothing of it switched on', async () => {
+      Object.assign(state.servers.find(item => item.id === github), { removed: true, lastError: 'An Administrator removed MCP server \'github\'.' })
+      await page.locator('.conversation-mcp-button').click()
+      await loaded(dialog)
+      await dialog.getByText('An Administrator removed MCP server \'github\'. Its tools cannot be called.').waitFor()
       await dialog.getByRole('button', { name: 'Show github tools' }).click()
       const tools = dialog.getByRole('list', { name: 'github tools' })
       // On in this conversation: it can be unchecked (and, until saved, checked again); what is off cannot be checked.
       assert.equal(await tools.getByRole('checkbox', { name: /search_issues/ }).isDisabled(), false)
       assert.equal(await tools.getByRole('checkbox', { name: /run_script/ }).isDisabled(), true)
       assert.equal(await dialog.getByRole('button', { name: 'Select every github tool' }).isDisabled(), true)
-      if (screenshots) await page.screenshot({ path: `${screenshots}/desktop-chat-panel-disabled-server.png` })
+      if (screenshots) await page.screenshot({ path: `${screenshots}/desktop-chat-panel-removed-server.png` })
       await tools.getByRole('checkbox', { name: /search_issues/ }).uncheck()
       assert.equal(await tools.getByRole('checkbox', { name: /search_issues/ }).isDisabled(), false)
       await dialog.getByRole('button', { name: 'Save' }).click()
@@ -1430,7 +1474,7 @@ try {
       await dialog.waitFor({ state: 'detached' })
       await page.locator('.conversation-mcp-button').click()
       await loaded(dialog)
-      assert.equal(await dialog.getByRole('switch', { name: 'github' }).isDisabled(), true, 'a disabled server that is off cannot be switched on')
+      assert.equal(await dialog.getByRole('switch', { name: 'github' }).isDisabled(), true, 'a removed server that is off cannot be switched on')
       await page.keyboard.press('Escape')
       await dialog.waitFor({ state: 'detached' })
     })
@@ -1914,11 +1958,14 @@ try {
       const { context, page, state, emitState, shot, overflow } = await open({ viewport, navigation: chatNavigation })
       await page.locator('#messages-title', { hasText: 'Triage parser issues' }).waitFor()
       await emitState(chat)
-      await check(`phone ${width}: the MCP control takes its own header row and the panel is a full-screen sheet`, async () => {
+      await check(`phone ${width}: the MCP control shares one row with the model button and the panel is a full-screen sheet`, async () => {
         const control = page.locator('.conversation-mcp-button')
         await control.getByText('2 tools · ~3.1k tokens').waitFor()
-        const [header, button] = await Promise.all([page.locator('[data-view="chat"] .workspace-content > .workspace-header .workspace-toolbar').boundingBox(), control.boundingBox()])
-        assert.ok(Math.abs(button.width - header.width) < 2, 'the control spans the toolbar row')
+        // The header keeps to two rows on a phone, so that the messages get the height: the title, and these controls.
+        const [toolbar, model, button] = await Promise.all(['.workspace-toolbar', '.conversation-settings-toggle', '.conversation-mcp-button']
+          .map(selector => page.locator(`[data-view="chat"] .workspace-content > .workspace-header ${selector}`).boundingBox()))
+        assert.ok(Math.abs(model.y - button.y) < 2 && toolbar.height <= 48, `one row: ${JSON.stringify({ toolbar, model, button })}`)
+        assert.ok(model.height >= 40 && button.height >= 40 && button.width >= 80, 'both stay easy to touch')
         assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
         await shot(`phone-${width}-chat-header`)
         await control.click()
@@ -2058,7 +2105,7 @@ try {
       await content.getByText('github: settings saved.').waitFor()
       const puts = () => state.bodies.filter(item => item.method === 'PUT' && item.path === `/api/mcp/servers/${github}`).map(item => item.body)
       const expected = (revision, offerPrompts) => ({ expectedRevision: revision, url: 'https://github.mcp.example.com/mcp', transport: 'auto', authKind: 'bearer',
-        allowPrivateNetwork: false, trustAnnotations: false, defaultEnabled: true, enabled: true, offerPrompts, connectTimeoutSeconds: 30, callTimeoutSeconds: 120,
+        allowPrivateNetwork: false, trustAnnotations: false, defaultEnabled: true, offerPrompts, connectTimeoutSeconds: 30, callTimeoutSeconds: 120,
         resultModelBytes: 32768, credentialMode: 'shared', credential: { action: 'keep' } })
       assert.deepEqual(puts(), [expected(4, false)])
       await prompts.getByText('2 prompts listed · not offered as commands').waitFor()

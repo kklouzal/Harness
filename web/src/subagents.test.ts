@@ -4,7 +4,7 @@ import { isConversationState } from './appState.ts'
 import { providerActivityText, type ProviderProgress } from './providerTelemetry.ts'
 import {
   MAX_LISTED_SUBAGENTS, childRunStatus, decodeLinkedSubagents, isActiveSubagent, isLiveSubagent, isSubagentList, teamBudgetLabel, isSubagentTool, mainStatus,
-  subagentBranchLabel, subagentConversationTitle, subagentEndReason, subagentReportIds, subagentStatusDescription, subagentStatusLabel, subagentTree, tokenCountLabel, type Subagent,
+  subagentBranchLabel, subagentConversationTitle, subagentCounts, subagentEndReason, subagentReportIds, subagentStatusDescription, subagentStatusLabel, subagentTree, tokenCountLabel, type Subagent,
 } from './subagents.ts'
 import { decodeSubagentSettings, subagentSettingsError } from './subagentSettings.ts'
 import {
@@ -214,6 +214,14 @@ test('Main reports its own run, waits while children work, and is idle before an
 test('a waiting member is live (the server\'s active states), though Main does not wait for it', () => {
   for (const status of ['queued', 'running', 'waiting'] as const) assert.equal(isLiveSubagent(status), true, status)
   for (const status of ['finished', 'failed', 'cancelled', 'retired', 'idle'] as const) assert.equal(isLiveSubagent(status), false, status)
+})
+
+test('the closed list counts the members that work, wait, are done or were stopped; a failure has its own button there', () => {
+  const texts = (...statuses: Subagent['status'][]) => subagentCounts(statuses.map(status => ({ status }))).map(({ text }) => text)
+  assert.deepEqual(texts('running', 'queued', 'waiting', 'finished', 'retired', 'cancelled', 'failed'), ['1 working', '2 waiting', '2 done', '1 stopped'])
+  assert.deepEqual(texts('finished'), ['1 done'], 'a state that nobody is in is left out')
+  assert.deepEqual(texts('failed'), [])
+  assert.deepEqual(texts(), [])
 })
 
 test('entries label status and explain waiting', () => {

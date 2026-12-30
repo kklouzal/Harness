@@ -11,7 +11,7 @@ import { focusIfDropped } from './focusRestore.ts'
 import { AttachmentInlineMedia, ConfirmButton, Dialog, attachmentKindLabel } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
 import { Icon } from './icons.tsx'
-import type { McpConversationSelection } from './mcp.ts'
+import { mcpServerInUse, type McpConversationSelection } from './mcp.ts'
 import { useMcpArgumentMenu } from './McpCompletion.tsx'
 import { useSlashCommandMenu } from './SlashCommandMenu.tsx'
 import type { CommandCatalog } from './slashCommands.ts'
@@ -29,6 +29,8 @@ type ChatComposerProps = {
   /** Slash-command listings for the autocomplete menu (shared with submission). */
   commandCatalog: CommandCatalog
   messageLabel: string
+  /** The draft's exact size, once the server has measured it. */
+  draftTokens: number | null
   messageContent: string
   executionScopes: ExecutionScopes | null
   executionScopesReady: boolean
@@ -107,7 +109,7 @@ type ChatComposerProps = {
 /** The selected conversation's composer and its queue (the server's entries, then this tab's). Memoized so
  * streaming output re-renders only the live transcript tail, not this form. */
 export const ChatComposer = memo(function ChatComposer({
-  selectedConversationId, commandCatalog, messageLabel, messageContent, executionScopes, executionScopesReady, switchingProvider, resumeRuns, editedQueuedTurn,
+  selectedConversationId, commandCatalog, messageLabel, draftTokens, messageContent, executionScopes, executionScopesReady, switchingProvider, resumeRuns, editedQueuedTurn,
   queuedEditBusy, queuedEditProblem,
   editedTurn, sendingTurnEdit, cancelTurnEdit, queuedTurns, queueHold, queueBlocksIdleActions, editReplacesRewind, failedQueuedTurn, steeringQueuedTurnId, steerInterrupts, stagedAttachments,
   stagedSkills, skillNote, attachSkill, removeStagedSkill, uploadingAttachments,
@@ -182,7 +184,7 @@ export const ChatComposer = memo(function ChatComposer({
   const attachmentInput = useRef<HTMLInputElement>(null)
   const [fileLimitsFor, setFileLimitsFor] = useState<string | null>(null)
   const [resourcePickerFor, setResourcePickerFor] = useState<string | null>(null)
-  const resourceServers = mcpSelection?.servers.filter((server) => server.enabled && server.capabilities?.resources === true) ?? []
+  const resourceServers = mcpSelection?.servers.filter((server) => mcpServerInUse(server) && server.capabilities?.resources === true) ?? []
   const waitingForContext = !executionScopes && !editedTurn && !editedQueuedTurn
   const lengthNote = composerLengthNote(messageContent.length)
   const attachDisabled = Boolean(editedQueuedTurn) || Boolean(editedTurn) || uploadingAttachments || stagedAttachments.length >= MAX_UPLOAD_FILES
@@ -251,42 +253,8 @@ export const ChatComposer = memo(function ChatComposer({
   return (<>
     <form className="message-form" data-composing={composing || undefined} data-composer-more={moreShown || undefined} onSubmit={postMessage}
       onBlur={(event) => { if (!pressed.current && !event.currentTarget.contains(event.relatedTarget)) setLayout('idle') }}>
-      <label htmlFor="message">{messageLabel}</label>
-      {/* Top right, on the label's row. */}
-      <div className="composer-skill-attach" onBlur={(event) => {
-        if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) {
-          setDisplayOptionsFor(null)
-          setSkillPickerFor(null)
-        }
-      }}>
-        <button aria-expanded={skillPickerOpen} aria-haspopup="dialog" aria-label="Attach a skill" className="composer-skill-button"
-          data-skill-picker-toggle="" disabled={!selectedConversationId || Boolean(editedQueuedTurn) || savingEdit}
-          onClick={() => { setDisplayOptionsFor(null); setSkillPickerFor(skillPickerOpen ? null : selectedConversationId) }}
-          title={editedQueuedTurn ? 'A queued message keeps the skills it was queued with.' : 'Attach a skill from the Skill Library to this message'} type="button">
-          <Icon name="sparkles" /><span className="composer-skill-label">Skills</span>{stagedSkills.length > 0 && <span className="count-badge">{stagedSkills.length}</span>}
-        </button>
-        {skillPickerOpen && <SkillPicker onChoose={attachSkill} onClose={() => setSkillPickerFor(null)}
-          returnFocus={textarea} staged={stagedSkills} />}
-        <button aria-controls={displayOptionsOpen ? displayOptionsId : undefined} aria-expanded={displayOptionsOpen}
-          aria-haspopup="dialog" aria-label="Conversation display options" className="composer-skill-button"
-          disabled={!selectedConversationId} ref={displayButton}
-          onClick={() => { setSkillPickerFor(null); setDisplayOptionsFor(displayOptionsOpen ? null : selectedConversationId) }}
-          title="Conversation display options" type="button"><Icon name="gear" /></button>
-        {displayOptionsOpen && <div aria-label="Conversation display options" className="skill-picker composer-display-options"
-          id={displayOptionsId} ref={displayPanel} role="dialog" onKeyDown={(event) => {
-            if (event.key !== 'Escape') return
-            event.preventDefault()
-            event.stopPropagation()
-            closeDisplayOptions()
-          }}>
-          <div className="composer-popover-heading">
-            <strong>Display options</strong>
-            <button className="link-button" type="button" onClick={closeDisplayOptions}>Done</button>
-          </div>
-          <TranscriptViewToggles expandReasoningBlocks={expandReasoningBlocks} setExpandReasoningBlocks={setExpandReasoningBlocks}
-            expandTools={expandTools} setExpandTools={setExpandTools} setShowInjections={setShowInjections} showInjections={showInjections} />
-        </div>}
-      </div>
+      {/* The placeholder and the edit banners say the same to the eye; the size of the draft stands in the status. */}
+      <label className="visually-hidden" htmlFor="message">{messageLabel}</label>
       {executionScopes?.conversationId === selectedConversationId && executionScopes.scopes.some((scope) => scope.kind === 'isolated') && (
         <label>
           Context to continue
@@ -352,7 +320,7 @@ export const ChatComposer = memo(function ChatComposer({
         readOnly={savingEdit}
         maxLength={COMPOSER_MAX_LENGTH}
         placeholder={editedTurn || editedQueuedTurn ? 'Edit your message' : 'Message or / for commands'}
-        rows={2}
+        rows={1}
         value={messageContent}
         onChange={(event) => {
           const conversationId = selectedConversationId
@@ -413,6 +381,40 @@ export const ChatComposer = memo(function ChatComposer({
         <span><button type="button" className="file-limits" aria-haspopup="dialog"
           onClick={() => setFileLimitsFor(selectedConversationId)}>File limits</button></span>
       </div>
+      <div className="composer-skill-attach" onBlur={(event) => {
+        if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) {
+          setDisplayOptionsFor(null)
+          setSkillPickerFor(null)
+        }
+      }}>
+        <button aria-expanded={skillPickerOpen} aria-haspopup="dialog" aria-label="Attach a skill" className="composer-skill-button"
+          data-skill-picker-toggle="" disabled={!selectedConversationId || Boolean(editedQueuedTurn) || savingEdit}
+          onClick={() => { setDisplayOptionsFor(null); setSkillPickerFor(skillPickerOpen ? null : selectedConversationId) }}
+          title={editedQueuedTurn ? 'A queued message keeps the skills it was queued with.' : 'Attach a skill from the Skill Library to this message'} type="button">
+          <Icon name="sparkles" /><span className="composer-skill-label">Skills</span>{stagedSkills.length > 0 && <span className="count-badge">{stagedSkills.length}</span>}
+        </button>
+        {skillPickerOpen && <SkillPicker onChoose={attachSkill} onClose={() => setSkillPickerFor(null)}
+          returnFocus={textarea} staged={stagedSkills} />}
+        <button aria-controls={displayOptionsOpen ? displayOptionsId : undefined} aria-expanded={displayOptionsOpen}
+          aria-haspopup="dialog" aria-label="Conversation display options" className="composer-skill-button"
+          disabled={!selectedConversationId} ref={displayButton}
+          onClick={() => { setSkillPickerFor(null); setDisplayOptionsFor(displayOptionsOpen ? null : selectedConversationId) }}
+          title="Conversation display options" type="button"><Icon name="gear" /></button>
+        {displayOptionsOpen && <div aria-label="Conversation display options" className="skill-picker composer-display-options"
+          id={displayOptionsId} ref={displayPanel} role="dialog" onKeyDown={(event) => {
+            if (event.key !== 'Escape') return
+            event.preventDefault()
+            event.stopPropagation()
+            closeDisplayOptions()
+          }}>
+          <div className="composer-popover-heading">
+            <strong>Display options</strong>
+            <button className="link-button" type="button" onClick={closeDisplayOptions}>Done</button>
+          </div>
+          <TranscriptViewToggles expandReasoningBlocks={expandReasoningBlocks} setExpandReasoningBlocks={setExpandReasoningBlocks}
+            expandTools={expandTools} setExpandTools={setExpandTools} setShowInjections={setShowInjections} showInjections={showInjections} />
+        </div>}
+      </div>
       {stagedAttachments.length > 0 && (
         <ul className="staged-attachments" aria-label="Files ready to send">
           {stagedAttachments.map((attachment) => (
@@ -452,6 +454,7 @@ export const ChatComposer = memo(function ChatComposer({
             title="Exact measurement of a stored-context server snapshot; excludes the draft and transient runtime metadata. Observed changes invalidate it. Private skill delivery, other-tab changes and provider runtime changes may require a new snapshot. Output space is not reserved; not live usage or a compaction countdown.">
             {contextStatus}
           </span>
+          {draftTokens !== null && <span className="draft-size">Draft · {draftTokens.toLocaleString()} tokens</span>}
           {showUsage && cachedTokens !== null && (
             <span className="cache-status" role="status">
               Prompt cache · {cachedTokens.toLocaleString()} cached token{cachedTokens === 1 ? '' : 's'}

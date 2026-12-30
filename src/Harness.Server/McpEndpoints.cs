@@ -49,7 +49,8 @@ internal static class McpEndpoints
                 if (server is null) return ServerNotFound();
                 // The fence comes first: a failed audit write must not leave old sessions open.
                 oauth.Cancel(id);
-                await connections.InvalidateAsync(id);
+                if (input.OnlySwitches) connections.Switched(id);
+                else await connections.InvalidateAsync(id);
                 await AuditAsync(accounts, identity, "mcp.server.update", id, token,
                     new { credentialChanged = (input.Credential?.Action ?? "keep") != "keep", credentialMode = input.CredentialMode });
                 return Results.Ok((await views.ForRequestAsync(identity.User.Id, token)).Server(server));
@@ -400,6 +401,7 @@ internal static class McpEndpoints
             McpStore store, McpOAuthService oauth, McpServerViews views, CancellationToken token) => await HandleAsync(context, async () =>
             {
                 var config = await PerAccountAsync(store, id, token);
+                if (!config.Enabled) throw new McpException("server_disabled", $"An Administrator switched MCP server '{config.Name}' off; it needs no sign-in now.");
                 var started = await oauth.StartAsync(config, InitiatorOf(context, identity), token);
                 var server = await store.GetServerAsync(id, token) ?? throw NotFound();
                 return Results.Ok(new
@@ -725,6 +727,8 @@ internal static class McpEndpoints
             status = McpStatus.Wire(server.Status),
             lastError = server.LastError,
             enabled = server.Enabled,
+            // Status `disabled` because the server was removed, not because it is switched off.
+            removed = server.Removed,
             credentialMode = server.PerAccount ? McpCredentialModes.PerAccount : McpCredentialModes.Shared,
             // On a per-account server: whether this account has entered its own credential (false: sign in under Account).
             ownCredential = server.PerAccount ? server.OwnCredential : (bool?)null,

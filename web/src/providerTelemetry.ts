@@ -128,7 +128,7 @@ export function providerProgressLabel(progress: ProviderProgress): string {
   return parts.join(' · ')
 }
 
-/** The latest provider call's counts, timings and rates, one line each; empty when it has none. */
+/** The latest provider call's counts, timings and rates in that order; empty when it has none. */
 export function providerMetricsLabel(metrics: ProviderMetrics): string {
   const counts: string[] = []
   if (metrics.inputTokens !== null)
@@ -162,7 +162,7 @@ export function providerMetricsLabel(metrics: ProviderMetrics): string {
     rates.push(`input phase average ${tokensPerSecondLabel(metrics.derivedInputTokensPerSecond)}`)
   if (metrics.derivedOutputTokensPerSecond != null)
     rates.push(`output phase average ${tokensPerSecondLabel(metrics.derivedOutputTokensPerSecond)}`)
-  return [counts, timings, rates].filter((line) => line.length > 0).map((line) => line.join(' · ')).join('\n')
+  return [...counts, ...timings, ...rates].join(' · ')
 }
 
 /**

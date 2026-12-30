@@ -25,6 +25,10 @@ internal static class GitTools
 
     internal static bool IsKnown(string name) => name is InspectName or CheckpointName or SyncName;
 
+    // exec's name for the same limit, and the shorter name of the other one.
+    internal static readonly IReadOnlyDictionary<string, string> InspectArgumentAliases =
+        new Dictionary<string, string>(StringComparer.Ordinal) { ["max_output_bytes"] = "max_bytes", ["max_tokens"] = OutputTokens.Property };
+
     internal sealed record Arguments(
         string Tool,
         string Action,
@@ -86,7 +90,8 @@ internal static class GitTools
                 paths = PathsSchema("diff only: limit to these workspace-relative paths."),
                 stat_only = new { type = "boolean", description = "diff/show: only the stat summary, no patch." },
                 limit = new { type = "integer", minimum = 1, maximum = MaxLimit, description = "history only: newest checkpoints to list; default 20." },
-                max_bytes = new { type = "integer", minimum = MinMaxBytes, maximum = MaxMaxBytes, description = "diff/show: patch text bound in bytes; default 32768." }
+                max_bytes = new { type = "integer", minimum = MinMaxBytes, maximum = MaxMaxBytes, description = "diff/show: patch text bound in bytes; default 32768." },
+                max_output_tokens = OutputTokens.Schema(MinMaxBytes, MaxMaxBytes)
             },
             required = new[] { "action" },
             additionalProperties = false
@@ -191,7 +196,7 @@ internal static class GitTools
             }
             var allowed = name switch
             {
-                InspectName => new[] { "action", "against", "checkpoint_id", "commit", "paths", "stat_only", "limit", "max_bytes", "ref" },
+                InspectName => new[] { "action", "against", "checkpoint_id", "commit", "paths", "stat_only", "limit", "max_bytes", OutputTokens.Property, "ref" },
                 CheckpointName => ["action", "message", "checkpoint_id", "paths"],
                 SyncName => ["action", "strategy", "source"],
                 _ => throw new ArgumentException("Unknown git tool.", nameof(name))
@@ -236,9 +241,9 @@ internal static class GitTools
                     error = action switch
                     {
                         "status" => Only(),
-                        "diff" => Only("against", "checkpoint_id", "paths", "stat_only", "max_bytes", "ref"),
+                        "diff" => Only("against", "checkpoint_id", "paths", "stat_only", "max_bytes", OutputTokens.Property, "ref"),
                         "history" => Only("limit"),
-                        _ => Only("checkpoint_id", "commit", "stat_only", "max_bytes")
+                        _ => Only("checkpoint_id", "commit", "stat_only", "max_bytes", OutputTokens.Property)
                     };
                     if (error is not null) return false;
                     string? against = null;
@@ -292,6 +297,8 @@ internal static class GitTools
                     }
                     if (!TryInteger(root, "limit", 1, MaxLimit, DefaultLimit, out var limit, out error, name)) return false;
                     if (!TryInteger(root, "max_bytes", MinMaxBytes, MaxMaxBytes, DefaultMaxBytes, out var maxBytes, out error, name)) return false;
+                    if (!OutputTokens.TryLimit(root, $"{name} {OutputTokens.Property}", root.TryGetProperty("max_bytes", out _), MinMaxBytes,
+                        MaxMaxBytes, ref maxBytes, out error)) return false;
                     arguments = new(name, action, action == "diff" && reference is null ? against ?? "base" : null, checkpointId, commit, paths,
                         statOnly, limit, maxBytes, Ref: reference);
                     return true;

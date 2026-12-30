@@ -32,7 +32,7 @@ internal static class ThinkingTestConfiguration
             cancellationToken.ThrowIfCancellationRequested();
             var path = request.RequestUri?.AbsolutePath;
             if (!(request.Method == HttpMethod.Get && path?.Split('/')[^1] is "props" or "tokenizer_info")
-                && !(request.Method == HttpMethod.Post && path?.EndsWith("/v1/tokenize", StringComparison.Ordinal) == true))
+                && !(request.Method == HttpMethod.Post && path?.EndsWith("/tokenize", StringComparison.Ordinal) == true))
                 throw new InvalidOperationException("The isolated metadata fixture received an unexpected protocol request.");
             return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.NotFound));
         }

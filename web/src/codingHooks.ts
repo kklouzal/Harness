@@ -123,7 +123,9 @@ export function useCodingProjects(enabled: boolean) {
       })
       .catch(failure => {
         if (controller.signal.aborted) return
-        setConversations(current => ({ ...current, [projectId]: { status: 'failed', error: failureText(failure, 'Conversations could not be loaded.') } }))
+        // As for the projects: rows already shown stay.
+        setConversations(current => current[projectId]?.status === 'loaded' ? current
+          : { ...current, [projectId]: { status: 'failed', error: failureText(failure, 'Conversations could not be loaded.') } })
       })
       .finally(() => { if (conversationReads.current.get(projectId) === controller) conversationReads.current.delete(projectId) })
   }, [])
@@ -140,6 +142,11 @@ export function useCodingProjects(enabled: boolean) {
       })
       .finally(() => { if (upstreamReads.current.get(projectId) === controller) upstreamReads.current.delete(projectId) })
   }, [])
+
+  /** For what is only not known yet: the list and the open conversation both ask, and again until the answer is there. */
+  const readUpstream = useCallback((projectId: string) => {
+    if (!upstreamReads.current.has(projectId)) reloadUpstream(projectId)
+  }, [reloadUpstream])
 
   const observe = useCallback((projectId: string, event: StorageObservation) =>
     setStorage(current => ({ ...current, [projectId]: observeStorage(current[projectId], event) })), [])
@@ -216,6 +223,7 @@ export function useCodingProjects(enabled: boolean) {
     for (const controller of upstreamReads.current.values()) controller.abort()
     for (const read of storageReads.current.values()) read.controller.abort()
     for (const controller of storagePolls.current.values()) controller.abort()
+    upstreamReads.current.clear()
     storageReads.current.clear()
     storagePolls.current.clear()
   }, [])
@@ -233,6 +241,14 @@ export function useCodingProjects(enabled: boolean) {
     const project = current?.status === 'loaded' ? current.value.find(item => item.id === projectId) : undefined
     if (current?.status !== 'loaded' || !project || project.lastActivityAt !== null && Date.parse(project.lastActivityAt) >= Date.parse(at)) return current
     return { status: 'loaded', value: current.value.map(item => item === project ? { ...item, lastActivityAt: at } : item) }
+  }), [])
+
+  /** A turn of the listed conversation started just now: its row says Working, without a read, and a question it had is answered. */
+  const markWorking = useCallback((projectId: string, conversationId: string) => setConversations(current => {
+    const list = current[projectId]
+    const row = list?.status === 'loaded' ? list.value.find(item => item.conversationId === conversationId) : undefined
+    if (list?.status !== 'loaded' || !row || row.running && !row.needsInput) return current
+    return { ...current, [projectId]: { status: 'loaded', value: list.value.map(item => item === row ? { ...item, running: true, needsInput: false } : item) } }
   }), [])
 
   const removeProject = useCallback((projectId: string) => {
@@ -255,9 +271,9 @@ export function useCodingProjects(enabled: boolean) {
   const setUpstream = useCallback((projectId: string, view: UpstreamView) =>
     setUpstreams(current => ({ ...current, [projectId]: { status: 'loaded', value: view } })), [])
 
-  return useMemo(() => ({ projects, conversations, upstreams, storage, reloadProjects, reloadConversations, reloadUpstream, upsertProject, stampProject,
-    removeProject, removeConversations, setUpstream, checkStorage, storageObserved, reportStorageFailure }), [checkStorage, conversations, projects,
-    reloadConversations, reloadProjects, reloadUpstream, removeConversations, removeProject, reportStorageFailure, setUpstream, stampProject, storage,
+  return useMemo(() => ({ projects, conversations, upstreams, storage, reloadProjects, reloadConversations, reloadUpstream, readUpstream, upsertProject, stampProject, markWorking,
+    removeProject, removeConversations, setUpstream, checkStorage, storageObserved, reportStorageFailure }), [checkStorage, conversations, markWorking, projects,
+    readUpstream, reloadConversations, reloadProjects, reloadUpstream, removeConversations, removeProject, reportStorageFailure, setUpstream, stampProject, storage,
     storageObserved, upsertProject, upstreams])
 }
 

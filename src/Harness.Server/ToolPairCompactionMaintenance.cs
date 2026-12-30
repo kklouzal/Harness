@@ -408,7 +408,7 @@ internal sealed class ToolPairCompactionMaintenance(
                    {CompactedHistoryPayload.Column(omitCompactedPayloads, AttachmentSql.MessageContent)},
                    m.created_at, {HarnessReasoningReplaySql.MessageContent},
                    {CompactedHistoryPayload.Column(omitCompactedPayloads, HarnessReasoningReplaySql.MessageReference)},
-                   {CompactedHistoryPayload.Column(omitCompactedPayloads, "m.delivered_inputs::text")}{CompactedHistoryPayload.FlagColumn(omitCompactedPayloads)}
+                   {CompactedHistoryPayload.Column(omitCompactedPayloads, DeliveredInput.VisiblePartsSql)}{CompactedHistoryPayload.FlagColumn(omitCompactedPayloads)}
             FROM messages m
             {CompactedHistoryPayload.Join("m", omitCompactedPayloads ? ExecutionScopes.ContextSelectionSql : null, isMessage: true)}
             WHERE m.conversation_id = @conversation_id AND m.owner_user_id = @owner_user_id
@@ -451,6 +451,7 @@ internal sealed class ToolPairCompactionMaintenance(
         var multiUserChannel = await MultiUserChannel.LoadAsync(connection, transaction, ownerUserId, conversationId,
             triggerRunId, cancellationToken);
         var voiceBinding = await VoiceChannel.LoadAsync(connection, transaction, ownerUserId, conversationId, false, cancellationToken);
+        var subagents = await SubagentNumber.LoadAsync(connection, transaction, ownerUserId, conversationId, triggerRunId, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("scope_run", NpgsqlTypes.NpgsqlDbType.Uuid, (object?)triggerRunId ?? DBNull.Value);
         command.Parameters.AddWithValue("conversation_id", conversationId);
@@ -461,7 +462,7 @@ internal sealed class ToolPairCompactionMaintenance(
         var isSubagent = !reader.IsDBNull(15);
         var delegates = isSubagent && reader.GetBoolean(15);
         var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(0), isSubagent, codingOverlay, mcpInstructions,
-            multiUserChannel, delegates, voiceBinding && !isSubagent);
+            multiUserChannel, delegates, voiceBinding && !isSubagent, subagents?.InPrompt ?? SubagentNumber.Automatic);
         var scopeId = reader.GetGuid(12);
         var effort = reader.IsDBNull(13) ? null : reader.GetString(13);
         var agentId = reader.GetGuid(14);

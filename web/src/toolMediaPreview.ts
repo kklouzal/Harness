@@ -32,14 +32,18 @@ export async function loadViewedMedia(id: string, signal: AbortSignal, request: 
   return parseViewedMedia(value)
 }
 
-// The same list as the server's preview routes (`ToolMediaPreviews.OwnedPreview`). `desktop_act` has a
-// preview when it was asked for a frame after its actions, and otherwise says none is available.
+// Harness's own tools that show their model something. `desktop_act` has a preview when it was asked for a frame after
+// its actions, and otherwise says none is available.
 const viewedMediaTools = new Set(['media_view', 'cloak_capture', 'desktop_view', 'desktop_act', 'desktop_record'])
 
-export function ToolMediaPreview({ tool, expanded }: { tool: PreviewTool; expanded: boolean }) {
+/** Whether an MCP server's tool (`server__tool`) gave the model a picture or a sound: its receipt marks that item. */
+const mcpShowedMedia = (toolName: string, receipt: string | undefined) =>
+  toolName.includes('__') && receipt !== undefined && /"delivered_to_model":\s*true/.test(receipt)
+
+export function ToolMediaPreview({ tool, expanded, receipt }: { tool: PreviewTool; expanded: boolean; receipt?: string | undefined }) {
   if (!expanded || tool.status !== 'succeeded') return null
   if (generatedImageTools.has(tool.providerToolName)) return createElement(GeneratedToolImage, { key: tool.id, tool, expanded })
-  if (!tool.providerToolName || !viewedMediaTools.has(tool.providerToolName)) return null
+  if (!tool.providerToolName || !viewedMediaTools.has(tool.providerToolName) && !mcpShowedMedia(tool.providerToolName, receipt)) return null
   return createElement(ViewedMediaPreview, { key: tool.id, id: tool.id })
 }
 

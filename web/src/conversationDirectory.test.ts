@@ -42,7 +42,7 @@ function setup(rows: Row[], { needed = [] as string[], projects = {} as Record<s
     publish: (next) => { view = next },
     deleted: (ids) => { calls.deleted.push(...ids) },
     projectsChanged: (ids) => { calls.projectsChanged.push(ids) },
-    projectActivity: (projectId, when) => { calls.projectActivity.push(`${projectId} ${when}`) },
+    projectActivity: (projectId, when, started) => { calls.projectActivity.push(`${projectId} ${when} ${started}`) },
     timers: {
       now: () => time,
       set: (callback, milliseconds) => { timers.push({ id: nextTimer, due: time + milliseconds, callback }); return nextTimer++ },
@@ -200,7 +200,7 @@ test('changes in a project reach the project, not Chats', async () => {
   directory.start()
   await settle()
   directory.announce({ change: 'activity', conversationId: 'known', at: at(2_000) })
-  assert.deepEqual(calls.projectActivity, [`p1 ${at(2_000)}`], 'its list is loaded: no read')
+  assert.deepEqual(calls.projectActivity, [`p1 ${at(2_000)} known`], 'its list is loaded: no read')
   server.set('coding', chat('coding', 2_000, { projectId: 'p2' }))
   directory.announce({ change: 'created', agentId: 'a', conversationId: 'coding' })
   await advance(150)

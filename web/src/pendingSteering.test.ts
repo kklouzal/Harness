@@ -1,33 +1,41 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { isConversationState } from './appState.ts'
-import { pendingSteeringNotice } from './pendingSteering.ts'
+import { waitingMessages, waitingText, withoutWaiting } from './pendingSteering.ts'
 
-const request = (id: string, preview: string) => ({ id, requestId: `r-${id}`, preview, acceptedAt: '2026-11-11T10:00:00Z' })
+const request = (id: string, preview: string) => ({ id, requestId: `r-${id}`, preview, shortened: false, acceptedAt: '2026-11-11T10:00:00Z' })
+const texts = (...args: Parameters<typeof waitingMessages>) => waitingMessages(...args).items.map((item) => item.content)
 
-test('the pending-steering notice comes from the live state, so a reload or another tab shows it', () => {
-  const one = { runId: 'run', count: 1, requests: [request('a', 'Also check the tests')] }
-  assert.equal(pendingSteeringNotice(one, null, 'run', false),
-    'Steering “Also check the tests” reaches this run after its current tool step; if the run finishes first, it becomes the next turn.')
-  assert.equal(pendingSteeringNotice(one, null, 'run', true),
-    'Steering “Also check the tests” reaches this run at its next tool step after the provider answers again; if the run finishes first, it becomes the next turn.')
-  // Several: the count and the newest request's text (the list is in acceptance order; the server may list fewer than it counts).
-  const many = { runId: 'run', count: 9, requests: [request('h', 'Earlier'), request('i', `And   update\nthe docs ${'x'.repeat(200)}`)] }
-  const notice = pendingSteeringNotice(many, { runId: 'run', preview: 'local text' }, 'run', false)!
-  assert.match(notice, /^9 steering messages \(newest: “And update the docs x+…”\) reach this run after its current tool step; if the run finishes first, they become the next turn\.$/)
-  assert.ok(notice.length < 220)
+test('what waits comes from the live state, so a reload or another tab shows it, and can be taken back', () => {
+  const skills = [{ id: 's', title: 'Deploy', origin: 'user' as const }]
+  const many = { runId: 'run', count: 9, requests: [{ ...request('h', 'Earlier'), shortened: true, skills }, request('i', 'Also check the tests')] }
+  const waiting = waitingMessages(many, null, 'run')
+  assert.equal(waiting.unlisted, 7)
+  assert.deepEqual(waiting.items[0], { requestId: 'r-h', content: 'Earlier', shortened: true, entryId: 'h', channel: false, sender: null, skills })
+  // A channel's message waits in its inbox: no entry to take back.
+  const channel = { runId: 'run', count: 1, requests: [{ ...request('c', 'From the channel'), channel: true, sender: 'Ada' }] }
+  assert.deepEqual(waitingMessages(channel, null, 'run').items.map(({ entryId, channel, sender }) => ({ entryId, channel, sender })),
+    [{ entryId: null, channel: true, sender: 'Ada' }])
+  assert.match(waitingText(false), /after its current step.*starts the next turn/)
+  assert.match(waitingText(true), /provider answers again/)
 })
 
-test('the tab that sent a request shows it until the live state lists it, and nothing shows for another run', () => {
-  const local = { runId: 'run', preview: 'Use staging' }
-  assert.equal(pendingSteeringNotice(null, local, 'run', false),
-    'Steering “Use staging” reaches this run after its current tool step; if the run finishes first, it becomes the next turn.')
-  assert.equal(pendingSteeringNotice(null, local, 'other', false), null)
-  assert.equal(pendingSteeringNotice(null, local, null, false), null)
-  const stale = { runId: 'ended', count: 2, requests: [request('a', 'One'), request('b', 'Two')] }
-  assert.equal(pendingSteeringNotice(stale, null, 'run', false), null)
-  assert.equal(pendingSteeringNotice(stale, local, 'run', false)?.startsWith('Steering “Use staging”'), true)
-  assert.equal(pendingSteeringNotice(null, null, 'run', false), null)
+test('the tab that sent a message shows it until the live state lists it, and nothing shows for another run', () => {
+  const local = { runId: 'run', requestId: 'r-b', content: 'Use staging' }
+  assert.deepEqual(texts(null, local, 'run'), ['Use staging'])
+  assert.deepEqual(texts({ runId: 'run', count: 2, requests: [request('a', 'One'), request('b', 'Use staging')] }, local, 'run'), ['One', 'Use staging'])
+  assert.deepEqual(texts(null, local, 'other'), [])
+  assert.deepEqual(texts(null, local, null), [])
+  const stale = { runId: 'ended', count: 1, requests: [request('a', 'One')] }
+  assert.deepEqual(texts(stale, null, 'run'), [])
+  assert.deepEqual(texts(stale, local, 'run'), ['Use staging'])
+})
+
+test('a message that was taken back leaves the list', () => {
+  const two = { runId: 'run', count: 2, requests: [request('a', 'One'), request('b', 'Two')] }
+  assert.deepEqual(withoutWaiting(two, 'a'), { runId: 'run', count: 1, requests: [two.requests[1]] })
+  assert.equal(withoutWaiting({ ...two, count: 1, requests: [two.requests[0]!] }, 'a'), null)
+  assert.equal(withoutWaiting(two, 'gone'), two)
 })
 
 test('the live state accepts an absent or valid pendingSteering and rejects a malformed one', () => {
@@ -43,7 +51,8 @@ test('the live state accepts an absent or valid pendingSteering and rejects a ma
     { runId: 'run', count: 1, requests: [request('a', 'Text'), request('b', 'More')] },
     { runId: 'run', count: 1, requests: [{ ...request('a', 'Text'), acceptedAt: 'soon' }] },
     { runId: 'run', count: 1, requests: [{ ...request('a', 'Text'), preview: 5 }] },
-    { runId: 'run', count: 1, requests: [{ ...request('a', 'x'.repeat(401)) }] },
+    { runId: 'run', count: 1, requests: [{ ...request('a', 'x'.repeat(4001)) }] },
+    { runId: 'run', count: 1, requests: [{ ...request('a', 'Text'), shortened: 'no' }] },
     { runId: 'run', count: 40, requests: Array.from({ length: 9 }, (_, index) => request(`r${index}`, 'Text')) }])
     assert.equal(isConversationState(state(invalid), 'c'), false, JSON.stringify(invalid))
 })

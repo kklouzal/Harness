@@ -94,6 +94,11 @@ public sealed partial class RunWorkerPostgreSqlTests
     {
         var fixture = of ?? await CreateFixture();
         await ConfigureCodexProvider(fixture);
+        return await NodeRigOfAsync(fixture, hostname, online, memory);
+    }
+
+    private static async Task<NodeRig> NodeRigOfAsync(Fixture fixture, string hostname = "dev-01", bool online = true, MediaMemoryGate? memory = null)
+    {
         var device = await InsertDeviceAsync(fixture, hostname);
         var configuration = PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused");
         var router = new FakeDeviceRouter();

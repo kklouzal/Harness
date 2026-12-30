@@ -35,13 +35,17 @@ internal sealed class ForegroundCommands(
     IRuntimeSettingsAccessor settings,
     ILogger<ForegroundCommands> logger,
     ExecJobSchedulingPolicy? schedulingPolicy = null,
-    TimeProvider? timeProvider = null)
+    TimeProvider? timeProvider = null,
+    RunSteeringCoordinator? steering = null)
 {
     internal const string OldEnvironmentError =
         "This command stays in the foreground: its execution environment is from an earlier release, which cannot move a running command. It can once the environment has restarted.";
     /// <summary>The bounds of an agent's setting (agents.background_after_seconds). Null, the default, moves nothing by itself.</summary>
     internal const int MinimumAfterSeconds = 5;
     internal const int MaximumAfterSeconds = RuntimeSettingsDefaults.MaximumForegroundExecTimeoutSeconds;
+    /// <summary>How long a command runs before it makes way for a message that the user gave the working agent: a short one ends
+    /// by then, and the agent reads its result with the message.</summary>
+    internal static readonly TimeSpan MakeWayAfter = TimeSpan.FromSeconds(MinimumAfterSeconds);
     internal static bool IsValidAfterSeconds(int? seconds) => seconds is null or (>= MinimumAfterSeconds and <= MaximumAfterSeconds);
 
     internal const string SchemaSql = """
@@ -82,6 +86,8 @@ internal sealed class ForegroundCommands(
     private sealed class Running(Command command, IExecRuntime? runtime, ForegroundRequest request, Task execution,
         Func<Task<ExecTool.ExecResult>> result)
     {
+        // Set before it is offered, and read only once it is.
+        internal long Started;
         internal Lock Gate { get; } = new();
         internal Command Command { get; } = command;
         internal IExecRuntime? Runtime { get; } = runtime;
@@ -96,11 +102,11 @@ internal sealed class ForegroundCommands(
         // A move the Pod did not answer: there the command may no longer belong to its run, whose end then does not wait for it.
         internal ExecFileFence? Unanswered;
         internal TaskCompletionSource MoveBegan = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private ITimer? _automatic;
+        private readonly List<ITimer> _timers = [];
 
         internal void MoveAfter(TimeSpan after, Action move, TimeProvider time)
         {
-            lock (Gate) if (!Ended) _automatic = time.CreateTimer(_ => move(), null, after, Timeout.InfiniteTimeSpan);
+            lock (Gate) if (!Ended) _timers.Add(time.CreateTimer(_ => move(), null, after, Timeout.InfiniteTimeSpan));
         }
 
         internal void StopWaiting()
@@ -108,7 +114,7 @@ internal sealed class ForegroundCommands(
             lock (Gate)
             {
                 Ended = true;
-                _automatic?.Dispose();
+                foreach (var timer in _timers) timer.Dispose();
             }
         }
     }
@@ -258,16 +264,20 @@ internal sealed class ForegroundCommands(
         }
     }
 
-    // From here the user's button and the agent's setting reach it.
+    // From here the user's button, the agent's setting and a message for its run reach it.
     private void Offer(Running running)
     {
+        running.Started = _time.GetTimestamp();
         _running[running.Command.ExecutionId] = running;
         if (running.Command.MoveAfter is { } after) running.MoveAfter(after, () => _ = MoveAutomaticallyAsync(running, after), _time);
+        // For a message that already waited when the call started, or came in its first seconds.
+        running.MoveAfter(MakeWayAfter, () => _ = MoveForMessageAsync(running), _time);
     }
 
     // Null once the call ended as its run's. Otherwise its move, or how a move that could not be saved ended it.
     private async Task<Move?> WaitAsync(Running running, CancellationToken runToken)
     {
+        if (steering is not null) steering.MessageAccepted += OnMessage;
         try
         {
             while (true)
@@ -296,8 +306,17 @@ internal sealed class ForegroundCommands(
         }
         finally
         {
+            if (steering is not null) steering.MessageAccepted -= OnMessage;
             running.StopWaiting();
             _running.TryRemove(running.Command.ExecutionId, out _);
+        }
+
+        // The user gave the agent a message for the turn it works on (Steer), which reaches it only between its steps. A call
+        // that already runs for a while would hold it back, so it goes on in the background and its result follows as usual.
+        void OnMessage(Guid run)
+        {
+            if (run == running.Command.Claim.Id && _running.ContainsKey(running.Command.ExecutionId)
+                && _time.GetElapsedTime(running.Started) >= MakeWayAfter) _ = MoveForMessageAsync(running);
         }
     }
 
@@ -340,6 +359,36 @@ internal sealed class ForegroundCommands(
         var move = await Begin(running, $"This command had run for {ExecTool.FormatTimeout(after)}, so Harness moved it to the background as this agent is set up.");
         if (move.State == MoveState.Refused && logger.IsEnabled(LogLevel.Information))
             logger.LogInformation("Command {ToolExecutionId} was not moved to the background automatically: {Reason}", running.Command.ExecutionId, move.Error);
+    }
+
+    // Moves the command when a message waits for its run: one for the run's next step, or one that a provider with steering of
+    // its own took while the command ran, which it reads after its tool call too.
+    private async Task MoveForMessageAsync(Running running)
+    {
+        var claim = running.Command.Claim;
+        try
+        {
+            await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, claim.OwnerUserId, CancellationToken.None))
+            {
+                await using var waits = new NpgsqlCommand("""
+                    SELECT EXISTS (SELECT 1 FROM run_steering_requests s JOIN tool_executions tool ON tool.id=@id
+                        WHERE s.run_id=@run AND (s.disposition='boundary' AND s.delivery_status='pending'
+                            OR s.disposition='steer' AND s.delivery_status='delivered' AND s.delivered_at>=tool.started_at));
+                    """, ownerDb.Connection);
+                waits.Parameters.AddWithValue("id", running.Command.ExecutionId);
+                waits.Parameters.AddWithValue("run", claim.Id);
+                if (await waits.ExecuteScalarAsync(CancellationToken.None) is not true) return;
+            }
+            var move = await Begin(running, "The user sent a message for this turn, so Harness moved this command to the background and the message reaches you now.");
+            if (move.State == MoveState.Refused && logger.IsEnabled(LogLevel.Information))
+                logger.LogInformation("Command {ToolExecutionId} did not make way for a message: {Reason}", running.Command.ExecutionId, move.Error);
+        }
+        catch (Exception exception)
+        {
+            // The message then waits for the command, as for any other step.
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(exception, "Command {ToolExecutionId} could not make way for a message", running.Command.ExecutionId);
+        }
     }
 
     private Task<Move> Begin(Running running, string reason)

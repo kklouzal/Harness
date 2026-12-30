@@ -62,12 +62,13 @@ public sealed partial class ChannelManagementPostgreSqlTests
         Guid conversationId,
         Guid providerId,
         string model,
-        string? reasoningEffort)
+        string? reasoningEffort,
+        int? subagentNumber = null)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
         await using var command = new NpgsqlCommand("""
-            SELECT provider_id, selected_model, reasoning_effort
+            SELECT provider_id, selected_model, reasoning_effort, subagent_number
             FROM conversations
             WHERE id = @id AND owner_user_id = @owner;
             """, connection);
@@ -79,6 +80,8 @@ public sealed partial class ChannelManagementPostgreSqlTests
         Assert.Equal(model, reader.GetString(1));
         Assert.Equal(reasoningEffort,
             reader.IsDBNull(2) ? null : reader.GetString(2));
+        // A number set for the conversation goes with it to the binding's next one.
+        if (subagentNumber is not null) Assert.Equal(subagentNumber, reader.GetInt16(3));
     }
 
     private static async Task<Guid> InsertQueuedRun(
@@ -529,6 +532,9 @@ public sealed partial class ChannelManagementPostgreSqlTests
                         reasoningEffort = (string?)null
                     });
                 Assert.Equal(HttpStatusCode.OK, changeSourceSelection.StatusCode);
+                using var changeSubagents = await client.PutAsJsonAsync(
+                    $"/api/conversations/{channelConversation}/subagent-number", new { number = 2 });
+                Assert.Equal(HttpStatusCode.NoContent, changeSubagents.StatusCode);
 
                 const string managementRequestId = "management:new-1";
                 using var managementRotationResponse = await client.PostAsJsonAsync(
@@ -548,7 +554,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
                     .GetProperty("bindingRevision").GetInt64();
                 await AssertConversationSelection(
                     connectionString, owner.Id, managedConversation,
-                    provider.Id, "alternate-model", null);
+                    provider.Id, "alternate-model", null, subagentNumber: 2);
 
                 // HTTP retries retain the original optimistic revision and must not create
                 // another conversation.

@@ -4,7 +4,7 @@ import test from 'node:test'
 import { reconcileReadMembership, reconcileToolExecutions, retainCoveredMembership, snapshotNeedsHistoryReconciliation } from './appState.ts'
 import { mergeOrdered } from './appApi.ts'
 import type { ConversationCompaction, ReasoningMessage } from './appTypes.ts'
-import { loadRecentCompactions, mergeHistoricalCompactions, reconcileCompactionSnapshot } from './compactionHistory.ts'
+import { mergeHistoricalCompactions, reconcileCompactionSnapshot } from './compactionHistory.ts'
 import { mergeReasoningMessages } from './reasoningContent.ts'
 import { reconcileRuns } from './runStatus.ts'
 
@@ -16,8 +16,7 @@ const compaction = (id: string): ConversationCompaction => ({
   id, conversationId: 'conversation', parentCompactionId: null, triggerRunId: null,
   status: 'succeeded', cutoffKind: 'run', cutoffSourceId: 'run', sourceUnitCount: 2,
   sourceUsage: 8000, outputUsage: 500, contextUsageBefore: 10000, contextUsageAfter: 2500,
-  contextUsageMaximum: 12000, contextUsageUnit: 'tokens', archiveContent: 'archive',
-  recentContent: 'recent', error: null, createdAt: stamp, completedAt: stamp,
+  contextUsageMaximum: 12000, contextUsageUnit: 'tokens', summaryBytes: 13, error: null, createdAt: stamp, completedAt: stamp,
   providerName: 'provider', providerModel: 'model', active: true,
 })
 
@@ -139,44 +138,4 @@ test('a complete old stream window requests a canonical read instead of proving 
     messages: [{ ...acknowledged, rewound: true }] }), true)
   assert.equal(snapshotNeedsHistoryReconciliation({ ...current, messages: [{ ...acknowledged, rewound: true }] },
     { ...snapshot, coverage: partialCoverage, messages: [{ ...acknowledged, rewound: true }] }), false)
-})
-
-test('a failed compaction child aborts its sibling and awaits its settlement before preserving the original failure', { timeout: 5_000 }, async (t) => {
-  const primary = new Error('Controlled attempt-page failure')
-  let observeAbort: () => void
-  const aborted = new Promise<void>((resolve) => { observeAbort = resolve })
-  let settleSibling: (() => void) | undefined
-  let siblingSignal: AbortSignal | undefined
-  const requests: string[] = []
-  t.mock.method(globalThis, 'fetch', (path: string, init: RequestInit) => {
-    requests.push(path)
-    if (path.endsWith('?history=true')) return Promise.reject(primary)
-    assert.match(path, /\?succeededOnly=true&limit=1$/)
-    siblingSignal = init.signal as AbortSignal
-    return new Promise<Response>((_resolve, reject) => {
-      siblingSignal!.addEventListener('abort', () => {
-        settleSibling = () => reject(new DOMException('Controlled delayed abort settlement', 'AbortError'))
-        observeAbort()
-      }, { once: true })
-    })
-  })
-  let settled = false
-  const observed = loadRecentCompactions('conversation', new AbortController().signal).then(
-    (value) => { settled = true; return { ok: true as const, value } },
-    (error: unknown) => { settled = true; return { ok: false as const, error } },
-  )
-  try {
-    await aborted
-    await new Promise<void>((resolve) => setImmediate(resolve)) // Drain promise reactions without releasing the sibling.
-    assert.equal(siblingSignal?.aborted, true)
-    assert.equal(settled, false, 'cancellation must not be mistaken for settled child work')
-    settleSibling!()
-    const outcome = await observed
-    assert.equal(outcome.ok, false)
-    if (!outcome.ok) assert.equal(outcome.error, primary)
-    assert.equal(requests.length, 2, 'the failed read never retries either child')
-  } finally {
-    settleSibling?.()
-    await observed
-  }
 })

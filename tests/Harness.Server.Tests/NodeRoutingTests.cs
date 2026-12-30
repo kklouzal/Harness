@@ -297,9 +297,10 @@ public sealed class NodeRoutingTests
         }
     }
 
-    // Every catalog entry is classified, so a new device tool cannot default to allowed.
+    // Every catalog entry is classified, so a new device tool cannot default to allowed. Until 2026-12-30 Plan mode refused
+    // every device target; the owner decided that it allows there what only reads.
     [Fact]
-    public void PlanModeRefusesEveryDeviceTargetAndADeviceToolCannotDefaultToAllowed()
+    public void PlanModeOnlyReadsOnADeviceAndADeviceToolCannotDefaultToAllowed()
     {
         var known = new HashSet<string>(HarnessToolCatalog.All.Select(tool => tool.Name)
             .Concat(GitTools.Definitions.Select(tool => tool.Name)).Concat(CloakTools.Definitions.Select(tool => tool.Name))
@@ -315,17 +316,26 @@ public sealed class NodeRoutingTests
         Assert.Contains(HarnessToolCatalog.KnownTools, tool => tool.Name == SshTool.Name);
 
         var plan = new ToolPolicySubject(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "/w/" + Guid.NewGuid().ToString("D"), Guid.NewGuid(), CodingMode.Plan);
-        foreach (var name in outside)
+        string[] reads = [FileTools.ReadName, FileTools.ListName, FileTools.SearchName, NodeTools.DesktopViewName, NodeTools.DesktopRecordName];
+        foreach (var name in outside.Concat(NodeTools.NodeCapable))
         {
-            // Refused whether or not a device resolved: node_copy with both sides named is refused either way.
-            var refusal = PlanModeToolPolicy.Evaluate(plan, new(name, null, [])).Refusal;
-            Assert.NotNull(refusal);
-            Assert.Equal(PlanModeToolPolicy.PolicyName, refusal.Policy);
+            // Refused whether or not a device resolved.
+            foreach (var target in outside.Contains(name) ? new string?[] { null, "dev-01" } : ["dev-01"])
+            {
+                var refusal = PlanModeToolPolicy.Evaluate(plan, new(name, null, [], Device: target)).Refusal;
+                if (reads.Contains(name)) Assert.Null(refusal);
+                else Assert.Equal(PlanModeToolPolicy.PolicyName, refusal!.Policy);
+            }
         }
-        foreach (var name in NodeTools.NodeCapable)
-            Assert.NotNull(PlanModeToolPolicy.Evaluate(plan, new(name, null, [], Device: "dev-01")).Refusal);
-        // A node_copy resolves as a device target in either direction.
-        Assert.NotNull(PlanModeToolPolicy.Evaluate(plan, new(NodeTools.CopyName, null, [new("a", PathAccess.Read)], Device: "dev-01")).Refusal);
+        foreach (var name in new[] { ExecTool.Name, ExecInteractiveTool.Name })
+            Assert.Contains("a shell command on a device cannot be held to reading only",
+                PlanModeToolPolicy.Evaluate(plan, new(name, "ls", [], Device: "dev-01")).Refusal!.Error);
+        // A node_copy is judged by its Harness side: into the plans folder, and nowhere else, nor onto a device.
+        bool Copies(params ToolPathAccess[] paths) => PlanModeToolPolicy.Evaluate(plan, new(NodeTools.CopyName, null, paths, Device: "dev-01")).Refusal is null;
+        Assert.True(Copies(new ToolPathAccess(".harness/plans/log.txt", PathAccess.Write)));
+        Assert.False(Copies(new ToolPathAccess("src/log.txt", PathAccess.Write)));
+        Assert.False(Copies(new ToolPathAccess(".harness/plans/log.txt", PathAccess.Read)));
+        Assert.False(Copies());
         // The existing tools keep their existing behavior for a job started in Build.
         foreach (var name in new[] { ExecStatusTool.Name, ExecCancelTool.Name, ExecHistoryTool.Name, ExecTool.Name, FileTools.ReadName, GenerateAudioTool.Name })
             Assert.Null(PlanModeToolPolicy.Evaluate(plan, new(name, null, [])).Refusal);
@@ -417,6 +427,58 @@ public sealed class NodeRoutingTests
         Assert.EndsWith("[/Harness nodes]", frame.TrimEnd(), StringComparison.Ordinal);
         Assert.Contains("; 20 approved folders", frame);
         if (count > 3) Assert.Matches("- and [0-9]+ more\n", frame);
+        Assert.InRange(NodeFrames.Content(true, nodes[0].Label, false, NodeScopes.Project, nodes, false, false)!.Length, 1, 8192);
+    }
+
+    // A coding conversation: its project is on Harness whatever the user chose, and the chosen device serves the tools that
+    // only a device has.
+    [Fact]
+    public void AProjectStaysOnHarnessAndItsDeviceToolsUseTheChosenDevice()
+    {
+        NodeResolution Resolve(string? node, Guid? chosen, bool deviceTool = false, string scope = NodeScopes.Project) =>
+            NodeResolver.Resolve(node, chosen, scope, Book, Online, deviceTool);
+        foreach (var scope in new[] { NodeScopes.Project, NodeScopes.ProjectFixed })
+        {
+            Assert.Equal(NodeTarget.Harness, Resolve(null, Dev, scope: scope).Target);
+            Assert.Equal(Dev, Resolve(null, Dev, true, scope).Target!.DeviceId);
+            Assert.Equal(Dev, Resolve("dev-01", Dev, scope: scope).Target!.DeviceId);
+            Assert.False(Resolve("harness", Dev, scope: scope).Target!.IsDevice);
+            // The removed device fails only what would go to it.
+            Assert.Equal(NodeTarget.Harness, Resolve(null, Gone, scope: scope).Target);
+            Assert.Equal(CompanionProtocol.Errors.RegistrationRemoved, Resolve(null, Gone, true, scope).Failure!.Code);
+            // Nothing chosen: a desktop tool resolves to Harness, which answers node_required.
+            Assert.Equal(NodeTarget.Harness, Resolve(null, null, true, scope).Target);
+        }
+        Assert.Equal(Win, Resolve("win-01", Dev).Target!.DeviceId);
+        Assert.Equal(NodeErrors.NodeUnknown, Resolve("no-such-node", Dev).Failure!.Code);
+        // Held to its device by the binding: that one and Harness, and it learns of no other.
+        foreach (var other in new[] { "win-01", "no-such-node" })
+        {
+            var refused = Resolve(other, Dev, scope: NodeScopes.ProjectFixed).Failure!;
+            Assert.Equal(NodeErrors.NodeNotPermitted, refused.Code);
+            Assert.Equal(["harness", "dev-01"], refused.AvailableNodes);
+        }
+        Assert.Equal(["harness"], Resolve("dev-01", null, scope: NodeScopes.ProjectFixed).Failure!.AvailableNodes);
+        // In a chat the kind of tool makes no difference.
+        Assert.Equal(Dev, Resolve(null, Dev, scope: NodeScopes.AnyDevice).Target!.DeviceId);
+    }
+
+    [Fact]
+    public void ACodingConversationsNoticeSaysWhatStaysOnHarnessAndWhatTheChosenDeviceIsFor()
+    {
+        NodeFrames.NodeLine[] lines = [new("harness", true, false, false, null, [], false, null), new("dev-01", true, false, false, "linux", ["bash"], true, null)];
+        string Notice(string? device, bool removed = false, string scope = NodeScopes.Project) => NodeFrames.Content(true, device, removed, scope, lines, true, true)!;
+        Assert.All([Notice(null), Notice("dev-01"), Notice("dev-01", true), Notice("dev-01", scope: NodeScopes.ProjectFixed)], notice =>
+        {
+            Assert.Contains("worktree, git and checkpoints are on harness, and commands and file tools run there unless you pass node", notice);
+            Assert.Contains("A device does not see the worktree. node_copy moves one file", notice);
+            Assert.DoesNotContain("by default", notice);
+        });
+        Assert.Contains("The user chose no device.", Notice(null));
+        Assert.Contains("for a command or a file there, pass node dev-01", Notice("dev-01"));
+        Assert.Contains("fail until the user chooses another device", Notice("dev-01", true));
+        Assert.Contains("Only that device and harness can be used here", Notice("dev-01", scope: NodeScopes.ProjectFixed));
+        Assert.DoesNotContain("Only that device", Notice("dev-01"));
     }
 
     [Fact]

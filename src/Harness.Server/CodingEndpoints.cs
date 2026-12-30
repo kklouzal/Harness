@@ -85,7 +85,7 @@ internal static class CodingEndpoints
 
     internal sealed record DefaultBranchRequest(long? Revision, string? Name);
 
-    internal sealed record CreateConversationRequest(string? Title, Guid? AgentId, Guid? ForkFromCheckpointId);
+    internal sealed record CreateConversationRequest(string? Title, Guid? AgentId, Guid? ForkFromCheckpointId, int? SubagentNumber = null);
 
     // Undefined is the legacy request. Explicit null must never opt a caller into unscoped cancellation.
     internal sealed record ModeRequest(string? Mode, long? Revision, bool? CancelRunning,
@@ -496,6 +496,7 @@ internal static class CodingEndpoints
         var title = request.Title?.Trim() is { Length: > 0 } value ? value : "New coding conversation";
         if (title.Length > MaxTitleLength || !TextBounds.IsPersistable(title))
             return Invalid($"title must contain at most {MaxTitleLength} characters after trimming.");
+        if (request.SubagentNumber is { } number && !SubagentNumber.IsValid(number)) return Invalid(SubagentNumber.Error);
         var project = await service.Store.GetProjectAsync(identity.User.Id, projectId, cancellationToken);
         if (project is null) return ProjectNotFound();
         // A project without its own provider takes the person's Chat preference, as a chat conversation does: refused
@@ -511,7 +512,7 @@ internal static class CodingEndpoints
             if (await effective.ExecuteScalarAsync(cancellationToken) is true) return FeatureEndpoints.NoChatProvider(identity.User);
         }
         var created = await service.CreateConversationAsync(identity.User.Id, project, request.AgentId, title,
-            request.ForkFromCheckpointId, cancellationToken);
+            request.ForkFromCheckpointId, cancellationToken, request.SubagentNumber);
         return Results.Created($"/api/conversations/{created.Branch.ConversationId}/coding",
             new { conversation = ToResponse(created.Branch), worktreeError = created.WorktreeError });
     });

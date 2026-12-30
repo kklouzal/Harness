@@ -64,6 +64,16 @@ internal sealed record HarnessToolCall(
     // Core never runs such a call and answers it with a failed receipt.
     internal bool CutByOutputLimit { get; init; }
 
+    // What a native provider told the model when it refused this call itself (an unknown name, arguments that are not JSON).
+    // Core records the call as failed with these words and never runs it.
+    internal string? Refusal { get; init; }
+
+    // Stands in for the name of a call that had none that can be kept.
+    internal const string Unnamed = "unnamed_tool";
+
+    // An ID for a call that came without a usable one. Letters and digits only and nine of them, because some chat templates take no other.
+    internal static string NewCallId() => Guid.NewGuid().ToString("N")[..9];
+
     internal static string OversizedArgumentsPlaceholder(int receivedBytes) => JsonSerializer.Serialize(
         $"Harness did not keep these tool arguments: {receivedBytes} bytes exceeded the {HarnessProviderLimits.MaxToolArgumentsBytes}-byte limit.");
 }
@@ -75,6 +85,7 @@ internal sealed record HarnessToolCallStart(
 internal static class HarnessProviderLimits
 {
     internal const int MaxToolCallIdLength = 200;
+    internal const int MaxNativeIdLength = 500;
     internal const int MaxToolNameLength = 100;
     internal const int MaxToolArgumentsBytes = 65_536;
     internal const int MaxEmbeddingDimensions = 4_096;
@@ -423,7 +434,12 @@ internal sealed record HarnessTurnResult(
     HarnessProviderMetrics? ProviderMetrics = null,
     bool ContextCheckpoint = false);
 
-internal sealed record HarnessPartialTurn(string? Content, string? ReasoningContent);
+internal sealed record HarnessPartialTurn(string? Content, string? ReasoningContent, NativeKeptTurn? Kept = null);
+
+/// <summary>A native thread that can go on after a turn that ended early, because the provider confirmed how it ended. It holds
+/// that turn's input, everything the turn finished, the partial reply and the results of <paramref name="AnsweredCalls"/> tool
+/// calls. Without a <paramref name="NativeTurnId"/> the turn never began, and the thread is as it was before it.</summary>
+internal sealed record NativeKeptTurn(string ContinuationId, string? NativeTurnId, int AnsweredCalls);
 
 internal interface IHarnessProviderStreamFailure
 {
@@ -434,11 +450,8 @@ internal interface IHarnessCompletionLimitFailure : IHarnessProviderStreamFailur
 {
     HarnessTurnUsage? Usage { get; }
     HarnessProviderMetrics? ProviderMetrics => null;
-    // Tool calls the provider had begun when it stopped, each marked
-    // CutByOutputLimit. CutToolCallIdentityMissing: a call had no usable ID
-    // and name yet, so no trustworthy receipt can answer it.
+    // Tool calls the provider had begun when it stopped, each marked CutByOutputLimit.
     IReadOnlyList<HarnessToolCall> CutToolCalls => [];
-    bool CutToolCallIdentityMissing => false;
 }
 
 internal interface IHarnessProviderStreamCancellation;

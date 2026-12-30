@@ -89,4 +89,20 @@ public sealed class ExecStatusToolTests
         Assert.False(ExecStatusTool.TryParseArguments("not-json", out _, out error));
         Assert.NotNull(error);
     }
+
+    [Theory]
+    [InlineData("\"max_output_tokens\":0", 0)]
+    [InlineData("\"max_output_tokens\":500", 2_000)]
+    [InlineData("\"max_output_tokens\":8192", ExecJobStore.TailBytes)]
+    [InlineData("\"max_output_tokens\":500,\"tail_bytes\":1000", 1_000)]
+    [InlineData("\"tail_bytes\":4000,\"max_output_tokens\":500", 2_000)]
+    [InlineData("\"max_output_tokens\":8193", null)]
+    [InlineData("\"max_output_tokens\":\"5\"", null)]
+    [InlineData("\"max_output_tokens\":5,\"max_output_tokens\":5", null)]
+    public void TheTailsCanBeLimitedInTokens(string option, int? expected)
+    {
+        var accepted = ExecStatusTool.TryParseArguments($"{{\"job_id\":\"{Guid.NewGuid()}\",{option}}}", out var arguments, out var error);
+        Assert.Equal(expected, accepted ? arguments!.TailBytes : null);
+        if (!accepted) Assert.Contains("'max_output_tokens' from 0 to 8192", error, StringComparison.Ordinal);
+    }
 }

@@ -40,22 +40,27 @@ export function escapeAction(press: EscapePress): EscapeAction {
   return press.running ? 'stop' : 'none'
 }
 
-/** What Escape closes or leaves, wherever the focus is. Parts that stay in the page while closed are hidden. */
-const closable = [
+/** Dialogs, menus, panels and forms that wait for the person until Escape closes them. Parts that stay in the page while closed are hidden. */
+const panels = [
   'dialog[open]', '[role="dialog"]', '[role="menu"]', '[role="listbox"]', '.confirm-action[data-armed]', '.system-status[open]',
-  '.primary-navigation.open', '.pr-popover', '.device-confirmation-folders', '.conversation-search [role="group"]',
-  '.goal-bar-form',
+  '.primary-navigation.open', '.pr-popover', '.device-confirmation-folders', '.goal-bar-form',
 ].join(', ')
 
-const somethingOpen = () => document.fullscreenElement !== null
-  || [...document.querySelectorAll(closable)].some((element) => element.getClientRects().length > 0)
+const openAny = (selector: string) => document.fullscreenElement !== null
+  || [...document.querySelectorAll(selector)].some((element) => element.getClientRects().length > 0)
+
+/** Whether one of them, or a full-screen picture, is open, with or without the focus. */
+export const panelOpen = () => openAny(panels)
+/** What Escape closes or leaves, wherever the focus is: search results as well, which lie beside the conversation. */
+const somethingOpen = () => openAny(`${panels}, .conversation-search [role="group"]`)
 
 function focusedPlace(): EscapePress['focus'] {
   const focused = document.activeElement
   if (!focused) return 'page'
   if (focused.closest('.xterm')) return 'terminal'
   if (focused.id === 'message') return 'message'
-  return focused.matches('input, textarea, select, [contenteditable]:not([contenteditable="false"])') ? 'field' : 'page'
+  // A checkbox keeps the focus after a click, but Escape means nothing to it.
+  return focused.matches('input:not([type="checkbox"], [type="radio"]), textarea, select, [contenteditable]:not([contenteditable="false"])') ? 'field' : 'page'
 }
 
 /**

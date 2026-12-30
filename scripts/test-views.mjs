@@ -1575,7 +1575,7 @@ try {
         await page.getByRole('region', { name: 'Run history' }).waitFor()
         await page.waitForFunction((snapshot) => window.__streams.emit('conversation-state', snapshot) === 1, cronQuestionSnapshot)
         const transcript = page.getByRole('region', { name: 'Scheduled job transcript' })
-        const card = transcript.getByRole('article', { name: 'Assistant question' })
+        const card = transcript.getByRole('article', { name: /^Question from / })
         const choice = card.getByRole('radio', { name: /Open an issue/ })
         await card.getByRole('status').filter({ hasText: 'Awaiting your response' }).waitFor()
         await shot('cron-desktop-question')
@@ -2458,15 +2458,18 @@ try {
     diagnostic: 'Fixture measurement failed.', firstFailedAt: stamp, lastFailedAt: stamp, failureCount: 1, resolvedAt: null }
   const compaction = (id, status, usage = {}) => ({ id, conversationId: 'conversation-1', parentCompactionId: null, triggerRunId: null, status, cutoffKind: 'run', cutoffSourceId: 'run-1',
     sourceUnitCount: 2, sourceUsage: 10, outputUsage: null, contextUsageBefore: 900, contextUsageAfter: null, contextUsageMaximum: 1000, contextUsageUnit: 'tokens',
-    archiveContent: null, recentContent: null, error: status === 'failed' ? 'Fixture summary failed.' : null, createdAt: stamp, completedAt: status === 'pending' ? null : stamp,
+    summaryBytes: null, error: status === 'failed' ? 'Fixture summary failed.' : null, createdAt: stamp, completedAt: status === 'pending' ? null : stamp,
     providerName: 'Fixture provider', providerModel: 'fixture-model', active: false, ...usage })
   // Byte-measured records (native-continuation providers, transport safety net) describe the transcript limit.
   const byteCompaction = compaction('c-3', 'succeeded', { contextUsageBefore: 737_280, contextUsageAfter: 122_880,
-    contextUsageMaximum: 1_048_576, contextUsageUnit: 'utf8_bytes', archiveContent: 'Archive', recentContent: 'Recent' })
+    contextUsageMaximum: 1_048_576, contextUsageUnit: 'utf8_bytes', summaryBytes: 13 })
+  const resultsPass = compaction('c-4', 'succeeded', { cutoffKind: 'tool_results', sourceUnitCount: 3, contextUsageBefore: 65_536, contextUsageAfter: 2_048,
+    contextUsageMaximum: null, contextUsageUnit: 'utf8_bytes', summaryBytes: 2_048, providerName: '', providerModel: '' })
+  const cleared = compaction('c-5', 'succeeded', { sourceUsage: 0, contextUsageBefore: null, contextUsageMaximum: null, summaryBytes: 0 })
   const toolRun = { id: 'tool-2', ownerUserId: 'fixture-user', agentId, conversationId: 'conversation-1', runId: 'run-1', sequence: 1, runSequence: 1, providerCallId: 'call-1',
     providerTurnId: null, providerToolName: 'exec', command: 'ls', status: 'failed', stdout: Array.from({ length: 40 }, (_, line) => `output line ${line}`).join('\n'),
     stderr: 'fixture failure', error: null, exitCode: 1, requestedAt: stamp, startedAt: stamp, completedAt: stamp, question: null }
-  await scenario('Transcript notices', 'question', { tool: { id: 'tool-1', question }, failures: [failure], compactions: [compaction('c-1', 'pending'), compaction('c-2', 'failed'), byteCompaction], tools: [toolRun] },
+  await scenario('Transcript notices', 'question', { tool: { id: 'tool-1', question }, failures: [failure], compactions: [compaction('c-1', 'pending'), compaction('c-2', 'failed'), byteCompaction, resultsPass, cleared], tools: [toolRun] },
     () => null, async ({ page, check }) => {
     await check('live-region roles wrap article content instead of replacing the article role', async () => {
       assert.equal(await page.locator('article[role]').count(), 0)
@@ -2503,9 +2506,11 @@ try {
       assert.deepEqual(await page.evaluate(() => window.answers), [['tool-1', 'Alpha']])
       assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-label')), 'Assistant question')
     })
-    await check('byte-measured usage names the transcript limit; token usage keeps the window form', async () => {
-      assert.equal(await page.getByRole('article', { name: 'Conversation context boundary' }).locator('summary span').textContent(),
-        '720 KiB of the 1.0 MiB transcript limit (70.3%) \u2192 120 KiB of the 1.0 MiB transcript limit (11.7%) \u00b7 0 ms')
+    await check('a divider says how much smaller the context became, in tokens or bytes, and what it was', async () => {
+      assert.match(await page.getByRole('article', { name: 'Context summarized', exact: true }).locator('summary').textContent(),
+        /^Context summarized720 KiB → 120 KiB \(70% → 12%\) · \S/)
+      assert.match(await page.getByRole('article', { name: 'Tool results summarized' }).locator('summary').textContent(), /^3 tool results summarized64 KiB → 2\.0 KiB · \S/)
+      assert.match(await page.getByRole('article', { name: 'Conversation context cleared' }).textContent(), /^Context cleared.*You can still read it above\.$/)
       assert.equal(await page.getByRole('article', { name: 'Context summarization in progress' }).locator('.message-header span').textContent(),
         '900 tokens / 1K tokens (90.0%)')
     })

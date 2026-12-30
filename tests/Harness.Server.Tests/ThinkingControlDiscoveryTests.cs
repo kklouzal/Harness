@@ -48,7 +48,8 @@ public sealed class ThinkingControlDiscoveryTests
             Assert.Equal(expected, ((JsonElement)kwargs["enable_thinking"]!).GetBoolean());
         }
         Assert.Equal(count, requests);
-        Assert.Equal(5, count);
+        // The metadata, one render of earlier reasoning (the server does not say whether its template keeps it), and the four that prove the switch.
+        Assert.Equal(6, count);
     }
 
     // A served template grants no controls and needs no render probes; operators configure HTTP providers' controls.
@@ -63,8 +64,10 @@ public sealed class ThinkingControlDiscoveryTests
             var discovery = new ThinkingControlDiscovery(new Factory(request =>
             {
                 requests++;
+                // vLLM is asked to render one conversation, to see whether its template keeps earlier reasoning.
+                if (request.RequestUri!.AbsolutePath == "/tokenize") return "{\"count\":1,\"token_strs\":null}";
                 Assert.Equal(HttpMethod.Get, request.Method);
-                Assert.Equal(type == ProviderTypes.Vllm ? "/tokenizer_info" : "/props", request.RequestUri!.AbsolutePath);
+                Assert.Equal(type == ProviderTypes.Vllm ? "/tokenizer_info" : "/props", request.RequestUri.AbsolutePath);
                 return JsonSerializer.Serialize(new { chat_template = template });
             }));
             var profile = await discovery.ResolveProfileAsync(Provider(type), CancellationToken.None);
@@ -72,7 +75,83 @@ public sealed class ThinkingControlDiscoveryTests
             Assert.Null(profile.ReasoningReplayField);
             await Assert.ThrowsAsync<ProviderUnavailableException>(() =>
                 discovery.ResolveSelectionAsync(Provider(type), "on", CancellationToken.None));
-            Assert.Equal(2, requests);
+            Assert.Equal(type == ProviderTypes.Vllm ? 4 : 2, requests);
+        }
+    }
+
+    // A template that keeps the reasoning of earlier turns, by itself or with its own switch, gets it back with every request.
+    [Theory]
+    [InlineData(ProviderTypes.Vllm, true, null, "", "reasoning")]
+    [InlineData(ProviderTypes.Vllm, true, "preserve_thinking", "preserve_thinking=true,clear_thinking=false", "reasoning")]
+    [InlineData(ProviderTypes.Vllm, false, "clear_thinking", "preserve_thinking=true,clear_thinking=false", "reasoning")]
+    [InlineData(ProviderTypes.Vllm, true, "other_switch", null, null)]
+    // A server whose template keeps it only with tools (DeepSeek V4) states nothing.
+    [InlineData(ProviderTypes.TensorFold, false, null, "", "reasoning_content")]
+    [InlineData(ProviderTypes.TensorFold, true, "preserve_thinking", "preserve_thinking=true,clear_thinking=false", "reasoning_content")]
+    [InlineData(ProviderTypes.TensorFold, true, "other_switch", null, "reasoning_content")]
+    public async Task ATemplatesOwnSwitchForEarlierReasoningIsFoundByRendering(string type, bool metadata, string? needed, string? sent, string? field)
+    {
+        var discovery = new ThinkingControlDiscovery(new AsyncFactory(async (request, token) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/tokenizer_info")
+                return metadata ? Response("{}") : new HttpResponseMessage(HttpStatusCode.NotFound);
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
+            var root = body.RootElement;
+            // The rendered text of a template that drops earlier reasoning unless its own switch asks for it.
+            var kept = needed is null || root.TryGetProperty("chat_template_kwargs", out var arguments) && arguments.TryGetProperty(needed, out var value)
+                && value.GetBoolean() == (needed != "clear_thinking");
+            var text = string.Concat(root.GetProperty("messages").EnumerateArray().Select(message =>
+                (kept && message.TryGetProperty(field ?? "reasoning", out var reasoning) ? reasoning.GetString() : "")
+                + (message.TryGetProperty("content", out var content) ? content.ToString() : "")));
+            Assert.False(root.TryGetProperty("max_tokens", out _));
+            return type == ProviderTypes.Vllm
+                ? Response(JsonSerializer.Serialize(new { count = 1, token_strs = text.Select(character => character.ToString()) }))
+                : Response(JsonSerializer.Serialize(new
+                {
+                    count = 1, model = "model", context_length = 8192, harness_tokenizer_version = 1, tokens = new[] { 1 }, prompt = text,
+                    capabilities = metadata ? (object)new { reasoning_replay_field = "reasoning_content", preserve_reasoning = false } : new { }
+                }));
+        }));
+        var profile = await discovery.ResolveProfileAsync(Provider(type), CancellationToken.None);
+
+        Assert.Equal(field, profile.ReasoningReplayField);
+        Assert.Equal(sent is not null ? ProviderReasoningReplayPolicy.Preserve
+            : field is null ? ProviderReasoningReplayPolicy.Unknown : ProviderReasoningReplayPolicy.CurrentUserTurn, profile.ReplayPolicy);
+        // Generation and every counting request carry the same switches.
+        HarnessMessage[] messages = [HarnessMessage.User("Go."), HarnessMessage.Assistant("Done.", [], "because"), HarnessMessage.User("Again.")];
+        foreach (var bytes in new[]
+        {
+            OpenAiCompatibleRequestBuilder.SerializeChatRequest("model", messages, true, 32, tools: [], thinkingProfile: profile),
+            OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest("model", messages, "auto", tools: [], thinkingProfile: profile),
+            OpenAiCompatibleRequestBuilder.SerializePlainChatRequest("model", messages, 1, thinkingProfile: profile)
+        })
+        {
+            using var request = JsonDocument.Parse(bytes);
+            Assert.Equal(sent ?? "", request.RootElement.TryGetProperty("chat_template_kwargs", out var arguments)
+                ? string.Join(',', arguments.EnumerateObject().OrderByDescending(property => property.Name, StringComparer.Ordinal)
+                    .Select(property => property.Name + "=" + property.Value.GetRawText())) : "");
+            Assert.Equal(sent is not null, request.RootElement.GetProperty("messages")[1].TryGetProperty(field ?? "reasoning", out _));
+        }
+    }
+
+    // llama.cpp sets its template's own switch for this one name.
+    [Fact]
+    public async Task LlamaCppKeepsEarlierReasoningWhereItsTemplateCan()
+    {
+        foreach (var supported in new[] { true, false })
+        {
+            var discovery = new ThinkingControlDiscovery(new Factory(request =>
+            {
+                Assert.Equal("/props", request.RequestUri!.AbsolutePath);
+                return "{\"chat_template_caps\":{\"supports_preserve_reasoning\":" + (supported ? "true" : "false") + "}}";
+            }));
+            var profile = await discovery.ResolveProfileAsync(Provider(ProviderTypes.LlamaCpp), CancellationToken.None);
+            Assert.Equal(supported ? ProviderReasoningReplayPolicy.Preserve : ProviderReasoningReplayPolicy.Unknown, profile.ReplayPolicy);
+            using var request = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeApplyTemplateRequest(
+                [HarnessMessage.User("Go."), HarnessMessage.Assistant("Done.", [], "because"), HarnessMessage.User("Again.")], tools: [], thinkingProfile: profile));
+            Assert.Equal(supported, request.RootElement.TryGetProperty("chat_template_kwargs", out var arguments)
+                && arguments.GetProperty("preserve_reasoning").GetBoolean());
+            Assert.Equal(supported, request.RootElement.GetProperty("messages")[1].TryGetProperty("reasoning_content", out _));
         }
     }
 
@@ -124,13 +203,14 @@ public sealed class ThinkingControlDiscoveryTests
         var discovery = new ThinkingControlDiscovery(new Factory(request =>
         {
             requests++;
+            if (request.RequestUri!.AbsolutePath == "/tokenize") return "{}";
             Assert.Equal(HttpMethod.Get, request.Method);
             return "{\"chat_template\":\"{{ reasoning_effort }} {{ enable_thinking }}\"}";
         }));
         var provider = Provider(ProviderTypes.Vllm) with { Model = "Qwen3.8-Flash-Next" };
         Assert.Empty(await discovery.ResolveReasoningEffortsAsync(provider, CancellationToken.None));
         await Assert.ThrowsAsync<ProviderUnavailableException>(() => discovery.ResolveSelectionAsync(provider, "high", CancellationToken.None));
-        Assert.Equal(1, requests);
+        Assert.Equal(2, requests);
     }
 
     [Fact]
@@ -159,10 +239,14 @@ public sealed class ThinkingControlDiscoveryTests
     {
         const string capabilities = """{"structured_output":true,"vision":true,"video":true,"reasoning_efforts":[],"thinking_control":{"keyword":"enable_thinking","on_value":true,"off_value":false,"top_level":false},"preserve_reasoning":false,"reasoning_replay_field":"reasoning_content"}""";
         var rendered = new List<bool?>();
+        var replayProbes = 0;
         var discovery = new ThinkingControlDiscovery(new Factory(request =>
         {
             Assert.Equal("/v1/tokenize", request.RequestUri!.AbsolutePath);
             using var body = JsonDocument.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
+            // The one render that looks for a switch asks for the text; this template has none.
+            if (body.RootElement.TryGetProperty("return_prompt", out _))
+            { replayProbes++; return """{"count":1,"model":"model","context_length":8192,"harness_tokenizer_version":1,"prompt":"Go on."}"""; }
             Assert.True(body.RootElement.GetProperty("return_tokens").GetBoolean());
             bool? enabled = body.RootElement.TryGetProperty("chat_template_kwargs", out var kwargs)
                 ? kwargs.GetProperty("enable_thinking").GetBoolean() : null;
@@ -173,6 +257,7 @@ public sealed class ThinkingControlDiscoveryTests
         var profile = await discovery.ResolveProfileAsync(Provider(ProviderTypes.TensorFold), CancellationToken.None);
 
         Assert.Equal(new bool?[] { null, false, false, true, true }, rendered);
+        Assert.Equal(1, replayProbes);
         Assert.Equal(["off", "on"], profile.SupportedSelections);
         Assert.Equal("enable_thinking", profile.Toggle.Keyword);
         Assert.Same(profile.Toggle, profile.Toggle.ForRequest(false));
@@ -295,7 +380,7 @@ public sealed class ThinkingControlDiscoveryTests
         Assert.Null(control.Keyword);
         Assert.Throws<ProviderUnavailableException>(() => control.ForRequest(false));
         Assert.Throws<ProviderUnavailableException>(() => control.ForRequest(true));
-        Assert.Equal(1, requests);
+        Assert.Equal(2, requests);
     }
 
     [Fact]
@@ -316,7 +401,7 @@ public sealed class ThinkingControlDiscoveryTests
         control.ForRequest(false).Apply(payload, false);
         Assert.Equal("none", ((JsonElement)payload["reasoning_effort"]!).GetString());
         Assert.Equal(["off", "on"], await discovery.ResolveReasoningEffortsAsync(provider, CancellationToken.None));
-        Assert.Equal(1, requests);
+        Assert.Equal(2, requests);
     }
 
     // An override keeps its choices while the server gives no answer; the levels and media support the answer would add
@@ -394,7 +479,8 @@ public sealed class ThinkingControlDiscoveryTests
             (await discovery.ResolveProfileAsync(native, CancellationToken.None)).PromptPreparation);
         Assert.Same(hfProfile, await discovery.ResolveProfileAsync(hf, CancellationToken.None));
         Assert.Same(hfProfile, await discovery.ResolveProfileAsync(hf with { }, CancellationToken.None));
-        Assert.Equal(2, requests);
+        // Two reads for each: the metadata, and one render.
+        Assert.Equal(4, requests);
     }
 
     [Theory]
@@ -495,8 +581,8 @@ public sealed class ThinkingControlDiscoveryTests
         time.Elapsed += TimeSpan.FromMinutes(11);
         var before = requests;
         Assert.Equal("enable_thinking", (await discovery.ResolveAsync(provider with { }, CancellationToken.None)).Keyword);
-        // One failed metadata request, or answered metadata then one failed render.
-        Assert.Equal(before + (renderProbesOnly ? 2 : 1), requests);
+        // One failed metadata request, or answered metadata and earlier reasoning, then one failed render.
+        Assert.Equal(before + (renderProbesOnly ? 3 : 1), requests);
         // The kept profile is retried only after the short failure lifetime.
         var refreshed = requests;
         time.Elapsed += TimeSpan.FromSeconds(30);
@@ -521,6 +607,7 @@ public sealed class ThinkingControlDiscoveryTests
             using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
             if (body.RootElement.TryGetProperty("chat_template_kwargs", out var kwargs))
                 return Response(Envelope(kwargs.GetProperty("enable_thinking").GetBoolean() ? 1 : 0));
+            if (body.RootElement.TryGetProperty("return_prompt", out _)) return Response(Envelope(0));
             if (Interlocked.Increment(ref metadataRequests) == 1)
             {
                 shortProbeEntered.TrySetResult();
@@ -631,7 +718,7 @@ public sealed class ThinkingControlDiscoveryTests
         var second = discovery.ResolveAsync(provider with { }, CancellationToken.None);
         release.TrySetResult();
         Assert.All(await Task.WhenAll(first, second), control => Assert.Equal("enable_thinking", control.Keyword));
-        Assert.Equal(5, requests);
+        Assert.Equal(6, requests);
     }
 
     [Fact]
@@ -681,6 +768,7 @@ public sealed class ThinkingControlDiscoveryTests
             using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
             if (body.RootElement.TryGetProperty("chat_template_kwargs", out var kwargs))
                 return Response(Envelope(kwargs.GetProperty("enable_thinking").GetBoolean() ? 1 : 0));
+            if (body.RootElement.TryGetProperty("return_prompt", out _)) return Response(Envelope(0));
             if (Interlocked.Increment(ref metadataRequests) == capacity) entered.TrySetResult();
             await release.Task.WaitAsync(token);
             return Response(request.RequestUri!.Host == "overflow" ? Envelope(0, control: false) : Envelope(0));

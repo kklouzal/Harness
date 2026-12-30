@@ -40,7 +40,7 @@ const finding = (overrides = {}) => ({ kind: 'delete_outside_folders', reason: '
 // The snapshot's view of a card (DeviceConfirmationService.View): what it offers is the server's decision.
 const confirmation = (id, overrides = {}) => ({ id, runId: runBusy, toolExecutionId: toolRunning, toolName: 'exec', deviceId: linuxDevice, node: 'dev-01',
   summary: 'rm /home/me/projects/site/build/old.log', findings: [finding()], onceOnly: false, decisions: ['once', 'conversation', 'folder', 'decline'],
-  folderChoices: choices, createdAt: stamp(3), expiresAt: later(), ...overrides })
+  folderChoices: choices, createdAt: stamp(3), expiresAt: later(), subagent: null, ...overrides })
 const onceOnly = (findings) => ({ findings, onceOnly: true, decisions: ['once', 'decline'], folderChoices: [] })
 const severe = (id, overrides = {}) => confirmation(id, { toolExecutionId: uuid(399), summary: 'sudo mkfs.ext4 /dev/sdb1',
   ...onceOnly([finding({ kind: 'catastrophic', reason: 'It formats a disk.', targets: ['/dev/sdb1'], folderChoices: [] }),
@@ -352,13 +352,14 @@ try {
         .catch(async () => assert.fail('focus after the settled cards left: ' + await page.evaluate(() => document.activeElement?.tagName + '#' + document.activeElement?.id)))
     })
     await check('a protected-path card offers only Approve once and Deny; a card answered elsewhere reports the server’s refusal', async () => {
-      state.confirmations = [confirmation(protectedCard, { toolName: 'file_write', summary: '/home/me/.bashrc',
+      state.confirmations = [confirmation(protectedCard, { toolName: 'file_write', summary: '/home/me/.bashrc', subagent: 'Set up the shell',
         ...onceOnly([finding({ kind: 'protected_path', reason: 'It writes a shell profile, which runs code at every login.', targets: ['/home/me/.bashrc'], folderChoices: [] })]) }),
         confirmation(goneCard, { node: 'gone-box' })]
       state.stale.add(goneCard)
       await publish()
       const protectedWrite = card('Write to a protected file on dev-01')
       await protectedWrite.waitFor()
+      await protectedWrite.getByText('Asked by the subagent Set up the shell').waitFor()
       assert.deepEqual(await protectedWrite.locator('.device-confirmation-actions button').allTextContents(), ['Approve once', 'Deny'])
       assert.equal(await protectedWrite.locator('.device-confirmation-targets').count(), 0, 'a target equal to the summary is not repeated')
       const gone = card('Delete outside approved folders on gone-box')

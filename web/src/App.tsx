@@ -323,7 +323,7 @@ export function App({ session }: { session: AccountSession }) {
     publish: setDirectoryView,
     deleted: (conversationIds) => chatRef.current?.conversationsDeletedElsewhere(conversationIds),
     projectsChanged: (projectIds) => chatRef.current?.projectsChangedElsewhere(projectIds),
-    projectActivity: (projectId, at) => chatRef.current?.projectActivity(projectId, at),
+    projectActivity: (projectId, at, started) => chatRef.current?.projectActivity(projectId, at, started),
   }))
   useEffect(() => {
     directory.start()
@@ -691,6 +691,7 @@ export function App({ session }: { session: AccountSession }) {
       try {
         const parsed: unknown = JSON.parse((event as MessageEvent).data)
         if (!isHarnessNotification(parsed)) return
+        chatRef.current?.turnEnded(parsed.conversationId)
         if (toastRepeatsVisibleChat(parsed, { chatActive: chatActiveRef.current,
           selectedConversationId: selectedConversationIdRef.current, pageVisible: document.visibilityState === 'visible' })) return
         setToasts((current) => current.some((item) => item.id === parsed.id)

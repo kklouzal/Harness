@@ -12,6 +12,7 @@ read-only:
   capture FILE.ppm [DISPLAY]   one frame of a display
   bench-capture COUNT          capture timing of the primary display
   record FILE.mp4 SECONDS FPS  bounded recording; stops at 256 MiB
+  glow SECONDS                 the glow on each display in turn, and what a capture shows of it
 input (acts on the focused window):
   move X Y | click X Y | right-click X Y | scroll DX DY [pixels]
   key NAME | chord NAME...     named keys
@@ -33,6 +34,21 @@ fn main() {
     if let Err(message) = run(command, &arguments[1..]) {
         eprintln!("FAILED: {message}");
         std::process::exit(1);
+    }
+}
+
+fn wait_ready(backend: &dyn DesktopBackend, longest: Duration) -> Result<(), String> {
+    backend.request_permission();
+    let deadline = Instant::now() + longest;
+    loop {
+        let readiness = backend.readiness();
+        if readiness.ready {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("not ready: {:?}: {:?}", readiness.code, readiness.reason));
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -60,18 +76,8 @@ fn run(command: &str, arguments: &[String]) -> Result<(), String> {
     match command {
         "describe" => describe(&*backend),
         "wait-ready" => {
-            backend.request_permission();
-            let deadline = Instant::now() + Duration::from_secs(number(0)? as u64);
-            loop {
-                let readiness = backend.readiness();
-                if readiness.ready {
-                    return describe(&*backend);
-                }
-                if Instant::now() >= deadline {
-                    return Err(format!("not ready: {:?}: {:?}", readiness.code, readiness.reason));
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
+            wait_ready(&*backend, Duration::from_secs(number(0)? as u64))?;
+            describe(&*backend)
         }
         "capture" => {
             let region = CaptureRegion { display_id: arguments.get(1).cloned(), crop: None };
@@ -124,6 +130,24 @@ fn run(command: &str, arguments: &[String]) -> Result<(), String> {
             };
             println!("{outcome:?}");
             Ok(())
+        }
+        "glow" => {
+            let seconds = Duration::from_secs(number(0)? as u64);
+            wait_ready(&*backend, Duration::from_secs(60))?;
+            let edge = |display: &str| {
+                let frame = backend.capture(&CaptureRegion { display_id: Some(display.into()), crop: None }).map_err(text)?;
+                Ok::<_, String>(frame.rgba.as_chunks::<4>().0[(frame.height / 2 * frame.width) as usize])
+            };
+            for display in backend.layout().map_err(text)?.displays {
+                let without = edge(&display.id)?;
+                backend.show_glow(std::slice::from_ref(&display.id));
+                println!("{} at {},{}: look at its edges for {seconds:?}", display.id, display.x, display.y);
+                std::thread::sleep(seconds);
+                println!("  its left edge in a capture: {without:?} without the glow, {:?} with it", edge(&display.id)?);
+            }
+            backend.show_glow(&[]);
+            backend.wait_for_glow_to_go(Duration::from_secs(5));
+            backend.glow_problem().map_or(Ok(()), Err)
         }
         "move" => {
             backend.input().map_err(text)?.move_pointer(number(0)?, number(1)?).map_err(text)?;

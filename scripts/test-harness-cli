@@ -371,6 +371,30 @@ checking_that_accounts_can_run_commands() {
   expect "and asks for nothing" refute called 'server --check-execution'
 }
 
+an_api_server_that_says_nothing() {
+  a_running_machine
+  echo 'server_exec --check-execution' >"$RELEASES/$OLD/k3s/harness"
+  # The real kc, with a kubectl that waits for an answer that never comes.
+  mkdir -p "$HARNESS_LIB/bin"
+  printf '#!/bin/sh\nshift\necho "$*" >>"%s"\nexec sleep 1000\n' "$HARNESS_LIB/calls" >"$HARNESS_LIB/bin/k3s"
+  chmod +x "$HARNESS_LIB/bin/k3s"
+  PATH=$HARNESS_LIB/bin:$PATH
+  # shellcheck source=deploy/k3s/harness
+  source <(grep '^kc() ' "$root/deploy/k3s/harness")
+  # Seconds in the test for the seconds of a call, so that a minute's wait is over at once.
+  timeout() { printf 'limit %s\n' "$4" >>"$HARNESS_LIB/calls"; command timeout "$1" "$2" "$3" 0.1 "${@:5}"; }
+  attempt cmd_doctor
+  expect "it comes to an end and finds problems: $(cat "$HARNESS_LIB/output")" test "$result" = 1
+  expect "it says so of each part" said 'deploy/harness-server is not running'
+  expect "and to the end: $(cat "$HARNESS_LIB/output")" said 'problem(s) found'
+  expect "every question has a limit" test "$(grep -c '^limit ' "$HARNESS_LIB/calls")" = "$(grep -vcE '^(limit|systemctl|sleep|curl) ' "$HARNESS_LIB/calls")"
+  expect "a server that does not run is not asked to start a container" refute called '--check-execution'
+  : >"$HARNESS_LIB/calls"
+  attempt cmd_status
+  expect "so does status: $(cat "$HARNESS_LIB/output")" said 'Release:'
+  expect "with a limit" called 'limit 20'
+}
+
 test_case 'restoring the oldest backup keeps it' restoring_the_oldest_backup
 test_case 'a restore keeps waiting work from running again' restoring_keeps_waiting_work_from_running_again
 test_case 'a restore as it is changes nothing in the backup' restoring_as_it_is
@@ -390,4 +414,5 @@ test_case 'names announced on the network follow the host name' names_on_the_net
 test_case 'doctor asks Harness over HTTPS' asking_harness_over_https
 test_case 'doctor waits for parts that are still starting' repairing_right_after_a_boot
 test_case 'doctor checks that accounts can run commands' checking_that_accounts_can_run_commands
+test_case 'doctor and status end when the cluster does not answer' an_api_server_that_says_nothing
 exit "$failed"

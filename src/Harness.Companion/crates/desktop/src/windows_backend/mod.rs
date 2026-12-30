@@ -5,7 +5,7 @@
 //! Built for `x86_64-pc-windows-gnu`, and run in a Windows 11 VM and on the owner's workstation. See
 //! `crates/desktop/SELFTEST.md`.
 #[cfg(windows)]
-mod capture;
+pub(crate) mod capture;
 #[cfg(windows)]
 mod clipboard;
 #[cfg(windows)]
@@ -20,10 +20,12 @@ pub(crate) use imp::open_backend;
 #[cfg(windows)]
 mod imp {
     use super::{capture, clipboard, input};
+    use crate::glow::{self, Glow, Place};
     use crate::recording::{self, FrameSource};
     use crate::{CaptureRegion, DesktopBackend, DesktopError, Input, Layout, RawFrame, Readiness, RecordingRequest, RecordingSession, ScrollUnit};
     use harness_companion_protocol::errors;
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
     use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError, HANDLE};
     use windows::Win32::System::RemoteDesktop::{WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSActive, WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW, WTSSessionInfoEx};
     use windows::Win32::System::StationsAndDesktops::{CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, GetUserObjectInformationW, OpenInputDesktop, UOI_NAME};
@@ -38,6 +40,7 @@ mod imp {
 
     pub struct WindowsBackend {
         shared: Arc<Shared>,
+        glow: Glow,
     }
 
     pub(crate) struct Shared {
@@ -54,7 +57,7 @@ mod imp {
             // happen before the first window, which is why the app opens this backend before the UI.
             // SAFETY: takes no pointers.
             let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-            Self { shared: Arc::new(Shared { capture: Mutex::new(capture::CaptureState::default()) }) }
+            Self { shared: Arc::new(Shared { capture: Mutex::new(capture::CaptureState::default()) }), glow: Glow::default() }
         }
 
         /// A capture through GDI, for comparing with Desktop Duplication in the self-test.
@@ -188,6 +191,18 @@ mod imp {
 
         fn start_recording(&self, request: RecordingRequest) -> Result<Box<dyn RecordingSession>, DesktopError> {
             recording::start(self.shared.clone(), request)
+        }
+
+        fn show_glow(&self, displays: &[String]) {
+            self.glow.show(displays.iter().map(|id| Place { name: Some(id.clone()), area: None }).collect(), glow::windows::open);
+        }
+
+        fn wait_for_glow_to_go(&self, longest: Duration) {
+            self.glow.wait_gone(longest);
+        }
+
+        fn glow_problem(&self) -> Option<String> {
+            self.glow.problem()
         }
     }
 }

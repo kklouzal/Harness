@@ -118,7 +118,12 @@ internal static class ConversationMessageSearch
                       AND NOT EXISTS (SELECT 1 FROM team_members t WHERE t.conversation_id=m.conversation_id)
                     ORDER BY m.created_at DESC, m.id
                     LIMIT @limit)
-                SELECT c.id, c.agent_id, a.name, c.title, cc.project_id, found.id, found.role, found.created_at, found.run_id,
+                -- A match only in what reached the agent later in the turn names that message (DeliveredMessages).
+                SELECT c.id, c.agent_id, a.name, c.title, cc.project_id,
+                       COALESCE((SELECT part.id FROM conversation_input_appends part WHERE part.message_id=found.id
+                           AND to_tsvector('simple', substring(found.content FROM part.start_offset + 1 FOR part.end_offset - part.start_offset)) @@ query.terms
+                           AND NOT to_tsvector('simple', {DeliveredMessages.OpeningContentSql("found")}) @@ query.terms
+                           ORDER BY part.start_offset LIMIT 1), found.id), found.role, found.created_at, found.run_id,
                        ts_headline('simple', left(found.content, 20000), query.terms,
                            'MaxWords=24, MinWords=8, MaxFragments=1, StartSel="", StopSel=""')
                 FROM found

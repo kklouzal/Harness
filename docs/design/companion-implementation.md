@@ -183,7 +183,7 @@ If installation is temporarily offline, finish local installation when possible 
 
 ### 3.3 Companion UI
 
-**Tray menu:** **Activity**, **Settings**, **Stop Agent** (or **Resume Agent**), and **Exit**. While direct control is on, **Turn Off Direct Control** stands beside **Stop Agent**.
+**Tray menu:** **Activity**, **Settings**, **Stop Agent** (or **Resume Agent**), **Turn Off Screen Glow** (or **Turn On Screen Glow**), and **Exit**. While direct control is on, **Turn Off Direct Control** stands beside **Stop Agent**.
 
 **Tray icon** shows at a glance what the agent is doing, with the same text in its tooltip:
 
@@ -194,6 +194,8 @@ If installation is temporarily offline, finish local installation when possible 
 | Controlling | An agent owns the desktop, or a recording is running. Distinct from Working, because it means the screen is in use, and input where the desktop takes it. |
 | Stopped | The user chose Stop Agent |
 | Disconnected | Not connected, with the reason in the tooltip |
+
+**The glow** lights the edges of each screen an agent uses, for 30 seconds after its last use there. [The guide](../companion.md#the-glow-on-a-screen-in-use) says when it comes and goes and what screenshots show of it. The desktop lease does not decide this: Harness keeps the lease alive for the whole run, also while the agent does other work.
 
 **Stop Agent** is for a person who wants this to stop now. It immediately stops agent work, using the same cancellation as Exit steps 2–4 in section 12.4: queued input, batches, recording and owned jobs, with held input released and desktop ownership ended. The companion stays connected and running, reports the state to Harness, and refuses all new work until the user chooses **Resume Agent**. The state persists across restarts, so a restart cannot quietly hand control back. Models receive `device_stopped_by_user` (section 17.4), so they find out and can tell the user. The Devices page and Node dropdown show it. Only the local user can resume; Harness has no command for it.
 
@@ -215,11 +217,12 @@ It has no controls beyond closing and scrolling, because Stop Agent is the only 
 - Certificate expiry, pending trust maintenance and any root transition.
 - Registration-file import.
 - Start-at-sign-in preference.
+- The switch for the glow.
 - Desktop permission/readiness state, with relevant OS-settings actions.
 - **Direct control**, only on a Wayland desktop that asks nobody before a program uses the mouse and keyboard (section 11.3): one switch with a plain explanation, off until a person at the device turns it on.
 - Companion version, update state, and a diagnostics copy/export action that excludes secrets.
 
-Launching the application again opens the running instance's Settings. On a desktop without a tray host, or whose bar shows icons but no menus (Sway's), normal launch must expose all four actions and the status in a window; the process must not become invisible and uncontrollable.
+Launching the application again opens the running instance's Settings. On a desktop without a tray host, or whose bar shows icons but no menus (Sway's), normal launch must expose all of the menu's actions and the status in a window; the process must not become invisible and uncontrollable.
 
 ## 4. Identity and persistent records
 
@@ -1149,7 +1152,7 @@ Use one owner for the interactive desktop spanning the screenshot → model → 
 - `desktop.keepalive` refreshes ownership every 10 seconds while the model is reasoning, carrying the same session/run binding. It cannot extend an individual operation's timeout.
 - `desktop.release` ends ownership, at run end or when the model finishes early.
 - Lost control connection, run completion, lease expiry, Stop Agent, Exit, or revocation releases ownership and cleans up held input.
-- Another run receives `desktop_busy` immediately, naming the conversation holding the desktop. There is no server queue: it would hide a wait the model can reason about, and needs its own bounds and cancellation. The model decides whether to wait with existing tools or do something else.
+- Another run receives `desktop_busy` immediately, naming the conversation holding the desktop. There is no server queue: it would hide a wait the model can reason about, and needs its own bounds and cancellation. The model decides whether to wait with existing tools or do something else. Within one conversation, an agent and its subagents take turns instead (since 2026-12-30, [execution](../execution.md#nodes)).
 
 `desktop.capture`, `desktop.perform`, and `recording.start` require a current `desktop_session_id` matching the authenticated session and run. Frames belong to that ownership and become invalid when it ends. `desktop.describe` does not require ownership.
 
@@ -1438,7 +1441,7 @@ Resolution for each node-capable tool call:
 | Conversation | Default node set by | Scope of explicit `node` |
 | --- | --- | --- |
 | Subagent | Inherits its parent run's default and scope | Same as parent |
-| Coding conversation | Fixed to Harness for the first release, since its worktree and git tools live there. Dropdown disabled, with the reason. | Any device in Build mode; none in Plan mode |
+| Coding conversation | Harness for commands and files, since its worktree and git tools live there. The dropdown, named **Device**, chooses the device for everything else (since 2026-12-30; before, it was disabled). | Any device; Plan mode only for reading |
 | Cloak-bound, including voice and sub-conversations | New binding option in Channel Bindings: **Tools run on**, default Harness | **None: fixed to the binding's node**, unless the owner turns off **Restrict to this node only**, then any device |
 | Cron job's conversation | New option on the job in the Cron view, default Harness | **None: fixed to the job's node** |
 | Web | **Node** dropdown in the conversation header, next to Provider, Model and Thinking | Any device |
@@ -1447,7 +1450,7 @@ Resolution for each node-capable tool call:
 
 `cron_edit`, Cloak channel commands and all other model- or channel-facing paths get no node field, so neither a model nor a channel participant can change a default or scope.
 
-**Dropdown behavior:** It follows the existing `conversation-selection-field` pattern, locked by `conversationSelectionLocked` while a run is active or turns are queued, and saved through `PUT /api/conversations/{id}/node-selection`. Options are Harness and all active devices with their state, plus the current selection if it is revoked. In a bound or cron conversation it is read-only and shows the configured node. On phones it follows the existing header layout. The dropdown is hidden only when no active device exists and the selection is Harness, so a conversation left pointing at a removed device can always be changed.
+**Dropdown behavior:** It follows the existing `conversation-selection-field` pattern, also while a run is active (since 2026-12-30): a run keeps the snapshot it was claimed with, so a change is safe and counts from the next one. It is saved through `PUT /api/conversations/{id}/node-selection`. Options are Harness and all active devices with their state, plus the current selection if it is revoked. In a bound or cron conversation it is read-only and shows the configured node. On phones it follows the existing header layout. The dropdown is hidden only when no active device exists and the selection is Harness, so a conversation left pointing at a removed device can always be changed.
 
 **No silent fallback.** A selected node that is offline, revoked or lacking a capability fails the call with the errors of section 17.4. A revoked device stays selected and displayed as removed until the owner changes it, because switching a conversation to Harness on its own would run commands somewhere nobody chose. If it was the last device, the catalog no longer has `node`, and tool calls keep failing with `registration_removed`, whose message says the owner must change the selection. Only the owner can clear it.
 
@@ -1456,7 +1459,7 @@ Resolution for each node-capable tool call:
 Every node-targeted call passes `ToolCallPolicyChain` before dispatch, and the receipt names the node:
 
 - **`project_storage`** applies only to Harness targets.
-- **`plan_mode`** currently allows unknown tool names, and relies on Landlock to stop `exec` writing. Plan mode exists only in coding conversations, and a device has no Landlock. So in Plan mode, **every device target is refused**: `exec`, `exec_interactive`, all file tools with a device `node`, `node_copy` in either direction, and all desktop tools. `exec_status`, `exec_cancel` and `exec_history` keep their existing behavior for a job started earlier in Build. The new tools MUST be listed explicitly, with a test that a new device tool cannot default to allowed.
+- **`plan_mode`** currently allows unknown tool names, and relies on Landlock to stop `exec` writing. Plan mode exists only in coding conversations, and a device has no Landlock. So in Plan mode, a device target is allowed only for what reads (since 2026-12-30; before, every one was refused): `file_read`, `file_list`, `file_search`, `desktop_view`, `desktop_record`, and `node_copy` from a device into the plans folder. `exec`, `exec_interactive`, file changes, `desktop_act` and other copies are refused. `exec_status`, `exec_cancel` and `exec_history` keep their existing behavior for a job started earlier in Build. The new tools MUST be listed explicitly, with a test that a new device tool cannot default to allowed.
 - **Deny rules:** `tool` rules apply on every node. `shell` rules parse Bash only, and treat anything else as opaque, which is refused while any rule applies. Global defaults are seeded, so PowerShell on a device would always be refused. `path` rules are workspace-root-relative, and have no meaning on a device. Therefore **`shell` and `path` rules apply to Harness targets only**, and a device has no command or path rule in the first release. (Since 2026-11-07 a device has its own command and path checks instead, the [device protections](device-protections.md).) Settings → Rules and `docs/execution.md` MUST say so, because users could otherwise assume the seeded force-push rule covers a device. Deny rules are documented guardrails rather than the security boundary, and that remains true.
 - **Landlock and the sidecar sandbox** do not exist on a device. Commands run with the user's full authority.
 
@@ -1763,7 +1766,7 @@ Use real OS integration tests for capture/input, key stores, installers, and bro
 | A61 | Selected device offline or revoked, from each provider path | The model receives the section 17.4 receipt, the run continues, and its reply can report the problem; no Harness execution; selection displayed as removed |
 | A62 | Device comes online and goes offline during a conversation | Tool catalog and continuation fingerprint unchanged; status frame updates at next run |
 | A62a | Node failure with an unknown outcome, and a background job's device disconnecting | `executed: "unknown"` reaches the model; nothing is repeated; the job reports partial output through `exec_status` and its wake |
-| A63 | Plan mode with device tools | All device targets refused, including `node_copy` both ways; existing job status still works; a new device tool without a policy entry fails a test |
+| A63 | Plan mode with device tools | Only what reads is allowed on a device, and a copy from it into the plans folder; commands, changes, input and copies onto it are refused; existing job status still works; a new device tool without a policy entry fails a test |
 | A64 | Seeded deny rules, PowerShell on Windows | Runs on the device; same rule still refuses on Harness; receipt names the node |
 | A65 | Device unreachable during a foreground call | `outcome_unknown` to the model after a `call.inspect` attempt; run continues; conversation not quarantined |
 | A66 | Model with a 10 MiB video limit, and one with no video path | Recording capped and viewable in the first; clear receipt in the second; no frames extracted |
@@ -1846,7 +1849,7 @@ The original R15 (OpenAI computer-use guide) is removed, because Harness keeps p
 | Q2 | Run the Windows acceptance items on the workstation, since it is not reachable from Dev-01 | Needed to verify Windows |
 | Q3 | Approve the Plasma Wayland portal dialog once, if milestone 0 cannot exercise it in a virtual session | Possibly needed |
 
-Defaults the owner may override at any time: 7-day retention for Harness copies of device captures and compressed media, the compression floors in section 16.3, coding conversations staying on Harness, and `shell`/`path` deny rules not covering devices.
+Defaults the owner may override at any time: 7-day retention for Harness copies of device captures and compressed media, the compression floors in section 16.3, and `shell`/`path` deny rules not covering devices.
 
 ### 24.2 Not yet verified
 

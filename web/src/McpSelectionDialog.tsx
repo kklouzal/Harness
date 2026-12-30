@@ -94,9 +94,9 @@ export function McpSelectionDialog({ conversationId, loaded, contextTokens, suba
     } catch (failure) {
       if (signal.aborted) return
       const text = failureText(failure, 'The selection was not saved.')
-      // A server an Administrator disabled or removed meanwhile cannot be saved again as it is.
+      // A server an Administrator switched off or removed meanwhile cannot be saved again as it is.
       setError(failure instanceof ApiError && failure.code === 'server_disabled'
-        ? `${text} Switch it off here, or cancel and open this panel again to see its current state.` : text)
+        ? `${text} Undo your changes to it, or cancel and open this panel again to see its current state.` : text)
     } finally {
       if (!signal.aborted) setSaving(false)
     }
@@ -164,21 +164,24 @@ function McpPanelServer({ server, draft, disabled, expanded, onChange, onToggle,
   const { filter, filtered, filtering } = useMcpToolFilter(server.name, server.tools)
   const attention = enabled && server.status === 'failed'
   const signInRequired = server.status === 'sign_in_required'
-  // Nothing of a server an Administrator disabled or removed can be switched on; what is on can be switched off
-  // (and, until saved, back on).
+  // Nothing of a server an Administrator switched off or removed can be switched on. A removed one can be cleared here
+  // (and, until saved, put back); one that is off is shown as off, and what this conversation chose waits as it is.
   const fenced = mcpServerFenced(server)
+  const off = fenced && !server.removed
+  const locked = disabled || off
   const administrator = useIsAdministrator()
-  return <li className={`mcp-panel-server${enabled ? '' : ' off'}`} aria-labelledby={`${id}-name`}>
+  return <li className={`mcp-panel-server${enabled && !off ? '' : ' off'}`} aria-labelledby={`${id}-name`}>
     <div className="mcp-panel-server-heading">
       <label className="checkbox-label mcp-server-switch">
-        <input aria-describedby={`${id}-summary`} checked={enabled} disabled={disabled || (fenced && !enabled && !server.enabled)} role="switch" type="checkbox"
+        <input aria-describedby={`${id}-summary`} checked={enabled && !off} disabled={locked || (fenced && !enabled && !server.enabled)} role="switch" type="checkbox"
           onChange={event => onChange(withMcpServerEnabled(draft, server, event.target.checked))} />
         <span><strong id={`${id}-name`}>{server.name}</strong></span>
       </label>
       <span className={`status-chip ${needsOwn && server.status === 'sign_in_required' ? 'checking' : mcpStatusTone(server.status)}`}>{needsOwn && server.status === 'sign_in_required'
-        ? `Needs your ${ownNoun}` : perAccount && server.status === null ? `Your ${ownNoun} is saved` : mcpStatusLabel(server.status)}</span>
+        ? `Needs your ${ownNoun}` : perAccount && server.status === null ? `Your ${ownNoun} is saved` : server.removed ? 'Removed' : mcpStatusLabel(server.status)}</span>
       <small className="mcp-panel-summary" id={`${id}-summary`}>
-        {enabled && needsOwn ? `Not offered yet · ${totals.checkedTools} of ${toolCount(server.tools.length)} checked`
+        {off ? `${enabled ? 'On' : 'Off'} here once it is on again · ${totals.checkedTools} of ${toolCount(server.tools.length)} checked`
+          : enabled && needsOwn ? `Not offered yet · ${totals.checkedTools} of ${toolCount(server.tools.length)} checked`
           : enabled ? `${totals.enabledTools} of ${toolCount(server.tools.length)} · ${approximateTokens(totals.tokenEstimate)}`
           : `Off · ${totals.checkedTools} of ${toolCount(server.tools.length)} checked`}</small>
       <button aria-controls={`${id}-tools`} aria-expanded={expanded} aria-label={`${expanded ? 'Hide' : 'Show'} ${server.name} tools`}
@@ -186,7 +189,9 @@ function McpPanelServer({ server, draft, disabled, expanded, onChange, onToggle,
     </div>
     {attention && <p className="mcp-panel-warning">The server is failing{server.lastError ? `: ${server.lastError}` : '.'} Its tools cannot be called until it is reachable.
       To retry your own connection now, send <code>/mcp reconnect {server.name}</code>.</p>}
-    {server.status === 'disabled' && <p className="mcp-panel-warning">{server.lastError ?? 'An Administrator disabled this server.'} Its tools cannot be called and nothing of it can be switched on; what is on here is kept.</p>}
+    {fenced && <p className="mcp-panel-warning">{server.lastError ?? 'An Administrator switched this server off for every account.'}{' '}
+      {off ? 'What this conversation chose is kept and counts again when the server is switched on.' : 'Its tools cannot be called.'}
+      {off && administrator && <>{' '}<a href={viewRouteHash('settings', 'mcp')}>Settings → MCP servers</a></>}</p>}
     {perAccount && signInRequired && <div className="mcp-panel-signin mcp-panel-own-signin">
       <p className="mcp-panel-warning">{needsOwn
         ? `This server uses per-account credentials: everyone ${ownSignsIn ? 'signs in for themselves' : 'enters their own'}, and your agents use only yours. Until you have ${ownSignsIn ? 'signed in' : 'entered it'}, none of its tools is offered to your agents; what you select here is kept.`
@@ -212,13 +217,13 @@ function McpPanelServer({ server, draft, disabled, expanded, onChange, onToggle,
       {server.tools.length === 0 ? <p className="muted mcp-panel-empty">This server lists no tools yet. An Administrator can test it in Settings → MCP servers.</p> : <>
         {filter}
         {!filtering && <div className="mcp-panel-shortcuts" role="group" aria-label={`${server.name} shortcuts`}>
-          <button className="secondary-button" disabled={disabled || fenced} type="button" aria-label={`Select every ${server.name} tool`}
+          <button className="secondary-button" disabled={locked || fenced} type="button" aria-label={`Select every ${server.name} tool`}
             onClick={() => onChange(withAllMcpTools(draft, server, true))}>All</button>
-          <button className="secondary-button" disabled={disabled} type="button" aria-label={`Select no ${server.name} tools`}
+          <button className="secondary-button" disabled={locked} type="button" aria-label={`Select no ${server.name} tools`}
             onClick={() => onChange(withAllMcpTools(draft, server, false))}>None</button>
         </div>}
         <ul className="mcp-panel-tools" aria-label={`${server.name} tools`}>
-          {filtered.map(tool => <McpPanelTool disabled={disabled} draft={draft} fenced={fenced} key={tool.name} onChange={onChange} server={server} tool={tool} />)}
+          {filtered.map(tool => <McpPanelTool disabled={locked} draft={draft} fenced={fenced} key={tool.name} onChange={onChange} server={server} tool={tool} />)}
         </ul>
       </>}
     </div>
@@ -230,7 +235,7 @@ function McpPanelTool({ server, tool, draft, disabled, fenced, onChange }: {
   tool: McpConversationTool
   draft: McpSelectionDraft
   disabled: boolean
-  /** The server is disabled or removed: a tool that is on can be unchecked; one that is off cannot be checked. */
+  /** The server was removed: a tool that is on can be unchecked; one that is off cannot be checked. */
   fenced: boolean
   onChange: (draft: McpSelectionDraft) => void
 }) {

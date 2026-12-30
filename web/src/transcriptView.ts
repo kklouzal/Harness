@@ -20,10 +20,13 @@ export function prepareTranscript<
   reasoning: Reasoning[] = [],
   failedRuns: FailedRun[] = [],
   compactions: Compaction[] = [],
+  /** No older history exists than what is given. */
+  complete = true,
 ): TranscriptRow<Message, Tool, Reasoning, FailedRun, Compaction>[] {
   const items = insertCompactionBoundaries(
     orderedTranscriptItemsWithReasoning(messages, tools, reasoning, failedRuns),
     compactions,
+    complete,
   )
   // One pass: a provider turn's tools share the row created at the group's first item.
   const rows: TranscriptRow<Message, Tool, Reasoning, FailedRun, Compaction>[] = []
@@ -72,7 +75,7 @@ export type TranscriptInterleave = {
  * that element, so React skips the row entirely: moving the history window, or preparing
  * the rows again after unrelated data changed, renders only new or changed rows.
  * Consecutive rows `isRewound` reports (hidden by a files-and-conversation rewind) render
- * inside one collapsed group, which is itself a keyed history row. */
+ * inside one collapsed group with the summaries between them, which is itself a keyed history row. */
 export function renderTranscript<Message, Tool, Reasoning, FailedRun, Compaction>(
   rows: TranscriptRow<Message, Tool, Reasoning, FailedRun, Compaction>[],
   renderMessage: (message: Message) => ReactNode,
@@ -124,7 +127,10 @@ export function renderTranscript<Message, Tool, Reasoning, FailedRun, Compaction
       continue
     }
     const start = index
-    while (index < rows.length && isRewound(rows[index]!)) index++
+    for (let next = index; next < rows.length; next++) {
+      if (isRewound(rows[next]!)) index = next + 1
+      else if (rows[next]!.kind !== 'compaction') break
+    }
     const key = `rewound:${rows[start]!.key}`
     const count = index - start
     const children: ReactElement[] = []

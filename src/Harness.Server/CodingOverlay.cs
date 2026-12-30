@@ -3,7 +3,8 @@ using Npgsql;
 
 /// <summary>The project/branch a coding conversation (or a subagent child of one) works in.</summary>
 // Member: an isolated subagent's own worktree; its BaseBranch is its parent's branch (docs/design/subagents.md#isolated-worktree-members).
-// Lead: the main agent, which works through subagents (CodingLead); false when its channel binding switches the subagent tool off.
+// Lead: the main agent, which works through subagents (CodingLead) unless the user wants none (SubagentNumber); false when its channel
+// binding switches the subagent tool off.
 // Ledger: that lead keeps a task ledger (TaskLedger).
 internal sealed record CodingOverlayContext(string ProjectName, string Branch, string BaseBranch, Guid CodingConversationId,
     bool Child, IReadOnlyList<LanguagePackNote>? LanguagePacks = null, bool HasUpstream = false, bool Member = false,
@@ -37,19 +38,22 @@ internal static class CodingOverlay
     // mcpInstructions is the run's framed MCP server instructions (McpRunCatalog), from its snapshot;
     // multiUserChannel is the run's multi-user channel decision (MultiUserChannel.LoadAsync).
     // delegates: a member whose depth allows it to create members (its member block says so).
+    // subagents: the user's number that the context window began with (SubagentNumber.State.InPrompt).
     internal static string EffectiveSystemPrompt(string agentPrompt, bool isSubagent, CodingOverlayContext? coding,
-        string? mcpInstructions = null, bool multiUserChannel = false, bool delegates = false, bool voiceChannel = false)
+        string? mcpInstructions = null, bool multiUserChannel = false, bool delegates = false, bool voiceChannel = false,
+        int subagents = SubagentNumber.Automatic)
     {
         var prompt = isSubagent ? agentPrompt + "\n\n" + SubagentTools.MemberSystemPrompt(delegates) : agentPrompt;
         prompt = voiceChannel ? prompt + "\n\n" + (multiUserChannel ? VoiceChannel.MultiUserPromptBlock : VoiceChannel.PromptBlock) : prompt;
         prompt = multiUserChannel ? prompt + "\n\n" + MultiUserChannel.PromptBlock : prompt;
-        prompt = coding is null ? prompt : prompt + "\n\n" + Block(coding);
+        prompt = coding is not null ? prompt + "\n\n" + Block(coding, subagents)
+            : SubagentNumber.Sentence(subagents) is { } number ? prompt + "\n\n" + number : prompt;
         return mcpInstructions is null ? prompt : prompt + "\n\n" + mcpInstructions;
     }
 
     internal const int MaximumLanguageNotesCharacters = 6_000;
 
-    internal static string Block(CodingOverlayContext coding)
+    internal static string Block(CodingOverlayContext coding, int subagents = SubagentNumber.Automatic)
     {
         var builder = new StringBuilder(BlockOpen).Append('\n');
         builder.Append($"Project: {coding.ProjectName}. Your workspace root is ")
@@ -84,7 +88,7 @@ internal static class CodingOverlay
                 .Append(coding.HasUpstream
                     ? " only through a GitHub pull request from this branch, which the user opens or updates with /pr; never merge into it yourself.\n"
                     : " only through pull requests, which this local project does not have (it has no GitHub upstream); never merge into it yourself.\n");
-        if (coding.Lead) builder.Append(coding.Ledger ? CodingLead.RoleWithLedger : CodingLead.Role);
+        if (coding.Lead) builder.Append(subagents == 0 ? SubagentNumber.Sentence(0) + "\n" : CodingLead.Role(coding.Ledger, subagents));
         // Standing, not a notice at one turn's input: the earlier messages, or a summary of them, stay in the context.
         if (coding.MovedFrom is { } chat)
             builder.Append("This conversation began as a chat in the agent workspace ").Append(chat.Workspace)
@@ -195,11 +199,12 @@ internal static class CodingOverlay
     /// where a forked conversation started (its files come from another conversation's checkpoint
     /// while its transcript starts empty). A subagent member (member) has no ask_user: its Plan-mode notice tells it to
     /// report the plan to its parent, the user's liaison; the root's text is unchanged. A shared member (shared: it works
-    /// in its parent's worktree) is told the plan file is its parent's and is not told of git tools it lacks.
+    /// in its parent's worktree) is told the plan file is its parent's and is not told of git tools it lacks. With
+    /// <paramref name="devices"/>, a run that can reach a device is told what Plan mode allows there.
     /// </summary>
     internal static string? FrameContent(CodingMode mode, string? lastNoticedMode, Guid codingConversationId,
         IReadOnlyList<FileRewindNote> rewinds, ForkNote? fork = null, bool member = false,
-        IReadOnlyList<UserCheckpointNote>? checkpoints = null, bool shared = false)
+        IReadOnlyList<UserCheckpointNote>? checkpoints = null, bool shared = false, bool devices = false)
     {
         checkpoints ??= [];
         var current = CodingModes.Name(mode);
@@ -226,6 +231,9 @@ internal static class CodingOverlay
                         ? "When the plan is ready, tell your parent (team send to: parent, or your report); only the user switches to Build mode.\n"
                         : "When the plan is ready, call ask_user with intent request_build_mode to ask the user to switch to Build mode (they " +
                             "get a Switch to Build control; the Plan/Build toggle and /build also switch).\n");
+            if (devices)
+                builder.Append("On a device, ").Append(PlanModeToolPolicy.OnDevice)
+                    .Append("; commands, file changes, and mouse and keyboard input there are refused.\n");
         }
         else if (modeDue)
             builder.Append("[Harness coding notice: Build mode]\n")
@@ -400,12 +408,23 @@ internal static class CodingOverlay
 /// identical and mutating tools return a refused receipt naming the mode and how to proceed.
 /// <c>file_edit</c>/<c>file_create</c> stay usable for the plan directory. <c>exec</c>,
 /// <c>exec_interactive</c> and background jobs are not refused: they run under the plan sandbox
-/// descriptor (read-only worktree). The subject's mode is the run's root mode, which cannot change
-/// while the run is active.
+/// descriptor (read-only worktree). A device has no such sandbox, so there only the tools that read and nothing else
+/// run (<see cref="ReadsOnDevice"/>); a shell command on one cannot be held to reading. The subject's mode is the run's
+/// root mode, which cannot change while the run is active.
 /// </summary>
 internal sealed class PlanModeToolPolicy : IToolCallPolicy
 {
     internal const string PolicyName = "plan_mode";
+
+    // An allow-list: a new device tool is refused until it is named here.
+    private static readonly IReadOnlySet<string> ReadsOnDevice = new HashSet<string>(StringComparer.Ordinal)
+    {
+        FileTools.ReadName, FileTools.ListName, FileTools.SearchName, NodeTools.DesktopViewName, NodeTools.DesktopRecordName
+    };
+
+    /// <summary>What Plan mode allows on a device, for the notice and the refusals.</summary>
+    internal const string OnDevice = "file_read, file_list, file_search, desktop_view and desktop_record work, and node_copy from it into " +
+        CodingOverlay.PlanDirectory + "/";
 
     public string Name => PolicyName;
 
@@ -415,12 +434,22 @@ internal sealed class PlanModeToolPolicy : IToolCallPolicy
     internal static ToolPolicyDecision Evaluate(ToolPolicySubject subject, ToolPolicyOperation operation)
     {
         if (subject.Mode != CodingMode.Plan) return ToolPolicyDecision.Allowed;
-        // A device has no Landlock, so Plan mode refuses every device target and every device tool, in
-        // either direction. exec_status, exec_cancel and exec_history are neither and keep working.
+        // A device call names its device; exec_status, exec_cancel and exec_history do not and keep working.
         if (operation.Device is not null || NodeTools.DeviceOnly.Contains(operation.ToolName))
         {
-            var refused = $"{operation.ToolName} was not run: this conversation is in Plan mode, which uses no device, because a device has no " +
-                $"read-only sandbox. Continue planning on Harness, or {AskForBuild(subject)}.";
+            if (ReadsOnDevice.Contains(operation.ToolName)) return ToolPolicyDecision.Allowed;
+            // A copy's Harness side is its only path here, so one onto a device or between two devices has none it writes.
+            if (operation.ToolName == NodeTools.CopyName && operation.Paths.Count > 0
+                && operation.Paths.All(path => path.Access != PathAccess.Read && IsPlanPath(path.Path, subject.WorkspaceRoot)))
+                return ToolPolicyDecision.Allowed;
+            var why = operation.ToolName switch
+            {
+                ExecTool.Name or ExecInteractiveTool.Name => ", and a shell command on a device cannot be held to reading only",
+                NodeTools.CopyName => $", which changes nothing on a device, and in the worktree only what is under {CodingOverlay.PlanDirectory}/",
+                _ => ", which changes nothing on a device"
+            };
+            var refused = $"{operation.ToolName} was not run: this conversation is in Plan mode{why}. On a device, {OnDevice}. " +
+                $"Continue planning with those, or {AskForBuild(subject)}.";
             return new(new(PolicyName, refused, ModelInputJson.Serialize(new { status = "refused", error = refused, policy = PolicyName, mode = "plan" })));
         }
         if (operation.RemoteEffect)

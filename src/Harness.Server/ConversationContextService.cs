@@ -193,7 +193,7 @@ internal sealed class ConversationContextService(
                    {CompactedHistoryPayload.Column(payloadOmit, AttachmentSql.MessageContent)},
                    m.created_at, {HarnessReasoningReplaySql.MessageContent},
                    {CompactedHistoryPayload.Column(payloadOmit, HarnessReasoningReplaySql.MessageReference)},
-                   {CompactedHistoryPayload.Column(payloadOmit, "m.delivered_inputs::text")}{CompactedHistoryPayload.FlagColumn(payloadOmit)}
+                   {CompactedHistoryPayload.Column(payloadOmit, DeliveredInput.VisiblePartsSql)}{CompactedHistoryPayload.FlagColumn(payloadOmit)}
             FROM messages m
             INNER JOIN conversations c ON c.id = m.conversation_id
             {CompactedHistoryPayload.Join("m", payloadScope, isMessage: true)}
@@ -256,6 +256,7 @@ internal sealed class ConversationContextService(
         var multiUserChannel = await MultiUserChannel.LoadAsync(connection, transaction, ownerUserId, conversationId,
             resumeRunId, cancellationToken);
         var voiceBinding = await VoiceChannel.LoadAsync(connection, transaction, ownerUserId, conversationId, false, cancellationToken);
+        var subagents = await SubagentNumber.LoadAsync(connection, transaction, ownerUserId, conversationId, resumeRunId, cancellationToken);
         await using var command = new NpgsqlCommand(Sql(payloadOmit), connection, transaction);
         command.Parameters.AddWithValue("scope_id", scopeId);
         command.Parameters.AddWithValue("conversation_id", conversationId);
@@ -272,7 +273,7 @@ internal sealed class ConversationContextService(
         var isSubagent = !reader.IsDBNull(25);
         var delegates = isSubagent && reader.GetBoolean(25);
         var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(0), isSubagent, codingOverlay, mcpInstructions,
-            multiUserChannel, delegates, voiceBinding && !isSubagent);
+            multiUserChannel, delegates, voiceBinding && !isSubagent, subagents?.InPrompt ?? SubagentNumber.Automatic);
         var provider = ProviderConfig.Read(reader, 1);
         var compaction = ActiveConversationCompaction.Read(reader, 12);
         var agentId = reader.GetGuid(22);

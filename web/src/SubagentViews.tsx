@@ -5,7 +5,9 @@
 import { formatTime } from './dateTime.ts'
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
 import { applyAssistantDelta, isAssistantDelta, visiblePartialText, type PartialAssistant } from './assistantDelta.ts'
-import { latestFailedCompaction as findLatestFailedCompaction } from './compactionHistory.ts'
+import { createCompactionReader, latestFailedCompaction as findLatestFailedCompaction, mergeHistoricalCompactions } from './compactionHistory.ts'
+import { createCompactionTextLoader, type CompactionText } from './compactionText.ts'
+import { waitingMessages } from './pendingSteering.ts'
 import { projectedQuestionExecutionIds, questionCards, questionTerminalMessageIds } from './askUser.ts'
 import { ApiError, api, createRequestId, failureText, jsonRequest, mergeOrdered } from './appApi.ts'
 import {
@@ -13,7 +15,7 @@ import {
   decodeConversationToolExecutions, decodeRunsProviderMetrics, isConversationState, isToolCallStart, reconcileReadMembership,
   reconcileToolCallStarts, reconcileToolExecutions, snapshotNeedsHistoryReconciliation, type LiveToolCallStart,
 } from './appState.ts'
-import type { ConversationCompaction, ConversationState, MaintenanceFailure, Message, ReasoningMessage, Run, ToolExecution } from './appTypes.ts'
+import type { ConversationCompaction, ConversationState, MaintenanceFailure, Message, PendingSteering, ReasoningMessage, Run, ToolExecution } from './appTypes.ts'
 import { ChatLiveTail } from './ChatLiveTail.tsx'
 import { decodeServerTime, nextServerClockOffset } from './serverClock.ts'
 import { liveOrKeptPartial, providerWaitHeadline } from './providerWait.ts'
@@ -29,7 +31,7 @@ import { openReconnectingEventSource } from './reconnectingEventSource.ts'
 import { sessionEventSource, streamRefusal } from './sessionEventStream.ts'
 import { reconcileRuns } from './runStatus.ts'
 import {
-  childRunStatus, isLiveSubagent, subagentBranchLabel, subagentEndReason, subagentStatusDescription, subagentStatusLabel, subagentTree, tokenCountLabel,
+  childRunStatus, isLiveSubagent, subagentBranchLabel, subagentCounts, subagentEndReason, subagentStatusDescription, subagentStatusLabel, subagentTree, tokenCountLabel,
   teamBudgetLabel, waitingForLabel, type MainStatus, type Subagent, type SubagentStatus, type TeamTokenUse,
 } from './subagents.ts'
 import { TeamMessages } from './TeamMessages.tsx'
@@ -37,7 +39,8 @@ import { decodeToolOutputRow, toolOutputPath, type ToolOutput } from './toolOutp
 import { hasRunDiagnostic } from './transcript.ts'
 import { prepareTranscript } from './transcriptView.ts'
 import { useChatHistory } from './useChatHistory.ts'
-import { JumpToLatest } from './AppPrimitives.tsx'
+import { JumpToLatest, QuestionAgentName } from './AppPrimitives.tsx'
+import { Icon } from './icons.tsx'
 import { useContextInjections } from './contextInjections.ts'
 import { isMcpToolProgress, type McpElicitation } from './mcp.ts'
 import { McpLiveContext, createMcpLiveStore, hostedToolExecutionIds } from './mcpLiveActivity.ts'
@@ -61,9 +64,12 @@ const TEAM_TABS = [{ value: 'members', label: 'Members' }, { value: 'messages', 
  * members indented under it, newest first at each level). A toolbar of buttons in the tree's flat order (a vertical list on
  * wide screens, a horizontal strip on phones): Tab enters it at the shown entry, either arrow axis, Home and End move between
  * entries, and the shown one carries aria-current. Finished children are dimmed and keep their final status. A tab beside
- * it shows the team's board and messages instead (TeamMessages.tsx).
+ * it shows the team's board and messages instead (TeamMessages.tsx). Its heading closes the list: one line is left, which
+ * says how many work, wait and are done, and keeps a button for what failed.
  */
-export const SubagentList = memo(function SubagentList({ main, subagents, truncated, selectedConversationId, select, teamConversationId, teamOpen, teamRefreshKey, setTeamOpen, teamTokens = null }: {
+export const SubagentList = memo(function SubagentList({ main, subagents, truncated, selectedConversationId, select, teamConversationId, teamOpen, teamRefreshKey, setTeamOpen, teamTokens = null, open, setOpen }: {
+  open: boolean
+  setOpen: (open: boolean) => void
   /** The team's token use against its budget this turn, when a budget is set. */
   teamTokens?: TeamTokenUse | null
   main: { status: MainStatus; rate: number | null }
@@ -100,6 +106,8 @@ export const SubagentList = memo(function SubagentList({ main, subagents, trunca
   const tabKey = entries.some(entry => entry.key === focusKey) ? focusKey : selectedKey ?? 'main'
   const toolbar = useRef<HTMLDivElement>(null)
   const active = subagents.filter(item => isLiveSubagent(item.status)).length
+  const counts = subagentCounts(subagents)
+  const failed = subagents.filter(item => item.status === 'failed')
   // The listed members' provider tokens together (retired members leave the list; subagent status has the whole team's).
   const listedTokens = subagents.reduce((sum, item) => ({ input: sum.input + item.promptTokens, output: sum.output + item.completionTokens }),
     { input: 0, output: 0 })
@@ -116,22 +124,29 @@ export const SubagentList = memo(function SubagentList({ main, subagents, trunca
     toolbar.current?.querySelector<HTMLButtonElement>(`[data-entry="${CSS.escape(key)}"]`)?.focus()
   }
   return (
-    <section aria-labelledby="subagent-list-title" className="subagent-list">
+    <section aria-labelledby="subagent-list-title" className="subagent-list" data-collapsed={!open || undefined}>
       <div className="subagent-list-header">
-        <h3 id="subagent-list-title">Subagents <span>{active > 0 ? `${active} active` : 'none active'}</span>
+        <h3 id="subagent-list-title"><button aria-controls={open ? `${tabsId}-panel` : undefined} aria-expanded={open} className="subagent-list-toggle"
+          onClick={() => setOpen(!open)} title={open ? 'Hide the list' : 'Show the list'} type="button"><Icon name="chevronRight" />Subagents{' '}
+          {open || subagents.length === 0 ? <span>{active > 0 ? `${active} active` : 'none active'}</span>
+            : <span className="subagent-counts">{counts.map(({ state, text }, index) => <span data-state={state} key={state}>
+              {index > 0 && <span className="visually-hidden">, </span>}{text}</span>)}</span>}
           {subagents.length > 0 && <span className="subagent-list-total" title="Provider tokens of the listed subagents together: input / output">
             {' · '}{tokenCountLabel(listedTokens.input)} / {tokenCountLabel(listedTokens.output)} tok</span>}
           {budget && <span className={`subagent-list-budget${budget.exhausted ? ' exhausted' : ''}`}
             title={budget.exhausted ? 'The team token budget for this turn is used up: running subagents are stopped and no new ones start until your next message.'
               : 'Input plus output tokens of all subagents in this turn of the main conversation, against the team token budget (Settings, Subagents).'}>
-            {' · '}{budget.text}{budget.exhausted && ' (used up)'}</span>}</h3>
-        <div aria-label="Team views" className="subagent-list-tabs" onKeyDown={moveTab} role="tablist">
+            {' · '}{budget.text}{budget.exhausted && ' (used up)'}</span>}</button></h3>
+        {!open && failed.length > 0 && <button className="subagent-failed" onClick={() => failed.length === 1 ? select(failed[0]!) : setOpen(true)}
+          title={failed.map(item => `${item.handle}: ${item.error ?? item.title}`).join('\n')} type="button">
+          {failed.length} failed<span>: {failed.map(item => item.handle).join(', ')}</span></button>}
+        {open && <div aria-label="Team views" className="subagent-list-tabs" onKeyDown={moveTab} role="tablist">
           {TEAM_TABS.map(item => <button aria-controls={`${tabsId}-panel`} aria-selected={tab === item.value} id={`${tabsId}-${item.value}`}
             key={item.value} onClick={() => setTeamOpen(item.value === 'messages')} role="tab" tabIndex={tab === item.value ? 0 : -1}
             type="button">{item.label}</button>)}
-        </div>
+        </div>}
       </div>
-      <div aria-labelledby={`${tabsId}-${tab}`} className="subagent-list-panel" id={`${tabsId}-panel`} role="tabpanel">
+      {open && <div aria-labelledby={`${tabsId}-${tab}`} className="subagent-list-panel" id={`${tabsId}-panel`} role="tabpanel">
       {tab === 'messages' ? <TeamMessages conversationId={teamConversationId} refreshKey={teamRefreshKey} />
         : <div aria-label="Main and subagents" className="subagent-entries" onKeyDown={move} ref={toolbar} role="toolbar">
         {entries.map(entry => {
@@ -172,8 +187,8 @@ export const SubagentList = memo(function SubagentList({ main, subagents, trunca
           </button>
         })}
       </div>}
-      </div>
-      {truncated && tab === 'members' && <p className="subagent-list-note">Only the newest {subagents.length} subagents are listed; active ones are always included.</p>}
+      </div>}
+      {open && truncated && tab === 'members' && <p className="subagent-list-note">Only the newest {subagents.length} subagents are listed; active ones are always included.</p>}
     </section>
   )
 })
@@ -247,9 +262,12 @@ type ChildState = {
   runs: Run[]
   toolExecutions: ToolExecution[]
   compactions: ConversationCompaction[]
+  /** Summaries from before those that the live state lists (compactionHistory.ts). */
+  olderCompactions: ConversationCompaction[]
+  pendingSteering: PendingSteering | null
   maintenanceFailures: MaintenanceFailure[]
 }
-const emptyChild: ChildState = { messages: [], reasoningMessages: [], runs: [], toolExecutions: [], compactions: [], maintenanceFailures: [] }
+const emptyChild: ChildState = { messages: [], reasoningMessages: [], runs: [], toolExecutions: [], compactions: [], olderCompactions: [], pendingSteering: null, maintenanceFailures: [] }
 const NO_IDS: ReadonlySet<string> = new Set()
 const answerNothing = () => false
 const NO_ELICITATIONS: McpElicitation[] = []
@@ -274,6 +292,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
     branch?: string | null }
   coding: boolean
   back: () => void
+  /** Who writes here: the subagent's own name, or a cron job's agent. */
   assistantName: string | null
   expandReasoningBlocks: boolean
   expandTools: boolean
@@ -299,7 +318,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
   const floorRef = useRef<HistoryFloor | undefined>(undefined)
   const [hasOlderHistory, setHasOlderHistory] = useState(false)
   const olderHistoryRef = useRef<((signal: AbortSignal) => Promise<void>) | null>(null)
-  const [loaders, setLoaders] = useState<{ reasoning: ContentLoader<string>; output: ContentLoader<ToolOutput> } | null>(null)
+  const [loaders, setLoaders] = useState<{ reasoning: ContentLoader<string>; output: ContentLoader<ToolOutput>; compaction: ContentLoader<CompactionText> } | null>(null)
   const [partialAssistant, setPartialAssistant] = useState<PartialAssistant | null>(null)
   const [partialReasoning, setPartialReasoning] = useState<PartialAssistant | null>(null)
   const [toolCallStarts, setToolCallStarts] = useState<LiveToolCallStart[]>([])
@@ -330,7 +349,15 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
       read: (ids, signal) => api<unknown>(toolOutputPath(conversationId, ids), { signal }),
       decodeRow: decodeToolOutputRow,
     })
-    setLoaders({ reasoning, output })
+    const compaction = createCompactionTextLoader(conversationId)
+    setLoaders({ reasoning, output, compaction })
+    // Reads only what the live state leaves out: nothing until it says that it does.
+    const compactionReader = createCompactionReader(conversationId)
+    let compactionsComplete = true
+    const olderCompactions = (floor: HistoryFloor, signal: AbortSignal) =>
+      compactionsComplete ? Promise.resolve([]) : compactionReader.cover(floor?.createdAt ?? null, signal)
+    const withOlder = (current: ChildState, older: ConversationCompaction[]) => older.length === 0 ? {}
+      : { olderCompactions: mergeHistoricalCompactions(current.olderCompactions, older, null) }
     let stopped = false
     let receivedSnapshot = false
     let historyInFlight = false
@@ -367,8 +394,9 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
           list('tool-executions?includeOutput=false').then(value => decodeConversationToolExecutions(value, conversationId)),
           windowStart,
         ])
-        if (stopped) return
         const floor = historyFloorAfterRead(from, runs)
+        const older = await olderCompactions(floor, controller.signal)
+        if (stopped) return
         if (floorAtStart === undefined) {
           // A snapshot set the window meanwhile: these rows are another window's, so read the held one instead.
           if (floorRef.current !== undefined) { historyRequested = true; return }
@@ -382,6 +410,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
             current.reasoningMessages, reasoningRows, versions.reasoning),
           runs: reconcileReadMembership(reconcileRuns(current.runs, runs), current.runs, runs, versions.runs),
           toolExecutions: reconcileReadMembership(reconcileToolExecutions(current.toolExecutions, tools), current.toolExecutions, tools, versions.tools),
+          ...withOlder(current, older),
         }))
         // A complete read replaces an earlier failed one's notice; other problems stay.
         setView(current => current.problem && !current.problem.startsWith(HISTORY_PROBLEM) ? current : { loading: false, problem: null })
@@ -419,14 +448,16 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
           await Promise.allSettled(reads)
           throw reason
         })
-        if (stopped || floorRef.current !== floor) return
         const next = historyFloorAfterRead(from, [...runs, { id: floor.runId, createdAt: floor.createdAt }])
+        const older = await olderCompactions(next, read.signal)
+        if (stopped || floorRef.current !== floor) return
         setChild(current => ({
           ...current,
           messages: mergeOrdered(current.messages, messages),
           reasoningMessages: mergeReasoningMessages(current.reasoningMessages, reasoningRows),
           runs: reconcileRuns(current.runs, runs),
           toolExecutions: reconcileToolExecutions(current.toolExecutions, tools),
+          ...withOlder(current, older),
         }))
         floorRef.current = next
         setHasOlderHistory(next !== null)
@@ -457,6 +488,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
               setHasOlderHistory(floor !== null)
             }
           }
+          compactionsComplete = snapshot.coverage?.compactionsComplete ?? true
           const held = withinHistoryWindow(floorRef.current ?? null, snapshot, childRef.current.runs)
           setChild(current => ({
             messages: mergeOrdered(current.messages, held.messages),
@@ -464,6 +496,8 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
             runs: reconcileRuns(current.runs, held.runs),
             toolExecutions: withMovedCommandJobs(reconcileToolExecutions(current.toolExecutions, held.toolExecutions), snapshot.execJobs),
             compactions: snapshot.compactions,
+            olderCompactions: current.olderCompactions,
+            pendingSteering: snapshot.pendingSteering ?? null,
             maintenanceFailures: snapshot.maintenanceFailures ?? [],
           }))
           setToolCallStarts(current => reconcileToolCallStarts(current, snapshot.toolExecutions, snapshot.runs))
@@ -533,14 +567,16 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
       controller.abort()
       reasoning.dispose()
       output.dispose()
+      compaction.dispose()
       if (olderHistoryRef.current === loadOlderHistory) olderHistoryRef.current = null
     }
   }, [conversationId, attempt, mcpLive, noun, HISTORY_PROBLEM])
 
-  const { messages, reasoningMessages, runs, toolExecutions, compactions, maintenanceFailures } = child
-  const successfulCompactions = useMemo(() => compactions.filter(row => row.status === 'succeeded'), [compactions])
+  const { messages, reasoningMessages, runs, toolExecutions, compactions, olderCompactions, maintenanceFailures } = child
+  const successfulCompactions = useMemo(() => mergeHistoricalCompactions(compactions, olderCompactions, compactions)
+    .filter(row => row.status === 'succeeded'), [compactions, olderCompactions])
   const rows = useMemo(() => prepareTranscript(messages, toolExecutions, reasoningMessages, runs.filter(hasRunDiagnostic),
-    successfulCompactions), [messages, reasoningMessages, runs, successfulCompactions, toolExecutions])
+    successfulCompactions, !hasOlderHistory), [hasOlderHistory, messages, reasoningMessages, runs, successfulCompactions, toolExecutions])
   // While the reader follows the newest rows, older windows are let go again (historyWindow.ts), so a repair reads about
   // one window however long the child runs. Checked once per change of the held rows or window.
   const releaseCheckedRef = useRef<{ held: ChildState; floor: HistoryFloor | undefined } | null>(null)
@@ -564,9 +600,8 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
   const history = useChatHistory(rows, `subagent:${conversationId}:${attempt}`, hasOlderHistory, async (signal) => {
     if (!olderHistoryRef.current) throw new Error('Older history is no longer available.')
     await olderHistoryRef.current(signal)
-    return true
-  }, null, releaseOlderHistory)
-  const mcpHostedTools = useMemo(() => hostedToolExecutionIds(history.rows), [history.rows])
+  }, releaseOlderHistory)
+  const mcpHostedTools = useMemo(() => hostedToolExecutionIds(rows), [rows])
   useLayoutEffect(() => { mcpLive.setElicitations(conversationId, mcpElicitations, mcpHostedTools) },
     [conversationId, mcpElicitations, mcpHostedTools, mcpLive])
   const presentedQuestionIds = useMemo(() => projectedQuestionExecutionIds(toolExecutions, runs), [runs, toolExecutions])
@@ -583,6 +618,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
     pausedRun?.id ?? null, pausedRun?.providerWait?.partialReasoning ?? null)
   const visibleToolCallStarts = useMemo(() => reconcileToolCallStarts(toolCallStarts, toolExecutions, runs), [runs, toolCallStarts, toolExecutions])
   const pendingCompaction = compactions.find(row => row.status === 'pending') ?? null
+  const waitingSteering = useMemo(() => waitingMessages(child.pendingSteering, null, activeRun?.id ?? null), [activeRun?.id, child.pendingSteering])
   const latestRun = runs.at(-1) ?? null
   const latestFailedCompaction = findLatestFailedCompaction(compactions, activeRun?.id ?? null, latestRun?.id ?? null)
   const status = details.status ?? childRunStatus(latestRun)
@@ -656,7 +692,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
       <p>{view.problem}</p>
       {!view.problem.startsWith('Live updates disconnected') && <button className="secondary-button" onClick={() => setAttempt(value => value + 1)} type="button">Retry</button>}
     </div>}
-    <AnswerClock value={serverClockOffset}><McpLiveContext.Provider value={mcpLive}><BackgroundCommandContext.Provider
+    <QuestionAgentName value={assistantName}><AnswerClock value={serverClockOffset}><McpLiveContext.Provider value={mcpLive}><BackgroundCommandContext.Provider
       value={subject === SUBAGENT_SUBJECT ? commands : null}><div
       aria-label={subject.transcriptLabel}
       className="messages subagent-messages"
@@ -665,13 +701,13 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
       tabIndex={-1}
     >
       <div ref={history.contentRef}>
-        {history.hasOlder && <div className="history-loader">
+        {hasOlderHistory && <div className="history-loader">
           <button disabled={history.loadingOlder} onClick={history.loadOlder} type="button">
             {history.loadingOlder ? 'Loading older history…' : 'Load older history'}</button>
           {history.olderError && <p role="alert">{history.olderError}</p>}
         </div>}
         {view.loading && messages.length === 0 && <p className="muted" role="status">Loading the {noun}’s transcript…</p>}
-        {!view.loading && !view.problem && rows.length === 0 && !history.hasOlder && <p className="muted">{noun === 'subagent'
+        {!view.loading && !view.problem && rows.length === 0 && !hasOlderHistory && <p className="muted">{noun === 'subagent'
           ? 'No messages yet. This subagent has not received its task or produced output.' : `No messages yet. This ${noun} has not run.`}</p>}
         <ChatTranscript
           activeQuestionId={answers && question.sentId !== question.pendingId ? question.pendingId : null}
@@ -689,10 +725,11 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
           questionByTerminalMessageId={questionByTerminalMessageId}
           queuedQuestionIds={sentQuestionIds}
           reasoningContent={loaders?.reasoning ?? null}
-          rows={history.rows}
+          rows={rows}
           runs={runs}
           subagentLinks={null}
           toolOutput={loaders?.output ?? null}
+          compactionText={loaders?.compaction ?? null}
         />
         <ChatLiveTail
           assistantName={assistantName}
@@ -707,11 +744,13 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
           pendingCompaction={pendingCompaction}
           providerActivity={providerActivity}
           serverClockOffset={serverClockOffset}
+          takeBackSteering={null}
           toolCallStarts={visibleToolCallStarts}
+          waitingSteering={waitingSteering}
         />
       </div>
     </div>
     <JumpToLatest following={history.following} jump={history.jumpToLatest} />
-    </BackgroundCommandContext.Provider></McpLiveContext.Provider></AnswerClock>
+    </BackgroundCommandContext.Provider></McpLiveContext.Provider></AnswerClock></QuestionAgentName>
   </>
 }

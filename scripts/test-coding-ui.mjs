@@ -83,6 +83,8 @@ function fixture() {
       lastFetch: { at: stamp(3), status: 'up_to_date', error: null, upstreamCommit: sha('a'), localCommit: sha('a'), nextAt: stamp(18) } } },
     pullRequests: {},
     modes: { [c1]: { mode: 'build', revision: 1 } },
+    /** Conversation -> its own number of subagents (absent: the agent's applies). */
+    subagentNumbers: {},
     checkpoints: { [c1]: [checkpoint(6, 'turn', runB, 'Coder: Wire the inspector panes', 30, 3, 40, 6),
       checkpoint(5, 'snapshot', runB, null, 28, 2, 31, 4), checkpoint(4, 'turn', runA, 'Coder: Add the coding rail', 20, 2, 18, 2),
       checkpoint(3, 'snapshot', runA, null, 18), checkpoint(2, 'snapshot', runA, null, 15), checkpoint(1, 'base', null, null, 1, 0, 0, 0)] },
@@ -373,6 +375,7 @@ const snapshot = (state, conversationId, agentId) => {
     content: 'Build the Coding mode UI.', createdAt: stamp(2) }], runs: transcript?.runs ?? [], reasoningMessages: [],
   toolExecutions: transcript?.toolExecutions ?? [], execJobs: state.execJobs?.[conversationId] ?? [],
   interactiveSessions: [], compactions: [], taskLedger: state.taskLedgers[conversationId] ?? null,
+  ...(typeof state.subagentNumbers[conversationId] === 'number' ? { subagentNumber: state.subagentNumbers[conversationId] } : {}),
   ...(state.goals[conversationId] ? { goal: state.goals[conversationId] } : {}), maintenanceFailures: [], ...(coding ? { coding } : {}),
   ...(state.subagents[conversationId] ? { subagents: { ...state.subagents[conversationId],
     teamMessagesVersion: teamMessagesVersion(state.teamMessages[conversationId] ?? []) } } : {}) }
@@ -576,6 +579,7 @@ async function route(state, request) {
       state.projectConversations[id].unshift(value)
       state.agentConversations[request.agentId].push(conversation(created, request.agentId, value.title, id))
       state.checkpoints[created] = [checkpoint(1, 'base', null, null, 40, 0, 0, 0)]
+      state.subagentNumbers[created] = request.subagentNumber
       if (state.unreadableCreation) return { status: 201, contentType: 'application/json', body: '{' }
       return json({ conversation: value, worktreeError: null }, 201)
     }
@@ -741,6 +745,12 @@ async function route(state, request) {
       state.counts[id] = { ahead: counts.ahead, behind: 0 }
       state.checkpoints[id].unshift(checkpoint(state.checkpoints[id][0].sequence + 1, 'sync', null, 'Synced with main', 46, 0, 0, 0))
       return json({ status: 'synced', ahead: counts.ahead, behind: 0 })
+    }
+    if (tail === 'subagent-number' && method === 'PUT') {
+      const { number } = body()
+      if (number === 32) return json({ error: 'The number was refused.' }, 400)
+      state.subagentNumbers[id] = number
+      return { status: 204 }
     }
     if (tail === 'coding/mode') {
       const request = body()
@@ -1020,21 +1030,54 @@ try {
       await group.getByRole('button', { name: 'New conversation' }).click()
       const dialog = page.getByRole('dialog', { name: 'New coding conversation' })
       await dialog.getByLabel('Title').fill('Fix the build')
-      assert.equal(await dialog.getByLabel('Agent').inputValue(), agentA)
+      assert.equal(await dialog.getByRole('combobox', { name: /^Agent/ }).inputValue(), agentA)
+      const subagents = dialog.getByLabel('Subagents at work at the same time')
+      assert.equal(await subagents.locator('option:checked').textContent(), 'Automatic (agent)')
+      await subagents.selectOption('2')
+      await shot('desktop-new-coding-conversation')
       await dialog.getByRole('button', { name: 'Create conversation' }).click()
       await dialog.waitFor({ state: 'detached' })
       assert.deepEqual(state.bodies.find(item => item.path === `/api/projects/${p3}/conversations`).body,
-        { title: 'Fix the build', agentId: agentA, forkFromCheckpointId: null })
+        { title: 'Fix the build', agentId: agentA, forkFromCheckpointId: null, subagentNumber: 2 })
       await page.locator('#messages-title', { hasText: 'Fix the build' }).waitFor()
       await emitState(created, agentA)
       await page.locator('.coding-bar').getByText('harness/fix-the-build-1000').waitFor()
       await rail.locator('.coding-row[aria-current="true"]', { hasText: 'Fix the build' }).waitFor()
     })
-    await check('a coding conversation header carries the MCP control beside Provider, Model and Thinking', async () => {
+    await check('a coding conversation header carries the MCP control beside Provider, Model, Thinking and Subagents', async () => {
       const control = page.locator('.conversation-mcp-button')
       await control.getByText('1 tool · ~900 tokens').waitFor()
-      // The control follows the selection controls (which share a wrapper), Thinking last among them.
-      assert.equal(await control.evaluate(element => [...element.previousElementSibling.querySelectorAll('label')].at(-1)?.getAttribute('for')), 'conversation-thinking')
+      // The control follows the selection controls (which share a wrapper), Subagents last among them.
+      assert.equal(await control.evaluate(element => [...element.previousElementSibling.querySelectorAll('label')].at(-1)?.getAttribute('for')), 'conversation-subagents')
+    })
+    await check('the header shows the number of subagents and where it comes from, and changes it', async () => {
+      const field = page.locator('#conversation-subagents')
+      const shown = value => page.waitForFunction(expected => document.querySelector('#conversation-subagents')?.selectedOptions[0]?.textContent === expected, value)
+      await shown('2')
+      // Beside the open inspector the fields are in the sheet behind one button.
+      await page.getByRole('button', { name: /^Conversation settings/ }).click()
+      const sheet = page.getByRole('dialog', { name: 'Conversation settings' })
+      assert.equal(await field.locator('option').first().textContent(), 'Automatic (agent)')
+      await field.selectOption({ label: 'None' })
+      await shown('None')
+      await page.waitForFunction(() => !document.querySelector('#conversation-subagents').disabled)
+      assert.equal(state.subagentNumbers[created], 0)
+      // A refused change leaves the number as it is and says why.
+      await field.selectOption({ label: '32' })
+      await sheet.getByRole('alert').filter({ hasText: 'The number was refused.' }).waitFor()
+      await shown('None')
+      await field.selectOption({ label: 'Automatic (agent)' })
+      await shown('Automatic (agent)')
+      assert.deepEqual(state.bodies.filter(item => item.path === `/api/conversations/${created}/subagent-number`).map(item => item.body),
+        [{ number: 0 }, { number: 32 }, { number: null }])
+      assert.equal(await page.getByText('The number was refused.').count(), 0)
+      // Changed elsewhere: it arrives with the live state.
+      state.subagentNumbers[created] = 5
+      await emitState(created, agentA)
+      await shown('5')
+      await shot('desktop-subagents-field')
+      await sheet.getByRole('button', { name: 'Done' }).click()
+      await sheet.waitFor({ state: 'detached' })
     })
     await check('a project is cloned from GitHub with a write-only token', async () => {
       await rail.getByRole('button', { name: /New project/ }).click()
@@ -1197,6 +1240,8 @@ try {
       assert.equal(await row('Add the coding UI').getByText('Working', { exact: true }).count(), 0)
       await shot('desktop-rail-activity')
     })
+    await check('the list and the open conversation share one read of the project’s GitHub settings', () =>
+      assert.equal(state.requests.filter(r => r.path === `/api/projects/${p1}/upstream`).length, 1))
     await check('a turn starting in the selected conversation shows Working on its row and re-reads the list once', async () => {
       const bar = page.locator('.coding-bar')
       const plan = bar.getByRole('button', { name: 'Plan', exact: true })
@@ -1223,6 +1268,26 @@ try {
       assert.equal(await stopJobs.count(), 0)
       assert.equal(state.bodies.some(item => item.path.endsWith('/coding/mode') && item.body.cancelRunning), false)
 
+    })
+    await check('the row of another conversation says Working when its turn starts, without a read, and follows its end with one', async () => {
+      const emit = (type, data) => page.evaluate(([kind, value]) => window.__emit('/notifications/events/v2', kind, value), [type, data])
+      const ended = (id, conversationId) => emit('notification', { id, kind: 'turn_completed', conversationId, agentId: agentA, runId: uuid(id), questionExecutionId: null,
+        conversationTitle: 'A coding conversation', agentName: 'Alpha agent', createdAt: stamp(21) })
+      const before = listReads()
+      for (const id of [c2, c3]) await emit('conversations-changed', { change: 'activity', conversationId: id, at: stamp(20) })
+      await row('Old spike').getByText('Working', { exact: true }).waitFor()
+      await row('Explore the parser').getByText('Working', { exact: true }).waitFor()
+      assert.equal(await row('Explore the parser').getByText('Needs input', { exact: true }).count(), 0, 'the turn answers its question')
+      assert.equal(listReads(), before)
+      state.activity = { [c2]: { running: false, needsInput: true } }
+      await ended(810, c3)
+      await row('Old spike').getByText('Working', { exact: true }).waitFor({ state: 'detached' })
+      await row('Explore the parser').getByText('Needs input', { exact: true }).waitFor()
+      // The selected conversation's own end and one no project lists here read nothing.
+      await ended(811, c1)
+      await ended(812, plain)
+      await page.waitForTimeout(300)
+      assert.equal(listReads(), before + 1)
     })
     await check('rail activity: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
@@ -1916,7 +1981,7 @@ try {
         await hold.promise
         await route.fulfill({ json: { mode: 'build', revision: 3 } })
       })
-      const card = page.getByRole('article', { name: 'Assistant question' })
+      const card = page.getByRole('article', { name: 'Question from Reviewer' })
       const approve = card.getByRole('button', { name: 'Switch to Build and approve' })
       const dismiss = card.getByRole('button', { name: 'Dismiss', exact: true })
       try {
@@ -1964,7 +2029,7 @@ try {
       await page.locator('.rewind-notice', { hasText: /^Files rewound to checkpoint #3/ }).getByRole('button', { name: 'Redo' }).waitFor()
     })
     await check('reloading the conversation finds its pending question in the reloaded history, without reading its receipt', async () => {
-      const card = page.getByRole('article', { name: 'Assistant question' })
+      const card = page.getByRole('article', { name: 'Question from Reviewer' })
       await card.getByText(/Switch to Build mode so I can make the change/).waitFor()
       // An invalid live response offers the reload; the reload clears the rows and reads the history again.
       assert.ok(await page.evaluate((match) => window.__emit(match, 'conversation-state', null), `/conversations/${c2}/events`))
@@ -1975,7 +2040,7 @@ try {
       assert.deepEqual(state.requests.filter((request) => request.path.endsWith('/pending-question')), [])
     })
     await check('choosing a suggested answer preserves a typed response until submission', async () => {
-      const card = page.getByRole('article', { name: 'Assistant question' })
+      const card = page.getByRole('article', { name: 'Question from Reviewer' })
       const typed = card.getByRole('textbox', { name: 'Or enter a custom response' })
       const choice = card.getByRole('radio', { name: 'Keep planning' })
       await typed.fill('Please explain the final step.')
@@ -1997,7 +2062,7 @@ try {
       await typed.fill('')
     })
     await check('Switch to Build on the Plan-mode question switches the mode and answers the question', async () => {
-      const card = page.getByRole('article', { name: 'Assistant question' })
+      const card = page.getByRole('article', { name: 'Question from Reviewer' })
       await card.getByText(/Switch to Build mode so I can make the change/).waitFor()
       await shot('desktop-switch-to-build')
       await card.getByRole('button', { name: 'Switch to Build' }).click()
@@ -2974,6 +3039,133 @@ try {
     await check(`one list ${size} ${theme}: no unexpected requests or page errors`, () => assert.deepEqual(state.errors, []))
     await context.close()
   })
+  // Typing without the focus in a field starts the message (web/src/typeToMessage.ts), also its first character; whatever
+  // else has a use for the key, or is open, keeps it.
+  sections.add(async () => {
+    const { context, page, state, emitState } = await open({ navigation: coding, setup: s => {
+      addSubagents(s, c1, agentA)
+      s.pullRequests[c1] = openPullRequest(c1, { projectId: p1, branchName: 'harness/add-the-coding-ui-1000' })
+    } })
+    const rail = page.locator('[data-view="chat"] .workspace-rail'), message = page.locator('#message')
+    const inspector = page.locator('.coding-inspector'), bar = page.locator('.coding-bar')
+    await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
+    await emitState(c1, agentA)
+    await message.waitFor()
+    const onPage = () => page.evaluate(() => document.activeElement?.blur())
+    const inMessage = () => page.evaluate(() => document.activeElement?.id === 'message')
+    const clear = async () => { await message.fill(''); await onPage() }
+    /** Pastes as a person does who copied `text` (and perhaps a file) before, wherever the focus is. */
+    const paste = (text, fileName) => page.evaluate(([text, fileName]) => {
+      const clipboardData = new DataTransfer()
+      if (text) clipboardData.setData('text/plain', text)
+      if (fileName) clipboardData.items.add(new File(['x'], fileName, { type: 'image/png' }))
+      const target = document.activeElement ?? document.body
+      return target.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData }))
+    }, [text, fileName])
+    await check('typing on the page lands in the message box, its first character included', async () => {
+      await onPage()
+      await page.keyboard.type('Hello there')
+      assert.equal(await message.inputValue(), 'Hello there')
+      assert.equal(await inMessage(), true)
+      // From a button, and after the text that is already there.
+      await bar.getByRole('button', { name: 'Plan file' }).focus()
+      await page.keyboard.type('!')
+      assert.equal(await message.inputValue(), 'Hello there!')
+      await clear()
+      await page.keyboard.type('/')
+      await page.getByRole('listbox', { name: 'Slash commands' }).waitFor()
+      await clear()
+    })
+    await check('a composition begins in the message box', async () => {
+      const cdp = await context.newCDPSession(page)
+      await onPage()
+      await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Process', code: 'KeyN', windowsVirtualKeyCode: 229 })
+      assert.equal(await inMessage(), true)
+      await cdp.send('Input.imeSetComposition', { text: 'に', selectionStart: 1, selectionEnd: 1 })
+      await cdp.send('Input.insertText', { text: '日本' })
+      assert.equal(await message.inputValue(), '日本')
+      await cdp.detach()
+      await clear()
+    })
+    await check('a paste on the page goes to the message box: text into the draft, a picture to its files', async () => {
+      await paste('from the clipboard')
+      assert.equal(await message.inputValue(), 'from the clipboard')
+      assert.equal(await inMessage(), true)
+      await page.keyboard.press('Control+Z')
+      assert.equal(await message.inputValue(), '', 'Undo takes the paste back')
+      await onPage()
+      const uploads = state.requests.filter(request => request.path.endsWith('/attachments')).length
+      await paste('', 'picture.png')
+      for (const until = Date.now() + 10_000; Date.now() < until;) {
+        if (state.requests.filter(request => request.path.endsWith('/attachments')).length > uploads) break
+        await page.waitForTimeout(50)
+      }
+      assert.ok(state.requests.filter(request => request.path.endsWith('/attachments')).length > uploads, 'the picture is uploaded')
+      assert.equal(await message.inputValue(), '')
+      await clear()
+    })
+    await check('keys that scroll or press, and shortcuts, move nothing', async () => {
+      for (const key of ['Space', 'ArrowDown', 'PageDown', 'End', 'Enter', 'Escape', 'Control+B', 'Alt+x']) {
+        await onPage()
+        await page.keyboard.press(key)
+        assert.equal(await inMessage(), false, key)
+      }
+      // Space presses the button that has the focus.
+      await bar.getByRole('button', { name: 'Plan file' }).focus()
+      await page.keyboard.press('Space')
+      await page.getByRole('dialog', { name: 'Plan' }).waitFor()
+      await page.keyboard.press('Escape')
+      await page.getByRole('dialog', { name: 'Plan' }).waitFor({ state: 'detached' })
+      assert.equal(await message.inputValue(), '')
+    })
+    await check('another field, a list and a terminal keep what is typed', async () => {
+      const search = rail.getByRole('searchbox')
+      await search.focus()
+      await page.keyboard.type('par')
+      assert.equal(await search.inputValue(), 'par')
+      await search.fill('')
+      await page.locator('#conversation-provider').evaluate(select => { select.disabled = false; select.focus() })
+      await page.keyboard.type('f')
+      assert.equal(await inMessage(), false)
+      await inspector.getByRole('tab', { name: /^Terminal/ }).click()
+      await inspector.getByRole('button', { name: 'New terminal' }).click()
+      await inspector.getByRole('tab', { name: /Terminal 1/ }).waitFor()
+      await inspector.locator('.xterm-helper-textarea').focus()
+      await page.keyboard.type('ls')
+      assert.equal(await inMessage(), false)
+      assert.equal(await message.inputValue(), '')
+      await onPage()
+    })
+    await check('while a dialog or a panel is open the page behind it takes no typing', async () => {
+      for (const [name, show, shown] of [
+        ['a dialog', () => bar.getByRole('button', { name: 'Plan file' }).click(), page.getByRole('dialog', { name: 'Plan' })],
+        ['the system status', () => page.locator('.system-status summary').click(), page.locator('.system-status[open]')],
+        ['the pull request details', () => bar.getByRole('button', { name: 'PR #12 Open' }).click(), bar.locator('.pr-popover')],
+        ['the display options', () => page.getByRole('button', { name: 'Conversation display options' }).click(), page.getByRole('dialog', { name: 'Conversation display options' })],
+      ]) {
+        await show()
+        await shown.waitFor()
+        await onPage()
+        await page.keyboard.type('x')
+        await paste('y')
+        assert.equal(await message.inputValue(), '', name)
+        if (await shown.isVisible()) await page.keyboard.press('Escape')
+        if (await shown.isVisible()) await show()
+        await shown.waitFor({ state: 'detached' })
+      }
+    })
+    await check('beside the read-only transcript of a subagent there is no message box to type into', async () => {
+      await page.locator('.subagent-entries').getByRole('button', { name: /Lexer tests/ }).click()
+      await page.getByRole('region', { name: 'Subagent view' }).waitFor()
+      await onPage()
+      await page.keyboard.type('hello')
+      await page.getByRole('button', { name: 'Back to Main' }).click()
+      await message.waitFor()
+      assert.equal(await message.inputValue(), '')
+    })
+    await check('typing into the page: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  })
   // Escape stops the shown response, and only when nothing else can have been meant (web/src/escapeStop.ts has the rules
   // and their unit tests; here each open thing of the real page is tried while the main agent runs).
   sections.add(async () => {
@@ -3120,6 +3312,15 @@ try {
       await wait()
       await press()
       assert.equal(stopped().length, 4, 'nothing runs: Escape does nothing')
+    })
+    await check('Escape stops the response also after a click on a checkbox, which keeps the focus', async () => {
+      const run = await running(644)
+      for (let click = 0; click < 2; click++) await rail.getByRole('checkbox', { name: 'Show finished' }).click()
+      assert.equal(await page.evaluate(() => document.activeElement?.type), 'checkbox')
+      await press()
+      assert.equal(stopped().at(-1), run)
+      await stop.waitFor({ state: 'detached' })
+      await wait()
     })
     await check('Escape in a subagent view stops the subagent also while a message edit waits behind it', async () => {
       const child = childConversations.running, banner = page.getByRole('region', { name: 'Subagent view' })
@@ -3385,6 +3586,52 @@ try {
       await shot('subagents-desktop-transcript-links')
     })
     await check('subagents: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  })
+  // Closed, the subagent list is one line that still says how the team stands; the choice is kept in this browser.
+  sections.add(async () => {
+    const { context, page, state, emitState } = await open({ navigation: chat, setup: s => {
+      addSubagents(s, plain, agentA)
+      s.subagents[plain].items.push({ ...listed('finished', 'Schema notes', 'failed', 20, 12), id: uuid(618), conversationId: uuid(628), handle: 'schema-notes-7', error: 'provider_error' })
+    } })
+    await page.locator('#messages-title', { hasText: 'Plain chat' }).waitFor()
+    await emitState(plain, agentA)
+    const list = page.locator('.subagent-list'), toggle = list.getByRole('button', { name: /^Subagents/ })
+    const height = selector => page.locator(selector).evaluate(element => element.getBoundingClientRect().height)
+    await check('subagents: the list closes to one line that counts who works, waits and is done, and gives its height to the messages', async () => {
+      await list.locator('.subagent-entry').nth(4).waitFor()
+      const [messagesBefore, listBefore] = [await height('.messages'), await height('.subagent-list')]
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'true')
+      await toggle.click()
+      await list.locator('.subagent-entries').waitFor({ state: 'detached' })
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
+      assert.match(await toggle.textContent(), /^Subagents 1 working, 1 waiting, 1 done · /)
+      const listAfter = await height('.subagent-list')
+      assert.ok(listAfter <= 36, `one line: ${listAfter}`)
+      const won = await height('.messages') - messagesBefore
+      assert.ok(won >= listBefore - listAfter - 1, `the messages get what the list gives back: ${won} of ${listBefore - listAfter}`)
+    })
+    await check('subagents: a failure stays in sight in the closed list and opens that subagent', async () => {
+      const failed = list.getByRole('button', { name: /^1 failed ?: schema-notes-7$/ })
+      assert.match(await failed.getAttribute('title'), /schema-notes-7: provider_error/)
+      await failed.click()
+      await page.getByRole('region', { name: 'Subagent view' }).filter({ hasText: 'Schema notes' }).waitFor()
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
+      await page.getByRole('button', { name: 'Back to Main' }).click()
+      await page.locator('#message').waitFor()
+    })
+    await check('subagents: the closed list stays closed after a reload, until it is opened again', async () => {
+      await page.reload()
+      await page.locator('#messages-title', { hasText: 'Plain chat' }).waitFor()
+      await emitState(plain, agentA)
+      await toggle.waitFor()
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
+      assert.equal(await list.locator('.subagent-entries').count(), 0)
+      await toggle.focus()
+      await page.keyboard.press('Enter')
+      await list.locator('.subagent-entry').nth(4).waitFor()
+      assert.equal(await toggle.evaluate(element => element === document.activeElement), true)
+    })
     await context.close()
   })
   // The whole team as a tree (nested members under their parents, an orphan at the top) and its read-only Team messages view.
@@ -4285,9 +4532,13 @@ try {
       assert.equal(sent().length, before + 1)
       return sent().at(-1)
     }
+    // On a phone an active goal is one line; its count and buttons come when it is opened.
+    const openBar = async () => { if (size === 'narrow') await bar.getByRole('button', { name: /^Goal/ }).click() }
     await check(`goal, ${size}: the bar shows it, and pausing, resuming and stopping are /goal`, async () => {
       await bar.waitFor()
       assert.match(await bar.textContent(), /Goal\s*Active.*sent on 3 of 50 times/s)
+      assert.equal(await bar.getByRole('button', { name: 'Pause', exact: true }).count(), size === 'narrow' ? 0 : 1)
+      await openBar()
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
       assert.deepEqual(await bar.evaluate(element => [...element.querySelectorAll('small, button')].filter(child =>
         child.getBoundingClientRect().left < element.getBoundingClientRect().left || child.getBoundingClientRect().right > element.getBoundingClientRect().right)
@@ -4489,6 +4740,26 @@ try {
     })
     await check(`${name}: no unexpected requests or page errors`, () => assert.deepEqual(state.errors, []))
     await context.close()
+  })
+  // The goal and the task ledger are one row above the messages, also on a phone; an opened one takes a row of its own.
+  sections.add(async () => {
+    for (const viewport of [{ width: 1366, height: 768 }, { width: 390, height: 844 }]) {
+      const { context, page, emitState } = await open({ viewport, navigation: coding, setup: s => { s.goals[c1] = goalOf(); s.taskLedgers[c1] = taskLedger() } })
+      await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
+      await emitState(c1, agentA)
+      await check(`the goal and the task ledger share one row above the messages at ${viewport.width} px`, async () => {
+        const goal = page.locator('.goal-bar'), ledger = page.locator('.task-ledger')
+        await goal.waitFor(); await ledger.waitFor(); await page.locator('.branch-chip').waitFor()
+        const boxes = () => page.evaluate(() => ['.goal-bar', '.task-ledger'].map(selector => document.querySelector(selector).getBoundingClientRect().toJSON()))
+        const [goalBox, ledgerBox] = await boxes()
+        assert.ok(Math.abs(goalBox.y - ledgerBox.y) <= 1 && goalBox.height <= 44 && ledgerBox.height <= 44, JSON.stringify([goalBox, ledgerBox]))
+        await ledger.getByRole('button', { name: /Task ledger/ }).click()
+        await page.locator('.task-ledger.open').waitFor()
+        const [closedGoal, openLedger] = await boxes()
+        assert.ok(openLedger.y >= closedGoal.y + closedGoal.height - 1, JSON.stringify([closedGoal, openLedger]))
+      })
+      await context.close()
+    }
   })
   sections.add(async () => {
     const { context, page, state } = await open({ navigation: coding, setup: state => { state.projectSources = { entries: [] } } })

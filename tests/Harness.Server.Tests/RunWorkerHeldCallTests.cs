@@ -143,6 +143,24 @@ public sealed partial class RunWorkerPostgreSqlTests
             await TestWait.UntilAsync(async () => await rig.JobStatusAsync(id) == "succeeded");
         }
 
+        // Steer, as for a command on Harness.
+        [PostgreSqlFact]
+        public async Task ACallMakesWayForAMessageToTheWorkingAgent()
+        {
+            await using var rig = await MoveRig.StartAsync();
+            var end = new TaskCompletionSource<string>();
+            var (id, outcome) = await rig.HoldAsync(_ => end.Task, runtime: false);
+            await ExecuteAsync(rig.Fixture.ConnectionString, """
+                INSERT INTO run_steering_requests(id,owner_user_id,conversation_id,run_id,request_id,content,disposition,delivery_status)
+                SELECT gen_random_uuid(),owner_user_id,conversation_id,id,'steer','Change of plan','boundary','pending' FROM runs WHERE id=@id;
+                """, rig.Fixture.RunId);
+            rig.Steering.NotifyMessageAccepted(rig.Fixture.RunId);
+            Assert.Contains("The user sent a message for this turn", (await outcome.WaitAsync(MoveDeadline)).Receipt, StringComparison.Ordinal);
+            end.SetResult("later");
+            await TestWait.UntilAsync(async () => await rig.JobStatusAsync(id) == "succeeded");
+            Assert.Equal((1L, 1L), (await rig.JobsAsync(), await rig.NoticesAsync()));
+        }
+
         [PostgreSqlFact]
         public async Task AMoveThatCannotBeSavedEndsTheCallInsteadOfLosingIt()
         {

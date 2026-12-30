@@ -19,6 +19,8 @@ import {
   summarizeAgentUnsentWork,
   type PendingAttachmentWork,
 } from './unsentWork.ts'
+import { SubagentNumberSelect } from './SubagentNumberControls.tsx'
+import { SUBAGENTS_AUTOMATIC } from './subagentNumber.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 import {
   WorkspaceBody,
@@ -108,6 +110,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
     setEditSystemPrompt(agent?.systemPrompt ?? '')
     setEditStepLimit(agent?.stepLimit?.toString() ?? '')
     setEditBackgroundAfter(agent?.backgroundAfterSeconds?.toString() ?? '')
+    setEditSubagentNumber(agent?.subagentNumber ?? SUBAGENTS_AUTOMATIC)
     setEditGender(agent?.gender ?? null)
     setAgentEditStatus(null)
     setAgentError(null)
@@ -131,6 +134,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
   const [editSystemPrompt, setEditSystemPrompt] = useState('')
   const [editStepLimit, setEditStepLimit] = useState('')
   const [editBackgroundAfter, setEditBackgroundAfter] = useState('')
+  const [editSubagentNumber, setEditSubagentNumber] = useState(SUBAGENTS_AUTOMATIC)
   const [editGender, setEditGender] = useState<'female' | 'male' | null>(null)
   const [savingAgentId, setSavingAgentId] = useState<string | null>(null)
   const [deletingAgentId, setDeletingAgentId] = useState<string | null>(null)
@@ -153,6 +157,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
       name: editAgentName, systemPrompt: editSystemPrompt,
       stepLimit: 'value' in parsedEditStepLimit ? parsedEditStepLimit.value : null,
       backgroundAfterSeconds: 'value' in parsedEditBackgroundAfter ? parsedEditBackgroundAfter.value : null,
+      subagentNumber: editSubagentNumber,
       gender: editGender,
     })
     : false
@@ -247,7 +252,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
     try {
       const response = await api<unknown>(
         `/api/agents/${encodeURIComponent(agentId)}`,
-        jsonRequest({ name: editAgentName, systemPrompt: editSystemPrompt, stepLimit, backgroundAfterSeconds, gender }, 'PUT'),
+        jsonRequest({ name: editAgentName, systemPrompt: editSystemPrompt, stepLimit, backgroundAfterSeconds, subagentNumber: editSubagentNumber, gender }, 'PUT'),
         () => {
           acknowledged = true
           if (chatAgentIdRef.current === agentId) acknowledgeContextControlChange()
@@ -271,6 +276,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
         setEditSystemPrompt(updated.systemPrompt)
         setEditStepLimit(updated.stepLimit?.toString() ?? '')
         setEditBackgroundAfter(updated.backgroundAfterSeconds?.toString() ?? '')
+        setEditSubagentNumber(updated.subagentNumber)
         setEditGender(updated.gender)
         setAgentEditStatus('Saved.')
       }
@@ -496,7 +502,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
                   <small id="edit-agent-gender-help">Optional. Helps voice channels tell when people are talking about the agent.</small>
                 </div>
               </section>
-              <section className={`${workspaceClasses.surface} agent-prompt-surface`} aria-labelledby="agent-prompt-title">
+              <section className={`${workspaceClasses.surface} agent-prompt-surface editor-prompt`} aria-labelledby="agent-prompt-title">
                 <WorkspaceSurfaceHeader description="These instructions apply to every conversation with this agent and take priority over any conflicting instruction files." meta={`${editSystemPromptBytes.toLocaleString()} / ${AGENT_SYSTEM_PROMPT_MAX_BYTES.toLocaleString()} UTF-8 bytes (${systemPromptLimitKiB} KiB)`} title="System prompt" titleId="agent-prompt-title" />
                 <label className="visually-hidden" htmlFor="edit-agent-prompt">System prompt instructions</label>
                 <textarea id="edit-agent-prompt" aria-invalid={editSystemPromptTooLarge} aria-describedby={editSystemPromptTooLarge ? 'edit-agent-prompt-error' : undefined} placeholder="Describe the agent’s role, priorities, tone, and boundaries…" value={editSystemPrompt} onChange={(e) => { editDraftGenerationRef.current += 1; setEditSystemPrompt(e.target.value); setAgentEditStatus(null) }} />
@@ -512,6 +518,12 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
                 {editStepLimitError
                   ? <small id="edit-agent-step-limit-error" role="alert">{editStepLimitError}</small>
                   : <small id="edit-agent-step-limit-help">Leave blank for no limit.</small>}
+              </section>
+              <section className={`${workspaceClasses.surface} agent-limits-surface`} aria-labelledby="agent-subagents-title">
+                <WorkspaceSurfaceHeader description="How many subagents this agent may use at the same time in a conversation. Each conversation can have its own number, which wins over this one." title="Subagents" titleId="agent-subagents-title" />
+                <label htmlFor="edit-agent-subagents">Subagents at work at the same time</label>
+                <SubagentNumberSelect aria-describedby="edit-agent-subagents-help" id="edit-agent-subagents" value={editSubagentNumber} onChange={(number) => { editDraftGenerationRef.current += 1; setEditSubagentNumber(number ?? SUBAGENTS_AUTOMATIC); setAgentEditStatus(null) }} />
+                <small id="edit-agent-subagents-help">Automatic lets the agent decide. With None it does all the work itself.</small>
               </section>
               <section className={`${workspaceClasses.surface} agent-limits-surface`} aria-labelledby="agent-background-title">
                 <WorkspaceSurfaceHeader description="Experimental. A command or MCP call that runs longer than this moves to the background by itself: it keeps running, the agent goes on without waiting, and Harness gives it the result when it ends. This also applies to this agent’s subagents and to commands on devices and SSH hosts, but not to Cron jobs." title="Long commands" titleId="agent-background-title" />

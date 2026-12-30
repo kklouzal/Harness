@@ -32,6 +32,8 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
     private static readonly TimeSpan CloseTimeout = TimeSpan.FromSeconds(5);
     // Consumer null is the discovery session.
     private readonly ConcurrentDictionary<(Guid? Consumer, Guid Server), Entry> entries = new();
+    // Sessions (with their server) that an Administrator's switch retired and that still have calls in flight.
+    private readonly ConcurrentDictionary<Entry, Guid> finishing = new();
     private int disposed;
 
     private sealed class Entry(Guid? consumer)
@@ -62,8 +64,8 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
         internal McpOAuthTokenCache? Tokens;
         // The scope an established OAuth connection was refused for (step-up); a sign-in adds it.
         internal string? StepUpScope;
-        // Removed from the table under its gate: a caller that was waiting for it starts over.
-        internal bool Abandoned;
+        // No longer in the table: a caller that was waiting for it, or for a turn on it, starts over.
+        internal volatile bool Abandoned;
 
         internal bool IsFor(McpServerConfig server) => Revision == server.Revision && CredentialGeneration == server.CredentialGeneration;
         internal bool IsNewerThan(McpServerConfig server) => server.Revision < Revision || server.CredentialGeneration < CredentialGeneration;
@@ -125,7 +127,7 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
 
     private static string Unavailable(McpServerRow row) => row.Retired
         ? $"An Administrator removed MCP server '{row.Config.Name}'."
-        : $"An Administrator disabled MCP server '{row.Config.Name}'.";
+        : $"An Administrator switched MCP server '{row.Config.Name}' off for every account.";
 
     internal static string SignInPrompt(McpServerConfig server) => server.PerAccount
         ? $"MCP server '{server.Name}' needs your own {(server.AuthKind == McpAuthKinds.OAuth ? "sign-in" : "credential")} (Account → MCP servers)."
@@ -148,7 +150,7 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
         ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
         // An Administrator may test a server before enabling it; no owner can use one that is off.
         if (consumer is not null && !server.Enabled)
-            throw new McpException("server_disabled", $"An Administrator disabled MCP server '{server.Name}'.");
+            throw new McpException("server_disabled", $"An Administrator switched MCP server '{server.Name}' off.");
         // A per-account server has no credential that belongs to nobody, so it has no discovery session.
         if (consumer is null && server.PerAccount)
             throw new McpException("needs_auth", $"MCP server '{server.Name}' uses per-account credentials: it has no shared connection.");
@@ -589,6 +591,7 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
         finally { entry.Gate.Release(); }
         // The shared credential's new generation closes every owner's sessions; an account's own sign-in replaced only its own.
         if (account is null) await InvalidateAsync(server.Id, consumersOnly: true);
+        if (account is null) await CloseTestedAsync(server);
     }
 
     private static void Reset(Entry entry, McpServerConfig server)
@@ -659,7 +662,19 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
     internal async Task<McpStore.ReconcileOutcome> RefreshAsync(McpServerConfig server, Guid administrator, CancellationToken token)
     {
         if (server.PerAccount) return await DiscoverWithOwnCredentialAsync(server, administrator, token);
-        var (session, entry) = await AcquireAsync(server, null, token, approve: true);
+        try
+        {
+            var (session, entry) = await AcquireAsync(server, null, token, approve: true);
+            return await RefreshAsync(server, session, entry, token);
+        }
+        finally { await CloseTestedAsync(server); }
+    }
+
+    // A server that is off has no standing connection: a test, a refresh or a sign-in there connects once.
+    private Task CloseTestedAsync(McpServerConfig server) => server.Enabled ? Task.CompletedTask : AbandonAsync((null, server.Id));
+
+    private async Task<McpStore.ReconcileOutcome> RefreshAsync(McpServerConfig server, IMcpSession session, Entry entry, CancellationToken token)
+    {
         try
         {
             using var listing = ListingDeadline(server, token);
@@ -766,7 +781,7 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
             // current one instead of reporting an uncertain outcome. A close clears the session before it cancels the
             // lifetime, so the lifetime read while the session is still there is the one its close cancels.
             lifetime = Volatile.Read(ref entry.Lifetime).Token;
-            if (ReferenceEquals(Volatile.Read(ref entry.Session), session)) break;
+            if (ReferenceEquals(Volatile.Read(ref entry.Session), session) && !entry.Abandoned) break;
             entry.Calls.Release();
         }
         try
@@ -845,7 +860,11 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
     internal async Task TestAsync(McpServerConfig server, Guid administrator, CancellationToken token)
     {
         if (server.PerAccount) await DiscoverWithOwnCredentialAsync(server, administrator, token);
-        else await AcquireAsync(server, null, token, force: true, approve: true);
+        else
+        {
+            try { await AcquireAsync(server, null, token, force: true, approve: true); }
+            finally { await CloseTestedAsync(server); }
+        }
     }
 
     /// <summary>
@@ -923,33 +942,64 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
         await AcquireAsync(server, consumer, token, force: true);
 
     /// <summary>
-    /// Closes the sessions of a server's old configuration, for every owner, after it was changed, disabled, removed
+    /// Closes the sessions of a server's old configuration, for every owner, after it was changed or removed
     /// or its credential replaced. A call in flight on one ends as interrupted, with its uncertain receipt.
     /// </summary>
-    internal async Task InvalidateAsync(Guid serverId, bool consumersOnly = false)
+    internal Task InvalidateAsync(Guid serverId, bool consumersOnly = false) =>
+        EndAsync((consumer, server) => server == serverId && !(consumersOnly && consumer is null));
+
+    /// <summary>
+    /// Retires a server's sessions after an Administrator switched it off or on and changed nothing else: a call in flight
+    /// ends as it would have, nothing new starts on them, and each closes behind its last call.
+    /// </summary>
+    internal void Switched(Guid serverId)
     {
-        foreach (var key in entries.Keys.Where(key => key.Server == serverId && !(consumersOnly && key.Consumer is null)).ToArray())
-            await AbandonAsync(key);
+        foreach (var (key, entry) in entries.Where(item => item.Key.Server == serverId).ToArray())
+        {
+            // In this table before it leaves the other, so what ends a session at once (EndAsync) finds it in one of them.
+            finishing[entry] = serverId;
+            if (entries.TryRemove(KeyValuePair.Create(key, entry)))
+            {
+                entry.Abandoned = true;
+                _ = Task.Run(() => FinishAsync(entry));
+            }
+            else finishing.TryRemove(entry, out _);
+        }
+    }
+
+    // Each call has its own time limit, so this ends.
+    private async Task FinishAsync(Entry entry)
+    {
+        for (var free = 0; free < MaxConcurrentCalls; free++) await entry.Calls.WaitAsync();
+        await EndAsync(entry);
+        // Who waited for a turn starts over.
+        entry.Calls.Release(MaxConcurrentCalls);
+        finishing.TryRemove(entry, out _);
     }
 
     /// <summary>
     /// Ends the sessions this owner consumes when the account loses its authority (spec 16.3). The discovery session and
     /// other owners' sessions are untouched. A call in flight ends as interrupted, with its uncertain receipt.
     /// </summary>
-    internal async Task CloseOwnerAsync(Guid owner)
-    {
-        foreach (var key in entries.Keys.Where(key => key.Consumer == owner).ToArray()) await AbandonAsync(key);
-    }
+    internal Task CloseOwnerAsync(Guid owner) => EndAsync((consumer, _) => consumer == owner);
 
     /// <summary>
     /// Ends one owner's session with one server, after that owner's own credential for it was entered, replaced, removed
     /// or signed out (a per-account server): the next use connects with what is stored now, or is told to sign in.
     /// </summary>
-    internal Task CloseOwnerServerAsync(Guid owner, Guid serverId) => AbandonAsync((owner, serverId));
+    internal Task CloseOwnerServerAsync(Guid owner, Guid serverId) => EndAsync((consumer, server) => consumer == owner && server == serverId);
 
-    private async Task AbandonAsync((Guid? Consumer, Guid Server) key)
+    private async Task EndAsync(Func<Guid?, Guid, bool> selects)
     {
-        if (!entries.TryRemove(key, out var entry)) return;
+        foreach (var key in entries.Keys.Where(key => selects(key.Consumer, key.Server)).ToArray()) await AbandonAsync(key);
+        foreach (var (entry, _) in finishing.Where(item => selects(item.Key.Consumer, item.Value)).ToArray()) await EndAsync(entry);
+    }
+
+    private Task AbandonAsync((Guid? Consumer, Guid Server) key) =>
+        entries.TryRemove(key, out var entry) ? EndAsync(entry) : Task.CompletedTask;
+
+    private async Task EndAsync(Entry entry)
+    {
         await entry.Gate.WaitAsync();
         try
         {
@@ -1028,7 +1078,7 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
     public async ValueTask DisposeAsync()
     {
         Volatile.Write(ref disposed, 1);
-        foreach (var server in entries.Keys.Select(key => key.Server).Distinct().ToArray()) await InvalidateAsync(server);
+        await EndAsync((_, _) => true);
     }
 }
 

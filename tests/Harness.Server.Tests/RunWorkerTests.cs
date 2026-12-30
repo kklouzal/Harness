@@ -586,46 +586,6 @@ public sealed partial class RunWorkerPostgreSqlTests
         return output.ToArray();
     }
 
-    private static async Task AssertDuplicateToolCallProviderLabel(
-        string providerType,
-        string providerLabel)
-    {
-        var fixture = await CreateFixture();
-        try
-        {
-            using var client = new HttpClient(new StubHandler(_ => throw new InvalidOperationException(
-                "The injected provider adapter should own completion.")));
-            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))! with
-            {
-                ProviderType = providerType
-            };
-            var duplicateCall = new OpenAiChatStreamParser.ProviderToolCall(
-                "duplicate_1", "exec", "{\"command\":\"true\"}");
-            var adapter = new StaticRunProviderAdapter(
-                providerType,
-                new OpenAiChatStreamParser.ProviderTurn(
-                    null, null, [duplicateCall, duplicateCall], HarnessFinishReason.ToolCalls, null));
-
-            var exception = await Assert.ThrowsAsync<ProviderProtocolException>(() =>
-                ExecuteClaimedRunAsync(
-                    fixture.ConnectionString,
-                    new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
-                    Workspace(fixture),
-                    client,
-                    claim,
-                    runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(4096),
-                    providerTurnExecutor: adapter,
-                    providerPromptMetrics: adapter,
-                    providerDisplayName: providerLabel));
-
-            Assert.Equal($"{providerLabel} returned duplicate tool-call IDs.", exception.Message);
-        }
-        finally
-        {
-            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
-        }
-    }
-
     private static async Task<Fixture> CreateFixture(bool isolated = false, string? schemaConnectionString = null)
     {
         var connectionString = schemaConnectionString ?? PostgreSqlFactAttribute.ConnectionString!;
@@ -7338,18 +7298,6 @@ public sealed partial class RunWorkerPostgreSqlTests
         public async Task EmptyTerminalResponsePreservesLlamaCppProviderLabel()
         {
             await AssertEmptyTerminalResponseProviderLabel(ProviderTypes.LlamaCpp, "llama.cpp");
-        }
-
-        [PostgreSqlFact]
-        public async Task DuplicateToolCallIdUsesVllmSnapshottedProviderTypeLabel()
-        {
-            await AssertDuplicateToolCallProviderLabel(ProviderTypes.Vllm, "vLLM");
-        }
-
-        [PostgreSqlFact]
-        public async Task DuplicateToolCallIdPreservesLlamaCppProviderLabel()
-        {
-            await AssertDuplicateToolCallProviderLabel(ProviderTypes.LlamaCpp, "llama.cpp");
         }
 
         // A thinking model can stop (finish_reason stop) inside or right after its

@@ -1194,13 +1194,15 @@ internal sealed class DatabaseInitializer(
             PERFORM set_config('harness.input_receipt','',true);
             IF origin IN ('user_steering','internal_wake') AND length(receipt)>0
                 AND starts_with(NEW.content,OLD.content) AND length(NEW.content)>length(OLD.content) THEN
-                INSERT INTO conversation_input_appends(message_id,origin,receipt,start_offset,end_offset,content_sha256)
+                latest := GREATEST(
+                    COALESCE((SELECT max(stored.run_sequence) FROM messages stored WHERE stored.run_id=NEW.run_id),0),
+                    COALESCE((SELECT max(stored.run_sequence) FROM tool_executions stored WHERE stored.run_id=NEW.run_id),0));
+                INSERT INTO conversation_input_appends(message_id,origin,receipt,start_offset,end_offset,content_sha256,
+                    conversation_id,after_sequence,delivered_at)
                 VALUES(NEW.id,origin,receipt,char_length(OLD.content),char_length(NEW.content),
-                    sha256(convert_to(substring(NEW.content FROM char_length(OLD.content)+1),'UTF8')));
+                    sha256(convert_to(substring(NEW.content FROM char_length(OLD.content)+1),'UTF8')),
+                    NEW.conversation_id,latest,clock_timestamp());
                 IF NEW.run_sequence=0 THEN
-                    latest := GREATEST(
-                        COALESCE((SELECT max(stored.run_sequence) FROM messages stored WHERE stored.run_id=NEW.run_id),0),
-                        COALESCE((SELECT max(stored.run_sequence) FROM tool_executions stored WHERE stored.run_id=NEW.run_id),0));
                     IF latest>0 OR EXISTS (SELECT 1 FROM runs run WHERE run.id=NEW.run_id AND run.status='running') THEN
                         NEW.delivered_inputs := COALESCE(OLD.delivered_inputs,'[]'::jsonb) || jsonb_build_array(jsonb_build_array(
                             latest,char_length(OLD.content),char_length(NEW.content),origin='user_steering'));
@@ -3893,6 +3895,17 @@ internal sealed class DatabaseInitializer(
         // Schema 63: the goal of a conversation (ConversationGoals.SchemaSql), after the runs and execution scopes it watches.
         await using (var goals = new NpgsqlCommand(ConversationGoals.SchemaSql, connection, transaction))
             await goals.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 64: devices of subagents and projects (CompanionSchema.TeamAndProjectDevicesSql), after schema 63's steps.
+        await using (var teamAndProjectDevices = new NpgsqlCommand(CompanionSchema.TeamAndProjectDevicesSql, connection, transaction))
+            await teamAndProjectDevices.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 64: what reached the agent during a run as messages of their own in the transcript (DeliveredMessages.SchemaSql),
+        // after the steering, channel and wake tables that its first run reads.
+        // Its second part finds the passes that summarized tool results, for their place in the transcript.
+        await using (var transcriptEvents = new NpgsqlCommand(DeliveredMessages.SchemaSql + ConversationCompactionResponse.SchemaSql, connection, transaction))
+            await transcriptEvents.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 64: the user's number of subagents, of an agent and of a conversation (SubagentNumber.SchemaSql).
+        await using (var subagentNumber = new NpgsqlCommand(SubagentNumber.SchemaSql, connection, transaction))
+            await subagentNumber.ExecuteNonQueryAsync(cancellationToken);
         // Schema 64: a subagent waits for its command that moved to the background (SubagentSchema.MovedCommandWaitSql), after schema 63's steps.
         await using (var movedCommandWait = new NpgsqlCommand(SubagentSchema.MovedCommandWaitSql, connection, transaction))
             await movedCommandWait.ExecuteNonQueryAsync(cancellationToken);

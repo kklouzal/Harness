@@ -148,13 +148,15 @@ public sealed class RunLoopPolicyTests
     }
 
     [Fact]
-    public void OnlyTextOrIdentifiedCallsCanBeRecoveredFromAnOutputLimitCut()
+    public void OnlyTextOrCallsCanBeRecoveredFromAnOutputLimitCut()
     {
-        Assert.True(OutputLimitContinuation.CanRecover(Limit("partial answer", [])));
-        Assert.True(OutputLimitContinuation.CanRecover(Limit(null, [new("c1", ExecTool.Name, "{") { CutByOutputLimit = true }])));
-        Assert.False(OutputLimitContinuation.CanRecover(Limit(null, [])));
-        Assert.False(OutputLimitContinuation.CanRecover(Limit("  \n", [])));
-        Assert.False(OutputLimitContinuation.CanRecover(Limit("text", [], identityMissing: true)));
+        HarnessToolCall[] calls = [new("c1", ExecTool.Name, "{") { CutByOutputLimit = true }];
+        Assert.True(OutputLimitContinuation.CanRecover(Limit("partial answer", []), 1));
+        Assert.False(OutputLimitContinuation.CanRecover(Limit("partial answer", []), OutputLimitContinuation.MaxRecoveriesPerRun));
+        // A cut call is a call that could not run; how many of those a run may have is BadToolCalls' rule.
+        Assert.True(OutputLimitContinuation.CanRecover(Limit(null, calls), OutputLimitContinuation.MaxRecoveriesPerRun));
+        Assert.False(OutputLimitContinuation.CanRecover(Limit(null, []), 0));
+        Assert.False(OutputLimitContinuation.CanRecover(Limit("  \n", []), 0));
         Assert.Equal("output_limit_continuation:" + Run.ToString("D"), OutputLimitContinuation.NoticeReceipt(Run));
         Assert.StartsWith("[Harness output limit]\n", OutputLimitContinuation.Notice, StringComparison.Ordinal);
     }
@@ -178,11 +180,10 @@ public sealed class RunLoopPolicyTests
             RunStepLimit.ToolCallsFailure("vLLM", 3, [ExecTool.Name, FileTools.ReadName, ExecTool.Name]));
     }
 
-    private static TestLimit Limit(string? content, IReadOnlyList<HarnessToolCall> calls, bool identityMissing = false) =>
-        new(new HarnessPartialTurn(content, null), calls, identityMissing);
+    private static TestLimit Limit(string? content, IReadOnlyList<HarnessToolCall> calls) =>
+        new(new HarnessPartialTurn(content, null), calls);
 
-    private sealed record TestLimit(HarnessPartialTurn PartialTurn, IReadOnlyList<HarnessToolCall> CutToolCalls,
-        bool CutToolCallIdentityMissing) : IHarnessCompletionLimitFailure
+    private sealed record TestLimit(HarnessPartialTurn PartialTurn, IReadOnlyList<HarnessToolCall> CutToolCalls) : IHarnessCompletionLimitFailure
     {
         public HarnessTurnUsage? Usage => null;
     }

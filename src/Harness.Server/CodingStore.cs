@@ -1022,15 +1022,17 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     /// rows in one transaction. The worktree is created afterwards (state <c>pending</c>).
     /// </summary>
     internal async Task<CodingBranch> InsertConversationAsync(Guid ownerUserId, CodingProject project, Guid agentId,
-        string title, string baseCommit, Guid? forkedFromCheckpointId, CancellationToken cancellationToken)
+        string title, string baseCommit, Guid? forkedFromCheckpointId, CancellationToken cancellationToken, int? subagentNumber = null)
     {
         var conversationId = Guid.NewGuid();
         await using var ownerDb = await BeginAsync(ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         await using (var insert = new NpgsqlCommand("""
-            INSERT INTO conversations(id, owner_user_id, agent_id, title, provider_id, selected_model)
-            SELECT @id, @owner, a.id, @title, @provider, @model
+            INSERT INTO conversations(id, owner_user_id, agent_id, title, provider_id, selected_model, subagent_number)
+            -- A fork goes on with the number of subagents the user set for the conversation it comes from.
+            SELECT @id, @owner, a.id, @title, @provider, @model, COALESCE(@subagent_number, (SELECT source.subagent_number
+                FROM coding_checkpoints point JOIN conversations source ON source.id = point.conversation_id WHERE point.id = @fork))
             FROM agents a WHERE a.id = @agent AND a.owner_user_id = @owner;
             """, connection, transaction))
         {
@@ -1040,6 +1042,8 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
             insert.Parameters.AddWithValue("title", title);
             insert.Parameters.Add(new NpgsqlParameter("provider", NpgsqlDbType.Uuid) { Value = (object?)project.DefaultProviderId ?? DBNull.Value });
             insert.Parameters.Add(new NpgsqlParameter("model", NpgsqlDbType.Text) { Value = (object?)project.DefaultModel ?? DBNull.Value });
+            insert.Parameters.Add(new NpgsqlParameter("subagent_number", NpgsqlDbType.Smallint) { Value = (object?)(short?)subagentNumber ?? DBNull.Value });
+            insert.Parameters.Add(new NpgsqlParameter("fork", NpgsqlDbType.Uuid) { Value = (object?)forkedFromCheckpointId ?? DBNull.Value });
             if (await insert.ExecuteNonQueryAsync(cancellationToken) != 1)
                 throw new KeyNotFoundException("The agent was not found.");
         }

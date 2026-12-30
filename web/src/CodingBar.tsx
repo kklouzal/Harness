@@ -50,6 +50,8 @@ type CodingBarProps = {
   dismissSync: () => void
 }
 
+const MODE_BUSY = 'Plan and Build switch after the current turn finishes.'
+
 /**
  * Coding conversation controls under the chat header: the branch (with ahead/behind against the
  * base), the Plan/Build toggle, the plan file, open issues and the pull-request control. There
@@ -96,26 +98,27 @@ export const CodingBar = memo(function CodingBar({
           label={`Mode: ${modeLabel}`}
           onChange={target => { focusAfterSwitch(); setMode(target) }}
           options={[
-            { value: 'plan', label: <><Icon name="book" />Plan</>, title: 'Read-only: the agent plans and may write only its plan file' },
-            { value: 'build', label: <><Icon name="code" />Build</>, title: 'The agent can change files and run commands with write access' },
+            { value: 'plan', label: <><Icon name="book" />Plan</>, title: runActive ? MODE_BUSY : 'Read-only: the agent plans and may write only its plan file' },
+            { value: 'build', label: <><Icon name="code" />Build</>, title: runActive ? MODE_BUSY : 'The agent can change files and run commands with write access' },
           ]}
           value={mode.mode}
         />
+        {runActive && <p className="coding-bar-hint coding-bar-busy">{MODE_BUSY}</p>}
         {/* The server rebases an idle, clean branch itself; conflicts change nothing and are handed to the agent (git_sync resolves them in a turn). */}
         {git && syncShown && <button aria-haspopup="dialog" className="ghost-button sync-request"
           aria-describedby={syncHint ? syncHintId : undefined}
           disabled={syncBlocked !== null || syncBusy} onClick={() => setSyncOpen(true)} type="button"
-          title={syncBlocked ?? `Rebases this conversation's commits onto the latest ${snapshot.base}.`}>
-          <Icon name="refresh" /><span>{syncBusy ? 'Syncing…' : `Sync with ${snapshot.base}`}</span>
+          title={syncBlocked ?? `Sync with ${snapshot.base}: rebases this conversation's commits onto its latest state.`}>
+          <Icon name="refresh" /><span className="coding-bar-label">{syncBusy ? 'Syncing…' : `Sync with ${snapshot.base}`}</span>
         </button>}
         <button className="ghost-button" disabled={offline} onClick={() => setPlanOpen(true)} type="button" aria-haspopup="dialog"
-          title={offline ? 'The plan file is on the share, which is offline.' : undefined}>
-          <Icon name="file" /><span>Plan file</span>
+          title={offline ? 'The plan file is on the share, which is offline.' : 'Plan file'}>
+          <Icon name="file" /><span className="coding-bar-label">Plan file</span>
         </button>
         <div className="coding-bar-actions">
           {issueCount > 0 && <button aria-controls={issuesOpen ? issuesId : undefined} aria-expanded={issuesOpen} className="issue-chip"
             onClick={() => setIssuesOpen(open => !open)} type="button">
-            <Icon name="warning" />{issueCount} {issueCount === 1 ? 'issue' : 'issues'}
+            <Icon name="warning" /><span>{issueCount}<span className="issue-word"> {issueCount === 1 ? 'issue' : 'issues'}</span></span>
           </button>}
           <PullRequestControl action={pullRequestAction} dismissError={dismissPullRequestError} error={pullRequestError}
             offline={offline} openPullRequest={openPullRequest} openSettings={() => openSettings('github')} pullRequest={pullRequest}
@@ -124,7 +127,6 @@ export const CodingBar = memo(function CodingBar({
             onClick={() => openSettings('general')} title="Project settings" type="button"><Icon name="sliders" /></button>}
         </div>
       </div>
-      {runActive && <p className="coding-bar-hint">Plan and Build switch after the current turn finishes.</p>}
       {syncHint && <p className="coding-bar-hint" id={syncHintId}>{syncHint}</p>}
       {offline && <StorageOfflineNotice check={checkStorage} storage={storage} />}
       <StorageAnnouncement storage={storage} />
@@ -318,7 +320,7 @@ function PullRequestControl({ snapshot, upstream, pullRequest, error, action, of
   if (!known) return <>
     <button aria-haspopup="dialog" className="primary-button pr-open-button" disabled={offline} onClick={() => setDialog(true)}
       title={offline ? 'Pushing needs the repository, which is on the offline share.' : undefined} type="button">
-      <Icon name="pullRequest" /><span>Open pull request</span>
+      <Icon name="pullRequest" /><span>Open <span className="pr-long-name">pull request</span><span aria-hidden="true" className="pr-short-name">PR</span></span>
     </button>
     {pullRequest?.pushError && <span className="pr-error" title={pullRequest.pushError.message ?? pullRequest.pushError.code}>
       <Icon name="warning" /><span className="visually-hidden">Last push failed: {pullRequest.pushError.message ?? pullRequest.pushError.code}</span>

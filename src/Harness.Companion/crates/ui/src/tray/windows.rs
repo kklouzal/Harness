@@ -1,6 +1,6 @@
 //! The Win32 notification area through `tray-icon`. Its hidden window needs this thread's messages
 //! pumped: `wait` does that with no window open, and `winit` does it otherwise.
-use super::{Tray, TrayCommand, TrayView, agent_action, agent_action_label};
+use super::{Tray, TrayCommand, TrayView, agent_action, agent_action_label, glow_action, glow_action_label};
 use crate::render_icon;
 use std::time::Duration;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
@@ -22,9 +22,11 @@ pub(crate) fn notice(text: &str) {
 pub(crate) struct Win32Tray {
     icon: TrayIcon,
     agent_item: MenuItem,
+    glow_item: MenuItem,
     activity_id: tray_icon::menu::MenuId,
     settings_id: tray_icon::menu::MenuId,
     agent_id: tray_icon::menu::MenuId,
+    glow_id: tray_icon::menu::MenuId,
     exit_id: tray_icon::menu::MenuId,
     shown: TrayView,
 }
@@ -43,17 +45,20 @@ impl Win32Tray {
         let activity = MenuItem::new("Activity", true, None);
         let settings = MenuItem::new("Settings", true, None);
         let agent_item = MenuItem::new(agent_action_label(view.agent_stopped), true, None);
+        let glow_item = MenuItem::new(glow_action_label(view.glow_off), true, None);
         let exit = MenuItem::new("Exit", true, None);
         let menu = Menu::new();
-        menu.append_items(&[&activity, &settings, &agent_item, &exit]).ok()?;
+        menu.append_items(&[&activity, &settings, &agent_item, &glow_item, &exit]).ok()?;
         let icon = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip(tip(&view.tooltip)).with_icon(icon_for(view)?).build().ok()?;
         Some(Self {
             icon,
             activity_id: activity.id().clone(),
             settings_id: settings.id().clone(),
             agent_id: agent_item.id().clone(),
+            glow_id: glow_item.id().clone(),
             exit_id: exit.id().clone(),
             agent_item,
+            glow_item,
             shown: view.clone(),
         })
     }
@@ -70,6 +75,9 @@ impl Tray for Win32Tray {
         if view.agent_stopped != self.shown.agent_stopped {
             self.agent_item.set_text(agent_action_label(view.agent_stopped));
         }
+        if view.glow_off != self.shown.glow_off {
+            self.glow_item.set_text(glow_action_label(view.glow_off));
+        }
         self.shown = view.clone();
     }
 
@@ -82,6 +90,8 @@ impl Tray for Win32Tray {
                 commands.push(TrayCommand::Settings);
             } else if event.id == self.agent_id {
                 commands.push(agent_action(self.shown.agent_stopped));
+            } else if event.id == self.glow_id {
+                commands.push(glow_action(self.shown.glow_off));
             } else if event.id == self.exit_id {
                 commands.push(TrayCommand::Exit);
             }

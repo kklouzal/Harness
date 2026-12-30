@@ -371,6 +371,92 @@ fn the_pointer_and_buttons_reach_the_test_window() {
     assert_eq!(backend.scroll_units(), [ScrollUnit::WheelTicks]);
 }
 
+const GLOW: [u8; 4] = [0x5d, 0xd7, 0xc1, 255];
+const GONE: Duration = Duration::from_secs(10);
+
+fn wait_until(what: &str, mut holds: impl FnMut() -> bool) {
+    let until = Instant::now() + GONE;
+    while !holds() {
+        assert!(Instant::now() < until, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Nothing composites this screen, so the glow is a plain line and its pixels can be read exactly.
+#[test]
+fn the_glow_lies_on_the_edges_takes_no_input_and_goes_away() {
+    let xvfb = Xvfb::start(1280, 1024, &[]);
+    let backend = X11Backend::open_unwatched(&xvfb.display).unwrap();
+    let client = TestClient::start(&xvfb.display, 0, 0, 1280, 1024, 0x0010_2030);
+    let display = backend.layout().unwrap().displays[0].id.clone();
+    let shot = || backend.capture(&CaptureRegion::default()).unwrap();
+    let mut input = backend.input().unwrap();
+    // A capture has the pointer in it.
+    input.move_pointer(640, 512).unwrap();
+    let before = shot();
+    let (right, bottom) = (before.width - 1, before.height - 1);
+    let edges = [(0, bottom / 2), (right, bottom / 2), (right / 2, 0), (right / 2, bottom)];
+    let focus = || client.conn.get_input_focus().unwrap().reply().unwrap().focus;
+
+    backend.show_glow(std::slice::from_ref(&display));
+    wait_until("a glow on every edge", || edges.iter().all(|&(x, y)| pixel(&shot(), x, y) == GLOW));
+    assert_eq!(pixel(&shot(), 20, 20), pixel(&before, 20, 20));
+    assert_eq!(focus(), client.window);
+    for (count, &(x, y)) in edges.iter().enumerate() {
+        input.move_pointer(x as i32, y as i32).unwrap();
+        input.button(Button::Left, true).unwrap();
+        input.button(Button::Left, false).unwrap();
+        client.wait_for("the click under the glow", |recorded| recorded.buttons.len() == 2 * (count + 1));
+        assert_eq!(client.events.lock().unwrap().buttons[2 * count], (1, true, x as i16, y as i16));
+    }
+
+    input.move_pointer(640, 512).unwrap();
+
+    // A window that came in front of it is behind it again after the next use.
+    let covering = TestClient::start(&xvfb.display, 0, 100, 50, 800, 0x0040_4040);
+    wait_until("the window in front", || pixel(&shot(), 0, bottom / 2) != GLOW);
+    backend.show_glow(std::slice::from_ref(&display));
+    wait_until("the glow in front", || pixel(&shot(), 0, bottom / 2) == GLOW);
+    drop(covering);
+
+    backend.show_glow(&[]);
+    backend.wait_for_glow_to_go(GONE);
+    client.conn.sync().unwrap();
+    wait_until("the screen as it was", || edges.iter().all(|&(x, y)| pixel(&shot(), x, y) == pixel(&before, x, y)));
+    assert_eq!(backend.glow_problem(), None);
+}
+
+#[test]
+fn the_glow_is_on_the_screen_in_use_and_follows_a_compositing_manager_that_starts() {
+    let xvfb = Xvfb::start(1280, 1024, &[]);
+    let backend = X11Backend::open_unwatched(&xvfb.display).unwrap();
+    let client = TestClient::start(&xvfb.display, 0, 0, 1280, 1024, 0x0010_2030);
+    let root = client.conn.setup().roots[0].root;
+    let screen = backend.layout().unwrap().displays[0].id.clone();
+    let name = client.conn.intern_atom(false, b"TEST-1").unwrap().reply().unwrap().atom;
+    let monitor = randr::MonitorInfo { name, primary: false, automatic: false, x: 200, y: 100, width: 300, height: 200, width_in_millimeters: 80, height_in_millimeters: 50, outputs: vec![] };
+    client.conn.randr_set_monitor(root, monitor).unwrap().check().unwrap();
+    let shot = || backend.capture(&CaptureRegion { display_id: Some(screen.clone()), crop: None }).unwrap();
+    let whole = shot();
+    assert_eq!((whole.origin_x, whole.origin_y), (0, 0));
+    backend.show_glow(&["TEST-1".into()]);
+    wait_until("the glow on the small screen", || [(200, 200), (499, 200), (300, 100), (300, 299)].iter().all(|&(x, y)| pixel(&shot(), x, y) == GLOW));
+    assert_ne!(pixel(&shot(), 0, 300), GLOW, "the other screen is not in use");
+
+    // Whoever owns this selection composites. This server does not, so the light's own pixels show, on black.
+    let selection = client.conn.intern_atom(false, b"_NET_WM_CM_S0").unwrap().reply().unwrap().atom;
+    client.conn.set_selection_owner(client.window, selection, x11rb::CURRENT_TIME).unwrap().check().unwrap();
+    wait_until("the soft light", || {
+        let shot = shot();
+        let [red, green, blue, _] = pixel(&shot, 200, 200);
+        (90..130).contains(&green) && red < blue && blue < green && pixel(&shot, 210, 200)[1] < green / 2 && pixel(&shot, 230, 200) == pixel(&whole, 230, 200)
+    });
+    client.conn.randr_delete_monitor(root, name).unwrap().check().unwrap();
+    backend.show_glow(&[]);
+    backend.wait_for_glow_to_go(GONE);
+    assert_eq!(backend.glow_problem(), None);
+}
+
 #[test]
 fn named_keys_are_chords_not_text() {
     let xvfb = Xvfb::start(320, 240, &[]);

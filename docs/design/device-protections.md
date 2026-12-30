@@ -25,7 +25,7 @@ Devices have no OS sandbox, so these checks are guardrails against accidents, no
 Each node-targeted call is classified on the server, after routing and the existing policy chain, and before `DeviceCallRunner` reserves the journal record (`RunWorker` around the node dispatch). There are three outcomes:
 - **Allow:** dispatch as today.
 - **Confirm** (with a kind, a reason, the targets and the folder choices): the run waits for the owner's answer on a confirmation card, then dispatches or refuses.
-- **Refuse:** when confirmation is required but nobody can answer. That covers unattended runs (cron, subagent children, and any run with no owner surface), a declined card and an expired card. The receipt says "not run" and why.
+- **Refuse:** when confirmation is required but nobody can answer. That covers unattended runs (cron and its subagents, and any run with no owner surface), a declined card and an expired card. A subagent's call asks in the conversation of the main agent it works for, where the owner is (since 2026-12-30; before, it was refused); the card names the subagent. The receipt says "not run" and why.
 
 A declined or expired confirmation is a clean "nothing was run" refusal, the same as other node refusals. The model is told which action needed the user and that it may ask the user to approve it or choose another approach.
 

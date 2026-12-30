@@ -67,6 +67,7 @@ mod linux {
         fn retry_connection(&self) {}
         fn set_start_at_sign_in(&self, _: bool) {}
         fn set_direct_control(&self, _: bool) {}
+        fn set_glow(&self, _: bool) {}
         fn import_registration(&self, _: &std::path::Path) -> Result<String, String> {
             Err("no".into())
         }
@@ -304,7 +305,7 @@ mod linux {
             assert!(windows_by_title(&display).is_empty(), "{:?}", windows_by_title(&display));
 
             let labels = |bus: &zbus::Connection| -> Vec<String> { menu_entries(bus, &service).into_iter().map(|entry| entry.1).collect() };
-            wait_until("the menu", 10, || labels(&bus) == ["Activity", "Settings", "Stop Agent", "Exit"]);
+            wait_until("the menu", 10, || labels(&bus) == ["Activity", "Settings", "Stop Agent", "Turn Off Screen Glow", "Exit"]);
 
             // Every state has its own icon, and the tooltip says what it means.
             let mut seen: Vec<IconList> = Vec::new();
@@ -326,7 +327,7 @@ mod linux {
             // Stop Agent from the menu, which then offers Resume Agent and shows the Stopped state.
             click_menu(&bus, &service, "Stop Agent");
             wait_until("Stop Agent", 10, || host.stopped.load(Ordering::SeqCst));
-            wait_until("the Resume Agent label", 10, || labels(&bus) == ["Activity", "Settings", "Resume Agent", "Exit"]);
+            wait_until("the Resume Agent label", 10, || labels(&bus) == ["Activity", "Settings", "Resume Agent", "Turn Off Screen Glow", "Exit"]);
             wait_until("the Stopped tooltip", 10, || tooltip(&bus, &service).starts_with("Stopped"));
             assert!(!seen.contains(&pixmap(&bus, &service)), "Stopped has its own icon");
             click_menu(&bus, &service, "Resume Agent");
@@ -399,7 +400,8 @@ mod linux {
                 return;
             }
             let mut xvfb = std::process::Command::new("Xvfb")
-                .args(["-displayfd", "1", "-nolisten", "tcp", "-screen", "0", "1280x800x24"])
+                // Else the server resets whenever its last client leaves, and refuses who connects meanwhile.
+                .args(["-displayfd", "1", "-noreset", "-nolisten", "tcp", "-screen", "0", "1280x800x24"])
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
                 .spawn()
