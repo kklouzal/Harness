@@ -122,11 +122,12 @@ The companion looks at what the desktop offers and takes the first that fits:
 - It is off until somebody at that computer turns it on in the companion's **Settings**. Harness and its agents cannot turn it on, and there is no request they could send for it. An agent is told that a person has to do it.
 - It works only while the screen is shared. When the sharing ends, control ends with it.
 - **Turn Off Direct Control** stands beside **Stop Agent**, and works at once, also in the middle of typing.
+- It covers the companion's own mouse, keyboard and clipboard. A command that an agent runs on that computer is a program of the signed-in person too, and Hyprland and Sway would let it do the same.
 - A locked screen, approved folders and confirmations apply as everywhere. A write to the configuration of Hyprland or Sway asks first, since a line there starts programs.
 
-The choice is kept across sign-ins and updates. It is stored on that computer only.
+The choice is kept across sign-ins, updates and repairs, and is stored on that computer only. Registering the computer as a new device turns it off again, and so does uninstalling.
 
-A permission that was remembered lasts until it is revoked in the desktop's settings. Ending the sharing from the desktop's own panel stops an agent at once, but its next use starts the sharing again without asking. **Stop Agent** is what keeps agents out until somebody at the computer chooses **Resume Agent**.
+A permission that was remembered lasts until it is revoked in the desktop's settings or the companion is uninstalled. Ending the sharing from the desktop's own panel stops an agent at once, but its next use starts the sharing again without asking. **Stop Agent** is what keeps agents out until somebody at the computer chooses **Resume Agent**.
 
 ### What differs between desktops
 
@@ -134,6 +135,7 @@ A permission that was remembered lasts until it is revoked in the desktop's sett
 - **KDE Plasma asks twice in the beginning**: at the first use, and once more after the next sign-in, when it knows the companion by name.
 - **GNOME ends the sharing when the screen locks**, and gives it back without asking after unlocking. If the lock comes while an agent is typing, GNOME 51's own sharing program can crash. No program can share the screen then, and the companion says that the desktop portal is unavailable until you sign out and in again.
 - **GNOME and Sway show no tray menu.** There the companion's own small window stays open with the same actions. **Exit** there quits the companion.
+- **A paste puts the copied text back** afterwards, as plain text. On Hyprland and Sway the companion then holds that text, so without a clipboard manager it is gone when direct control ends.
 - **A lock is noticed** through the desktop's own signal, logind, Hyprland's lock signal, or a running `swaylock`, `hyprlock`, `gtklock` or `waylock`. When none of these can answer, the companion says that it does not know, never that the screen is unlocked. Another lock program on Sway goes unnoticed.
 - **Changing a screen's scale while sharing** can put the pointer in the wrong place until the screen is shared again, on every Wayland desktop. Sign in again after such a change.
 

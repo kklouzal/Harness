@@ -1474,6 +1474,11 @@ impl App {
         match config.state {
             _ if config.state == RegistrationState::Unconfigured || (config.enrollment_unbound() && config.instance_id == registration.instance_id) => {
                 credentials::begin_enrollment(&self.config, &registration, self.options.keys.backend(), now()).map_err(|f| f.message)?;
+                {
+                    // Another device's registration turns direct control off, here as on disk.
+                    let _switch = self.direct_control_unsaved.lock().expect("direct control lock");
+                    self.desktop.set_direct_control(self.config.get().direct_control);
+                }
                 self.wake.notify_one();
                 Ok("Registration accepted. The companion is registering this computer.".to_string())
             }

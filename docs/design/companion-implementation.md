@@ -191,7 +191,7 @@ If installation is temporarily offline, finish local installation when possible 
 | --- | --- |
 | Idle | Connected, no agent work |
 | Working | Running a command or file operation |
-| Controlling | An agent owns the desktop, or a recording is running. Distinct from Working, because it means the screen and input are in use. |
+| Controlling | An agent owns the desktop, or a recording is running. Distinct from Working, because it means the screen is in use, and input where the desktop takes it. |
 | Stopped | The user chose Stop Agent |
 | Disconnected | Not connected, with the reason in the tooltip |
 
@@ -954,8 +954,8 @@ Document the actual credential-store guarantees of each platform. Do not claim O
   2. The ScreenCast portal alone, with the compositor's virtual keyboard, virtual pointer and data-control protocols (Hyprland, Sway): **direct control**.
   3. The ScreenCast portal alone: capture and recording. Input answers `capability_missing`.
 - **The first desktop use on each machine shows the desktop's permission dialog**; a person must approve it. The state is `permission_required` until then, and the restore token persists the grant. Handle portal permission restoration only when granted; do not treat a restore token as universally valid forever.
-- **Direct control is a person's decision at the device.** No dialog of the desktop's covers it, so it is off until somebody turns it on in the companion's own Settings. No message from Harness can turn it on or ask for it, no protocol field reports a request for it, and the setting stays on the device. It works only while the ScreenCast grant lasts, and turning it off takes effect before the next key or click.
-- **A lock is refused from every source that can report one**: the screen saver interface, logind's `LockedHint`, Hyprland's lock signal, and a known lock program running. When none answers, the state is unknown and said to be unknown. It is never reported as unlocked.
+- **Direct control is a person's decision at the device.** No dialog of the desktop's covers it, so it is off until somebody turns it on in the companion's own Settings. No message from Harness can turn it on or ask for it, no protocol field reports a request for it, and the setting stays on the device. It works only while the ScreenCast grant lasts, and turning it off takes effect before the next key or click. A repair keeps it; registering as a new device, or uninstalling, turns it off.
+- **A lock is refused from every source that can report one**: the screen saver interface, logind's `LockedHint`, Hyprland's lock signal, and a known lock program running. When none answers, the state is unknown and said to be unknown. It is never reported as unlocked. Only the desktop's own lock screen (Plasma, GNOME) settles it with "unlocked": elsewhere another program such as hypridle can answer the screen saver interface without knowing every lock. The state is asked before every key, click and scroll, not once per text.
 - **Text that a desktop cannot type is refused, not lost.** GNOME types only what its current layout has, so the error names the character and points to paste.
 - Chrome on Dev-01 reads its roots from enterprise policy or the user's NSS database. Milestone 0 selects the mechanism that needs no manual step on Chrome 156, preferring the machine-wide `CACertificates` policy, which the trust step and helper can maintain.
 - Preserve existing administrator/browser policies and account for package confinement. Detect the actual supported browser trust layout; do not assume one hard-coded NSS location. [R8]
@@ -1566,7 +1566,7 @@ Remote removal does not uninstall the application or automatically remove browse
 ### 18.3 Uninstall
 
 - Stop the companion and owned work.
-- Remove startup, the menu entry, all version slots, the launcher, and app-owned data. The trust helper belongs to the machine and goes only with `trust-remove`.
+- Remove startup, the menu entry, all version slots, the launcher, the desktop's remembered screen permission, and app-owned data. The trust helper belongs to the machine and goes only with `trust-remove`.
 - Remove the uninstalling user's device identity and app-owned temporary data.
 - Preserve user projects and files created or modified during agent tasks.
 - Attempt remote revocation when possible, but local uninstall must not depend on server availability.

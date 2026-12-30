@@ -19,7 +19,7 @@ pub(crate) fn state_label(state: TrayState) -> &'static str {
     match state {
         TrayState::Idle => "Idle: connected, no agent work",
         TrayState::Working => "Working: running a command or file operation",
-        TrayState::Controlling => "Controlling: an agent is using the screen and input",
+        TrayState::Controlling => "Controlling: an agent is using the desktop",
         TrayState::Stopped => "Stopped: you stopped the agent",
         TrayState::Disconnected => "Disconnected",
     }

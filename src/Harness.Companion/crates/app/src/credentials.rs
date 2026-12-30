@@ -130,8 +130,9 @@ pub fn begin_enrollment(store: &ConfigStore, registration: &Registration, key_ba
     }
     let fingerprints = registration.roots()?.into_iter().map(|r| r.fingerprint).collect();
     store.update(|config| {
-        // What the person allows one Harness on this computer, the next one has to be allowed anew.
-        if !config.instance_id.is_empty() && config.instance_id != registration.instance_id {
+        // What the person allowed one registration, the next one has to be allowed anew: it can be another Harness's, or
+        // another account's. Harness gives every registration its own device ID.
+        if config.state != RegistrationState::Unconfigured && (&config.instance_id, &config.device_id) != (&registration.instance_id, &registration.device_id) {
             config.direct_control = false;
         }
         config.state = RegistrationState::EnrollmentPending;
