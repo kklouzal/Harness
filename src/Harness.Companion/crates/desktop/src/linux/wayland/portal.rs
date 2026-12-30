@@ -26,8 +26,10 @@ pub(crate) enum InputOp {
     Motion { node_id: u32, x: f64, y: f64 },
     Button { code: i32, down: bool },
     Wheel { dx: i32, dy: i32 },
-    Smooth { dx: f64, dy: f64 },
+    Smooth { dx: f64, dy: f64, finish: bool },
     Key { keysym: i32, down: bool },
+    /// A key by its place on the keyboard.
+    KeyCode { code: i32, down: bool },
 }
 
 pub(crate) enum Command {
@@ -269,6 +271,7 @@ fn forward_signals<T: IsScreencastSession + Send + Sync + 'static>(session: Arc<
 fn end_session(shared: &Shared, status: Status) {
     let mut state = shared.state.lock().unwrap();
     state.status = status;
+    state.ended_at = Some(Instant::now());
     state.clipboard_enabled = false;
     state.generation += 1;
     drop(state);
@@ -370,10 +373,13 @@ async fn start_full(shared: &Arc<Shared>, proxy: RemoteDesktop) -> Result<FullSe
     let clipboard_requested = clipboard.request(&session, Default::default()).await.is_ok();
 
     let selected = closed(&session, answer(proxy.start(&session, None, Default::default())).await).await?;
-    keep_token(&shared.token_path, selected.restore_token());
-    if !selected.devices().contains(INPUT_DEVICES) {
+    let granted = selected.devices().contains(INPUT_DEVICES);
+    // Remembering a lesser grant would restore it without asking, so the person could never add to it.
+    keep_token(&shared.token_path, selected.restore_token().filter(|_| granted));
+    if !granted {
         let _ = session.close().await;
-        return Err(denied("keyboard and pointer access were not both granted"));
+        let hint = if crate::linux::desktop_is("GNOME") { "; turn on \"Allow Remote Interaction\" in the permission dialog" } else { "" };
+        return Err(denied(format!("keyboard and pointer access were not both granted{hint}")));
     }
     let streams = portal_streams(selected.streams());
     let pipewire = if shared.kind == SessionKind::Full {
@@ -518,8 +524,9 @@ async fn send_input(session: &FullSession, op: InputOp) -> ashpd::Result<()> {
             }
             Ok(())
         }
-        InputOp::Smooth { dx, dy } => proxy.notify_pointer_axis(handle, dx, dy, ashpd::desktop::remote_desktop::NotifyPointerAxisOptions::default().set_finish(true)).await,
+        InputOp::Smooth { dx, dy, finish } => proxy.notify_pointer_axis(handle, dx, dy, ashpd::desktop::remote_desktop::NotifyPointerAxisOptions::default().set_finish(finish)).await,
         InputOp::Key { keysym, down } => proxy.notify_keyboard_keysym(handle, keysym, key_state(down), Default::default()).await,
+        InputOp::KeyCode { code, down } => proxy.notify_keyboard_keycode(handle, code, key_state(down), Default::default()).await,
     }
 }
 

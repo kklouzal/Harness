@@ -9,6 +9,7 @@
 mod clipboard;
 mod direct;
 mod direct_input;
+mod gnome_keyboard;
 mod input;
 mod keymap;
 pub(crate) mod pipewire_thread;
@@ -76,7 +77,14 @@ pub(crate) struct State {
     /// Whether the granted session includes the clipboard.
     pub clipboard_enabled: bool,
     pub input: InputPath,
+    /// When the last session ended without this program closing it.
+    pub ended_at: Option<Instant>,
+    /// It ended because the screen was locked, as GNOME does, so it is taken up again afterwards.
+    pub ended_by_lock: bool,
 }
+
+/// How long before the lock is known the desktop can have ended the session for it.
+const LOCK_NOTICE: Duration = Duration::from_secs(5);
 
 /// Which parts of the portal a session uses.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -160,7 +168,7 @@ fn default_token_path() -> Result<PathBuf, DesktopError> {
 impl Shared {
     fn new(commands: async_channel::Sender<Command>, token_path: PathBuf, kind: SessionKind, lock: LockWatch) -> Self {
         Self {
-            state: Mutex::new(State { status: Status::NotRequested, generation: 1, clipboard_enabled: false, input: InputPath::Portal }),
+            state: Mutex::new(State { status: Status::NotRequested, generation: 1, clipboard_enabled: false, input: InputPath::Portal, ended_at: None, ended_by_lock: false }),
             commands,
             frames: FrameStore::new(),
             lock,
@@ -259,6 +267,22 @@ impl Shared {
         let _ = self.commands.try_send(Command::StartSession);
     }
 
+    /// Takes a session up again that ended because the screen was locked, if the person's grant is remembered: that asks
+    /// nobody. A session the person ended stays ended until the desktop is next used.
+    fn resume_after_lock(&self, locked: bool) {
+        let mut state = self.state.lock().unwrap();
+        if locked {
+            state.ended_by_lock |= state.ended_at.take().is_some_and(|at| at.elapsed() < LOCK_NOTICE);
+            return;
+        }
+        let resume = std::mem::take(&mut state.ended_by_lock);
+        let remembered = if state.input == InputPath::Portal { self.token_path.exists() } else { self.screen_token_path().exists() };
+        drop(state);
+        if resume && remembered {
+            self.request_session_forced();
+        }
+    }
+
     /// The streams of the granted session. Without one, a request starts and the caller gets the
     /// `permission_required` it reports.
     pub fn granted_streams(&self) -> Result<Vec<PortalStream>, DesktopError> {
@@ -333,7 +357,9 @@ impl FrameSource for Shared {
 
 impl DesktopBackend for WaylandBackend {
     fn readiness(&self) -> Readiness {
-        if self.shared.lock.is_locked() {
+        let locked = self.shared.lock.is_locked();
+        self.shared.resume_after_lock(locked);
+        if locked {
             return Readiness { ready: false, backend: BACKEND, reason: Some("the session is locked".into()), code: Some(errors::NO_INTERACTIVE_DESKTOP) };
         }
         let readiness = readiness_of(&self.shared.state.lock().unwrap());

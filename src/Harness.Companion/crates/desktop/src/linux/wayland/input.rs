@@ -1,9 +1,10 @@
 //! Input through the RemoteDesktop portal. The portal takes keysyms, so characters need no local
 //! keymap knowledge; the compositor decides what it can produce, see `INPUT-RATES.md`.
 use super::clipboard::{self, ClipboardAccess, PreviousClipboard};
+use super::gnome_keyboard::GnomeKeyboard;
 use super::portal::{Command, InputOp};
 use super::{PortalStream, Shared, Status};
-use crate::keys::{self, keysym_of_char};
+use crate::keys::{self, KeyDef, keysym_of_char};
 use crate::{Button, DesktopError, Input, ScrollUnit};
 use harness_companion_protocol::errors;
 use std::sync::Arc;
@@ -11,8 +12,6 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
-const CTRL_L: i32 = 0xffe3;
-const LETTER_V: i32 = 0x76;
 /// Linux input event codes the portal's button call takes.
 const BTN_LEFT: i32 = 0x110;
 const BTN_RIGHT: i32 = 0x111;
@@ -23,10 +22,33 @@ const BTN_MIDDLE: i32 = 0x112;
 /// meaning until it has been measured.
 const KDE_UNITS_PER_WHEEL_TICK: i32 = 10;
 
+/// A key as the portal is told about it, the same way down and up.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PortalKey {
+    keysym: i32,
+    /// Its place on the keyboard, for a key the portal would not find by its keysym.
+    code: Option<i32>,
+}
+
+impl PortalKey {
+    fn is_modifier(self) -> bool {
+        matches!(self.keysym, 0xffe1..=0xffec)
+    }
+
+    fn event(self, down: bool) -> InputOp {
+        match self.code {
+            Some(code) => InputOp::KeyCode { code, down },
+            None => InputOp::Key { keysym: self.keysym, down },
+        }
+    }
+}
+
 pub(crate) struct WaylandInput {
     shared: Arc<Shared>,
+    /// GNOME's portal drops what the keyboard layout lacks, so its layout is looked at first.
+    gnome: Option<GnomeKeyboard>,
     typing_interval: Duration,
-    held_keys: Vec<i32>,
+    held_keys: Vec<PortalKey>,
     held_buttons: Vec<i32>,
 }
 
@@ -36,7 +58,8 @@ fn failed(error: impl std::fmt::Display) -> DesktopError {
 
 impl WaylandInput {
     pub fn new(shared: Arc<Shared>, rate: u32) -> Self {
-        Self { shared, typing_interval: Duration::from_secs_f64(1.0 / f64::from(rate.max(1))), held_keys: Vec::new(), held_buttons: Vec::new() }
+        let gnome = crate::linux::desktop_is("GNOME").then(GnomeKeyboard::default);
+        Self { shared, gnome, typing_interval: Duration::from_secs_f64(1.0 / f64::from(rate.max(1))), held_keys: Vec::new(), held_buttons: Vec::new() }
     }
 
     fn send(&self, op: InputOp) -> Result<(), DesktopError> {
@@ -45,24 +68,20 @@ impl WaylandInput {
         receive.recv_timeout(REPLY_TIMEOUT).map_err(failed)?.map_err(failed)
     }
 
-    fn key_event(&mut self, keysym: i32, down: bool) -> Result<(), DesktopError> {
-        self.send(InputOp::Key { keysym, down })?;
-        self.held_keys.retain(|&held| held != keysym);
-        if down {
-            self.held_keys.push(keysym);
-        }
-        Ok(())
+    fn portal_key(&mut self, definition: &KeyDef) -> PortalKey {
+        let missing = self.gnome.as_mut().is_some_and(|keyboard| !keyboard.has_key(definition.keysym));
+        PortalKey { keysym: definition.keysym as i32, code: missing.then_some(definition.evdev as i32) }
     }
 
     /// Holds the modifiers this session holds back during literal text, then restores them.
     fn with_modifiers_released<T>(&self, work: impl FnOnce(&Self) -> Result<T, DesktopError>) -> Result<T, DesktopError> {
-        let modifiers: Vec<i32> = self.held_keys.iter().copied().filter(|keysym| matches!(keysym, 0xffe1..=0xffec)).collect();
-        for &keysym in &modifiers {
-            self.send(InputOp::Key { keysym, down: false })?;
+        let modifiers: Vec<PortalKey> = self.held_keys.iter().copied().filter(|key| key.is_modifier()).collect();
+        for key in &modifiers {
+            self.send(key.event(false))?;
         }
         let result = work(self);
-        for &keysym in &modifiers {
-            self.send(InputOp::Key { keysym, down: true })?;
+        for key in &modifiers {
+            self.send(key.event(true))?;
         }
         result
     }
@@ -103,28 +122,39 @@ impl Input for WaylandInput {
                 let units = if kde { KDE_UNITS_PER_WHEEL_TICK } else { 1 };
                 self.send(InputOp::Wheel { dx: dx.saturating_mul(units), dy: dy.saturating_mul(units) })
             }
-            ScrollUnit::Pixels => self.send(InputOp::Smooth { dx: f64::from(dx), dy: if kde { -f64::from(dy) } else { f64::from(dy) } }),
+            ScrollUnit::Pixels if kde => self.send(InputOp::Smooth { dx: f64::from(dx), dy: -f64::from(dy), finish: true }),
+            ScrollUnit::Pixels => {
+                // Apart, because Mutter would put both in one event, of which GTK 3 programs see only the end.
+                self.send(InputOp::Smooth { dx: f64::from(dx), dy: f64::from(dy), finish: false })?;
+                self.send(InputOp::Smooth { dx: 0.0, dy: 0.0, finish: true })
+            }
         }
     }
 
     fn key(&mut self, key: &str, down: bool) -> Result<(), DesktopError> {
         let definition = keys::lookup(key)?;
         self.streams()?;
-        self.key_event(definition.keysym as i32, down)
+        // Released as it was pressed, though the person may have switched layouts meanwhile.
+        let held = self.held_keys.iter().copied().find(|held| held.keysym == definition.keysym as i32);
+        let key = held.unwrap_or_else(|| self.portal_key(definition));
+        self.send(key.event(down))?;
+        self.held_keys.retain(|&held| held != key);
+        if down {
+            self.held_keys.push(key);
+        }
+        Ok(())
     }
 
     fn type_text(&mut self, text: &str) -> Result<(), DesktopError> {
-        let mut keysyms = Vec::with_capacity(text.len());
-        for character in text.chars() {
-            let Some(keysym) = keysym_of_char(character) else {
-                return Err(keys::untypable(character));
-            };
-            keysyms.push(keysym as i32);
-        }
         self.streams()?;
+        let keysyms = match &mut self.gnome {
+            Some(keyboard) => keyboard.keysyms_for(text)?,
+            None => text.chars().map(|character| keysym_of_char(character).ok_or_else(|| keys::untypable(character))).collect::<Result<Vec<_>, _>>()?,
+        };
         self.with_modifiers_released(|input| {
             let mut next = Instant::now();
             for keysym in keysyms {
+                let keysym = keysym as i32;
                 input.send(InputOp::Key { keysym, down: true })?;
                 input.send(InputOp::Key { keysym, down: false })?;
                 next += input.typing_interval;
@@ -139,12 +169,13 @@ impl Input for WaylandInput {
         if !self.shared.state.lock().unwrap().clipboard_enabled {
             return Err(DesktopError::Failed { code: errors::CAPABILITY_MISSING, message: "the desktop portal did not grant clipboard access; use typed text".into() });
         }
+        let (ctrl, v) = (self.portal_key(keys::lookup("CTRL")?), self.portal_key(keys::lookup("V")?));
         clipboard::paste(&PortalClipboard(&self.shared), text, || {
             self.with_modifiers_released(|input| {
-                input.send(InputOp::Key { keysym: CTRL_L, down: true })?;
-                input.send(InputOp::Key { keysym: LETTER_V, down: true })?;
-                input.send(InputOp::Key { keysym: LETTER_V, down: false })?;
-                input.send(InputOp::Key { keysym: CTRL_L, down: false })
+                input.send(ctrl.event(true))?;
+                input.send(v.event(true))?;
+                input.send(v.event(false))?;
+                input.send(ctrl.event(false))
             })
         })
     }
@@ -182,8 +213,8 @@ impl Drop for WaylandInput {
         if !matches!(self.shared.state.lock().unwrap().status, Status::Granted(_)) {
             return;
         }
-        for keysym in std::mem::take(&mut self.held_keys) {
-            let _ = self.send(InputOp::Key { keysym, down: false });
+        for key in std::mem::take(&mut self.held_keys) {
+            let _ = self.send(key.event(false));
         }
         for code in std::mem::take(&mut self.held_buttons) {
             let _ = self.send(InputOp::Button { code, down: false });
@@ -196,6 +227,8 @@ mod tests {
     use super::super::SessionKind;
     use super::*;
     use crate::linux::lock::LockWatch;
+
+    const CTRL_L: i32 = 0xffe3;
 
     #[test]
     fn typed_text_is_literal_while_a_modifier_is_held() {
@@ -216,6 +249,30 @@ mod tests {
         drop(input);
         drop(shared);
         assert_eq!(portal.join().unwrap(), [(CTRL_L, true), (CTRL_L, false), (0x77, true), (0x77, false), (CTRL_L, true), (CTRL_L, false)]);
+    }
+
+    /// GNOME ends the session when the screen is locked. Only that is taken up again, and only with a remembered grant.
+    #[test]
+    fn a_session_the_lock_ended_is_taken_up_again_after_it() {
+        let token = std::env::temp_dir().join(format!("harness-token-{}", std::process::id()));
+        std::fs::write(&token, "x").unwrap();
+        for (remembered, before_lock, taken_up) in [(true, Duration::ZERO, true), (true, Duration::from_secs(60), false), (false, Duration::ZERO, false)] {
+            let Some(ended_at) = Instant::now().checked_sub(before_lock) else { continue };
+            let (commands, receiver) = async_channel::unbounded();
+            let path = if remembered { token.clone() } else { token.with_extension("none") };
+            let shared = Shared::new(commands, path, SessionKind::Full, LockWatch::default());
+            shared.state.lock().unwrap().ended_at = Some(ended_at);
+            shared.resume_after_lock(false);
+            assert!(receiver.try_recv().is_err(), "not without a lock");
+            shared.resume_after_lock(true);
+            shared.resume_after_lock(true);
+            assert!(receiver.try_recv().is_err(), "not while it lasts");
+            shared.resume_after_lock(false);
+            assert_eq!(matches!(receiver.try_recv(), Ok(Command::StartSession)), taken_up, "{remembered} {before_lock:?}");
+            shared.resume_after_lock(false);
+            assert!(receiver.try_recv().is_err(), "once");
+        }
+        std::fs::remove_file(token).unwrap();
     }
 
     /// The portal may still be starting when the companion does, at sign-in.
