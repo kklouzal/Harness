@@ -76,10 +76,19 @@ internal sealed partial class NodeRunSession
         return (cwd, cwd ?? await WorkingDirectoryAsync(target, cancellationToken) ?? presence.Home);
     }
 
+    /// <summary>A setting above the device's maximum is a default, not the model's request: it applies up to that maximum.</summary>
+    private static int ForegroundSeconds(NodeToolRequest request) =>
+        request.TimeoutSeconds ?? (int)Math.Min(request.DefaultForegroundSeconds, MaxDeviceJobSeconds);
+
+    internal static TimeSpan ForegroundLimit(NodeToolRequest request) => TimeSpan.FromSeconds(ForegroundSeconds(request));
+
+    /// <summary>What the job of a command that moved to the background records.</summary>
+    internal static ExecTool.ExecResult JobResult(NodeToolOutcome outcome) =>
+        outcome.Exec ?? new("interrupted", "", "", null, outcome.Error);
+
     private async Task<NodeToolOutcome> ExecForegroundAsync(NodeTarget target, NodeArguments arguments, NodeToolRequest request, NodeBook book, CancellationToken cancellationToken)
     {
-        // A setting above the device's maximum is a default, not the model's request: it applies up to that maximum.
-        var seconds = request.TimeoutSeconds ?? (int)Math.Min(request.DefaultForegroundSeconds, MaxDeviceJobSeconds);
+        var seconds = ForegroundSeconds(request);
         if (seconds > MaxDeviceJobSeconds)
             return NodeToolOutcome.Failed(NodeReceipts.Refusal(target.Label, CompanionProtocol.Errors.InvalidParams,
                 $"A command on a device runs for at most {MaxDeviceJobSeconds} seconds; nothing was run. Use a shorter timeout_seconds.", Available(book)));
@@ -110,6 +119,7 @@ internal sealed partial class NodeRunSession
         var stdoutCopy = Task.Run(() => stdout.CopyFromAsync(stdoutPipe.Reader.AsStream()), CancellationToken.None);
         var stderrCopy = Task.Run(() => stderr.CopyFromAsync(stderrPipe.Reader.AsStream()), CancellationToken.None);
         var poll = new DeviceJobPoll(Router, target.DeviceId!.Value, job.JobId, Service.Options.PollInterval, Service.Time);
+        request.Held?.Begin(TimeSpan.FromSeconds(seconds), stdout, stderr);
         DeviceJobTerminal terminal;
         try
         {
@@ -127,6 +137,7 @@ internal sealed partial class NodeRunSession
             await Task.WhenAll(stdoutCopy, stderrCopy).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
         await Task.WhenAll(stdoutCopy, stderrCopy);
+        if (request.Held is { } held) await held.EndAsync();
         var outResult = stdout.GetResult();
         var errResult = stderr.GetResult();
         if (terminal.Outcome == DeviceJobEnd.Lost)
