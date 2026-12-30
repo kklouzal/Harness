@@ -206,6 +206,7 @@ import { ConversationGoalBar } from './ConversationGoal.tsx'
 import type { ConversationGoal } from './goal.ts'
 import { liveOrKeptPartial } from './providerWait.ts'
 import { useEscapeStop } from './escapeStop.ts'
+import { useTypeToMessage } from './typeToMessage.ts'
 import { ChatTranscript } from './ChatTranscript.tsx'
 import { ChatSetupNotice, ConversationManageControls, ConversationRail } from './ConversationRail.tsx'
 import { NewConversationDialog } from './NewConversationDialog.tsx'
@@ -3876,6 +3877,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   useEscapeStop(active, () => ({
     // A subagent's view hides the message box, and with it the edit.
     editingMessage: !shownSubagent && Boolean(editedTurn || editedQueuedTurn),
+  useTypeToMessage(active)
     subagent: shownSubagent ? stopShownSubagent.current ? 'running' : 'idle' : null,
     running: activeRun !== null,
   }), (action) => {

@@ -2970,6 +2970,133 @@ try {
     await check(`one list ${size} ${theme}: no unexpected requests or page errors`, () => assert.deepEqual(state.errors, []))
     await context.close()
   })
+  // Typing without the focus in a field starts the message (web/src/typeToMessage.ts), also its first character; whatever
+  // else has a use for the key, or is open, keeps it.
+  sections.add(async () => {
+    const { context, page, state, emitState } = await open({ navigation: coding, setup: s => {
+      addSubagents(s, c1, agentA)
+      s.pullRequests[c1] = openPullRequest(c1, { projectId: p1, branchName: 'harness/add-the-coding-ui-1000' })
+    } })
+    const rail = page.locator('[data-view="chat"] .workspace-rail'), message = page.locator('#message')
+    const inspector = page.locator('.coding-inspector'), bar = page.locator('.coding-bar')
+    await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
+    await emitState(c1, agentA)
+    await message.waitFor()
+    const onPage = () => page.evaluate(() => document.activeElement?.blur())
+    const inMessage = () => page.evaluate(() => document.activeElement?.id === 'message')
+    const clear = async () => { await message.fill(''); await onPage() }
+    /** Pastes as a person does who copied `text` (and perhaps a file) before, wherever the focus is. */
+    const paste = (text, fileName) => page.evaluate(([text, fileName]) => {
+      const clipboardData = new DataTransfer()
+      if (text) clipboardData.setData('text/plain', text)
+      if (fileName) clipboardData.items.add(new File(['x'], fileName, { type: 'image/png' }))
+      const target = document.activeElement ?? document.body
+      return target.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData }))
+    }, [text, fileName])
+    await check('typing on the page lands in the message box, its first character included', async () => {
+      await onPage()
+      await page.keyboard.type('Hello there')
+      assert.equal(await message.inputValue(), 'Hello there')
+      assert.equal(await inMessage(), true)
+      // From a button, and after the text that is already there.
+      await bar.getByRole('button', { name: 'Plan file' }).focus()
+      await page.keyboard.type('!')
+      assert.equal(await message.inputValue(), 'Hello there!')
+      await clear()
+      await page.keyboard.type('/')
+      await page.getByRole('listbox', { name: 'Slash commands' }).waitFor()
+      await clear()
+    })
+    await check('a composition begins in the message box', async () => {
+      const cdp = await context.newCDPSession(page)
+      await onPage()
+      await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Process', code: 'KeyN', windowsVirtualKeyCode: 229 })
+      assert.equal(await inMessage(), true)
+      await cdp.send('Input.imeSetComposition', { text: 'に', selectionStart: 1, selectionEnd: 1 })
+      await cdp.send('Input.insertText', { text: '日本' })
+      assert.equal(await message.inputValue(), '日本')
+      await cdp.detach()
+      await clear()
+    })
+    await check('a paste on the page goes to the message box: text into the draft, a picture to its files', async () => {
+      await paste('from the clipboard')
+      assert.equal(await message.inputValue(), 'from the clipboard')
+      assert.equal(await inMessage(), true)
+      await page.keyboard.press('Control+Z')
+      assert.equal(await message.inputValue(), '', 'Undo takes the paste back')
+      await onPage()
+      const uploads = state.requests.filter(request => request.path.endsWith('/attachments')).length
+      await paste('', 'picture.png')
+      for (const until = Date.now() + 10_000; Date.now() < until;) {
+        if (state.requests.filter(request => request.path.endsWith('/attachments')).length > uploads) break
+        await page.waitForTimeout(50)
+      }
+      assert.ok(state.requests.filter(request => request.path.endsWith('/attachments')).length > uploads, 'the picture is uploaded')
+      assert.equal(await message.inputValue(), '')
+      await clear()
+    })
+    await check('keys that scroll or press, and shortcuts, move nothing', async () => {
+      for (const key of ['Space', 'ArrowDown', 'PageDown', 'End', 'Enter', 'Escape', 'Control+B', 'Alt+x']) {
+        await onPage()
+        await page.keyboard.press(key)
+        assert.equal(await inMessage(), false, key)
+      }
+      // Space presses the button that has the focus.
+      await bar.getByRole('button', { name: 'Plan file' }).focus()
+      await page.keyboard.press('Space')
+      await page.getByRole('dialog', { name: 'Plan' }).waitFor()
+      await page.keyboard.press('Escape')
+      await page.getByRole('dialog', { name: 'Plan' }).waitFor({ state: 'detached' })
+      assert.equal(await message.inputValue(), '')
+    })
+    await check('another field, a list and a terminal keep what is typed', async () => {
+      const search = rail.getByRole('searchbox')
+      await search.focus()
+      await page.keyboard.type('par')
+      assert.equal(await search.inputValue(), 'par')
+      await search.fill('')
+      await page.locator('#conversation-provider').evaluate(select => { select.disabled = false; select.focus() })
+      await page.keyboard.type('f')
+      assert.equal(await inMessage(), false)
+      await inspector.getByRole('tab', { name: /^Terminal/ }).click()
+      await inspector.getByRole('button', { name: 'New terminal' }).click()
+      await inspector.getByRole('tab', { name: /Terminal 1/ }).waitFor()
+      await inspector.locator('.xterm-helper-textarea').focus()
+      await page.keyboard.type('ls')
+      assert.equal(await inMessage(), false)
+      assert.equal(await message.inputValue(), '')
+      await onPage()
+    })
+    await check('while a dialog or a panel is open the page behind it takes no typing', async () => {
+      for (const [name, show, shown] of [
+        ['a dialog', () => bar.getByRole('button', { name: 'Plan file' }).click(), page.getByRole('dialog', { name: 'Plan' })],
+        ['the system status', () => page.locator('.system-status summary').click(), page.locator('.system-status[open]')],
+        ['the pull request details', () => bar.getByRole('button', { name: 'PR #12 Open' }).click(), bar.locator('.pr-popover')],
+        ['the display options', () => page.getByRole('button', { name: 'Conversation display options' }).click(), page.getByRole('dialog', { name: 'Conversation display options' })],
+      ]) {
+        await show()
+        await shown.waitFor()
+        await onPage()
+        await page.keyboard.type('x')
+        await paste('y')
+        assert.equal(await message.inputValue(), '', name)
+        if (await shown.isVisible()) await page.keyboard.press('Escape')
+        if (await shown.isVisible()) await show()
+        await shown.waitFor({ state: 'detached' })
+      }
+    })
+    await check('beside the read-only transcript of a subagent there is no message box to type into', async () => {
+      await page.locator('.subagent-entries').getByRole('button', { name: /Lexer tests/ }).click()
+      await page.getByRole('region', { name: 'Subagent view' }).waitFor()
+      await onPage()
+      await page.keyboard.type('hello')
+      await page.getByRole('button', { name: 'Back to Main' }).click()
+      await message.waitFor()
+      assert.equal(await message.inputValue(), '')
+    })
+    await check('typing into the page: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  })
   // Escape stops the shown response, and only when nothing else can have been meant (web/src/escapeStop.ts has the rules
   // and their unit tests; here each open thing of the real page is tried while the main agent runs).
   sections.add(async () => {
