@@ -240,6 +240,11 @@ public sealed class CodingContractTests
         Assert.EndsWith("exec runs with the worktree read-only (only .harness/plans, .home and .tmp are writable). " + RootSentence,
             CodingOverlay.FrameContent(CodingMode.Plan, null, Conversation, [])!);
         var member = CodingOverlay.FrameContent(CodingMode.Plan, null, Conversation, [], member: true)!;
+        // One that can reach a device is told what Plan mode allows there; for the others the text is as it was.
+        Assert.EndsWith(RootSentence.Replace("[/Harness", "On a device, file_read, file_list, file_search, desktop_view and desktop_record work, and " +
+            "node_copy from it into .harness/plans/; commands, file changes, and mouse and keyboard input there are refused.\n[/Harness", StringComparison.Ordinal),
+            CodingOverlay.FrameContent(CodingMode.Plan, null, Conversation, [], devices: true)!);
+        Assert.Null(CodingOverlay.FrameContent(CodingMode.Plan, "plan", Conversation, [], devices: true));
         Assert.DoesNotContain("ask_user", member, StringComparison.Ordinal);
         Assert.EndsWith("writable). When the plan is ready, tell your parent (team send to: parent, or your report); only the user " +
             "switches to Build mode.\n[/Harness coding notice]", member);

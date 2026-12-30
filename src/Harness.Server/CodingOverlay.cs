@@ -195,11 +195,12 @@ internal static class CodingOverlay
     /// where a forked conversation started (its files come from another conversation's checkpoint
     /// while its transcript starts empty). A subagent member (member) has no ask_user: its Plan-mode notice tells it to
     /// report the plan to its parent, the user's liaison; the root's text is unchanged. A shared member (shared: it works
-    /// in its parent's worktree) is told the plan file is its parent's and is not told of git tools it lacks.
+    /// in its parent's worktree) is told the plan file is its parent's and is not told of git tools it lacks. With
+    /// <paramref name="devices"/>, a run that can reach a device is told what Plan mode allows there.
     /// </summary>
     internal static string? FrameContent(CodingMode mode, string? lastNoticedMode, Guid codingConversationId,
         IReadOnlyList<FileRewindNote> rewinds, ForkNote? fork = null, bool member = false,
-        IReadOnlyList<UserCheckpointNote>? checkpoints = null, bool shared = false)
+        IReadOnlyList<UserCheckpointNote>? checkpoints = null, bool shared = false, bool devices = false)
     {
         checkpoints ??= [];
         var current = CodingModes.Name(mode);
@@ -226,6 +227,9 @@ internal static class CodingOverlay
                         ? "When the plan is ready, tell your parent (team send to: parent, or your report); only the user switches to Build mode.\n"
                         : "When the plan is ready, call ask_user with intent request_build_mode to ask the user to switch to Build mode (they " +
                             "get a Switch to Build control; the Plan/Build toggle and /build also switch).\n");
+            if (devices)
+                builder.Append("On a device, ").Append(PlanModeToolPolicy.OnDevice)
+                    .Append("; commands, file changes, and mouse and keyboard input there are refused.\n");
         }
         else if (modeDue)
             builder.Append("[Harness coding notice: Build mode]\n")
@@ -400,12 +404,23 @@ internal static class CodingOverlay
 /// identical and mutating tools return a refused receipt naming the mode and how to proceed.
 /// <c>file_edit</c>/<c>file_create</c> stay usable for the plan directory. <c>exec</c>,
 /// <c>exec_interactive</c> and background jobs are not refused: they run under the plan sandbox
-/// descriptor (read-only worktree). The subject's mode is the run's root mode, which cannot change
-/// while the run is active.
+/// descriptor (read-only worktree). A device has no such sandbox, so there only the tools that read and nothing else
+/// run (<see cref="ReadsOnDevice"/>); a shell command on one cannot be held to reading. The subject's mode is the run's
+/// root mode, which cannot change while the run is active.
 /// </summary>
 internal sealed class PlanModeToolPolicy : IToolCallPolicy
 {
     internal const string PolicyName = "plan_mode";
+
+    // An allow-list: a new device tool is refused until it is named here.
+    private static readonly IReadOnlySet<string> ReadsOnDevice = new HashSet<string>(StringComparer.Ordinal)
+    {
+        FileTools.ReadName, FileTools.ListName, FileTools.SearchName, NodeTools.DesktopViewName, NodeTools.DesktopRecordName
+    };
+
+    /// <summary>What Plan mode allows on a device, for the notice and the refusals.</summary>
+    internal const string OnDevice = "file_read, file_list, file_search, desktop_view and desktop_record work, and node_copy from it into " +
+        CodingOverlay.PlanDirectory + "/";
 
     public string Name => PolicyName;
 
@@ -415,12 +430,22 @@ internal sealed class PlanModeToolPolicy : IToolCallPolicy
     internal static ToolPolicyDecision Evaluate(ToolPolicySubject subject, ToolPolicyOperation operation)
     {
         if (subject.Mode != CodingMode.Plan) return ToolPolicyDecision.Allowed;
-        // A device has no Landlock, so Plan mode refuses every device target and every device tool, in
-        // either direction. exec_status, exec_cancel and exec_history are neither and keep working.
+        // A device call names its device; exec_status, exec_cancel and exec_history do not and keep working.
         if (operation.Device is not null || NodeTools.DeviceOnly.Contains(operation.ToolName))
         {
-            var refused = $"{operation.ToolName} was not run: this conversation is in Plan mode, which uses no device, because a device has no " +
-                $"read-only sandbox. Continue planning on Harness, or {AskForBuild(subject)}.";
+            if (ReadsOnDevice.Contains(operation.ToolName)) return ToolPolicyDecision.Allowed;
+            // A copy's Harness side is its only path here, so one onto a device or between two devices has none it writes.
+            if (operation.ToolName == NodeTools.CopyName && operation.Paths.Count > 0
+                && operation.Paths.All(path => path.Access != PathAccess.Read && IsPlanPath(path.Path, subject.WorkspaceRoot)))
+                return ToolPolicyDecision.Allowed;
+            var why = operation.ToolName switch
+            {
+                ExecTool.Name or ExecInteractiveTool.Name => ", and a shell command on a device cannot be held to reading only",
+                NodeTools.CopyName => $", which changes nothing on a device, and in the worktree only what is under {CodingOverlay.PlanDirectory}/",
+                _ => ", which changes nothing on a device"
+            };
+            var refused = $"{operation.ToolName} was not run: this conversation is in Plan mode{why}. On a device, {OnDevice}. " +
+                $"Continue planning with those, or {AskForBuild(subject)}.";
             return new(new(PolicyName, refused, ModelInputJson.Serialize(new { status = "refused", error = refused, policy = PolicyName, mode = "plan" })));
         }
         if (operation.RemoteEffect)

@@ -164,8 +164,13 @@ internal sealed class CodingRunSession(CodingService service, CodingWorktree wor
         var fork = claim.IsSubagent || claim.ConversationId != Worktree.ConversationId
             ? null
             : await CodingOverlay.PendingForkNoteAsync(service.Store.ConnectionString, claim.OwnerUserId, Worktree.ConversationId, cancellationToken);
+        var devices = false;
+        if (Mode == CodingMode.Plan)
+            await using (var ownerDb = await OwnerDb.ScopeAsync(service.Store.ConnectionString, claim.OwnerUserId, cancellationToken))
+                devices = await NodeSelectionStore.HasNodeToolsAsync(ownerDb.Connection, ownerDb.Transaction, claim.OwnerUserId, claim.DefaultNodeId,
+                    claim.NodeScope, cancellationToken);
         var content = CodingOverlay.FrameContent(Mode, lastNoticedMode, Worktree.ConversationId, rewinds, fork, claim.IsSubagent, checkpoints,
-            shared: claim.IsSubagent && claim.ConversationId != Worktree.ConversationId);
+            shared: claim.IsSubagent && claim.ConversationId != Worktree.ConversationId, devices: devices);
         return content is null ? null
             : (content, rewinds.Select(rewind => rewind.Id).ToArray(), fork is not null, checkpoints.Select(point => point.Id).ToArray());
     }
