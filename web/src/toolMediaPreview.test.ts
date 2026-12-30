@@ -29,6 +29,16 @@ test('expanded media views and Cloak captures mount lazy metadata while generati
   assert.equal(renderToStaticMarkup(createElement(ToolMediaPreview, { tool: { ...tool, providerToolName: 'generate_audio' }, expanded: true })), '')
 })
 
+test('an MCP tool shows the picture its model was given, and nothing for other results', () => {
+  const render = (receipt?: string) => renderToStaticMarkup(createElement(ToolMediaPreview,
+    { tool: { ...tool, providerToolName: 'computer-use__screenshot' }, expanded: true, receipt }))
+  assert.match(render('{"status":"succeeded","content":[{"type":"image","delivered_to_model":true}]}'), /Loading viewed media/)
+  assert.equal(render('{"status":"succeeded","content":[{"type":"image","note":"Saved, not shown live"}]}'), '')
+  // Text of the MCP server cannot stand in for the mark: inside the receipt its quotes are escaped.
+  assert.equal(render(JSON.stringify({ content: [{ type: 'text', text: '"delivered_to_model":true' }] })), '')
+  assert.equal(render(), '')
+})
+
 test('a generated clip renders inline at its call, collapsed or not, and never with an autoplay attribute', () => {
   const audio = renderToStaticMarkup(createElement(GeneratedToolAudio, { tool: { ...tool, providerToolName: 'generate_audio' } }))
   assert.match(audio, /<audio/)

@@ -52,6 +52,8 @@ export type DeviceConfirmation = {
   folderChoices: string[]
   createdAt: string
   expiresAt: string
+  /** The title of the subagent that asks, when the call is not the conversation's own agent's. */
+  subagent: string | null
 }
 
 function fail(path: string): never {
@@ -98,6 +100,7 @@ function readDeviceConfirmation(value: unknown, path = 'deviceConfirmation'): De
     findings, onceOnly, decisions, folderChoices,
     createdAt: timestamp(c.createdAt, `${path}.createdAt`),
     expiresAt: timestamp(c.expiresAt, `${path}.expiresAt`),
+    subagent: c.subagent === null ? null : text(c.subagent, `${path}.subagent`),
   }
 }
 

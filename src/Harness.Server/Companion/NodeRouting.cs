@@ -10,6 +10,20 @@ internal static class NodeScopes
 
     /// <summary>Bindings and cron jobs: every node-capable tool runs on the one selected node.</summary>
     internal const string Fixed = "fixed";
+
+    /// <summary>
+    /// A coding conversation: a command or file tool that names no node runs on Harness, in the worktree, and the selected
+    /// device is the one the device-only tools use. The model may name any active device.
+    /// </summary>
+    internal const string Project = "project";
+
+    /// <summary>A coding conversation of a channel binding restricted to its node: Harness and that device, no other.</summary>
+    internal const string ProjectFixed = "project_fixed";
+
+    internal static bool InProject(string scope) => scope is Project or ProjectFixed;
+
+    /// <summary>Whether the selected device is the only one the run may use, or learn of.</summary>
+    internal static bool OneDevice(string scope) => scope is Fixed or ProjectFixed;
 }
 
 /// <summary>Model-facing node failure codes that are not on the device wire.</summary>
@@ -98,11 +112,13 @@ internal static class NodeResolver
     /// <param name="defaultNodeId">The run's snapshot; null is Harness.</param>
     /// <param name="scope">The run's <see cref="NodeScopes"/> value.</param>
     /// <param name="reachable">Whether a call to this device could run now; it decides only what a refusal offers.</param>
-    internal static NodeResolution Resolve(string? requested, Guid? defaultNodeId, string scope, NodeBook book, Func<NodeBookEntry, bool> reachable)
+    /// <param name="deviceTool">The tool works only on a device, so in a project too it goes to the selected one.</param>
+    internal static NodeResolution Resolve(string? requested, Guid? defaultNodeId, string scope, NodeBook book, Func<NodeBookEntry, bool> reachable,
+        bool deviceTool = false)
     {
         var available = AvailableNodes(defaultNodeId, scope, book, reachable);
         if (requested is null)
-            return defaultNodeId is { } selected ? ForDevice(selected, book, available)
+            return defaultNodeId is { } selected && (deviceTool || !NodeScopes.InProject(scope)) ? ForDevice(selected, book, available)
                 : new(NodeTarget.Harness, null);
         var harness = string.Equals(requested, NodeTarget.HarnessName, StringComparison.OrdinalIgnoreCase);
         if (scope == NodeScopes.Fixed)
@@ -117,6 +133,10 @@ internal static class NodeResolver
         }
         if (harness) return new(NodeTarget.Harness, null);
         var named = book.FindByName(requested);
+        // As above, the refusal does not say whether such a device exists.
+        if (scope == NodeScopes.ProjectFixed && (named is null || named.Id != defaultNodeId))
+            return new(null, NodeReceipts.NotPermitted(requested, available,
+                "This conversation's channel binding allows only the nodes listed. Tell the user if another device is needed."));
         return named is null
             ? new(null, NodeReceipts.Unknown(requested, available, [.. book.Active.Select(device => device.Label).Except(available)]))
             : ForDevice(named.Id, book, available);
@@ -134,10 +154,11 @@ internal static class NodeResolver
     // answers now: the list in the prompt is from the run's start.
     internal static IReadOnlyList<string> AvailableNodes(Guid? defaultNodeId, string scope, NodeBook book, Func<NodeBookEntry, bool> reachable)
     {
-        if (scope != NodeScopes.Fixed)
+        if (!NodeScopes.OneDevice(scope))
             return [NodeTarget.HarnessName, .. book.Active.Where(reachable).Select(device => device.Label)];
         if (defaultNodeId is null) return [NodeTarget.HarnessName];
-        return book.Find(defaultNodeId.Value) is { Removed: false } entry && reachable(entry) ? [entry.Label] : [];
+        string[] selected = book.Find(defaultNodeId.Value) is { Removed: false } entry && reachable(entry) ? [entry.Label] : [];
+        return scope == NodeScopes.ProjectFixed ? [NodeTarget.HarnessName, .. selected] : selected;
     }
 }
 
@@ -226,6 +247,11 @@ internal static class NodeReceipts
         Unavailable, NodeErrors.AccountDisabled, node, NotExecuted, false, null, available,
         $"The account that owns node {node} is disabled; nothing was run. Tell the user.");
 
+    /// <summary>Another agent of the same conversation went on using the desktop for the whole wait (<see cref="DesktopTurns"/>).</summary>
+    internal static NodeReceipt DesktopTaken(string node, TimeSpan waited, IReadOnlyList<string> available) => new(
+        Unavailable, CompanionProtocol.Errors.DesktopBusy, node, NotExecuted, true, null, available,
+        $"Another agent of this conversation is using the desktop of {node}. Harness waited {waited.TotalSeconds:0} seconds for it and ran nothing. Do other work, and try again later.");
+
     internal static NodeReceipt CapabilityMissing(string node, string capability, IReadOnlyList<string> available) => new(
         Unavailable, CompanionProtocol.Errors.CapabilityMissing, node, NotExecuted, false, null, available,
         $"Node {node} does not offer {capability}; nothing was run. It may lack the permission or a desktop session; the owner must fix that on that computer. Tell the user.");
@@ -310,14 +336,14 @@ internal sealed class CompanionNodeBookSource(CompanionDeviceStore devices) : IN
 internal static class NodeSelectionStore
 {
     /// <summary>
-    /// The catalog rule (specification 17.1): a fixed conversation has node tools when its fixed node
+    /// The catalog rule (specification 17.1): a conversation held to one node has node tools when that node
     /// is a device; any other conversation has them when an active device exists. Pending setups do
     /// not count, so an abandoned one changes nothing.
     /// </summary>
     internal static async Task<bool> HasNodeToolsAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid ownerUserId,
         Guid? defaultNodeId, string scope, CancellationToken cancellationToken)
     {
-        if (scope == NodeScopes.Fixed) return defaultNodeId is not null;
+        if (NodeScopes.OneDevice(scope)) return defaultNodeId is not null;
         await using var command = new NpgsqlCommand(
             "SELECT EXISTS (SELECT 1 FROM companion_devices WHERE owner_user_id=@owner AND state='active');", connection, transaction);
         command.Parameters.AddWithValue("owner", ownerUserId);

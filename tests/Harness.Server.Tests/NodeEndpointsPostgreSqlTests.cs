@@ -154,14 +154,9 @@ public sealed class NodeEndpointsPostgreSqlTests
         Assert.Contains(left.GetProperty("options").EnumerateArray(), option => option.GetProperty("id").ValueKind != JsonValueKind.Null && option.GetProperty("id").GetGuid() == device);
         using (var same = await rig.PutSelectionAsync(new { nodeId = device })) Assert.Equal(HttpStatusCode.OK, same.StatusCode);
 
-        // Locked while work is queued.
+        // Also while work is queued or running (before, 409 conversation_busy): a run keeps the node it was claimed with, so the
+        // choice counts from the next one.
         await rig.SqlAsync("INSERT INTO runs (id, owner_user_id, conversation_id, status) VALUES (gen_random_uuid(), @owner, @conversation, 'queued')");
-        using (var busy = await rig.PutSelectionAsync(new { nodeId = (Guid?)null }))
-        {
-            Assert.Equal(HttpStatusCode.Conflict, busy.StatusCode);
-            Assert.Equal("conversation_busy", (await busy.Content.ReadFromJsonAsync<JsonElement>(Rig.Token)).GetProperty("code").GetString());
-        }
-        await rig.SqlAsync("UPDATE runs SET status='failed', completed_at=clock_timestamp(), error='x' WHERE conversation_id=@conversation");
         using (var cleared = await rig.PutSelectionAsync(new { nodeId = (Guid?)null }))
         {
             Assert.Equal(HttpStatusCode.OK, cleared.StatusCode);
@@ -170,7 +165,28 @@ public sealed class NodeEndpointsPostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task ABoundCronOrCodingConversationIsNotEditableHere()
+    public async Task ACodingConversationChoosesTheDeviceBesideItsProject()
+    {
+        await using var rig = await RigAsync();
+        var device = await rig.DeviceAsync("dev-01");
+        await rig.SqlAsync("""
+            INSERT INTO projects (id, owner_user_id, name, default_branch, state, main_commit) VALUES (@project, @owner, 'Project', 'main', 'ready', repeat('a', 40));
+            INSERT INTO project_branches (conversation_id, project_id, owner_user_id, agent_id, branch_name, base_commit, worktree_state)
+                VALUES (@conversation, @project, @owner, @agent, 'harness/work-12345678', repeat('a', 40), 'pending');
+            INSERT INTO coding_conversations (conversation_id, owner_user_id, project_id) VALUES (@conversation, @owner, @project);
+            """, ("project", Guid.NewGuid()));
+        var none = await rig.SelectionAsync();
+        Assert.Equal(("coding", true, NodeScopes.Project), (none.GetProperty("source").GetString(), none.GetProperty("editable").GetBoolean(), none.GetProperty("scope").GetString()));
+        Assert.Equal(JsonValueKind.Null, none.GetProperty("reason").ValueKind);
+        using var chosen = await rig.PutSelectionAsync(new { nodeId = device });
+        Assert.Equal(HttpStatusCode.OK, chosen.StatusCode);
+        Assert.Equal(device, (await rig.SelectionAsync()).GetProperty("nodeId").GetGuid());
+        var usage = await rig.Client.GetFromJsonAsync<JsonElement>($"/api/devices/{device}/usage", Rig.Token);
+        Assert.Equal(1, usage.GetProperty("conversations").GetProperty("count").GetInt32());
+    }
+
+    [PostgreSqlFact]
+    public async Task ABoundOrCronConversationIsNotEditableHere()
     {
         await using var rig = await RigAsync();
         var device = await rig.DeviceAsync("dev-01");

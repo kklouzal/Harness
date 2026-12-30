@@ -3893,6 +3893,9 @@ internal sealed class DatabaseInitializer(
         // Schema 63: the goal of a conversation (ConversationGoals.SchemaSql), after the runs and execution scopes it watches.
         await using (var goals = new NpgsqlCommand(ConversationGoals.SchemaSql, connection, transaction))
             await goals.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 64: devices of subagents and projects (CompanionSchema.TeamAndProjectDevicesSql), after schema 63's steps.
+        await using (var teamAndProjectDevices = new NpgsqlCommand(CompanionSchema.TeamAndProjectDevicesSql, connection, transaction))
+            await teamAndProjectDevices.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);

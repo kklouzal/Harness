@@ -377,11 +377,12 @@ internal sealed class ChannelMcpElicitationPresenter(IConfiguration configuratio
         return PresentAsync(request.Id, request.Context.OwnerUserId, request.Context.RunId, request.Context.ConversationId, projection, projection, token);
     }
 
-    // A multi-user channel gets the notice: the people there are not all the owner, who alone may confirm.
+    // A multi-user channel gets the notice: the people there are not all the owner, who alone may confirm. A subagent's is
+    // presented where the turn it works for came from.
     public Task CreatedAsync(DeviceConfirmationService.Created request, CancellationToken token)
     {
         var (question, notice) = ChannelDeviceConfirmations.Present(request);
-        return PresentAsync(request.Id, request.Context.OwnerUserId, request.Context.RunId, request.Context.ConversationId, question, notice, token);
+        return PresentAsync(request.Id, request.Context.OwnerUserId, request.AskedAt.Run, request.AskedAt.Conversation, question, notice, token);
     }
 
     private async Task PresentAsync(Guid id, Guid owner, Guid run, Guid conversation, ChannelOutboxStore.ChannelPresentationProjection projection,

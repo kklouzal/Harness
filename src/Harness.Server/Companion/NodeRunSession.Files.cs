@@ -143,7 +143,7 @@ internal sealed partial class NodeRunSession
     private async Task<WriteFolders> WriteFoldersAsync(NodeTarget target, string devicePath, CancellationToken cancellationToken)
     {
         var device = target.DeviceId!.Value;
-        var all = await DeviceApprovedFolders.ForCallAsync(Service.ConnectionString, Claim.OwnerUserId, Claim.ConversationId, device, cancellationToken);
+        var all = await DeviceApprovedFolders.ForCallAsync(Service.ConnectionString, Claim.OwnerUserId, TeamConversation, device, cancellationToken);
         return new(Router.GetPresence(device) is { } presence
             ? all.Where(folder => DeviceActionPolicy.IsWithin(presence.Os, devicePath, folder)).MinBy(folder => folder.Length) : null, all);
     }

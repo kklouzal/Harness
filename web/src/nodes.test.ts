@@ -14,6 +14,8 @@ import {
   nodeIdFromField,
   nodeOptionLabel,
   nodeWriteField,
+  projectDeviceHelp,
+  savedNodeNote,
   selectedNodeNote,
   type NodeSummary,
 } from './nodes.ts'
@@ -36,7 +38,7 @@ test('a node summary ties Harness to the null id, so a device can never read as 
 test('a node selection must be this conversation’s, and its node must be the selected one', () => {
   assert.equal(decodeNodeSelection(selection, conversationId).node.label, 'dev-01')
   for (const invalid of [{ ...selection, conversationId: deviceId }, { ...selection, source: 'other' }, { ...selection, editable: 'yes' },
-    { ...selection, nodeId: null }, { ...selection, options: null }])
+    { ...selection, scope: 'other' }, { ...selection, nodeId: null }, { ...selection, options: null }])
     assert.throws(() => decodeNodeSelection(invalid, conversationId), /invalid/)
 })
 
@@ -97,4 +99,30 @@ test('the help says whether a model can pick another node', () => {
   assert.match(multiUserEveryDeviceWarning, /run commands on every device/)
   assert.equal(bindingNodeSummary('Harness', true), 'Harness')
   assert.equal(bindingNodeSummary('Harness', false), 'Harness by default; any device can be used')
+})
+
+test('in a coding conversation the choice is a device beside the project, which stays on Harness', () => {
+  const project = decodeNodeSelection({ ...selection, source: 'coding', scope: 'project' }, conversationId)
+  assert.deepEqual(project.options.map((node) => nodeOptionLabel(node, true)), ['None', 'dev-01 (online)'])
+  assert.deepEqual(nodeFieldOptions(null, null, null, true), [{ value: '', label: 'None' }])
+  assert.match(projectDeviceHelp('dev-01', false), /files, commands and git stay on Harness\. The agent uses dev-01 for everything else: its screen, mouse and keyboard/)
+  assert.match(projectDeviceHelp(null, false), /can still use one when you name it/)
+  assert.match(projectDeviceHelp(null, true), /uses no device/)
+  // Nothing of the project fails with its device, so the notes do not say that all tool calls do.
+  assert.match(selectedNodeNote(summary({ online: false }), true)!, /offline.*work on the project goes on/)
+  assert.match(selectedNodeNote(summary({ removed: true, online: false }), true)!, /The project itself is not affected/)
+  assert.equal(bindingNodeSummary('Harness', true, true), 'Harness')
+  assert.equal(bindingNodeSummary('Harness', false, true), 'Harness, with any device')
+  assert.equal(bindingNodeSummary('dev-01 (online)', true, true, 'dev-01 (online)'), 'Harness, with dev-01 (online)')
+  assert.equal(bindingNodeSummary('dev-01 (online)', false, true, 'dev-01 (online)'), 'Harness, with dev-01 (online) or any device')
+  assert.match(nodeRestrictionHelp(true, true), /any of your devices/)
+})
+
+test('a saved choice says what it means, and when it counts while a turn runs', () => {
+  const chat = decodeNodeSelection(selection, conversationId)
+  const project = decodeNodeSelection({ ...selection, source: 'coding', scope: 'project' }, conversationId)
+  assert.equal(savedNodeNote(chat, false), null)
+  assert.match(savedNodeNote(chat, true)!, /^The turn in progress keeps what it started with; the change counts from the next one\.$/)
+  assert.match(savedNodeNote(project, false)!, /The agent uses dev-01 for everything else.*testing there\.$/)
+  assert.match(savedNodeNote(project, true)!, /testing there\. The turn in progress keeps/)
 })

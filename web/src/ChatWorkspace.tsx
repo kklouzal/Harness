@@ -928,14 +928,17 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const { questionByTerminalMessageId, deferredQuestionIds } = useMemo(
     () => questionCards(toolExecutions, terminalMessageIds), [terminalMessageIds, toolExecutions])
   const editedTurn = editingTurn?.conversationId === selectedConversationId ? editingTurn : null
-  // Provider, model, thinking, node and MCP choices apply to the next run, so they wait while messages are about to
+  // Provider, model, thinking and MCP choices apply to the next run, so they wait while messages are about to
   // be sent; a held queue (queueBlocksIdleActions) follows the person's next turn, which then uses the new choice.
   const selectionBusy = Boolean(activeRun) || queueBlocksIdleActions
   const switchingToBuild = codingSession.modeSwitch.status === 'pending' && codingSession.modeSwitch.target === 'build'
   const conversationSelectionLocked = switchingProvider || selectionBusy || switchingToBuild || sendingTurnEdit
     || clearingContext || manualCompacting || Boolean(pendingCompaction) || Boolean(commandNotice?.pending)
+  // A turn keeps the node it started with, so the node can be changed while one runs.
+  const conversationNodeLocked = switchingProvider || switchingToBuild || sendingTurnEdit
   const conversationNode = useConversationNode({
-    conversationId: shownSubagent?.conversationId ?? selectedConversation?.id ?? null, active, locked: conversationSelectionLocked,
+    conversationId: shownSubagent?.conversationId ?? selectedConversation?.id ?? null, active, working: activeRun !== null,
+    locked: conversationNodeLocked,
   })
   const mediaLimits = useMemo(() => composerMediaLimits(conversationModelCatalog?.providerId === selectedConversation?.providerId ? conversationModelCatalog : null),
     [conversationModelCatalog, selectedConversation?.providerId])
@@ -4060,7 +4063,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                 {selectedReasoningEfforts?.map((effort) => <option key={effort} value={effort}>{effort}</option>)}
               </select>
             </label>
-            <ConversationNodeField locked={conversationSelectionLocked} state={conversationNode} />
+            <ConversationNodeField locked={conversationNodeLocked} state={conversationNode} />
             {conversationSettingsOpen && selectionFeedback}
             </div>
             <McpConversationControl active={active} conversationId={shownSubagent?.conversationId ?? selectedConversation.id}

@@ -68,6 +68,13 @@ internal sealed class NodeToolOptions
     internal TimeSpan BackgroundReconnectGrace { get; init; } = TimeSpan.FromSeconds(60);
     internal TimeSpan PollInterval { get; init; } = TimeSpan.FromMilliseconds(500);
     internal TimeSpan DesktopKeepalive { get; init; } = TimeSpan.FromSeconds(CompanionProtocol.DesktopKeepaliveSeconds);
+    /// <summary>
+    /// How long an agent must not have used a desktop before another agent of its conversation takes it over. Longer than
+    /// most models take between looking and acting; one that took longer is told to look again.
+    /// </summary>
+    internal TimeSpan DesktopTurnIdle { get; init; } = TimeSpan.FromSeconds(30);
+    /// <summary>How long a call waits for that. A waiting call costs no model call, a refused one does.</summary>
+    internal TimeSpan DesktopTurnWait { get; init; } = TimeSpan.FromSeconds(120);
 }
 
 /// <summary>
@@ -88,6 +95,7 @@ internal sealed class NodeToolService(
 {
     internal ICompanionDeviceRouter Router { get; } = router;
     internal DeviceCallRunner Calls { get; } = new(router, journal, time);
+    internal DesktopTurns Desktops { get; } = new(time);
     internal INodeBookSource Books { get; } = books;
     internal TimeProvider Time { get; } = time;
     internal NodeToolOptions Options { get; } = options ?? new();
@@ -123,6 +131,8 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
     private NodeToolService Service => service;
     private RunWorker.RunClaim Claim => claim;
     private ICompanionDeviceRouter Router => service.Router;
+    // The conversation of the main agent this run works for, itself or as its subagent.
+    private Guid TeamConversation => claim.TeamConversationId ?? claim.ConversationId;
 
     /// <summary>
     /// Resolves a call's target. A conversation on Harness with no node argument reads nothing here,
@@ -134,7 +144,7 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
         if (session is not null && interactiveSessionId is { } terminal && session._terminals.TryGetValue(terminal, out var open))
             return new(open.Target, null, arguments);
         var deviceOnly = NodeTools.DeviceOnly.Contains(toolName);
-        if (!deviceOnly && arguments.Node is null && claim.DefaultNodeId is null)
+        if (!deviceOnly && arguments.Node is null && claim.CommandNodeId is null)
             return HarnessRoute(arguments);
         if (session is null)
         {
@@ -154,7 +164,7 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
                 return NodeRoute.Refused(NodeReceipts.Refusal(NodeTarget.HarnessName, CompanionProtocol.Errors.InvalidParams, parseError!,
                     session.Available(book)), arguments);
         }
-        var resolved = session.Resolve(requested, book);
+        var resolved = session.Resolve(requested, book, deviceOnly);
         if (resolved.Failure is { } failure) return NodeRoute.Refused(failure, arguments);
         if (resolved.Target is { IsDevice: false })
             return deviceOnly
@@ -167,7 +177,7 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
     private static NodeRoute HarnessRoute(NodeArguments arguments) =>
         arguments.Shell is not null || arguments.Cwd is not null
             ? NodeRoute.Refused(NodeReceipts.Refusal(NodeTarget.HarnessName, CompanionProtocol.Errors.InvalidParams,
-                "shell and cwd apply only on a device; nothing was run. On Harness, commands run in Bash at the workspace root.", [NodeTarget.HarnessName]), arguments)
+                "shell and cwd apply only on a device; nothing was run. On Harness, commands run in Bash at the workspace root. To run it on a device, name the device with node.", [NodeTarget.HarnessName]), arguments)
             : new(NodeTarget.Harness, null, arguments);
 
     private static bool TryReadDeviceNode(string argumentsJson, out string? node, out string? error)
@@ -211,17 +221,17 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
         if (copy.ExpectedSha256 is { } digest && (digest.Length != 64 || !digest.All(char.IsAsciiHexDigitLower)))
             return Refuse("node_copy expected_sha256 must be 64 lowercase hex characters. Nothing was copied.");
         // A fixed conversation moves files only between its node and Harness, whose storage holds the conversation.
-        NodeResolution ResolveSide(string? name, bool defaultSource)
+        NodeResolution ResolveSide(string? name)
         {
-            if (name is null)
-                return defaultSource ? Resolve(null, book) : new(NodeTarget.Harness, null);
-            if (claim.NodeScope == NodeScopes.Fixed && string.Equals(name, NodeTarget.HarnessName, StringComparison.OrdinalIgnoreCase))
+            if (name is null || claim.NodeScope == NodeScopes.Fixed && string.Equals(name, NodeTarget.HarnessName, StringComparison.OrdinalIgnoreCase))
                 return new(NodeTarget.Harness, null);
             return Resolve(name, book);
         }
-        var from = ResolveSide(copy.FromNode, true);
+        var to = ResolveSide(copy.ToNode);
+        // An unnamed source is the conversation's default; in a project, whose worktree is on Harness, the other side of the copy.
+        var from = copy.FromNode is not null ? ResolveSide(copy.FromNode)
+            : Resolve(null, book, deviceTool: to.Target is { IsDevice: false });
         if (from.Failure is { } fromFailure) return NodeRoute.Refused(fromFailure, NodeArguments.None);
-        var to = ResolveSide(copy.ToNode, false);
         if (to.Failure is { } toFailure) return NodeRoute.Refused(toFailure, NodeArguments.None);
         if (from.Target!.DeviceId == to.Target!.DeviceId)
             return Refuse("node_copy moves a file between two different nodes; on one node, use exec or the file tools. Nothing was copied.");
@@ -277,8 +287,9 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
             FileTools.SearchName => FileSearchAsync(target, request, book, cancellationToken),
             FileTools.EditName => FileEditAsync(target, request, book, cancellationToken),
             FileTools.CreateName => FileCreateAsync(target, request, book, cancellationToken),
-            NodeTools.DesktopViewName => DesktopViewAsync(target, request, book, cancellationToken),
-            NodeTools.DesktopActName => DesktopActAsync(target, request, book, cancellationToken),
+            NodeTools.DesktopViewName => AtDesktopAsync(target, book, () => DesktopViewAsync(target, request, book, cancellationToken), cancellationToken),
+            NodeTools.DesktopActName => MustLookAgain(target, book) is { } stale ? Task.FromResult(stale)
+                : AtDesktopAsync(target, book, () => DesktopActAsync(target, request, book, cancellationToken), cancellationToken),
             NodeTools.DesktopRecordName => DesktopRecordAsync(target, request, book, cancellationToken),
             _ => throw new InvalidOperationException($"{request.ToolName} has no device implementation.")
         };
@@ -312,8 +323,8 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
         return null;
     }
 
-    private NodeResolution Resolve(string? requested, NodeBook book) =>
-        NodeResolver.Resolve(requested, claim.DefaultNodeId, claim.NodeScope, book, Reachable);
+    private NodeResolution Resolve(string? requested, NodeBook book, bool deviceTool = false) =>
+        NodeResolver.Resolve(requested, claim.DefaultNodeId, claim.NodeScope, book, Reachable, deviceTool);
 
     private IReadOnlyList<string> Available(NodeBook book) => NodeResolver.AvailableNodes(claim.DefaultNodeId, claim.NodeScope, book, Reachable);
 
@@ -427,7 +438,7 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
         var lines = new List<NodeFrames.NodeLine>();
         if (claim.NodeScope != NodeScopes.Fixed)
             lines.Add(new(NodeTarget.HarnessName, true, false, false, null, [], false, null));
-        NodeBookEntry[] devices = claim.NodeScope == NodeScopes.Fixed ? (defaultEntry is { Removed: false } ? [defaultEntry] : []) : [.. book.Active];
+        NodeBookEntry[] devices = NodeScopes.OneDevice(claim.NodeScope) ? (defaultEntry is { Removed: false } ? [defaultEntry] : []) : [.. book.Active];
         IReadOnlyDictionary<Guid, IReadOnlyList<string>> folders;
         await using (var scope = await OwnerDb.ScopeAsync(Service.ConnectionString, claim.OwnerUserId, cancellationToken))
             folders = await DeviceApprovedFolders.ForDevicesAsync(scope.Connection, claim.OwnerUserId, [.. devices.Select(device => device.Id)], cancellationToken);
@@ -468,16 +479,8 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
             }
             catch (OperationCanceledException) { break; }
         }
-        foreach (var (device, desktop) in _desktops)
-        {
-            await desktop.StopKeepaliveAsync();
-            try
-            {
-                await Router.CallAsync(device, new CompanionCall(CompanionProtocol.Methods.DesktopRelease,
-                    new CompanionSessionParams(desktop.SessionId), RunId: claim.Id, Origin: _origin), deadline.Token);
-            }
-            catch (OperationCanceledException) { break; }
-        }
+        foreach (var device in _desktops.Keys.ToArray()) await ReleaseDesktopAsync(device, deadline.Token);
+        Service.Desktops.Leave(this);
     }
 
     private static JsonObject WithNode(object payload, string node)

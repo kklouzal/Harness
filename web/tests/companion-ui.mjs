@@ -976,7 +976,7 @@ try {
       assert.deepEqual(s.errors, [])
     })
 
-    await check(`${label}: conversation Node dropdown saves, shows offline and removed, and locks during a run`, async () => {
+    await check(`${label}: conversation Node dropdown saves, shows offline and removed, and can be changed during a run`, async () => {
       const s = state()
       const { page, context } = await open(browser, origin, width, height, s)
       await page.goto(origin)
@@ -1014,8 +1014,33 @@ try {
       await third.page.goto(origin)
       await openConversationSettings(third.page)
       await third.page.locator('#conversation-node').waitFor()
-      await third.page.waitForFunction(() => document.querySelector('#conversation-node')?.disabled === true)
+      // The turn keeps the node it started with, so a choice made now waits for the next one, and says so.
+      await third.page.waitForFunction(() => document.querySelector('#conversation-model')?.disabled === true)
+      assert.equal(await third.page.locator('#conversation-node').isDisabled(), false)
+      await third.page.locator('#conversation-node').selectOption(deviceId)
+      await third.page.getByText(/The turn in progress keeps what it started with/).waitFor()
+      assert.deepEqual(running.writes.find((write) => write.pathname.endsWith('/node-selection'))?.body, { nodeId: deviceId })
       await third.context.close()
+    })
+
+    await check(`${label}: a coding conversation chooses the device used beside its project`, async () => {
+      const s = state()
+      s.selection = { ...s.selection, source: 'coding', scope: 'project' }
+      const { page, context } = await open(browser, origin, width, height, s)
+      await page.goto(origin)
+      const node = page.locator('#conversation-node')
+      await openConversationSettings(page)
+      await node.waitFor()
+      assert.equal(await page.locator('label[for="conversation-node"] > span').textContent(), 'Device')
+      assert.deepEqual(await node.locator('option').allTextContents(), ['None', 'dev-01 (online)', 'laptop (offline)'])
+      await node.selectOption(deviceId)
+      await page.getByText(/files, commands and git stay on Harness\. The agent uses dev-01 for everything else/).waitFor()
+      assert.equal(await noPageOverflow(page), true)
+      await shot(page, `${label}-coding-device`)
+      await node.selectOption(offlineId)
+      await page.getByText(/laptop is offline.*work on the project goes on/).waitFor()
+      await context.close()
+      assert.deepEqual(s.errors, [])
     })
 
     const forcePoll = (page) => page.evaluate(() => {
