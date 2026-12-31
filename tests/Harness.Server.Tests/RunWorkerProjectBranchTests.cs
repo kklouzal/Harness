@@ -113,6 +113,19 @@ public sealed partial class RunWorkerPostgreSqlTests
             return Encoding.UTF8.GetString(result.Stdout).Trim();
         }
 
+        /// <summary>As a server leaves a branch that stopped while it made the worktree.</summary>
+        internal async Task<CodingBranch> InterruptAsync(CodingBranch branch)
+        {
+            var start = (await CheckpointsAsync(branch.ConversationId))[0];
+            await rig.Service.Engine.RemoveWorktreeAsync(branch.ProjectRoot, branch.ConversationId, Token);
+            await ProjectGitAsync(branch, "update-ref", "-d", start.RefName!);
+            await ExecuteAsync("""
+                UPDATE project_branches SET worktree_state='pending' WHERE conversation_id=@id;
+                UPDATE coding_checkpoints SET ref_name=NULL WHERE id=@start;
+                """, ("id", branch.ConversationId), ("start", start.Id));
+            return (await rig.Store.GetBranchAsync(fixture.UserId, branch.ConversationId, Token))!;
+        }
+
         internal Task<IReadOnlyList<CodingCheckpoint>> CheckpointsAsync(Guid conversation) =>
             rig.Store.ListCheckpointsAsync(fixture.UserId, conversation, 100, null, Token);
 
@@ -383,6 +396,178 @@ public sealed partial class RunWorkerPostgreSqlTests
             await using var connection = await rig.OpenAsync();
             Assert.Null(await CodingStore.PendingRewindAsync(connection, null!, kept.ConversationId, Token));
             Assert.NotNull(await CodingStore.PendingRewindAsync(connection, null!, original, Token));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(rig.Fixture.ConnectionString, rig.Fixture.UserId); }
+    }
+
+    [PostgreSqlFact]
+    public async Task ALargeFileComesAlongWhateverRecordedThePoint()
+    {
+        using var rig = await ProjectBranchRig.CreateAsync();
+        var (original, owner, service) = (rig.Fixture.ConversationId, rig.Fixture.UserId, rig.Rig.Service);
+        try
+        {
+            await rig.TurnAsync(original, null, ProjectBranchRig.Create(("parser.txt", "first\n")));
+            // A turn that changes nothing else records no checkpoint, so none names the file.
+            var large = rig.PathOf(original, "model.bin");
+            await File.WriteAllBytesAsync(large, new byte[GitEngine.LargeFileBytes + 1], Token);
+            await rig.TurnAsync(original, "What is it?");
+            await rig.TurnAsync(original, "Go on", ProjectBranchRig.Create(("lexer.txt", "tokens\n")));
+            var turns = await rig.TurnsAsync(original);
+            var quiet = await rig.BranchAsync(original, turns[1].Reply);
+            Assert.Equal((true, null), (File.Exists(rig.PathOf(quiet.ConversationId, "model.bin")), await rig.ReadAsync(quiet.ConversationId, "lexer.txt")));
+
+            // A branch of a branch does not wait for a message either: the first one's files are made first.
+            var first = await rig.TryAsync(original, turns[2].Reply);
+            var second = await rig.BranchAsync(first.ConversationId!.Value, (await rig.TurnsAsync(first.ConversationId.Value))[2].Reply);
+            Assert.Equal((true, "tokens\n"), (File.Exists(rig.PathOf(second.ConversationId, "model.bin")), await rig.ReadAsync(second.ConversationId, "lexer.txt")));
+
+            // Changed in the original after the branch was made, but before its files were: neither half nor new, and said.
+            var late = await rig.InterruptAsync(await rig.BranchAsync(original, turns[2].Reply));
+            await File.WriteAllBytesAsync(large, new byte[GitEngine.LargeFileBytes + 2], Token);
+            late = await service.EnsureWorktreeAsync(late, Token);
+            Assert.False(File.Exists(rig.PathOf(late.ConversationId, "model.bin")));
+            Assert.Contains("Not all files are as they were at this point", LastInput(await rig.TurnAsync(late.ConversationId, "And now")));
+
+            // A rewind that waits leaves such files where they are.
+            var checkpoint = (await rig.CheckpointsAsync(original)).Single(point => point.Label == "Second user");
+            await service.RewindAsync(owner, original, checkpoint.Id, "files_and_conversation", Token);
+            var held = await rig.BranchAsync(original, turns[2].Reply);
+            Assert.Equal((true, "tokens\n"), (File.Exists(rig.PathOf(held.ConversationId, "model.bin")), await rig.ReadAsync(held.ConversationId, "lexer.txt")));
+
+            // More than is ever copied: said first, and the branch works without it.
+            await using (var huge = File.Create(rig.PathOf(original, "disk.img"))) huge.SetLength(ProjectImport.MaximumBytes + 1);
+            Assert.Equal(ConversationBranchStatus.Created, (await rig.TryAsync(original, turns[2].Reply)).Status); // It came after that point.
+            await service.RedoAsync(owner, original, Token);
+            var refused = await rig.TryAsync(original, turns[2].Reply);
+            Assert.Equal((ConversationBranchStatus.FilesDiffer, "Large files that no checkpoint holds are copied up to 8 GiB together, so the branch would start without disk.img."),
+                (refused.Status, refused.Message));
+            var without = await rig.BranchAsync(original, turns[2].Reply, accept: true);
+            Assert.Equal((true, false), (File.Exists(rig.PathOf(without.ConversationId, "model.bin")), File.Exists(rig.PathOf(without.ConversationId, "disk.img"))));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(rig.Fixture.ConnectionString, rig.Fixture.UserId); }
+    }
+
+    [PostgreSqlFact]
+    public async Task ARepositoryInsideTheProjectIsSaidToStayBehind()
+    {
+        using var rig = await ProjectBranchRig.CreateAsync();
+        var original = rig.Fixture.ConversationId;
+        try
+        {
+            await rig.TurnAsync(original, null, ProjectBranchRig.Create(("parser.txt", "first\n")));
+            var inner = rig.PathOf(original, "vendor/lib");
+            Directory.CreateDirectory(inner);
+            await File.WriteAllTextAsync(Path.Combine(inner, "lib.txt"), "lib\n", Token);
+            foreach (var arguments in new string[][] { ["init", "--quiet"], ["add", "-A"], ["-c", "user.name=A", "-c", "user.email=a@example.invalid", "commit", "--quiet", "-m", "Lib"] })
+            {
+                using var git = System.Diagnostics.Process.Start(ExecSandbox.GitExecutable, ["-C", inner, .. arguments]);
+                await git.WaitForExitAsync(Token);
+                Assert.Equal(0, git.ExitCode);
+            }
+            await rig.TurnAsync(original, "Go on", ProjectBranchRig.Create(("lexer.txt", "tokens\n")));
+            await rig.TurnAsync(original, "Go on", ProjectBranchRig.Create(("last.txt", "last\n")));
+            var turns = await rig.TurnsAsync(original);
+
+            foreach (var reply in new[] { turns[1].Reply, turns[2].Reply })
+            {
+                var refused = await rig.TryAsync(original, reply);
+                Assert.Equal((ConversationBranchStatus.FilesDiffer, "Git does not keep the files of a repository inside this one, so in the branch this folder would be empty: vendor/lib."),
+                    (refused.Status, refused.Message));
+            }
+            var branch = await rig.BranchAsync(original, turns[2].Reply, accept: true);
+            Assert.Equal(("last\n", null), (await rig.ReadAsync(branch.ConversationId, "last.txt"), await rig.ReadAsync(branch.ConversationId, "vendor/lib/lib.txt")));
+            Assert.Null(await rig.ReadAsync((await rig.BranchAsync(original, turns[0].Reply)).ConversationId, "vendor/lib/lib.txt"));
+            Assert.Equal("lib\n", await rig.ReadAsync(original, "vendor/lib/lib.txt"));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(rig.Fixture.ConnectionString, rig.Fixture.UserId); }
+    }
+
+    [PostgreSqlFact]
+    public async Task ARestoreOfOnePathOrToATurnFromBeforeASyncIsNotTakenForTheWholeCheckpoint()
+    {
+        using var rig = await ProjectBranchRig.CreateAsync();
+        var (original, owner, service) = (rig.Fixture.ConversationId, rig.Fixture.UserId, rig.Rig.Service);
+        try
+        {
+            await rig.TurnAsync(original, null, ProjectBranchRig.Create(("parser.txt", "first\n"), ("same.txt", "same\n")));
+            await rig.TurnAsync(original, "Go on", ProjectBranchRig.Replace("parser.txt", "first", "second"));
+            // The agent restores a file that is still the same: nothing changes, so no checkpoint follows.
+            var first = (await rig.CheckpointsAsync(original)).Single(point => point.Label == "Second user");
+            await rig.TurnAsync(original, "Put same.txt back",
+                [FunctionCall(0, "restore-same", GitTools.CheckpointName, new { action = "restore", checkpoint_id = first.Id, paths = new[] { "same.txt" } })]);
+            await rig.TurnAsync(original, "Go on", ProjectBranchRig.Create(("lexer.txt", "tokens\n")));
+            var turns = await rig.TurnsAsync(original);
+            Assert.Equal("second\n", await rig.ReadAsync((await rig.BranchAsync(original, turns[2].Reply)).ConversationId, "parser.txt"));
+            await using (var connection = await rig.OpenAsync())
+            await using (var transaction = await connection.BeginTransactionAsync(Token))
+                Assert.NotEqual(first.Id, await CodingStore.EditRestorePointAsync(connection, transaction, original, turns[3].Run, Token));
+
+            // The default branch moves on, the person takes it over, and goes back to a turn from before that: its files are then
+            // those of the turn with what came from the default branch.
+            var side = await rig.BranchAsync(original, turns[0].Reply);
+            await rig.TurnAsync(side.ConversationId, "Elsewhere", ProjectBranchRig.Create(("other.txt", "from main\n")));
+            await rig.ProjectGitAsync(side, "update-ref", "refs/heads/main", await rig.GitAsync(side, "rev-parse", "HEAD"));
+            var lexed = (await rig.CheckpointsAsync(original)).First(point => point.Kind == CodingCheckpointKind.Turn);
+            Assert.Equal("synced", (await service.SyncWithBaseAsync(owner, original, Token)).Status);
+            await rig.TurnAsync(original, "Go on", ProjectBranchRig.Create(("last.txt", "last\n")));
+            await service.RewindAsync(owner, original, lexed.Id, "files", Token);
+            Assert.Equal(("from main\n", null), (await rig.ReadAsync(original, "other.txt"), await rig.ReadAsync(original, "last.txt")));
+            await rig.TurnAsync(original, "And on", ProjectBranchRig.Create(("more.txt", "more\n")));
+            var synced = await rig.BranchAsync(original, (await rig.TurnsAsync(original))[4].Reply);
+            Assert.Equal(("tokens\n", "from main\n", null, null), (await rig.ReadAsync(synced.ConversationId, "lexer.txt"),
+                await rig.ReadAsync(synced.ConversationId, "other.txt"), await rig.ReadAsync(synced.ConversationId, "last.txt"),
+                await rig.ReadAsync(synced.ConversationId, "more.txt")));
+            Assert.Equal("", await rig.GitAsync(synced, "status", "--porcelain"));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(rig.Fixture.ConnectionString, rig.Fixture.UserId); }
+    }
+
+    [PostgreSqlFact]
+    public async Task APointKeepsItsModeItsHistoryAndWhatWasNotRecordedHoweverMuchCameLater()
+    {
+        using var rig = await ProjectBranchRig.CreateAsync();
+        var (original, owner, service) = (rig.Fixture.ConversationId, rig.Fixture.UserId, rig.Rig.Service);
+        try
+        {
+            await rig.TurnAsync(original, null, ProjectBranchRig.Create(("parser.txt", "first\n")));
+            await rig.TurnAsync(original, "Go on", ProjectBranchRig.Replace("parser.txt", "first", "second"), ProjectBranchRig.Create(("lexer.txt", "tokens\n")));
+            // By hand, back to what the second turn had in its middle; the next turn commits that.
+            File.Delete(rig.PathOf(original, "lexer.txt"));
+            await rig.Rig.Store.SetModeAsync(owner, original, CodingMode.Plan, null, Token);
+            await Task.Delay(1_100, Token); // The time of a commit is in whole seconds.
+            await rig.TurnAsync(original, "Plan it");
+            await rig.TurnAsync(original, "Plan more");
+            var turns = await rig.TurnsAsync(original);
+
+            var inside = (await rig.CheckpointsAsync(original)).Where(point => point.Kind == CodingCheckpointKind.Snapshot).OrderBy(point => point.Sequence).ElementAt(1);
+            var middle = await rig.MadeAsync(await rig.Branches.BranchAsync(owner, original, new BranchPlace(null, inside.Id), null, false, Token));
+            Assert.Equal(["Files at the branch point", "Worker: Second user"], (await rig.GitAsync(middle, "log", "-2", "--format=%s")).Split('\n'));
+            Assert.Equal(CodingMode.Build, middle.Mode);
+
+            // The notes that say Plan go a day after the window they belong to; the mode has not changed since.
+            await rig.ExecuteAsync("DELETE FROM coding_frames f USING runs r WHERE r.id=f.run_id AND r.conversation_id=@id", ("id", original));
+            var planned = await rig.BranchAsync(original, turns[2].Reply);
+            Assert.Equal(CodingMode.Plan, planned.Mode);
+
+            // Checkpoints that failed after this point, and again later.
+            for (var turn = 0; turn < 2; turn++)
+            {
+                await rig.Rig.Store.RecordDiagnosticAsync(owner, rig.Rig.ProjectId, original, null, "snapshot_failed", "capture_failed", "No space left.", Token);
+                await rig.ExecuteAsync("""
+                    INSERT INTO runs(id, owner_user_id, conversation_id, status) VALUES (@run, @owner, @conversation, 'queued');
+                    UPDATE runs SET status='running', started_at=clock_timestamp() WHERE id=@run;
+                    UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@run;
+                    """, ("run", Guid.NewGuid()), ("owner", owner), ("conversation", original));
+            }
+            Assert.StartsWith("Some changes before this message could not be recorded", (await rig.TryAsync(original, turns[3].Reply)).Message);
+
+            // A server that stopped just before the last step goes on by itself, too.
+            await rig.ExecuteAsync("UPDATE project_branches SET worktree_state='pending' WHERE conversation_id=@id", ("id", planned.ConversationId));
+            await service.ResumePreparationsAsync(owner, Token);
+            for (var attempt = 0; attempt < 100 && (await rig.Rig.Store.GetBranchAsync(owner, planned.ConversationId, Token))!.WorktreeState != "present"; attempt++)
+                await Task.Delay(50, Token);
+            Assert.Equal("present", (await rig.Rig.Store.GetBranchAsync(owner, planned.ConversationId, Token))!.WorktreeState);
         }
         finally { await PostgresTestSupport.DeleteUsers(rig.Fixture.ConnectionString, rig.Fixture.UserId); }
     }

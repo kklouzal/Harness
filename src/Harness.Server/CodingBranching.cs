@@ -14,7 +14,8 @@ using NpgsqlTypes;
 /// <param name="PreviousTip">The git branch before that rewind.</param>
 /// <param name="Unfinished">A sync is unfinished; the checkpoint is the last one from before it.</param>
 /// <param name="Unrecorded">A checkpoint after this one could not be recorded.</param>
-internal sealed record BranchPointFiles(DateTime Before, bool Now, Guid? NextTurn, Guid? Checkpoint, int Newest, Guid? NewestRewind,
+/// <param name="SyncedCommit">The person had gone back to the checkpoint after a sync: the commit with its files on the synced branch.</param>
+internal sealed record BranchPointFiles(DateTime Before, bool Now, Guid? NextTurn, Guid? Checkpoint, string? SyncedCommit, int Newest, Guid? NewestRewind,
     string? SafetyCommit, string? PreviousTip, string Mode, string Worktree, bool Unfinished, DateTime? MovedAt, bool Unrecorded)
 {
     internal static async Task<BranchPointFiles> ReadAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid conversation,
@@ -29,7 +30,7 @@ internal sealed record BranchPointFiles(DateTime Before, bool Now, Guid? NextTur
             ), held AS (
                 SELECT w.created_at, w.safety_commit, w.previous_tip FROM coding_rewinds w
                 WHERE @follows AND w.conversation_id = @conversation AND w.state = 'pending' AND NOT EXISTS(SELECT 1 FROM following)
-                  AND (w.target_run_id <> @run OR w.hides_target OR w.visible_through_run_sequence IS NOT NULL)
+                  AND (@run IS NULL OR w.target_run_id <> @run OR w.hides_target OR w.visible_through_run_sequence IS NOT NULL)
             ), target AS (
                 SELECT COALESCE(following.created_at, CASE WHEN @follows THEN 'infinity' ELSE @run_at END) AS created_at,
                        COALESCE(following.id, CASE WHEN @follows THEN 'ffffffff-ffff-ffff-ffff-ffffffffffff' ELSE @run END) AS id,
@@ -41,17 +42,19 @@ internal sealed record BranchPointFiles(DateTime Before, bool Now, Guid? NextTur
                 SELECT k.id, k.created_at FROM coding_checkpoints k
                 WHERE k.id = COALESCE(@checkpoint, (SELECT id FROM files)) AND k.conversation_id = @conversation
             )
-            SELECT target.before, (SELECT id FROM following), chosen.id,
+            SELECT target.before, (SELECT id FROM following), chosen.id, (SELECT synced_commit FROM files WHERE @checkpoint IS NULL),
                    COALESCE((SELECT max(sequence) FROM coding_checkpoints WHERE conversation_id = @conversation), 0),
                    (SELECT id FROM coding_rewinds WHERE conversation_id = @conversation AND state <> 'redone' ORDER BY created_at DESC LIMIT 1),
                    (SELECT safety_commit FROM held), (SELECT previous_tip FROM held),
-                   CASE WHEN target.created_at = 'infinity' THEN cc.mode ELSE COALESCE((
+                   -- What the turns were told goes with their window; it is needed only for a mode that has changed since.
+                   CASE WHEN target.created_at = 'infinity' OR cc.mode_changed_at IS NULL OR cc.mode_changed_at < target.before THEN cc.mode ELSE COALESCE((
                        SELECT f.mode FROM coding_frames f JOIN runs r ON r.id = f.run_id
                        WHERE r.conversation_id = @conversation AND r.transcript_hidden_by IS NULL AND (r.created_at, r.id) <= (target.created_at, target.id)
                        ORDER BY r.created_at DESC, r.id DESC LIMIT 1), 'build') END,
                    b.worktree_state, @checkpoint IS NULL AND target.cap < target.before, cc.moved_from_chat_at,
+                   -- One row stands for a failure and its repetitions until a checkpoint succeeds.
                    EXISTS(SELECT 1 FROM coding_diagnostics d WHERE d.conversation_id = @conversation AND d.kind = 'snapshot_failed'
-                       AND d.last_seen_at > chosen.created_at AND d.last_seen_at < target.before)
+                       AND d.last_seen_at > chosen.created_at AND d.created_at < target.before AND (d.resolved_at IS NULL OR d.resolved_at > target.before))
             FROM target JOIN coding_conversations cc ON cc.conversation_id = @conversation
             JOIN project_branches b ON b.conversation_id = @conversation LEFT JOIN chosen ON TRUE;
             """, connection, transaction);
@@ -68,10 +71,11 @@ internal sealed record BranchPointFiles(DateTime Before, bool Now, Guid? NextTur
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) throw new InvalidOperationException("The project conversation has no coding state.");
         var next = reader.IsDBNull(1) ? (Guid?)null : reader.GetGuid(1);
-        var safety = reader.IsDBNull(5) ? null : reader.GetString(5);
+        var safety = reader.IsDBNull(6) ? null : reader.GetString(6);
         return new(reader.GetDateTime(0), follows && next is null && safety is null, next, reader.IsDBNull(2) ? null : reader.GetGuid(2),
-            reader.GetInt32(3), reader.IsDBNull(4) ? null : reader.GetGuid(4), safety, reader.IsDBNull(6) ? null : reader.GetString(6),
-            reader.GetString(7), reader.GetString(8), reader.GetBoolean(9), reader.IsDBNull(10) ? null : reader.GetDateTime(10), reader.GetBoolean(11));
+            reader.IsDBNull(3) ? null : reader.GetString(3), reader.GetInt32(4), reader.IsDBNull(5) ? null : reader.GetGuid(5), safety,
+            reader.IsDBNull(7) ? null : reader.GetString(7), reader.GetString(8), reader.GetString(9), reader.GetBoolean(10),
+            reader.IsDBNull(11) ? null : reader.GetDateTime(11), reader.GetBoolean(12));
     }
 }
 
@@ -101,6 +105,10 @@ internal sealed partial class CodingService
     {
         var source = await SourceAsync();
         await engine.RequireProjectTreeAsync(ownerUserId, source.ProjectId, cancellationToken);
+        // The files of a new branch may still be on their way here. If they cannot be made, its checkpoints are what there is.
+        if (source.WorktreeState == "pending")
+            try { await EnsureWorktreeAsync(source, cancellationToken); }
+            catch (CodingWorktreeUnavailableException) { }
         var files = await PointFilesAsync();
         // A turn that has just ended still commits its changes.
         for (var attempt = 1; files.Now && IsSettling(conversationId); attempt++)
@@ -109,7 +117,6 @@ internal sealed partial class CodingService
             await Task.Delay(100, cancellationToken);
             files = await PointFilesAsync();
         }
-        if (!files.Now) return await RecordedStartAsync(source, files, unread: false, cancellationToken);
         // The lane: no checkpoint, commit or restore of the original meanwhile.
         using var lease = await gates.EnterAsync(conversationId, cancellationToken);
         (source, files) = (await SourceAsync(), await PointFilesAsync());
@@ -118,9 +125,10 @@ internal sealed partial class CodingService
         try
         {
             var tree = await engine.CaptureTreeAsync(source.BuildRoot, Worktree(source).ServerPath, cancellationToken);
-            var head = await engine.HeadAsync(source.BuildRoot, cancellationToken);
-            var checkpoint = await PointCheckpointAsync(source, files, cancellationToken);
-            return await StartAsync(source, files, checkpoint, tree.TreeSha, head, null, tree.OmittedFiles, null, cancellationToken);
+            var id = Guid.NewGuid();
+            var commit = await CommitOfFilesAsync(source, tree.TreeSha, await engine.HeadAsync(source.BuildRoot, cancellationToken), null, id, cancellationToken);
+            return await StartAsync(source, files, await PointCheckpointAsync(source, files, cancellationToken), id, commit, tree.TreeSha,
+                LargeFilesOf(source, tree.OmittedFiles, [], files.Before), null, cancellationToken);
         }
         catch (Exception failure) when (IsGitFailure(failure))
         {
@@ -154,26 +162,24 @@ internal sealed partial class CodingService
         if (checkpoint is null && files.Worktree == "pending")
             return new(files, source.ProjectId, source.AgentId, Guid.NewGuid(), source.BaseCommit, null, null, GitDiffStats.Empty, [], null);
 
+        var id = Guid.NewGuid();
+        string commit;
         if (files.SafetyCommit is { } safety)
-            return await StartAsync(source, files, checkpoint, await engine.TreeOfAsync(root, safety, cancellationToken), files.PreviousTip!, null,
-                [], Reason(), cancellationToken);
-        if (files is { Now: true, Unfinished: false, Worktree: "removed" or "removing" }
+            commit = await CommitOfFilesAsync(source, await engine.TreeOfAsync(root, safety, cancellationToken), files.PreviousTip!, null, id, cancellationToken);
+        else if (files is { Now: true, Unfinished: false, Worktree: "removed" or "removing" }
             && await engine.ResolveAsync(root, GitEngine.ArchiveRef(source.ConversationId), cancellationToken) is { } archive)
-            return await StartAsync(source, files, checkpoint, await engine.TreeOfAsync(root, archive, cancellationToken),
-                (checkpoint is null ? null : await Store.BranchTipAtAsync(source.OwnerUserId, checkpoint, cancellationToken)) ?? source.BaseCommit,
-                archive, checkpoint?.OmittedFiles ?? [], Reason(), cancellationToken);
-        if (checkpoint is null or { RefDeleted: true })
+            commit = archive;
+        else if (checkpoint is null or { RefDeleted: true })
         {
             // Retention (CodingMaintenance.RetainAsync) ended the whole conversation's.
             var tip = await DefaultBranchTipAsync(source.OwnerUserId, source.ProjectId, source.AgentId, cancellationToken);
-            return new(files, source.ProjectId, source.AgentId, Guid.NewGuid(), tip, null, null, GitDiffStats.Empty, [],
+            return new(files, source.ProjectId, source.AgentId, id, tip, null, null, GitDiffStats.Empty, [],
                 $"The files of this point are no longer kept, so the branch would start with the files that {source.DefaultBranch} has now.");
         }
-        var id = Guid.NewGuid();
-        var commit = await StartCommitAsync(source, checkpoint, id, cancellationToken);
-        var (kept, gone) = LargeFiles(source, checkpoint.OmittedFiles, files.Before);
-        return new(files, source.ProjectId, source.AgentId, id, commit, checkpoint.TreeSha, checkpoint, GitDiffStats.Empty, kept,
-            Differs(Reason(), gone));
+        else commit = files.SyncedCommit ?? await StartCommitAsync(source, checkpoint, id, cancellationToken);
+        return await StartAsync(source, files, checkpoint, id, commit, await engine.TreeOfAsync(root, commit, cancellationToken),
+            LargeFilesOf(source, checkpoint?.OmittedFiles ?? [], await LargeFilesNowAsync(source, files, cancellationToken), files.Before), Reason(),
+            cancellationToken);
 
         string? Reason() => unread ? "The files as they are now cannot be read, so the branch would start with those of the last checkpoint"
             : files.Unfinished ? $"This conversation is in the middle of taking over {source.BaseBranch}, so the branch would start with the files from before that"
@@ -182,34 +188,70 @@ internal sealed partial class CodingService
             : files.Unrecorded ? "Some changes before this message could not be recorded, so the branch would start with the last files that were" : null;
     }
 
-    private async Task<BranchStart> StartAsync(CodingBranch source, BranchPointFiles files, CodingCheckpoint? checkpoint, string tree, string tip,
-        string? head, IReadOnlyList<string> large, string? reason, CancellationToken cancellationToken)
+    private async Task<BranchStart> StartAsync(CodingBranch source, BranchPointFiles files, CodingCheckpoint? checkpoint, Guid id, string commit,
+        string tree, LargeFiles large, string? reason, CancellationToken cancellationToken)
     {
-        var id = Guid.NewGuid();
-        var (kept, gone) = LargeFiles(source, large, files.Before);
         var changes = checkpoint is null or { RefDeleted: true } || checkpoint.TreeSha == tree ? GitDiffStats.Empty
             : await engine.DiffStatsAsync(source.ProjectRoot, checkpoint.TreeSha, tree, cancellationToken);
-        return new(files, source.ProjectId, source.AgentId, id, await CommitOfFilesAsync(source, tree, tip, head, id, cancellationToken), tree,
-            checkpoint, changes, kept, Differs(reason, gone));
+        // Those that have files here: the ones without are empty for every conversation.
+        var repositories = (await engine.RepositoriesInAsync(source.ProjectRoot, tree, cancellationToken))
+            .Where(folder => WorkspaceFileSystem.HasEntries(Worktree(source).ServerPath, folder)).ToList();
+        return new(files, source.ProjectId, source.AgentId, id, commit, tree, checkpoint, changes, large.Kept, Differs(reason, large, repositories));
     }
 
-    private static string? Differs(string? reason, IReadOnlyList<string> gone)
+    private static string? Differs(string? reason, LargeFiles large, IReadOnlyList<string> repositories)
     {
-        if (gone.Count == 0) return reason is null ? null : reason + ".";
-        const int named = 3;
-        var names = string.Join(", ", gone.Take(named).Select(path => TextBounds.BoundDiagnostic(path, 80)))
-            + (gone.Count > named ? $" and {gone.Count - named} more" : "");
-        return reason is not null ? $"{reason}, and without large files that no checkpoint holds ({names})."
-            : $"{(gone.Count == 1 ? "A large file" : $"{gone.Count} large files")} changed since this message and no checkpoint holds {(gone.Count == 1 ? "it" : "them")}, "
-                + $"so the branch would start without {(gone.Count == 1 ? "it" : "them")}: {names}.";
+        var sentences = new List<string>();
+        if (large.Changed.Count == 0)
+        {
+            if (reason is not null) sentences.Add(reason + ".");
+        }
+        else if (reason is not null) sentences.Add($"{reason}, and without large files that no checkpoint holds ({Named(large.Changed)}).");
+        else
+            sentences.Add($"{(large.Changed.Count == 1 ? "A large file" : $"{large.Changed.Count} large files")} changed since this message and no checkpoint holds "
+                + $"{(large.Changed.Count == 1 ? "it" : "them")}, so the branch would start without {(large.Changed.Count == 1 ? "it" : "them")}: {Named(large.Changed)}.");
+        if (large.Excess.Count > 0)
+            sentences.Add($"Large files that no checkpoint holds are copied up to {ProjectImport.MaximumBytes >> 30} GiB together, so the branch would start without {Named(large.Excess)}.");
+        if (repositories.Count > 0)
+            sentences.Add("Git does not keep the files of a repository inside this one, so in the branch "
+                + $"{(repositories.Count == 1 ? "this folder" : "these folders")} would be empty: {Named(repositories)}.");
+        return sentences.Count == 0 ? null : string.Join(" ", sentences);
+
+        static string Named(IReadOnlyList<string> paths)
+        {
+            const int named = 3;
+            return string.Join(", ", paths.Take(named).Select(path => TextBounds.BoundDiagnostic(path, 80)))
+                + (paths.Count > named ? $" and {paths.Count - named} more" : "");
+        }
     }
 
-    // Large untracked files are in no checkpoint. One that is still in the worktree and has not changed since is that time's.
-    private (IReadOnlyList<string> Kept, IReadOnlyList<string> Gone) LargeFiles(CodingBranch source, IReadOnlyList<string> paths, DateTime before)
+    /// <summary>Large untracked files, which are in no checkpoint: those that the branch gets, those of the point that are no longer as
+    /// they were, and those that are too much to copy.</summary>
+    private sealed record LargeFiles(IReadOnlyList<string> Kept, IReadOnlyList<string> Changed, IReadOnlyList<string> Excess);
+
+    // One that is still in the worktree and has not changed since is that time's, whether the checkpoint names it or not: a turn that
+    // changed nothing else recorded none, and a checkpoint names only so many.
+    private LargeFiles LargeFilesOf(CodingBranch source, IReadOnlyList<string> named, IReadOnlyList<string> found, DateTime before)
     {
         var worktree = Worktree(source).ServerPath;
-        var unchanged = paths.ToLookup(path => WorkspaceFileSystem.TryGetRegularFileChange(worktree, path) is { } changed && changed < before);
-        return ([.. unchanged[true]], [.. unchanged[false]]);
+        var unchanged = named.Union(found, StringComparer.Ordinal).Where(path => IsUnchanged(worktree, path, before)).ToHashSet(StringComparer.Ordinal);
+        var (kept, excess, total) = (new List<string>(), new List<string>(), 0L);
+        foreach (var (path, size) in unchanged.Select(path => (path, WorkspaceFileSystem.TryGetRegularFileSize(worktree, path) ?? 0)).OrderBy(file => file.Item2))
+        {
+            total += size;
+            (total > ProjectImport.MaximumBytes ? excess : kept).Add(path);
+        }
+        return new(kept, [.. named.Where(path => !unchanged.Contains(path))], excess);
+    }
+
+    private static bool IsUnchanged(string worktree, string path, DateTime before) =>
+        WorkspaceFileSystem.TryGetRegularFileChange(worktree, path) is { } changed && changed < before;
+
+    private async Task<IReadOnlyList<string>> LargeFilesNowAsync(CodingBranch source, BranchPointFiles files, CancellationToken cancellationToken)
+    {
+        if (files.Worktree is not ("present" or "reclaiming")) return [];
+        try { return (await engine.LargeFilesAsync(source.BuildRoot, Worktree(source).ServerPath, cancellationToken)).Paths; }
+        catch (Exception failure) when (IsGitFailure(failure)) { return []; } // The checkpoint's own list is left.
     }
 
     /// <summary>
@@ -218,17 +260,17 @@ internal sealed partial class CodingService
     /// </summary>
     private async Task<string> StartCommitAsync(CodingBranch source, CodingCheckpoint checkpoint, Guid? startId, CancellationToken cancellationToken) =>
         checkpoint.Kind != CodingCheckpointKind.Snapshot ? checkpoint.CommitSha
-            : await CommitOfFilesAsync(source, checkpoint.TreeSha,
-                await Store.BranchTipAtAsync(source.OwnerUserId, checkpoint, cancellationToken) ?? source.BaseCommit, null, startId, cancellationToken);
+            : await CommitOfFilesAsync(source, checkpoint.TreeSha, await Store.BranchTipAtAsync(source.OwnerUserId, checkpoint, cancellationToken) ?? source.BaseCommit,
+                checkpoint.CreatedAt, startId, cancellationToken);
 
-    // The branch's own commit with exactly these files (tip, or a later one the agent made itself), else a new one on tip.
-    private async Task<string> CommitOfFilesAsync(CodingBranch source, string tree, string tip, string? head, Guid? startId,
+    // The branch's own commit with exactly these files: tip, or one that the agent made itself since then, up to madeBy. Else a new one on tip.
+    private async Task<string> CommitOfFilesAsync(CodingBranch source, string tree, string tip, DateTime? madeBy, Guid? startId,
         CancellationToken cancellationToken)
     {
         var root = source.ProjectRoot;
         if (await engine.TreeOfAsync(root, tip, cancellationToken) == tree) return tip;
-        head ??= await engine.ResolveAsync(root, $"refs/heads/{source.BranchName}", cancellationToken);
-        if (head is not null && head != tip && await engine.FindCommitOfTreeAsync(root, tip, head, tree, cancellationToken) is { } own) return own;
+        if (madeBy is { } time && await engine.ResolveAsync(root, $"refs/heads/{source.BranchName}", cancellationToken) is { } head
+            && await engine.FindCommitOfTreeAsync(root, tip, head, tree, time, cancellationToken) is { } own) return own;
         return await engine.CommitTreeAsync(root, tree, [tip], "Files at the branch point"
             + (startId is { } id ? $"\n\nHarness-Checkpoint: {id:D}" : ""), engine.HarnessIdentity(), cancellationToken);
     }
@@ -241,8 +283,8 @@ internal sealed partial class CodingService
                 start.Commit, start.Checkpoint?.Id, cancellationToken)) return false;
         await using var command = new NpgsqlCommand("""
             -- Not the note of a fork without messages: this one has them (BranchNoteAsync).
-            UPDATE coding_conversations branch SET mode = @mode, fork_noted_at = clock_timestamp(), moved_from_chat_at = original.moved_from_chat_at,
-                moved_root = original.moved_root, chat_files_carried_at = original.chat_files_carried_at
+            UPDATE coding_conversations branch SET mode = @mode, mode_changed_at = clock_timestamp(), fork_noted_at = clock_timestamp(),
+                moved_from_chat_at = original.moved_from_chat_at, moved_root = original.moved_root, chat_files_carried_at = original.chat_files_carried_at
             FROM coding_conversations original WHERE branch.conversation_id = @conversation AND original.conversation_id = @source;
             """, connection, transaction);
         command.Parameters.AddWithValue("mode", start.Point.Mode);
@@ -312,19 +354,27 @@ internal sealed partial class CodingService
     /// <summary>After a restart: the worktrees of new branches that it interrupted.</summary>
     internal async Task ResumePreparationsAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {
+        foreach (var branch in await WaitingBranchesAsync(ownerUserId, cancellationToken))
+            if (branch.WorktreeError is null) PrepareWorktree(ownerUserId, branch.ConversationId);
+    }
+
+    private async Task<IReadOnlyList<CodingBranch>> WaitingBranchesAsync(Guid ownerUserId, CancellationToken cancellationToken)
+    {
         var waiting = new List<Guid>();
         await using (var ownerDb = await Store.ScopeAsync(ownerUserId, cancellationToken))
         await using (var command = new NpgsqlCommand("""
-            SELECT b.conversation_id FROM project_branches b
-            WHERE b.owner_user_id = @owner AND b.worktree_state = 'pending' AND b.worktree_error IS NULL AND EXISTS(
-                SELECT 1 FROM coding_checkpoints k WHERE k.conversation_id = b.conversation_id AND k.ref_name IS NULL);
+            SELECT b.conversation_id FROM project_branches b JOIN conversations c ON c.id = b.conversation_id
+            WHERE b.owner_user_id = @owner AND b.worktree_state = 'pending' AND c.branched_from_message_id IS NOT NULL;
             """, ownerDb.Connection))
         {
             command.Parameters.AddWithValue("owner", ownerUserId);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken)) waiting.Add(reader.GetGuid(0));
         }
-        foreach (var conversation in waiting) PrepareWorktree(ownerUserId, conversation);
+        var branches = new List<CodingBranch>();
+        foreach (var conversation in waiting)
+            if (await Store.GetBranchAsync(ownerUserId, conversation, cancellationToken) is { } branch) branches.Add(branch);
+        return branches;
     }
 
     // The part of a worktree's creation that only a branch has. Its last step is the ref of the branch's first checkpoint: without
@@ -335,12 +385,15 @@ internal sealed partial class CodingService
         var original = await BranchedFromAsync(branch, cancellationToken);
         await ProjectFromConversation.CopyBranchFilesAsync(Store, branch, original is null ? null : Worktree(original).ServerPath,
             Worktree(branch).ServerPath, cancellationToken);
-        await CopyLargeFilesAsync(branch, original, start.OmittedFiles, cancellationToken);
+        var copied = await CopyLargeFilesAsync(branch, original, start.OmittedFiles, cancellationToken);
         var reference = GitEngine.CheckpointRef(branch.ConversationId, start.Id);
         await engine.SetRefAsync(branch.BuildRoot, reference, start.CommitSha, cancellationToken);
         await using var ownerDb = await Store.ScopeAsync(branch.OwnerUserId, cancellationToken);
-        await using var command = new NpgsqlCommand("UPDATE coding_checkpoints SET ref_name = @ref WHERE id = @id;", ownerDb.Connection);
+        await using var command = new NpgsqlCommand(
+            "UPDATE coding_checkpoints SET ref_name = @ref, label = CASE WHEN @copied THEN label ELSE @in_part END WHERE id = @id;", ownerDb.Connection);
         command.Parameters.AddWithValue("ref", reference);
+        command.Parameters.AddWithValue("copied", copied);
+        command.Parameters.AddWithValue("in_part", BranchedInPartLabel);
         command.Parameters.AddWithValue("id", start.Id);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
@@ -424,17 +477,34 @@ internal sealed partial class CodingService
         await retired.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    private async Task CopyLargeFilesAsync(CodingBranch branch, CodingBranch? original, IReadOnlyList<string> paths, CancellationToken cancellationToken)
+    // False when some could not be copied: the branch works without them, and its start says so.
+    private async Task<bool> CopyLargeFilesAsync(CodingBranch branch, CodingBranch? original, IReadOnlyList<string> paths, CancellationToken cancellationToken)
     {
-        if (paths.Count == 0) return;
-        // The original goes on: what changed there since the branch was made is not the branch's.
-        var (unchanged, skipped) = original is null ? ([], paths) : LargeFiles(original, paths, branch.CreatedAt);
-        if (unchanged.Count > 0)
-            await Task.Run(() => ProjectImport.CopyFiles(Worktree(original!).ServerPath, Worktree(branch).ServerPath, unchanged, cancellationToken),
-                cancellationToken);
-        if (skipped.Count > 0)
-            await DiagnoseAsync(branch, null, "large_files_omitted", "not_copied", TextBounds.BoundDiagnostic(string.Create(CultureInfo.InvariantCulture,
-                $"{skipped.Count} large untracked file(s) changed or went while the branch was made and were not copied: {string.Join(", ", skipped.Take(10))}"),
-                CodingSchema.MaximumDiagnosticMessageLength));
+        var skipped = await Task.Run(() => paths.Where(path => original is null || !Copy(Worktree(original).ServerPath, path)).ToList(), cancellationToken);
+        if (skipped.Count == 0) return true;
+        await DiagnoseAsync(branch, null, "large_files_omitted", "not_copied", TextBounds.BoundDiagnostic(string.Create(CultureInfo.InvariantCulture,
+            $"{skipped.Count} large untracked file(s) changed, went or could not be read while the branch was made and were not copied: {string.Join(", ", skipped.Take(10))}"),
+            CodingSchema.MaximumDiagnosticMessageLength));
+        return false;
+
+        bool Copy(string source, string path)
+        {
+            var worktree = Worktree(branch).ServerPath;
+            if (Path.Exists(Path.Combine(worktree, path))) return true; // The commit the branch starts at has something of this name.
+            // The original goes on: what changed there since the branch was made, or while it is copied, is not the branch's.
+            if (!IsUnchanged(source, path, branch.CreatedAt)) return false;
+            try
+            {
+                ProjectImport.CopyFiles(source, worktree, [path], cancellationToken);
+                if (IsUnchanged(source, path, branch.CreatedAt)) return true;
+            }
+            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or ProjectImport.ImportException)
+            {
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning(failure, "A large file was not copied to the branched conversation {ConversationId}", branch.ConversationId);
+            }
+            WorkspaceFileSystem.TryDeleteFileAndEmptyParent(path, worktree);
+            return false;
+        }
     }
 }

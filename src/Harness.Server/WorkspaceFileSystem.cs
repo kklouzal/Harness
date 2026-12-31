@@ -619,6 +619,17 @@ internal static class WorkspaceFileSystem
         catch (IOException) { return null; }
     }
 
+    /// <summary>Whether there is a folder, reached without a symbolic link, that has anything in it.</summary>
+    internal static bool HasEntries(string workspace, string relativePath)
+    {
+        try
+        {
+            using var folder = OpenExistingDirectoryChain(workspace, relativePath.Split('/'));
+            return folder.EnumerateEntryNames().Any();
+        }
+        catch (IOException) { return false; }
+    }
+
     /// <summary>When the regular file was last written, renamed or otherwise changed, or null when there is none.</summary>
     internal static DateTime? TryGetRegularFileChange(string workspace, string relativePath)
     {

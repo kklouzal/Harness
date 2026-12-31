@@ -1392,7 +1392,9 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     // The checkpoint (files) that holds the files as they were at "target": a turn (created_at, id), the time up to which
     // rewinds and checkpoints without a turn of this conversation count (before), how much of that turn itself does
     // (through, the sequence of its last stored row that counts, or null), and a time after which nothing counts (cap). For
-    // edit and resend, and for a branch (BranchPointFiles).
+    // edit and resend, and for a branch (BranchPointFiles). A checkpoint from before the person's own sync was restored as it is on
+    // the synced branch (CodingService.SyncedCounterpartAsync), at synced_commit. What the agent restores, which may be one path of
+    // many, is in the checkpoint after it, if it changed anything.
     internal const string FilesAtTargetSql = """
         recorded AS (
             SELECT k.id, k.created_at FROM coding_checkpoints k, target
@@ -1406,11 +1408,14 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
                        AND k.created_at < target.before))
             ORDER BY k.sequence DESC LIMIT 1
         ), restored AS (
-            SELECT w.checkpoint_id AS id, w.created_at FROM coding_rewinds w, target
-            WHERE w.conversation_id = @conversation AND w.created_at < LEAST(target.before, target.cap) AND w.state <> 'redone'
+            SELECT w.checkpoint_id AS id, w.created_at, CASE WHEN EXISTS(SELECT 1 FROM coding_checkpoints sync, coding_checkpoints k
+                    WHERE sync.conversation_id = @conversation AND sync.run_id IS NULL AND sync.kind = 'sync' AND sync.created_at < w.created_at
+                      AND k.id = w.checkpoint_id AND sync.sequence > k.sequence) THEN COALESCE(w.reset_tip, w.previous_tip) END AS synced_commit
+            FROM coding_rewinds w, target
+            WHERE w.conversation_id = @conversation AND w.created_at < LEAST(target.before, target.cap) AND w.state <> 'redone' AND w.origin = 'user'
             ORDER BY w.created_at DESC LIMIT 1
         ), files AS (
-            SELECT id, created_at FROM (SELECT * FROM recorded UNION ALL SELECT * FROM restored) point
+            SELECT id, created_at, synced_commit FROM (SELECT id, created_at, NULL::text AS synced_commit FROM recorded UNION ALL SELECT * FROM restored) point
             ORDER BY created_at DESC LIMIT 1
         )
         """;
