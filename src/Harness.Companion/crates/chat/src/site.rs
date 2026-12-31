@@ -42,11 +42,11 @@ impl Site {
         }
     }
 
-    /// Chat, or one conversation in it, as a notification's link names it.
+    /// Chat, or one conversation in it, as a notification's link names it. It has no route, which the sign-in page would keep.
     pub fn address(&self, conversation: Option<&str>) -> String {
         match conversation {
             Some(id) => format!("{}/?conversation={id}", self.origin),
-            None => format!("{}/#/chat", self.origin),
+            None => format!("{}/", self.origin),
         }
     }
 
@@ -106,8 +106,8 @@ mod tests {
         let site = Site::new("https://harness.example.test").unwrap();
         let shown = format!("{}#/chat", site.address(Some(ID)));
         assert_eq!(site.conversation(&shown).as_deref(), Some(ID));
-        assert!(site.is_app(&shown) && site.is_app(&site.address(None)));
-        for other in ["https://harness.example.test/", "https://harness.example.test/#workspace", "https://example.org/#/chat"] {
+        assert!(site.is_app(&shown) && site.is_app("https://harness.example.test/#/chat"));
+        for other in [&site.address(None), &site.address(Some(ID)), "https://harness.example.test/", "https://harness.example.test/#workspace", "https://example.org/#/chat"] {
             assert!(!site.is_app(other), "{other}");
         }
         for none in ["https://harness.example.test/#/chat", "https://harness.example.test/?conversation=x#/chat", "https://example.org/?conversation=0b9d6c1e-3f52-4a77-9f6b-5a5f0c2f8b11#/chat"] {
