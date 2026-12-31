@@ -217,6 +217,6 @@ public sealed class WebSearchTests
         unlimited.Headers.TryAddWithoutValidation("X-RateLimit-Reset", "1, 2592000");
         unlimited.Headers.TryAddWithoutValidation("X-RateLimit-Policy", "10;w=1, 0;w=2592000");
         Assert.Null(BraveSearchClient.Rates(unlimited, now).BlockedFor);
-        Assert.Equal(.1, BraveSearchClient.Rates(unlimited, now).MinimumIntervalSeconds);
+        Assert.Equal(10, BraveSearchClient.Rates(unlimited, now).Burst);
     }
 }

@@ -7562,7 +7562,7 @@ internal sealed class RunWorker(
     }
 
     // Runs a wave with at most `limit` calls at once; a call with an argument error runs nothing (null result).
-    // Web Search (one network lane) and web_fetch (WebFetchService.MaximumConcurrent) queue their calls inside
+    // Web Search (as many as the provider takes at once) and web_fetch (WebFetchService.MaximumConcurrent) queue their calls inside
     // each call's own deadline, and memory_search embeds its query within a 2 s budget. Run serially, no call of
     // this run queued behind its siblings there, so siblings beyond those lanes wait here instead, before their
     // deadline starts. Calls are admitted in call order: a running call waits only on earlier calls (its lane, or
@@ -7572,7 +7572,7 @@ internal sealed class RunWorker(
         int limit, CancellationToken cancellationToken)
     {
         using var slots = new SemaphoreSlim(limit, limit);
-        using var searchLane = new SemaphoreSlim(1, 1);
+        var searches = new List<Task>();
         using var memoryLane = new SemaphoreSlim(1, 1);
         using var fetchLanes = new SemaphoreSlim(WebFetchService.MaximumConcurrent, WebFetchService.MaximumConcurrent);
         var order = new InstructionDeliveryOrder(wave.Where(call => call.ArgumentError is null
@@ -7584,7 +7584,10 @@ internal sealed class RunWorker(
         {
             var call = wave[index];
             if (call.ArgumentError is not null) continue;
-            var lane = call.WebSearch is not null ? searchLane : call.WebFetch is not null ? fetchLanes : call.Search is not null ? memoryLane : null;
+            // Not a lane of fixed width: the first answer tells how many searches the provider takes at once.
+            while (call.WebSearch is not null && searches.Count >= (context.WebSearch?.ConcurrentRequests ?? 1))
+                searches.Remove(await Task.WhenAny(searches));
+            var lane = call.WebFetch is not null ? fetchLanes : call.Search is not null ? memoryLane : null;
             // Not cancellable: a cancelled run's running calls end promptly and free what is awaited here.
             if (lane is not null) await lane.WaitAsync(CancellationToken.None);
             await slots.WaitAsync(CancellationToken.None);
@@ -7596,6 +7599,7 @@ internal sealed class RunWorker(
             }
             var slot = index;
             running.Add(RunAsync(call, lane, slot));
+            if (call.WebSearch is not null) searches.Add(running[^1]);
         }
         await Task.WhenAll(running);
         cancellationToken.ThrowIfCancellationRequested();

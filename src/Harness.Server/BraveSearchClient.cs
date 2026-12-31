@@ -6,7 +6,8 @@ using System.Text.Json;
 
 // BlockedFor is relative to the response's receipt (TimeSpan.MaxValue: beyond a year, treated as
 // indefinite), so callers measure it on monotonic time; wall time is only for a displayed retry_at.
-internal sealed record BraveRateObservation(TimeSpan? BlockedFor, double MinimumIntervalSeconds);
+// Burst is how many requests the provider takes in a second.
+internal sealed record BraveRateObservation(TimeSpan? BlockedFor, int Burst);
 
 // Concrete fixed-host transport. It deliberately avoids IHttpClientFactory's
 // URI logging: a request URI contains the user's search query.
@@ -99,14 +100,14 @@ internal sealed class BraveSearchClient : IDisposable
         else if (response.Headers.RetryAfter?.Date is { } date && date > now)
             blocked = Longer(blocked, (date - now).TotalSeconds > 366 * 86400d ? TimeSpan.MaxValue : date - now);
         if ((int)response.StatusCode == 429 && blocked is null) blocked = TimeSpan.FromSeconds(60);
-        var interval = 1d; // safe default until a valid burst-window policy is reported
+        var burst = 1; // safe default until a valid burst-window policy is reported
         if (response.Headers.TryGetValues("X-RateLimit-Policy", out var policy))
         {
             var first = string.Join(",", policy).Split(',')[0].Split(';');
-            if (first.Length == 2 && first[1].Trim() == "w=1" && long.TryParse(first[0].Trim(), out var burst) && burst is > 0 and <= 1000)
-                interval = 1d / burst;
+            if (first.Length == 2 && first[1].Trim() == "w=1" && long.TryParse(first[0].Trim(), out var reported) && reported is > 0 and <= 1000)
+                burst = (int)reported;
         }
-        return new(blocked, interval);
+        return new(blocked, burst);
     }
     // The displayed retry_at for a block measured from now.
     internal static DateTimeOffset RetryAt(DateTimeOffset now, TimeSpan blocked) =>
