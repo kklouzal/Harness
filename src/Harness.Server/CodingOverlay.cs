@@ -207,7 +207,8 @@ internal static class CodingOverlay
     /// outside a turn that is not yet noted (oldest first: a sync moves files and commit IDs underneath the earlier
     /// messages, a milestone commits what was uncommitted and moves no file); and, once,
     /// where a forked conversation started (its files come from another conversation's checkpoint
-    /// while its transcript starts empty), or that a branched one has a worktree of its own (<see cref="BranchNote"/>). A subagent member (member) has no ask_user: its Plan-mode notice tells it to
+    /// while its transcript starts empty), or that a branched one has a worktree of its own (<see cref="BranchNote"/>). A subagent
+    /// member (member) has no ask_user: its Plan-mode notice tells it to
     /// report the plan to its parent, the user's liaison; the root's text is unchanged. A shared member (shared: it works
     /// in its parent's worktree) is told the plan file is its parent's and is not told of git tools it lacks. With
     /// <paramref name="devices"/>, a run that can reach a device is told what Plan mode allows there.
