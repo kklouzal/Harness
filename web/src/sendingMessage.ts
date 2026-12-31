@@ -11,5 +11,7 @@ export const sendingTurn = (sending: SendingMessage | null, queue: readonly Queu
 /** Whether the live state brought the accepted message before the server's answer to the request that sent it. */
 export function hasArrived(turn: QueuedTurn, sending: SendingMessage, messages: readonly Message[]): boolean {
   const newest = messages.findIndex((message) => message.id === sending.newestMessageId)
+  // Without the row it was sent after, an equal message from before cannot be told from it: it still waits.
+  if (newest < 0 && sending.newestMessageId !== null) return false
   return messages.slice(newest + 1).some((message) => message.role === 'user' && message.content === turn.content)
 }

@@ -21,5 +21,6 @@ test('the accepted message can come with the live state before the server answer
   assert.equal(hasArrived(turn, sending, before), false, 'an equal message from before is another one')
   assert.equal(hasArrived(turn, sending, [...before, message('m3', 'assistant', 'Hello')]), false)
   assert.equal(hasArrived(turn, sending, [...before, message('m3', 'user', 'Hello')]), true)
+  assert.equal(hasArrived(turn, sending, [message('m1', 'user', 'Hello')]), false, 'the row it was sent after is no longer held')
   assert.equal(hasArrived(turn, { turnId: 't1', newestMessageId: null }, [message('m1', 'user', 'Hello')]), true, 'the first message of a conversation')
 })
