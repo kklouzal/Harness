@@ -7,7 +7,8 @@ internal sealed record WebSearchSettingsResponse(WebSearchSettingsView Settings,
 
 internal sealed class WebSearchService
 {
-    internal const int MaximumWaiting = 16;
+    // A wave of one run brings up to eight searches, and several runs (subagents) search at once.
+    internal const int MaximumWaiting = 64;
     internal const int MaximumCacheEntries = 128;
     internal const int MaximumCacheBytes = 2 * 1024 * 1024;
     internal static readonly TimeSpan CacheLifetime = TimeSpan.FromMinutes(15);

@@ -313,6 +313,68 @@ public sealed class WebSearchServiceTests
     }
 
     [Fact]
+    public async Task FullWavesOfSeveralRunsAreNotRefusedAsBusy()
+    {
+        using var f = new Fixture(); await f.Configure();
+        f.Response = (query, _) => Task.FromResult(Fixture.WithBurst(Fixture.Success(query), 50));
+        await f.Service.ExecuteAsync(f.Owner, new("first"), f.Token);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        f.Response = async (query, token) => { await release.Task.WaitAsync(token); return Fixture.WithBurst(Fixture.Success(query), 50); };
+        f.Calls = 0;
+        const int runs = 3, wave = 8;
+        var searches = Enumerable.Range(0, runs * wave).Select(index => f.Service.ExecuteAsync(f.Owner, new($"query {index}"), f.Token)).ToArray();
+        await f.WaitForCallsAsync(runs * wave);
+        release.TrySetResult();
+        await Task.WhenAll(searches);
+    }
+
+    [Fact]
+    public async Task ALaterAnswerWithoutABlockDoesNotLiftTheBlockOfAnEarlierOne()
+    {
+        using var f = new Fixture(); await f.Configure();
+        f.Response = (query, _) => Task.FromResult(Fixture.WithBurst(Fixture.Success(query), 3));
+        await f.Service.ExecuteAsync(f.Owner, new("first"), f.Token);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        f.Response = async (query, token) =>
+        {
+            if (query == "refused")
+            {
+                var refused = Fixture.WithBurst(new HttpResponseMessage(HttpStatusCode.TooManyRequests), 3);
+                refused.Headers.RetryAfter = new(TimeSpan.FromSeconds(30));
+                return refused;
+            }
+            await release.Task.WaitAsync(token);
+            return Fixture.WithBurst(Fixture.Success(query), 3);
+        };
+        var slow = f.Service.ExecuteAsync(f.Owner, new("slow"), f.Token);
+        await f.WaitForCallsAsync(2);
+        Assert.Equal("rate_limited", (await Assert.ThrowsAsync<WebSearchException>(() => f.Service.ExecuteAsync(f.Owner, new("refused"), f.Token))).Code);
+        release.TrySetResult();
+        await slow;
+        var limited = await Assert.ThrowsAsync<WebSearchException>(() => f.Service.ExecuteAsync(f.Owner, new("next"), f.Token));
+        Assert.Equal("rate_limited", limited.Code); Assert.Equal(f.Clock.GetUtcNow().AddSeconds(30), limited.RetryAt);
+        Assert.Equal(3, f.Calls);
+    }
+
+    [Fact]
+    public async Task CancellingASearchDoesNotEndTheEqualOneThatWaitsForIt()
+    {
+        using var f = new Fixture(); await f.Configure();
+        f.Response = async (_, token) => { await Task.Delay(Timeout.InfiniteTimeSpan, token); throw new InvalidOperationException(); };
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(f.Token);
+        var cancelled = f.Service.ExecuteAsync(f.Owner, new("same"), cancellation.Token);
+        await f.WaitForCallsAsync(1);
+        var waits = f.Service.ExecuteAsync(f.Owner, new("same"), f.Token);
+        f.Response = (query, _) => Task.FromResult(Fixture.Success(query));
+        await cancellation.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled);
+        f.Clock.Advance(TimeSpan.FromSeconds(1));
+        using var result = JsonDocument.Parse(await waits);
+        Assert.False(result.RootElement.GetProperty("cached").GetBoolean());
+        Assert.Equal(2, f.Calls);
+    }
+
+    [Fact]
     public async Task AnEarlierSearchThatEndsLastDoesNotHideANewerOutcome()
     {
         using var f = new Fixture(); await f.Configure();
@@ -467,9 +529,10 @@ public sealed class WebSearchServiceTests
                 Assert.Equal("https", request.RequestUri!.Scheme); Assert.Equal("api.search.brave.com", request.RequestUri.Host);
                 Assert.DoesNotContain(Key, request.RequestUri.ToString());
                 Assert.NotEmpty(request.Headers.GetValues("X-Subscription-Token"));
-                LastQuery = Uri.UnescapeDataString(request.RequestUri.Query.TrimStart('?').Split('&').Single(pair => pair.StartsWith("q=", StringComparison.Ordinal))[2..]);
+                // Searches overlap, so the shared field may already hold another one's query.
+                var query = LastQuery = Uri.UnescapeDataString(request.RequestUri.Query.TrimStart('?').Split('&').Single(pair => pair.StartsWith("q=", StringComparison.Ordinal))[2..]);
                 LastNoCache = request.Headers.CacheControl?.NoCache == true;
-                return await Response(LastQuery, token);
+                return await Response(query, token);
             }))
             { Timeout = Timeout.InfiniteTimeSpan };
             transport = new(client); Service = new(Store, transport, Clock);

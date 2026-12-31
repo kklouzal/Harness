@@ -62,7 +62,7 @@ One call makes at most one uncached upstream request. There is no automatic pagi
 | Boundary | Implementation |
 |---|---|
 | Deadline | 20 seconds for configuration read, bounded admission waiting, transport, decoded response and normalization. Caller cancellation remains cancellation. |
-| Waiting work | At most 16 operations are under way or waiting, in this process. They run together as far as the rate limit allows and are admitted in order. |
+| Waiting work | At most 64 operations are under way or waiting, in this process; one more fails as `busy`. They run together as far as the rate limit allows and are admitted in order. |
 | Rate limits | Credentials share hashed rate state. The requests under way and those answered within the last second are together never more than the per-second burst the last answer reported (`X-RateLimit-Policy`), so no second at the provider holds more. Until an answer reported a burst it is 1: one request at a time, and the next a second after the answer. Both short burst and longer reset windows are honored; long waits return `retry_at` rather than consume the deadline in repeated retries. Request spacing and reset windows (`X-RateLimit-Reset`, `Retry-After`) are measured on monotonic time from the response, so a wall-clock step neither extends nor shortens them; `retry_at` is that remaining time shown as a wall-clock instant. |
 | Upstream response | At most 1 MiB of decoded body, bounded JSON depth and bounded headers. Redirects are not followed with a credential. |
 | Cache | In-memory only, 15 minutes of elapsed (monotonic) time, at most 128 entries / 2 MiB normalized payloads. Identity includes owner, configuration revision, exact query and effective parameters. No failure is cached as empty success. |
