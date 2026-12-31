@@ -65,7 +65,7 @@ BeforeAll {
     function Get-CimInstance {
         param([string]$ClassName)
         if ($ClassName -eq 'Win32_UserProfile') { if ($Pc.Account) { [pscustomobject]@{ SID = $Pc.Account.SID; LocalPath = 'C:\Users\HarnessLinux' } } }
-        else { [pscustomobject]@{ UserName = 'PC\friend'; HypervisorPresent = $Pc.Hypervisor } }
+        else { [pscustomobject]@{ UserName = 'PC\friend'; HypervisorPresent = $Pc.Hypervisor; TotalPhysicalMemory = 31.8GB } }
     }
     function Remove-CimInstance { param([Parameter(ValueFromPipeline)]$InputObject) process { Add-Call 'remove profile' } }
     function Restart-Computer { Add-Call 'restart Windows' }
@@ -73,7 +73,7 @@ BeforeAll {
     # A whole Windows 11 computer, for the flows.
     function Get-GoodComputer([hashtable]$But = @{}) {
         $fact = @{ Edition = 'Core'; Build = 26200; Architecture = 'AMD64'; MemoryGB = 31.8; HypervisorRunning = $true; VirtualizationOn = $false
-            SshClient = $true; Drive = 'C:\'; DriveFormat = 'NTFS'; FreeGB = 300; Busy = @() }
+            SshClient = $true; Forwarding = $true; Drive = 'C:\'; DriveFormat = 'NTFS'; FreeGB = 300; Busy = @() }
         foreach ($key in $But.Keys) { $fact[$key] = $But[$key] }
         [pscustomobject]$fact
     }
@@ -98,6 +98,7 @@ Describe 'the checks before anything changes' {
         @{ Case = 'a full drive'; But = @{ FreeGB = 20 }; Says = '*another drive*' }
         @{ Case = 'a drive that is not NTFS'; But = @{ DriveFormat = 'exFAT' }; Says = '*NTFS*' }
         @{ Case = 'no SSH client'; But = @{ SshClient = $false }; Says = '*Optional features*' }
+        @{ Case = 'a service of Windows that is turned off'; But = @{ Forwarding = $false }; Says = '*IP Helper*Automatic*' }
         @{ Case = 'a port in use'; But = @{ Busy = @('Port 80 is already used by IIS.') }; Says = '*Port 80*' }
     ) { @(Get-ComputerProblem (Get-GoodComputer $But)) | Should -BeLike $Says }
     It 'reports every problem at once' { @(Get-ComputerProblem (Get-GoodComputer @{ Build = 17763; MemoryGB = 4; FreeGB = 1 })).Count | Should -Be 3 }
@@ -340,6 +341,13 @@ Describe 'the commands' {
             Get-CallIndex 'guest systemctl poweroff' | Should -BeLessThan (Get-CallIndex 'start Harness')
             ([IO.File]::ReadAllText($SettingsFile) | ConvertFrom-Json).MemoryGB | Should -Be 16
             $Said | Should -Match '-DiskFolder has no effect'
+            Invoke-Test 'install' @() @{ MemoryGB = 30 } | Should -Be 1; $Said | Should -Match 'leaves Windows too little'
+        }
+        It 'does not run twice at once' {
+            $other = Enter-Setup
+            try { Invoke-Test 'install' | Should -Be 1 } finally { $other.Dispose() }
+            $Said | Should -Match 'another window'; $Pc.Calls | Should -BeNullOrEmpty
+            Invoke-Test 'install' | Should -Be 0
         }
         It 'offers to open a network that Windows calls public, and does not without a person' {
             $Pc.Public = $true

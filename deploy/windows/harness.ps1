@@ -194,6 +194,7 @@ function Get-ComputerFact([string]$Folder) {
         HypervisorRunning = [bool]$computer.HypervisorPresent
         VirtualizationOn = [bool]$processor.VirtualizationFirmwareEnabled
         SshClient = Test-Path $Ssh
+        Forwarding = "$((Get-Service -Name iphlpsvc).StartType)" -ne 'Disabled'
         Drive = $drive.Name
         DriveFormat = $drive.DriveFormat
         FreeGB = $drive.AvailableFreeSpace / 1GB
@@ -227,6 +228,7 @@ function Get-ComputerProblem($Fact) {
     if ($Fact.FreeGB -lt $MinFreeGB) { 'Drive {0} has {1:0} GB free and Harness needs {2} GB. Free some space, or choose another drive: docs/install-windows.md, "Choices".' -f $Fact.Drive, $Fact.FreeGB, $MinFreeGB }
     if ($Fact.DriveFormat -notin 'NTFS', 'ReFS') { 'Drive {0} is formatted as {1}. Choose a drive formatted as NTFS.' -f $Fact.Drive, $Fact.DriveFormat }
     if (-not $Fact.SshClient) { 'The OpenSSH client of Windows is missing. Add it in Settings > System > Optional features ("OpenSSH Client").' }
+    if (-not $Fact.Forwarding) { 'The Windows service "IP Helper" is turned off, and without it no other device reaches Harness. Press Start, type "services", open IP Helper and set its startup type to Automatic.' }
     $Fact.Busy
 }
 
@@ -863,7 +865,6 @@ function Initialize-Setting($Option) {
     $name = if ($Option.Name) { $Option.Name } else { 'harness.local' }
     if ($name -like '*.local' -and (Test-NameTaken $name)) { throw "Another device on your network is already called $name. Choose another name: docs/install-windows.md, ""Choices""." }
     $memory = if ($Option.MemoryGB) { $Option.MemoryGB } else { [int][Math]::Min(16, [Math]::Max($MinMemoryGB, [Math]::Floor($fact.MemoryGB / 2))) }
-    if ($memory -gt $fact.MemoryGB - 4) { throw ('-MemoryGB {0} leaves Windows too little: this computer has {1:0} GB.' -f $memory, $fact.MemoryGB) }
 
     Show-Line
     Show-Step 'What will happen'
@@ -895,7 +896,11 @@ function Invoke-Install($Option) {
     }
     if ($Option.Name -and $Option.Name -notlike '*.*') { $Option.Name += '.local' }
     if ($Option.Admin -and $Option.Admin -notmatch '^[A-Za-z0-9._-]{3,64}$') { throw 'A username has 3 to 64 letters, digits, dots, underscores or hyphens.' }
-    if ($Option.MemoryGB -and $Option.MemoryGB -lt $MinMemoryGB) { throw "Harness needs at least -MemoryGB $MinMemoryGB." }
+    if ($Option.MemoryGB) {
+        if ($Option.MemoryGB -lt $MinMemoryGB) { throw "Harness needs at least -MemoryGB $MinMemoryGB." }
+        $all = (Get-CimInstance -ClassName Win32_ComputerSystem).TotalPhysicalMemory / 1GB
+        if ($Option.MemoryGB -gt $all - 4) { throw ('-MemoryGB {0} leaves Windows too little: this computer has {1:0} GB.' -f $Option.MemoryGB, $all) }
+    }
 
     if (-not $script:Setting) { Initialize-Setting $Option }
     else {
