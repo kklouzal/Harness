@@ -64,6 +64,9 @@ public sealed partial class RunWorkerPostgreSqlTests
                         choices = new[] { new { index = 0, finish_reason = "stop", message = new { role = "assistant", content = "The user asked for work and reports arrived." } } },
                         usage = new { prompt_tokens = Tokens(body), completion_tokens = 12, total_tokens = Tokens(body) + 12 }
                     }));
+                // As the server does, whatever the caller believes its window to be.
+                case Chat when Tokens(body!) + Allowance(body!) > Window:
+                    return new(HttpStatusCode.BadRequest) { Content = new StringContent("""{"error":{"message":"The request exceeds the context window.","code":"context_length_exceeded"}}""") };
                 case Chat:
                     if (OnChat is not null) await OnChat(_chats + 1);
                     var stream = reply(++_chats);
@@ -87,6 +90,12 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
 
         internal static int Tokens(string body) => Encoding.UTF8.GetByteCount(Prompt(body)) / 4;
+
+        internal static int Allowance(string body)
+        {
+            using var json = JsonDocument.Parse(body);
+            return json.RootElement.GetProperty("max_tokens").GetInt32();
+        }
 
         // What the server renders: the tools, if any (a summary has none), and the messages.
         internal static string Prompt(string body)
@@ -349,12 +358,6 @@ public sealed partial class RunWorkerPostgreSqlTests
                 finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
             }
 
-            static int Allowance(string chat)
-            {
-                using var json = JsonDocument.Parse(chat);
-                return json.RootElement.GetProperty("max_tokens").GetInt32();
-            }
-
             var reported = await RunAsync(tokens => tokens);
             Assert.Equal(CountingServer.Count, reported.First[0].Before[^1].Kind);
             Assert.All(reported.First.Skip(1).Concat(reported.Second), step => Assert.Empty(step.Before));
@@ -374,7 +377,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 {
                     Assert.InRange(CountingServer.Tokens(pair.First.Chat) - CountingServer.Tokens(pair.Second.Chat), -8, 8);
                     // The bound costs the reply less than a hundredth of its allowance here, never a tenth.
-                    Assert.InRange(Allowance(pair.First.Chat), Allowance(pair.Second.Chat) * 99L / 100, Allowance(pair.Second.Chat) + 8L);
+                    Assert.InRange(CountingServer.Allowance(pair.First.Chat), CountingServer.Allowance(pair.Second.Chat) * 99L / 100, CountingServer.Allowance(pair.Second.Chat) + 8L);
                 });
             }
         }
@@ -402,6 +405,65 @@ public sealed partial class RunWorkerPostgreSqlTests
             finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
         }
 
+        // The server came back with a smaller window, which only a count or a refusal shows: the request is counted and admitted again.
+        [PostgreSqlFact]
+        public async Task ARefusedRequestThatWentWithoutACountIsCountedAndAdmittedAgain()
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                CountingServer server = null!;
+                server = new CountingServer(chat =>
+                {
+                    if (chat == 2) server.Window = 500_000;
+                    return chat == 4 ? TextStream("Done.") : Command(chat);
+                }) { Reports = tokens => tokens };
+                var run = await CountingRun.CreateAsync(fixture, server);
+                await run.ExecuteAsync();
+                var steps = Steps(server.Take());
+                Assert.Equal(5, steps.Count);
+                Assert.Empty(steps[2].Before);
+                Assert.True(CountingServer.Allowance(steps[2].Chat) > server.Window);
+                Assert.Equal(CountingServer.Prompt(steps[2].Chat), CountingServer.Prompt(steps[3].Chat));
+                Assert.Equal(CountingServer.Prompt(steps[3].Chat), CountingServer.Prompt(Assert.Single(steps[3].Before, call => call.Kind == CountingServer.Count).Body!));
+                Assert.True(CountingServer.Allowance(steps[3].Chat) < server.Window);
+                Assert.Empty(steps[4].Before);
+                Assert.Equal("succeeded", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        // After a failed call the server may have another model: its reports stand for counts only once they were one again.
+        [PostgreSqlFact]
+        public async Task AProviderThatFailedACallIsCountedAgain()
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                CountingServer server = null!;
+                server = new CountingServer(chat =>
+                {
+                    if (chat == 2) server.FailNextChat = true;
+                    return chat == 5 ? TextStream("Done.") : Command(chat);
+                }) { Reports = tokens => tokens };
+                var run = await CountingRun.CreateAsync(fixture, server);
+                await run.ExecuteAsync();
+                var steps = Steps(server.Take());
+                // The third request was sent twice.
+                Assert.Equal([true, false, false, false, true, false], steps.Select(step => step.Before.Any(call => call.Kind == CountingServer.Count)));
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        private static async Task<(int Reads, int Counts)> CostAsync(CountingRun run, CountingServer server)
+        {
+            using var usage = new NpgsqlUsage();
+            await run.ExecuteAsync();
+            return (usage.Operations.Count(statement => statement.Contains(HarnessReasoningReplaySql.ToolReference("te"), StringComparison.Ordinal)
+                    || statement.Contains(HarnessReasoningReplaySql.ToolReference("tool_executions"), StringComparison.Ordinal)),
+                server.Take().Count(call => call.Kind == CountingServer.Count));
+        }
+
         // Three times before: once for each kind of maintenance, which then mostly had nothing to do, and once for the run.
         [PostgreSqlFact]
         public async Task ARunWithRoomReadsItsConversationOnceAndIsCountedOnceAnew()
@@ -411,24 +473,16 @@ public sealed partial class RunWorkerPostgreSqlTests
             {
                 var server = new CountingServer(chat => chat is 3 or 4 or 5 ? TextStream("Done.") : Command(chat)) { Reports = tokens => tokens };
                 var run = await CountingRun.CreateAsync(fixture, server);
-                async Task<(int Reads, int Counts)> ExecuteAsync(CountingRun next)
-                {
-                    using var usage = new NpgsqlUsage();
-                    await next.ExecuteAsync();
-                    return (usage.Operations.Count(statement => statement.Contains(HarnessReasoningReplaySql.ToolReference("te"), StringComparison.Ordinal)
-                            || statement.Contains(HarnessReasoningReplaySql.ToolReference("tool_executions"), StringComparison.Ordinal)),
-                        server.Take().Count(call => call.Kind == CountingServer.Count));
-                }
 
                 // The second count is of the prompt with the run's status, until the provider's reports are known to be its counts.
-                Assert.Equal((1, 2), await ExecuteAsync(run));
+                Assert.Equal((1, 2), await CostAsync(run, server));
                 await run.QueueAsync("And then?");
-                Assert.Equal((1, 0), await ExecuteAsync(run));
+                Assert.Equal((1, 0), await CostAsync(run, server));
 
                 // Nothing is known of the conversation any more, as after an hour: one count, and the reports still stand.
                 run.Clock.Advance(TimeSpan.FromMinutes(61));
                 await run.QueueAsync("And now?");
-                Assert.Equal((1, 1), await ExecuteAsync(run));
+                Assert.Equal((1, 1), await CostAsync(run, server));
             }
             finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
         }

@@ -74,12 +74,20 @@ internal sealed class PromptTokenBounds(TimeProvider? timeProvider = null)
     }
 
     /// <summary>
+    /// A call to the provider failed. It may come back with another model, so its reports stand for counts only once they were one again.
+    /// </summary>
+    internal void Distrust(Identity identity)
+    {
+        lock (_gate) SetReports(identity, false);
+    }
+
+    /// <summary>
     /// What the provider says the prompt of its reply had. After a counted prompt this only tells whether its reports can stand for
     /// counts: they were the same. After one that was sent without a count, such a report is its count, and is returned.
     /// </summary>
     internal int? Reported(Identity identity, IReadOnlyList<HarnessToolDefinition> tools, IReadOnlyList<HarnessMessage> messages, long? tokens)
     {
-        var most = UpperBound(identity, tools, messages);
+        var compared = Compare(identity, tools, messages, Lifetime);
         var sent = Describe(identity, messages);
         lock (_gate)
         {
@@ -90,8 +98,10 @@ internal sealed class PromptTokenBounds(TimeProvider? timeProvider = null)
                 SetReports(identity, tokens == last.Tokens);
                 return null;
             }
-            // More than any tokenizer can make of the prompt, or nothing: no count, and the next request makes its own.
-            if (!Reports(identity) || tokens is not > 0 || tokens > most || most is null)
+            // More than any tokenizer can make of the prompt, fewer than it had before (the server cut it, or left out what it had
+            // cached), or nothing: no count, and the next request makes its own.
+            if (!Reports(identity) || compared is not { } added || tokens is not > 0
+                || tokens > added.Tokens + PromptMargin + added.Bytes || tokens < added.Tokens - PromptMargin - added.Gone)
             {
                 SetReports(identity, false);
                 return null;
@@ -130,6 +140,7 @@ internal sealed class PromptTokenBounds(TimeProvider? timeProvider = null)
     {
         lock (_gate) return _sent.TryGetValue(runId, out var sent) ? sent.Prompt : null;
     }
+
     /// <summary>The most tokens this prompt can have, or null when only a count can tell.</summary>
     internal long? UpperBound(Identity identity, IReadOnlyList<HarnessToolDefinition> tools, IReadOnlyList<HarnessMessage> messages) =>
         Compare(identity, tools, messages, Lifetime) is { } added ? added.Tokens + PromptMargin + added.Bytes : null;
@@ -173,38 +184,40 @@ internal sealed class PromptTokenBounds(TimeProvider? timeProvider = null)
     internal int? Counted(Identity identity, IReadOnlyList<HarnessToolDefinition> tools, IReadOnlyList<HarnessMessage> messages) =>
         Compare(identity, tools, messages, ProviderMetadataCache.Lifetime) is { Same: true } counted ? counted.Tokens : null;
 
-    // What this prompt has more than the counted one that it differs from least; null when it is no such prompt with something added.
-    private (int Tokens, bool Same, long Bytes)? Compare(Identity identity, IReadOnlyList<HarnessToolDefinition> tools,
+    // What this prompt has more than the counted one that it differs from least, and the reasoning it no longer has; null when it is no
+    // such prompt with something added.
+    private (int Tokens, bool Same, long Bytes, long Gone)? Compare(Identity identity, IReadOnlyList<HarnessToolDefinition> tools,
         IReadOnlyList<HarnessMessage> messages, TimeSpan lifetime)
     {
         Entry?[] counted;
         lock (_gate) counted = [_entries.GetValueOrDefault((identity.ScopeId, false)), _entries.GetValueOrDefault((identity.ScopeId, true))];
         SentMessage[]? current = null;
-        (int Tokens, bool Same, long Bytes)? least = null;
+        (int Tokens, bool Same, long Bytes, long Gone)? least = null;
         foreach (var last in counted)
         {
             if (last is null || messages.Count < last.Messages.Length || !Comparable(last, identity, tools, messages, lifetime)) continue;
             current ??= Describe(identity, messages);
-            if (Added(last.Messages, current, messages) is { } bytes && (least is null || bytes < least.Value.Bytes))
-                least = (last.Tokens, last.Messages.AsSpan().SequenceEqual(current), bytes);
+            if (Added(last.Messages, current, messages) is var (bytes, gone) && (least is null || bytes < least.Value.Bytes))
+                least = (last.Tokens, last.Messages.AsSpan().SequenceEqual(current), bytes, gone);
         }
         return least;
     }
 
-    // The bytes of the messages that came to the counted ones, mostly at the end; a run's status goes before its input. Null when a
-    // counted message is missing or changed.
-    private static long? Added(SentMessage[] counted, SentMessage[] current, IReadOnlyList<HarnessMessage> messages)
+    // The bytes of the messages that came to the counted ones, mostly at the end; a run's status goes before its input. And those of the
+    // reasoning that left them, with the text around it. Null when a counted message is missing or changed.
+    private static (long Bytes, long Gone)? Added(SentMessage[] counted, SentMessage[] current, IReadOnlyList<HarnessMessage> messages)
     {
-        var (bytes, next) = (0L, 0);
+        var (bytes, gone, next) = (0L, 0L, 0);
         for (var index = 0; index < current.Length; index++)
             if (next < counted.Length && current[index].Digest == counted[next].Digest)
             {
                 // Reasoning only ever leaves an earlier turn; were it to come back, it is added text.
                 if (current[index].ReasoningBytes > counted[next].ReasoningBytes) bytes += 6L * current[index].ReasoningBytes;
+                else if (current[index].ReasoningBytes < counted[next].ReasoningBytes) gone += MessageMargin + counted[next].ReasoningBytes;
                 next++;
             }
             else bytes += RenderedBytes(messages[index]) + 6L * current[index].ReasoningBytes;
-        return next == counted.Length ? bytes : null;
+        return next == counted.Length ? (bytes, gone) : null;
     }
 
     private static SentMessage[] Describe(Identity identity, IReadOnlyList<HarnessMessage> messages)
@@ -299,6 +312,28 @@ internal sealed class RunPromptBounds(PromptTokenBounds bounds, PromptTokenBound
 {
     // The room that the latest request was admitted with, when its count waits for the provider's report.
     private (int ContextMaximum, int ReservedTokens)? _awaitsReport;
+    private bool _refused;
+
+    /// <summary>Awaits a call to the provider, whose reports stand for counts no longer when it fails (docs/context.md#counts-per-step).</summary>
+    internal async Task<T> AnsweredAsync<T>(Task<T> call, CancellationToken stopped)
+    {
+        try { return await call; }
+        catch when (!stopped.IsCancellationRequested)
+        {
+            bounds.Distrust(identity);
+            throw;
+        }
+    }
+
+    /// <summary>Whether the latest request went without a count, which would have shown a window that is smaller by now.</summary>
+    internal bool WentUncounted => _awaitsReport is not null;
+
+    /// <summary>The provider refused such a request: this run's next one is counted, whatever other runs learn meanwhile.</summary>
+    internal void Refused()
+    {
+        _awaitsReport = null;
+        _refused = true;
+    }
 
     internal void Record(IReadOnlyList<HarnessMessage> messages, int tokens) => bounds.Record(identity, tools(), messages, tokens);
 
@@ -316,7 +351,7 @@ internal sealed class RunPromptBounds(PromptTokenBounds bounds, PromptTokenBound
     /// </summary>
     internal int? SendsUncounted(IReadOnlyList<HarnessMessage> messages, int contextMaximum, int reservedTokens)
     {
-        if (bounds.Uncounted(identity, tools(), messages, contextMaximum, reservedTokens) is not var (most, about)
+        if (_refused || bounds.Uncounted(identity, tools(), messages, contextMaximum, reservedTokens) is not var (most, about)
             || !HasRoom(most, contextMaximum, reservedTokens)) return null;
         _awaitsReport = (contextMaximum, reservedTokens);
         bounds.Sent(runId, new(about, contextMaximum, Estimated: true));
@@ -328,6 +363,7 @@ internal sealed class RunPromptBounds(PromptTokenBounds bounds, PromptTokenBound
     {
         var awaited = _awaitsReport;
         _awaitsReport = null;
+        _refused = false;
         if (bounds.Reported(identity, tools(), messages, tokens) is not { } counted || awaited is not var (maximum, reserved)) return null;
         bounds.Sent(runId, new(counted, maximum, Estimated: false));
         return (counted, maximum, reserved);

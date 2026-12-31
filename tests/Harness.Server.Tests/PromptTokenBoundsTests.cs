@@ -183,6 +183,35 @@ public sealed class PromptTokenBoundsTests
         Assert.Null(bounds.Reported(Same, Tools, longest, 1_110));
     }
 
+    // A server that cuts the prompt without a word, or reports only what it had not cached, reports less than was counted before.
+    [Fact]
+    public void AReportOfLessThanWasCountedBeforeIsNoCount()
+    {
+        List<HarnessMessage> counted = [HarnessMessage.Instruction("System."), HarnessMessage.User("One."),
+            HarnessMessage.Assistant("Two.", reasoningContent: new string('r', 3_000))];
+        List<HarnessMessage> longer = [.. counted, HarnessMessage.User("Three.")];
+        PromptTokenBounds Trusted()
+        {
+            var bounds = new PromptTokenBounds();
+            bounds.Record(Same, Tools, counted, 10_000);
+            Assert.Null(bounds.Reported(Same, Tools, counted, 10_000));
+            Assert.NotNull(bounds.Uncounted(Same, Tools, longer, 100_000, 1_000));
+            return bounds;
+        }
+        foreach (var report in new[] { 5, 4_096, 9_900 })
+        {
+            var bounds = Trusted();
+            Assert.Null(bounds.Reported(Same, Tools, longer, report));
+            Assert.Null(bounds.Uncounted(Same, Tools, longer, 100_000, 1_000));
+            Assert.InRange(bounds.UpperBound(Same, Tools, longer)!.Value, 10_000, 10_400);
+        }
+        Assert.Equal(10_004, Trusted().Reported(Same, Tools, longer, 10_004));
+        // Reasoning that left the prompt took its tokens with it.
+        List<HarnessMessage> without = [.. longer.Select(message => message.WithoutReasoning())];
+        Assert.Equal(9_100, Trusted().Reported(Same, Tools, without, 9_100));
+        Assert.Null(Trusted().Reported(Same, Tools, without, 6_500));
+    }
+
     [Fact]
     public async Task MetadataIsReadAgainAfterAFailureAChangedSettingAModelChangeOrItsLifetime()
     {

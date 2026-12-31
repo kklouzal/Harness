@@ -1329,7 +1329,7 @@ internal sealed class RunWorker(
         // provider that is down pauses the run here as its generation call does.
         async Task<T> OrPauseAsync<T>(Task<T> admission)
         {
-            try { return await admission; }
+            try { return await bounds.AnsweredAsync(admission, cancellationToken); }
             catch (Exception exception) when (PreTurnOutage(pauses, provider, exception, cancellationToken) is { } outage)
             {
                 if (outage.Kind == ProviderTransientRetry.FailureKind.RateLimited) place?.Refused(outage.RetryAfter);
@@ -1631,6 +1631,7 @@ internal sealed class RunWorker(
             ProviderTransientRetry.Failure? pauseFailure = null;
             RunResumePartial? pausePartial = null;
             var continuationRefusal = false;
+            var uncountedRefusal = false;
             // While the provider limits its rate, the runs on it take turns (RunProviderPlaces).
             RunProviderPlaces.Place.Call? providerCall;
             try { providerCall = place is null ? null : await place.EnterAsync(cancellationToken); }
@@ -1662,7 +1663,7 @@ internal sealed class RunWorker(
                 providerDeadline.CancelAfter(provider.RequestTimeout);
                 using var foregroundActivity = skillActivity?.BeginForeground(provider);
                 providerCallStarted = true;
-                attemptTurn = await RunProviderPlaces.Place.Call.ObserveAsync(providerCall, providerTurnExecutor.ExecuteTurnAsync(
+                attemptTurn = await bounds.AnsweredAsync(RunProviderPlaces.Place.Call.ObserveAsync(providerCall, providerTurnExecutor.ExecuteTurnAsync(
                     provider,
                     new HarnessTurnRequest(
                         continuationMessage is null ? messages : [.. messages, continuationMessage],
@@ -1729,7 +1730,7 @@ internal sealed class RunWorker(
                         Steering: steering,
                         SamplingSeed: retrySeed,
                         ContinueFinalMessage: continuationMessage is not null),
-                    providerTimeout.Token));
+                    providerTimeout.Token)), cancellationToken);
                 if (skillSession is not null) await AcceptSkillsAsync(skillSession, logger, claim.Id, cancellationToken);
             }
             // Retry only an attempt that produced nothing: no content, reasoning or
@@ -1752,6 +1753,14 @@ internal sealed class RunWorker(
             {
                 continuationRefusal = true;
                 LogContinuationRefused(logger, claim, exception.StatusCode);
+            }
+            // Sent without a count, which would have shown that the provider's window is smaller by now: counted and admitted anew.
+            catch (ProviderHttpStatusException exception) when (
+                bounds.WentUncounted && continuationMessage is null && exception.StatusCode is >= 400 and <= 499 and not 429
+                && !cancellationToken.IsCancellationRequested)
+            {
+                bounds.Refused();
+                uncountedRefusal = true;
             }
             // A cut at the output limit is recovered below (OutputLimitContinuation).
             catch (Exception exception) when (
@@ -1858,9 +1867,9 @@ internal sealed class RunWorker(
             if (pauseFailure is not null)
                 throw await PauseRunAsync(pauses!, connectionString, claim, provider, pauseFailure, ResumeState(pausePartial),
                     logger, cancellationToken);
-            if (continuationRefusal)
+            if (continuationRefusal || uncountedRefusal)
             {
-                continuationRefused = true;
+                continuationRefused |= continuationRefusal;
                 deltaBroadcaster?.ResetProviderTurn(claim.OwnerUserId, claim.ConversationId, claim.Id);
                 continue;
             }
