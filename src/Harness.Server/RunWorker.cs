@@ -1943,7 +1943,7 @@ internal sealed class RunWorker(
                                 final.TextualToolCallFailure(providerLabel), cancellationToken)
                             : new InvalidOperationException(BadToolCalls.LimitMessage(providerLabel, TextualToolCall.Problem(textualCall)));
                     }
-                    nonterminalNotice = TextualToolCall.Correction(textualCall, toolCatalog.Tools, badCalls.Plain);
+                    nonterminalNotice = TextualToolCall.Correction(textualCall, toolCatalog.Tools, badCalls.Plain, cut: outputLimitCut is not null);
                     nonterminalReceipt = messageId => $"textual_tool_call_correction:{messageId:D}";
                     nonterminalCapacityFailure =
                         "The provider returned a tool call as plain text, and Harness could not record its correction " +
@@ -3636,7 +3636,7 @@ internal sealed class RunWorker(
         if (logger is null || !logger.IsEnabled(LogLevel.Warning)) return;
         logger.LogWarning(
             "Run {RunId} provider returned tool-call markup for {ToolNames} as plain text ({Defects}); reply {Occurrence} in a row without a valid call (limit {Limit}), nothing executed{Outcome}",
-            claim.Id, string.Join(",", detection.ToolNames),
+            claim.Id, string.Join(",", detection.UnknownTool is null ? detection.ToolNames : [.. detection.ToolNames, "an unknown tool"]),
             detection.Defects.Count == 0 ? "no structural defect recognized" : string.Join("; ", detection.Defects),
             occurrence, BadToolCalls.Limit,
             exhausted ? "; failing the run" : "; returning a correction");

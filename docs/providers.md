@@ -93,7 +93,7 @@ A server can end an accepted stream with an error event instead of a finish reas
 
 A well-formed terminal turn with neither an answer nor a tool call—for example a thinking model that stops inside, or directly after, its reasoning—is an empty terminal response. When that turn produced reasoning and the provider accepts an explicit sampling seed (the OpenAI-compatible TensorFold, vLLM and llama.cpp adapters send it as `seed`), Harness retries the turn once, pending media included, with a seed derived from the run and its position: TensorFold otherwise derives the seed from the prompt and would repeat the identical reply. The stopped attempt's usage is billed; its reasoning is not added to the transcript, and a server warning records the retry (run ID, position, reasoning size and seed; never the reasoning text). If the retry also stops empty, or the turn had no reasoning, or the provider takes no seed (Codex, Claude Code), the run fails: usage and any reasoning are saved first (`…after reasoning; partial output was saved.`). Harness does not continue or reprompt the turn.
 
-A terminal turn whose whole content is tool-call markup naming an advertised tool—an envelope the server's parser rejected and returned as text—is not an answer either. Harness executes nothing from it, keeps the reply, and continues with a runtime correction. See [bad tool calls](#bad-tool-calls) and [tool calls returned as text](development.md#tool-calls-returned-as-text).
+A terminal turn whose whole content is tool-call markup—a call the server's parser rejected and returned as text, whether it names a real tool or not—is not an answer either. Harness executes nothing from it, keeps the reply, and continues with a runtime correction. See [bad tool calls](#bad-tool-calls) and [tool calls returned as text](development.md#tool-calls-returned-as-text).
 
 ### Tool advertisements
 
@@ -143,7 +143,7 @@ Claude Code and Codex answer some bad calls themselves, before Harness sees them
 
 **Output-limit cut.** A response that ends with `finish_reason` `length` is recovered (`OutputLimitContinuation`), cut text at most twice per run:
 
-- Cut in plain assistant text: the partial text is kept as a normal nonterminal assistant message, and a `[Harness output limit]` notice asks the model to continue from where it stopped. The notice is a Harness-authored input append (origin `internal_wake`, receipt `output_limit_continuation:<assistant message id>`), exactly like the [textual tool-call correction](development.md#tool-calls-returned-as-text). Text that is itself tool-call markup gets that correction instead.
+- Cut in plain assistant text: the partial text is kept as a normal nonterminal assistant message, and a `[Harness output limit]` notice asks the model to continue from where it stopped. The notice is a Harness-authored input append (origin `internal_wake`, receipt `output_limit_continuation:<assistant message id>`), exactly like the [textual tool-call correction](development.md#tool-calls-returned-as-text). Text that is itself tool-call markup gets that correction instead, with the advice to write less in one call.
 - Cut while writing tool calls: none of them runs, even one whose JSON looks complete. Each receives the central cut-off receipt (`… reached its output limit (finish_reason length) after N bytes of arguments … so the call was cut off and no tool ran. Resend it as one complete call, splitting long content across smaller calls.`) under its call ID, and the loop continues as after any tool group. It counts as a [bad tool call](#bad-tool-calls), so it does not end the run by itself.
 
 A third cut of text, a cut inside reasoning only, or a cut on the run's final step-limit call fails the run: `…exhausted its completion-token budget (finish_reason 'length'); partial output was saved.`
@@ -328,8 +328,7 @@ in production with Qwen3.8 Flash on 2026-10-10) leaves a payload that no longer 
 when the block is malformed or names an unoffered tool, or when an unclosed quote, backtick or code
 fence in the prose before it makes the call look quoted. Harness does not execute such text; it applies
 the bounded correction in [tool calls returned as text](development.md#tool-calls-returned-as-text),
-which covers both formats but, like TensorFold, does not count a call to an unoffered tool: that reply
-stays an ordinary answer.
+which covers both formats, also when the call names an unoffered tool or is too broken to read.
 
 Optional statistics with explicit provenance are kept separate from native fields:
 

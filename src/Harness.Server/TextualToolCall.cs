@@ -7,18 +7,17 @@ using System.Text.Json;
 // content, no structured call and finish_reason stop. Persisting that text as the
 // run's successful answer silently stops the agent mid-task.
 //
-// Detection is structural and narrow: after trimming, the whole reply must consist
-// of one or more native envelopes inside <tool_call> tags — Qwen XML
-// (<function=NAME> followed only by <parameter=...>...</parameter> blocks) or the
-// JSON {"name":...,"arguments":...} object — and every envelope must name a tool
-// advertised to this run (exactly, or as its unique near-miss). Only repeated
-// openers/closers and a missing final closer are tolerated. Prose, code fences,
-// any other text or an unknown name leave the reply an ordinary answer.
+// Detection is structural: after trimming, the reply ends with native envelopes inside
+// <tool_call> tags — Qwen XML (<function=NAME> followed only by
+// <parameter=...>...</parameter> blocks) or the JSON {"name":...,"arguments":...}
+// object — or with DeepSeek's DSML block (DsmlToolCallBlock). Prose may come before it: a
+// model says what it is about to do, and an unclosed quote, backtick or code fence there
+// is a known reason for a server to leave a real call as text. Markup that anything
+// follows, such as a closing code fence, is an example in an answer.
 //
-// DeepSeek's DSML block (DsmlToolCallBlock) is recognized as well, under the same
-// rule for names. Prose may come before it, because an unclosed quote, backtick or
-// code fence in that prose is a known reason for a server to leave a real call as
-// text; a block that anything follows, such as a closing fence, stays an answer.
+// What the markup says does not decide whether it is a call: a tool that does not exist
+// (the reason many servers leave a call as text) and markup too broken to read are no
+// answer for the user either. They only change what the correction says.
 //
 // A detected call is never executed. Assistant text can echo tool-call markup from
 // untrusted web or tool content, so executing it would add a second, unvalidated
@@ -31,6 +30,7 @@ internal static class TextualToolCall
     internal const string RepeatedCloser = "a repeated </tool_call> closer";
     internal const string MissingCloser = "a missing </tool_call> closer";
     internal const string MissingDsmlCloser = "a missing closing DSML calls tag";
+    internal const string BrokenMarkup = "broken markup";
 
     private const string Opener = "<tool_call>";
     private const string Closer = "</tool_call>";
@@ -42,8 +42,10 @@ internal static class TextualToolCall
     // ToolNames are canonical advertised names (never model text), in first-seen
     // order without duplicates; Defects are the fixed structural descriptions above.
     // EnvelopeCount is the number of calls: a DSML block has one per invoke.
+    // UnknownTool is the first name that is no advertised tool, as the model wrote it but on one line and no longer than a
+    // tool's name can be; the names after it are not read.
     internal sealed record Detection(int EnvelopeCount, IReadOnlyList<string> ToolNames, IReadOnlyList<string> Defects,
-        bool Dsml = false);
+        bool Dsml = false, string? UnknownTool = null);
 
     internal static Detection? Detect(string? content, IReadOnlyList<HarnessToolDefinition> advertised)
     {
@@ -55,58 +57,115 @@ internal static class TextualToolCall
 
     private static Detection? DetectDsml(ReadOnlySpan<char> text, IReadOnlyList<HarnessToolDefinition> advertised)
     {
-        if (DsmlToolCallBlock.Read(text) is not { } block) return null;
-        var names = new List<string>();
-        foreach (var name in block.ToolNames)
-        {
-            // The one place that holds DSML to advertised names, as every envelope is.
-            if (AdvertisedName(name, advertised) is not { } canonical) return null;
-            AddOnce(names, canonical);
-        }
-        return new(block.ToolNames.Count, names, block.MissingCloser ? [MissingDsmlCloser] : [], Dsml: true);
+        if (DsmlToolCallBlock.Read(text) is { } block)
+            return Named(block.ToolNames, block.MissingCloser ? [MissingDsmlCloser] : [], advertised, dsml: true);
+        return DsmlToolCallBlock.IsBrokenCall(text) ? new(1, [], [BrokenMarkup], Dsml: true) : null;
     }
 
     private static Detection? DetectEnvelopes(ReadOnlySpan<char> text, IReadOnlyList<HarnessToolDefinition> advertised)
     {
-        var position = 0;
-        var envelopes = 0;
         var names = new List<string>();
         var defects = new List<string>();
+        if (text.StartsWith(Opener, StringComparison.Ordinal) || text.StartsWith(FunctionOpener, StringComparison.Ordinal))
+        {
+            if (ReadEnvelopes(text, names, defects)) return Named(names, defects, advertised, dsml: false);
+            return IsBrokenEnvelope(text) ? new(1, [], [BrokenMarkup]) : null;
+        }
+        // After prose: from the first opener, or from the last when the prose names or shows one before the call.
+        var last = text.LastIndexOf(Opener, StringComparison.Ordinal);
+        if (last < 0) return null;
+        foreach (var start in (ReadOnlySpan<int>)[text.IndexOf(Opener, StringComparison.Ordinal), last])
+        {
+            names.Clear();
+            defects.Clear();
+            if (ReadEnvelopes(text[start..], names, defects)) return Named(names, defects, advertised, dsml: false);
+        }
+        return IsBrokenLastEnvelope(text[last..]) ? new(1, [], [BrokenMarkup]) : null;
+    }
+
+    // Its first closer ends the reply, and markup or JSON follows its opener: "between <tool_call> and </tool_call>" is a sentence.
+    private static bool IsBrokenLastEnvelope(ReadOnlySpan<char> envelope)
+    {
+        var position = Opener.Length;
+        SkipWhitespace(envelope, ref position);
+        var closer = envelope.IndexOf(Closer, StringComparison.Ordinal);
+        if (closer <= position || envelope[position] is not ('<' or '{')) return false;
+        SkipRepeated(envelope, ref closer, Closer);
+        return closer == envelope.Length;
+    }
+
+    private static Detection Named(IReadOnlyList<string> written, IReadOnlyList<string> defects,
+        IReadOnlyList<HarnessToolDefinition> advertised, bool dsml)
+    {
+        var names = new List<string>();
+        string? unknown = null;
+        foreach (var name in written)
+        {
+            if (AdvertisedName(name, advertised) is not { } canonical)
+            {
+                unknown = TextBounds.BoundDiagnostic(name, HarnessProviderLimits.MaxToolNameLength).ReplaceLineEndings(" ");
+                break;
+            }
+            AddOnce(names, canonical);
+        }
+        return new(written.Count, names, defects, dsml, unknown);
+    }
+
+    // Only envelopes, but not ones that can be read: up to a closing tag that ends the reply, or cut off before any.
+    private static bool IsBrokenEnvelope(ReadOnlySpan<char> text)
+    {
+        if (text.EndsWith(Closer, StringComparison.Ordinal)) return true;
+        // Qwen's coder models can leave the opener out (vLLM's parser for them allows it). Then only a whole call counts.
+        if (!text.StartsWith(Opener, StringComparison.Ordinal)) return text.EndsWith(FunctionCloser, StringComparison.Ordinal);
+        var position = 0;
+        SkipRepeated(text, ref position, Opener);
+        // "<tool_call> is the tag …" is a sentence.
+        return position == text.Length || text[position] is '<' or '{' && !text.Contains(Closer, StringComparison.Ordinal);
+    }
+
+    // One name per envelope, as the model wrote it. False when anything in the reply is not part of a whole envelope.
+    private static bool ReadEnvelopes(ReadOnlySpan<char> text, List<string> names, List<string> defects)
+    {
+        var position = 0;
         var utf8 = default(Utf8Cursor);
         while (position < text.Length)
         {
             var openers = SkipRepeated(text, ref position, Opener);
-            if (openers == 0 || position >= text.Length) return null;
+            if (openers == 0 || position >= text.Length) return false;
             var name = text[position] == '{'
                 ? ReadJsonCall(text, ref position, ref utf8)
                 : ReadXmlCall(text, ref position);
-            if (name is null || AdvertisedName(name, advertised) is not { } canonical) return null;
+            if (name is null) return false;
             SkipWhitespace(text, ref position);
             var closers = SkipRepeated(text, ref position, Closer);
             // Only the final envelope may lack its closer; anything else is prose.
-            if (closers == 0 && position < text.Length) return null;
-            envelopes++;
-            if (!names.Contains(canonical, StringComparer.Ordinal)) names.Add(canonical);
+            if (closers == 0 && position < text.Length) return false;
+            names.Add(name);
             if (openers > 1) AddOnce(defects, RepeatedOpener);
             if (closers > 1) AddOnce(defects, RepeatedCloser);
             if (closers == 0) AddOnce(defects, MissingCloser);
         }
-        return envelopes == 0 ? null : new(envelopes, names, defects);
+        return true;
     }
 
     // The model-facing notice. It names the tool(s) and the recognized defect but
-    // never echoes arguments, which may carry untrusted or bulky text. It follows the
+    // never echoes arguments, which may carry untrusted or bulky text. The name of a tool that does not exist is
+    // answered as in a structured call (ToolCallNormalizer.UnknownToolAdvice). It follows the
     // reply (see RunWorker.PersistNonterminalReplyAsync).
     // Only a model that writes <tool_call> envelopes is told how many to write.
     // plainly: the model keeps doing it, so it is told in one sentence each what not to do and what to do. Neither text
     // depends on how often it was sent.
-    internal static string Correction(Detection detection, IReadOnlyList<HarnessToolDefinition> advertised, bool plainly = false)
+    // cut: the reply reached the output limit.
+    internal static string Correction(Detection detection, IReadOnlyList<HarnessToolDefinition> advertised, bool plainly = false, bool cut = false)
     {
         ArgumentNullException.ThrowIfNull(detection);
         ArgumentNullException.ThrowIfNull(advertised);
-        var name = detection.ToolNames[0];
+        var name = detection.ToolNames.Count > 0 ? detection.ToolNames[0] : null;
         var example = advertised.FirstOrDefault(tool => tool.Name == name) is { } tool ? BadToolCalls.Example(tool) : null;
-        var correct = example is null ? "" : $"A correct call to `{name}` has arguments like {example}. ";
+        var correct = cut ? "The reply was cut off at the output token limit. " + BadToolCalls.WriteLess + " "
+            : detection.UnknownTool is { } unknown
+            ? ToolCallNormalizer.UnknownToolAdvice(unknown, ToolCallNormalizer.ResolveName(unknown, advertised)) + " "
+            : example is null ? "" : $"A correct call to `{name}` has arguments like {example}. ";
         if (plainly)
             return "[Harness runtime correction] Your last replies tried to call tools, and none of those calls ran. The last one was " +
                    Calls(detection) + " written as plain text " + DefectClause(detection) +
@@ -129,10 +188,15 @@ internal static class TextualToolCall
 
     private static string Calls(Detection detection)
     {
-        var names = string.Join(", ", detection.ToolNames.Select(name => $"`{name}`"));
-        return detection.EnvelopeCount == 1
-            ? $"a call to the {names} tool"
-            : $"{detection.EnvelopeCount} tool calls ({names})";
+        var names = detection.ToolNames.Select(name => $"`{name}`");
+        if (detection.UnknownTool is { } unknown) names = names.Append($"the unknown tool '{unknown}'");
+        var listed = string.Join(", ", names);
+        return (detection.EnvelopeCount, listed.Length) switch
+        {
+            (1, 0) => "a tool call",
+            (1, _) => detection.UnknownTool is null ? $"a call to the {listed} tool" : $"a call to {listed}",
+            (var count, _) => $"{count} tool calls ({listed})"
+        };
     }
 
     private static string DefectClause(Detection detection) => detection.Defects.Count switch
