@@ -168,7 +168,7 @@ stack refuses to start without it.
 The server's companion stages build with `docker build --target companion-payloads -f src/Harness.Server/Dockerfile .`.
 
 `scripts/test-web-compression.mjs` uses the same isolated NGINX fixture to verify the web proxy's
-compression contract: build-time precompressed hashed assets (`gzip_static`), gzip for proxied API
+compression contract: hashed assets precompressed at build time (Brotli copies, and `gzip_static` for the rest), gzip for proxied API
 JSON, and uncompressed, incrementally delivered `text/event-stream` responses.
 
 The protocol generator checks managed constants against the authoritative native

@@ -12,6 +12,7 @@ COPY web/ .
 RUN npm run build \
     && find dist -type f \( -name '*.js' -o -name '*.css' -o -name '*.html' -o -name '*.svg' -o -name '*.json' -o -name '*.webmanifest' \) \
         -size +1k -exec gzip -9 -k -n {} + \
+    && node brotli-assets.mjs \
     && harness-record-container-packages apk
 
 FROM nginx:1.31.11-alpine
