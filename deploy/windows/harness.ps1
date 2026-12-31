@@ -46,6 +46,7 @@ $MadeByUs = 'Runs Harness in the background (harness.ps1)' # at most 48 characte
 $LinuxTask = 'Harness'
 $NameTask = 'Harness name'
 $SetupTask = 'Harness setup'
+$CleanTask = 'Harness cleanup'
 $RuleGroup = 'Harness'
 $Ports = 80, 443, 8443
 $MinMemoryGB = 8        # the Linux installer's own minimum
@@ -777,8 +778,8 @@ function Install-Command {
     if ($PSCommandPath -ne $script) { [IO.File]::WriteAllText($script, $Source) }
     [IO.File]::WriteAllText((Join-Path $bin 'harness.cmd'),
         # By its full path: a bare name would first be looked for in the folder the Administrator happens to be in.
-        # On one line, because an uninstall deletes this file while it runs.
-        "@""%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"" -NoProfile -ExecutionPolicy Bypass -File ""%~dp0..\harness.ps1"" %* && exit /b 0 || exit /b 1`r`n")
+        # The goto ends the file but not the line: an uninstall deletes this file, and Windows would look for the rest of it.
+        "@(goto) 2>nul & ""%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"" -NoProfile -ExecutionPolicy Bypass -File ""%~dp0..\harness.ps1"" %*`r`n")
     Edit-MachinePath
 }
 
@@ -899,7 +900,7 @@ function Initialize-Setting($Option) {
     Show-Info "Its files go to $folder, about 20 GB at first."
     Show-Info "Windows gets an account called $Account that only runs this Linux. Nobody can sign in with it."
     Show-Info "You open Harness at https://$name/ on this computer and on every device in your network, and sign in with a password."
-    Show-Info 'It takes about half an hour, most of it downloading. Windows may have to restart once in between.'
+    Show-Info 'It downloads about 5 GB and takes half an hour to an hour. Windows may have to restart once in between.'
     if (-not (Read-Choice 'Go on?')) { throw 'Nothing was changed.' }
     $admin = $Option.Admin
     while (-not $admin) {
@@ -1081,6 +1082,7 @@ function Save-Backup {
 }
 
 function Invoke-Backup {
+    [void](Wait-Harness) # the database may still be starting; one that does not start makes the backup fail with its reason
     if ((Invoke-Guest 'harness backup' -Show).ExitCode) { throw 'The backup failed (see above).' }
     Save-Backup
 }
@@ -1118,6 +1120,7 @@ function Invoke-Restore([string[]]$With) {
 }
 
 function Invoke-Start {
+    Show-Step 'Starting Linux and Harness (up to a few minutes)'
     Invoke-LinuxStart
     Connect-Linux
     Show-Good "Linux is running at $script:Address"
@@ -1133,10 +1136,12 @@ function Invoke-Stop {
 
 # With the server stopped, so that nothing happens after the backup and it can be restored as it is.
 function Save-LastBackup {
-    if (-not (Test-Path (Join-Path $script:Setting.Folder 'disk\ext4.vhdx'))) { Show-Info 'Harness was never installed completely, so there is nothing to back up.'; return }
+    if (-not (Test-Path (Join-Path $script:Setting.Folder 'disk\ext4.vhdx'))) { Show-Info 'There is no complete Harness here, so there is nothing to back up.'; return }
+    Show-Step 'Making a last backup'
     Invoke-LinuxStart
     Connect-Linux
-    if ((Invoke-Guest 'test -x /usr/local/bin/harness').ExitCode) { Show-Info 'Harness was never installed completely, so there is nothing to back up.'; return }
+    if ((Invoke-Guest 'test -x /usr/local/bin/harness').ExitCode) { Show-Info 'There is no complete Harness here, so there is nothing to back up.'; return }
+    [void](Wait-Harness) # as for any backup
     $script:ServerStopped = $true
     $server = 'app.kubernetes.io/name=harness,app.kubernetes.io/component=server'
     $stopped = Invoke-Guest ("k3s kubectl -n harness scale deploy/harness-server --replicas=0 && " +
@@ -1162,13 +1167,20 @@ function Clear-Linux {
     }
     if (Get-TaskState $LinuxTask) { Unregister-ScheduledTask -TaskName $LinuxTask -Confirm:$false }
     if ($sid) {
-        # Windows lets go of the profile a little after the last program of the account has ended.
-        for ($second = 0; $second -lt 60; $second += 5) {
-            $userProfile = Get-CimInstance -ClassName Win32_UserProfile | Where-Object { $_.SID -eq $sid }
-            if (-not $userProfile) { break }
-            try { $userProfile | Remove-CimInstance } catch { Start-Sleep -Seconds 5 }
+        $userProfile = Get-CimInstance -ClassName Win32_UserProfile | Where-Object { $_.SID -eq $sid }
+        try { $userProfile | Remove-CimInstance }
+        catch { # Windows keeps the profile of a background account open until it restarts
+            $clean = "`$ErrorActionPreference = 'Stop'; Get-CimInstance -ClassName Win32_UserProfile | Where-Object { `$_.SID -eq '$sid' } | Remove-CimInstance; Unregister-ScheduledTask -TaskName '$CleanTask' -Confirm:`$false"
+            $task = @{
+                TaskName = $CleanTask
+                Action = New-ScheduledTaskAction -Execute $WindowsPowerShell -Argument (Join-Argument @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', $clean))
+                Trigger = New-ScheduledTaskTrigger -AtStartup
+                Principal = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount # Windows itself
+                Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+            }
+            Register-ScheduledTask @task -Force | Out-Null
+            Show-Info "Windows deletes the last folder, $($userProfile.LocalPath), at its next restart."
         }
-        if ($userProfile) { Show-Warning "Windows still uses the profile folder of $Account. After a restart you can delete it: $($userProfile.LocalPath)" }
         Edit-AccountRight $sid @() -Remove
         Remove-LocalUser -Name $Account
     }
@@ -1178,6 +1190,7 @@ function Clear-Linux {
 
 function Invoke-Uninstall {
     $confirmed = $false
+    $off = (Get-TaskState $LinuxTask) -eq 'Disabled'
     try {
         try { Save-LastBackup }
         catch {
@@ -1188,7 +1201,12 @@ function Invoke-Uninstall {
         $confirmed = (Read-Host 'Type delete to go on') -ceq 'delete'
         if (-not $confirmed) { throw 'Nothing was removed.' }
     }
-    finally { if ($script:ServerStopped -and -not $confirmed) { Resume-Server } } # also after Ctrl+C
+    finally { # also after Ctrl+C
+        if (-not $confirmed) {
+            if ($script:ServerStopped) { Resume-Server }
+            if ($off) { Invoke-LinuxStop } # as it was
+        }
+    }
     Show-Step 'Removing Harness'
     foreach ($port in $Ports) {
         if ((Get-Forward $port) -eq "$($script:Setting.Forwarded)/$port") { [void](Invoke-Program $Netsh @('interface', 'portproxy', 'delete', 'v4tov4', 'listenaddress=0.0.0.0', "listenport=$port")) }

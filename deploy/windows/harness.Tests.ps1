@@ -43,7 +43,7 @@ BeforeAll {
     function Stop-Process { param([Parameter(ValueFromPipeline)]$InputObject, [switch]$Force) process { Add-Call "end $($InputObject.Name) of $($InputObject.UserName) force=$Force" } }
     function Unregister-ScheduledTask { [CmdletBinding(SupportsShouldProcess)] param([string[]]$TaskName) if ($Pc.Tasks.ContainsKey($TaskName[0])) { Add-Call "unregister $TaskName"; $Pc.Tasks.Remove($TaskName[0]) } }
     function New-ScheduledTaskAction { param([string]$Execute, [string]$Argument) "$Execute $Argument" }
-    function New-ScheduledTaskTrigger { param([switch]$AtLogOn, [string]$User) "$User" }
+    function New-ScheduledTaskTrigger { param([switch]$AtLogOn, [switch]$AtStartup, [string]$User) if ($AtStartup) { 'startup' } else { "$User" } }
     function New-ScheduledTaskPrincipal { param([string]$UserId, [string]$LogonType, [string]$RunLevel) "$UserId $LogonType $RunLevel" }
     function New-ScheduledTaskSettingsSet { param([switch]$AllowStartIfOnBatteries, [switch]$DontStopIfGoingOnBatteries) }
     function Register-ScheduledTask { param([string]$TaskName, $Action, $Trigger, $Principal, $Settings, [switch]$Force) Add-Call "sign-in task for $Trigger, $Principal"; $Pc.Tasks[$TaskName] = 'Ready' }
@@ -69,7 +69,7 @@ BeforeAll {
         if ($ClassName -eq 'Win32_UserProfile') { if ($Pc.Account) { [pscustomobject]@{ SID = $Pc.Account.SID; LocalPath = 'C:\Users\HarnessLinux' } } }
         else { [pscustomobject]@{ UserName = 'PC\friend'; HypervisorPresent = $Pc.Hypervisor; TotalPhysicalMemory = 31.8GB } }
     }
-    function Remove-CimInstance { param([Parameter(ValueFromPipeline)]$InputObject) process { Add-Call 'remove profile' } }
+    function Remove-CimInstance { param([Parameter(ValueFromPipeline)]$InputObject) process { Add-Call 'remove profile'; if ($Pc.Refuse -eq 'profile') { throw 'in use' } } }
     function Restart-Computer { Add-Call 'restart Windows' }
 
     # A whole Windows 11 computer, for the flows.
@@ -474,7 +474,7 @@ Describe 'the commands' {
         It 'copies a backup made with the server stopped, then asks, then removes everything but the backups' {
             $Pc.Typed = 'delete'
             Invoke-Test 'uninstall' | Should -Be 0
-            $order = 'guest k3s kubectl -n harness scale deploy/harness-server --replicas=0*', 'guest harness backup', 'copy harness:backup.tar', 'guest systemctl poweroff',
+            $order = 'guest *api/health/ready*', 'guest k3s kubectl -n harness scale deploy/harness-server --replicas=0*', 'guest harness backup', 'copy harness:backup.tar', 'guest systemctl poweroff',
                 'task Harness remove-linux as *', 'unregister Harness', 'remove profile', 'rights remove=True *', 'remove account', 'path remove=True' | ForEach-Object { Get-CallIndex $_ }
             $order | Should -Be ($order | Sort-Object)
             $Pc.Tasks.Count | Should -Be 0; $Pc.Forward.Count | Should -Be 0; $Pc.Rules | Should -BeNullOrEmpty; $Pc.Trusted | Should -BeNullOrEmpty; $Pc.Account | Should -BeNullOrEmpty
@@ -493,6 +493,18 @@ Describe 'the commands' {
             $Pc.Refuse = 'backup'; $Pc.Typed = 'no'
             Invoke-Test 'uninstall' | Should -Be 1
             $Said | Should -Match 'No backup was saved'; $Pc.Account | Should -Not -BeNullOrEmpty
+        }
+        It 'has Windows delete the profile folder at its next start when that is still in use' {
+            $Pc.Refuse = 'profile'; $Pc.Typed = 'delete'
+            Invoke-Test 'uninstall' | Should -Be 0
+            @($Pc.Tasks.Keys) | Should -Be $CleanTask; $Pc.Calls | Should -Contain 'sign-in task for startup, S-1-5-18 ServiceAccount '
+            $Said | Should -Match 'at its next restart'; $Pc.Account | Should -BeNullOrEmpty
+        }
+        It 'turns a stopped Harness off again when nothing is removed' {
+            Invoke-Test 'stop' | Should -Be 0
+            $Pc.Typed = 'no'
+            Invoke-Test 'uninstall' | Should -Be 1
+            $Pc.Tasks[$LinuxTask] | Should -Be 'Disabled'
         }
         It 'leaves alone what others set up: a forwarding that goes elsewhere, a certificate that was there' {
             $Pc.Typed = 'delete'; $Pc.Forward['80'] = '10.0.0.9/80'; $Pc.Trusted += $Second.Thumbprint
