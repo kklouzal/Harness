@@ -441,7 +441,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             string At(string text)
             {
                 var start = Math.Max(0, Math.Min(kept, text.Length) - 60);
-                return JsonSerializer.Serialize(text.Substring(start, Math.Min(200, text.Length - start)), JsonSerializerOptions.Web);
+                return text.Substring(start, Math.Min(200, text.Length - start)).ReplaceLineEndings("\\n");
             }
             void Problem(string what) => problems.Add($"{step}, request {Requests}: {what} The server had read {read} characters and "
                 + $"kept {kept}.\n  before: {At(known)}\n  now:    {At(prompt)}");
@@ -912,10 +912,11 @@ public sealed partial class RunWorkerPostgreSqlTests
         {
             await using var chat = await PromptReuse.CreateAsync(ProviderTypes.LlamaCpp, EarlierReasoning.PreserveThinking, PromptReuse.LargeWindow);
             await chat.AddVoiceDeviceAsync();
+            await chat.SqlAsync("UPDATE runs SET provider_request_timeout_seconds=300 WHERE conversation_id=@id");
             var asked = 0;
             chat.Server.BeforeMetadata = cancelled => Interlocked.Increment(ref asked) == 1
                 ? Task.Delay(Timeout.InfiniteTimeSpan, cancelled) : Task.CompletedTask;
-            await chat.RunAsync().WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            await chat.RunAsync().WaitAsync(TimeSpan.FromSeconds(20), TestContext.Current.CancellationToken);
         }
     }
 }
