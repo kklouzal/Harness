@@ -14,7 +14,7 @@ BeforeAll {
         if (Test-Path $Root) { Remove-Item $Root -Recurse -Force }
         $script:Setting = $null; $script:Address = ''; $script:ServerStopped = $false; $script:Unattended = $true
         $script:Pc = @{ Calls = @(); Guest = @(); Tasks = @{}; Internal = @{}; Account = $null; Rules = @(); Forward = @{}; Trusted = @(); Wsl = '3.0.5.0'; Feature = 'Enabled'
-            Hypervisor = $true; Public = $false; Asked = @(); Typed = ''; Refuse = ''; BackupNames = @('20260101T000000Z-manual'); Installed = $false; Link = 'https://harness.local/#/activate/abc' }
+            RestartDue = $false; Hypervisor = $true; Public = $false; Asked = @(); Typed = ''; Refuse = ''; BackupNames = @('20260101T000000Z-manual'); Installed = $false; Link = 'https://harness.local/#/activate/abc' }
     }
     function Add-Call([string]$Text) { $Pc.Calls += $Text }
     function Get-CallIndex([string]$Like) {
@@ -61,7 +61,7 @@ BeforeAll {
     function Get-NetConnectionProfile { [CmdletBinding()] param([uint32[]]$InterfaceIndex) [pscustomobject]@{ Name = 'Home'; InterfaceIndex = $InterfaceIndex[0]; NetworkCategory = if ($Pc.Public) { 'Public' } else { 'Private' } } }
     function Set-NetConnectionProfile { param([uint32[]]$InterfaceIndex, [string]$NetworkCategory) Add-Call "network $InterfaceIndex $NetworkCategory"; $Pc.Public = $false }
     function Get-WindowsOptionalFeature { param([switch]$Online, [string]$FeatureName) [pscustomobject]@{ State = $Pc.Feature } }
-    function Enable-WindowsOptionalFeature { param([switch]$Online, [string[]]$FeatureName, [switch]$All, [switch]$NoRestart) Add-Call "enable $FeatureName restart=$(-not $NoRestart)"; $Pc.Feature = 'EnablePending' }
+    function Enable-WindowsOptionalFeature { [CmdletBinding()] param([switch]$Online, [string[]]$FeatureName, [switch]$All, [switch]$NoRestart) Add-Call "enable $FeatureName restart=$(-not $NoRestart)"; $Pc.Feature = 'Enabled' } # says so before the restart, too
     function Get-CimInstance {
         param([string]$ClassName)
         if ($ClassName -eq 'Win32_UserProfile') { if ($Pc.Account) { [pscustomobject]@{ SID = $Pc.Account.SID; LocalPath = 'C:\Users\HarnessLinux' } } }
@@ -234,6 +234,8 @@ Describe 'the commands' {
         Mock Get-StartMenuEntry { Join-Path $TestDrive 'Harness.url' }
         Mock Open-Link { Add-Call "open $Url" }
         Mock Get-WslFact { if ($Pc.Wsl) { [pscustomobject]@{ Version = [version]$Pc.Wsl; Program = 'wsl.exe' } } }
+        Mock Test-RestartDue { $Pc.RestartDue }
+        Mock Save-RestartDue { $Pc.RestartDue = $true }
         Mock Get-LanAddress { [pscustomobject]@{ Address = '192.168.1.20'; Prefix = 24; Index = 7 } }
         Mock Get-Forward { "$($Pc.Forward["$Port"])" }
         Mock Register-Background { Add-Call "task $TaskName $Internal as $User"; $Pc.Tasks[$TaskName] = 'Ready'; $Pc.Internal[$TaskName] = $Internal }
@@ -298,8 +300,10 @@ Describe 'the commands' {
             $Pc.Calls | Should -Contain 'install WSL'; $Pc.Calls | Should -Contain 'enable VirtualMachinePlatform restart=False'
             $Pc.Calls | Should -Contain 'sign-in task for PC\friend, PC\friend Interactive Highest'
             $Pc.Calls | Should -Not -Contain 'restart Windows'; $Pc.Account | Should -BeNullOrEmpty
-            $Pc.Feature = 'Enabled'; $script:Unattended = $false; $Pc.Typed = 'no'
             Mock Get-ComputerFact { throw 'checked again' }
+            Invoke-Test 'install' | Should -Be 0 # again, without a restart
+            $Pc.Account | Should -BeNullOrEmpty; $Pc.Tasks.Keys | Should -Contain $SetupTask
+            $Pc.RestartDue = $false; $script:Unattended = $false; $Pc.Typed = 'no'
             Invoke-Test 'install' | Should -Be 0
             $Pc.Tasks.Keys | Should -Not -Contain $SetupTask
             $Pc.Guest -like 'script *' | Should -BeLike '*--hostname study.local --admin bob*'

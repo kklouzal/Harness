@@ -278,9 +278,15 @@ function Get-WslFact {
     if ($record) { [pscustomobject]@{ Version = [version]$record.Version; Program = Join-Path $record.InstallLocation 'wsl.exe' } }
 }
 
+# Until Windows has really restarted: it calls the part that runs Linux "Enabled" at once, and with its fast startup a computer that
+# was shut down goes on where it was. A volatile key lives exactly as long.
+$RestartDue = 'SOFTWARE\Harness needs a restart'
+function Test-RestartDue { Test-Path "HKLM:\$RestartDue" }
+function Save-RestartDue { [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey($RestartDue, 'Default', 'Volatile').Dispose() }
+
 # True when WSL can be used now, false when Windows has to restart first.
 function Install-Wsl {
-    $restart = $false
+    $restart = Test-RestartDue
     $found = Get-WslFact
     if (-not $found -or $found.Version -lt $WslVersion) {
         if ($found) {
@@ -300,12 +306,11 @@ function Install-Wsl {
     }
     $feature = Get-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform
     if ("$($feature.State)" -ne 'Enabled') {
-        if ("$($feature.State)" -ne 'EnablePending') {
-            Show-Step 'Turning on the part of Windows that runs Linux (Virtual Machine Platform)'
-            Enable-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform -All -NoRestart | Out-Null
-        }
+        Show-Step 'Turning on the part of Windows that runs Linux (Virtual Machine Platform)'
+        Enable-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform -All -NoRestart -WarningAction SilentlyContinue | Out-Null
         $restart = $true
     }
+    if ($restart) { Save-RestartDue }
     if (-not $restart -and -not (Get-CimInstance -ClassName Win32_ComputerSystem).HypervisorPresent) {
         throw ('Windows has not started the part that runs Linux. Restart Windows and run this again. If that does not help, open "Terminal (Admin)", ' +
             'run  bcdedit /set hypervisorlaunchtype auto  and restart once more.')
@@ -333,7 +338,7 @@ function Request-Restart {
     if (Read-Choice 'Restart now? Save your work first.' 'no') {
         try { Restart-Computer } catch { Show-Info 'Windows did not restart by itself. Restart it with the Start button.' }
     }
-    else { Show-Info 'Restart Windows with the Start button when it suits you.' }
+    else { Show-Info 'Restart Windows with the Start button when it suits you ("Restart", not "Shut down").' }
 }
 
 # --- the account, and Linux in it -----------------------------------------------------------------------------------
@@ -765,7 +770,8 @@ function Install-Command {
     if ($PSCommandPath -ne $script) { [IO.File]::WriteAllText($script, $Source) }
     [IO.File]::WriteAllText((Join-Path $bin 'harness.cmd'),
         # By its full path: a bare name would first be looked for in the folder the Administrator happens to be in.
-        "@""%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"" -NoProfile -ExecutionPolicy Bypass -File ""%~dp0..\harness.ps1"" %* & exit /b`r`n")
+        # On one line, because an uninstall deletes this file while it runs.
+        "@""%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"" -NoProfile -ExecutionPolicy Bypass -File ""%~dp0..\harness.ps1"" %* && exit /b 0 || exit /b 1`r`n")
     Edit-MachinePath
 }
 
@@ -937,10 +943,10 @@ function Invoke-Install($Option) {
     if (-not (Install-Wsl)) { Request-Restart; return }
 
     if ((Get-TaskState $LinuxTask) -ne 'Running') {
-        Show-Step 'Preparing Linux'
         $secret = Edit-Account
         Protect-Folder $script:Setting.Folder (Get-AccountSid)
         Add-Ubuntu
+        Show-Step 'Starting Linux (the first time it takes a few minutes, and needs the internet)'
         Register-Background -TaskName $LinuxTask -Internal 'run-linux' -User "$env:COMPUTERNAME\$Account" -Secret $secret
         Invoke-LinuxStart
     }
@@ -1238,8 +1244,24 @@ function Invoke-Main([string]$Name, [string[]]$With, $Option) {
     finally { if ($setup) { $setup.Dispose() } }
 }
 
+# In the older kind of window a click selects text, and that halts the setup until someone presses a key.
+function Disable-ClickToSelect {
+    Add-Type -Namespace Harness -Name Window -MemberDefinition @'
+[DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int which);
+[DllImport("kernel32.dll")] static extern bool GetConsoleMode(IntPtr handle, out uint mode);
+[DllImport("kernel32.dll")] static extern bool SetConsoleMode(IntPtr handle, uint mode);
+public static void DisableClickToSelect() {
+    IntPtr input = GetStdHandle(-10);
+    uint mode;
+    if (GetConsoleMode(input, out mode)) SetConsoleMode(input, (mode | 0x80) & ~0x40u); // extended flags, without quick edit
+}
+'@
+    [Harness.Window]::DisableClickToSelect()
+}
+
 # Dot-sourcing (tests) defines the functions without running a command.
 if ($MyInvocation.InvocationName -ne '.') {
+    if ($Window) { Disable-ClickToSelect }
     $code = Invoke-Main -Name $Command -With @($Argument) -Option @{
         Name = $Name; Admin = $Admin; MemoryGB = $MemoryGB; DiskFolder = $DiskFolder; Given = @($PSBoundParameters.Keys)
     }
