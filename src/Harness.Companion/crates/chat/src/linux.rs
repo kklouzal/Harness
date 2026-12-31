@@ -1,7 +1,7 @@
 //! WebKitGTK 6.0, opened at run time: the companion must start on a desktop that does not have it, and one program carries every
 //! role. Everything here runs on the thread that runs GTK, except the orders, which reach it through `g_idle_add`.
 use crate::site::{Site, Verdict, show_script};
-use crate::{NO_ANSWER, Order, Placement, Report, Start, UNTRUSTED, follow_orders, is_gateway_failure, report, state, unreachable_page, user_agent};
+use crate::{NO_ANSWER, Order, Placement, Report, Start, UNTRUSTED, follow_orders, is_gateway_failure, opening_page, report, state, unreachable_page, user_agent};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_double, c_int, c_uint, c_ulong, c_void};
@@ -206,8 +206,8 @@ struct Ui {
     reported: RefCell<Option<Report>>,
     /// A page has been shown, so this computer can show the window.
     shown: Cell<bool>,
-    /// What is shown is this program's own page about a failure, whatever the address says.
-    failed: Cell<bool>,
+    /// What is shown is a page of this program's own, whatever the address says.
+    own_shown: Cell<bool>,
     /// The microphone was allowed: asked once for as long as the window is open.
     microphone: Cell<bool>,
     ended: Cell<Option<Result<(), String>>>,
@@ -254,7 +254,7 @@ pub fn run(start: Start, site: Site) -> Result<(), String> {
             orders: Mutex::new(VecDeque::new()),
             reported: RefCell::new(None),
             shown: Cell::new(false),
-            failed: Cell::new(false),
+            own_shown: Cell::new(false),
             microphone: Cell::new(false),
             ended: Cell::new(None),
         }));
@@ -283,7 +283,8 @@ pub fn run(start: Start, site: Site) -> Result<(), String> {
             (ui.lib.g_idle_add)(take_orders, data as Ptr);
         })
         .map_err(|e| format!("The Harness window could not start: {e}"))?;
-        (lib.webkit_web_view_load_uri)(view, text(&ui.site.address(start.conversation.as_deref())).as_ptr());
+        let address = ui.site.address(start.conversation.as_deref());
+        ui.show_own(&address, &opening_page(&address));
         (lib.gtk_window_present)(window);
         loop {
             (lib.g_main_context_iteration)(std::ptr::null_mut(), 1);
@@ -365,8 +366,8 @@ impl Ui {
     }
 
     fn report_state(&self) {
-        // Nothing of Harness is shown by the page about a failure, so nothing in the window tells of a turn either.
-        let address = if self.failed.get() { String::new() } else { self.address() };
+        // Nothing of Harness is shown by this program's own pages, so nothing in the window tells of a turn either.
+        let address = if self.own_shown.get() { String::new() } else { self.address() };
         // SAFETY: the window is live.
         let state = state(address, unsafe { (self.lib.gtk_window_is_active)(self.window) } != 0);
         if self.reported.borrow().as_ref() != Some(&state) {
@@ -422,11 +423,14 @@ impl Ui {
     }
 
     fn show_failure(&self, address: &str, problem: &str) {
-        self.failed.set(true);
-        let page = text(&unreachable_page(address, problem));
-        // SAFETY: the view is live and the texts outlive the call.
-        unsafe { (self.lib.webkit_web_view_load_alternate_html)(self.view, page.as_ptr(), text(address).as_ptr(), std::ptr::null()) };
+        self.show_own(address, &unreachable_page(address, problem));
         self.report_state();
+    }
+
+    fn show_own(&self, address: &str, page: &str) {
+        self.own_shown.set(true);
+        // SAFETY: the view is live and the texts outlive the call.
+        unsafe { (self.lib.webkit_web_view_load_alternate_html)(self.view, text(page).as_ptr(), text(address).as_ptr(), std::ptr::null()) };
     }
 
     /// A question or a message over the window. `answered` gets the dialog, the result and `data`.
@@ -540,9 +544,9 @@ unsafe extern "C" fn decide_policy(view: Ptr, decision: Ptr, kind: c_int, data: 
         let address = read((lib.webkit_uri_request_get_uri)((lib.webkit_navigation_action_get_request)(action))).unwrap_or_default();
         let verdict = ui.site.judge(&address);
         if verdict == Verdict::Inside {
-            // The page about a failure is no address of Harness's.
+            // A page of this program's own is no address of Harness's.
             if view == ui.view && address != "about:blank" {
-                ui.failed.set(false);
+                ui.own_shown.set(false);
             }
             return 0;
         }

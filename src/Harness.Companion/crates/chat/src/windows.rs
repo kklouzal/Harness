@@ -3,7 +3,7 @@
 //!
 //! Everything here runs on the thread that made the window, except the reading of orders, which sends it a message.
 use crate::site::{Site, Verdict, show_script};
-use crate::{NO_ANSWER, Order, Placement, Report, Start, UNTRUSTED, follow_orders, is_gateway_failure, report, state, unreachable_page, user_agent};
+use crate::{NO_ANSWER, Order, Placement, Report, Start, UNTRUSTED, follow_orders, is_gateway_failure, opening_page, report, state, unreachable_page, user_agent};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -26,7 +26,7 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, Error, HRESULT, HSTRING, Interface, PCWSTR, PWSTR, Result as WinResult, s, w};
 
-pub const ENGINE_HELP: &str = "To get Harness in its own window, install the WebView2 Runtime from Microsoft: https://developer.microsoft.com/microsoft-edge/webview2";
+pub const ENGINE_HELP: &str = "To get Harness in its own window, install the Runtime: developer.microsoft.com/microsoft-edge/webview2";
 
 /// See webview2/README.md.
 const LOADER: &[u8] = include_bytes!("../webview2/WebView2Loader.dll");
@@ -72,9 +72,11 @@ struct Ui {
     reported: RefCell<Option<Report>>,
     /// Where the page was last sent.
     wanted: RefCell<String>,
-    /// The page about a failure is on its way, or shown.
-    failing: Cell<bool>,
-    failed: Cell<bool>,
+    /// A page of this program's own is on its way, or shown.
+    own_coming: Cell<bool>,
+    own_shown: Cell<bool>,
+    /// The page on its way met a certificate this computer does not trust. The end of its navigation does not name that reason.
+    distrusted: Cell<bool>,
     active: Cell<bool>,
     /// The page has been asked whether closing loses something.
     leaving: Cell<bool>,
@@ -116,8 +118,9 @@ pub fn run(start: Start, site: Site) -> Result<(), String> {
             panes: RefCell::new(Vec::new()),
             orders: orders.clone(),
             reported: RefCell::new(None),
-            failing: Cell::new(false),
-            failed: Cell::new(false),
+            own_coming: Cell::new(false),
+            own_shown: Cell::new(false),
+            distrusted: Cell::new(false),
             active: Cell::new(false),
             leaving: Cell::new(false),
             ended: Cell::new(None),
@@ -243,13 +246,14 @@ impl Ui {
         let made = environment.and_then(|environment| {
             *self.environment.borrow_mut() = Some(environment);
             self.fill(self.window, move |pane| match pane {
-                // SAFETY: the view is live, and the address outlives the call.
-                Ok(pane) => unsafe {
-                    let _ = pane.view.Navigate(&HSTRING::from(self.wanted.borrow().as_str()));
+                Ok(pane) => {
+                    let page = opening_page(&self.wanted.borrow());
+                    self.show_own(&page);
                     if self.active.get() {
-                        let _ = pane.controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                        // SAFETY: the view is live.
+                        let _ = unsafe { pane.controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
                     }
-                },
+                }
                 Err(error) => end(error),
             })
         });
@@ -297,7 +301,10 @@ impl Ui {
             let asked = PermissionRequestedEventHandler::create(Box::new(move |_, args| args.map_or(Ok(()), |args| self.permission_requested(&args))));
             view.add_PermissionRequested(&asked, &mut token)?;
             // Without this the engine shows a page of its own, which offers to go on to a server nobody can vouch for.
-            let distrusted = ServerCertificateErrorDetectedEventHandler::create(Box::new(|_, args| args.map_or(Ok(()), |args| args.SetAction(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL))));
+            let distrusted = ServerCertificateErrorDetectedEventHandler::create(Box::new(move |_, args| {
+                self.distrusted.set(self.distrusted.get() || main);
+                args.map_or(Ok(()), |args| args.SetAction(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL))
+            }));
             view.cast::<ICoreWebView2_14>()?.add_ServerCertificateErrorDetected(&distrusted, &mut token)?;
             let titled = DocumentTitleChangedEventHandler::create(Box::new(move |view, _| {
                 let title = view.map(|view| read(|out| view.DocumentTitle(out))).unwrap_or_default();
@@ -350,14 +357,15 @@ impl Ui {
         // SAFETY: the arguments are live during their event.
         unsafe {
             let address = read(|out| args.Uri(out));
-            // The page about a failure, which this program wrote, arrives as an address with the whole page in it.
-            if window == self.window && self.failing.take() && address.starts_with("data:text/html") {
+            // A page this program wrote arrives as an address with the whole page in it.
+            if window == self.window && self.own_coming.take() && address.starts_with("data:text/html") {
                 return Ok(());
             }
             let verdict = self.site.judge(&address);
             if verdict == Verdict::Inside {
                 if window == self.window && address != "about:blank" {
-                    self.failed.set(false);
+                    self.own_shown.set(false);
+                    self.distrusted.set(false);
                     *self.wanted.borrow_mut() = address;
                 }
                 return Ok(());
@@ -389,13 +397,9 @@ impl Ui {
             return Ok(());
         }
         self.show_failure(match status {
+            _ if self.distrusted.get() => UNTRUSTED,
             // Another page, or this program's own rule, took its place.
             COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED => return Ok(()),
-            COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT
-            | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED
-            | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED
-            | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID
-            | COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS => UNTRUSTED,
             COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED => "This computer did not find Harness's address on the network.",
             COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED => "This computer is not connected to a network.",
             _ => NO_ANSWER,
@@ -451,8 +455,8 @@ impl Ui {
     }
 
     fn report_state(&self) {
-        // Nothing of Harness is shown by the page about a failure, so nothing in the window tells of a turn either.
-        let state = state(if self.failed.get() { String::new() } else { self.address() }, self.active.get());
+        // Nothing of Harness is shown by this program's own pages, so nothing in the window tells of a turn either.
+        let state = state(if self.own_shown.get() { String::new() } else { self.address() }, self.active.get());
         if self.reported.borrow().as_ref() != Some(&state) {
             report(&state);
             *self.reported.borrow_mut() = Some(state);
@@ -460,14 +464,18 @@ impl Ui {
     }
 
     fn show_failure(&self, problem: &str) {
-        self.failed.set(true);
-        self.failing.set(true);
         let page = unreachable_page(&self.wanted.borrow(), problem);
+        self.show_own(&page);
+        self.report_state();
+    }
+
+    fn show_own(&self, page: &str) {
+        self.own_shown.set(true);
+        self.own_coming.set(true);
         if let Some(pane) = self.pane(self.window) {
             // SAFETY: the view is live and the text outlives the call.
             let _ = unsafe { pane.view.NavigateToString(&HSTRING::from(page)) };
         }
-        self.report_state();
     }
 
     fn follow(&self, order: Order) {
@@ -480,7 +488,7 @@ impl Ui {
             let _ = SetForegroundWindow(self.window);
             let Some(id) = conversation else { return };
             match self.pane(self.window) {
-                Some(pane) if !self.failed.get() && self.site.is_app(&self.address()) => {
+                Some(pane) if !self.own_shown.get() && self.site.is_app(&self.address()) => {
                     let _ = pane.view.ExecuteScript(&HSTRING::from(show_script(&self.site, &id)), None);
                 }
                 Some(pane) => {
@@ -494,7 +502,7 @@ impl Ui {
 
     /// The person closes the window. The page may ask first, when a queued message or a file would be lost.
     fn ask_to_close(&'static self) {
-        let pane = self.pane(self.window).filter(|_| !self.failed.get());
+        let pane = self.pane(self.window).filter(|_| !self.own_shown.get());
         let Some(pane) = pane else { return self.close() };
         if self.leaving.replace(true) {
             return;

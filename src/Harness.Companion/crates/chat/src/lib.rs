@@ -136,15 +136,30 @@ fn is_gateway_failure(status: i64) -> bool {
     (502..=504).contains(&status)
 }
 
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// A page of this program's own, which goes to Harness after so many seconds. It stays until Harness answers.
+fn own_page(address: &str, seconds: u32, content: &str) -> String {
+    format!(
+        "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"{seconds}; url={}\"><title>Harness</title>\
+<style>:root{{color-scheme:light dark}}body{{font:16px system-ui,sans-serif;display:grid;place-content:center;min-height:90vh;margin:0 auto;max-width:34rem;padding:0 1rem}}</style>\
+{content}</html>",
+        escape(address)
+    )
+}
+
+/// The first page: a computer that is off, or a network away from Harness, can take half a minute to give no answer. Its text waits a
+/// second, so that it does not flash by when Harness answers at once.
+fn opening_page(address: &str) -> String {
+    own_page(address, 0, "<style>h1{animation:late 0s 1s backwards}@keyframes late{from{visibility:hidden}}</style><h1>Opening Harness\u{2026}</h1>")
+}
+
 /// The page shown when Harness cannot be reached. It tries again by itself, since a server that restarts comes back.
 fn unreachable_page(address: &str, problem: &str) -> String {
-    let escape = |text: &str| text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
-    let (address, problem) = (escape(address), escape(problem));
-    format!(
-        "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"10; url={address}\"><title>Harness</title>\
-<style>:root{{color-scheme:light dark}}body{{font:16px system-ui,sans-serif;display:grid;place-content:center;min-height:90vh;margin:0 auto;max-width:34rem;padding:0 1rem}}</style>\
-<h1>Harness could not be opened</h1><p>{problem}</p><p>This window tries again every 10 seconds. <a href=\"{address}\">Try now</a></p></html>"
-    )
+    let content = format!("<h1>Harness could not be opened</h1><p>{}</p><p>This window tries again every 10 seconds. <a href=\"{}\">Try now</a></p>", escape(problem), escape(address));
+    own_page(address, 10, &content)
 }
 
 #[cfg(test)]
@@ -194,6 +209,8 @@ mod tests {
     fn a_servers_words_cannot_become_markup_in_the_page() {
         let page = unreachable_page("https://h.example/?a=1&b=\"2\"", "<script>x</script>");
         assert!(!page.contains("<script>") && page.contains("&lt;script&gt;x"));
-        assert!(page.contains("url=https://h.example/?a=1&amp;b=&quot;2&quot;"));
+        for page in [page, opening_page("https://h.example/?a=1&b=\"2\"")] {
+            assert!(page.contains("url=https://h.example/?a=1&amp;b=&quot;2&quot;\""));
+        }
     }
 }
