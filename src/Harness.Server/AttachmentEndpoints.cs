@@ -352,14 +352,14 @@ internal static class AttachmentEndpoints
         Guid attachmentId, HttpResponse response, IConfiguration configuration, CurrentIdentity identity, MediaMemoryGate memory,
         CancellationToken cancellationToken)
     {
-        const string sql = """
-            SELECT content, original_file_name
-            FROM message_attachments
-            WHERE id=@id AND owner_user_id=@owner AND message_id IS NOT NULL;
+        const string sql = $"""
+            SELECT {AttachmentSql.Content}, a.original_file_name
+            FROM message_attachments a
+            WHERE a.id=@id AND a.owner_user_id=@owner AND a.message_id IS NOT NULL;
             """;
         var connectionString = configuration.GetConnectionString("Postgres")!;
         if (await ReserveForResponseAsync(connectionString, """
-            SELECT octet_length(content) FROM message_attachments
+            SELECT byte_length::integer FROM message_attachments
             WHERE id=@id AND owner_user_id=@owner AND message_id IS NOT NULL;
             """, attachmentId, identity.User.Id, response, memory, cancellationToken) is { } refused) return refused;
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, identity.User.Id, cancellationToken);
@@ -399,14 +399,14 @@ internal static class AttachmentEndpoints
             WHERE t.id=@id AND a.owner_user_id=@owner
               AND t.provider_tool_name=ANY(@tools) AND t.status='succeeded' AND a.kind=@kind;
             """;
-        var sql = generated is not null ? "SELECT a.content, a.kind, a.media_type, encode(a.sha256, 'hex') " + GeneratedFrom : """
-            SELECT content, kind, media_type, encode(sha256, 'hex')
-            FROM message_attachments
-            WHERE id=@id AND owner_user_id=@owner;
+        var sql = generated is not null ? $"SELECT {AttachmentSql.Content}, a.kind, a.media_type, encode(a.sha256, 'hex') " + GeneratedFrom : $"""
+            SELECT {AttachmentSql.Content}, a.kind, a.media_type, encode(a.sha256, 'hex')
+            FROM message_attachments a
+            WHERE a.id=@id AND a.owner_user_id=@owner;
             """;
         var connectionString = configuration.GetConnectionString("Postgres")!;
-        if (await ReserveForResponseAsync(connectionString, generated is not null ? "SELECT octet_length(a.content) " + GeneratedFrom
-            : "SELECT octet_length(content) FROM message_attachments WHERE id=@id AND owner_user_id=@owner;",
+        if (await ReserveForResponseAsync(connectionString, generated is not null ? "SELECT a.byte_length::integer " + GeneratedFrom
+            : "SELECT byte_length::integer FROM message_attachments WHERE id=@id AND owner_user_id=@owner;",
             id, identity.User.Id, response, memory, cancellationToken, generated) is { } refused) return refused;
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, identity.User.Id, cancellationToken);
         await using var command = new NpgsqlCommand(sql, ownerDb.Connection);

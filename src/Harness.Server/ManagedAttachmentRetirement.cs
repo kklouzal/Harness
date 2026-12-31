@@ -386,6 +386,11 @@ internal static class ManagedAttachmentRetirements
         && name == copy.FileName && new[] { "inbox", "outbox", ".harness/inbox", ".harness/outbox" }
             .Any(area => copy.WorkspacePath == $"{area}/{copy.Id:D}/{name}");
 
+    /// <summary>True when the row names a file of its own. A branch's row (ConversationBranchCopy) names its original's.</summary>
+    internal static bool HasOwnFile(ManagedAttachmentRetirement copy) =>
+        copy.WorkspacePath.Contains($"/{copy.Id:D}/", StringComparison.Ordinal);
+    internal static string OwnFileSql(string alias) => $"strpos({alias}.workspace_relative_path, '/'||{alias}.id::text||'/')>0";
+
     internal static async Task<bool> LockOwnerAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid owner, CancellationToken token)
     {

@@ -74,10 +74,11 @@ internal static class ConversationDirectory
 
     /// <summary>
     /// When the conversation was last active, for a query whose conversation row is aliased <c>c</c>: its newest
-    /// run's start, else its creation; null only for a conversation older than schema 21 without a turn.
+    /// run's start, else its creation (also a branch's, whose first turns are older than itself); null only for a
+    /// conversation older than schema 21 without a turn.
     /// </summary>
     internal const string LastActivitySql =
-        "COALESCE((SELECT max(r.created_at) FROM runs r WHERE r.conversation_id=c.id AND r.owner_user_id=c.owner_user_id), c.created_at)";
+        "GREATEST((SELECT max(r.created_at) FROM runs r WHERE r.conversation_id=c.id AND r.owner_user_id=c.owner_user_id), c.created_at)";
 }
 
 /// <summary>One <c>conversations-changed</c> event: a conversation of <c>AgentId</c> was created, changed or deleted,

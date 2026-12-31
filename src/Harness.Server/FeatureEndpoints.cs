@@ -1236,7 +1236,7 @@ internal static class FeatureEndpoints
                       c.provider_id, p.name, c.selected_model, c.reasoning_effort,
                       (SELECT cc.project_id FROM coding_conversations cc WHERE cc.conversation_id = c.id),
                       (SELECT t.parent_conversation_id FROM team_members t WHERE t.conversation_id = c.id),
-                      {ChannelChatterEndpoints.ChatterConversationSql}
+                      {ChannelChatterEndpoints.ChatterConversationSql}, {ConversationOrigin.ColumnsSql("c")}
             """, connection, transaction))
         {
             command.Parameters.AddWithValue("conversation", conversationId);
@@ -1247,7 +1247,7 @@ internal static class FeatureEndpoints
             command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken)) return ApiErrors.NotFound("conversation");
-            response = ReadConversationResponse(reader) with { ChannelChatter = reader.GetBoolean(10) };
+            response = ReadConversationResponse(reader) with { ChannelChatter = reader.GetBoolean(10), BranchedFrom = ConversationOrigin.Read(reader, 11) };
         }
         await transaction.CommitAsync(cancellationToken);
         deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
@@ -2520,7 +2520,7 @@ internal static class FeatureEndpoints
             return Invalid($"Title must contain 1 to {MaxConversationTitleLength} characters after trimming.");
         }
 
-        const string sql = $"""
+        var sql = $"""
             UPDATE conversations
             SET title = @title
             WHERE id = @id AND owner_user_id = @owner_user_id
@@ -2529,7 +2529,8 @@ internal static class FeatureEndpoints
                 selected_model, reasoning_effort,
                 (SELECT cc.project_id FROM coding_conversations cc WHERE cc.conversation_id = conversations.id),
                 (SELECT t.parent_conversation_id FROM team_members t WHERE t.conversation_id = conversations.id),
-                (SELECT {ChannelChatterEndpoints.ChatterConversationSql} FROM conversations c WHERE c.id = conversations.id);
+                (SELECT {ChannelChatterEndpoints.ChatterConversationSql} FROM conversations c WHERE c.id = conversations.id),
+                {ConversationOrigin.ColumnsSql("conversations")};
             """;
 
         await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
@@ -2544,7 +2545,7 @@ internal static class FeatureEndpoints
             return ApiErrors.NotFound("conversation");
         }
 
-        var response = ReadConversationResponse(reader) with { ChannelChatter = reader.GetBoolean(10) };
+        var response = ReadConversationResponse(reader) with { ChannelChatter = reader.GetBoolean(10), BranchedFrom = ConversationOrigin.Read(reader, 11) };
         await reader.DisposeAsync();
         await ownerDb.CommitAsync(cancellationToken);
         deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
@@ -3766,7 +3767,10 @@ internal static class FeatureEndpoints
         // The scheduled job whose own conversation this is, which the web opens as the job's run history; only
         // GET /api/conversations?ids= can name such a conversation.
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-        Guid? CronJobId = null);
+        Guid? CronJobId = null,
+        // The conversation this one was branched from (ConversationBranchService), while that one exists.
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        ConversationOrigin? BranchedFrom = null);
 
     /// <summary>Reads the ten conversation columns, in <see cref="ConversationResponse"/> order.</summary>
     internal static ConversationResponse ReadConversationResponse(NpgsqlDataReader reader) => new(

@@ -21,8 +21,13 @@ internal static class AttachmentSql
         ELSE '' END
         """;
 
-    // Used in a message_attachments SELECT with @text_prefix_bytes supplied.
-    internal const string TextPrefix = """
+    // The bytes of the message_attachments row a: its own, or those of the row it shares them with (content_of: a branch's
+    // copy of a file). Their length is byte_length.
+    internal const string Content =
+        "COALESCE(a.content, (SELECT holder.content FROM message_attachments holder WHERE holder.id=a.content_of))";
+
+    // Used in a SELECT from message_attachments a with @text_prefix_bytes supplied.
+    internal const string TextPrefix = $"""
         CASE WHEN btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) LIKE 'text/%'
                    OR btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) IN (
                        'application/json', 'application/ld+json',
@@ -30,7 +35,7 @@ internal static class AttachmentSql
                        'application/javascript', 'application/x-javascript')
                    OR btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) LIKE 'application/%+json'
                    OR btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) LIKE 'application/%+xml'
-             THEN substring(content from 1 for @text_prefix_bytes)
+             THEN substring({Content} from 1 for @text_prefix_bytes)
              ELSE NULL END
         """;
 }

@@ -734,7 +734,9 @@ internal sealed class SubagentStore(
                     ? item.BranchStatus == "parked" ? work + " (branch parked)" : work : "none",
         }.Where(entry => entry.Value is not null).ToDictionary());
         var missing = handles?.Where(handle => !handle.Contains('#') && items.All(item => item.Handle != handle))
-            .Select(handle => new Dictionary<string, object?> { ["handle"] = handle, ["state"] = "unknown" }) ?? [];
+            .Select(handle => new Dictionary<string, object?> { ["handle"] = handle, ["state"] = "unknown" }).ToArray() ?? [];
+        if (missing.Length > 0 && await ConversationBranchNote.IsBranchAsync(connection, transaction, parent.OwnerUserId, parent.ConversationId, token))
+            foreach (var item in missing) item["note"] = ConversationBranchNote.Unknown;
         // The provider tokens of every member below this agent, nested ones and retired ones included: the whole team for
         // its root, the agent's own sub-team for a member (the agent's own runs are its own context).
         string teamTokens;

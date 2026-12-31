@@ -942,20 +942,20 @@ internal sealed partial class MemoryStore
                     AND suppression.agent_id = @agent_id
                     AND suppression.memory_id IN (@memory_id, m.id));
 
-            SELECT attachment.original_file_name, attachment.kind, attachment.media_type,
-                   attachment.byte_length, encode(attachment.sha256, 'hex'),
-                   CASE WHEN btrim(lower(split_part(COALESCE(attachment.media_type, ''), ';', 1))) LIKE 'text/%'
-                              OR btrim(lower(split_part(COALESCE(attachment.media_type, ''), ';', 1))) IN (
+            SELECT a.original_file_name, a.kind, a.media_type,
+                   a.byte_length, encode(a.sha256, 'hex'),
+                   CASE WHEN btrim(lower(split_part(COALESCE(a.media_type, ''), ';', 1))) LIKE 'text/%'
+                              OR btrim(lower(split_part(COALESCE(a.media_type, ''), ';', 1))) IN (
                                   'application/json', 'application/ld+json',
                                   'application/xml', 'application/yaml', 'application/x-yaml',
                                   'application/javascript', 'application/x-javascript')
-                              OR btrim(lower(split_part(COALESCE(attachment.media_type, ''), ';', 1))) LIKE 'application/%+json'
-                              OR btrim(lower(split_part(COALESCE(attachment.media_type, ''), ';', 1))) LIKE 'application/%+xml'
-                        THEN substring(attachment.content from 1 for @text_prefix_bytes)
+                              OR btrim(lower(split_part(COALESCE(a.media_type, ''), ';', 1))) LIKE 'application/%+json'
+                              OR btrim(lower(split_part(COALESCE(a.media_type, ''), ';', 1))) LIKE 'application/%+xml'
+                        THEN substring({AttachmentSql.Content} from 1 for @text_prefix_bytes)
                         ELSE NULL END,
-                   octet_length(attachment.content) > @text_prefix_bytes
-            FROM message_attachments attachment
-            JOIN messages message ON message.id=attachment.message_id
+                   a.byte_length > @text_prefix_bytes
+            FROM message_attachments a
+            JOIN messages message ON message.id=a.message_id
             JOIN conversations conversation
               ON conversation.id=message.conversation_id
              AND conversation.owner_user_id=@owner_user_id
@@ -974,7 +974,7 @@ internal sealed partial class MemoryStore
               AND message.owner_user_id=@owner_user_id
               AND {TranscriptVisibility.MessageSql("message")}
               AND (memory.memory_id IS NOT NULL OR retirement.memory_id IS NOT NULL)
-            ORDER BY attachment.ordinal, attachment.id;
+            ORDER BY a.ordinal, a.id;
             """;
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
@@ -1456,8 +1456,8 @@ internal sealed partial class MemoryStore
             SELECT message_id, original_file_name, kind, media_type, byte_length,
                    encode(sha256, 'hex'),
                    {AttachmentSql.TextPrefix},
-                   octet_length(content) > @text_prefix_bytes
-            FROM message_attachments
+                   byte_length > @text_prefix_bytes
+            FROM message_attachments a
             WHERE message_id = ANY(@source_message_ids)
             ORDER BY message_id, ordinal, id;
             """;

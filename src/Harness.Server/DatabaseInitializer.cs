@@ -3114,6 +3114,7 @@ internal sealed class DatabaseInitializer(
             WHERE conrelid='message_attachments'::regclass AND contype='c'
                 AND conkey && size_columns
                 AND conname<>'message_attachments_byte_length_check'
+                AND conname<>'message_attachments_content_holder_check' -- Which row holds the bytes (ConversationBranchSchema), not how many.
                 AND pg_get_expr(conbin,conrelid) <> content_expression
             ORDER BY conname LIMIT 1;
             IF independent_constraint IS NOT NULL THEN
@@ -3462,7 +3463,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 65;
+    internal const int SchemaVersion = 67;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3914,6 +3915,9 @@ internal sealed class DatabaseInitializer(
             await wordingCause.ExecuteNonQueryAsync(cancellationToken);
         if (installedVersion is > 0 and < 65)
             await MemoryWikiWording.CleanStoredPagesAsync(connection, transaction, cancellationToken);
+        // Schema 67: branches of conversations (ConversationBranchSchema), after the tables they copy and the triggers it narrows.
+        await using (var branches = new NpgsqlCommand(ConversationBranchSchema.Sql, connection, transaction))
+            await branches.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);
