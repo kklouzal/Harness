@@ -1,16 +1,20 @@
-# Tests of harness.ps1, run by scripts/test-harness-windows in Microsoft's PowerShell container. Hyper-V and Windows are
+# Tests of harness.ps1, run by scripts/test-harness-windows in Microsoft's PowerShell container. Windows, WSL and Linux are
 # replaced by the functions below, which take the parameters Microsoft documents for the real commands: a misspelt one fails.
 
 BeforeAll {
     $env:HARNESS_ROOT = Join-Path $TestDrive 'Harness'
+    $env:COMPUTERNAME = 'PC'
+    $env:USERPROFILE = Join-Path $TestDrive 'profile'
+    New-Item -ItemType Directory $env:USERPROFILE | Out-Null
     . (Join-Path $PSScriptRoot 'harness.ps1')
+    $script:Linux = Join-Path $Root 'linux'
 
     # The computer: what the replaced commands act on, and the calls that changed something, in order.
     function Reset-Computer {
         if (Test-Path $Root) { Remove-Item $Root -Recurse -Force }
-        $script:Address = ''; $script:ServerStopped = $false; $script:Unattended = $true
-        $script:Pc = @{ Vm = $null; Switches = @(); Calls = @(); Guest = @(); Refuse = ''; BackupNames = @('20260101T000000Z-manual'); FirstStartDone = $true; OtherVmOnSwitch = $false
-            Typed = ''; Routed = @(3); Adapters = @((Get-Adapter 'Ethernet' 3 14)) }
+        $script:Setting = $null; $script:Address = ''; $script:ServerStopped = $false; $script:Unattended = $true
+        $script:Pc = @{ Calls = @(); Guest = @(); Tasks = @{}; Internal = @{}; Account = $null; Rules = @(); Forward = @{}; Trusted = @(); Wsl = '3.0.5.0'; Feature = 'Enabled'
+            Hypervisor = $true; Public = $false; Asked = @(); Typed = ''; Refuse = ''; BackupNames = @('20260101T000000Z-manual'); Installed = $false; Link = 'https://harness.local/#/activate/abc' }
     }
     function Add-Call([string]$Text) { $Pc.Calls += $Text }
     function Get-CallIndex([string]$Like) {
@@ -18,418 +22,390 @@ BeforeAll {
         throw "no call like $Like in: $($Pc.Calls -join ' | ')"
     }
 
-    function Get-VM { [CmdletBinding()] param([string[]]$Name) if ($Pc.Vm) { [pscustomobject]$Pc.Vm } }
-    function New-VM {
-        param([string]$Name, [int16]$Generation, [long]$MemoryStartupBytes, [string]$VHDPath, [string]$SwitchName)
-        Add-Call "New-VM gen$Generation $SwitchName"
-        $Pc.Vm = @{ Name = $Name; State = 'Off'; MemoryStartup = $MemoryStartupBytes; ProcessorCount = 1; Notes = ''; Disk = $VHDPath; Switch = $SwitchName; Dvd = $null; Mac = '' }
+    function Get-ScheduledTask { [CmdletBinding()] param([string[]]$TaskName) if ($Pc.Tasks.ContainsKey($TaskName[0])) { [pscustomobject]@{ State = $Pc.Tasks[$TaskName[0]] } } }
+    function Start-ScheduledTask {
+        param([string]$TaskName)
+        Add-Call "start $TaskName"
+        $Pc.Tasks[$TaskName] = 'Running'
+        if ($TaskName -ne $LinuxTask) { return }
+        $folder = $script:Setting.Folder
+        if ($Pc.Internal[$TaskName] -eq 'remove-linux') { Remove-Item (Join-Path $folder 'disk') -Recurse; $Pc.Tasks[$TaskName] = 'Ready'; return }
+        if ($Pc.Refuse -eq 'linux') { Set-Content (Join-Path $folder 'log.txt') 'failed: no memory'; return }
+        New-Item -ItemType Directory (Join-Path $folder 'disk') -Force | Out-Null
+        Set-Content (Join-Path $folder 'disk/ext4.vhdx') 'disk'
+        Remove-Item (Join-Path $folder 'ubuntu.wsl') -ErrorAction SilentlyContinue
+        Set-Content (Join-Path $folder 'address') '172.20.0.5 ssh-ed25519 AAAAhost'
     }
-    function Set-VM {
-        param([string[]]$Name, [switch]$StaticMemory, [long]$MemoryStartupBytes, [long]$ProcessorCount, [string]$Notes, [string]$AutomaticStartAction,
-            [int]$AutomaticStartDelay, [string]$AutomaticStopAction, [bool]$AutomaticCheckpointsEnabled)
-        Add-Call "Set-VM static=$StaticMemory start=$AutomaticStartAction stop=$AutomaticStopAction checkpoints=$AutomaticCheckpointsEnabled"
-        $Pc.Vm.MemoryStartup = $MemoryStartupBytes; $Pc.Vm.ProcessorCount = $ProcessorCount; $Pc.Vm.Notes = $Notes
+    function Enable-ScheduledTask { param([string]$TaskName) $Pc.Tasks[$TaskName] = 'Ready' }
+    function Disable-ScheduledTask { param([string]$TaskName) Add-Call "disable $TaskName"; $Pc.Tasks[$TaskName] = 'Disabled' }
+    function Stop-ScheduledTask { param([string]$TaskName) }
+    function Unregister-ScheduledTask { [CmdletBinding(SupportsShouldProcess)] param([string[]]$TaskName) if ($Pc.Tasks.ContainsKey($TaskName[0])) { Add-Call "unregister $TaskName"; $Pc.Tasks.Remove($TaskName[0]) } }
+    function New-ScheduledTaskAction { param([string]$Execute, [string]$Argument) "$Execute $Argument" }
+    function New-ScheduledTaskTrigger { param([switch]$AtLogOn, [string]$User) "$User" }
+    function New-ScheduledTaskPrincipal { param([string]$UserId, [string]$LogonType, [string]$RunLevel) "$UserId $LogonType $RunLevel" }
+    function New-ScheduledTaskSettingsSet { param([switch]$AllowStartIfOnBatteries, [switch]$DontStopIfGoingOnBatteries) }
+    function Register-ScheduledTask { param([string]$TaskName, $Action, $Trigger, $Principal, $Settings, [switch]$Force) Add-Call "sign-in task for $Trigger, $Principal"; $Pc.Tasks[$TaskName] = 'Ready' }
+
+    function Get-LocalUser { [CmdletBinding()] param([string[]]$Name) $Pc.Account }
+    function New-LocalUser {
+        param([string]$Name, [securestring]$Password, [string]$Description, [switch]$PasswordNeverExpires, [switch]$AccountNeverExpires, [switch]$UserMayNotChangePassword)
+        if ($Description.Length -gt 48) { throw 'The description is too long.' }
+        Add-Call "account $Name"; $Pc.Account = [pscustomobject]@{ Name = $Name; SID = 'S-1-5-21-1-2-3-1005'; Description = $Description }
     }
-    function Set-VMFirmware { param([string[]]$VMName, [string]$EnableSecureBoot, [string]$SecureBootTemplate) Add-Call "firmware $EnableSecureBoot $SecureBootTemplate" }
-    function Set-VMNetworkAdapter { param([string]$VMName, [string]$StaticMacAddress) $Pc.Vm.Mac = $StaticMacAddress }
-    function Get-VMHardDiskDrive { param([string[]]$VMName) [pscustomobject]@{ Path = $Pc.Vm.Disk } }
-    function Get-VMDvdDrive { param([string[]]$VMName) if ($null -ne $Pc.Vm.Dvd) { [pscustomobject]@{ Path = $Pc.Vm.Dvd } } }
-    function Add-VMDvdDrive { param([string[]]$VMName, [string]$Path) $Pc.Vm.Dvd = $Path }
-    function Set-VMDvdDrive {
-        param([string]$VMName, [string]$Path, [Parameter(ValueFromPipeline)]$VMDvdDrive)
-        process { Add-Call "disc '$Path'"; $Pc.Vm.Dvd = $Path }
+    function Set-LocalUser { param([string]$Name, [securestring]$Password) Add-Call "new password for $Name" }
+    function Remove-LocalUser { param([string[]]$Name) Add-Call 'remove account'; $Pc.Account = $null }
+
+    function Get-NetFirewallRule { [CmdletBinding()] param([string[]]$Group) $Pc.Rules }
+    function New-NetFirewallRule { param([string]$DisplayName, [string]$Group, [string]$Direction, [string]$Action, [string[]]$Profile, [string]$Protocol, [string[]]$LocalPort, [string]$Program) $Pc.Rules += [pscustomobject]@{ Name = $DisplayName; Profile = $Profile; Port = $LocalPort; Enabled = 'True' } }
+    function Remove-NetFirewallRule { param([Parameter(ValueFromPipeline)]$InputObject) process { $Pc.Rules = @() } }
+    function Get-NetConnectionProfile { [CmdletBinding()] param([uint32[]]$InterfaceIndex) [pscustomobject]@{ Name = 'Home'; InterfaceIndex = $InterfaceIndex[0]; NetworkCategory = if ($Pc.Public) { 'Public' } else { 'Private' } } }
+    function Set-NetConnectionProfile { param([uint32[]]$InterfaceIndex, [string]$NetworkCategory) Add-Call "network $InterfaceIndex $NetworkCategory"; $Pc.Public = $false }
+    function Get-WindowsOptionalFeature { param([switch]$Online, [string]$FeatureName) [pscustomobject]@{ State = $Pc.Feature } }
+    function Enable-WindowsOptionalFeature { param([switch]$Online, [string[]]$FeatureName, [switch]$All, [switch]$NoRestart) Add-Call "enable $FeatureName restart=$(-not $NoRestart)"; $Pc.Feature = 'EnablePending' }
+    function Get-CimInstance {
+        param([string]$ClassName)
+        if ($ClassName -eq 'Win32_UserProfile') { if ($Pc.Account) { [pscustomobject]@{ SID = $Pc.Account.SID; LocalPath = 'C:\Users\HarnessLinux' } } }
+        else { [pscustomobject]@{ UserName = 'PC\friend'; HypervisorPresent = $Pc.Hypervisor } }
     }
-    function Get-VMNetworkAdapter {
-        param([string[]]$VMName)
-        if ($Pc.Vm) { [pscustomobject]@{ SwitchName = $Pc.Vm.Switch; IPAddresses = @('fe80::1', '169.254.1.1', '192.168.1.50') } }
-        if ($VMName -contains '*' -and $Pc.OtherVmOnSwitch) { [pscustomobject]@{ SwitchName = 'Harness'; IPAddresses = @() } }
-    }
-    function Start-VM { param([string[]]$Name) Add-Call 'Start-VM'; if ($Pc.Refuse -eq 'start') { throw 'Not enough memory.' }; $Pc.Vm.State = 'Running' }
-    function Resume-VM { param([string[]]$Name) Add-Call 'Resume-VM'; $Pc.Vm.State = 'Running' }
-    function Stop-VM { param([string[]]$Name, [switch]$Force, [switch]$TurnOff) Add-Call "Stop-VM off=$TurnOff"; $Pc.Vm.State = 'Off' }
-    function Remove-VM { param([string[]]$Name, [switch]$Force) Add-Call 'Remove-VM'; $Pc.Vm = $null }
-    function Get-VMSwitch { [CmdletBinding()] param([string]$Name, [string[]]$SwitchType) $Pc.Switches | Where-Object { -not $Name -or $_.Name -eq $Name } }
-    function New-VMSwitch {
-        param([string]$Name, [string[]]$NetAdapterName, [bool]$AllowManagementOS, [string]$Notes)
-        Add-Call "New-VMSwitch $NetAdapterName shared=$AllowManagementOS"
-        $Pc.Switches += [pscustomobject]@{ Name = $Name; NetAdapterInterfaceDescription = "NIC $NetAdapterName"; Notes = $Notes }
-    }
-    function Remove-VMSwitch { param([string[]]$Name, [switch]$Force) Add-Call 'Remove-VMSwitch'; $Pc.Switches = @() }
-    function Convert-VHD { param([string]$Path, [string]$DestinationPath, [string]$VHDType) Add-Call "Convert-VHD $VHDType"; Set-Content $DestinationPath 'disk' }
-    function Resize-VHD { param([string[]]$Path, [uint64]$SizeBytes) Add-Call "Resize-VHD $($SizeBytes / 1GB)" }
-    function Get-NetAdapter { [CmdletBinding()] param([switch]$Physical) $Pc.Adapters }
-    function Get-NetRoute { [CmdletBinding()] param([uint32[]]$InterfaceIndex, [string[]]$DestinationPrefix) if ($InterfaceIndex[0] -in $Pc.Routed) { [pscustomobject]@{ NextHop = '192.168.1.1' } } }
-    function Enable-WindowsOptionalFeature { param([switch]$Online, [string[]]$FeatureName, [switch]$All, [switch]$NoRestart) Add-Call "enable $FeatureName restart=$(-not $NoRestart)" }
+    function Remove-CimInstance { param([Parameter(ValueFromPipeline)]$InputObject) process { Add-Call 'remove profile' } }
     function Restart-Computer { Add-Call 'restart Windows' }
 
-    # A whole Windows 11 Pro computer on a cable, for the flows.
+    # A whole Windows 11 computer, for the flows.
     function Get-GoodComputer([hashtable]$But = @{}) {
-        $fact = @{ Edition = 'Professional'; Build = 26200; Architecture = 'AMD64'; MemoryGB = 31.8; Processors = 12; HypervisorRunning = $true
-            VirtualizationOn = $false; NestedPages = $false; HyperV = 'Enabled'; SshClient = $true; Drive = 'C:\'; DriveFormat = 'NTFS'; FreeGB = 300 }
+        $fact = @{ Edition = 'Core'; Build = 26200; Architecture = 'AMD64'; MemoryGB = 31.8; HypervisorRunning = $true; VirtualizationOn = $false
+            SshClient = $true; Drive = 'C:\'; DriveFormat = 'NTFS'; FreeGB = 300; Busy = @() }
         foreach ($key in $But.Keys) { $fact[$key] = $But[$key] }
         [pscustomobject]$fact
     }
-    function Get-Adapter([string]$Name, [int]$Index, [int]$Medium) { [pscustomobject]@{ Name = $Name; Status = 'Up'; ifIndex = $Index; InterfaceDescription = "NIC $Name"; NdisPhysicalMedium = $Medium } }
     function Get-Option([hashtable]$But = @{}) {
-        $option = @{ Name = ''; Admin = ''; MemoryGB = 0; DiskGB = 100; DiskFolder = ''; NetworkAdapter = ''; Given = @($But.Keys) }
+        $option = @{ Name = ''; Admin = ''; MemoryGB = 0; DiskFolder = ''; Given = @($But.Keys) }
         foreach ($key in $But.Keys) { $option[$key] = $But[$key] }
         $option
     }
 }
 
 Describe 'the checks before anything changes' {
-    BeforeEach { Reset-Computer }
-
-    It 'accepts Windows 11 Pro with Hyper-V running' { Get-ComputerProblem (Get-GoodComputer) | Should -BeNullOrEmpty }
-
-    It 'accepts a computer where Hyper-V is still to be turned on' {
-        Get-ComputerProblem (Get-GoodComputer @{ HypervisorRunning = $false; VirtualizationOn = $true; NestedPages = $true; HyperV = 'Disabled' }) | Should -BeNullOrEmpty
+    It 'accepts Windows 11 Home' { Get-ComputerProblem (Get-GoodComputer) | Should -BeNullOrEmpty }
+    It 'accepts a computer where virtualization is on but not yet used' {
+        Get-ComputerProblem (Get-GoodComputer @{ HypervisorRunning = $false; VirtualizationOn = $true }) | Should -BeNullOrEmpty
     }
-
     It 'says what to do about <Case>' -ForEach @(
-        @{ Case = 'Windows Home'; But = @{ Edition = 'Core' }; Says = '*Upgrade to Windows 11 Pro*' }
-        @{ Case = 'Windows Home in one language'; But = @{ Edition = 'CoreSingleLanguage' }; Says = '*Upgrade to Windows 11 Pro*' }
         @{ Case = 'Windows Server'; But = @{ Edition = 'ServerStandard' }; Says = '*Windows Server*' }
-        @{ Case = 'Windows 10'; But = @{ Build = 19045 }; Says = '*needs Windows 11*' }
+        @{ Case = 'an old Windows 10'; But = @{ Build = 19044 }; Says = '*Windows Update*' }
         @{ Case = 'Windows on Arm'; But = @{ Architecture = 'ARM64' }; Says = '*Arm is not supported*' }
-        @{ Case = 'virtualization turned off'; But = @{ HypervisorRunning = $false }; Says = '*BIOS or UEFI*' }
-        @{ Case = 'an old processor'; But = @{ HypervisorRunning = $false; VirtualizationOn = $true }; Says = '*too old*' }
-        @{ Case = 'Hyper-V installed but not running'; But = @{ HypervisorRunning = $false; VirtualizationOn = $true; NestedPages = $true }; Says = '*Restart Windows*' }
-        @{ Case = 'a restart still to come'; But = @{ HyperV = 'EnablePending' }; Says = '*Restart Windows*' }
+        @{ Case = 'virtualization turned off'; But = @{ HypervisorRunning = $false }; Says = '*UEFI Firmware Settings*SVM Mode*' }
         @{ Case = 'too little memory'; But = @{ MemoryGB = 7.8 }; Says = '*16 GB*' }
-        @{ Case = 'a full drive'; But = @{ FreeGB = 20 }; Says = '*-DiskFolder*' }
+        @{ Case = 'a full drive'; But = @{ FreeGB = 20 }; Says = '*another drive*' }
         @{ Case = 'a drive that is not NTFS'; But = @{ DriveFormat = 'exFAT' }; Says = '*NTFS*' }
         @{ Case = 'no SSH client'; But = @{ SshClient = $false }; Says = '*Optional features*' }
+        @{ Case = 'a port in use'; But = @{ Busy = @('Port 80 is already used by IIS.') }; Says = '*Port 80*' }
     ) { @(Get-ComputerProblem (Get-GoodComputer $But)) | Should -BeLike $Says }
+    It 'reports every problem at once' { @(Get-ComputerProblem (Get-GoodComputer @{ Build = 17763; MemoryGB = 4; FreeGB = 1 })).Count | Should -Be 3 }
 
-    It 'reports every problem at once' { @(Get-ComputerProblem (Get-GoodComputer @{ Edition = 'Core'; MemoryGB = 4; FreeGB = 1 })).Count | Should -Be 3 }
-
-    It 'refuses a drive or a folder that holds something else, because it closes the folder' {
-        $mine = Join-Path $TestDrive 'mine'; New-Item -ItemType Directory $mine -Force | Out-Null; Set-Content (Join-Path $mine 'letter.txt') 'x'
-        { Get-DiskFolder $mine } | Should -Throw '*new or empty folder*'
-        { Get-DiskFolder '/' } | Should -Throw '*new or empty folder*'
-        $left = Join-Path $TestDrive 'left'; New-Item -ItemType Directory $left -Force | Out-Null; Set-Content (Join-Path $left 'ubuntu.img') 'x'
-        Get-DiskFolder $left | Should -Be $left
-        Get-DiskFolder (Join-Path $TestDrive 'absent') | Should -Be (Join-Path $TestDrive 'absent')
+    It 'refuses a drive or a folder that holds something, because it closes the folder and deletes it at the end' {
+        $mine = Join-Path $TestDrive 'mine'; New-Item -ItemType Directory $mine | Out-Null; Set-Content (Join-Path $mine 'letter.txt') 'x'
+        { Get-LinuxFolder $mine } | Should -Throw '*new or empty folder*'
+        { Get-LinuxFolder '/' } | Should -Throw '*new or empty folder*'
+        Get-LinuxFolder (Join-Path $TestDrive 'absent') | Should -Be (Join-Path $TestDrive 'absent')
     }
 }
 
-Describe 'the network adapter' {
-    BeforeEach { Reset-Computer; $Pc.Routed = @(2, 3); $Pc.Adapters = @((Get-Adapter 'Wi-Fi' 2 9), (Get-Adapter 'Ethernet' 3 14)) }
-
-    It 'is the wired one that has a router' {
-        $lan = Get-LanAdapter ''
-        $lan.Name | Should -Be 'Ethernet'; $lan.Switch | Should -Be ''; $lan.Wireless | Should -BeFalse
-    }
-    It 'keeps the switch the adapter already has' {
-        $Pc.Switches = @([pscustomobject]@{ Name = 'My switch'; NetAdapterInterfaceDescription = 'NIC Ethernet'; Notes = '' }); $Pc.Routed = @()
-        (Get-LanAdapter '').Switch | Should -Be 'My switch'
-    }
-    It 'is not a wireless one unless it was asked for' {
-        $Pc.Adapters = @((Get-Adapter 'Wi-Fi' 2 9))
-        { Get-LanAdapter '' } | Should -Throw '*connect one*'
-        (Get-LanAdapter 'Wi-Fi').Wireless | Should -BeTrue
-    }
-    It 'names the connected ones when the name is wrong' { { Get-LanAdapter 'Etherent' } | Should -Throw '*Wi-Fi, Ethernet*' }
-    It 'says so when there is no network' { $Pc.Adapters = @(); { Get-LanAdapter '' } | Should -Throw '*network cable*' }
-}
-
-Describe 'the disk' {
+Describe 'the answers to devices that look for the name' {
     BeforeAll {
-        # 512 MiB and 128 KiB with a plain, two compressed and a zero cluster, one of them past the first table; made by qemu-img 10.2.1.
-        $script:Small = Join-Path $TestDrive 'small.qcow2'
-        $packed = New-Object IO.MemoryStream (, [Convert]::FromBase64String('H4sIAAAAAAACA+3QzWoTURQA4DuT/oArV67vM/gEdSMUBHHlekxucSSdDDNTNK7ig7hw6RPo1gfqXpBCZ9DElEKSonTRfN9wz50L5x7uOa+en/4KIYzCTY+HEPPV+fffMitbi9sd9KteHt6Ofr7ury5CmJRNN49vym63Ktl41jQXdbfrjTx96FJTFdM4KboinpXTtDF/NJ6d101q23JWxW5ep21dDfWrSZrEF09jqrqmTO2m54dp8XEem3Q2nl1UXbv1+aHv87yo2x2HnGdN8T7e6DkAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADcWW4EAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAey9b+/J+AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAsJcWQzj4sx+bBwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwL5aDOHw7/lkCEe30jKTAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAeNieAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQO/yx6fQW8RvV1+efH0U/s27VbnvV5//Q7kAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAPTkZwlF4aRIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD77Rp0yPq2AAAIAA=='))
-        $unpack = New-Object IO.Compression.GZipStream $packed, ([IO.Compression.CompressionMode]::Decompress)
-        $file = [IO.File]::Create($Small); $unpack.CopyTo($file); $file.Dispose()
-    }
-
-    It 'is read from qcow2 exactly as qemu-img reads it' {
-        $raw = Join-Path $TestDrive 'small.raw'
-        Expand-Qcow $Small $raw
-        (Get-FileHash $raw -Algorithm SHA256).Hash | Should -Be '035daf1200e285b1f5fe99180825789a63dab104347f149f1a46908791f9bd08'
-    }
-    It 'is refused with <Case>' -ForEach @(
-        @{ Case = 'a backing file'; At = 15 }, @{ Case = 'encryption'; At = 35 }, @{ Case = 'an unknown feature'; At = 79 }, @{ Case = 'an older version'; At = 7 }
-    ) {
-        $bytes = [IO.File]::ReadAllBytes($Small); $bytes[$At] = $bytes[$At] -bxor 1
-        $odd = Join-Path $TestDrive 'odd.qcow2'; [IO.File]::WriteAllBytes($odd, $bytes)
-        { Expand-Qcow $odd (Join-Path $TestDrive 'odd.raw') } | Should -Throw '*does not know*'
-    }
-    It 'is refused when it ends too early' {
-        $short = Join-Path $TestDrive 'short.qcow2'; [IO.File]::WriteAllBytes($short, [IO.File]::ReadAllBytes($Small)[0..70000])
-        { Expand-Qcow $short (Join-Path $TestDrive 'short.raw') } | Should -Throw '*too early*'
-    }
-    It 'gets a footer that describes a fixed VHD' {
-        $vhd = Join-Path $TestDrive 'a.vhd'; [IO.File]::WriteAllBytes($vhd, (New-Object byte[] 4194304))
-        Add-VhdFooter $vhd
-        $footer = [IO.File]::ReadAllBytes($vhd)[4194304..4194815]
-        $footer.Count | Should -Be 512
-        [Text.Encoding]::ASCII.GetString($footer, 0, 8) | Should -Be 'conectix'
-        $footer[63] | Should -Be 2
-        $footer[52..55] | Should -Be 0, 64, 0, 0
-        $said = ([long]$footer[64] -shl 24) + ([long]$footer[65] -shl 16) + ([long]$footer[66] -shl 8) + $footer[67]
-        $sum = 0; for ($i = 0; $i -lt 512; $i++) { if ($i -lt 64 -or $i -gt 67) { $sum += $footer[$i] } }
-        $said | Should -Be ([uint32]::MaxValue - $sum)
-    }
-    It 'is not made from a damaged download, which is deleted' {
-        $image = Join-Path $TestDrive 'ubuntu.img'
-        Mock Invoke-Program { Set-Content $image 'damaged'; [pscustomobject]@{ ExitCode = 0; Output = ''; Errors = '' } }
-        { Save-Image $image } | Should -Throw '*damaged*'
-        Test-Path $image | Should -BeFalse
-    }
-    It 'keeps what was downloaded when the connection breaks' {
-        $image = Join-Path $TestDrive 'ubuntu.img'
-        Mock Invoke-Program { Set-Content $image 'half'; [pscustomobject]@{ ExitCode = 56; Output = ''; Errors = '' } }
-        { Save-Image $image } | Should -Throw '*goes on where it stopped*'
-        Test-Path $image | Should -BeTrue
-        Should -Invoke Invoke-Program -ParameterFilter { $With -contains '--continue-at' }
-    }
-}
-
-Describe 'the setup disc' {
-    It 'holds each file where its directory says, under the name cloud-init looks for' {
-        $iso = Join-Path $TestDrive 'a.iso'
-        $long = 'x' * 5000
-        Write-Disc $iso @{ 'user-data' = $long; 'meta-data' = 'instance-id: a' }
-        $disc = [IO.File]::ReadAllBytes($iso)
-        [Text.Encoding]::ASCII.GetString($disc, 32769, 5) | Should -Be 'CD001'
-        [Text.Encoding]::ASCII.GetString($disc, 32808, 32).Trim() | Should -Be 'CIDATA'
-        $files = @{}
-        for ($at = 40960; $disc[$at]; $at += $disc[$at]) {
-            $name = [Text.Encoding]::ASCII.GetString($disc, $at + 33, $disc[$at + 32])
-            $files[$name] = [Text.Encoding]::ASCII.GetString($disc, [BitConverter]::ToInt32($disc, $at + 2) * 2048, [BitConverter]::ToInt32($disc, $at + 10))
+        $script:Names = 'harness.local', 'companion.harness.local'
+        function Get-Question([string]$HostName, [int]$Type, [byte[]]$Id = (0, 0)) {
+            $bytes = [byte[]]($Id + (0, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+            foreach ($label in $HostName.Split('.')) { $bytes += [byte]$label.Length; $bytes += [Text.Encoding]::ASCII.GetBytes($label) }
+            [byte[]]($bytes + (0, 0, $Type, 0, 1))
         }
-        $files['USER-DATA;1'] | Should -Be $long
-        $files['META-DATA;1'] | Should -Be 'instance-id: a'
+        function Get-Answer([byte[]]$Question, [switch]$Short) { , @(ConvertTo-NameAnswer -Question $Question -HostName $Names -Address '192.168.1.20' -Short:$Short) }
+        function Get-Text([byte[]]$Bytes) { ($Bytes | ForEach-Object { '{0:x2}' -f $_ }) -join '' }
+        $script:EncodedName = '076861726e657373056c6f63616c00'
     }
-    It 'lets in only the key made here, with no password' {
-        $text = Get-UserData 'box.local' 'bob' 'Europe/Paris' "ssh-ed25519 MINE harness`n" "-----BEGIN-----`r`nSECRET`r`n-----END-----`r`n" 'ssh-ed25519 HOST harness'
-        $text | Should -Match '^#cloud-config\n'
-        $text | Should -Not -Match '\r'
-        $text | Should -Not -Match '\{[a-z]+\}'
-        $text | Should -Match 'hostname: box\n'
-        $text | Should -Match 'timezone: Europe/Paris\n'
-        $text | Should -Match '--hostname box\.local --admin bob\n'
-        $text | Should -Match '      - ssh-ed25519 MINE harness\n'
-        $text | Should -Match 'ssh_pwauth: false'
-        $text | Should -Match 'lock_passwd: true'
-        $text | Should -Match '    -----BEGIN-----\n    SECRET\n    -----END-----\n'
+    It 'gives everyone the address, and says that there is no IPv6 one' {
+        $answers = Get-Answer (Get-Question 'Harness.local' 1)
+        $answers.Count | Should -Be 1
+        Get-Text $answers[0] | Should -Be ("000084000000000100000001$EncodedName" + '00018001000000780004c0a80114' + 'c00c002f8001000000780005c00c000140').Replace($EncodedName, '074861726e657373056c6f63616c00')
+        Get-Text (Get-Answer (Get-Question 'harness.local' 28))[0] | Should -Be ("000084000000000100000000$EncodedName" + '002f8001000000780005c00c000140')
+    }
+    It 'gives a simple client its question back' {
+        Get-Text (Get-Answer (Get-Question 'harness.local' 1 (0x12, 0x34)) -Short)[0] |
+            Should -Be ("123484000001000100000001$EncodedName" + '00010001' + 'c00c000100010000000a0004c0a80114' + 'c00c002f00010000000a0005c00c000140')
+    }
+    It 'answers for the companion name too' { (Get-Answer (Get-Question 'companion.harness.local' 255)).Count | Should -Be 1 }
+    It 'keeps quiet about <Case>' -ForEach @(
+        @{ Case = 'another name'; Make = { Get-Question 'printer.local' 1 } }, @{ Case = 'another kind of question'; Make = { Get-Question 'harness.local' 16 } }
+        @{ Case = 'an answer'; Make = { $q = Get-Question 'harness.local' 1; $q[2] = 0x84; $q } }, @{ Case = 'a question cut short'; Make = { (Get-Question 'harness.local' 1)[0..20] } }
+        @{ Case = 'a label longer than the packet'; Make = { $q = Get-Question 'harness.local' 1; $q[12] = 60; $q } }, @{ Case = 'nothing'; Make = { , [byte[]]@() } }
+    ) { (Get-Answer (& $Make)).Count | Should -Be 0 }
+    It 'knows which of its addresses is on the network of the one who asks' {
+        Test-SameNetwork -One '192.168.1.20' -Other '192.168.1.200' -Prefix 24 | Should -BeTrue
+        Test-SameNetwork -One '192.168.1.20' -Other '192.168.2.20' -Prefix 24 | Should -BeFalse
+        Test-SameNetwork -One '10.0.4.1' -Other '10.0.7.255' -Prefix 22 | Should -BeTrue
     }
 }
 
-Describe 'the search path' {
-    It 'gains the folder once and keeps the rest as it is' {
-        $before = '%SystemRoot%\system32;C:\Tools\'
-        $after = Edit-PathList $before 'C:\Program Files\Harness\bin'
-        $after | Should -Be '%SystemRoot%\system32;C:\Tools\;C:\Program Files\Harness\bin'
-        Edit-PathList $after 'C:\Program Files\Harness\bin' | Should -Be $after
-        Edit-PathList $after 'C:\Program Files\Harness\bin' -Remove | Should -Be $before
+Describe 'the task that runs Linux' {
+    BeforeEach {
+        Reset-Computer
+        New-Item -ItemType Directory $Linux -Force | Out-Null
+        $script:Setting = [pscustomobject]@{ Name = 'harness.local'; Admin = 'admin'; MemoryGB = 12; Folder = $Linux; Key = 'ssh-ed25519 AAAA harness'; Trust = $true; Certificate = ''; Done = $false }
+        Save-Setting
+        $script:Wsl = @(); $script:Listed = ''; $script:Statuses = [Collections.Queue]@(0); $script:Address = $null
+        Mock Get-WslFact { [pscustomobject]@{ Version = [version]'3.0.5'; Program = 'wsl.exe' } }
+        Mock Invoke-Program {
+            $script:Wsl += "$($With[0]) $($With[1])" + $(if ($With -contains '/usr/bin/sleep') { ' sleep' })
+            $answer = [pscustomobject]@{ ExitCode = 0; Output = ''; Errors = '' }
+            if ($With[0] -eq '--list') { $answer.Output = $script:Listed }
+            elseif ($With -contains '/bin/bash') {
+                $answer.ExitCode = $script:Statuses.Dequeue()
+                $answer.Output = "Setting up ssh`n172.20.0.5 ssh-ed25519 AAAAhost`n"
+                $script:Started = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(($With[-1] -split ' ')[1]))
+            }
+            elseif ($With -contains '/usr/bin/sleep') { $script:ImageLeft = Test-Path (Join-Path $Linux 'ubuntu.wsl'); $script:Reported = [IO.File]::ReadAllText((Join-Path $Linux 'address')) }
+            $answer
+        }
     }
-}
-
-Describe 'running programs' {
-    It 'passes spaces and empty arguments on, and returns the exit status' {
-        (Invoke-Program '/usr/bin/printf' '[%s]', 'a b', '', 'c').Output | Should -Be '[a b][][c]'
-        (Invoke-Program '/bin/sh' '-c', 'echo no >&2; exit 3').ExitCode | Should -Be 3
-        (Invoke-Program '/bin/sh' '-c', 'echo no >&2; exit 3').Errors | Should -Be 'no'
+    It 'makes Linux from the image the first time, starts it twice, and then says where it is' {
+        Set-Content (Join-Path $Linux 'ubuntu.wsl') 'image'; $script:Statuses = [Collections.Queue]@(75, 0)
+        Invoke-RunLinux | Should -Be 0
+        $Wsl | Should -Be '--shutdown ', '--list --quiet', '--install --from-file', '-d Harness', '--terminate Harness', '-d Harness', '-d Harness sleep'
+        $ImageLeft | Should -BeFalse; $Reported | Should -Be '172.20.0.5 ssh-ed25519 AAAAhost'
+        $Started | Should -BeLike "KEY='ssh-ed25519 AAAA harness'*"
+        [IO.File]::ReadAllText((Join-Path $env:USERPROFILE '.wslconfig')) | Should -BeLike '*memory=12GB*networkingMode=nat*'
+        Test-Path (Join-Path $Linux 'address') | Should -BeFalse
     }
-    It 'refuses a double quote, which Windows PowerShell would lose' { { Invoke-Program '/bin/true' 'a"b' } | Should -Throw '*double quote*' }
+    It 'never takes a complete Linux out of WSL' {
+        $script:Listed = "Harness`r`n"
+        Invoke-RunLinux | Should -Be 0
+        $Wsl | Should -Be '--shutdown ', '-d Harness', '-d Harness sleep'
+    }
+    It 'makes one anew that was interrupted' {
+        Set-Content (Join-Path $Linux 'ubuntu.wsl') 'image'; $script:Listed = "Ubuntu`r`nHarness`r`n"
+        Invoke-RunLinux | Should -Be 0
+        $Wsl[2..3] | Should -Be '--unregister Harness', '--install --from-file'
+    }
+    It 'keeps the image and the reason when Linux does not start' {
+        Set-Content (Join-Path $Linux 'ubuntu.wsl') 'image'; $script:Statuses = [Collections.Queue]@(1)
+        Invoke-RunLinux | Should -Be 1
+        Test-Path (Join-Path $Linux 'ubuntu.wsl') | Should -BeTrue
+        [IO.File]::ReadAllText((Join-Path $Linux 'log.txt')) | Should -BeLike '*Setting up ssh*failed: Linux could not be started*'
+    }
 }
 
 Describe 'the commands' {
+    BeforeAll {
+        function Get-TestCertificate([string]$Subject) {
+            $key = [Security.Cryptography.RSA]::Create(2048)
+            $request = [Security.Cryptography.X509Certificates.CertificateRequest]::new("CN=$Subject", $key, 'SHA256', [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+            $request.CreateSelfSigned([DateTimeOffset]::Now, [DateTimeOffset]::Now.AddDays(1))
+        }
+        $script:First = Get-TestCertificate 'first'; $script:Second = Get-TestCertificate 'second'
+        function Invoke-Test([string]$Command, [string[]]$With = @(), [hashtable]$Option = @{}) {
+            $script:Setting = $null; $script:Address = ''; $script:ServerStopped = $false
+            Invoke-Main -Name $Command -With $With -Option (Get-Option $Option)
+        }
+    }
     BeforeEach {
         Reset-Computer
+        $script:Said = ''; $Pc.Certificate = $First
+        Mock Write-Host { $script:Said += "$Object`n" }
+        Mock Read-Host { $Pc.Asked += @("$Prompt"); $Pc.Typed }
+        Mock Start-Sleep { }
         Mock Test-Elevated { $true }
         Mock Get-ComputerFact { Get-GoodComputer }
         Mock Test-NameTaken { $false }
-        Mock Edit-MachinePath { Add-Call "path remove=$Remove" }
-        Mock Get-GuestTimeZone { 'Europe/Paris' }
-        Mock Get-MacAddress { '00155D010203' }
-        Mock Save-Image { Set-Content $Path 'image' }
-        Mock Expand-Qcow { Set-Content $Destination 'disk' }
-        Mock Get-FileHash { [pscustomobject]@{ Hash = $DiskSha256 } }
-        Mock Start-Sleep { }
         Mock Block-Sleep { }
-        Mock Protect-Folder { New-Item -ItemType Directory $Path -Force | Out-Null }
-        Mock Read-Host { $Pc.Typed }
-        Mock Write-Host { $script:Said += "$Object`n" }
-        $script:Said = ''
-        Mock Copy-Guest {
-            Add-Call "copy $From"
-            if ($Pc.Refuse -eq 'copy') { return $false }
-            if ($From -eq 'harness:backup.tar') { Set-Content $To 'backup' }
-            $true
+        Mock Protect-Folder { New-Item -ItemType Directory -Path $Path -Force | Out-Null }
+        Mock Edit-AccountRight { Add-Call "rights remove=$Remove $($Right -join ',')" }
+        Mock Edit-SignInScreen { Add-Call "sign-in screen remove=$Remove" }
+        Mock Edit-MachinePath { Add-Call "path remove=$Remove" }
+        Mock Get-StartMenuEntry { Join-Path $TestDrive 'Harness.url' }
+        Mock Open-Link { Add-Call "open $Url" }
+        Mock Get-WslFact { if ($Pc.Wsl) { [pscustomobject]@{ Version = [version]$Pc.Wsl; Program = 'wsl.exe' } } }
+        Mock Get-LanAddress { [pscustomobject]@{ Address = '192.168.1.20'; Prefix = 24; Index = 7 } }
+        Mock Get-Forward { "$($Pc.Forward["$Port"])" }
+        Mock Register-Background { Add-Call "task $TaskName $Internal as $User"; $Pc.Tasks[$TaskName] = 'Ready'; $Pc.Internal[$TaskName] = $Internal }
+        Mock Save-Download { Add-Call "download $Url"; Set-Content $Path 'file' }
+        Mock Test-TrustedRoot { $Pc.Trusted -contains $Thumbprint }
+        Mock Edit-TrustedRoot { if ($Remove) { $Pc.Trusted = @($Pc.Trusted | Where-Object { $_ -ne $Remove }) } else { $Pc.Trusted += $Certificate.Thumbprint } }
+        Mock Copy-Guest { Add-Call "copy $From"; if ($Pc.Refuse -eq 'copy') { return $false }; if ($From -like 'harness:*') { Set-Content $To 'tar' }; $true }
+        Mock Invoke-Program {
+            $answer = [pscustomobject]@{ ExitCode = 0; Output = ''; Errors = '' }
+            if ($File -eq $Netsh) {
+                $port = ($With -match '^listenport=')[0].Substring(11)
+                if ($With -contains 'delete') { $Pc.Forward.Remove($port) } else { $Pc.Forward[$port] = ($With -match '^connectaddress=')[0].Substring(15) + "/$port" }
+            }
+            elseif ($File -eq $Msiexec) { Add-Call 'install WSL'; $answer.ExitCode = 3010; $Pc.Wsl = '3.0.5.0' }
+            elseif ($File -eq $SshKeygen) { Set-Content $SshKey 'private'; Set-Content "$SshKey.pub" 'ssh-ed25519 AAAAkey harness' }
+            $answer
         }
-        Mock Invoke-Program { foreach ($file in $With[-1], "$($With[-1]).pub") { Set-Content $file "KEY OF $(Split-Path -Leaf $file)" }; [pscustomobject]@{ ExitCode = 0; Output = ''; Errors = '' } } -ParameterFilter { $File -eq $SshKeygen }
         Mock Invoke-Guest {
             $Pc.Guest += $Line; Add-Call "guest $Line"
-            $failed = switch -Wildcard ($Line) {
-                "test -e $FirstStartDone" { -not $Pc.FirstStartDone }
-                '*installer install*' { $Pc.Refuse -eq 'install' }
-                'sudo harness backup' { $Pc.Refuse -eq 'backup' }
-                '*until curl *' { $Pc.Refuse -eq 'answer' }
-                default { $false }
+            $answer = [pscustomobject]@{ ExitCode = 0; Output = ''; Errors = '' }
+            switch -Wildcard ($Line) {
+                'test -x *' { $answer.ExitCode = [int](-not $Pc.Installed) }
+                'script *' { if ($Pc.Refuse -eq 'install') { $answer.ExitCode = 1 } else { $Pc.Installed = $true } }
+                'grep -aoE *' { $answer.Output = "$($Pc.Link)`n" }
+                '*harness-local-ca*' { $answer.Output = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($Pc.Certificate.ExportCertificatePem())) }
+                'ls -1 *' { $answer.Output = $Pc.BackupNames -join "`n" }
+                'systemctl poweroff' { Remove-Item (Join-Path $script:Setting.Folder 'address') }
+                '*api/health/ready*' { $answer.ExitCode = [int]($Pc.Refuse -eq 'answer') }
+                'harness backup' { $answer.ExitCode = [int]($Pc.Refuse -eq 'backup') }
             }
-            [pscustomobject]@{ ExitCode = [int][bool]$failed; Output = if ($Line -like 'sudo ls*') { ($Pc.BackupNames -join "`n") + "`n" } else { '' }; Errors = '' }
+            $answer
         }
-        function Invoke-Test([string]$Name, [string[]]$With = @(), [hashtable]$Option = @{}) { Invoke-Main $Name $With (Get-Option $Option) }
     }
 
     Context 'install' {
-        It 'makes a machine that starts and stops with Windows, and runs the Linux installer in it' {
+        It 'sets everything up and asks nothing with -Yes' {
             Invoke-Test 'install' | Should -Be 0
-            $Pc.Calls | Should -Contain 'New-VM gen2 Harness'
-            $Pc.Calls | Should -Contain 'Set-VM static=True start=Start stop=ShutDown checkpoints=False'
-            $Pc.Calls | Should -Contain 'firmware On MicrosoftUEFICertificateAuthority'
-            $Pc.Calls | Should -Contain 'New-VMSwitch Ethernet shared=True'
-            $Pc.Vm.MemoryStartup | Should -Be 15GB
-            $Pc.Vm.ProcessorCount | Should -Be 8
-            $Pc.Vm.Mac | Should -Be '00155D010203'
-            $Pc.Guest[-1] | Should -Match 'install --yes --address 192\.168\.1\.50 .* --hostname harness\.local --admin admin'
-            $Said | Should -Match 'reserve the address 192\.168\.1\.50 for the device 00-15-5D-01-02-03'
+            $order = 'account HarnessLinux', 'rights remove=False SeBatchLogonRight,SeDeny*', "download $UbuntuUrl", 'task Harness run-linux as PC\HarnessLinux', 'start Harness',
+                'task Harness name answer-names as S-1-5-19', 'guest script *' | ForEach-Object { Get-CallIndex $_ }
+            $order | Should -Be ($order | Sort-Object)
+            $Pc.Forward.Keys | Sort-Object | Should -Be '443', '80', '8443'; $Pc.Forward['443'] | Should -Be '172.20.0.5/443'
+            $Pc.Rules | ForEach-Object { $_.Profile | Should -Be 'Private', 'Domain' }
+            $Pc.Guest -like 'script *' | Should -BeLike "script -qefc 'HARNESS_LAN=192.168.1.20/24 bash harness-installer install --yes --address 172.20.0.5 --hostname harness.local --admin admin' *"
+            $Pc.Trusted | Should -Be $First.Thumbprint
+            [IO.File]::ReadAllText((Join-Path $Private 'known_hosts')) | Should -Be "harness ssh-ed25519 AAAAhost`n"
+            $Pc.Asked | Should -BeNullOrEmpty; $Pc.Calls | Should -Not -Contain "open $($Pc.Link)"
         }
-        It 'takes the setup disc away after the first start, with the private key on it' {
-            Invoke-Test 'install' | Should -Be 0
-            Get-CallIndex "disc ''" | Should -BeGreaterThan (Get-CallIndex 'Start-VM')
-            Get-ChildItem $Vm | ForEach-Object Name | Sort-Object | Should -Be 'disk_folder', 'harness.vhdx', 'known_hosts', 'ssh_config', 'ssh_key', 'ssh_key.pub'
+        It 'opens Harness at the sign-in link when that is wanted' {
+            $script:Unattended = $false; $Pc.Typed = 'yes'
+            Invoke-Test 'install' @() @{ Admin = 'bob' } | Should -Be 0
+            $Pc.Calls | Should -Contain "open $($Pc.Link)"
         }
-        It 'goes on where it was interrupted during the first start, without making anything twice' {
-            $Pc.FirstStartDone = $false
-            Mock Get-Date { $script:Clock = $Clock.AddMinutes(10); $Clock }
-            $script:Clock = [datetime]'2026-01-01'
-            Invoke-Test 'install' @() @{ Admin = 'bob' } | Should -Be 1
-            Test-Path $SetupDisc | Should -BeTrue
-            $Pc.FirstStartDone = $true; $Pc.Calls = @()
+        It 'installs WSL, restarts only when told to, and goes on by itself after the sign-in without asking again' {
+            $Pc.Wsl = ''; $Pc.Feature = 'Disabled'
+            Invoke-Test 'install' @() @{ Name = 'study'; Admin = 'bob' } | Should -Be 0
+            $Pc.Calls | Should -Contain 'install WSL'; $Pc.Calls | Should -Contain 'enable VirtualMachinePlatform restart=False'
+            $Pc.Calls | Should -Contain 'sign-in task for PC\friend, PC\friend Interactive Highest'
+            $Pc.Calls | Should -Not -Contain 'restart Windows'; $Pc.Account | Should -BeNullOrEmpty
+            $Pc.Feature = 'Enabled'; $script:Unattended = $false; $Pc.Typed = 'no'
+            Mock Get-ComputerFact { throw 'checked again' }
             Invoke-Test 'install' | Should -Be 0
-            $Pc.Calls | Should -Not -Contain 'New-VM gen2 Harness'
-            $Pc.Calls | Should -Not -Contain 'Convert-VHD Dynamic'
-            Test-Path $SetupDisc | Should -BeFalse
-            $Pc.Guest[-1] | Should -Match "cat $Answers"
+            $Pc.Tasks.Keys | Should -Not -Contain $SetupTask
+            $Pc.Guest -like 'script *' | Should -BeLike '*--hostname study.local --admin bob*'
+            $Pc.Asked | Should -BeLike 'Open Harness now*'
         }
-        It 'finishes the settings of a machine that was only just made' {
-            Invoke-Test 'install' | Should -Be 0
-            $Pc.Vm.State = 'Off'; $Pc.Vm.Notes = ''; $Pc.Vm.ProcessorCount = 1; $Pc.Vm.Mac = ''
-            Invoke-Test 'install' | Should -Be 0
-            $Pc.Vm.ProcessorCount | Should -Be ([Math]::Min(8, [Environment]::ProcessorCount))
-            $Pc.Vm.Mac | Should -Be '00155D010203'
+        It 'restarts Windows when told to' {
+            $Pc.Feature = 'Disabled'; $script:Unattended = $false; $Pc.Typed = 'yes'
+            Invoke-Test 'install' @() @{ Admin = 'bob' } | Should -Be 0
+            $Pc.Calls[-1] | Should -Be 'restart Windows'
         }
-        It 'keeps the settings of an installed machine, but takes a new memory size while it is off' {
-            Invoke-Test 'install' | Should -Be 0
-            Invoke-Test 'install' @() @{ MemoryGB = 12 } | Should -Be 1
-            $Said | Should -Match 'harness stop'
-            $Pc.Vm.State = 'Off'; $Pc.Vm.ProcessorCount = 3
-            Invoke-Test 'install' @() @{ MemoryGB = 12 } | Should -Be 0
-            $Pc.Vm.MemoryStartup | Should -Be 12GB
-            $Pc.Vm.ProcessorCount | Should -Be 3
+        It 'asks before it updates WSL, and leaves a newer one alone' {
+            $Pc.Wsl = '2.5.9.0'; $script:Unattended = $false; $Pc.Typed = 'no'
+            $script:Setting = [pscustomobject]@{ Name = 'harness.local'; Admin = 'admin'; MemoryGB = 8; Folder = $Linux; Key = ''; Trust = $false; Certificate = ''; Done = $false }; Save-Setting
+            Invoke-Test 'install' | Should -Be 1; $Pc.Calls | Should -Not -Contain 'install WSL'
+            $Pc.Wsl = '3.1.0.0'
+            Invoke-Test 'install' | Should -Be 0; $Pc.Calls | Should -Not -Contain 'install WSL'
         }
-        It 'says which choices come too late once the machine exists' {
-            Invoke-Test 'install' | Should -Be 0
-            $Said | Should -Not -Match 'no effect'
-            Invoke-Test 'install' @() @{ DiskGB = 200; NetworkAdapter = 'Wi-Fi'; Name = 'study' } | Should -Be 0
-            $Said | Should -Match 'warning: (-DiskGB, -NetworkAdapter|-NetworkAdapter, -DiskGB): no effect'
+        It 'says so when Windows does not run the part it needs' {
+            $Pc.Hypervisor = $false
+            Invoke-Test 'install' | Should -Be 1; $Said | Should -Match 'hypervisorlaunchtype'
         }
-        It 'says so and can run again when the Linux installer fails' {
+        It 'goes on where it stopped when the Linux installer fails' {
             $Pc.Refuse = 'install'
-            Invoke-Test 'install' | Should -Be 1
-            $Said | Should -Match 'Run the same command again'
+            Invoke-Test 'install' | Should -Be 1; $Said | Should -Match 'Run this again'
+            Invoke-Test 'status' | Should -Be 1; $Said | Should -Match 'not installed completely'
+            $Pc.Refuse = ''; $Pc.Calls = @()
+            Invoke-Test 'install' | Should -Be 0
+            $Pc.Calls | Should -Not -Contain 'account HarnessLinux'; $Pc.Calls | Should -Not -Contain "download $UbuntuUrl"
         }
-        It 'changes nothing on a computer that does not fit' {
-            Mock Get-ComputerFact { Get-GoodComputer @{ Edition = 'Core' } }
+        It 'shows why Linux does not start' {
+            Mock Get-Date { $script:Clock = $Clock.AddMinutes(5); $Clock }; $script:Clock = [datetime]'2026-01-01'
+            $Pc.Refuse = 'linux'
+            Invoke-Test 'install' | Should -Be 1; $Said | Should -Match 'failed: no memory'
+        }
+        It 'uses the installed command the second time, and changes what is asked for' {
+            Invoke-Test 'install' | Should -Be 0
+            $Pc.Calls = @(); $Pc.Guest = @()
+            Invoke-Test 'install' @() @{ Name = 'study'; MemoryGB = 16; DiskFolder = 'D:\x' } | Should -Be 0
+            $Pc.Guest -like 'script *' | Should -BeLike "*'HARNESS_LAN=* harness install --yes *--hostname study.local --admin admin'*"
+            Get-CallIndex 'guest systemctl poweroff' | Should -BeLessThan (Get-CallIndex 'start Harness')
+            ([IO.File]::ReadAllText($SettingsFile) | ConvertFrom-Json).MemoryGB | Should -Be 16
+            $Said | Should -Match '-DiskFolder has no effect'
+        }
+        It 'offers to open a network that Windows calls public, and does not without a person' {
+            $Pc.Public = $true
+            Invoke-Test 'install' | Should -Be 0; $Pc.Public | Should -BeTrue; $Said | Should -Match 'Private network'
+            $script:Unattended = $false; $Pc.Typed = 'yes'
+            Invoke-Test 'install' | Should -Be 0; $Pc.Public | Should -BeFalse
+        }
+        It 'leaves the certificate that was there already to its owner' {
+            $Pc.Trusted = @($First.Thumbprint)
+            Invoke-Test 'install' | Should -Be 0
+            ([IO.File]::ReadAllText($SettingsFile) | ConvertFrom-Json).Certificate | Should -Be ''
+        }
+        It 'changes nothing on a computer that does not fit, when the answer is no, or for a name another device has' {
+            Mock Get-ComputerFact { Get-GoodComputer @{ MemoryGB = 8 } }
             Invoke-Test 'install' | Should -Be 1
+            Mock Get-ComputerFact { Get-GoodComputer }
+            $script:Unattended = $false; $Pc.Typed = 'no'
+            Invoke-Test 'install' | Should -Be 1
+            $script:Unattended = $true; Mock Test-NameTaken { $true }
+            Invoke-Test 'install' | Should -Be 1; $Said | Should -Match 'already called harness\.local'
             $Pc.Calls | Should -BeNullOrEmpty; Test-Path $Root | Should -BeFalse
         }
-        It 'turns Hyper-V on, and restarts only when told to' {
-            Mock Get-ComputerFact { Get-GoodComputer @{ HyperV = 'Disabled' } }
-            Invoke-Test 'install' | Should -Be 0
-            $Pc.Calls | Should -Be 'enable Microsoft-Hyper-V-All restart=False'
-            $script:Unattended = $false; $Pc.Typed = 'yes'; $Pc.Calls = @()
-            Invoke-Test 'install' | Should -Be 0
-            $Pc.Calls | Should -Contain 'restart Windows'
-        }
-        It 'changes nothing when the answer is no' {
-            $script:Unattended = $false; $Pc.Typed = 'no'
-            Invoke-Test 'install' @() @{ Admin = 'bob' } | Should -Be 1
-            $Pc.Calls | Should -BeNullOrEmpty
-        }
-        It 'does not take a name another device has' {
-            Mock Test-NameTaken { $true }
-            Invoke-Test 'install' | Should -Be 1
-            $Said | Should -Match 'harness\.local'; $Pc.Calls | Should -BeNullOrEmpty
+        It 'does not take over an account it did not make' {
+            $Pc.Account = [pscustomobject]@{ Name = $Account; SID = 'S-1-5-21-9'; Description = 'mine' }
+            Invoke-Test 'install' | Should -Be 1; $Said | Should -Match 'did not make'; $Pc.Calls | Should -BeNullOrEmpty
         }
         It 'refuses <Case>' -ForEach @(
             @{ Case = 'a name that is not one'; Option = @{ Name = 'My PC' } }, @{ Case = 'a name with a command in it'; Option = @{ Name = 'a;reboot' } }
             @{ Case = 'a username with a command in it'; Option = @{ Admin = 'bob;reboot' } }, @{ Case = 'too little memory'; Option = @{ MemoryGB = 4 } }
-            @{ Case = 'memory Windows needs itself'; Option = @{ MemoryGB = 30 } }, @{ Case = 'too small a disk'; Option = @{ DiskGB = 10 } }
+            @{ Case = 'memory Windows needs itself'; Option = @{ MemoryGB = 30 } }
         ) { Invoke-Test 'install' @() $Option | Should -Be 1; $Pc.Calls | Should -BeNullOrEmpty }
-        It 'leaves another virtual machine of that name alone' {
-            $Pc.Typed = 'delete'
-            foreach ($disk in 'D:\work\other.vhdx', 'D:\work\Harness.vhdx') { # the second is the name Hyper-V gives it by itself
-                $Pc.Vm = @{ Name = 'Harness'; State = 'Off'; Disk = $disk; Notes = '' }
-                foreach ($command in 'install', 'uninstall', 'stop') { $script:Said = ''; Invoke-Test $command | Should -Be 1; $Said | Should -Match 'did not make' }
-            }
-            $Pc.Calls | Should -BeNullOrEmpty
-        }
-        It 'does not take over a disk whose key is gone' {
-            $old = Join-Path $TestDrive 'old'; New-Item -ItemType Directory $old | Out-Null; Set-Content (Join-Path $old 'harness.vhdx') 'disk'
-            Invoke-Test 'install' @() @{ DiskFolder = $old } | Should -Be 1
-            $Said | Should -Match 'not the key'; $Pc.Calls | Should -BeNullOrEmpty; Test-Path $Root | Should -BeFalse
-        }
     }
 
     Context 'an installed Harness' {
         BeforeEach { Invoke-Test 'install' | Out-Null; $Pc.Calls = @(); $Pc.Guest = @(); $script:Said = '' }
 
-        It 'needs administrator rights and says how to get them' {
+        It 'asks Windows for administrator rights, with the same command' {
             Mock Test-Elevated { $false }
-            Invoke-Test 'status' | Should -Be 1
-            $Said | Should -Match 'Terminal \(Admin\)'
+            Mock Start-Process { Add-Call $ArgumentList[0] }
+            Invoke-Test 'upgrade' @('--to', 'aaaaaaaaaaaa') @{ Name = 'x y'; Yes = $true } | Should -Be 0
+            $Pc.Calls | Should -BeLike '*harness.ps1* upgrade --to aaaaaaaaaaaa *-Window'
+            $Pc.Calls | Should -BeLike '* -Name "x y"*'; $Pc.Calls | Should -BeLike '* -Yes*'; $Pc.Guest | Should -BeNullOrEmpty
         }
         It 'passes <Command> on' -ForEach @(
-            @{ Command = 'logs'; With = @('web'); Line = 'sudo harness logs web' }, @{ Command = 'upgrade'; With = @('--to', 'aaaaaaaaaaaa'); Line = 'sudo harness upgrade --to aaaaaaaaaaaa' }
-            @{ Command = 'recover'; With = @('b6402749-92dc'); Line = 'sudo harness recover b6402749-92dc' }, @{ Command = 'doctor'; With = @('--fix'); Line = 'sudo harness doctor --fix' }
+            @{ Command = 'logs'; With = @('web'); Line = 'harness logs web' }, @{ Command = 'upgrade'; With = @('--to', 'aaaaaaaaaaaa'); Line = 'harness upgrade --to aaaaaaaaaaaa' }
+            @{ Command = 'recover'; With = @('b6402749-92dc'); Line = 'harness recover b6402749-92dc' }, @{ Command = 'doctor'; With = @('--fix'); Line = 'harness doctor --fix' }
         ) { Invoke-Test $Command $With | Should -Be 0; $Pc.Guest[-1].Trim() | Should -Be $Line }
         It 'passes nothing on that could be a second command' {
             foreach ($bad in 'web;reboot', '$(reboot)', 'a b', "a'b") { Invoke-Test 'logs' @($bad) | Should -Be 64 }
             $Pc.Guest | Should -BeNullOrEmpty
         }
-        It 'does not start a stopped machine by asking for its status' {
-            $Pc.Vm.State = 'Off'
-            Invoke-Test 'status' | Should -Be 1; Invoke-Test 'doctor' | Should -Be 1
-            $Pc.Calls | Should -BeNullOrEmpty
-            Invoke-Test 'doctor' @('--fix') | Should -Be 0; $Pc.Vm.State | Should -Be 'Running'
-        }
-        It 'says at once that the machine is off, for a command that needs it' {
-            $Pc.Vm.State = 'Off'
-            foreach ($command in 'upgrade', 'logs', 'backup', 'shell') {
+        It 'stops for good, says so, and starts again' {
+            Invoke-Test 'stop' | Should -Be 0
+            $Pc.Tasks[$LinuxTask] | Should -Be 'Disabled'; $Pc.Guest[-1] | Should -Be 'systemctl poweroff'
+            foreach ($command in 'status', 'doctor', 'upgrade', 'logs', 'backup', 'shell') {
                 $script:Said = ''
-                Invoke-Test $command | Should -Be 1
-                $Said | Should -Match 'not running \(it is off\)\. Start it with: harness start'
+                Invoke-Test $command | Should -Be 1; $Said | Should -Match 'harness start'
             }
-            Should -Invoke Start-Sleep -Times 0 -Exactly
-            $Pc.Calls | Should -BeNullOrEmpty
-        }
-        It 'waits after a start until Harness answers, and says so when it does not' {
-            $Pc.Vm.State = 'Off'
-            Invoke-Test 'start' | Should -Be 0; $Said | Should -Match 'Harness is running'; $Pc.Guest[-1] | Should -Match 'until curl .* /proc/uptime'
+            Invoke-Test 'start' | Should -Be 0; $Pc.Tasks[$LinuxTask] | Should -Be 'Running'; $Said | Should -Match 'Harness is running'
             $Pc.Refuse = 'answer'
             Invoke-Test 'start' | Should -Be 1; $Said | Should -Match 'harness doctor'
         }
-        It 'resumes a machine that Hyper-V paused because its drive was full' {
-            $Pc.Vm.State = 'Paused'
-            Invoke-Test 'start' | Should -Be 0
-            $Pc.Calls | Should -Contain 'Resume-VM'; $Pc.Calls | Should -Not -Contain 'Start-VM'
+        It 'finds what is wrong on the side of Windows, and repairs it with --fix' {
+            Invoke-Test 'doctor' | Should -Be 0
+            $Pc.Forward['443'] = '172.20.0.9/443'; $Pc.Rules = @(); $Pc.Tasks[$NameTask] = 'Ready'; $Pc.Public = $true
+            Invoke-Test 'doctor' | Should -Be 1
+            foreach ($text in 'port 443 ', 'firewall', 'cannot find the name', 'public') { $Said | Should -Match $text }
+            $Pc.Public = $false
+            Invoke-Test 'doctor' @('--fix') | Should -Be 0
+            Invoke-Test 'doctor' | Should -Be 0
         }
-        It 'shuts the machine down rather than turning it off' { Invoke-Test 'stop' | Should -Be 0; $Pc.Calls | Should -Be 'Stop-VM off=False' }
 
-        It 'copies a new backup to this computer and keeps the newest seven' {
+        It 'copies a new backup out and keeps the newest seven' {
             New-Item -ItemType Directory $Backups | Out-Null
-            1..7 | ForEach-Object { Set-Content (Join-Path $Backups "2025010${_}T000000Z-manual.tar") 'old' }
+            1..7 | ForEach-Object { Set-Content (Join-Path $Backups "2025010$($_)T000000Z-manual.tar") 'old' }
             Invoke-Test 'backup' | Should -Be 0
             $names = @(Get-ChildItem $Backups | ForEach-Object Name | Sort-Object)
             $names.Count | Should -Be 7; $names[0] | Should -Be '20250102T000000Z-manual.tar'; $names[-1] | Should -Be '20260101T000000Z-manual.tar'
             $Pc.Guest[-1] | Should -Be 'rm -f backup.tar'
         }
-        It 'does not write where the virtual machine says' {
+        It 'does not write where Linux says' {
             $Pc.BackupNames = @('..\..\evil', '20260101T000000Z-a/../../b', '20260101T000000Z-x.partial')
             Invoke-Test 'backup' | Should -Be 1
             $Pc.Calls | Should -Not -Contain 'copy harness:backup.tar'
@@ -438,16 +414,17 @@ Describe 'the commands' {
             $Pc.Refuse = 'copy'
             Invoke-Test 'backup' | Should -Be 1
             Get-ChildItem $Backups -Filter '*.tar' | Should -BeNullOrEmpty
-            $Pc.Guest[-1] | Should -Be 'rm -f backup.tar'
         }
-        It 'restores a file from this computer, or a backup named in the virtual machine' {
+        It 'restores a file from this computer, or a backup named in Linux, and trusts the certificate that comes with it' {
             Invoke-Test 'backup' | Out-Null
+            $Pc.Certificate = $Second
             Invoke-Test 'restore' @('--as-is', '20260101T000000Z-manual.tar') | Should -Be 0
             $Pc.Calls | Should -Contain "copy $(Join-Path $Backups '20260101T000000Z-manual.tar')"
-            $Pc.Calls | Should -Contain "guest sudo sh -c 'harness restore --as-is /var/lib/harness/incoming/*'"
-            $Pc.Guest[-1] | Should -Be 'sudo rm -rf /var/lib/harness/incoming restore.tar'
+            $Pc.Guest | Should -Contain 'harness restore --as-is /var/lib/harness/incoming/*'
+            $Pc.Guest | Should -Contain 'rm -rf /var/lib/harness/incoming restore.tar'
+            $Pc.Trusted | Should -Be $Second.Thumbprint
             Invoke-Test 'restore' @('/var/lib/harness/backups/20260101T000000Z-before-aaaaaaaaaaaa') | Should -Be 0
-            $Pc.Guest[-1] | Should -Be 'sudo harness restore /var/lib/harness/backups/20260101T000000Z-before-aaaaaaaaaaaa'
+            $Pc.Guest | Should -Contain 'harness restore /var/lib/harness/backups/20260101T000000Z-before-aaaaaaaaaaaa'
             Invoke-Test 'restore' @('/var/lib/harness/backups/$(reboot)') | Should -Be 1
             Invoke-Test 'restore' | Should -Be 1
         }
@@ -456,55 +433,46 @@ Describe 'the commands' {
     Context 'uninstall' {
         BeforeEach { Invoke-Test 'install' | Out-Null; $Pc.Calls = @(); $Pc.Guest = @(); $script:Said = '' }
 
-        It 'copies a backup made with the server stopped, then asks, then removes' {
+        It 'copies a backup made with the server stopped, then asks, then removes everything but the backups' {
             $Pc.Typed = 'delete'
             Invoke-Test 'uninstall' | Should -Be 0
-            $order = 'guest sudo k3s kubectl -n harness scale deploy/harness-server --replicas=0*', 'guest sudo harness backup', 'copy harness:backup.tar', 'Remove-VM', 'Remove-VMSwitch', 'path remove=True' | ForEach-Object { Get-CallIndex $_ }
+            $order = 'guest k3s kubectl -n harness scale deploy/harness-server --replicas=0*', 'guest harness backup', 'copy harness:backup.tar', 'guest systemctl poweroff',
+                'task Harness remove-linux as *', 'unregister Harness', 'remove profile', 'rights remove=True *', 'remove account', 'path remove=True' | ForEach-Object { Get-CallIndex $_ }
             $order | Should -Be ($order | Sort-Object)
+            $Pc.Tasks.Count | Should -Be 0; $Pc.Forward.Count | Should -Be 0; $Pc.Rules | Should -BeNullOrEmpty; $Pc.Trusted | Should -BeNullOrEmpty; $Pc.Account | Should -BeNullOrEmpty
             Get-ChildItem $Root | ForEach-Object Name | Should -Be 'backups'
-            Test-Path (Join-Path $Backups '20260101T000000Z-manual.tar') | Should -BeTrue
+            Test-Path (Get-StartMenuEntry) | Should -BeFalse
         }
         It 'removes nothing without the word, not even with -Yes, and starts the server again' {
             foreach ($typed in 'yes', '', 'Delete') {
-                $Pc.Typed = $typed; $script:Unattended = $true
+                $Pc.Typed = $typed
                 Invoke-Test 'uninstall' | Should -Be 1
             }
-            $Pc.Vm | Should -Not -BeNullOrEmpty; Test-Path (Join-Path $Vm 'harness.vhdx') | Should -BeTrue
+            $Pc.Account | Should -Not -BeNullOrEmpty; Test-Path (Join-Path $Linux 'disk/ext4.vhdx') | Should -BeTrue
             $Pc.Guest[-1] | Should -BeLike '*--replicas=1'
         }
         It 'says what is lost when the backup fails, and still asks' {
             $Pc.Refuse = 'backup'; $Pc.Typed = 'no'
             Invoke-Test 'uninstall' | Should -Be 1
-            $Said | Should -Match 'No backup was saved'; $Pc.Vm | Should -Not -BeNullOrEmpty
+            $Said | Should -Match 'No backup was saved'; $Pc.Account | Should -Not -BeNullOrEmpty
         }
-        It 'keeps a switch that another virtual machine uses, or that it did not make' {
-            $Pc.Typed = 'delete'; $Pc.OtherVmOnSwitch = $true
+        It 'leaves alone what others set up: a forwarding that goes elsewhere, a certificate that was there' {
+            $Pc.Typed = 'delete'; $Pc.Forward['80'] = '10.0.0.9/80'; $Pc.Trusted += $Second.Thumbprint
             Invoke-Test 'uninstall' | Should -Be 0
-            $Pc.Calls | Should -Not -Contain 'Remove-VMSwitch'
-            Reset-Computer
-            $Pc.Typed = 'delete'
-            $Pc.Switches = @([pscustomobject]@{ Name = 'Harness'; NetAdapterInterfaceDescription = 'NIC Ethernet'; Notes = 'mine' })
-            Invoke-Test 'install' | Out-Null; Invoke-Test 'uninstall' | Should -Be 0
-            $Pc.Calls | Should -Not -Contain 'Remove-VMSwitch'
+            $Pc.Forward.Keys | Should -Be '80'; $Pc.Trusted | Should -Be $Second.Thumbprint
         }
-        It 'also deletes a disk in a folder of its own, and nothing beside it' {
-            $Pc.Typed = 'delete'; Invoke-Test 'uninstall' | Out-Null
-            $big = Join-Path $TestDrive 'big'
-            Invoke-Test 'install' @() @{ DiskFolder = $big } | Should -Be 0
-            Set-Content (Join-Path $big 'mine.txt') 'x'
+        It 'cleans up an install that got no further than the restart' {
+            Reset-Computer; $Pc.Typed = 'delete'; $Pc.Certificate = $First; $Pc.Feature = 'Disabled'
+            Invoke-Test 'install' | Should -Be 0
             Invoke-Test 'uninstall' | Should -Be 0
-            Get-ChildItem $big | ForEach-Object Name | Should -Be 'mine.txt'
+            $Pc.Tasks.Count | Should -Be 0; Test-Path $Root | Should -BeFalse
         }
-        It 'finds the disk in a folder of its own when the virtual machine is gone, and asks' {
-            $Pc.Typed = 'delete'; Invoke-Test 'uninstall' | Out-Null
-            $far = Join-Path $TestDrive 'far'
-            Invoke-Test 'install' @() @{ DiskFolder = $far } | Should -Be 0
-            $Pc.Vm = $null; $Pc.Typed = 'no'
-            Invoke-Test 'uninstall' | Should -Be 1
-            Test-Path $SshConfig | Should -BeTrue; Test-Path (Join-Path $far 'harness.vhdx') | Should -BeTrue
-            $Pc.Typed = 'delete'
-            Invoke-Test 'uninstall' | Should -Be 0
-            Test-Path $far | Should -BeFalse; Test-Path $Vm | Should -BeFalse
-        }
+    }
+}
+
+Describe 'the file to double-click' {
+    It 'has the line ends Windows needs' {
+        $text = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Install-Harness.bat'))
+        $text | Should -Not -Match '(?<!\r)\n'
     }
 }
