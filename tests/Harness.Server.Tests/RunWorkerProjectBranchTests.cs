@@ -571,4 +571,38 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
         finally { await PostgresTestSupport.DeleteUsers(rig.Fixture.ConnectionString, rig.Fixture.UserId); }
     }
+
+    [PostgreSqlFact]
+    public async Task ABranchFindsThePlanAndTheFilesOfAnOriginalThatWasDeleted()
+    {
+        using var rig = await ProjectBranchRig.CreateAsync();
+        var (original, owner, service) = (rig.Fixture.ConversationId, rig.Fixture.UserId, rig.Rig.Service);
+        try
+        {
+            await rig.ExecuteAsync("UPDATE coding_conversations SET mode='plan' WHERE conversation_id=@id", ("id", original));
+            var plan = CodingOverlay.PlanPath(original);
+            await rig.TurnAsync(original, null, ProjectBranchRig.Create((plan, "1. Parse\n")));
+            await File.WriteAllBytesAsync(rig.PathOf(original, "model.bin"), new byte[GitEngine.LargeFileBytes + 1], Token);
+            // The person writes a note, which starts no turn, and goes back while it is the newest message.
+            var note = Guid.NewGuid();
+            await rig.ExecuteAsync("""
+                INSERT INTO messages(id, owner_user_id, conversation_id, role, content, execution_scope_id)
+                SELECT @note, owner_user_id, conversation_id, 'user', 'A note', execution_scope_id FROM messages WHERE conversation_id=@id LIMIT 1
+                """, ("note", note), ("id", original));
+            var start = (await rig.CheckpointsAsync(original)).Single(point => point.Kind == CodingCheckpointKind.Turn);
+            await File.WriteAllTextAsync(rig.PathOf(original, "notes.txt"), "mine\n", Token);
+            await service.RewindAsync(owner, original, start.Id, "files_and_conversation", Token);
+            Assert.Null(await rig.ReadAsync(original, "notes.txt"));
+            var branch = await rig.BranchAsync(original, note);
+            Assert.Equal("mine\n", await rig.ReadAsync(branch.ConversationId, "notes.txt"));
+
+            // Deleted before the branch's files were made: its worktree is removed later, by the hourly pass.
+            branch = await rig.InterruptAsync(branch);
+            await rig.ExecuteAsync("DELETE FROM conversations WHERE id=@id", ("id", original));
+            branch = await service.EnsureWorktreeAsync(branch, Token);
+            Assert.True(File.Exists(rig.PathOf(branch.ConversationId, "model.bin")));
+            Assert.Equal(plan, await service.EarlierPlanAsync(branch, Token));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(rig.Fixture.ConnectionString, rig.Fixture.UserId); }
+    }
 }

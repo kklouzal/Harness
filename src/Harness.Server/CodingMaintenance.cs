@@ -182,6 +182,7 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
         switch (task)
         {
             case "pack":
+                await service.KeepWaitingBranchesAsync(ownerUserId, projectId, cancellationToken);
                 await Engine.PackAsync(project, cancellationToken);
                 await ExecuteAsync(ownerUserId, "UPDATE projects SET snapshots_since_pack = 0 WHERE id = @project AND owner_user_id = @owner;", projectId, cancellationToken);
                 return null;

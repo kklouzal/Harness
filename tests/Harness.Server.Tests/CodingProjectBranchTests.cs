@@ -149,6 +149,43 @@ public sealed partial class CodingProjectsPostgreSqlTests
         }
 
         [PostgreSqlFact]
+        public async Task CollectingGarbageKeepsWhatABranchThatCouldNotBePreparedStartsWith()
+        {
+            SkipWithoutGit();
+            await using var harness = await StartAsync("coding-branch-pack");
+            var agent = await CreateAgentAsync(harness.Client);
+            var (project, original) = await ProjectWithConversationAsync(harness, agent);
+            await TurnAsync(harness, original, "Write the parser", ("parser.txt", "first\n"));
+            var worktree = harness.Service.Worktree((await harness.Store.GetBranchAsync(harness.Owner.Id, original, Token))!).ServerPath;
+            await WriteAsync(worktree, "notes.txt", "by hand\n");
+            var (_, body) = await BranchAsync(harness, original, new { messageId = (await MessagesAsync(harness, original))[^1].GetProperty("id").GetGuid() });
+            var branch = body.GetProperty("conversation").GetProperty("id").GetGuid();
+            await PreparedAsync(harness, branch);
+
+            // Its worktree could not be made, three weeks ago: no ref of the branch exists, and the original's are gone.
+            var root = ExecRootDescriptor.Project(harness.Owner.Id, agent, project);
+            var made = (await harness.Store.GetBranchAsync(harness.Owner.Id, branch, Token))!;
+            await harness.Service.Engine.RemoveWorktreeAsync(root, branch, Token);
+            foreach (var reference in (await GitAsync(harness, root, "for-each-ref", "--format=%(refname)", "refs/harness/", $"refs/heads/{made.BranchName}")).Split('\n'))
+                await GitAsync(harness, root, "update-ref", "-d", reference);
+            await ExecuteAsync(harness, """
+                UPDATE project_branches SET worktree_state = 'pending', worktree_error = 'The share is offline.' WHERE conversation_id = @id;
+                UPDATE coding_checkpoints SET ref_name = NULL WHERE conversation_id = @id AND label = 'Branched here';
+                UPDATE coding_maintenance SET due_at = CASE task WHEN 'pack' THEN '2000-01-01'::timestamptz ELSE 'infinity' END WHERE project_id = @project;
+                """, ("id", branch), ("project", project));
+            var objects = Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(worktree))!, ExecutionRootLayout.RepositoryDirectory, "objects");
+            foreach (var file in Directory.EnumerateFiles(objects, "*", SearchOption.AllDirectories))
+            {
+                File.SetAttributes(file, FileAttributes.Normal);
+                File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddDays(-21));
+            }
+            Assert.True(await harness.Factory.Services.GetRequiredService<CodingMaintenance>().RunOneAsync(Token, project));
+
+            var files = harness.Service.Worktree(await harness.Service.EnsureWorktreeAsync(made with { WorktreeState = "pending" }, Token)).ServerPath;
+            Assert.Equal(("first\n", "by hand\n"), (await ReadAsync(files, "parser.txt"), await ReadAsync(files, "notes.txt")));
+        }
+
+        [PostgreSqlFact]
         public async Task AtAMessageFromBeforeAChatWasInTheProjectItsFirstFilesAreOffered()
         {
             SkipWithoutGit();

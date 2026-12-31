@@ -358,6 +358,13 @@ internal sealed partial class CodingService
             if (branch.WorktreeError is null) PrepareWorktree(ownerUserId, branch.ConversationId);
     }
 
+    /// <summary>Before git collects garbage: a branch whose worktree could not be made yet has no refs, and the original's may go.</summary>
+    internal async Task KeepWaitingBranchesAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
+    {
+        foreach (var branch in await WaitingBranchesAsync(ownerUserId, cancellationToken))
+            if (branch.ProjectId == projectId) await KeepCopiedCheckpointsAsync(branch, cancellationToken);
+    }
+
     private async Task<IReadOnlyList<CodingBranch>> WaitingBranchesAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {
         var waiting = new List<Guid>();
@@ -416,6 +423,14 @@ internal sealed partial class CodingService
         return new(root, worktree.Branch.BranchName, exact, await EarlierPlanAsync(worktree.Branch, cancellationToken));
     }
 
+    // What b, a row of project_branches, was branched from, also when that was deleted since: its branch and checkpoints keep their
+    // rows. Null for a fork without messages.
+    private const string OriginSql = """
+        (SELECT CASE WHEN c.id IS NULL OR c.branched_from_message_id IS NOT NULL THEN COALESCE(c.branched_from_conversation_id, k.conversation_id) END
+         FROM (VALUES (b.conversation_id, b.forked_from_checkpoint_id)) own(conversation_id, checkpoint_id)
+         LEFT JOIN conversations c ON c.id = own.conversation_id LEFT JOIN coding_checkpoints k ON k.id = own.checkpoint_id)
+        """;
+
     /// <summary>
     /// The plan file a branched conversation goes on with until it writes its own: the newest one there is of those it was branched
     /// from, each named by its conversation. Null for a conversation that is no branch, has its own plan or has none.
@@ -424,11 +439,11 @@ internal sealed partial class CodingService
     {
         var origins = new List<Guid>();
         await using (var ownerDb = await Store.ScopeAsync(branch.OwnerUserId, cancellationToken))
-        await using (var command = new NpgsqlCommand("""
+        await using (var command = new NpgsqlCommand($"""
             WITH RECURSIVE origin(id, depth) AS (
-                SELECT branched_from_conversation_id, 1 FROM conversations WHERE id = @conversation
+                SELECT {OriginSql}, 1 FROM project_branches b WHERE b.conversation_id = @conversation
                 UNION ALL
-                SELECT c.branched_from_conversation_id, origin.depth + 1 FROM origin JOIN conversations c ON c.id = origin.id)
+                SELECT {OriginSql}, origin.depth + 1 FROM origin JOIN project_branches b ON b.conversation_id = origin.id)
             SELECT id FROM origin WHERE id IS NOT NULL ORDER BY depth;
             """, ownerDb.Connection))
         {
@@ -443,24 +458,25 @@ internal sealed partial class CodingService
             && plan != CodingOverlay.PlanPath(branch.ConversationId) ? plan : null;
     }
 
-    // Null when it was deleted meanwhile.
     private async Task<CodingBranch?> BranchedFromAsync(CodingBranch branch, CancellationToken cancellationToken)
     {
         await using var ownerDb = await Store.ScopeAsync(branch.OwnerUserId, cancellationToken);
-        await using var command = new NpgsqlCommand("SELECT branched_from_conversation_id FROM conversations WHERE id = @conversation;", ownerDb.Connection);
+        await using var command = new NpgsqlCommand(
+            $"SELECT {OriginSql} FROM project_branches b WHERE b.conversation_id = @conversation;", ownerDb.Connection);
         command.Parameters.AddWithValue("conversation", branch.ConversationId);
         return await command.ExecuteScalarAsync(cancellationToken) is Guid original
             ? await Store.GetBranchAsync(branch.OwnerUserId, original, cancellationToken) : null;
     }
 
-    // The original may go: its checkpoints' commits stay for the branch, under one ref for all of them.
+    // The original may go: its checkpoints' commits stay for the branch, under one ref for all of them. So does the start, which has no
+    // other until the worktree is made.
     private async Task KeepCopiedCheckpointsAsync(CodingBranch branch, CancellationToken cancellationToken)
     {
         await using var ownerDb = await Store.ScopeAsync(branch.OwnerUserId, cancellationToken);
         string[] commits;
         await using (var copied = new NpgsqlCommand("""
             SELECT COALESCE(array_agg(DISTINCT commit_sha), '{}') FROM coding_checkpoints
-            WHERE conversation_id = @conversation AND copied_from_id IS NOT NULL AND ref_deleted_at IS NULL;
+            WHERE conversation_id = @conversation AND (copied_from_id IS NOT NULL OR ref_name IS NULL) AND ref_deleted_at IS NULL;
             """, ownerDb.Connection))
         {
             copied.Parameters.AddWithValue("conversation", branch.ConversationId);
