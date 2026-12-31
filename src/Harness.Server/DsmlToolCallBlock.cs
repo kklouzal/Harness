@@ -8,11 +8,14 @@
 //
 // The bars are U+FF5C. V4.1 writes a space after the second bar; V4 writes none and names the outer tag tool_calls.
 // Wrong spacing is one reason a server rejects a block, so any white space (or none) is accepted there and between
-// tags, and either outer name with either spacing. This only reads names: whether they count is the caller's rule.
+// tags, and either outer name with either spacing. This only reads names: what they mean is the caller's rule.
 //
 // The block must end the reply. That alone keeps an example an example: one in a closed code fence is followed by the
 // fence, a quoted one by its quote. A quote or fence that is still open before the block is ignored, because it is
 // another reason a server takes a real call for quoted text.
+//
+// A model also breaks the format itself (a tag left open, another name for one, other bars). Such a reply has no names
+// to read, but it is a call all the same: IsBrokenCall.
 internal static class DsmlToolCallBlock
 {
     private const string Marker = "｜DSML｜";
@@ -64,6 +67,76 @@ internal static class DsmlToolCallBlock
             }
         }
         return new(names, !closed);
+    }
+
+    private enum MarkupKind : byte { Outer, Invoke, Parameter }
+
+    private readonly record struct Markup(MarkupKind Kind, bool Closer, int Start, int End);
+
+    /// <summary>Whether <paramref name="text"/> (trimmed), which is no block that can be read, still ends with DSML markup
+    /// or is nothing but such markup cut off. As for a whole block, markup that anything follows is an example.</summary>
+    internal static bool IsBrokenCall(ReadOnlySpan<char> text)
+    {
+        if (!text.Contains("DSML", StringComparison.OrdinalIgnoreCase)) return false;
+        var tags = ReadMarkup(text);
+        if (tags.Count == 0) return false;
+        var first = tags[0];
+        var last = tags[^1];
+        var ends = last.End == text.Length;
+        // The whole reply, also cut off.
+        if (first.Start == 0 && !first.Closer
+            && (ends || HoldsCall(text[first.End..]) && !tags.Exists(tag => tag.Closer && tag.Kind == first.Kind))) return true;
+        if (!ends || !last.Closer) return false;
+        // After prose: from the opener that pairs with the final closer, which must not be only named ("a block ends with …").
+        var depth = 0;
+        for (var index = tags.Count - 1; index >= 0; index--)
+        {
+            if (tags[index].Kind != last.Kind) continue;
+            if (tags[index].Closer) depth++;
+            else if (--depth == 0)
+            {
+                if (last.Kind != MarkupKind.Outer || HoldsCall(text[tags[index].End..last.Start])) return true;
+                break;
+            }
+        }
+        // The opener is missing, or in the reply before this one (cut at the output limit). Two closers in a row are no
+        // sentence either.
+        return tags.Count > 1 && tags[^2].Closer && text[tags[^2].End..last.Start].IsWhiteSpace();
+    }
+
+    // What follows an opener: other tags (a model can leave the marker out of them) or JSON, and not the words of a sentence
+    // ("<｜DSML｜ calls> is the tag …").
+    private static bool HoldsCall(ReadOnlySpan<char> text) => text.TrimStart() is ['<' or '{', ..];
+
+    // Anything between angle brackets that opens with the marker, whatever the bars, the case and the rest of it.
+    private static List<Markup> ReadMarkup(ReadOnlySpan<char> text)
+    {
+        var tags = new List<Markup>();
+        var position = 0;
+        while (text[position..].IndexOf('<') is >= 0 and var offset)
+        {
+            var start = position + offset;
+            position = start + 1;
+            var closer = Skip(text, ref position, "/");
+            if (!SkipBars(text, ref position) || !text[position..].StartsWith("DSML", StringComparison.OrdinalIgnoreCase)) continue;
+            position += 4;
+            if (!SkipBars(text, ref position)) continue;
+            SkipWhitespace(text, ref position);
+            var kind = text[position..].StartsWith("invoke", StringComparison.Ordinal) ? MarkupKind.Invoke
+                : text[position..].StartsWith("parameter", StringComparison.Ordinal) ? MarkupKind.Parameter : MarkupKind.Outer;
+            var length = text[position..].IndexOfAny('<', '>');
+            if (length < 0) break;
+            position += length;
+            if (text[position] == '>') tags.Add(new(kind, closer, start, ++position));
+        }
+        return tags;
+    }
+
+    private static bool SkipBars(ReadOnlySpan<char> text, ref int position)
+    {
+        var start = position;
+        while (position < text.Length && text[position] is '｜' or '|') position++;
+        return position > start;
     }
 
     // For each tag, the places from which it and everything after it read as the rest of one block. A value may hold any

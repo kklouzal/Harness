@@ -1,6 +1,6 @@
 //! Runs the real UI against a fake host, for looking at it: `ui_preview SECONDS [settings]`.
 //! Touches nothing else, and exits after SECONDS. The tray state cycles through all five.
-use harness_companion_ui::{ActivityEvent, ActivitySnapshot, SettingsSnapshot, TrayDetail, TrayState, UiHost, run};
+use harness_companion_ui::{ActivityEvent, ActivitySnapshot, NotificationsOff, SettingsSnapshot, TrayDetail, TrayState, UiHost, run};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -53,6 +53,8 @@ impl UiHost for Preview {
             desktop_permission_required: true,
             direct_control: Some(false),
             glow_off: false,
+            notifications_off: NotificationsOff::default(),
+            window_problem: None,
         }
     }
     fn stop_agent(&self) {
@@ -81,6 +83,8 @@ impl UiHost for Preview {
     fn request_desktop_permission(&self) {}
     fn set_direct_control(&self, _: bool) {}
     fn set_glow(&self, _: bool) {}
+    fn open_harness(&self, _: Option<String>) {}
+    fn set_notifications_off(&self, _: NotificationsOff) {}
 }
 
 fn main() {

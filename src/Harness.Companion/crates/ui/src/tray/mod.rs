@@ -7,8 +7,10 @@ mod windows;
 use crate::TrayState;
 use std::time::Duration;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TrayCommand {
+    /// With the desktop's proof of the click, where it gives one.
+    OpenHarness(Option<String>),
     Activity,
     Settings,
     /// A person chose the action the menu showed, so a menu still drawn from a moment ago cannot do the
@@ -58,6 +60,9 @@ pub(crate) fn start(view: &TrayView) -> Option<Box<dyn Tray>> {
 
 #[cfg(windows)]
 pub(crate) use windows::notice;
+
+/// The menu text of `TrayCommand::OpenHarness`, which a click on the icon itself also is.
+pub(crate) const OPEN_HARNESS: &str = "Open Harness";
 
 /// The menu text of the agent action.
 pub(crate) fn agent_action_label(agent_stopped: bool) -> &'static str {

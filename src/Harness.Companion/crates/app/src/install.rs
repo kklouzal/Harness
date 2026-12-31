@@ -291,7 +291,7 @@ impl SetupPlan {
         if store.get().start_at_sign_in {
             platform::startup_for(&paths).enable(&paths.launcher())?;
         }
-        platform::register_uninstall(&paths.launcher(), crate::VERSION)?;
+        platform::register(&paths, crate::VERSION)?;
         // The companion works without it, so a failure is said rather than stopping an install that is done.
         let menu_note = platform::add_menu_entry(&paths).err().map(|failure| format!("The menu entry could not be added, so after Exit start it by running {}: {}.", paths.launcher().display(), failure.message));
         progress(SetupStep::Start);
@@ -525,7 +525,7 @@ pub async fn run_uninstall(options: &UninstallOptions) -> Result<String, Failure
     platform::startup_for(&paths).disable()?;
     // Said, not fatal, as in setup: the device is already revoked, and an entry must not leave the rest behind.
     let menu_failure = platform::remove_menu_entry(&paths).err();
-    platform::remove_uninstall();
+    platform::unregister();
     keys.delete()?;
 
     let machine = MachinePaths::system();
@@ -583,14 +583,17 @@ fn remove_install_tree(_paths: &Paths) -> Result<(), Failure> {
     let copy = std::env::temp_dir().join(format!("harness-companion-uninstall-{}.exe", std::process::id()));
     std::fs::copy(current_exe()?, &copy).map_err(|e| Failure::io("uninstall helper copy", e))?;
     platform::delete_at_next_signin(&copy);
-    std::process::Command::new(&copy).arg("uninstall-finish").spawn().map_err(|e| Failure::io("uninstall helper", e))?;
+    let mut finisher = std::process::Command::new(&copy).arg("uninstall-finish").stdin(std::process::Stdio::piped()).spawn().map_err(|e| Failure::io("uninstall helper", e))?;
+    // Closed by this process's end, from which the copy counts its time: the last message stays until the person has read it.
+    std::mem::forget(finisher.stdin.take());
     Ok(())
 }
 
-/// The temporary copy's job: wait for the launcher to exit, then remove the tree.
+/// The temporary copy's job: remove the tree. The uninstaller's own file goes only after its exit, which closes the standard input.
 pub fn uninstall_finish() -> Result<(), Failure> {
     let paths = Paths::for_user()?;
-    let until = Instant::now() + Duration::from_secs(30);
+    let uninstaller = std::thread::spawn(|| std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink()));
+    let mut until = None;
     loop {
         let mut clean = true;
         for dir in [&paths.install_root, &paths.data] {
@@ -603,7 +606,7 @@ pub fn uninstall_finish() -> Result<(), Failure> {
         if clean {
             return Ok(());
         }
-        if Instant::now() >= until {
+        if uninstaller.is_finished() && Instant::now() >= *until.get_or_insert_with(|| Instant::now() + Duration::from_secs(30)) {
             return Err(Failure::new(codes::FILE_IO_ERROR, "Some companion files could not be removed."));
         }
         std::thread::sleep(Duration::from_millis(500));

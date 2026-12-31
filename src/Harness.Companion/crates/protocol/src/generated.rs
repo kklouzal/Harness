@@ -59,6 +59,8 @@ pub const ACTIVITY_TEXT_CHARS: i64 = 80;
 pub const TRUST_DOC_BYTES: i64 = 65536;
 pub const TRUST_SPOOL_FILES: i64 = 256;
 pub const TRUST_HELPER_CONTRACT: i64 = 1;
+pub const NOTIFICATIONS_CAPABILITY: &str = "notifications";
+pub const NOTIFICATION_TEXT_CHARS: i64 = 200;
 
 pub mod errors {
     pub const PROTOCOL_UNSUPPORTED: &str = "protocol_unsupported";
@@ -680,6 +682,8 @@ pub struct HelloFrame {
     pub update: UpdateState,
     pub home: String,
     pub companion_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_notification_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -693,6 +697,8 @@ pub struct WelcomeFrame {
     pub trust_phase: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<UpdateOffer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -787,6 +793,27 @@ pub struct ArtifactAckFrame {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NotificationFrame {
+    pub event_id: i64,
+    pub kind: String,
+    pub conversation_id: String,
+    pub conversation_title: String,
+    pub agent_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MissedNotificationsFrame {
+    pub last_event_id: i64,
+    pub needs_input: i32,
+    pub turn_completed: i32,
+    pub turn_failed: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Frame {
     Hello(HelloFrame),
@@ -801,4 +828,6 @@ pub enum Frame {
     DeviceState(DeviceStateFrame),
     DesktopLost(DesktopLostFrame),
     ArtifactAck(ArtifactAckFrame),
+    Notification(NotificationFrame),
+    MissedNotifications(MissedNotificationsFrame),
 }

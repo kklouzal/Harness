@@ -1,6 +1,6 @@
 //! StatusNotifierItem through `ksni`, on X11 and Wayland alike. A missing or vanished watcher is
 //! reported, so the always-visible window can take over; the icon comes back with the watcher.
-use super::{DIRECT_CONTROL_OFF, Tray, TrayCommand, TrayView, agent_action, agent_action_label, glow_action, glow_action_label};
+use super::{DIRECT_CONTROL_OFF, OPEN_HARNESS, Tray, TrayCommand, TrayView, agent_action, agent_action_label, glow_action, glow_action_label};
 use crate::{TrayState, render_icon};
 use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::StandardItem;
@@ -24,7 +24,13 @@ impl SniItem {
 }
 
 fn menu_entry(label: String, command: TrayCommand) -> ksni::MenuItem<SniItem> {
-    StandardItem { label, activate: Box::new(move |item: &mut SniItem, _xdg_token| item.send(command)), ..Default::default() }.into()
+    let activate = move |item: &mut SniItem, token| {
+        item.send(match &command {
+            TrayCommand::OpenHarness(_) => TrayCommand::OpenHarness(token),
+            other => other.clone(),
+        });
+    };
+    StandardItem { label, activate: Box::new(activate), ..Default::default() }.into()
 }
 
 impl ksni::Tray for SniItem {
@@ -71,12 +77,13 @@ impl ksni::Tray for SniItem {
         ksni::ToolTip { title: "Harness Companion".into(), description: self.view.tooltip.clone(), ..Default::default() }
     }
 
-    fn activate(&mut self, _x: i32, _y: i32, _xdg_token: Option<String>) {
-        self.send(TrayCommand::Activity);
+    fn activate(&mut self, _x: i32, _y: i32, xdg_token: Option<String>) {
+        self.send(TrayCommand::OpenHarness(xdg_token));
     }
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         let mut menu = vec![
+            menu_entry(OPEN_HARNESS.into(), TrayCommand::OpenHarness(None)),
             menu_entry("Activity".into(), TrayCommand::Activity),
             menu_entry("Settings".into(), TrayCommand::Settings),
             menu_entry(agent_action_label(self.view.agent_stopped).into(), agent_action(self.view.agent_stopped)),

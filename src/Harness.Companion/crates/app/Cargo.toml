@@ -18,6 +18,7 @@ path = "src/main.rs"
 harness-companion-protocol = { path = "../protocol" }
 harness-companion-desktop = { path = "../desktop" }
 harness-companion-ui = { path = "../ui" }
+harness-companion-chat = { path = "../chat" }
 harness-companion-trust-helper = { path = "../trust-helper" }
 serde.workspace = true
 serde_json.workspace = true
@@ -54,7 +55,10 @@ windows-sys = { version = "0.61", features = [
   "Win32_UI_Controls_Dialogs", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_IO", "Win32_System_Com", "Win32_System_Diagnostics_Debug",
 ] }
 # The typed COM interfaces for the Start menu shortcut, which windows-sys does not have. Already in the build through wgpu.
-windows = { version = "0.62", features = ["Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = [
+  "Win32_Storage_EnhancedStorage", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant",
+  "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging",
+] }
 
 [build-dependencies]
 ring = "0.17"

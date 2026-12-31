@@ -27,7 +27,7 @@ fn source_hash(workspace: &Path) -> String {
         .into_iter()
         .filter_map(|p| {
             let name = p.strip_prefix(workspace).ok()?.to_string_lossy().replace('\\', "/");
-            let input = name.ends_with(".rs") || name.ends_with(".toml") || name.ends_with(".lock") || name.ends_with(".json") || name.ends_with(".xml");
+            let input = name.ends_with(".rs") || name.ends_with(".toml") || name.ends_with(".lock") || name.ends_with(".json") || name.ends_with(".xml") || name.ends_with(".dll");
             let test_only = name.contains("/tests/");
             (input && !test_only).then_some((name, p))
         })

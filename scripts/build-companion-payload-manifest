@@ -25,7 +25,7 @@ directory="$output_root/$version"
 protocol_min=$(sed -n 's/^  "minimum_revision": \([0-9]*\),$/\1/p' "$source_dir/protocol/protocol.json")
 protocol_max=$(sed -n 's/^  "revision": \([0-9]*\),$/\1/p' "$source_dir/protocol/protocol.json")
 # Changes only if the launcher must be replaced with the slot (section 18.1).
-launcher_contract=1
+launcher_contract=2
 [ -n "$protocol_min" ] && [ -n "$protocol_max" ] \
   || { echo "$0: could not read the protocol range" >&2; exit 1; }
 

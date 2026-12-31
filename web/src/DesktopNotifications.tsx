@@ -21,6 +21,7 @@ import {
 import { workspaceClasses } from './viewArchitecture.ts'
 import { rememberFocus } from './focusRestore.ts'
 import { sessionTransport } from './sessionTransport.ts'
+import { inCompanionWindow } from './companionWindow.ts'
 
 // Where local storage is blocked, choices last for this page.
 const pushStorage = (scope: StorageScope): ScopedStorage => scopedStorage(() => window.localStorage, scope)
@@ -35,6 +36,21 @@ export async function reconcilePushDelivery(scope: StorageScope): Promise<void> 
 }
 
 export function DesktopNotificationsCard() {
+  return inCompanionWindow ? <CompanionNotificationsCard /> : <BrowserNotificationsCard />
+}
+
+/** The companion shows them itself, for the whole computer, and its window takes no Web Push. */
+function CompanionNotificationsCard() {
+  return <section aria-labelledby="desktop-notifications-title" className={`${workspaceClasses.surface} desktop-notification-settings`}>
+    <WorkspaceSurfaceHeader description="Finished turns, failures and questions." meta="Attention" title="Desktop notifications" titleId="desktop-notifications-title" />
+    <div>
+      <strong>Shown by Harness Companion</strong>
+      <p>Harness Companion shows notifications on this computer, also while this window is closed. Choose which ones in its Settings, from the menu of its tray icon.</p>
+    </div>
+  </section>
+}
+
+function BrowserNotificationsCard() {
   const { session } = useAccountSession()
   const storage = useMemo(() => pushStorage(session.scope), [session.scope])
   const [configuration, setConfiguration] = useState<PushConfiguration | null>(null)
