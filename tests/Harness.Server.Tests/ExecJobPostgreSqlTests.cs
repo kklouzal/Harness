@@ -1014,6 +1014,41 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
     }
 
     [PostgreSqlFact]
+    public async Task AJobQueuedWhileAnotherRunsStartsOnItsSignalNotOnThePoll()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var workspace = Workspace(fixture);
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            using var cancellations = new ExecJobCancellationCoordinator();
+            var wake = new ExecJobWakeSignal();
+            // Only signals and ended jobs move this worker on: its poll is far beyond the test.
+            var worker = Worker(fixture, workspace, wake, cancellations, broadcaster, pollInterval: TimeSpan.FromHours(1));
+            var running = await InsertJob(fixture, "while true; do sleep 1; done");
+            await worker.StartAsync(CancellationToken.None);
+            try
+            {
+                await WaitForStatus(fixture.ConnectionString, running, "running");
+                // Twice: the wait that outlives an ended job must not take the next job's signal with it.
+                for (var job = 0; job < 2; job++)
+                {
+                    var queued = await InsertJob(fixture, "true");
+                    wake.Signal();
+                    await WaitForStatus(fixture.ConnectionString, queued, "succeeded");
+                }
+                await WaitForStatus(fixture.ConnectionString, running, "running");
+            }
+            finally { await worker.StopAsync(CancellationToken.None); }
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+            Directory.Delete(Workspace(fixture).ManagedRootPath, true);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task BackgroundExecAtomicallyCreatesScopedJobAndStatusReportsExactStreamsAndExit()
     {
         var fixture = await CreateFixture();
@@ -1667,7 +1702,8 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
         ConversationWakeSignal? conversationWakeSignal = null,
         ExecJobSchedulingPolicy? schedulingPolicy = null,
         TestExecRuntime? runtime = null,
-        IOwnerRuntimes? owners = null)
+        IOwnerRuntimes? owners = null,
+        TimeSpan? pollInterval = null)
     {
         var readiness = new DatabaseInitializationReadiness();
         readiness.MarkReady();
@@ -1677,7 +1713,8 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
             owners ?? new TestOwnerRuntimes(runtime ?? new TestExecRuntime(workspace)),
             NullLogger<ExecJobWorker>.Instance,
             conversationWakeStore,
-            conversationWakeSignal, schedulingPolicy: schedulingPolicy);
+            conversationWakeSignal, schedulingPolicy: schedulingPolicy)
+        { PollInterval = pollInterval ?? TimeSpan.FromSeconds(2) };
     }
 
     private static WorkspaceSettings Workspace(Fixture fixture)
