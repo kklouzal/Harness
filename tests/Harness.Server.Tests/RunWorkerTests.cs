@@ -1666,7 +1666,8 @@ public sealed partial class RunWorkerPostgreSqlTests
         public async Task TerminalAnswerCommitWakesVoiceWithDurableOutput(bool inline)
         {
             var fixture = await CreateFixture();
-            using var voiceWake = new ChannelVoiceOutboxWakeSignal();
+            using var textWake = new ChannelTransportWakeSignal();
+            using var voiceWake = new ChannelVoiceOutboxWakeSignal(textWake);
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
             Exception? primary = null;
             try
@@ -1689,6 +1690,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                         : ProviderCapabilities.DeferredToolExecution,
                     voiceOutboxWakeSignal: voiceWake);
                 Assert.True(await voiceWake.WaitAsync(TimeSpan.Zero, deadline.Token));
+                Assert.True(await textWake.WaitAsync(TimeSpan.Zero, deadline.Token));
                 // A fresh connection must already see both halves of the same commit.
                 var durable = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
                 Assert.Equal("succeeded", durable.Status);
@@ -1710,7 +1712,8 @@ public sealed partial class RunWorkerPostgreSqlTests
         public async Task FailureAndStartupRecoveryWakeVoiceOnlyAfterTerminalCommit(bool recovery)
         {
             var fixture = await CreateFixture();
-            using var voiceWake = new ChannelVoiceOutboxWakeSignal();
+            using var textWake = new ChannelTransportWakeSignal();
+            using var voiceWake = new ChannelVoiceOutboxWakeSignal(textWake);
             Exception? primary = null;
             try
             {
@@ -1721,6 +1724,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     await RunWorker.MarkFailedAsync(fixture.ConnectionString, fixture.UserId, fixture.RunId, "failed",
                         voiceOutboxWakeSignal: voiceWake);
                 Assert.True(await voiceWake.WaitAsync(TimeSpan.Zero, CancellationToken.None));
+                Assert.True(await textWake.WaitAsync(TimeSpan.Zero, CancellationToken.None));
                 Assert.Equal("failed", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
                 Assert.False(await voiceWake.WaitAsync(TimeSpan.Zero, CancellationToken.None));
             }

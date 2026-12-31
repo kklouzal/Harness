@@ -403,7 +403,7 @@ internal sealed class RunWorker(
         wakeSignal.Signal();
         cronJobWakeSignal.Signal();
         conversationWakeSignal.Signal();
-        voiceWakeSignal.Signal();
+        voiceWakeSignal.RunCommitted();
         if (logger.IsEnabled(LogLevel.Information))
             logger.LogInformation("Run {RunId} ended while paused for provider {ProviderId}; its end was settled", run.Id, run.ProviderId);
     }
@@ -649,7 +649,7 @@ internal sealed class RunWorker(
         }
         await transaction.CommitAsync(cancellationToken);
         // Failure, tool outcomes, continuation invalidation and recovery wake commit together.
-        voiceOutboxWakeSignal?.Signal();
+        voiceOutboxWakeSignal?.RunCommitted();
         foreach (var conversationId in changed)
             deltaBroadcaster?.NotifyDurableStateChanged(ownerUserId, conversationId);
     }
@@ -2053,6 +2053,8 @@ internal sealed class RunWorker(
                 claim.OwnerUserId, claim.ConversationId, claim.Id, kept: true);
             deltaBroadcaster?.NotifyDurableStateChanged(
                 claim.OwnerUserId, claim.ConversationId);
+            // Its text is a message of its own in a text channel, sent while the tools run.
+            if (assistantSequence is not null) voiceOutboxWakeSignal?.RunCommitted();
             // The final step's calls are durable failed receipts; nothing runs.
             if (final is not null)
                 throw await FinalReplyFailureAsync(connectionString, claim, final, final.ToolCallsFailure(
@@ -5516,7 +5518,7 @@ internal sealed class RunWorker(
         }
         if (finalReply) await ConversationGoals.FinishTurnAsync(connection, transaction, claim, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        voiceOutboxWakeSignal?.Signal();
+        voiceOutboxWakeSignal?.RunCommitted();
     }
 
     // A completed provider call supplies a cumulative boundary; intermediate inline
@@ -6115,7 +6117,7 @@ internal sealed class RunWorker(
         await transaction.CommitAsync(cancellationToken);
         // The invalidation is deliberately after CommitAsync: an SSE reload must never
         // observe an event before the terminal state represented by that event is visible.
-        voiceOutboxWakeSignal?.Signal();
+        voiceOutboxWakeSignal?.RunCommitted();
         if (conversationId is Guid conversation)
             deltaBroadcaster?.NotifyDurableStateChanged(ownerUserId, conversation);
     }
@@ -7252,7 +7254,7 @@ internal sealed class RunWorker(
         if (finalReply) await ConversationGoals.FinishTurnAsync(connection, transaction, claim, cancellationToken);
 
         await transaction.CommitAsync(cancellationToken);
-        voiceOutboxWakeSignal?.Signal();
+        voiceOutboxWakeSignal?.RunCommitted();
     }
 
     private static async Task AttachPendingAssistantFilesAsync(
