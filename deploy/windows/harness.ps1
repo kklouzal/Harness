@@ -49,7 +49,8 @@ $SetupTask = 'Harness setup'
 $RuleGroup = 'Harness'
 $Ports = 80, 443, 8443
 $MinMemoryGB = 8        # the Linux installer's own minimum
-$MinComputerGB = 15     # a "16 GB" computer reports a little less
+$MinComputerGB = 13     # a "16 GB" computer whose built-in graphics take their part reports about 14
+$WindowsGB = 5          # what Windows keeps
 $MinFreeGB = 60
 $KeepBackups = 7
 $GuestBackups = '/var/lib/harness/backups'
@@ -912,7 +913,7 @@ function Invoke-Install($Option) {
     if ($Option.MemoryGB) {
         if ($Option.MemoryGB -lt $MinMemoryGB) { throw "Harness needs at least -MemoryGB $MinMemoryGB." }
         $all = (Get-CimInstance -ClassName Win32_ComputerSystem).TotalPhysicalMemory / 1GB
-        if ($Option.MemoryGB -gt $all - 4) { throw ('-MemoryGB {0} leaves Windows too little: this computer has {1:0} GB.' -f $Option.MemoryGB, $all) }
+        if ($Option.MemoryGB -gt $all - $WindowsGB) { throw ('-MemoryGB {0} leaves Windows too little: this computer has {1:0} GB.' -f $Option.MemoryGB, $all) }
     }
 
     if (-not $script:Setting) { Initialize-Setting $Option }

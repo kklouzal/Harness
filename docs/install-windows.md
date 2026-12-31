@@ -7,7 +7,7 @@ On a Windows 11 computer, one double click installs Harness. You need no other c
 ## What you need
 
 - **Windows 11**, Home or Pro, on a computer with an Intel or AMD processor. (Windows 10 22H2 is let through, but nobody has tried it. Windows on Arm does not work.)
-- **16 GB of memory** or more. Harness uses up to half of it.
+- **A computer with 16 GB of memory** or more. Harness uses up to half of it.
 - **60 GB of free space**.
 - About half an hour, most of it without you.
 

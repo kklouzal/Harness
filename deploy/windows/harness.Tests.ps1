@@ -89,12 +89,13 @@ Describe 'the checks before anything changes' {
     It 'accepts a computer where virtualization is on but not yet used' {
         Get-ComputerProblem (Get-GoodComputer @{ HypervisorRunning = $false; VirtualizationOn = $true }) | Should -BeNullOrEmpty
     }
+    It 'accepts a 16 GB computer whose graphics take a part' { Get-ComputerProblem (Get-GoodComputer @{ MemoryGB = 13.4 }) | Should -BeNullOrEmpty }
     It 'says what to do about <Case>' -ForEach @(
         @{ Case = 'Windows Server'; But = @{ Edition = 'ServerStandard' }; Says = '*Windows Server*' }
         @{ Case = 'an old Windows 10'; But = @{ Build = 19044 }; Says = '*Windows Update*' }
         @{ Case = 'Windows on Arm'; But = @{ Architecture = 'ARM64' }; Says = '*Arm is not supported*' }
         @{ Case = 'virtualization turned off'; But = @{ HypervisorRunning = $false }; Says = '*UEFI Firmware Settings*SVM Mode*' }
-        @{ Case = 'too little memory'; But = @{ MemoryGB = 7.8 }; Says = '*16 GB*' }
+        @{ Case = 'too little memory'; But = @{ MemoryGB = 11.9 }; Says = '*a computer with 16 GB of memory*' }
         @{ Case = 'a full drive'; But = @{ FreeGB = 20 }; Says = '*another drive*' }
         @{ Case = 'a drive that is not NTFS'; But = @{ DriveFormat = 'exFAT' }; Says = '*NTFS*' }
         @{ Case = 'no SSH client'; But = @{ SshClient = $false }; Says = '*Optional features*' }
@@ -341,7 +342,7 @@ Describe 'the commands' {
             Get-CallIndex 'guest systemctl poweroff' | Should -BeLessThan (Get-CallIndex 'start Harness')
             ([IO.File]::ReadAllText($SettingsFile) | ConvertFrom-Json).MemoryGB | Should -Be 16
             $Said | Should -Match '-DiskFolder has no effect'
-            Invoke-Test 'install' @() @{ MemoryGB = 30 } | Should -Be 1; $Said | Should -Match 'leaves Windows too little'
+            Invoke-Test 'install' @() @{ MemoryGB = 27 } | Should -Be 1; $Said | Should -Match 'leaves Windows too little'
         }
         It 'does not run twice at once' {
             $other = Enter-Setup
