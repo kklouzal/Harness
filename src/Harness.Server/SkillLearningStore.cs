@@ -83,7 +83,11 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         CREATE INDEX IF NOT EXISTS skill_learning_jobs_dream_queued_idx ON skill_learning_jobs(scope_id,created_at,id)
             WHERE stage='done' AND state->>'Flag' LIKE 'queued:%';
         CREATE INDEX IF NOT EXISTS skill_learning_scopes_checked_idx ON skill_learning_scopes(last_checked_at,scope_id);
-        CREATE OR REPLACE FUNCTION invalidate_skill_learning_source() RETURNS trigger LANGUAGE plpgsql AS $$
+        -- Schema 73: SECURITY DEFINER, and the owner of the changed row named in both updates. Under the serving role's
+        -- row-level policies neither GIN index can be used, for jsonb's @> is not leakproof: every changed row then read
+        -- every packet of the owner.
+        CREATE OR REPLACE FUNCTION invalidate_skill_learning_source() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+        DECLARE changed jsonb := jsonb_build_array(jsonb_build_object('Kind',CASE TG_TABLE_NAME WHEN 'messages' THEN 'message' WHEN 'exec_jobs' THEN 'job' ELSE 'tool' END,'Id',OLD.id));
         BEGIN
             IF TG_OP='UPDATE' THEN
                 IF TG_TABLE_NAME='messages' THEN
@@ -99,24 +103,31 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             -- Cascading scope deletion may remove the parent before source triggers fire.
             -- Do not update its doomed children and recheck an already-removed FK parent.
             -- Two GIN probes joined by UNION ALL: an OR of the containment with a subquery
-            -- cannot use either index and scanned every cursor on each source change.
-            UPDATE skill_learning_scopes cursor SET unresolved='[]',open_sources='[]'
-            WHERE EXISTS(SELECT 1 FROM execution_scopes parent WHERE parent.id=cursor.scope_id)
-              AND scope_id IN (
-                SELECT open_scope.scope_id FROM skill_learning_scopes open_scope
-                WHERE open_scope.open_sources @> jsonb_build_array(jsonb_build_object('Kind',CASE TG_TABLE_NAME WHEN 'messages' THEN 'message' WHEN 'exec_jobs' THEN 'job' ELSE 'tool' END,'Id',OLD.id))
+            -- cannot use either index and scanned every cursor on each source change. MATERIALIZED, so that the
+            -- probes come first: by the planner's guess, reading every packet of a scope may look as cheap.
+            WITH learned AS MATERIALIZED (
+                SELECT open_scope.scope_id FROM skill_learning_scopes open_scope WHERE open_scope.open_sources @> changed
                 UNION ALL
-                SELECT packet.scope_id FROM skill_learning_jobs packet
-                WHERE packet.state->'Sources' @> jsonb_build_array(jsonb_build_object('Kind',CASE TG_TABLE_NAME WHEN 'messages' THEN 'message' WHEN 'exec_jobs' THEN 'job' ELSE 'tool' END,'Id',OLD.id)));
+                SELECT packet.scope_id FROM skill_learning_jobs packet WHERE packet.state->'Sources' @> changed)
+            UPDATE skill_learning_scopes cursor SET unresolved='[]',open_sources='[]'
+            WHERE EXISTS(SELECT 1 FROM execution_scopes parent WHERE parent.id=cursor.scope_id AND parent.owner_user_id=OLD.owner_user_id)
+              AND scope_id IN (SELECT learned.scope_id FROM learned);
+            WITH learned AS MATERIALIZED (
+                SELECT packet.id,packet.scope_id FROM skill_learning_jobs packet WHERE packet.state->'Sources' @> changed)
             UPDATE skill_learning_jobs job SET
               stage=CASE WHEN stage IN ('discovery','distill','review','publish') THEN 'stale' ELSE stage END,
               state=state || '{"Candidate":null,"Routines":[],"Unresolved":[],"CandidateEvidence":[],"Reads":[]}'::jsonb,
               failure_category='source_changed',updated_at=clock_timestamp()
-            WHERE EXISTS(SELECT 1 FROM execution_scopes parent WHERE parent.id=job.scope_id)
-              AND state->'Sources' @> jsonb_build_array(jsonb_build_object('Kind',CASE TG_TABLE_NAME WHEN 'messages' THEN 'message' WHEN 'exec_jobs' THEN 'job' ELSE 'tool' END,'Id',OLD.id));
+            WHERE job.id IN (SELECT learned.id FROM learned
+                JOIN execution_scopes parent ON parent.id=learned.scope_id AND parent.owner_user_id=OLD.owner_user_id)
+              AND state->'Sources' @> changed;
             IF TG_OP='DELETE' THEN RETURN OLD; END IF;
             RETURN NEW;
         END $$;
+        DO $definer$ BEGIN
+            EXECUTE format('ALTER FUNCTION invalidate_skill_learning_source() SET search_path = %I, pg_temp', current_schema());
+        END $definer$;
+        REVOKE ALL ON FUNCTION invalidate_skill_learning_source() FROM PUBLIC;
         DROP TRIGGER IF EXISTS skill_learning_message_changed ON messages;
         CREATE TRIGGER skill_learning_message_changed AFTER UPDATE OF content OR DELETE ON messages
             FOR EACH ROW EXECUTE FUNCTION invalidate_skill_learning_source();
@@ -126,8 +137,9 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         CREATE TRIGGER skill_learning_job_changed AFTER UPDATE OF learning_evidence OR DELETE ON exec_jobs
             FOR EACH ROW EXECUTE FUNCTION invalidate_skill_learning_source();
         DROP TRIGGER IF EXISTS skill_learning_tool_changed ON tool_executions;
+        -- Only a completed call can be a source (ToolSourceSql), so its start and its end have nothing to look for.
         CREATE TRIGGER skill_learning_tool_changed AFTER UPDATE OR DELETE ON tool_executions
-            FOR EACH ROW EXECUTE FUNCTION invalidate_skill_learning_source();
+            FOR EACH ROW WHEN (OLD.completed_at IS NOT NULL) EXECUTE FUNCTION invalidate_skill_learning_source();
         """;
 
     internal async Task<int> RequestHistoryAsync(Guid owner, Guid? agent, CancellationToken token)
