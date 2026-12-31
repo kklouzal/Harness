@@ -4419,7 +4419,7 @@ test('a question without choices takes a typed answer, one of several can be ski
     [[['button', 'Type an answer', 'harness:q:custom:question-1'], ['button', 'Skip', 'harness:q:skip:question-1']]])
   // An MCP or device question takes only its own choices.
   const closed = cloakCardProjection(questionCommand({ allowMultiple: false, allowCustomResponse: false }))
-  assert.match(closed.embed.description, /Reply with one number\.$/)
+  assert.match(closed.embed.description, /Answer with one number as the next message here, or as a reply to this message\.$/)
   assert.equal(closed.components.length, 1)
   for (const invalid of [{ choices: [], allowCustomResponse: false }, { choices: [{ id: '1', label: 'Only', description: null }] }, { allowSkip: 'yes' }])
     assert.throws(() => cloakCardProjection(questionCommand(invalid)), /Invalid Cloak semantic question/)

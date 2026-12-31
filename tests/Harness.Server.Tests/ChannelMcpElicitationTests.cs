@@ -83,8 +83,8 @@ public sealed class ChannelMcpElicitationTests
         Assert.EndsWith("…\n\nTarget: Where to deploy", question.Prompt, StringComparison.Ordinal);
         Assert.False(question.AllowMultiple || question.AllowCustomResponse);
         Assert.Equal(["option-1", "option-2", "decline", "cancel"], question.Choices.Select(choice => choice.Id));
-        Assert.True(ChannelPresentationContract.QuestionFallback(question).Length <= ChannelMcpElicitations.MaxQuestionTextCharacters);
-        Assert.StartsWith(ChannelPresentationContract.QuestionFallback(question), projection.Content, StringComparison.Ordinal);
+        Assert.True(ChannelPresentationContract.QuestionFallback(question, channelMessage: true).Length <= ChannelMcpElicitations.MaxQuestionTextCharacters);
+        Assert.StartsWith(ChannelPresentationContract.QuestionFallback(question, channelMessage: true), projection.Content, StringComparison.Ordinal);
         Assert.Contains("If it is not answered by 14:32 UTC, it is declined.", projection.Content, StringComparison.Ordinal);
         Assert.Equal("Declined if not answered by 14:32 UTC", presentation.Footer);
     }

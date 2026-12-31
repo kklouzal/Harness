@@ -3983,8 +3983,8 @@ function questionDescription(question) {
       ? '' : ` — ${choice.description}`}`)
   })
   const numbers = question.allowMultiple ? 'one or more numbers separated by commas' : 'one number'
-  lines.push('', question.allowCustomResponse
-    ? `Answer with ${numbers} as the next message here, or reply to this message in your own words.` : `Reply with ${numbers}.`)
+  lines.push('', `Answer with ${numbers} as the next message here, or ${question.allowCustomResponse
+    ? 'reply to this message in your own words' : 'as a reply to this message'}.`)
   return lines.join('\n')
 }
 
