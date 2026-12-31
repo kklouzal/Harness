@@ -9,7 +9,8 @@
 //
 // timeouts.settle: after a click, a script or a submit the CLI waits this long for requests the action causes, waits for
 // those (up to 5 s), and then waits this long again. Its default of 500 ms was half or more of most actions. The agent
-// looks at the page with its next action, a second or more later, so what it sees does not depend on this wait.
+// mostly looks at the page in its next response, a second or more later, and then sees the same with either value. A look
+// asked for in the same response as the action comes right after it, so it misses what the page changes later than this.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
