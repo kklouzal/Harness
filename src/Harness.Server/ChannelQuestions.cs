@@ -8,8 +8,9 @@ using NpgsqlTypes;
 /// ask_user questions in channels (docs/channels.md#answering-a-question). A call's questions are shown one after the other, each
 /// once the one before it is answered; the answers so far wait in pending_user_questions.channel_answers, and the last one starts
 /// the turn that carries them all. No other message ends a question, so what counts as an answer must be plain to the person who
-/// writes it: a control of the question's card, a reply to its message, or its number, a choice's label or "skip" while it is the
-/// only question open at its address (a request for input or approval counts too). In voice, where nothing of that exists, it is what is said right after the question.
+/// writes it: a control of the question's card, a reply to its message, or a choice's number or label or "skip" as the next message
+/// after the card, while it is the only question open at its address (a request for input or approval counts too). In voice, where
+/// nothing of that exists, it is what is said right after the question.
 /// </summary>
 internal static partial class ChannelQuestions
 {
@@ -82,11 +83,13 @@ internal static partial class ChannelQuestions
         }
         else
         {
-            // Without a control or a reply only a choice is unmistakable, and only while one question can be meant, a request
-            // for input or approval of the running turn (ChannelMcpElicitations) included.
-            call = receipt.Attachments.Count == 0 && open.Where(candidate => candidate.Here).ToArray() is [var only]
-                && !await ChannelMcpElicitations.PendingHereAsync(connection, transaction, receipt, token) ? only : null;
+            // Without a control or a reply only a choice is unmistakable, and only while one question can be meant (a request
+            // for input or approval of the running turn, ChannelMcpElicitations, included) and nothing was written in between.
+            call = receipt.Attachments.Count == 0 && open.Where(candidate => candidate.Here).ToArray() is [var only] ? only : null;
             given = call is null ? null : Read(call, content, typed: false);
+            if (given is not null && (await ChannelMcpElicitations.PendingHereAsync(connection, transaction, receipt, token)
+                    || !await FollowsCardAsync(connection, transaction, receipt, call!.CurrentId, token)))
+                given = null;
         }
         if (call is null || given is null) return Resolution.None;
         var questions = call.Arguments.Questions;
@@ -127,12 +130,15 @@ internal static partial class ChannelQuestions
     internal static async Task<Guid?> SpokenAnswerAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         ChannelInboundReceipt receipt, Guid conversationId, CancellationToken token)
     {
+        // What was said before the question, and waited for the run that then asked it, answers nothing.
         await using var command = new NpgsqlCommand($"""
             SELECT question.tool_execution_id {OpenCallsSql}
               AND asked.channel_mode='voice' AND {HereSql} AND {LatestSql}
+              AND question.created_at < (SELECT said.created_at FROM channel_inbound_events said WHERE said.id=@event)
             ORDER BY question.created_at DESC, question.tool_execution_id LIMIT 1 FOR UPDATE OF question;
             """, connection, transaction);
         AddAddress(command, receipt, conversationId);
+        command.Parameters.AddWithValue("event", receipt.Id);
         return await command.ExecuteScalarAsync(token) as Guid?;
     }
 
@@ -165,9 +171,15 @@ internal static partial class ChannelQuestions
     {
         var text = content.Trim();
         if (call.Several && string.Equals(text, Skip, StringComparison.OrdinalIgnoreCase)) return new(null, null);
-        if (Chosen(call.Current, text) is { } labels) return new(UserQuestionAnswers.Text(labels, null), null);
+        if (Chosen(call.Current, text) is { } labels && (typed || !IsOtherNumber(call.Current, text, labels)))
+            return new(UserQuestionAnswers.Text(labels, null), null);
         return typed && text.Length > 0 ? new(text, null) : null;
     }
+
+    // "2" can be the label of one choice and the number of another: in a message of its own it is neither.
+    private static bool IsOtherNumber(AskUserTool.Question question, string text, IReadOnlyList<string> labels) =>
+        int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var number) && number >= 1
+        && number <= question.Choices.Count && question.Choices[number - 1].Label != labels[0];
 
     /// <summary>
     /// The choices that a text names: one label, or numbers of the list, as many as the question takes. A card's selection comes
@@ -185,9 +197,10 @@ internal static partial class ChannelQuestions
                 rest = rest[(Shown(next.Label).Length + 2)..];
             if (rest.Length == 0) return [.. question.Choices.Select(choice => choice.Label).Where(selected.Contains)];
         }
-        if (question.Choices.FirstOrDefault(choice => string.Equals(choice.Label, text, StringComparison.OrdinalIgnoreCase)
-                || string.Equals(Shown(choice.Label), text, StringComparison.Ordinal)) is { } named)
-            return [named.Label];
+        var named = question.Choices.Where(choice => string.Equals(choice.Label, text, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(Shown(choice.Label), text, StringComparison.Ordinal)).ToArray();
+        if (named.Length > 1) named = [.. named.Where(choice => choice.Label == text)];
+        if (named is [var only]) return [only.Label];
         if (!Numbers().IsMatch(text)) return null;
         var numbers = Digits().Matches(text).Select(match => int.Parse(match.Value, CultureInfo.InvariantCulture)).Distinct().ToArray();
         return numbers.Length > 1 && !question.AllowMultiple || numbers.Any(number => number < 1 || number > question.Choices.Count) ? null
@@ -301,6 +314,37 @@ internal static partial class ChannelQuestions
                 return open.First(call => call.CurrentId.ToString("N") == id);
             }
         return null;
+    }
+
+    /// <summary>
+    /// Whether the question's card is what a message directly follows: the card was there before it, and nobody, the agent
+    /// included, wrote anything at that address in between. Otherwise a "2" or "Yes" can be about something else: it was written
+    /// before the question and waited for the run that asked it, or it answers another person, or the agent's later words.
+    /// </summary>
+    private static async Task<bool> FollowsCardAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        ChannelInboundReceipt receipt, Guid question, CancellationToken token)
+    {
+        static string SameAddress(string alias) => $"""
+            {alias}.owner_user_id=current.owner_user_id AND {alias}.account_id=current.account_id
+                AND {alias}.native_scope_id IS NOT DISTINCT FROM current.native_scope_id
+                AND {alias}.native_conversation_id=current.native_conversation_id
+                AND {alias}.native_thread_id IS NOT DISTINCT FROM current.native_thread_id
+            """;
+        await using var command = new NpgsqlCommand($"""
+            SELECT EXISTS (SELECT 1 FROM channel_inbound_events current
+                JOIN channel_outbox card ON {SameAddress("card")} AND card.source_elicitation_id IS NULL
+                    AND card.presentation->>'kind'='question' AND card.presentation->'question'->>'id'=@question
+                    AND card.dispatched_at < current.created_at
+                WHERE current.id=@id AND current.owner_user_id=@owner
+                  AND NOT EXISTS (SELECT 1 FROM channel_outbox later WHERE {SameAddress("later")} AND later.id<>card.id
+                      AND later.dispatched_at >= card.dispatched_at AND later.dispatched_at < current.created_at)
+                  AND NOT EXISTS (SELECT 1 FROM channel_inbound_events said WHERE {SameAddress("said")} AND said.id<>current.id
+                      AND said.kind='message' AND said.created_at >= card.dispatched_at AND said.created_at <= current.created_at));
+            """, connection, transaction);
+        command.Parameters.AddWithValue("question", question.ToString("N"));
+        command.Parameters.AddWithValue("id", receipt.Id);
+        command.Parameters.AddWithValue("owner", receipt.OwnerUserId);
+        return (bool)(await command.ExecuteScalarAsync(token))!;
     }
 
     private static Resolution Reply(string content, string status, string disposition, ChannelPresentationTone tone) =>

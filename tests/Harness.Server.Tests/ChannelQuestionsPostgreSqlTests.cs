@@ -25,11 +25,19 @@ public sealed partial class ChannelTransportPostgreSqlTests
             internal async Task<ChannelInboundReceipt> SendAsync(string key, string content, Guid? question = null, string? replyTo = null,
                 string user = "allowed")
             {
-                await Inbox.ReceiveAsync(Account, Envelope(key, user, content) with
+                await ReceiveAsync(key, content, question, replyTo, user);
+                return await ProcessAsync();
+            }
+
+            internal Task ReceiveAsync(string key, string content, Guid? question = null, string? replyTo = null, string user = "allowed") =>
+                Inbox.ReceiveAsync(Account, Envelope(key, user, content) with
                 {
                     QuestionId = question,
                     RepliedTo = replyTo is null ? null : new(replyTo, "bot", DateTime.UtcNow, "Question")
                 }, CancellationToken.None);
+
+            internal async Task<ChannelInboundReceipt> ProcessAsync()
+            {
                 await ExecuteAsync(Cs, "UPDATE channel_inbound_events SET available_at=clock_timestamp() WHERE owner_user_id=@id AND status='received'", Owner);
                 var receipt = Require(await Inbox.ClaimAsync(CancellationToken.None));
                 await Worker.ProcessAsync(receipt, CancellationToken.None);
@@ -59,10 +67,16 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     INSERT INTO pending_user_questions (conversation_id, owner_user_id, run_id, tool_execution_id)
                     SELECT conversation_id, owner_user_id, run_id, id FROM call;
                     """, receipt.Id);
-                return await ScalarAsync<Guid>(Cs, """
+                var call = await ScalarAsync<Guid>(Cs, """
                     SELECT t.id FROM channel_inbound_events e JOIN tool_executions t ON t.run_id=e.run_id WHERE e.id=@id
                     """, receipt.Id);
+                Assert.True(AskUserTool.TryParseArguments(arguments, out var parsed, out _));
+                await PostAsync(receipt, ChannelQuestions.Present(call, parsed!, 0));
+                return call;
             }
+
+            internal Task PostAsync(ChannelInboundReceipt receipt, ChannelOutboxStore.ChannelPresentationProjection message) =>
+                PostToChannelAsync(Cs, receipt.Id, message);
 
             internal Task<Guid[]> OpenAsync() => ScalarAsync<Guid[]>(Cs,
                 "SELECT COALESCE(array_agg(tool_execution_id ORDER BY created_at), '{}') FROM pending_user_questions WHERE conversation_id=@id", Conversation.Id);
@@ -116,18 +130,17 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 await fixture.EndAsync(aside);
                 var runs = await fixture.RunsAsync();
 
-                // Its number is the answer; the next question follows, and no turn starts yet.
-                var first = await fixture.SendAsync("first", "2");
+                // The card's control is the answer; the next question follows, and no turn starts yet.
+                var first = await fixture.SendAsync("first", "Blue", question: call);
                 Assert.Equal("admitted:question_answered", await fixture.StateAsync(first));
                 var second = await fixture.SentAsync("card-2");
                 Assert.Equal(AskUserTool.QuestionId(call, 1).ToString("N"), second.Question);
                 Assert.StartsWith("Question 2 of 3\n\nWhich sizes?", second.Content, StringComparison.Ordinal);
 
-                // The answered question's card is over; the open one's control answers it.
-                Assert.Equal("ignored:stale_question", await fixture.StateAsync(await fixture.SendAsync("again", "1", question: call)));
-                Assert.Equal("admitted:question_answered", await fixture.StateAsync(
-                    await fixture.SendAsync("sizes", "Selected options: S; L", question: AskUserTool.QuestionId(call, 1))));
+                // Right after the card, the numbers alone answer it. The answered question's card is over.
+                Assert.Equal("admitted:question_answered", await fixture.StateAsync(await fixture.SendAsync("sizes", "1, 3")));
                 Assert.Equal(AskUserTool.QuestionId(call, 2).ToString("N"), (await fixture.SentAsync("card-3")).Question);
+                Assert.Equal("ignored:stale_question", await fixture.StateAsync(await fixture.SendAsync("again", "1", question: call)));
                 Assert.Equal(runs, await fixture.RunsAsync());
 
                 // Free text answers a question when it replies to the question's message.
@@ -146,6 +159,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             {
                 await fixture.AskAsync(await fixture.SendAsync("ask", "Make a shirt"), ThreeQuestions);
                 await fixture.SendAsync("skip-1", "Skip");
+                await fixture.SentAsync("card-2");
                 await fixture.SendAsync("skip-2", "skip");
                 await fixture.SentAsync("card-3");
                 var answered = await fixture.SendAsync("name", "Sunny", replyTo: "card-3");
@@ -153,10 +167,43 @@ public sealed partial class ChannelTransportPostgreSqlTests
 
                 await fixture.AskAsync(answered, ThreeQuestions);
                 var runs = await fixture.RunsAsync();
-                foreach (var key in new[] { "a", "b", "c" }) await fixture.SendAsync($"skip-{key}", "skip");
+                var sent = "";
+                foreach (var key in new[] { "a", "b", "c" })
+                {
+                    await fixture.SendAsync($"skip-{key}", "skip");
+                    sent = (await fixture.SentAsync($"after-{key}")).Content;
+                }
                 Assert.Empty(await fixture.OpenAsync());
                 Assert.Equal(runs, await fixture.RunsAsync());
-                Assert.Equal("You skipped every question, so nothing was sent.", (await fixture.SentAsync("notice")).Content);
+                Assert.Equal("You skipped every question, so nothing was sent.", sent);
+            });
+        }
+
+        [PostgreSqlTheory]
+        [InlineData("before")]
+        [InlineData("person")]
+        [InlineData("agent")]
+        public async Task AChoiceInAMessageOfItsOwnIsAnAnswerOnlyAsTheNextMessageAfterTheCard(string between)
+        {
+            await WithFixtureAsync(between, async fixture =>
+            {
+                const string arguments = """{"questions":[{"prompt":"Delete the old files?","choices":["Yes","No"]}]}""";
+                var asking = await fixture.SendAsync("ask", "Clean up");
+                // Sent while the agent worked, before it asked anything.
+                if (between == "before") await fixture.ReceiveAsync("text", "yes");
+                var call = await fixture.AskAsync(asking, arguments);
+                if (between == "person") await fixture.EndAsync(await fixture.SendAsync("other", "Is anybody coming to lunch?", user: "ann"));
+                if (between == "agent") await fixture.PostAsync(asking, new("The build is green. Shall I tell the others?", null));
+                if (between != "before") await fixture.ReceiveAsync("text", "yes");
+
+                var text = await fixture.ProcessAsync();
+                Assert.Equal("admitted:turn_admitted:run", await fixture.StateAsync(text));
+                Assert.Equal([call], await fixture.OpenAsync());
+                await fixture.EndAsync(text);
+
+                // The control still answers it.
+                await fixture.SendAsync("answer", "No", question: call);
+                Assert.Empty(await fixture.OpenAsync());
             });
         }
 
@@ -241,12 +288,14 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 var answer = await voice.RunOfAsync(await voice.SayAsync("v2", "allowed", null, "A light blue"));
                 Assert.Empty(await OpenAsync());
 
-                // Once something else was said and answered, speech is no longer the answer.
+                // What was said while the agent worked, before it asked, is not the answer.
+                await voice.ReceiveAsync("early", "allowed", null, "Make it quick");
                 var again = await AskAsync(answer, "Which wall?");
-                var other = Guid.NewGuid();
-                await ExecuteAsync(voice.Cs, $"""
-                    INSERT INTO runs (id, owner_user_id, conversation_id, status) VALUES ('{other}', '{voice.Owner}', @id, 'succeeded');
-                    """, voice.Conversation.Id);
+                var early = await voice.RunOfAsync((await voice.ProcessHeadAsync()).Id);
+                Assert.Equal([again], await OpenAsync());
+
+                // Once something else was said and answered, speech is no longer the answer.
+                await voice.CompleteAsync(early, "I will.");
                 await voice.SayAsync("v3", "allowed", null, "And what time is it?");
                 Assert.Equal([again], await OpenAsync());
             }, coalescing: false, multiUser: false);

@@ -375,7 +375,7 @@ A question of the agent ([`ask_user`](notifications.md#durable-questions)) appea
 
 - a control of the card (a choice, **Type an answer**, **Skip**);
 - a reply to the question's message (the channel's own reply function), with any text;
-- a message that is only the number or the label of a choice, or `skip`, while this is the only question open at that address. Several numbers (`1, 3`) work when several choices are allowed. A request for input or approval counts as a question here: while one waits too, use the card or a reply.
+- a message that is only the number or the label of a choice, or `skip`, when it is the next message after the card at that address and this is the only question open there. Several numbers (`1, 3`) work when several choices are allowed. After any other message there, from the agent or from anybody, a short text can be about something else: use the card or a reply. A text that was sent before the card appeared is never an answer. A request for input or approval counts as a question here: while one waits too, use the card or a reply.
 
 Everything else is an ordinary message. The agent answers it, knows that its question is still open, and the question can be answered later.
 
@@ -383,8 +383,8 @@ Everything else is an ordinary message. The agent answers it, knows that its que
 - **While the agent works** an answer waits in the inbox and becomes a turn when that run has ended, like other messages that cannot steer.
 - **Files** can come only with the last answer, because they belong to a turn. A message with files while more questions follow is an ordinary message.
 - **Edits.** A single question answered right away can be edited like any message that started a turn. Every other answer is final, because the turn's message also holds the questions and the other answers.
-- **Voice.** All questions of the call are spoken. What is said next, before any other turn, is the answer to all of them (with the agent's name where the binding requires it). Otherwise the question stays open for the web.
-- **Answered elsewhere.** The web shows the same open question; whoever answers first ends it. The card then loses its controls and says "Question closed". A control that still arrives is refused with a short text.
+- **Voice.** All questions of the call are spoken. What is said next, before any other turn, is the answer to all of them (with the agent's name where the binding requires it). Anything else, also what was said before the agent asked and waited for its run to end, is an ordinary message, and the question stays open for the web.
+- **Answered elsewhere.** The web shows the same open question; whoever answers first ends it. A call with several questions is answered as a whole on one side: the web does not show the answers that the channel has collected so far. The card then loses its controls and says "Question closed". A control that still arrives is refused with a short text.
 
 Replies preserve the authorized native reply target, origin and normalized mentions. The first response chunk carries the relevant reply/user notification; subsequent chunks do not repeatedly ping. DMs do not need a redundant group mention. Labels are presentation, never ACLs.
 

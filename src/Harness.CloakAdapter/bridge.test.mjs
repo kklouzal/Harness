@@ -4400,7 +4400,7 @@ const questionCommand = (question) => ({
 test('semantic questions render numbered multi-select and the way to answer in one\'s own words', () => {
   const card = cloakCardProjection(questionCommand())
   assert.match(card.embed.description, /1\. Staging — Internal validation/)
-  assert.match(card.embed.description, /Answer with one or more numbers separated by commas, or reply to this message in your own words\.$/)
+  assert.match(card.embed.description, /Answer with one or more numbers separated by commas as the next message here, or reply to this message in your own words\.$/)
   assert.equal(card.embed.footer.text, 'Context utilization unavailable')
   assert.equal(card.components[0].components[0].type, 'select')
   assert.equal(card.components[0].components[0].customId,

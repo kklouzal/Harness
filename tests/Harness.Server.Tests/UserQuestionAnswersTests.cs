@@ -47,4 +47,15 @@ public sealed class UserQuestionAnswersTests
         var question = new AskUserTool.Question("Which color?", [new("Red", null), new("Blue", null), new("Green", null)], multiple);
         Assert.Equal(labels?.Split('|'), ChannelQuestions.Chosen(question, text));
     }
+
+    [Theory]
+    [InlineData("a", "a")]
+    [InlineData("A", "A")]
+    [InlineData("yes", null)]
+    [InlineData("YES", "YES")]
+    public void LabelsThatDifferOnlyInCaseAreNamedExactly(string text, string? label)
+    {
+        var question = new AskUserTool.Question("Which one?", [new("A", null), new("a", null), new("Yes", null), new("YES", null)], false);
+        Assert.Equal(label is null ? null : [label], ChannelQuestions.Chosen(question, text));
+    }
 }

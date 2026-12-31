@@ -314,6 +314,27 @@ public sealed partial class ChannelTransportPostgreSqlTests
         await command.ExecuteNonQueryAsync();
     }
 
+    /// <summary>A message the agent sends where the event <paramref name="eventId"/> came from.</summary>
+    private static async Task PostToChannelAsync(string connectionString, Guid eventId, ChannelOutboxStore.ChannelPresentationProjection message)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO channel_outbox (id, owner_user_id, account_id, source_event_id, source_run_id, source_run_sequence, conversation_kind,
+                native_scope_id, native_conversation_id, native_thread_id, native_target_user_id, native_group_id, content, presentation,
+                status, external_message_id, dispatched_at)
+            SELECT gen_random_uuid(), owner_user_id, account_id, id, run_id, 1000 + (SELECT count(*) FROM channel_outbox), conversation_kind,
+                native_scope_id, native_conversation_id, native_thread_id, CASE WHEN conversation_kind='direct' THEN native_user_id END,
+                native_group_id, @content, @presentation, 'sent', gen_random_uuid()::text, clock_timestamp()
+            FROM channel_inbound_events WHERE id=@id;
+            """, connection);
+        command.Parameters.AddWithValue("id", eventId);
+        command.Parameters.AddWithValue("content", message.Content);
+        command.Parameters.Add("presentation", NpgsqlTypes.NpgsqlDbType.Jsonb).Value = message.Presentation is null
+            ? DBNull.Value : ChannelOutboxStore.SerializePresentation(message.Presentation);
+        await command.ExecuteNonQueryAsync();
+    }
+
     private static async Task InsertAskUserExecutionAsync(
         string connectionString,
         Guid runId,
@@ -2690,7 +2711,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     "Which environments should I deploy?\n\n" +
                     "1. Staging — Internal validation\n" +
                     "2. Production\n\n" +
-                    "Answer with one or more numbers separated by commas, or reply to this message in your own words.",
+                    "Answer with one or more numbers separated by commas as the next message here, or reply to this message in your own words.",
                     interruptedDelivery.Delivery.Content);
                 Assert.Equal(ChannelPresentationKind.Question,
                     interruptedDelivery.Delivery.Presentation!.Kind);

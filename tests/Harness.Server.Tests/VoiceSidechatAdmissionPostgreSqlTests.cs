@@ -411,6 +411,10 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 var beside = Require(await inbox.ClaimAsync(token));
                 await worker.ProcessAsync(beside, token);
                 Assert.Equal("ignored/none", await Status(connectionString, beside.Id));
+                Assert.True(AskUserTool.TryParseArguments(await ScalarAsync<string>(connectionString,
+                    "SELECT provider_arguments_json FROM tool_executions WHERE run_id=@id AND provider_tool_name='ask_user'", active), out var asked, out _));
+                await PostToChannelAsync(connectionString, target.Id, ChannelQuestions.Present(await ScalarAsync<Guid>(connectionString,
+                    "SELECT tool_execution_id FROM pending_user_questions WHERE run_id=@id", active), asked!, 0));
                 await inbox.ReceiveAsync(account, Envelope("text-answer", "allowed", "2") with { OccurredAt = at.AddSeconds(3) }, token);
                 var answer = Require(await inbox.ClaimAsync(token));
                 await worker.ProcessAsync(answer, token);

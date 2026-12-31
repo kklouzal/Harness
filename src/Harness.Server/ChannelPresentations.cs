@@ -176,7 +176,7 @@ internal static class ChannelPresentationContract
         lines.Add("");
         var numbers = question.AllowMultiple ? "one or more numbers separated by commas" : "one number";
         lines.Add(!question.AllowCustomResponse ? $"Reply with {numbers}."
-            : channelMessage ? $"Answer with {numbers}, or reply to this message in your own words.{SkipHint()}"
+            : channelMessage ? $"Answer with {numbers} as the next message here, or reply to this message in your own words.{SkipHint()}"
             : $"Answer with {numbers}, or in your own words.");
         return string.Join('\n', lines);
 
