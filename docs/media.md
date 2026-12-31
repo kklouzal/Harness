@@ -4,7 +4,7 @@
 
 Uploading or attaching a file, generating media, displaying its saved web preview, and supplying media to the model are distinct. A filename/metadata receipt does not establish visual or audio understanding. Web expansion must not regenerate, retransmit to a model, or substitute a later workspace file for the recorded snapshot.
 
-`attach_file` snapshots one regular relative workspace file into the bounded attachment pipeline and associates it with the next assistant message. Generated images and `tts` use that delivery path automatically; do not attach their result a second time. User uploads remain staged until admitted with a turn. Ownership, aggregate limits, MIME/container validation and immutable hashes apply before use.
+`attach_file` snapshots one regular relative workspace file into the bounded attachment pipeline and associates it with the next assistant message. Generated images, videos and `tts` use that delivery path automatically; do not attach their result a second time. User uploads remain staged until admitted with a turn. Ownership, aggregate limits, MIME/container validation and immutable hashes apply before use.
 
 Staging has one seam on the web, [`AttachmentStaging`](../src/Harness.Server/AttachmentStaging.cs): uploads, [attached MCP resources](mcp.md#resources) and the media an [MCP prompt](mcp.md#prompts) returns are staged there under the same per-turn limits ([Model limits](#model-limits): 6 files and 512 MiB in all, counting everything staged on the web in the conversation, with 256 MiB for each model media file and 25 MiB for any other), the same MIME classification and the same managed-copy publication; an operation that fails after staging (a refused command admission, a partly staged resource) retires what it staged. On a channel, a prompt's media are staged under the inbound event like its downloaded files; while its event remains, a channel's file (not yet admitted, or detached by an edit) never appears among the web's staged files, counts against their limit, or can be attached or deleted there, and a channel turn admits only its own event's files. A channel file whose event is gone is managed like an upload.
 
@@ -210,6 +210,8 @@ Both prompts are required, nonblank and at most 4,000 Unicode scalar values. A s
 
 An edit or upscale counts against the server's [media budget](api.md) while it runs. A call that gets no turn within 30 seconds fails with `media_busy` before the provider is asked, and can be retried.
 
+Each of these calls, and `video_generate`, can be started or moved [in the background](execution.md#starting-a-call-in-the-background); its file then comes with the reply that follows its notice ([Files made in the background](execution.md#files-made-in-the-background)).
+
 Saved checkpoint, VAE, LoRA, sampler and tuning are reused where compatible, but prompts, seed, canvas, batch counts and inherited prompt-bearing styles are controlled, so prior task text cannot replace the new request. Captured validated LoRA syntax is handled separately from descriptive old prompts. Unsupported scripts/extensions and ambiguous settings fail rather than being silently discarded. The last backend task's source and mask are never reused.
 
 The server records every generation as its last one, Harness's own included, and an edit runs without the high-resolution pass and some units of the saved settings. Harness therefore draws the seed and the variation seed itself and remembers which settings its last 64 runs started from: when the server's last generation is one of them, the next call uses those settings again, and only a generation of yours changes them, also one that reuses a seed of Harness's. This memory is lost when Harness restarts: the first call after that takes the last generation as it is, so complete one of your own if a setting is missing.
@@ -221,6 +223,31 @@ Harness sanitizes the returned copy before workspace/attachment persistence with
 A failure names its cause in the tool result, and the configuration ones say what an Administrator can check: no enabled default ("Configure an enabled image-generation default provider in Settings first"); `404` from the snapshot route (no successful generation yet, a stock server without the customized endpoint, or a wrong base URL); `401`/`403` (the provider's credential); a server that was never reached (the connection failed, its host name did not resolve, or TLS failed: nothing was generated); a stored credential that cannot be decrypted (nothing was sent); and the provider's request timeout, after which the server may still finish the image. Settings → Providers shows the provider as reachable when its checkpoint list (`GET /sdapi/v1/sd-models`, two seconds) answers, which a stock server's does too, so only a generation proves the customized endpoint. When it is unavailable the page says why: the address was not reached (host name, connection, TLS), no answer in time, `401`/`403` (the credential), `404` (no A1111 API at the address: the Base URL, or a server started without `--api`), a `5xx` (the server runs but answers with an error; its model may not be loaded), an answer that is not a checkpoint list (another kind of server), or a stored credential that cannot be read.
 
 The settings snapshot is backend-wide, not per conversation. Another successful generation can change it between calls. Snapshot fetch and generation share a deadline but no global atomic lock. Requests are not automatically retried, and Harness does not call a global interrupt that could cancel another user’s work. After an ambiguous timeout/cancellation, inspect the backend before retrying.
+
+## Video generation
+
+`video_generate` makes a short MP4 video with sound that begins with a given picture. It uses the **AUTOMATIC1111 image-generation default**, without a setting of its own: the server needs the customized `/sdapi/v1/video/*` routes with at least one video model installed. A server without them keeps making pictures as before, and the tool then answers that this server cannot make videos. The tool is always offered, so the tool list does not depend on the server.
+
+| Argument | Meaning |
+|---|---|
+| `start_image` | Required. The first frame: a workspace picture under the same limits as `image_edit`'s source. The video has its shape. For a video from words alone, the agent makes this picture with `image_generate` first. |
+| `prompt` | Required, at most 4,000 characters. What happens: movement of the subject and of the camera. |
+| `sound` | What is heard, spoken words included, at most 1,000 characters. Without it the model chooses what fits. |
+| `end_image` | The picture the video ends with. |
+| `duration_seconds` | The server model's own default (usually 5) when omitted. |
+| `size` | `small`, `medium` (default) or `large`: the smallest, default and largest size the server lists for the model, about 0.4, 0.65 and 1 to 1.6 megapixels. |
+| `quality` | `fast` (default) or `best`, where the model has a slower mode for it. |
+| `model` | Only when the user wants a certain one. Without it, the first installed model in the server's list. |
+
+```json
+{"start_image":"out/harbour.png","prompt":"The boat leaves the harbour, the camera follows slowly","sound":"Gulls, a quiet engine","background":true,"yield":true}
+```
+
+Harness asks the server once per call what its models can do and checks the length against it; an unknown model name is answered with the list and its limits. The server makes one thing at a time, pictures included, so a video can wait before it is made, and takes from under a minute to ten minutes. The running call shows the server's phase and step. The result records path, attachment ID, size and hash, and under `generation` the width, height, length, frame rate, seed, model and quality mode. `media_view` opens the result, for a model that accepts video, within that model's [limits](#model-limits). The web plays it at the call and in the reply; channels deliver it as any other attachment, within their size limit.
+
+There is no fixed time limit for a video that makes progress. Harness gives up, and cancels the video on the server, when nothing at all has changed there for 20 minutes, when the server has not answered for 5 minutes, or after 6 hours. Stop during the call, a cancelled job and a failed call also cancel the video on the server, so it does not keep the GPU busy. A request to make a video is never repeated: if its answer is lost, Harness finds the video by its seed and cancels it. A server that restarts forgets its videos; the call then ends with that reason and can be made again. If Harness itself restarts, the call ends as interrupted; after a hard stop the server may still finish a video that nobody collects.
+
+The file is read only when the server calls it finished, must be an MP4 of at most 256 MiB, and is read again up to twice when the connection breaks. The server writes the whole request into the file's metadata, prompt included; Harness empties that metadata before it stores the file, and leaves picture and sound as they are. A failure carries the server's own reason where it gives one.
 
 ## Generated audio
 
@@ -302,6 +329,6 @@ Use `npm --prefix web run test:media` with installed web/browser-runtime depende
 
 ## Implementation reference
 
-[`MediaViewTool.cs`](../src/Harness.Server/MediaViewTool.cs); [`ToolMediaPreviews.cs`](../src/Harness.Server/ToolMediaPreviews.cs); [`VideoMediaReader.cs`](../src/Harness.Server/VideoMediaReader.cs); [`AttachmentEndpoints.cs`](../src/Harness.Server/AttachmentEndpoints.cs); [`AttachmentStaging.cs`](../src/Harness.Server/AttachmentStaging.cs); [`ManagedAttachmentRetirement.cs`](../src/Harness.Server/ManagedAttachmentRetirement.cs); [`Automatic1111ProviderAdapter.cs`](../src/Harness.Server/Automatic1111ProviderAdapter.cs); [`ProviderImageGeneration.cs`](../src/Harness.Server/ProviderImageGeneration.cs); [`ProviderAudioGeneration.cs`](../src/Harness.Server/ProviderAudioGeneration.cs); [`StableAudioProviderAdapter.cs`](../src/Harness.Server/StableAudioProviderAdapter.cs); [`OpenAiSpeechProviderAdapters.cs`](../src/Harness.Server/OpenAiSpeechProviderAdapters.cs); [`GenerationProviderFailures.cs`](../src/Harness.Server/GenerationProviderFailures.cs).
+[`MediaViewTool.cs`](../src/Harness.Server/MediaViewTool.cs); [`ToolMediaPreviews.cs`](../src/Harness.Server/ToolMediaPreviews.cs); [`VideoMediaReader.cs`](../src/Harness.Server/VideoMediaReader.cs); [`AttachmentEndpoints.cs`](../src/Harness.Server/AttachmentEndpoints.cs); [`AttachmentStaging.cs`](../src/Harness.Server/AttachmentStaging.cs); [`ManagedAttachmentRetirement.cs`](../src/Harness.Server/ManagedAttachmentRetirement.cs); [`Automatic1111ProviderAdapter.cs`](../src/Harness.Server/Automatic1111ProviderAdapter.cs); [`ProviderImageGeneration.cs`](../src/Harness.Server/ProviderImageGeneration.cs); [`VideoGenerateTool.cs`](../src/Harness.Server/VideoGenerateTool.cs); [`ProviderVideoGeneration.cs`](../src/Harness.Server/ProviderVideoGeneration.cs); [`Automatic1111Video.cs`](../src/Harness.Server/Automatic1111Video.cs); [`ProviderAudioGeneration.cs`](../src/Harness.Server/ProviderAudioGeneration.cs); [`StableAudioProviderAdapter.cs`](../src/Harness.Server/StableAudioProviderAdapter.cs); [`OpenAiSpeechProviderAdapters.cs`](../src/Harness.Server/OpenAiSpeechProviderAdapters.cs); [`GenerationProviderFailures.cs`](../src/Harness.Server/GenerationProviderFailures.cs).
 
 [Documentation index](README.md) · [Project README](../README.md)
