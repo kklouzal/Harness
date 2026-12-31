@@ -150,8 +150,9 @@ fn own_page(address: &str, seconds: u32, content: &str) -> String {
     )
 }
 
-/// The first page: a computer that is off, or a network away from Harness, can take half a minute to give no answer. Its text waits a
-/// second, so that it does not flash by when Harness answers at once.
+/// The first page on Windows: a computer that is off, or a network away from Harness, can take half a minute to give no answer. Its
+/// text waits a second, so that it does not flash by when Harness answers at once. On Linux a label in the window says it.
+#[cfg(any(windows, test))]
 fn opening_page(address: &str) -> String {
     own_page(address, 0, "<style>h1{animation:late 0s 1s backwards}@keyframes late{from{visibility:hidden}}</style><h1>Opening Harness\u{2026}</h1>")
 }

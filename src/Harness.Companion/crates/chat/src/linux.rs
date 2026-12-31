@@ -1,7 +1,7 @@
 //! WebKitGTK 6.0, opened at run time: the companion must start on a desktop that does not have it, and one program carries every
 //! role. Everything here runs on the thread that runs GTK, except the orders, which reach it through `g_idle_add`.
 use crate::site::{Site, Verdict, show_script};
-use crate::{NO_ANSWER, Order, Placement, Report, Start, UNTRUSTED, follow_orders, is_gateway_failure, opening_page, report, state, unreachable_page, user_agent};
+use crate::{NO_ANSWER, Order, Placement, Report, Start, UNTRUSTED, follow_orders, is_gateway_failure, report, state, unreachable_page, user_agent};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_double, c_int, c_uint, c_ulong, c_void};
@@ -55,6 +55,7 @@ library! {
     "libgio-2.0.so.0" {
         fn g_file_get_path(Ptr) -> *mut c_char;
         fn g_file_new_for_path(Text) -> Ptr;
+        fn g_io_error_quark() -> u32;
         fn g_tls_error_quark() -> u32;
     }
     "libgtk-4.so.1" {
@@ -76,10 +77,15 @@ library! {
         fn gtk_file_dialog_set_initial_folder(Ptr, Ptr);
         fn gtk_file_dialog_set_initial_name(Ptr, Text);
         fn gtk_init_check() -> c_int;
+        fn gtk_label_new(Text) -> Ptr;
         fn gtk_native_get_surface(Ptr) -> Ptr;
+        fn gtk_overlay_add_overlay(Ptr, Ptr);
+        fn gtk_overlay_new() -> Ptr;
+        fn gtk_overlay_set_child(Ptr, Ptr);
         fn gtk_widget_add_controller(Ptr, Ptr);
         fn gtk_widget_get_root(Ptr) -> Ptr;
         fn gtk_widget_realize(Ptr);
+        fn gtk_widget_set_visible(Ptr, c_int);
         fn gtk_window_destroy(Ptr);
         fn gtk_window_get_default_size(Ptr, *mut c_int, *mut c_int);
         fn gtk_window_is_active(Ptr) -> c_int;
@@ -157,6 +163,8 @@ const DECISION_RESPONSE: c_int = 2;
 const LOAD_COMMITTED: c_int = 2;
 const ERROR_CANCELLED: c_int = 302;
 const ERROR_INTERRUPTED_BY_POLICY: c_int = 102;
+/// How WebKit says that it gave up a connection nobody answered, after 10 seconds.
+const IO_ERROR_CANCELLED: c_int = 19;
 const PHASE_CAPTURE: c_int = 1;
 const CONTROL_MASK: c_int = 1 << 2;
 
@@ -199,6 +207,8 @@ struct Ui {
     site: Site,
     window: Ptr,
     view: Ptr,
+    /// Lies over the view until its first page.
+    opening: Ptr,
     session: Ptr,
     icon: std::path::PathBuf,
     placement: std::path::PathBuf,
@@ -238,6 +248,12 @@ pub fn run(start: Start, site: Site) -> Result<(), String> {
         (lib.webkit_cookie_manager_set_persistent_storage)((lib.webkit_network_session_get_cookie_manager)(session), cookies.as_ptr(), COOKIES_SQLITE);
         let window = (lib.gtk_window_new)();
         let view = new_view(&lib, c"network-session", session);
+        // A label, since WebKit draws nothing new from the moment it asks Harness until the answer, which can take half a minute.
+        let opening = (lib.gtk_label_new)(c"Opening Harness\u{2026}".as_ptr());
+        let layers = (lib.gtk_overlay_new)();
+        (lib.gtk_overlay_set_child)(layers, view);
+        (lib.gtk_overlay_add_overlay)(layers, opening);
+        (lib.gtk_window_set_child)(window, layers);
         let settings = (lib.webkit_web_view_get_settings)(view);
         let agent = CStr::from_ptr((lib.webkit_settings_get_user_agent)(settings)).to_string_lossy().into_owned();
         (lib.webkit_settings_set_user_agent)(settings, text(&user_agent(&agent, &start.version)).as_ptr());
@@ -248,6 +264,7 @@ pub fn run(start: Start, site: Site) -> Result<(), String> {
             site,
             window,
             view,
+            opening,
             session,
             icon: start.icon,
             placement: start.placement,
@@ -284,7 +301,7 @@ pub fn run(start: Start, site: Site) -> Result<(), String> {
         })
         .map_err(|e| format!("The Harness window could not start: {e}"))?;
         let address = ui.site.address(start.conversation.as_deref());
-        ui.show_own(&address, &opening_page(&address));
+        (lib.webkit_web_view_load_uri)(view, text(&address).as_ptr());
         (lib.gtk_window_present)(window);
         loop {
             (lib.g_main_context_iteration)(std::ptr::null_mut(), 1);
@@ -325,12 +342,11 @@ impl Ui {
         unsafe { (self.lib.g_signal_connect_data)(object, signal.as_ptr(), handler, self.data(), std::ptr::null_mut(), 0) };
     }
 
-    /// Puts a view in a window, with what holds for every one: the icon, where the view may go, what it may ask for, and the keys.
+    /// What holds for every view and its window: the icon, where the view may go, what it may ask for, and the keys.
     unsafe fn fill(&'static self, window: Ptr, view: Ptr) {
         let lib = &self.lib;
         // SAFETY: both are live objects, and each handler has its signal's signature.
         unsafe {
-            (lib.gtk_window_set_child)(window, view);
             self.connect(view, c"decide-policy", decide_policy as *const c_void);
             self.connect(view, c"create", create as *const c_void);
             self.connect(view, c"permission-request", permission_requested as *const c_void);
@@ -423,14 +439,11 @@ impl Ui {
     }
 
     fn show_failure(&self, address: &str, problem: &str) {
-        self.show_own(address, &unreachable_page(address, problem));
-        self.report_state();
-    }
-
-    fn show_own(&self, address: &str, page: &str) {
         self.own_shown.set(true);
+        let page = text(&unreachable_page(address, problem));
         // SAFETY: the view is live and the texts outlive the call.
-        unsafe { (self.lib.webkit_web_view_load_alternate_html)(self.view, text(page).as_ptr(), text(address).as_ptr(), std::ptr::null()) };
+        unsafe { (self.lib.webkit_web_view_load_alternate_html)(self.view, page.as_ptr(), text(address).as_ptr(), std::ptr::null()) };
+        self.report_state();
     }
 
     /// A question or a message over the window. `answered` gets the dialog, the result and `data`.
@@ -490,6 +503,8 @@ unsafe extern "C" fn load_changed(_view: Ptr, event: c_int, data: Ptr) {
     let ui = unsafe { ui(data) };
     if event == LOAD_COMMITTED {
         ui.shown.set(true);
+        // SAFETY: the label is live as long as the window.
+        unsafe { (ui.lib.gtk_widget_set_visible)(ui.opening, 0) };
         // The address after a failure is often the one before it, and then nothing else says that the page is back.
         ui.report_state();
     }
@@ -501,6 +516,8 @@ unsafe extern "C" fn load_failed(_view: Ptr, _event: c_int, address: Text, error
     let (domain, code, mut message) = unsafe { ((*error).domain, (*error).code, read((*error).message).unwrap_or_default()) };
     if domain == unsafe { (ui.lib.g_tls_error_quark)() } {
         message = UNTRUSTED.into();
+    } else if domain == unsafe { (ui.lib.g_io_error_quark)() } && code == IO_ERROR_CANCELLED {
+        message = NO_ANSWER.into();
     }
     let replaced = unsafe { domain == (ui.lib.webkit_network_error_quark)() && code == ERROR_CANCELLED || domain == (ui.lib.webkit_policy_error_quark)() && code == ERROR_INTERRUPTED_BY_POLICY };
     if !replaced {
@@ -572,6 +589,7 @@ unsafe extern "C" fn create(view: Ptr, _action: Ptr, data: Ptr) -> Ptr {
     // SAFETY: a related view shares the session and settings of the live view that asks for it.
     unsafe {
         let (window, related) = ((ui.lib.gtk_window_new)(), new_view(&ui.lib, c"related-view", view));
+        (ui.lib.gtk_window_set_child)(window, related);
         ui.fill(window, related);
         (ui.lib.gtk_window_set_title)(window, c"Harness".as_ptr());
         (ui.lib.gtk_window_set_default_size)(window, 1000, 760);
