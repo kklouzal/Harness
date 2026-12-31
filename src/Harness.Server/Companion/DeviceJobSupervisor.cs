@@ -136,6 +136,7 @@ internal sealed class DeviceJobSupervisor(
             await SettleCrashWindowAsync(stoppingToken);
             while (!stoppingToken.IsCancellationRequested)
             {
+                var again = false;
                 try
                 {
                     await ScanAsync(stoppingToken);
@@ -144,16 +145,19 @@ internal sealed class DeviceJobSupervisor(
                 {
                     // A database outage ends no job, and an unhandled failure here would stop the host.
                     logger.LogWarning(exception, "Could not read running device jobs; trying again");
+                    again = true;
                 }
                 foreach (var (id, task) in _following)
                     if (task.IsCompleted && _following.TryRemove(id, out _))
                     {
                         _fenced.TryRemove(id, out _);
                         _endedWithRun.TryRemove(id, out _);
+                        again = true;
                     }
-                // While a job is followed, each pass also looks at its run and account. With none, a started job, one that is
-                // running, or a changed account signals.
-                await _wake.WaitAsync(_following.IsEmpty ? _wake.Idle(ScanInterval) : ScanInterval, stoppingToken);
+                // While a job is followed, each pass also looks at its run and account. With none, a started job or a changed
+                // account signals. A pass that failed is repeated, and so is one that dropped a follower: a database outage can
+                // have ended it while its job still runs.
+                await _wake.WaitAsync(again || !_following.IsEmpty ? ScanInterval : _wake.Idle(ScanInterval), stoppingToken);
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
