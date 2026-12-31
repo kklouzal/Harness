@@ -41,12 +41,11 @@ internal static class ThinkingTestConfiguration
     internal static string WithBooleanControl(string configuration)
     {
         var values = JsonNode.Parse(configuration)!.AsObject();
-        if (!values.ContainsKey("thinkingKeyword"))
-        {
-            values["thinkingKeyword"] = "enable_thinking";
-            values["thinkingOnValue"] = "true";
-            values["thinkingOffValue"] = "false";
-        }
+        // As it is stored, for a run's context window is known by its settings.
+        if (values.ContainsKey("thinkingKeyword")) return configuration;
+        values["thinkingKeyword"] = "enable_thinking";
+        values["thinkingOnValue"] = "true";
+        values["thinkingOffValue"] = "false";
         return values.ToJsonString();
     }
 }
