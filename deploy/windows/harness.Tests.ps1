@@ -364,7 +364,7 @@ Describe 'the commands' {
         It 'asks Windows for administrator rights, with the same command' {
             Mock Test-Elevated { $false }
             Mock Start-Process { Add-Call $ArgumentList[0] }
-            Invoke-Test 'upgrade' @('--to', 'aaaaaaaaaaaa') @{ Name = 'x y'; Yes = $true } | Should -Be 0
+            Invoke-Test 'upgrade' @('--to', 'aaaaaaaaaaaa') @{ Name = 'x y'; Yes = $true } | Should -Be 10
             $Pc.Calls | Should -BeLike '*harness.ps1* upgrade --to aaaaaaaaaaaa *-Window'
             $Pc.Calls | Should -BeLike '* -Name "x y"*'; $Pc.Calls | Should -BeLike '* -Yes*'; $Pc.Guest | Should -BeNullOrEmpty
         }

@@ -53,6 +53,7 @@ $MinComputerGB = 15     # a "16 GB" computer reports a little less
 $MinFreeGB = 60
 $KeepBackups = 7
 $GuestBackups = '/var/lib/harness/backups'
+$Elsewhere = 10         # exit status: the command goes on in another window (Install-Harness.bat closes its own then)
 
 # Another folder only for the tests, which dot-source this script: what is in it decides what an Administrator's ssh starts.
 $Root = if ($env:HARNESS_ROOT -and $MyInvocation.InvocationName -eq '.') { $env:HARNESS_ROOT } else { Join-Path $env:ProgramFiles 'Harness' }
@@ -170,6 +171,7 @@ function Invoke-Elevated([string]$Name, [string[]]$With, $Option) {
             $line += if ($key -eq 'DiskFolder') { & $full $Option[$key] } else { "$($Option[$key])" }
         }
     }
+    Show-Info 'Windows now asks whether PowerShell may change this computer. Answer Yes; it goes on in a new window.'
     try { Start-Process -FilePath $WindowsPowerShell -ArgumentList (Join-Argument ($line + '-Window')) -Verb RunAs }
     catch { throw 'Harness can only be set up with an administrator''s permission. Run this again and answer Yes.' }
 }
@@ -485,7 +487,7 @@ function Invoke-RunLinux {
     $log = Join-Path $folder 'log.txt'
     $report = Join-Path $folder 'address'
     $image = Join-Path $folder 'ubuntu.wsl'
-    $wsl = (Get-WslFact).Program
+    $wsl = ''
     $env:WSL_UTF8 = '1'
     $note = { param([string]$Text) [IO.File]::AppendAllText($log, "$([DateTime]::Now.ToString('s')) $Text`r`n") }
     $call = {
@@ -498,6 +500,9 @@ function Invoke-RunLinux {
     [IO.File]::Delete($report)
     [IO.File]::WriteAllText($log, '')
     try {
+        $found = Get-WslFact
+        if (-not $found) { throw 'the Windows Subsystem for Linux is not installed any more' }
+        $wsl = $found.Program
         # WSL reads its settings only when none of this account's Linux runs.
         [IO.File]::WriteAllText((Join-Path $env:USERPROFILE '.wslconfig'), "[wsl2]`r`nmemory=$($script:Setting.MemoryGB)GB`r`nnetworkingMode=nat`r`nguiApplications=false`r`n")
         [void](& $call @('--shutdown'))
@@ -1171,7 +1176,7 @@ function Invoke-Main([string]$Name, [string[]]$With, $Option) {
         if ($strange) { Show-Problem "not understood: $($strange -join ' ')"; return 64 }
     }
     try {
-        if (-not (Test-Elevated)) { Invoke-Elevated -Name $Name -With $With -Option $Option; return 0 }
+        if (-not (Test-Elevated)) { Invoke-Elevated -Name $Name -With $With -Option $Option; return $Elsewhere }
         Read-Setting
         if ($Name -eq 'install') { if ($With) { throw "not understood: $($With -join ' ') (see: harness help)" } }
         elseif (-not $script:Setting) { throw 'Harness is not installed on this computer.' }

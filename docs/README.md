@@ -5,7 +5,7 @@ These guides describe the supplied Harness source, not a future implementation p
 | Guide | Contents |
 |---|---|
 | [Installing on one machine](install.md) | The `harness` command: install on one Linux computer (k3s), trust, doctor, upgrade, backup and restore. |
-| [Installing on Windows](install-windows.md) | The same on Windows 11 Pro or Enterprise, in a Hyper-V virtual machine that one script makes and looks after. |
+| [Installing on Windows](install-windows.md) | The same on Windows 11 with a double click, in the Windows Subsystem for Linux. |
 | [Setup and operations](setup.md) | Trust boundary, Compose startup, health, durable state, recovery, and upgrade precautions. |
 | [Accounts](accounts.md) | Disabling, role changes, reactivation and deletion: what settles, in what order, what stays, and what a blocker means. |
 | [Configuration](configuration.md) | Deployment keys, Compose overrides, one-time imports, runtime settings, and state paths. |
