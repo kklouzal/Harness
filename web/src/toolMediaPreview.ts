@@ -1,11 +1,11 @@
 import { createElement, useEffect, useState, type MouseEvent } from 'react'
 import { ApiError, api } from './appApi.ts'
 import type { ToolExecution } from './appTypes.ts'
-import { GeneratedToolImage, generatedImageTools } from './generatedToolImage.ts'
+import { GeneratedToolImage, generatedMediaTools } from './generatedToolImage.ts'
 import { MediaThumbnail } from './mediaThumbnail.ts'
 import { sessionResourceUrl } from './sessionTransport.ts'
 
-type PreviewTool = Pick<ToolExecution, 'id' | 'providerToolName' | 'status'>
+type PreviewTool = Pick<ToolExecution, 'id' | 'providerToolName' | 'status' | 'background'>
 type ViewedMedia = { kind: 'image' | 'video' | 'audio'; mediaType: string; byteLength: number }
 
 export function parseViewedMedia(value: unknown): ViewedMedia {
@@ -42,7 +42,9 @@ const mcpShowedMedia = (toolName: string, receipt: string | undefined) =>
 
 export function ToolMediaPreview({ tool, expanded, receipt }: { tool: PreviewTool; expanded: boolean; receipt?: string | undefined }) {
   if (!expanded || tool.status !== 'succeeded') return null
-  if (generatedImageTools.has(tool.providerToolName)) return createElement(GeneratedToolImage, { key: tool.id, tool, expanded })
+  // A call in the background has succeeded as a call; its picture or video is there when its job has.
+  if (tool.background && tool.background.status !== 'succeeded') return null
+  if (generatedMediaTools.has(tool.providerToolName)) return createElement(GeneratedToolImage, { key: tool.id, tool, expanded })
   if (!tool.providerToolName || !viewedMediaTools.has(tool.providerToolName) && !mcpShowedMedia(tool.providerToolName, receipt)) return null
   return createElement(ViewedMediaPreview, { key: tool.id, id: tool.id })
 }

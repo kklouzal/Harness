@@ -7,7 +7,7 @@ import { isRecord } from './jsonValues.ts'
 // Most commands end before the first one, and are never asked about. A command whose environment still starts can move later.
 const ASK_AFTER_MS = [2_000, 8_000, 30_000] as const
 
-/** "Run in background" on a running command or MCP call, and Cancel once it runs there. Outside the collapsible tool rows, so a collapsed
+/** "Run in background" on a running call that can move there, and Cancel once it runs there. Outside the collapsible tool rows, so a collapsed
  * group still offers both. */
 export function BackgroundCommand({ tool }: { tool: ToolExecution }) {
   const actions = useContext(BackgroundCommandContext)
@@ -50,7 +50,7 @@ export function BackgroundCommand({ tool }: { tool: ToolExecution }) {
       // The button goes away with the row's update; keep the keyboard here.
       line.current?.focus()
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'The command could not be moved to the background.')
+      setError(reason instanceof Error ? reason.message : 'It could not be moved to the background.')
       setMoving(false)
     }
   }
@@ -58,7 +58,7 @@ export function BackgroundCommand({ tool }: { tool: ToolExecution }) {
   const command = tool.command ?? tool.providerToolName ?? 'command'
   const notice = actions.notice?.jobId === tool.id ? actions.notice : null
   return <div className="background-command" ref={line} role="group" aria-label={`Command ${command}`} tabIndex={-1}>
-    <span>{inBackground ? 'Running in the background' : 'Running'}</span>
+    <span>{!inBackground ? 'Running' : tool.background?.status === 'queued' ? 'Waiting to start in the background' : 'Running in the background'}</span>
     <code title={command}>{command}</code>
     {inBackground
       ? <button className="secondary-button" disabled={actions.cancellingJobId !== null} onClick={() => actions.cancel(tool.id)} type="button">

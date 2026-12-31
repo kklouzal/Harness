@@ -822,13 +822,13 @@ function ToolBubble({ tool, groupOpen, outputLoader, mcpResourceLinks }: {
   )
 }
 
-/** A running MCP call's latest progress: a bar when the server knows the total, otherwise the count. Not a live
- * region: reports arrive up to four times a second. */
+/** A running MCP or video call's latest progress: a bar when the total is known, otherwise the count, and nothing but the message
+ * before there is anything to count. Not a live region: reports arrive up to four times a second. */
 function ToolProgress({ progress }: { progress: McpToolProgress }) {
-  const count = mcpProgressText(progress)
+  const count = progress.total === null && progress.progress === 0 && progress.message ? null : mcpProgressText(progress)
   return <div className="tool-progress">
-    {progress.total !== null && <progress aria-label={`Progress ${count}`} max={progress.total} value={Math.min(progress.progress, progress.total)} />}
-    <small><span className="tool-progress-count">{count}</span>{progress.message && <> · {progress.message}</>}</small>
+    {progress.total !== null && <progress aria-label={`Progress ${count ?? ''}`} max={progress.total} value={Math.min(progress.progress, progress.total)} />}
+    <small>{count !== null && <span className="tool-progress-count">{count}</span>}{count !== null && progress.message && ' · '}{progress.message}</small>
   </div>
 }
 
